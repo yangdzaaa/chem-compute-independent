@@ -1919,3 +1919,36 @@ For a local correction batch, set `retry_only=true` and list the affected prior 
 ```
 
 For large growing trajectories use `md_analysis_interface` with `detail="density"` and `growing=true` when applicable. Inspect each replica's `new_frames`. With nonuniform times, use the elapsed-time exposure from the downstream handoff. Shared block endpoints can prevent a valid independent uncertainty estimate. For `md_analysis_bias`, check window overlap, duplicate segments, units and convergence. If WHAM fails, inspect sampling and periodic boundaries before retrying. Do not interpret a partial profile.
+
+### 保存界面层密度、代表帧与条件对照
+
+用 `md_analysis_interface` 的原轨迹参数，加 `project_root`、`execute=true` 和 `profile_report`，将已有分析结果同时保存到项目内新目录。例中三原子依次为表面、C 和 N，八帧的时间网格和步号须由原日志确认。
+
+```json mcp=md_analysis_interface case=profile_report
+{
+  "project_root": ".", "paths": ["sample.extxyz"], "seed": 11,
+  "aimd": {"frame_interval_fs": 2, "first_step": 10, "step_interval": 2},
+  "surface": [0], "carbon": [1], "nitrogen": [2], "edges_nm": [-0.8, 0, 0.8],
+  "discard_ps": 0, "stride": 1, "block_frames": 2, "extract": [1, 6],
+  "execute": true, "profile_report": {"label": "Reference", "destination": "single", "export_snapshots": true}
+}
+```
+
+核对 `profile_report.conditions[].snapshot_index` 的文件帧序号、原始文件/帧、拼接帧、采样帧、步号、时间 ps 和种子。仅带嵌入元素顺序的完整 AIMD/MLMD 抽取帧（周期 ExtXYZ 或 XDATCAR）可导出，按原始映像和原子序从 nm 转为 Å，不含速度或能量、力标签。精简的 profile-0.json 仅保留统计，不可恢复坐标。已有完整 MCP 结构化回复或原 result 可不读轨迹再次导出。
+
+按实际项目根目录及 SHA-256 替换下例占位值。每个文件最多 32 MiB，1–4 个具名条件；不要同时传轨迹。只读时移除 execute 和 profile_report。写出时用未占用目录，检查 manifest.json 中的哈希和 units 对应的 density.csv、C/N PNG、可编辑 plot.json。
+
+```json mcp=md_analysis_interface case=compare_profiles
+{
+  "project_root": ".",
+  "saved_profiles": [
+    {"label":"Reference","path":"single/profile-0.json","sha256":"0000000000000000000000000000000000000000000000000000000000000000"},
+    {"label":"Second","path":"second.json","sha256":"1111111111111111111111111111111111111111111111111111111111111111"}
+  ],
+  "execute": true, "profile_report": {"destination":"review"}
+}
+```
+
+对照前核对表面法向、原子选择、力场和时间窗。浓度为原子 mol/L，乘 0.602214076 得 atoms/nm³；沿法向按实际层宽积分为 atoms/nm²。只在同网格给出相对首条件的逐箱差；同外边界才能比较积分。可显式传共同的 `profile_edges_nm` 合并完整箱，不拆分或插值。默认 `profile_weighting="frame"`，流式统计只计完整块；`elapsed` 须已有左端保持的时间加权结果。跨箱合并先求每个完整块或副本的积分，再估 SEM；无所需联合统计时留空，不将边缘方差相加。
+
+单次运行默认显示分块 SEM。若原分析用 `sampling_diagnostics=true`，可用 `single_run_sem="autocorrelation"` 取原生等间距逐帧网格的时间相关修正 SEM 和有效样本数；常数列、样本不足时留空。多副本始终等权，SEM 来自副本均值间差异，不用帧数或有效样本数冒充独立重复。检查 `shared_geometry` 与原始来源；种子不同、指纹不同或误差较小均不能证明独立、平稳或收敛。

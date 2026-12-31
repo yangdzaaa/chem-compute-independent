@@ -227,6 +227,22 @@ def tools() -> list[ToolSpec]:
             description="Read ordered local trajectories with coordinates and periodic box on every record. XTC/TRR or native formats. LAMMPS Cartesian restart overlaps can match periodic images, counted in lammps_type_evidence.periodic_restart_frames. Right-handed triclinic or changing cell, one surface layer, normal a cross b. Zero-based indices and frames. Atomic C/N density, SEM, survival, laboratory and nonaffine MSD, optional RDF, orientation, fit and H bonds. discard_ps is absolute start time.",
             input_schema=object_schema(
                 {
+                    "project_root": {"type":"string","minLength":1},
+                    "execute": {"type":"boolean","default":False},
+                    "profile_report": object_schema({
+                        "destination":{"type":"string","minLength":1},
+                        "label":{"type":"string","minLength":1,"maxLength":80},
+                        "export_snapshots":{"type":"boolean","default":False},
+                    }, required=["destination"]) | {"description":"Optional new directory for reduced profiles, density CSV, C/N PNG and editable plots. Requires project_root and execute=true. Supply label for a fresh trajectory. Snapshots require full embedded AIMD extracts."},
+                    "saved_profiles": {"type":"array","minItems":1,"maxItems":4,
+                        "items":object_schema({
+                            "label":{"type":"string","minLength":1,"maxLength":80},
+                            "path":{"type":"string","minLength":1},"sha256":digest,
+                        },required=["label","path","sha256"]),
+                        "description":"Instead of trajectories, compare digest-pinned reduced profiles or saved interface results inside project_root. First condition is the reference; does not imply independent replicas."},
+                    "profile_weighting":{"enum":["frame","elapsed"],"default":"frame"},
+                    "profile_edges_nm":{**edges,"description":"Merge whole measured layers only, preserving the outer edges."},
+                    "single_run_sem":{"enum":["block","autocorrelation"],"default":"block","description":"Autocorrelation requires measured diagnostics on native frame bins. Multi-seed SEM always compares replica means."},
                     "paths": {"type": "array", "items": {"type": "string"}, "minItems": 1},
                     "openmm_binding": openmm_binding,
                     "seed": {"type":"integer","minimum":1,"description":"First replica seed, required with replicas."},
@@ -407,17 +423,11 @@ def tools() -> list[ToolSpec]:
                         )
                     },
                 },
-                required=[
-                    "paths",
-                    "discard_ps",
-                    "stride",
-                    "block_frames",
-                    "surface",
-                    "carbon",
-                    "nitrogen",
-                    "edges_nm",
-                ],
-            ) | {"anyOf": [{"required": ["topology"]}, {"required": ["aimd"]}]},
+            ) | {"anyOf": [
+                {"required": ["saved_profiles", "project_root"]},
+                {"required": ["paths","discard_ps","stride","block_frames","surface","carbon","nitrogen","edges_nm"],
+                 "anyOf": [{"required": ["topology"]}, {"required": ["aimd"]}]},
+            ]},
             handler=md_analysis_interface,
         ),
         ToolSpec(
@@ -892,6 +902,45 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
         k: v for k, v in arguments.items()
         if arguments.get("detail") == "density" or not k.endswith("_ref")
     }
+    saved = options.pop("saved_profiles", None)
+    report = options.pop("profile_report", None)
+    project = options.pop("project_root", None)
+    execute = options.pop("execute", False)
+    comparison = {
+        k: options.pop(k) for k in ("profile_weighting", "profile_edges_nm", "single_run_sem")
+        if k in options
+    }
+    if bool(report) != execute:
+        raise ValueError("profile_report requires execute=true; no other writes supported")
+    if report or saved:
+        from chem_compute_md.interface_report import compare_profiles, saved_results
+
+        if not project:
+            raise ValueError("interface report requires project_root")
+        paths = _project_paths(project)
+        try:
+            destination = paths.destination(report["destination"] if report else None)
+        except FileExistsError as exc:
+            raise ValueError("interface destination_already_exists") from exc
+        comparison["export_snapshots"] = (report or {}).get("export_snapshots", False)
+        if saved:
+            if any(not key.endswith("_ref") for key in options) or "label" in (report or {}):
+                raise ValueError("saved_profiles cannot be combined with trajectory options or a report label")
+            summary = compare_profiles(
+                saved_results(saved, paths.file), saved, destination, **comparison
+            )
+            return md_boundary_payload(dict(
+                status="ok", readiness=readiness, profile_report=summary,
+                scientific_qualification_passed=False,
+            ))
+        if not report.get("label", "").strip():
+            raise ValueError("a fresh profile_report requires a label")
+        for group in [options, *options.get("replicas", [])]:
+            group["paths"] = [str(paths.file(p)) for p in group["paths"]]
+        if "topology" in options:
+            options["topology"] = str(paths.file(options["topology"]))
+    elif project or comparison:
+        raise ValueError("profile options require saved_profiles or profile_report")
     if "aimd" in options:
         options.setdefault("topology", options["paths"][0])
     response=options.pop("response_detail","auto")
@@ -921,6 +970,15 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
         if "encoding" in state:
             options["resume_state"] = unpack_state(state)
     result = analyze_segments(**options)
+    if report and result.get("status", "ok") == "ok":
+        selection = {k:options[k] for k in (
+            "surface", "carbon", "nitrogen", "discard_ps", "stride", "block_frames",
+            "paths", "topology", "aimd", "native", "step_clock", "seed", "openmm_binding",
+            "replicas", "sampling_tick_ps", "max_interval_ps",
+        ) if k in options}
+        result["profile_report"] = compare_profiles(
+            [result], [{"label":report["label"]}], destination, selection=selection, **comparison
+        )
     if resume_response == "delta" and "resume_state" in result:
         prior = options.get("resume_state") or {}
         updated = result.pop("resume_state")

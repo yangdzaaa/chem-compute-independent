@@ -1,0 +1,225 @@
+"""Reduce and compare measured interface density profiles without replaying trajectories."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import numpy as np
+from numpy.typing import NDArray
+
+Record = dict[str, Any]
+Vector = NDArray[np.float64]
+CONVERSION = 0.602214076
+SCHEMA = "chem.compute.md.interface-profile.v1"
+
+
+def _grid(values: list[float]) -> Vector:
+    edges = np.asarray(values, dtype=float)
+    if (
+        edges.ndim != 1
+        or len(edges) < 2
+        or not np.isfinite(edges).all()
+        or not (np.diff(edges) > 0).all()
+    ):
+        raise ValueError("need strictly increasing finite profile edges in nm")
+    return edges
+
+
+def capture_profile(raw: Record, selection: Record | None = None) -> Record:
+    """Copy only sufficient profile statistics. Do not retain coordinates or restart state."""
+    source = raw.get("result", raw)
+    if source.get("status", "ok") != "ok" or source.get("failed_replicas"):
+        raise ValueError("need a complete interface result")
+    if source.get("schema_version", SCHEMA) != SCHEMA:
+        raise ValueError("unknown interface profile schema")
+    if "edges_nm" not in source:
+        raise ValueError("missing interface profile edges_nm")
+    edges = _grid(source["edges_nm"])
+    replicas = source.get("replicas", [source])
+    if not replicas:
+        raise ValueError("no measured interface profiles")
+    rows = []
+    for run in replicas:
+        if not np.array_equal(run.get("edges_nm", edges), edges):
+            raise ValueError("replica profile edges differ")
+        row = {
+            k: run[k]
+            for k in (
+                "seed",
+                "frames",
+                "blocks",
+                "pending_frames",
+                "sampled_geometry_sha256",
+                "source_format",
+                "ordered_symbols_sha256",
+                "declared_time_grid",
+                "time_range_ps",
+                "observed_time_range_ps",
+                "observed_duration_ps",
+                "validated_step_clock",
+                "duplicates_removed",
+                "sampling_tick_ps",
+            )
+            if k in run
+        }
+        if run.get("time_ps"):
+            row["time_range_ps"] = [run["time_ps"][0], run["time_ps"][-1]]
+        if not row.get("frames") or not row.get("blocks"):
+            raise ValueError("missing frame or complete block counts")
+        for key in ("C", "N"):
+            if key not in run or "mol_L" not in run[key]:
+                raise ValueError("missing measured C/N mol_L profile")
+            row[key] = {
+                k: run[key][k]
+                for k in (
+                    "mol_L",
+                    "number_nm3",
+                    "block_sem_mol_L",
+                    "block_means_mol_L",
+                    "time_mean_mol_L",
+                    "time_block_sem_mol_L",
+                    "sampling",
+                    "half_drift_mol_L",
+                )
+                if k in run[key]
+            }
+        rows.append(row)
+    if len(rows) > 1:
+        seeds = [r.get("seed") for r in rows]
+        if any(type(s) is not int or s <= 0 for s in seeds) or len(set(seeds)) != len(rows):
+            raise ValueError("require distinct declared replica seeds")
+        geometry = [r.get("sampled_geometry_sha256") for r in rows]
+        if not all(geometry) or len(set(geometry)) != len(rows):
+            raise ValueError("replicas have missing or repeated sampled geometry")
+    return dict(
+        schema_version=SCHEMA,
+        edges_nm=edges.tolist(),
+        replicas=rows,
+        selection=selection or source.get("selection", {}),
+        scientific_qualification_passed=False,
+    )
+
+
+def _vector(values: Any, bins: int) -> Vector:
+    data = np.asarray(values, dtype=float)
+    if data.shape != (bins,) or not np.isfinite(data).all() or (data < 0).any():
+        raise ValueError("invalid interface profile statistics or grid mismatch")
+    return data
+
+
+def _merge(values: Vector, edges: Vector, target: Vector) -> Vector:
+    if np.array_equal(edges, target):
+        return values
+    indices = np.searchsorted(edges, target)
+    if (
+        edges[0] != target[0]
+        or edges[-1] != target[-1]
+        or not np.array_equal(edges[indices], target)
+    ):
+        raise ValueError("profile_edges_nm must merge whole bins and preserve endpoints")
+    # Each row is a density. Integrate along z, then normalize by the new width.
+    return np.add.reduceat(values * np.diff(edges), indices[:-1], axis=-1) / np.diff(target)
+
+
+def _single(
+    run: Record,
+    key: str,
+    edges: Vector,
+    target: Vector,
+    weighting: str,
+    sem: str,
+) -> Record:
+    profile = run[key]
+    n = len(edges) - 1
+    elapsed = weighting == "elapsed"
+    if elapsed and profile.get("time_mean_mol_L") is None:
+        raise ValueError("elapsed comparison needs measured time_mean_mol_L")
+    mean = _vector(profile["mol_L"], n)
+    if "number_nm3" in profile and not np.allclose(
+        mean * CONVERSION, _vector(profile["number_nm3"], n), rtol=1e-7, atol=1e-12
+    ):
+        raise ValueError("inconsistent number_nm3 and mol_L")
+    native = _vector(profile["time_mean_mol_L"], n) if elapsed else mean
+    values = _merge(native, edges, target)
+    error = [None] * len(values)
+    effective = [None] * len(values)
+    kind = "elapsed_block" if elapsed else "block"
+    if sem == "autocorrelation":
+        sampling = profile.get("sampling")
+        if elapsed or not np.array_equal(edges, target) or not sampling:
+            raise ValueError(
+                "autocorrelation SEM needs native frame bins with sampling_diagnostics"
+            )
+        if sampling["sample_count"] != run["frames"]:
+            raise ValueError("sampling diagnostics sample count mismatch")
+        kind = sem
+        series = sampling.get("series", [])
+        if series and len(series) != n:
+            raise ValueError("sampling diagnostics bin count mismatch")
+        for i, item in enumerate(series):
+            if item["status"] != "estimated":
+                continue
+            if item["label"] != f"bin_{i}" or not np.isclose(item["mean"], mean[i]):
+                raise ValueError("sampling diagnostics do not match concentration")
+            ess = item["effective_sample_count"]
+            if not 1 <= ess <= run["frames"] or not np.isclose(
+                item["correlated_sem"], item["sample_sd"] / np.sqrt(ess)
+            ):
+                raise ValueError("invalid autocorrelation SEM")
+            effective[i] = ess
+            error[i] = item["correlated_sem"]
+    elif np.array_equal(edges, target):
+        measured = profile.get("time_block_sem_mol_L" if elapsed else "block_sem_mol_L")
+        if measured is not None and run["blocks"] > 1:
+            error = _vector(measured, n).tolist()
+    elif not elapsed and profile.get("block_means_mol_L") is not None and run["blocks"] > 1:
+        blocks = np.asarray(profile["block_means_mol_L"], dtype=float)
+        if (
+            blocks.shape != (run["blocks"], n)
+            or not (blocks >= 0).all()
+            or not np.allclose(blocks.mean(axis=0), mean)
+        ):
+            raise ValueError("block means do not match profile")
+        merged = _merge(blocks, edges, target)
+        error = (merged.std(axis=0, ddof=1) / np.sqrt(len(blocks))).tolist()
+    return dict(
+        mol_L=values.tolist(), sem_kind=kind, sem_mol_L=error, effective_sample_count=effective
+    )
+
+
+def summarize(
+    profile: Record, label: str, weighting: str, target_edges: list[float] | None, sem: str
+) -> Record:
+    edges = _grid(profile["edges_nm"])
+    target = edges if target_edges is None else _grid(target_edges)
+    runs = profile["replicas"]
+    summary: Record = dict(
+        label=label,
+        edges_nm=target.tolist(),
+        native_edges_nm=edges.tolist(),
+        weighting=weighting,
+        replica_count=len(runs),
+        selection=profile["selection"],
+        runs=[{k: v for k, v in row.items() if k not in ("C", "N")} for row in runs],
+    )
+    for key in ("C", "N"):
+        members = [
+            _single(run, key, edges, target, weighting, sem if len(runs) == 1 else "block")
+            for run in runs
+        ]
+        result = members[0]
+        if len(members) > 1:
+            values = np.asarray([member["mol_L"] for member in members])
+            result = dict(
+                mol_L=values.mean(axis=0).tolist(),
+                sem_kind="replica",
+                sem_mol_L=(values.std(axis=0, ddof=1) / np.sqrt(len(members))).tolist(),
+                effective_sample_count=[None] * (len(target) - 1),
+            )
+        density = np.asarray(result["mol_L"]) * CONVERSION
+        summary[key] = dict(
+            **result,
+            number_nm3=density.tolist(),
+            integrated_atoms_nm2=float(density @ np.diff(target)),
+        )
+    return summary

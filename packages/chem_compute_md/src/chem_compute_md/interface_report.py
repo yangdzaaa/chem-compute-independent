@@ -1,0 +1,266 @@
+"""Portable concentration reports from fresh or previously captured interface observations."""
+
+from __future__ import annotations
+
+import csv
+import hashlib
+import io
+import json
+from collections.abc import Callable
+from pathlib import Path
+
+import numpy as np
+from chem_compute_core.scientific_plot import ScientificPlot
+from chem_compute_core.scientific_plot_render import render_plot
+
+from .aimd_sampling_export import _write_new_bundle
+from .bias_report import _style
+from .interface_profile_statistics import Record, capture_profile, summarize
+
+_LIMIT = 32 * 1024**2
+
+
+def saved_results(saved: list[Record], resolve: Callable[[str], Path]) -> list[Record]:
+    rows = []
+    for source in saved:
+        with resolve(source["path"]).open("rb") as stream:
+            data = stream.read(_LIMIT + 1)
+        if len(data) > _LIMIT:
+            raise ValueError("saved interface profile exceeds 32 MiB")
+        if hashlib.sha256(data).hexdigest() != source["sha256"]:
+            raise ValueError("saved profile SHA-256 mismatch")
+        raw = json.loads(data)
+        if not isinstance(raw, dict) or not isinstance(raw.get("result", raw), dict):
+            raise ValueError("expected saved md_analysis_interface result")
+        rows.append(raw.get("result", raw))
+    return rows
+
+
+def _snapshots(raw: Record, condition: int) -> tuple[list[tuple[str, bytes]], list[Record]]:
+    from ase import Atoms
+    from ase.io import write
+
+    files = []
+    index = []
+    for replica, run in enumerate(raw.get("replicas", [raw])):
+        if run.get("source_format") not in ("extxyz", "vasp-xdatcar") or not run.get("snapshots"):
+            raise ValueError("snapshot export needs full AIMD/MLMD extracts with embedded symbols")
+        stream = io.StringIO()
+        filename = f"snapshots-{condition}-{replica}.extxyz"
+        for local, frame in enumerate(run["snapshots"]):
+            names = frame["atom_names"]
+            digest = hashlib.sha256(" ".join(names).encode()).hexdigest()
+            if (
+                digest != run["ordered_symbols_sha256"]
+                or frame["atom_indices"] != list(range(len(names)))
+                or frame["nm_to_angstrom"] != 10
+                or frame.get("seed") != run.get("seed")
+            ):
+                raise ValueError("snapshot atom order, units or seed mismatch")
+            xyz = np.asarray(frame["xyz_nm"], dtype=float)
+            cell = np.asarray(frame["cell_nm"], dtype=float)
+            if (
+                xyz.shape != (len(names), 3)
+                or cell.shape != (3, 3)
+                or not np.isfinite(xyz).all()
+                or not np.isfinite(cell).all()
+                or np.linalg.det(cell) <= 0
+            ):
+                raise ValueError("invalid periodic snapshot")
+            info = dict(md_step=frame["step"], md_time_ps=frame["time_ps"])
+            if frame.get("seed") is not None:
+                info["seed"] = frame["seed"]
+            atoms = Atoms(names, positions=xyz * 10, cell=cell * 10, pbc=True, info=info)
+            write(stream, atoms, format="extxyz", write_results=False)
+            index.append(
+                dict(
+                    file=filename,
+                    file_frame=local,
+                    ordered_symbols_sha256=digest,
+                    **{
+                        k: frame[k]
+                        for k in (
+                            "seed",
+                            "source_path",
+                            "source_frame",
+                            "joined_frame",
+                            "frame",
+                            "step",
+                            "time_ps",
+                        )
+                    },
+                )
+            )
+        files.append((filename, stream.getvalue().encode()))
+    return files, index
+
+
+def _plot(rows: list[Record], key: str) -> ScientificPlot:
+    datasets = []
+    palette = ["#11658C", "#BB491C", "#2A804E", "#864895"]
+    for i, row in enumerate(rows):
+        edges = np.asarray(row["edges_nm"])
+        centers = (edges[:-1] + edges[1:]) / 2
+        data = row[key]
+        points = [
+            dict(x=x, y=y, error=error, point_id=f"condition-{i}-bin-{j}")
+            for j, (x, y, error) in enumerate(
+                zip(centers, data["mol_L"], data["sem_mol_L"], strict=True)
+            )
+        ]
+        datasets.append(
+            dict(
+                dataset_id=f"condition-{i}",
+                label=f"{row['label']} ({data['sem_kind']} SEM)",
+                x_unit="nm",
+                y_unit="mol/L",
+                points=points,
+                style=dict(color=palette[i], marker="circle", marker_size_pt=5, width_pt=1.6),
+                source=dict(
+                    engine="md_analysis_interface",
+                    source_sha256=row["profile_sha256"],
+                    source_ref={"file": row["profile_file"]},
+                    data_note="Layer means at bin centers. Missing errors are unavailable. Independence not verified.",
+                ),
+            )
+        )
+    return ScientificPlot.model_validate(
+        dict(
+            figure_id=f"density-{key}",
+            title=f"{key} atomic concentration ({rows[0]['weighting']})",
+            x_axis=dict(
+                label="Signed surface distance",
+                unit="nm",
+                bounds=[min(r["edges_nm"][0] for r in rows), max(r["edges_nm"][-1] for r in rows)],
+            ),
+            y_axis=dict(label="Atomic concentration", unit="mol/L"),
+            style=_style() | {"show_legend": True},
+            datasets=datasets,
+        )
+    )
+
+
+def _csv(rows: list[Record]) -> bytes:
+    stream = io.StringIO(newline="")
+    writer = csv.writer(stream)
+    writer.writerow(
+        [
+            "condition",
+            "marker",
+            "bin",
+            "left_nm",
+            "right_nm",
+            "mol_L",
+            "number_nm3",
+            "sem_mol_L",
+            "sem_kind",
+            "effective_sample_count",
+            "delta_mol_L",
+            "weighting",
+            "replicas",
+        ]
+    )
+    for row in rows:
+        for key in ("C", "N"):
+            data = row[key]
+            for j, y in enumerate(data["mol_L"]):
+                writer.writerow(
+                    [
+                        row["label"],
+                        key,
+                        j,
+                        *row["edges_nm"][j : j + 2],
+                        y,
+                        data["number_nm3"][j],
+                        data["sem_mol_L"][j],
+                        data["sem_kind"],
+                        data["effective_sample_count"][j],
+                        data["delta_mol_L"][j] if data.get("delta_mol_L") is not None else None,
+                        row["weighting"],
+                        row["replica_count"],
+                    ]
+                )
+    return stream.getvalue().encode()
+
+
+def compare_profiles(
+    raw: list[Record],
+    sources: list[Record],
+    destination: Path | None,
+    *,
+    selection: Record | None = None,
+    export_snapshots: bool = False,
+    profile_weighting: str = "frame",
+    profile_edges_nm: list[float] | None = None,
+    single_run_sem: str = "block",
+) -> Record:
+    labels = [s["label"].strip() for s in sources]
+    if len(set(labels)) != len(labels) or not all(labels):
+        raise ValueError("need distinct nonempty condition labels")
+    rows: list[Record] = []
+    files: list[tuple[str, bytes]] = []
+    for i, (result, label) in enumerate(zip(raw, labels, strict=True)):
+        try:
+            profile = capture_profile(result, selection)
+            row = summarize(profile, label, profile_weighting, profile_edges_nm, single_run_sem)
+            if export_snapshots:
+                snapshots, row["snapshot_index"] = _snapshots(result, i)
+                files.extend(snapshots)
+        except (KeyError, TypeError, IndexError, AttributeError) as exc:
+            raise ValueError(f"invalid saved profile or snapshot: {exc}") from exc
+        row["source"] = sources[i]
+        row["shared_geometry"] = []
+        for prior in rows:
+            fingerprints = {r.get("sampled_geometry_sha256") for r in prior["runs"]} - {None}
+            if any(r.get("sampled_geometry_sha256") in fingerprints for r in row["runs"]):
+                row["shared_geometry"].append(prior["label"])
+                prior["shared_geometry"].append(label)
+        if rows:
+            baseline = rows[0]
+            same_grid = baseline["edges_nm"] == row["edges_nm"]
+            same_range = all(baseline["edges_nm"][j] == row["edges_nm"][j] for j in (0, -1))
+            for key in ("C", "N"):
+                a, b = row[key], baseline[key]
+                a["delta_mol_L"] = (
+                    np.subtract(a["mol_L"], b["mol_L"]).tolist() if same_grid else None
+                )
+                a["delta_integrated_atoms_nm2"] = (
+                    a["integrated_atoms_nm2"] - b["integrated_atoms_nm2"] if same_range else None
+                )
+        if destination is not None:
+            data = json.dumps(profile, sort_keys=True, allow_nan=False).encode()
+            if len(data) > _LIMIT:
+                raise ValueError("reduced interface profile exceeds 32 MiB")
+            row.update(
+                profile_file=f"profile-{i}.json", profile_sha256=hashlib.sha256(data).hexdigest()
+            )
+            files.append((row["profile_file"], data))
+        rows.append(row)
+    summary: Record = dict(
+        schema_version="chem.compute.md.interface-report.v1",
+        conditions=rows,
+        reference_label=labels[0],
+        scientific_qualification_passed=False,
+        interpretation="Atomic mol/L along a cross b; integrated number per area over stated edges. "
+        "Differences relative to first condition only on matched bins or support. "
+        "Frame estimates use complete blocks. Elapsed means use left-held observations. "
+        "Multiple runs have equal weight; replica SEM assumes independence. "
+        "Within-run block SEM assumes independent blocks; autocorrelation SEM assumes stationarity. "
+        "Null errors are unavailable, not zero. Check shared geometry, selections, equilibrium and physical conditions separately.",
+    )
+    if destination is not None:
+        files.append(("density.csv", _csv(rows)))
+        for key in ("C", "N"):
+            plot = _plot(rows, key)
+            files.extend(
+                [
+                    (f"{key}.plot.json", plot.model_dump_json().encode()),
+                    (f"{key}.png", render_plot(plot, dpi=160)),
+                ]
+            )
+        summary["file_sha256"] = {}
+        path = Path(_write_new_bundle(destination, files, summary))
+        summary.update(
+            manifest_path=str(path), manifest_sha256=hashlib.sha256(path.read_bytes()).hexdigest()
+        )
+    return summary
