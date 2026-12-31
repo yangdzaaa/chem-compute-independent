@@ -204,6 +204,10 @@ def tools() -> list[ToolSpec]:
             description=(
                 "Read a SHA-256-bound MLP workflow receipt. Inspect the summary, model, checkpoint, "
                 "relabel manifest, paged frames or records, or a paged extxyz trajectory. "
+                "Use relaxation_seed to project a fitted or registered FIRE endpoint as POSCAR, "
+                "including both atom permutations, fixed indices and separate electronic state. "
+                "Optional seed_preview supplies task_family, periodic_boundary_flags and kpoints "
+                "for a read-only VASP input preview; no DFT result or submission. "
                 "Use dataset_labels or dataset_export to page selected splits, and dataset_diff "
                 "with a pinned compare_dataset for added, changed and withdrawn labels. "
                 "Export dataset_prediction_extxyz for label-free validation or test structures. "

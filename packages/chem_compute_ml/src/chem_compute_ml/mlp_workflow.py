@@ -83,6 +83,7 @@ from chem_compute_ml.mlp_registered import (
     run_registered_relaxation,
     run_registered_segment,
 )
+from chem_compute_ml.mlp_relaxation_seed import SeedPreview, relaxation_seed
 
 VERSION = "chem.compute.ml.mlp-workflow.v1"
 OPERATION_REVISION = 14
@@ -383,6 +384,7 @@ class InspectOperation(MlpInput):
         "manifest_frames",
         "scoring_forces",
         "trajectory_extxyz",
+        "relaxation_seed",
         "candidates_extxyz",
         "relabel_extxyz",
         "neb_path",
@@ -392,11 +394,14 @@ class InspectOperation(MlpInput):
     limit: Annotated[int, Field(strict=True, ge=1, le=128)] = 20
     dataset_split: Literal["train", "validation", "test"] | None = None
     compare_dataset: FileRef | None = None
+    seed_preview: SeedPreview | None = None
     predictions: ExtxyzPredictionFile | None = None
     baseline: ExtxyzPredictionFile | None = None
 
     @model_validator(mode="after")
     def _dataset_options(self):
+        if self.seed_preview is not None and self.section != "relaxation_seed":
+            raise ValueError("seed_preview requires relaxation_seed")
         if (self.compare_dataset is not None) != (self.section == "dataset_diff"):
             raise ValueError("compare_dataset is required only for dataset_diff")
         score = self.section in {"dataset_prediction_errors", "dataset_prediction_summary"}
@@ -1996,6 +2001,10 @@ def inspect_mlp_workflow(arguments, *, project: Path):
         section = request.section
         if section == "summary":
             value = _summary(result)
+        elif section == "relaxation_seed":
+            if envelope["operation"] != "relax":
+                raise MlpError("mlp_detail_unavailable", section)
+            value = relaxation_seed(result, request.seed_preview)
         elif section in {"trajectory_extxyz", "candidates_extxyz"}:
             if envelope["operation"] != "dynamics":
                 raise MlpError("mlp_detail_unavailable", section)

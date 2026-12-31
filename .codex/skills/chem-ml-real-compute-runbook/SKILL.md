@@ -744,6 +744,47 @@ Variable-cell relaxation is available only when the fitted artifact was trained 
 }
 ```
 
+A **preoptimization seed** can go straight from a fitted or registered FIRE
+receipt to the VASP input preview without copying coordinates or reading a
+POTCAR. For example, for a slab with physical periodicity along a and b:
+
+```json mcp=mlp_read_receipt case=relaxation-seed
+{
+  "project_root": "<project root>",
+  "request": {
+    "operation": "inspect",
+    "section": "relaxation_seed",
+    "receipt": {"path":"<relax receipt>", "sha256":"<receipt SHA-256>"},
+    "seed_preview": {
+      "task_family": "relax",
+      "periodic_boundary_flags": [true,true,false],
+      "kpoints": [2,2,1]
+    }
+  }
+}
+```
+
+Use `artifact_read_root` for external evidence. Omit `seed_preview` for just
+the seed. Check `relaxation_status`, `optimizer_converged`, `completed_steps`
+and the original forces. A partial endpoint is not a minimum. A stopped
+relaxation must be reviewed via `frames` instead. POSCAR groups atoms by
+element: use `atom_mapping.output_to_source` and `source_to_output` (zero-based)
+to remap atom settings and inspect `output_fixed_indices`, the endpoint cell
+and `potcar_order`. The ML model's periodic box does not determine the physical
+sampling axes. Choose axes and grid explicitly; nonperiodic axes require one
+point. The example is not a converged mesh.
+
+Pass `value.application_plan.preview_parameters` plus an unused `workdir`
+to `vasp_input_bundle_compile` when available. Keep `write=false`,
+`defer_potcar=true` and the structure pin. For a canonical package save
+`poscar_content` verbatim in a new project file, verify `structure_sha256`,
+then pass `canonical_parameters` plus `structure_path` and `task_family`
+to `structure_prepare_canonical_package`. POSCAR itself contains no electronic
+state; review charge, spin and per-atom magnetic assignments. Unknown state
+does not imply neutrality. Charged or nonsinglet states require a separate
+review; there are no automatic VASP parameters for them. Neither endpoint
+transfer nor an input preview establishes DFT convergence or submits a job.
+
 ```json mcp=mlp_read_receipt case=dataset_diff
 {
   "project_root": "<project root>",
