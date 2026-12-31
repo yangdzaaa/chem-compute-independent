@@ -263,7 +263,11 @@ class ProjectPlotService:
         dataset.sticks = _scaled_sticks(dataset.raw_sticks, processing.frequency_scale)
         dataset.stick_unit = "km/mol"
         dataset.processing = processing
-        dataset.y_unit = "relative" if processing.normalize else "(km/mol)/(cm⁻¹)"
+        # Molecular batches spell the same wavenumber density in ASCII.
+        # Keep that spelling so reprocessing one member does not change
+        # the shared axis while leaving every other series untouched.
+        density = "(km/mol)/(cm^-1)" if dataset.y_unit == "(km/mol)/(cm^-1)" else "(km/mol)/(cm⁻¹)"
+        dataset.y_unit = "relative" if processing.normalize else density
         output.y_axis.unit = dataset.y_unit
         return ScientificPlot.model_validate(output.model_dump())
 

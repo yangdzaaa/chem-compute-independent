@@ -1178,6 +1178,26 @@ def test_weighted_ir_plot_matches_thermal_table_and_export(analysis, vibrational
     exported = call(tool=tool, operation="export", path=args["plot_path"], output_stem="population", formats=["svg"])
     assert exported["figure_identity"] == checked["figure_identity"]
     _check_svg_curves(root / "population.svg", table)
+    # Change only the selected temperature from its unscaled physical sticks.
+    path = args["plot_path"]
+    current, untouched = plot["datasets"]
+    updated = call(tool=tool, operation="process", path=path, dataset_id=current["dataset_id"],
+                   processing=dict(fwhm_cm1=20, frequency_scale=.95, samples=121))
+    assert updated["status"] == "saved", updated
+    reloaded = call(tool=tool, operation="load", path=path)
+    altered, second = reloaded["document"]["datasets"]
+    assert second == untouched and altered["raw_sticks"] == current["raw_sticks"]
+    assert altered["y_unit"] == second["y_unit"] == "(km/mol)/(cm^-1)"
+    assert altered["processing"]["peak_shape"] == "lorentzian"
+    assert altered["sticks"][0]["x"] == 95 and len(altered["points"]) == 121
+    intensity = sum(s["intensity_km_mol"] for s in current["raw_sticks"])
+    for point in altered["points"]:
+        expected = intensity / (10 * math.pi) / (1 + ((point["x"] - 95) / 10) ** 2)
+        assert point["y"] == pytest.approx(expected)
+    invalid = call(tool=tool, operation="process", path=path, dataset_id=current["dataset_id"],
+                   processing=dict(normalize=True))
+    assert invalid["blockers"] == ["normalize_all_overlay_datasets_to_matching_units"]
+    assert call(tool=tool, operation="load", path=path)["sha256"] == reloaded["sha256"]
     # Stale populations cannot silently fall back to the unweighted input traces.
     bindings[1]["reaction_sha256"] = "0" * 64
     args["plot_path"] = "stale.plot.json"
