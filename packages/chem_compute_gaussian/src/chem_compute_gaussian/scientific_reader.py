@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import io
 import logging
+import posixpath
 import re
 from collections.abc import Iterable
 from pathlib import Path
@@ -27,7 +28,7 @@ from chem_compute_gaussian.toolkit import (
 if TYPE_CHECKING:
     from chem_compute_core.molecular_log_evidence import LogObservations
 
-VERSION = "gaussian.scientific-reader.v41"
+VERSION = "gaussian.scientific-reader.v42"
 
 _NORMAL_END = re.compile(r"(?im)^[ \t]*Normal termination of Gaussian\b[^\r\n]*")
 _LOG_LINE = re.compile(r"[^\r\n]*(?:\r\n|\n|\r)|[^\r\n]+\Z")
@@ -74,6 +75,28 @@ def _summary_thermochemistry(parsed: dict[str, Any]) -> dict[str, Any]:
 def _candidate_title(segment: str) -> str | None:
     tags = set(re.findall(r"(?m)^[ \t]*([a-f0-9]{64})[ \t\r]*$", segment))
     return tags.pop() if len(tags) == 1 else None
+
+
+def _internal_parent(
+    previous: str, segment: str, selected: int, tag: str | None,
+) -> dict[str, Any]:
+    """Use only after endpoint_record verified the generated frequency and parent geometry."""
+    from .irc import checkpoint_links
+
+    inherited = _candidate_title(previous)
+    if inherited and tag and inherited != tag:
+        raise ValueError("gaussian_internal_frequency_candidate_mismatch")
+    checkpoint = checkpoint_links(previous).get("checkpoint")
+    links = checkpoint_links(segment)
+    source = links.get("restart_file") or links.get("checkpoint")
+    if checkpoint and source and posixpath.normpath(checkpoint) != posixpath.normpath(source):
+        raise ValueError("checkpoint_geometry_source_mismatch")
+    return {
+        "segment": {"segment_index": selected - 1, "segment_sha256": hashlib.sha256(previous.encode()).hexdigest()},
+        "checkpoint_name_matched": bool(checkpoint and source),
+        "candidate_id": inherited,
+        **_thermal_spin(previous),
+    }
 
 
 def _accepted_energy(parsed: dict[str, Any], level: str) -> float:
@@ -359,8 +382,13 @@ def read_scientific(
             segment, irc_role, family_evidence=parsed["family_evidence"], previous=previous,
             thermal_metadata=parsed,
         )
+        tag = _candidate_title(segment)
+        if irc_role == "stationary" and record.get("internal_frequency") and previous:
+            parent = _internal_parent(previous, segment, selected, tag)
+            record["internal_optimization"] = parent
+            tag = tag or parent["candidate_id"]
         return {**record, "segment": source,
-                "echoed_candidate_id": _candidate_title(segment),
+                "echoed_candidate_id": tag,
                 **(_thermal_spin(segment) if irc_role in {"stationary", "optimization", "frequency"}
                    else _spin_values(parsed.get("spin_diagnostics") or {}))}
     if parser is Gaussian and parsed.get("results_after_termination"):

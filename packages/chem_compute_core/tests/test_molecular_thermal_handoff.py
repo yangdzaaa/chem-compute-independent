@@ -250,3 +250,45 @@ def test_thermal_evidence_belongs_to_selected_job(analysis, engine):
         if run["status"] != "complete":
             assert run["conformers"][0]["reason"]
             assert "delta_g_kj_mol" not in run["reactions"][0]
+
+
+def test_generated_frequency_reuses_only_verified_parent_through_stdio(analysis):
+    root, call = analysis
+    key = "a" * 64
+    (opt, freq, sp), _, end = _outputs("gaussian", key)
+    opt = "%chk=parent.chk\n" + opt.replace("SVP Opt", "SVP Opt Freq")
+    freq = freq.replace(
+        "#p HF/def2-SVP Freq",
+        " Link1:  Proceeding to internal job step number  2.\n"
+        " #P Geom=AllCheck Guess=TCheck SCRF=Check GenChk UHF/def2-SVP Freq",
+    ).replace(end, "Optimization completed.\nStationary point found.\n" + end)
+    freq = freq.replace(key, 'Structure from the checkpoint file: "parent.chk"')
+    cases = []
+    for case, parent, child in (
+        ("inherited", opt, freq),
+        ("spin", opt.replace("0.7500", "1.7500"), freq),
+        ("mismatch", opt, freq.replace("Charge =", "b" * 64 + "\nCharge =")),
+        ("checkpoint", opt, freq.replace("parent.chk", "other.chk")),
+        ("explicit", opt, freq.replace("Charge =", key + "\nCharge =")),
+    ):
+        params = _example("gaussian", "thermal_correction")["parameters"]
+        member = params["species"]["OH"]["conformers"][0]
+        del member["optimization"]
+        member.update(path=case + ".log", segment_index=1, candidate_id=key)
+        (root / member["path"]).write_text(parent + child)
+        (root / member["single_point"]["path"]).write_text(sp)
+        cases.append(dict(id=case, engine="gaussian", parameters=params))
+    panel = call(operation="reaction_free_energies", parameters=dict(cases=cases))
+    rows = [run["conformers"][0] for run in panel["runs"]]
+    assert [row.get("reason") for row in rows] == [
+        None, "spin_missing_or_outside_tolerance", "gaussian_internal_frequency_candidate_mismatch",
+        "checkpoint_geometry_source_mismatch", None,
+    ]
+    for row in (rows[0], rows[-1]):
+        assert row["g_hartree"] == pytest.approx(-75.19)
+        assert row["candidate_id"] == key
+        parent = row["optimization"]
+        assert parent["segment"]["segment_index"] == 0
+        assert parent["segment"]["segment_sha256"] == hashlib.sha256(opt.encode()).hexdigest()
+        assert parent["spin_check"]["observed"] == 0.75
+        assert parent["checkpoint_name_matched"] is True

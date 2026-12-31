@@ -814,6 +814,12 @@ def reaction_batch(engine, version, p, source, reader):
         record = {**deepcopy(cache[key]), "sha256": digest, "path": path, "reader": version}
         if role in ("stationary", "single_point"):
             _verify_thermal_source(spec, record, kind)
+        if role == "stationary" and (parent := record.pop("internal_optimization", None)):
+            record["optimization"] = {
+                "path": path, "sha256": digest, "reader": version, "route": record["route"],
+                "internal": True, "spin_check": check_spin({**parent, "state": record["state"]}, p.get("spin_tolerance")),
+                **{key: parent[key] for key in ("segment", "candidate_id", "checkpoint_name_matched")},
+            }
         if kind == "frequency":
             reference = spec["optimization"]
             optimized = read(reference, "optimization")
