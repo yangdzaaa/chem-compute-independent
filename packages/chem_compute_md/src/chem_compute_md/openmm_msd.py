@@ -17,7 +17,12 @@ class MolecularMSD(BaseModel):
     molecule_type: str = Field(min_length=1, description="Exact TOP moleculetype, not residue name")
     block_frames: int = Field(ge=2)
     msd_block_max_lag_frames: int = Field(ge=1, le=64)
-    fit_ps: list[float] | None = Field(default=None, min_length=2, max_length=2)
+    fit_ps: list[float] | None = Field(
+        default=None,
+        min_length=2,
+        max_length=2,
+        description="Descriptive mean-slope and log-log diagnostics only, not a diffusion coefficient",
+    )
 
     def prepare(
         self, prepared: tuple[Any, Any, str], topology: JsonDict, protocol: OpenMMProtocol
@@ -41,7 +46,7 @@ class MolecularMSD(BaseModel):
                 "require lag < block_frames <= production frames and at most 16384 "
                 "mass centers per block"
             )
-        direction = {}
+        comparison: JsonDict = dict(basis="nonaffine", component="total")
         if self.fit_ps is not None:
             if not 0 <= self.fit_ps[0] < self.fit_ps[1]:
                 raise ValueError("require increasing nonnegative fit_ps")
@@ -49,7 +54,7 @@ class MolecularMSD(BaseModel):
             steps = np.arange(1, lag + 1, dtype=np.int64) * protocol.output_stride
             times = analysis_times(steps, dict(dt_ps=protocol.dt_ps), relative=True)
             _fit_mask(times, dt, self.fit_ps, verified=True)
-            direction["fit_ps"] = self.fit_ps
+            comparison["fit_ps"] = self.fit_ps
 
         _, top, xml = prepared
         system = XmlSerializer.deserialize(xml)
@@ -104,7 +109,7 @@ class MolecularMSD(BaseModel):
             detail="msd",
             block_frames=self.block_frames,
             msd_block_max_lag_frames=lag,
-            msd_directional=direction,
+            msd_comparison=comparison,
             molecule_blocks=templates,
         )
 

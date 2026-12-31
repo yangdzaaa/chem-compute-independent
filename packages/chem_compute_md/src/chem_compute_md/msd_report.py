@@ -41,6 +41,10 @@ def msd_files(conditions: list[Record]) -> list[tuple[str, bytes]]:
             "mobile_selection",
             "mobile_atom_count",
             "mobile_molecule_count",
+            "refit_status",
+            "log_log_exponent",
+            "log_log_unavailable",
+            "log_log_point",
         ]
     )
     for i, condition in enumerate(conditions):
@@ -53,6 +57,9 @@ def msd_files(conditions: list[Record]) -> list[tuple[str, bytes]]:
             aggregate = curve is motion
             fit = motion if aggregate else curve.get("fit") or {}
             support = curve.get("fit_lag_ps") or []
+            review = (motion.get("mean_fit") if aggregate else fit) or {}
+            if "requested_fit_ps" not in review:
+                review = {}
             errors = curve.get("sem_nm2" if aggregate else "block_sem_nm2")
             points = []
             origins = curve.get("origin_pairs")
@@ -93,6 +100,12 @@ def msd_files(conditions: list[Record]) -> list[tuple[str, bytes]]:
                         curve.get("mobile_selection"),
                         atom_count or None,
                         molecule_count or None,
+                        review.get("reason", review.get("status")),
+                        review.get("log_log_exponent"),
+                        review.get("exponent_unavailable", review.get("reason")),
+                        t in review["positive_log_lag_ps"]
+                        if review.get("log_log_exponent") is not None
+                        else None,
                     ]
                 )
                 # Do not superimpose within- and between-replica errors.

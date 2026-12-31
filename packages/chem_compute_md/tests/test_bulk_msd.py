@@ -225,6 +225,7 @@ def test_bulk_tracer_stdio(tmp_path):
             _water(tmp_path, 0.25, args["replicas"][0]["paths"], center=True)
             molecular = args | dict(
                 molecules=[WATER],
+                msd_block_max_lag_frames=4,
                 msd_directional=dict(fit_ps=[0.25, 0.75]),
                 profile_report=dict(label="Water mass centers", destination="molecular"),
             )
@@ -232,31 +233,65 @@ def test_bulk_tracer_stdio(tmp_path):
             molecular_row = review["profile_report"]["conditions"][0]
             com = molecular_row["msd_comparison"]
             assert com["observable"] == "molecular_com_self_msd" and com["molecules"] == [WATER]
-            assert com["msd_nm2"] == pytest.approx(expected)
+            assert com["msd_nm2"] == pytest.approx([*expected, 4 * expected[0]])
             com_fit = await call(com["fit_handoff"]["arguments"], handoff["tool"])
             assert com_fit["msd_fit_diagnostics"]["candidate_diffusion_cm2_s"] == pytest.approx(
                 candidate
             )
             with (tmp_path / "molecular/msd.csv").open() as f:
                 table = list(csv.DictReader(f))
-            assert len(table) == 9
+            assert len(table) == 12
             assert {r["mobile_molecule_count"] for r in table} == {"1"}
             assert "molecular COMs" in (tmp_path / "molecular/msd-0.plot.json").read_text()
             await call(molecular | dict(msd_directional=args["msd_directional"]), error=True)
             for f in [*tmp_path.glob("*.trr"), tmp_path / "water.gro"]:
                 f.unlink()
-            replay = await call(
-                frozen
+            archive = frozen | dict(
+                saved_profiles=[
+                    dict(
+                        label="Water COM",
+                        path="molecular/profile-0.json",
+                        sha256=molecular_row["profile_sha256"],
+                    )
+                ],
+            )
+            selection = dict(basis="nonaffine", component="total", fit_ps=[0.47, 1.0])
+            later = await call(
+                archive
                 | dict(
-                    saved_profiles=[
-                        dict(
-                            label="Water COM",
-                            path="molecular/profile-0.json",
-                            sha256=molecular_row["profile_sha256"],
-                        )
-                    ]
+                    msd_comparison=selection, execute=True, profile_report=dict(destination="later")
                 )
             )
+            refit = later["profile_report"]["conditions"][0]["msd_comparison"]
+            assert refit["fit_lag_ps"] == [0.5, 0.75, 1.0]
+            assert refit["fit_status"] == "descriptive_slope_only"
+            assert refit["mean_fit"]["measured_window_ps"] == [0.5, 1.0]
+            assert refit["mean_fit"]["requested_fit_ps"] == [0.47, 1.0]
+            assert refit["mean_fit"]["log_log_exponent"] == pytest.approx(1)
+            assert refit["slope_nm2_ps"] == pytest.approx(expected[0] / 0.25)
+            assert refit["slope_replica_sem_nm2_ps"] == pytest.approx(
+                (0.25**2 - 0.125**2) / 2 / 0.25
+            )
+            assert refit["candidate_diffusion_cm2_s"] is None
+            for member in refit["replicas"]:
+                assert member["original_fit_lag_ps"] == [0.25, 0.5, 0.75]
+                assert "slope_ci95_nm2_ps" not in member["fit"]
+            chart = json.loads((tmp_path / "later/msd-0.plot.json").read_text())
+            assert [g["value"] for g in chart["guides"]] == [0.5, 1.0]
+            with (tmp_path / "later/msd.csv").open() as stream:
+                rows = list(csv.DictReader(stream))
+            assert [r["log_log_point"] for r in rows[-4:]] == ["False", "True", "True", "True"]
+            assert float(rows[-1]["log_log_exponent"]) == pytest.approx(1)
+            short = await call(archive | dict(msd_comparison=selection | dict(fit_ps=[0.75, 1.0])))
+            check = short["profile_report"]["conditions"][0]["msd_comparison"]
+            assert check["fit_status"] == "fewer_than_three_measured_lags"
+            assert check["mean_fit"]["measured_lag_ps"] == [0.75, 1.0]
+            assert "slope_nm2_ps" not in check
+            flat = await call(archive | dict(msd_comparison=selection | dict(component="normal")))
+            info = flat["profile_report"]["conditions"][0]["msd_comparison"]["mean_fit"]
+            assert info["exponent_unavailable"] == "fewer_than_three_positive_msd_points"
+            assert info["log_log_exponent"] is None
+            replay = await call(archive)
             assert replay["profile_report"]["conditions"][0]["msd_comparison"] == com
             saved = await call(frozen)
             assert saved["profile_report"]["conditions"][0]["msd_comparison"] == motion

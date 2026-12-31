@@ -149,6 +149,9 @@ def test_openmm_msd_stdio(tmp_path, monkeypatch):
                 estimates.append(reference)
             motion = result["msd_comparison"]
             assert motion["observable"] == "molecular_com_self_msd"
+            assert motion["fit_status"] == "descriptive_slope_only"
+            assert motion["candidate_diffusion_cm2_s"] is None and "fit_handoff" not in motion
+            assert "fit" not in block["directional"]["nonaffine"]["total"]
             assert motion["fit_lag_ps"] == pytest.approx([0.002, 0.004, 0.006])
             np.testing.assert_allclose(motion["msd_nm2"], np.mean(estimates, axis=0), atol=1e-14)
             np.testing.assert_allclose(
@@ -179,6 +182,38 @@ def test_openmm_msd_stdio(tmp_path, monkeypatch):
                 ("6", "2")
             }
             assert "2 molecular COMs" in (tmp_path / "review/msd-0.plot.json").read_text()
+
+            diagnosis = await session.call_tool(
+                "chem_compute_call_tool",
+                dict(
+                    server="md-analysis",
+                    tool="md_analysis_interface",
+                    arguments=dict(
+                        project_root=str(tmp_path),
+                        saved_profiles=[
+                            dict(
+                                label="Water",
+                                path="review/profile-0.json",
+                                sha256=condition["profile_sha256"],
+                            )
+                        ],
+                        msd_comparison=dict(
+                            basis="nonaffine", component="total", fit_ps=[0, 0.006]
+                        ),
+                    ),
+                ),
+            )
+            refit = diagnosis.structuredContent["result"]["profile_report"]["conditions"][0][
+                "msd_comparison"
+            ]
+            # The very short run is a ballistic control, not a D measurement.
+            expected = np.polyfit(
+                np.log([0.002, 0.004, 0.006]), np.log(np.mean(estimates, axis=0)), 1
+            )[0]
+            assert expected > 1.8
+            assert motion["mean_fit"]["log_log_exponent"] == pytest.approx(expected)
+            assert refit["mean_fit"]["log_log_exponent"] == pytest.approx(expected)
+            assert refit["candidate_diffusion_cm2_s"] is None and "fit_handoff" not in refit
 
     asyncio.run(invoke())
 

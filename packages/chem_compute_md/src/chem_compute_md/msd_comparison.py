@@ -69,6 +69,57 @@ def _curve(run: Record, basis: str, component: str) -> Record:
     )
 
 
+def _mean_fit(curve: Record, dimensions: int, fit_ps: list[float]) -> Record:
+    """Reuse the measured-lag estimator, without treating lags as independent repeats."""
+    from .msd_fit import MsdFitParameters, fit_msd, inclusive_lag_bounds
+
+    times, values = curve["lag_ps"], curve["msd_nm2"]
+    low, high = inclusive_lag_bounds(*fit_ps)
+    points = [(t, y) for t, y in zip(times, values, strict=True) if low <= t <= high]
+    lags = [t for t, _ in points]
+    positive = [t for t, y in points if y > 0]
+    info: Record = dict(
+        requested_fit_ps=fit_ps,
+        measured_lag_ps=lags,
+        measured_window_ps=[lags[0], lags[-1]] if lags else None,
+        positive_log_lag_ps=positive,
+        log_log_exponent=None,
+        status="unavailable",
+    )
+    if fit_ps[1] > inclusive_lag_bounds(0, times[-1])[1]:
+        return dict(info, reason="fit_window_exceeds_measured_lags")
+    if len(points) < 3:
+        return dict(info, reason="fewer_than_three_measured_lags")
+    diagnostic = fit_msd(
+        times,
+        values,
+        MsdFitParameters(
+            dimensions=dimensions,
+            time_unit="ps",
+            msd_unit="nm^2",
+            fit_start=lags[0],
+            fit_end=lags[-1],
+        ),
+    )
+    if "slope" not in diagnostic:
+        return dict(info, reason=diagnostic["reason"])
+    info.update(
+        status="descriptive_slope_only",
+        slope_nm2_ps=diagnostic["slope"],
+        intercept_nm2=diagnostic.get("intercept"),
+        residual_rmse_nm2=diagnostic.get("residual_rmse"),
+        r_squared=diagnostic.get("r_squared"),
+        log_log_exponent=diagnostic.get("log_log_exponent"),
+    )
+    if info["log_log_exponent"] is None:
+        info["exponent_unavailable"] = diagnostic.get("reason") or (
+            "fewer_than_three_positive_msd_points"
+            if len(positive) < 3
+            else "insufficient_log_lag_precision"
+        )
+    return info
+
+
 def compare_msd(
     runs: list[Record],
     *,
@@ -77,6 +128,7 @@ def compare_msd(
     marker: str | None = None,
     layer_nm: list[float] | None = None,
     cohort: str | None = None,
+    fit_ps: list[float] | None = None,
 ) -> Record:
     """Estimate between-replica errors only for like-for-like curves and fits."""
     region: Record = {}
@@ -116,11 +168,28 @@ def compare_msd(
         "No diffusion or equilibrium qualification.",
         diffusion_status="unassessed",
     )
+    if fit_ps is not None:
+        if (
+            region
+            or len(fit_ps) != 2
+            or not np.isfinite(fit_ps).all()
+            or not 0 <= fit_ps[0] < fit_ps[1]
+        ):
+            raise ValueError("fit_ps requires directional MSD and two increasing nonnegative lags")
+        result["requested_fit_ps"] = fit_ps
+        result["scope"] += (
+            " Refit of directional mean MSD only. A log-log exponent near 2 suggests "
+            "ballistic motion; a value near 1 alone does not establish diffusion. No automatic "
+            "coefficient, window selection, or block slope errors reconstructed from lag SEM."
+        )
+        for member in members:
+            member["original_fit_lag_ps"] = member["fit_lag_ps"]
+            info = _mean_fit(member, dimensions, fit_ps)
+            member["fit"] = info
+            member["fit_lag_ps"] = info["measured_lag_ps"] if "slope_nm2_ps" in info else None
     first = members[0]
     if not region:
-        if any(
-            m[k] != first[k] for m in members for k in ("molecules", "molecule_blocks")
-        ):
+        if any(m[k] != first[k] for m in members for k in ("molecules", "molecule_blocks")):
             return dict(result, status="different_molecular_selection")
         if any(
             m["mobile_atom_indices"] != first["mobile_atom_indices"]
@@ -165,6 +234,13 @@ def compare_msd(
             sem_kind="unavailable" if region else "block",
         )
     result.update(lag_ps=first["lag_ps"], status="common_grid")
+    if fit_ps is not None:
+        summary = _mean_fit(result, dimensions, fit_ps) if len(members) > 1 else first["fit"]
+        result["mean_fit"] = summary
+        if "slope_nm2_ps" not in summary:
+            return dict(result, fit_status=summary["reason"])
+        if any(m["fit_lag_ps"] is None for m in members):
+            return dict(result, fit_status="missing_replica_fit")
     support = first["fit_lag_ps"]
     if any(m["fit_lag_ps"] != support for m in members):
         return dict(result, fit_status="different_lag_support")
@@ -183,6 +259,8 @@ def compare_msd(
         candidate_diffusion_cm2_s=slope * factor if slope > 0 else None,
         fit_status="descriptive" if slope > 0 else "nonpositive_slope",
     )
+    if fit_ps is not None:
+        return dict(result, fit_status="descriptive_slope_only", candidate_diffusion_cm2_s=None)
     if region and any(v < 0 for v in slopes):
         return dict(result, fit_status="negative_member_slope", candidate_diffusion_cm2_s=None)
     if slope > 0:

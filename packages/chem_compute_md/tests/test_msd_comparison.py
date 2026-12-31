@@ -144,12 +144,22 @@ def test_keep_nonpositive_slopes_and_native_support(tmp_path):
         )["replicas"]
 
     _walk(tmp_path / "walk-b.trr", 0.125, periodic=True)
-    result = compare_msd(runs(), **selection)
+    native = runs()
+    result = compare_msd(native, **selection)
+    inspected = compare_msd(native, **selection, fit_ps=[0, 0.75])
+    assert inspected["nonpositive_slope_seeds"] == [19]
+    assert inspected["slope_nm2_ps"] == pytest.approx(result["slope_nm2_ps"])
+    assert inspected["replicas"][1]["fit"]["exponent_unavailable"] == "negative_msd_slope"
     assert result["nonpositive_slope_seeds"] == [19]
     assert result["slope_nm2_ps"] == pytest.approx((0.0625 - 0.75 * 0.125**2 / 0.5) / 2)
     options["msd_directional"] = {"drift_atoms": [0]}
     _walk(tmp_path / "walk-b.trr", 0.25, spacing=0.5)
-    mismatch = compare_msd(runs(), **selection)
+    native = runs()
+    mismatch = compare_msd(native, **selection)
+    inspected = compare_msd(native, **selection, fit_ps=[0, 1.5])
+    assert inspected["status"] == "different_lag_grid" and "mean_fit" not in inspected
+    assert inspected["replicas"][0]["fit"]["reason"] == "fit_window_exceeds_measured_lags"
+    assert inspected["replicas"][1]["fit_lag_ps"] == [0.5, 1.0, 1.5]
     assert mismatch["status"] == "different_lag_grid"
     assert "msd_nm2" not in mismatch and "fit_handoff" not in mismatch
     assert [r["lag_ps"][0] for r in mismatch["replicas"]] == [0.25, 0.5]

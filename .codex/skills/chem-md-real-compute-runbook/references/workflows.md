@@ -246,6 +246,8 @@ OpenMM 8.6 的 [DCDReporter](https://github.com/openmm/openmm/blob/master/wrappe
 
 示例每 0.125 ps 存帧，原始保存间隔先处理跨胞，隔帧取原点与终点。小盒和短拟合窗只做工程对照。默认 `msd_comparison` 为 nonaffine、total（三维）；需要 lab 或平行/法向时显式指定，平行/法向只相对起点晶胞 a×b。只读分析去掉 project_root、profile_report、execute，直接读取 msd_comparison；写报告时读取 profile_report.conditions 中的同名字段，保留独立 MSD 图表，无浓度输出。可用 saved_profiles 从带哈希的 profile-0.json 切换分量，不可事后改选原子。采样时钟、续段重叠、流式回执及拟合交接沿用下文规则。
 
+**不重读轨迹检查滞后窗。** 给 `saved_profiles` 请求加 `"msd_comparison":{"basis":"nonaffine","component":"total","fit_ps":[0.5,1.0]}`，前提是已存至 1 ps。只对方向 MSD 均值做描述性拟合；查看各副本 `fit` 和同网格 `mean_fit` 的实际 `measured_lag_ps`、`measured_window_ps`、`positive_log_lag_ps` 与 `log_log_exponent`。指数近 2 提示弹道运动，近 1 也不能单独证明扩散。点不足或原最大滞后不足时看 `reason`，正值不足时看 `exponent_unavailable`。不同网格不合并。图中竖线标示实际参与拟合的共同端点。此处不自动挑窗、不直接报扩散系数；斜率误差只来自副本间差异。若需新窗口的块斜率误差，必须从原轨迹用 `msd_directional.fit_ps` 再分析，不能用各滞后点 SEM 代替。
+
 等间隔密度轨迹可用 `msd_block_max_lag_frames=1` 生成 `block_msd`。省略不均匀时间网格参数，声明 `block_frames` 大于所需滞后。每块内的时间原点单独统计，跨段保留尚未凑满的块。实验室 MSD 含变盒仿射运动，去仿射 MSD 累积到达晶胞中的最短镜像位移。查看 `image_sampling` 的近半盒跳跃和 `adjacent_block_dependence` 的相邻块相关。后者少于八对或序列恒定时留空，误差仍依赖块独立假设。扩散状态为未评估。启用 `rdf_edges_nm` 或 `orientation` 后，用 `observable_segment_page={"offset":0,"limit":1}` 从相邻检查点回查该段 RDF、累计配位或取向均值。RDF 使用逐帧逆体积，取向以该层命中次数归一。
 
 `stride>1` 时，分块 MSD 先按丢弃时间后的每个原始保存间隔恢复跨胞运动，再按 stride 选取时间原点和终点。核对 `block_msd.image_sampling.before_stride` 与请求步距；此时跳跃诊断包括未凑满块和跨块的保存间隔。旧版按降采样后的端点判断镜像，续读会以 `recovery.reason="msd_images_before_stride"` 从源轨迹重建。例：2 nm 盒中每帧前进 0.625 nm，stride=3 后首个滞后的位移是 1.875 nm，而不是对端点重新取像的 −0.125 nm。原始保存间隔内的多次跨胞仍不能恢复；这个匀速对照只用于核对周期处理，非扩散样本。
@@ -873,7 +875,7 @@ OpenMM 本地双种子调用共用解析后的输入，每个种子独立构造�
 
 #### OpenMM 多副本直接计算溶剂质心 MSD
 
-对已完成的无偏 GRO/TOP 运行，保留原 `md_engine_openmm_run` 的输入、协议和种子，在请求中加入 `"msd_handoff":{"molecule_type":"SOL","block_frames":4,"msd_block_max_lag_frames":3,"fit_ps":[0.002,0.006]}`，名称必须是 TOP 中真实的 `[ moleculetype ]`，不是 GRO 残基名。这里假设每 0.002 ps 存帧，极短窗只用于检查交接，省略 `fit_ps` 即不拟合。每块的分子数乘帧数不超过 16384。仅支持正质量、由实际键或约束连通的完整分子。
+对已完成的无偏 GRO/TOP 运行，保留原 `md_engine_openmm_run` 的输入、协议和种子，在请求中加入 `"msd_handoff":{"molecule_type":"SOL","block_frames":4,"msd_block_max_lag_frames":3,"fit_ps":[0.002,0.006]}`，名称必须是 TOP 中真实的 `[ moleculetype ]`，不是 GRO 残基名。这里假设每 0.002 ps 存帧，极短窗只用于检查交接。这里的 `fit_ps` 仅请求均值斜率和对数指数诊断，不直接给出扩散系数；省略即不拟合。每块的分子数乘帧数不超过 16384。仅支持正质量、由实际键或约束连通的完整分子。
 
 1. `execute=false` 检查 `msd_plan.molecule_blocks`：全局起始索引、重复数、分子内零基键和实际粒子质量（Da）。不要按元素名猜质量。
 2. 已有完整输出时改为 `execute=true, max_segments=0`，禁用末帧导出且不传 `advance_seeds`。核验并读取检查点，不重新最小化、积分或追加段。新运行也可一开始就传 `msd_handoff`，全部副本齐备后才返回 `analysis_inputs`。
