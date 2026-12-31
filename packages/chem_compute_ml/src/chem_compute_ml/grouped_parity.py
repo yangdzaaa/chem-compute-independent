@@ -232,6 +232,11 @@ def _points(
                     for j in outside if j in selected_columns
                 ],
             ))
+            if evidence := sample.label_evidence:
+                points[-1].update(
+                    observation_id=evidence.observation_id, label_artifact_sha256=evidence.artifact_sha256,
+                    label_kind=evidence.kind, label_source_verified=False,
+                )
             if linear is not None:
                 value = float(x[i, axis])
                 estimate = line["at_train_min"] + line["slope"] * (value - line["train_min"])
@@ -249,7 +254,7 @@ def _points(
     return batch.target.model_dump(), points, linear
 
 
-def _parent_errors(points: list[JsonDict], table_sha: str | None, records: list[int] | None) -> JsonDict:
+def _parent_errors(points: list[JsonDict], table_sha: str | None, audit: JsonDict) -> JsonDict:
     """Summarize dependent subgroups, without changing connected-group scores."""
     import numpy as np
 
@@ -259,7 +264,17 @@ def _parent_errors(points: list[JsonDict], table_sha: str | None, records: list[
             # One parsed record for each sample, in the exact original request
             # order. CSV record numbers include the header, not physical lines.
             offset = row["request_index"]
-            row.update(csv_record_number=records[offset] if records else offset + 2, csv_sha256=table_sha)
+            records = audit.get("labelled_record_numbers")
+            number = records[offset] if records else offset + 2
+            row.update(csv_record_number=number, csv_sha256=table_sha)
+            # Only after check_training_table matched the entire join. The
+            # mapping follows primary records, including unlabelled candidates.
+            if sources := audit.get("descriptor_tables"):
+                row["descriptor_records"] = [
+                    dict(table_1based=n, file_sha256=src["file_sha256"],
+                         csv_record_number=src["record_numbers_in_primary_order"][number - 2])
+                    for n, src in enumerate(sources, 1)
+                ]
         parents[row["parent_id"]].append(row)
 
     def order(row: JsonDict) -> tuple[float, int]:
@@ -456,8 +471,7 @@ def grouped_parity(
         scope="Relative to each fit. Parent IDs, element occurrence and marginal ranges are distinct "
               "checks, not joint support. Groups can span strata; weights normalize within each stratum.",
     )
-    records = receipt.get("table_audit", {}).get("labelled_record_numbers") if table_sha else None
-    parents = _parent_errors(points, table_sha, records)
+    parents = _parent_errors(points, table_sha, receipt.get("table_audit", {}))
     report = dict(
         transfer=transfer,
         parent_diagnostics=parents, csv_checked=bool(table_sha),
@@ -620,6 +634,31 @@ def _bounds(row: JsonDict, prefix: str, unit: str) -> str:
     )
 
 
+def _point_origin(row: JsonDict, unit: str) -> str:
+    origin = (
+        f' · reference: {row["label"]:.12g} {unit} · parent: {escape(row["parent_id"])}'
+        f' · request index: {row["request_index"]} · parent overlap: {row["parent_in_training"]}'
+        f' · element: {row["training_element_status"]}'
+    )
+    if row.get("task_id"):
+        origin += f' · task: {escape(row["task_id"])}'
+    if row.get("observation_id"):
+        origin += f' · declared observation: {escape(row["observation_id"])} ({row["label_artifact_sha256"][:12]})'
+    if "csv_record_number" in row:
+        origin += f' · CSV record: {row["csv_record_number"]}'
+    for src in row.get("descriptor_records", []):
+        origin += f' · descriptor {src["table_1based"]} record: {src["csv_record_number"]} ({src["file_sha256"][:12]})'
+    return origin
+
+
+def _outside(row: JsonDict, prefix: str = "") -> str:
+    return "".join(
+        f' · {escape(item["name"])}: {item["value"]:.8g} {escape(item["unit"])}'
+        f' outside [{item["train_min"]:.8g}, {item["train_max"]:.8g}]'
+        for item in row[prefix + "outside_selected_features"]
+    )
+
+
 def _svg(points: list[JsonDict], report: JsonDict, error_plot: bool) -> str:
     """Square shared axes, all observed points, no smoothing or data-dependent clipping."""
     target = report["target"]
@@ -720,10 +759,7 @@ def _svg(points: list[JsonDict], report: JsonDict, error_plot: bool) -> str:
     for row in points:
         x = 140 + 500 * ((row[axes[0]] - lo) / span)
         y = 640 - 500 * ((row[axes[1]] - lo) / span)
-        origin = f'parent: {escape(row["parent_id"])} · request index: {row["request_index"]}'
-        origin += f' · parent overlap: {row["parent_in_training"]} · element: {row["training_element_status"]}'
-        if "csv_record_number" in row:
-            origin += f' · CSV record: {row["csv_record_number"]}'
+        origin = _point_origin(row, unit)
         bounds = _bounds(row, "", unit)
         other_bounds = _bounds(row, "comparison_", unit)
         if error_plot:
@@ -731,7 +767,8 @@ def _svg(points: list[JsonDict], report: JsonDict, error_plot: bool) -> str:
                 bounds += " · B" + other_bounds
             origin += f' · paired absolute error: {row[axes[1]]:.12g}'
             if comparison:
-                origin += f' · B index: {row["comparison_request_index"]}'
+                origin += f' · B index: {row["comparison_request_index"]} · B outside: {bool(row["comparison_outside_selected_features"])}'
+                origin += _outside(row, "comparison_")
         elif linear or comparison:
             prefix = "linear" if linear else "comparison"
             other = 640 - 500 * ((row[prefix + "_prediction"] - lo) / span)
@@ -747,7 +784,7 @@ def _svg(points: list[JsonDict], report: JsonDict, error_plot: bool) -> str:
             svg.append(
                 f'<path transform="translate({x:.3f} {other:.3f})" d="M0 -6L6 0L0 6L-6 0Z" '
                 f'fill="{fill}" stroke="#6b399e"><title>{escape(row["sample_id"])} · '
-                f'{details}{other_bounds} · {origin}</title></path>'
+                f'{details}{other_bounds}{_outside(row, "comparison_") if comparison else ""}{origin}</title></path>'
             )
         symbol = (
             '<path d="M0 -5L5 4H-5Z" fill="#b54413"/>' if row["outside_selected_features"] else
@@ -757,7 +794,7 @@ def _svg(points: list[JsonDict], report: JsonDict, error_plot: bool) -> str:
             f'<g transform="translate({x:.3f} {y:.3f})" opacity="0.75">'
             f'<title>{escape(row["sample_id"])} · prediction: {row["prediction"]:.12g} · '
             f'prediction - label: {row["prediction_minus_label"]:.6g} · absolute error: '
-            f'{row["absolute_error"]:.12g}{bounds} · {origin}</title>'
+            f'{row["absolute_error"]:.12g}{bounds}{_outside(row)}{origin}</title>'
             f'{symbol}</g>'
         )
     return "".join(svg) + "</svg>"

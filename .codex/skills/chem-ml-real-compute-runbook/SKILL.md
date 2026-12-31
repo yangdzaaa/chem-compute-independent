@@ -1277,6 +1277,14 @@ A gain over the training median in these folds alone does not justify screening.
   in the parity request. Only after verifying the original table and matching
   every parsed row to the receipt will the report include `csv_record_number`
   (header = 1; first observation = 2; counts logical records, not physical lines).
+  For a join also supply the original `descriptor_tables` in `source_table`.
+  For each checked primary point, `descriptor_records` links its source files
+  by full digest, one-based table position and logical record (including header).
+  SVG tooltips show short digest prefixes and the reference value, with selected
+  feature values and fold-training limits for out-of-range inputs. Match the
+  CSV by `points_sha256` and sample ID; do not identify a file by prefix alone.
+  Where label evidence was declared, use `observation_id` and
+  `label_artifact_sha256`, not the descriptor digest, to trace the observation.
   This does not verify upstream calculations.
 - To compare a **prespecified** physical baseline, add `"linear_feature": "width"`
   to the parity request for the CSV example above. Choose the descriptor before

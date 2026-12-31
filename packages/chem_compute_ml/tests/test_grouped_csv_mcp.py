@@ -453,14 +453,14 @@ def test_join_project_descriptors_by_sample_not_file_order(tmp_path: Path) -> No
         for key, src in (("gap_v", "VASP:fermi"), ("gap_cp", "CP2K:vacuum"))
     ]
     for i, row in enumerate(data):
-        row.update(sample_id=f"{i:03d}", element="Zn", species="O")
+        row.update(sample_id=f"{i:03d}", element="Zn", species="O", blockers="[\n]")
         row["split"] = "test" if i >= 28 else "calibration" if i >= 16 else "train"
         for field in ("width", "strain", "width_unit", "strain_unit"):
             del row[field]
     _write(query, data)
 
     def descriptors(ids: list[str], unit: str, scale: float) -> list[JsonDict]:
-        return [dict(sample_id=k, gap=float(k)*scale, gap_unit=unit, task_id=f"t-{k}") for k in ids]
+        return [dict(sample_id=k, gap=float(k)*scale, gap_unit=unit, task_id=f"t-{k}", blockers="[\n]") for k in ids]
 
     ids = [row["sample_id"] for row in data]
     _write(dict(rows=tables[0]), descriptors(ids, "eV", .25))
@@ -481,10 +481,33 @@ def test_join_project_descriptors_by_sample_not_file_order(tmp_path: Path) -> No
         assert fit["table_audit"]["descriptor_tables"][1]["record_numbers_in_primary_order"] == list(range(33, 1, -1))
         saved = _save(tmp_path / "model.json", result)
         table = {k: v for k, v in query["rows"].items() if k != "other_targets"}
-        parity = ml(dict(operation="grouped_parity_v1", scope="independent_test", export_format="csv",
-                         source_table=table, **saved))
-        assert parity["receipt"]["csv_checked"]
-        assert [r["sample_id"] for r in csv.DictReader(io.StringIO(parity["receipt"]["export"]["content"]))] == ids[28:]
+        check = dict(operation="grouped_parity_v1", scope="independent_test", source_table=table, **saved)
+        parity = ml(dict(check, export_format="csv"))["receipt"]
+        assert parity["csv_checked"]
+        csv_rows = list(csv.DictReader(io.StringIO(parity["export"]["content"])))
+        assert [r["sample_id"] for r in csv_rows] == ids[28:]
+        worst = parity["parent_diagnostics"]["worst_sample"]
+        assert worst["sample_id"] == "031" and worst["csv_record_number"] == 33
+        # Each blockers cell spans physical lines. All locators count
+        # logical CSV records including the header, not lines.
+        for record in csv_rows:
+            for ref in json.loads(record["descriptor_records"]):
+                source = tables[ref["table_1based"] - 1]
+                assert ref["file_sha256"] == source["expected_file_sha256"]
+                with Path(source["csv_path"]).open(newline="") as stream:
+                    actual = list(csv.DictReader(stream))[ref["csv_record_number"] - 2]
+                assert actual["sample_id"] == record["sample_id"]
+        assert worst["descriptor_records"] == json.loads(csv_rows[-1]["descriptor_records"])
+        svg = ml(dict(check, plot="absolute_error", export_format="svg", review=dict(limit=1)))["receipt"]
+        assert svg["review"]["rows"][0]["descriptor_records"] == worst["descriptor_records"]
+        assert svg["points_sha256"] == parity["points_sha256"]
+        image = svg["export"]["content"]
+        assert str(tmp_path) not in image + parity["export"]["content"]
+        title = image.split("031 · prediction: ")[1].split("</title>")[0]
+        assert "reference: 9.55 eV" in title and "gap_cp: 0.31 Ha outside [0, 0.15]" in title
+        assert "descriptor 1 record: 33" in title and "descriptor 2 record: 2" in title
+        unchecked = ml({k: v for k, v in check.items() if k != "source_table"})
+        assert "descriptor_records" not in unchecked["receipt"]["parent_diagnostics"]["worst_sample"]
         pool = dict(csv_path=str(tmp_path / "pool.csv"), target=query["target"], descriptor_tables=[
             dict(src, csv_path=str(tmp_path / f"new{i}.csv")) for i, src in enumerate(tables)
         ])

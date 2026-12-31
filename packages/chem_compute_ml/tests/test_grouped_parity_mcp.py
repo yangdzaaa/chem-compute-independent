@@ -40,6 +40,9 @@ def _check_svg(report: JsonDict) -> None:
 def test_project_parity_from_pinned_mcp_receipt(tmp_path: Path) -> None:
     batch = _transfer()
     sample = "=test<script>x</script>"
+    for i, item in enumerate(batch["rows"]):
+        item["label_evidence"] = dict(kind="dft", method="synthetic", unit="eV",
+                                      artifact_sha256=digest(["result", i]), observation_id=f"obs-{i}")
     batch["rows"][-1].update(sample_id=sample, values=[3., -6., 400., 1.], label=-9.)
     weights = {sample: 4.}
     query = skill_example(
@@ -74,6 +77,9 @@ def test_project_parity_from_pinned_mcp_receipt(tmp_path: Path) -> None:
         rows = list(csv.DictReader(io.StringIO(data["export"]["content"])))
         assert len(rows) == 24 and all(r["fold"] == "test" for r in rows)
         assert rows[-1]["sample_id"] == "'" + sample
+        assert rows[-1]["label_artifact_sha256"] == digest(["result", len(batch["rows"]) - 1])
+        assert rows[-1]["label_source_verified"] == "False"
+        assert "declared observation: " + rows[-1]["observation_id"] in report["export"]["content"]
         violation, = json.loads(rows[-1]["outside_selected_features"])
         expected = [r["values"][0] for r in batch["rows"] if r["split"] == "train"]
         assert violation == dict(
