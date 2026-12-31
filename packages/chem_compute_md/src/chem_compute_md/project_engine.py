@@ -91,6 +91,16 @@ class MdProjectEngine(NativeProjectEngine):
                 "analysis_inputs": workflow["interface_inputs"],
                 **(
                     {
+                        "thermo_plans": [
+                            dict(seed=row["seed"], **row["thermo_plan"])
+                            for row in workflow["replicas"]
+                        ]
+                    }
+                    if pipeline.get("collect_thermo")
+                    else {}
+                ),
+                **(
+                    {
                         "current_plans": [
                             dict(seed=row["seed"], **row["current_plan"])
                             for row in workflow["replicas"]

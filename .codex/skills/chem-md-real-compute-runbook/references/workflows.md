@@ -820,6 +820,10 @@ shear_xvg 可给 expected_sha256。省略 window_ps 使用全部；显式区间�
 
 `dt` 是积分步长，real 用 fs、metal 用 ps；速度分别从 Å/fs 或 Å/ps 转成 nm/ps，汇总为 e nm/ps 的总电流。分析前按 ID 排序，核对每帧的电荷和类型，同一步的续段边界需逐原子速度完全一致、位置相同或仅差晶格平移（`periodic_restart`）才去重。接受标准文本 dump 的正交或受限三斜周期盒，最多 32 段、累计五百万个原子记录和 25 万个去重时间点。检查 `current_source` 中的文件哈希、时窗、盒体积及单位，`by_atom_type` 是按 2–32 种原子类型（不是分子或示踪粒子）拆分，最多一百万条类型–时间组合；交叉项包含两个方向。也可删掉 `execute` 和 `gk_report`，选择 `method="einstein_helfand"` 并指定拟合上下界。合成短序列仅示范读取和换算，不能证明平台或收敛。
 
+**逐种子保留 GROMACS 生产热力学数据。** 从预检到提交、续算和回收，在相同的 `gromacs_pipeline` 或 `pipeline` 中保留 `"collect_thermo":["Temperature","Pressure","Density"]`（也可选 `Volume`，默认不导出）。按生产段实际 `nstenergy` 选择采样间隔，工具不改 MDP。每种量从该种子的生产 EDR 单独导出带单位 XVG，记录 EDR、生产 MDP 和 XVG 哈希；这不是平衡段尾窗检查。`complete` 只复核，不重做导出。收集 `operation="collect"` 返回清单而非下载文件。检查整体状态、`replica_results` 和 `thermo_results`；缺失项见 `missing_terms`，不可用的种子不给分析输入，也不能把不完整回收说成全部成功。
+
+将成功种子的 XVG 原样传入本地项目，取该种子 `thermo_results[i].thermo_inputs.Temperature`，加本地 `path` 即可调用 `md_analysis_energy_table`；其他指标同理，不需重填列名或摘要。逐种子分别出报告后可用 `thermo_saved` 比较。不要把种子当连续时间段拼接，不按种子号推定独立或跨种子自动合并。
+
 **从 GROMACS 计划保留速度和对应拓扑。** 在 `md_system_preflight` 的 `parameters.gromacs_pipeline`、项目准备与 `md_engine_gromacs_run` 的 `pipeline` 中从一开始明确设置 `collect_current=true`。默认关闭，不改变 MDP 和既有脚本的回收量。只用于无偏、定胞生产段；NPT 平衡后生产应设 `pcoupl=no`，显式给出 `nstvout`。例如 `dt=0.002`、`nstxout-compressed=10`、`nstxout=5`、`nstvout=5`、`nstfout=0` 时，XTC 每 0.02 ps 记录位置，另从 TRR 每 0.01 ps 读取速度。`nstxout` 和 `nstfout` 必须是 0 或速度间隔的正整数倍，确保每个 TRR 记录有速度；速度样本 16–250000 条。采样间隔应按体系验证，不能把 XTC 当速度或以位置差分替代实测速度。
 
 核对每个种子的 `current_plan`，收集和恢复沿用同一设置。完整回收清单通过校验后，`replica_results[].trr_current` 指向同一生产段的最终 GRO、`grompp -pp` 预处理 TOP 与速度 TRR，含实际应保存的末步、时钟和三类文件的 SHA-256。收集清单本身不等于文件已下载；将这些文件置于允许的项目路径，在下例中用对应种子的整个 `trr_current` 替换示例对象，仅按落盘位置更新相对路径，不改哈希。`expected_files_verified` 只说明本地字节匹配该清单。TRR 没有原子标签，需核对同一全体系顺序、力场、电荷、时间交错和固定盒，解析失败时不要改用初始 TOP 或其他种子的 GRO 来绕过检查。

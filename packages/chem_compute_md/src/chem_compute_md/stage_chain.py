@@ -244,6 +244,7 @@ def stage_plan(options, coordinate, topology):
         "plumed",
         "production_max_hours",
         "collect_current",
+        "collect_thermo",
         "require_contiguous_time",
     }:
         raise ValueError("expected mdp, seeds and optional resume")
@@ -302,6 +303,15 @@ def stage_plan(options, coordinate, topology):
     suffix, interval, contract = _trajectory(settings["production"], timing["production"])
     dhdl = _production_dhdl(settings["production"])
     plumed = options.get("plumed")
+    thermo = options.get("collect_thermo", [])
+    if "collect_thermo" in options and (
+        not isinstance(thermo, list)
+        or not thermo
+        or any(t not in ("Temperature", "Pressure", "Density", "Volume") for t in thermo)
+        or len(set(thermo)) != len(thermo)
+        or int(settings["production"].get("nstenergy", "1")) <= 0
+    ):
+        raise ValueError("collect_thermo needs distinct named observables and production energy output")
     collect_current = options.get("collect_current", False)
     if type(collect_current) is not bool or (collect_current and plumed is not None):
         raise ValueError(
@@ -486,6 +496,31 @@ def stage_plan(options, coordinate, topology):
                 expected_last_step=last_velocity,
                 source_mdp=deck,
                 source_mdp_sha256=production_digest,
+            )
+        if thermo:
+            # One unit per Grace axis. A completed replica only verifies
+            # existing exports; never regenerate a missing file on replay.
+            edr = f"{production_base}.edr"
+            deck = f"{production_base}.mdp"
+            exports = {term: f"{production_base}.{term}.xvg" for term in sorted(thermo)}
+            if restart != "complete":
+                for term, output in exports.items():
+                    lines.extend(
+                        [
+                            f"test ! -e {output} && test ! -L {output} || exit 66",
+                            f"gmx energy -f {edr} -o {output} -xvg xmgrace <<< $'{term}\\n0'",
+                        ]
+                    )
+                # Reject an EDR or input deck changed during export.
+                lines.extend([verify_restart, f"{input_hashes} | cmp - {production_base}.sha256"])
+            artifacts.extend(
+                name for name in (edr, deck, *exports.values()) if name not in artifacts
+            )
+            current["thermo_plan"] = dict(
+                source_edr=edr,
+                source_mdp=deck,
+                source_mdp_sha256=production_digest,
+                exports=exports,
             )
         manifest = f"{production_base}.trajectory.sha256"
         lines.extend(

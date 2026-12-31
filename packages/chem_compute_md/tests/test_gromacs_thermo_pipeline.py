@@ -1,0 +1,163 @@
+"""Production energy exports, bound and replayed per seed without remote execution."""
+
+import shlex
+import subprocess
+from pathlib import Path
+
+import pytest
+from chem_compute_md.gromacs_request_plan import _gromacs_run_plan
+from chem_compute_md.project_engine import MdProjectEngine
+from packages.chem_compute_md.tests.test_gromacs_pipeline_submit import request
+
+from chem_compute_md import gromacs_runtime
+
+TERMS = ["Temperature", "Pressure", "Density", "Volume"]
+
+STUB = r"""
+gmx() {
+    local method=$1 file term end units i base
+    shift
+    while (( $# )); do
+        case "$1" in
+            -o) file=$2 ;;
+            -pp) echo top > "$2" ;;
+            -deffnm) base=$2 ;;
+            -f) input=$2 ;;
+        esac
+        shift
+    done
+    case "$method" in
+        grompp) echo tpr > "$file" ;;
+        mdrun)
+            for ext in cpt edr gro xtc; do echo "$base.$ext" > "$base.$ext"; done
+            printf 'Finished mdrun\nMaximum force = 1\nStep Time\n100 0.2\n' > "$base.log" ;;
+        energy)
+            read -r term && read -r end
+            [[ "$end" == 0 && "$input" == "r${seed}_production.edr" ]] || return 64
+            case "$term" in
+                Temperature) units=K ;;
+                Pressure) units=bar ;;
+                Density) units='kg/m^3' ;;
+                Volume) units='nm^3' ;;
+                *) return 64 ;;
+            esac
+            printf '@ xaxis label "Time (fs)"\n@ yaxis label "(%s)"\n@ s0 legend "%s"\n' "$units" "$term" > "$file"
+            for ((i=0;i<=10;i++)); do echo "$((20*i)) $((seed+100+i))" >> "$file"; done ;;
+    esac
+}
+"""
+
+
+def test_production_thermo_collection(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools" / "mcp"))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    monkeypatch.setenv("CHEM_REMOTE_SSH_TARGET", "md-fixture")
+    from mcp_router_call import chem_compute_call_tool
+
+    work = tmp_path / "replicas"
+    work.mkdir()
+    args = request(tmp_path, work)
+    args.update(operation="collect", execute=True, execution_mode="assist", deffnm="heat")
+    default, blockers = _gromacs_run_plan(args, run_id="default")
+    assert not blockers and not any(s.endswith(".xvg") for s in default["artifact_names"])
+    for rejected in ([], ["Density"] * 2, ["Temperature;"], "Pressure"):
+        args["pipeline"]["collect_thermo"] = rejected
+        assert "gromacs_pipeline_invalid" in _gromacs_run_plan(args, run_id="invalid")[1]
+    args["pipeline"]["collect_thermo"] = TERMS
+    args["pipeline"]["mdp"]["production"] += "\nnstenergy=10"
+    plan, blockers = _gromacs_run_plan(args, run_id="heat")
+    assert not blockers
+    assert (
+        "gromacs_thermo_artifacts_missing"
+        in _gromacs_run_plan(args | dict(artifact_names=default["artifact_names"]), run_id="short")[
+            1
+        ]
+    )
+    inputs = {"input.gro": b"input\n", "system.top": b"input\n"}
+    prepared = MdProjectEngine(None).check(
+        inputs,
+        dict(parameters=dict(gromacs_pipeline=args["pipeline"]), resources=args["resources"]),
+    )
+    assert prepared["thermo_plans"][0]["exports"]["Temperature"] == "r7_production.Temperature.xvg"
+    for name, data in inputs.items():
+        (work / name).write_bytes(data)
+    for row in plan["pipeline"]["replicas"]:
+        subprocess.run(
+            ["bash", "-ec", STUB + f"seed={row['seed']}\n" + row["bash"]], cwd=work, check=True
+        )
+    (work / "heat.replicas.tsv").write_text("seed\texit_code\n7\t0\n9\t0\n")
+
+    def isolated(**kwargs):
+        assert kwargs["tool_id"] == "md-gromacs-collect"
+        command = shlex.split(kwargs["remote_command"])[-1]
+        done = subprocess.run(
+            ["bash", "-ec", command], cwd=work, capture_output=True, text=True, check=True
+        )
+        return dict(status="completed", stdout=done.stdout, stderr=done.stderr, exit_code=0)
+
+    monkeypatch.setattr(gromacs_runtime, "run_remote_process", isolated)
+    response = chem_compute_call_tool(
+        dict(server="md-engine", tool="md_engine_gromacs_run", arguments=args)
+    )
+    assert response["status"] == "ok", str(response)[:600]
+    results = response["result"]["thermo_results"]
+    assert [row["seed"] for row in results] == [7, 9]
+    for row in results:
+        assert row["status"] == "ok"
+        for term in TERMS:
+            source = row["thermo_inputs"][term]
+            reply = chem_compute_call_tool(
+                dict(
+                    server="md-analysis",
+                    tool="md_analysis_energy_table",
+                    arguments=dict(path=str(work), **source),
+                )
+            )
+            assert reply["status"] == "ok", str(reply)[:600]
+            thermo = reply["result"]
+            assert thermo["mean"] == pytest.approx(row["seed"] + 105)
+            assert thermo["time_range_ps"] == [0, 0.2]
+            assert thermo["column"] == term
+            assert (
+                thermo["gromacs_energy"][0]["source_edr_sha256"]
+                == source["gromacs_energy"][0]["source_edr_sha256"]
+            )
+
+    replay = args | dict(pipeline=dict(args["pipeline"], resume={"7": "complete", "9": "complete"}))
+    resumed, blockers = _gromacs_run_plan(replay, run_id="replay")
+    assert not blockers
+    for row in resumed["pipeline"]["replicas"]:
+        assert "gmx energy" not in row["bash"]
+        subprocess.run(["bash", "-ec", row["bash"]], cwd=work, check=True)
+
+    # A failed seed may still have files: do not offer those as measured outputs.
+    result_file = work / "heat.replicas.tsv"
+    passed = result_file.read_text()
+    result_file.write_text(passed.replace("9\t0", "9\t69"))
+    interrupted = gromacs_runtime.md_engine_gromacs_run(args)
+    assert interrupted["status"] == "BLOCK"
+    assert interrupted["thermo_results"][0] == results[0]
+    assert "thermo_inputs" not in interrupted["thermo_results"][1]
+    result_file.write_text(passed)
+    changed = dict(args["pipeline"]["mdp"])
+    changed["production"] = changed["production"].replace("nstenergy=10", "nstenergy=20")
+    mismatch = gromacs_runtime.md_engine_gromacs_run(
+        args | dict(pipeline=dict(args["pipeline"], mdp=changed))
+    )
+    assert "gromacs_thermo_production_mdp_mismatch" in mismatch["blockers"]
+    assert all("thermo_inputs" not in row for row in mismatch["thermo_results"])
+
+    (work / "r9_production.edr").write_text("changed")
+    invalid = gromacs_runtime.md_engine_gromacs_run(args)
+    assert (
+        invalid["status"] == "BLOCK"
+        and "gromacs_production_artifact_mismatch" in invalid["blockers"]
+    )
+    assert "thermo_inputs" not in invalid["thermo_results"][1]
+    (work / "r9_production.Pressure.xvg").unlink()
+    partial = gromacs_runtime.md_engine_gromacs_run(args)
+    assert partial["status"] == "BLOCK"
+    assert partial["thermo_results"][0] == results[0]
+    assert partial["thermo_results"][1] == dict(
+        seed=9, status="unavailable", missing_terms=["Pressure"]
+    )
