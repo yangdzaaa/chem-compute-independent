@@ -191,7 +191,7 @@ def test_archived_sparse_layer_parity_keeps_only_measured_fold_or_test_rows(
     root, ml, _, _ = workflow
     panel = _panel()
     for subject in panel["subjects"]:
-        subject.update(element="Cu", species="O")
+        subject.update(element="Au" if subject["sample_id"] == "s09" else "Cu", species="O")
     panel["layers"][1]["coverage"] = 0.5
     result = ml(panel)
     receipt = result["receipt"]
@@ -204,6 +204,7 @@ def test_archived_sparse_layer_parity_keeps_only_measured_fold_or_test_rows(
     assert not response["training_executed"] and not report["inference_executed"]
     assert report["missing_labels"] == ["s10"]
     assert report["intervals"]["status"] == "empirical"
+    assert report["intervals"]["unsupported_test_subjects"] == ["s09"]
     assert report["overall"]["model"]["group_mae"] == pytest.approx(layer["test"]["macro_mae"])
     rows = list(csv.DictReader(io.StringIO(report["export"]["content"])))
     by_id = {row["sample_id"]: row for row in layer["test_predictions"]}
@@ -218,12 +219,15 @@ def test_archived_sparse_layer_parity_keeps_only_measured_fold_or_test_rows(
         assert row["unit"] == "eV" and row["target"] == "pathB" and row["layer"] == "B"
         assert float(row["prediction_minus_label"]) == pytest.approx(point["prediction"] - point["label"])
         assert float(row["interval_lower"]) == point["lower"]
+        assert row["interval_context_supported"] == str(row["sample_id"] != "s09")
     for plot in ("parity", "absolute_error"):
         figure = ml(dict(query, plot=plot, export_format="svg"))["receipt"]
         doc = ElementTree.fromstring(figure["export"]["content"])
         assert doc.findtext("{*}metadata") == report["points_sha256"] == rows[0]["points_sha256"]
         assert {str(el.text).split(" ·")[0] for el in doc.findall(".//{*}title")} == set(by_id)
         assert "pathB (eV)" in "".join(doc.itertext())
+        assert any(str(el.text).startswith("s09 ·") and "unsupported element/species" in str(el.text)
+                   for el in doc.findall(".//{*}title"))
     oof = ml(dict(query, scope="out_of_fold"))["receipt"]
     assert oof["points_sha256"] != report["points_sha256"]
     assert {r["sample_id"] for r in oof["worst_samples"]} == set(receipt["folds"])

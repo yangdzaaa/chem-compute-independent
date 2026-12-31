@@ -482,6 +482,14 @@ def _sparse_points(panel: JsonDict, key: str, scope: str) -> tuple[JsonDict, lis
         if support["status"] not in ("empirical", "insufficient_calibration_groups"):
             support = {}
         _test_intervals(points, lookup, support, layer["coverage"])
+        # Occurrence of an element/species pair in both training and
+        # calibration is separate from a descriptor-range flag or coverage.
+        if "unsupported_test_subjects" in support:
+            unsupported = set(support["unsupported_test_subjects"])
+            if not unsupported <= lookup.keys():
+                raise ValueError("saved_sparse_interval_context_mismatch")
+            for point in points:
+                point["interval_context_supported"] = point["sample_id"] not in unsupported
     return target, points, dict(
         layer=key, fidelity=layer["fidelity"], missing_labels=sorted(part - labels.keys()),
         panel_sha256=panel["receipt_sha256"], subject_sha256=panel["subject_sha256"],
@@ -558,6 +566,10 @@ def grouped_parity(
         )
         if test:
             report["intervals"] = _interval_summary(points)
+            if "interval_context_supported" in points[0]:
+                report["intervals"]["unsupported_test_subjects"] = [
+                    r["sample_id"] for r in points if not r["interval_context_supported"]
+                ]
         return _export(points, by_group, report, export_format, plot)
     metric_key = "test_metrics" if scope == "independent_test" else "metrics"
     _check_metrics(receipt.get(metric_key), overall["model"])
@@ -889,6 +901,8 @@ def _svg(points: list[JsonDict], report: JsonDict, error_plot: bool) -> str:
             return "insufficient calibration" if info["status"] == "insufficient_calibration_groups" else "not retained"
 
         note = "Diagnostic intervals · A: " + caption(report["intervals"])
+        if unsupported := report["intervals"].get("unsupported_test_subjects"):
+            note += f" · unsupported contexts: {len(unsupported)}"
         if comparison:
             note += " · B: " + caption(comparison["intervals"])
         svg.append(f'<text x="360" y="792" font-size="12" text-anchor="middle">{note}</text>')
@@ -897,6 +911,8 @@ def _svg(points: list[JsonDict], report: JsonDict, error_plot: bool) -> str:
         x = 140 + 500 * ((row[axes[0]] - lo) / span)
         y = 640 - 500 * ((row[axes[1]] - lo) / span)
         origin = _point_origin(row, unit)
+        if row.get("interval_context_supported") is False:
+            origin += " · unsupported element/species interval context"
         bounds = _bounds(row, "", unit)
         other_bounds = _bounds(row, "comparison_", unit)
         if error_plot:
