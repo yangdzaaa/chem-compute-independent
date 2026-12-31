@@ -202,6 +202,44 @@ def relaxation_seed(
     return handoff
 
 
+def review_first_force(result: JsonDict, saved: JsonDict, sample_id: str) -> JsonDict:
+    """Only first-step raw vectors, never endpoint labels or method-level scores."""
+    from chem_compute_ml.dft_validation import compare_frame, electronic_checks
+
+    health = saved.get("trajectory_health", saved)
+    if not isinstance(health, dict) or health.get("schema_version") != "vasp.ionic-health.v1":
+        raise MlpError("invalid_ionic_health_receipt")
+    dft = health.get("first_force_reference")
+    if not isinstance(dft, dict) or health.get("kpoints", {}).get("status") == "mismatch":
+        raise MlpError("first_force_reference_unavailable")
+    if dft.get("converged", True) is not True:
+        raise MlpError("unconfirmed_first_step")
+    if not all(compatible_force_units(record) for record in (saved, health, dft)):
+        raise MlpError("force_unit_conflict")
+    seed = relaxation_seed(result, None, include_force_review=True)
+    pair = seed["force_review"]
+    states = electronic_checks(pair["ml"], dft)
+    if any(status in ("mismatched", "invalid") for status in states.values()):
+        raise MlpError("electronic_state_conflict")
+    # Only rotation-invariant errors are returned. The comparator's auxiliary
+    # projection axis is not a claim about the surface normal.
+    compare: Callable[..., JsonDict] = compare_frame
+    try:
+        matched = compare(dict(**pair, dft=dft, candidate_id=sample_id, geometry_tolerance_angstrom=2e-5,
+                               near_zero_ev_per_angstrom=0., normal=[0., 0., 1.]))
+    except ValueError as exc:
+        raise MlpError(str(exc)) from exc
+    metrics = matched["groups"]["all"]
+    fields = ("max_vector_error", "vector_rmse", "component_rmse")
+    return dict(
+        status="geometry_only", unit="eV/angstrom", electronic_checks=states,
+        method_verified=False, independent_validation=False, settings_hash=dft.get("settings_hash"),
+        structure_sha256=seed["structure_sha256"], max_distance_angstrom=matched["max_distance_angstrom"],
+        reference_sha256=digest(dft), atom_map=pair["atom_map"], atom_count=metrics["n"],
+        raw={k: metrics[k] for k in fields}, active={k: metrics["active"][k] for k in fields},
+    )
+
+
 class GeometryLimits(MlpInput):
     min_distance_angstrom: Annotated[FiniteFloat, Field(strict=True, gt=0)]
     max_displacement_angstrom: Annotated[FiniteFloat, Field(strict=True, ge=0)]

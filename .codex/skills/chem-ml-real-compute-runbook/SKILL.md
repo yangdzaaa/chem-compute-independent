@@ -787,6 +787,23 @@ automatic handoff. Only if you choose a `preview_available` row, pass its
 `inspect_request` unchanged as the next read request with the same roots.
 No cross-model energy ranking, submission or DFT accuracy assessment is made.
 
+To review several first-step DFT forces at once, save each
+`vasp_diagnose_convergence` result (called with `include_force_reference=true`)
+or just its `trajectory_health` object as project JSON. Add
+`"first_force_receipt":{"path":"<file>","sha256":"<file SHA-256>"}`
+to the corresponding **sample**, alongside its original FIRE receipt, and
+repeat `review_relaxations`. No need to copy force arrays or atom maps.
+Read `records[].first_force_review` separately from the geometry status.
+`atom_map[i]` maps zero-based POSCAR row i to the original ML row.
+The first-step geometry must match within 2e-5 Å, including periodic wrapping.
+Raw and active vector errors are in eV/Å; active RMSE still divides over
+all atoms (or all 3N components), with frozen contributions zeroed.
+`same_reference_as` flags identical reference records, not independent evidence.
+These are per-frame diagnostics, not pooled method scores: verify electronic
+settings, reference provenance and convergence separately. A saved digest
+binds the JSON, not the current OUTCAR. Missing or mismatched references
+withhold that row's force comparison without discarding other samples.
+
 A **preoptimization seed** can go straight from a fitted or registered FIRE
 receipt to the VASP input preview without copying coordinates or reading a
 POTCAR. For example, for a slab with physical periodicity along a and b:

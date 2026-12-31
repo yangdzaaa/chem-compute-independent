@@ -93,6 +93,7 @@ from chem_compute_ml.mlp_relaxation_seed import (
     holdout_preview,
     relaxation_seed,
     review_endpoint,
+    review_first_force,
 )
 
 VERSION = "chem.compute.ml.mlp-workflow.v1"
@@ -504,6 +505,9 @@ class RelaxationEntry(MlpInput):
     sample_id: GroupName
     receipt: FileRef | None
     expected_initial_structure_sha256: SHA256 | None = None
+    first_force_receipt: FileRef | None = Field(
+        default=None, description="Pinned vasp_diagnose_convergence result or trajectory_health with first_force_reference.",
+    )
 
 
 class ReviewRelaxations(MlpInput):
@@ -2152,14 +2156,23 @@ def _review_relaxations(project, scope, request):
     if len({sample.sample_id for sample in request.samples}) != len(request.samples):
         raise MlpError("duplicate_relaxation_sample_id")
     rows = []
+
+    @lru_cache(maxsize=4)
+    def load(ref: FileRef) -> JsonDict:
+        value = _decode(_read_ref(project, scope, ref, max_bytes=1_000_000))
+        if not isinstance(value, dict):
+            raise MlpError("invalid_receipt_object")
+        return value
+
+    first_seen: dict[str, str] = {}
     counts = {"unavailable": 0, "review": 0, "preview_available": 0}
     for sample in request.samples:
         ref = sample.receipt
+        result = None
         try:
             if ref is None:
                 raise MlpError("missing_relaxation_receipt")
-            envelope = _decode(_read_ref(project, scope, ref, max_bytes=1_000_000))
-            result = _result_envelope(envelope, "relax")
+            result = _result_envelope(load(ref), "relax")
             if result.get("status") in ("stopped", "failed", "blocked"):
                 raise MlpError("relaxation_" + result["status"])
             item = review_endpoint(result, request.limits, sample.expected_initial_structure_sha256)
@@ -2172,10 +2185,26 @@ def _review_relaxations(project, scope, request):
             item = dict(status="unavailable", reasons=[exc.code])
         except (ValueError, TypeError, OSError, RuntimeError, ArithmeticError, LookupError, AttributeError):
             item = dict(status="unavailable", reasons=["invalid_or_unreadable_relaxation"])
+        pin = sample.first_force_receipt
+        if pin:
+            try:
+                if result is None or item["status"] == "unavailable":
+                    raise MlpError("relaxation_unavailable")
+                review = review_first_force(result, load(pin), sample.sample_id)
+                previous = first_seen.setdefault(review["reference_sha256"], sample.sample_id)
+                if previous != sample.sample_id:
+                    review["same_reference_as"] = previous
+            except MlpError as exc:
+                review = dict(status="unavailable", reason=exc.code)
+            except (ValueError, TypeError, OSError, RuntimeError, ArithmeticError, LookupError, AttributeError):
+                review = dict(status="unavailable", reason="invalid_or_unreadable_first_force_receipt")
+            item["first_force_review"] = dict(receipt_sha256=pin.sha256, **review)
         counts[item["status"]] += 1
         rows.append(dict(sample_id=sample.sample_id, receipt_sha256=ref.sha256 if ref else None, **item))
     return dict(
-        status="partial" if counts["unavailable"] else "ok", operation=request.operation,
+        status="partial" if counts["unavailable"] or any(
+            row.get("first_force_review", {}).get("status") == "unavailable" for row in rows
+        ) else "ok", operation=request.operation,
         limits=request.limits.model_dump(mode="json"), counts=counts, records=rows,
         execution_performed=False, submission_requested=False, scientific_qualification="not_assessed",
         scope="Ordered endpoints only; periodic MIC after affine cell change. No path, chemical identity, "

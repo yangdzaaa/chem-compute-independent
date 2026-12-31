@@ -225,6 +225,8 @@ def tools() -> list[ToolSpec]:
                 "For up to 64 pinned relax receipts use operation=review_relaxations with samples "
                 "and explicit min_distance_angstrom, max_displacement_angstrom and max_principal_strain limits. "
                 "Inspect per-sample reasons and eligible seed requests. Old snapshots lack initial coordinates. "
+                "Optional samples[].first_force_receipt (path,sha256) reads saved vasp_diagnose_convergence "
+                "results with first_force_reference for per-row mapped errors, no pooled DFT or accuracy claim. "
                 "Use relaxation_seed to project a fitted or registered FIRE endpoint as POSCAR, "
                 "including both atom permutations, fixed indices and separate electronic state. "
                 "Set include_force_review=true to reuse force_review.ml and atom_map with "

@@ -1,5 +1,6 @@
 """A real ASE/FIRE run with an analytic CPU potential, not neural model inference."""
 
+import json
 from collections.abc import Callable
 from copy import deepcopy
 from hashlib import sha256
@@ -298,28 +299,62 @@ def test_fire_force_review_matches_only_its_own_poscar(workflow: tuple[Path, Inv
     assert bad_a["reasons"] == bad_b["reasons"] == ["endpoint_force_convention_conflict"]
     seeds = [call(row["inspect_request"])["value"] for row in (a, b)]
     assert seeds[0]["structure_sha256"] != seeds[1]["structure_sha256"]
+
+    def diagnose(selected: JsonDict, name: str, error: float) -> JsonDict:
+        work = project / name
+        work.mkdir()
+        (work / "POSCAR").write_text(selected["poscar_content"])
+        # Recompute in POSCAR order, independently of the review map, then
+        # perturb one fixed Cl and one mobile F by different amounts.
+        atoms: Any = read(work / "POSCAR", format="vasp")
+        atoms.calc = make(epsilon=.1, sigma=2., rc=3.9)
+        forces = atoms.get_forces(apply_constraint=False)
+        forces[2,1] += 2.
+        forces[5,2] -= error
+        lines = [" ".join(f"{x:.10f}" for x in row) for row in np.column_stack((atoms.positions, forces))]
+        (work / "OUTCAR").write_text(
+            "VRHFIN =Na: s\n VRHFIN =Cl: s\n VRHFIN =F: s\n ions per type = 2 2 2\n"
+            "direct lattice vectors     reciprocal lattice vectors\n"
+            "8 0 0 .125 0 0\n0 8 0 0 .125 0\n0 0 12 0 0 .083\n"
+            "Iteration 1( 1)\n free energy TOTEN = -3.2 eV\n"
+            " aborting loop because EDIFF is reached\n POSITION    TOTAL-FORCE\n ----\n "
+            + "\n ".join(lines) + "\n ----\n free energy TOTEN = -3.2 eV\n LOOP+: cpu time 1.0: real time 2.0\n"
+        )
+        return route(dict(server="vasp", tool="vasp_diagnose_convergence",
+                            arguments=dict(workdir=str(work), include_force_reference=True)))
+
+    def pin(data: JsonDict, name: str) -> JsonDict:
+        path = project / (name + "-diagnosis.json")
+        path.write_text(json.dumps(data))
+        return dict(path=str(path), sha256=sha256(path.read_bytes()).hexdigest())
+
+    first = diagnose(seeds[0], "salt-a", .25)
     selected = seeds[1]
-    work = project / "salt"
-    work.mkdir()
-    (work / "POSCAR").write_text(selected["poscar_content"])
-    # Recompute in POSCAR order, independently of the review map, then
-    # perturb one fixed Cl and one mobile F by different amounts.
-    atoms: Any = read(work / "POSCAR", format="vasp")
-    atoms.calc = make(epsilon=.1, sigma=2., rc=3.9)
-    forces = atoms.get_forces(apply_constraint=False)
-    forces[2,1] += 2.
-    forces[5,2] -= .125
-    lines = [" ".join(f"{x:.10f}" for x in row) for row in np.column_stack((atoms.positions, forces))]
-    (work / "OUTCAR").write_text(
-        "VRHFIN =Na: s\n VRHFIN =Cl: s\n VRHFIN =F: s\n ions per type = 2 2 2\n"
-        "direct lattice vectors     reciprocal lattice vectors\n"
-        "8 0 0 .125 0 0\n0 8 0 0 .125 0\n0 0 12 0 0 .083\n"
-        "Iteration 1( 1)\n free energy TOTEN = -3.2 eV\n"
-        " aborting loop because EDIFF is reached\n POSITION    TOTAL-FORCE\n ----\n "
-        + "\n ".join(lines) + "\n ----\n free energy TOTEN = -3.2 eV\n LOOP+: cpu time 1.0: real time 2.0\n"
-    )
-    health = route(dict(server="vasp", tool="vasp_diagnose_convergence",
-                        arguments=dict(workdir=str(work), include_force_reference=True)))["trajectory_health"]
+    second = diagnose(selected, "salt", .125)
+    health = second["trajectory_health"]
+    bad = deepcopy(health)
+    bad["first_force_reference"]["force_unit"] = "Ha/Bohr"
+    left, right = request["samples"][::2]
+    left.update(first_force_receipt=pin(first, "first"))
+    right.update(first_force_receipt=pin(health, "second"))
+    summary = call(dict(request, samples=[
+        left, right, dict(right, sample_id="copy"),
+        dict(left, sample_id="swapped", first_force_receipt=right["first_force_receipt"]),
+        dict(right, sample_id="mixed", first_force_receipt=pin(bad, "mixed")),
+        dict(right, sample_id="stale", first_force_receipt=dict(right["first_force_receipt"], sha256="0"*64)),
+    ]))
+    assert summary["status"] == "partial", str(summary)[:600]
+    one, two, copy, swapped, mixed, stale = [item["first_force_review"] for item in summary["records"]]
+    for report, expected, seed in zip([one, two], [.25, .125], seeds, strict=True):
+        assert report["status"] == "geometry_only" and report["unit"] == "eV/angstrom", report
+        assert report["atom_map"] == [0,3,1,4,2,5] and report["structure_sha256"] == seed["structure_sha256"]
+        assert report["raw"]["max_vector_error"] == pytest.approx(2.)
+        assert report["active"]["max_vector_error"] == pytest.approx(expected)
+        assert report["active"]["component_rmse"] == pytest.approx(expected / np.sqrt(18))
+    assert copy["same_reference_as"] == "B"
+    assert swapped["reason"] == "geometry_mismatch"
+    assert mixed["reason"] == "force_unit_conflict"
+    assert stale["reason"] == "mlp_source_digest_mismatch"
     example = skill_example("chem-ml-real-compute-runbook", "mlip_compare_model_agreement", case="active_projection")
     row = example["arguments"]["aligned_frames"][0]
     row.update(dft=dict(health["first_force_reference"], charge=0, magnetic_state="nonmagnetic",
