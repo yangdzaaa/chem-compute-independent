@@ -411,7 +411,10 @@ def tools() -> list[ToolSpec]:
                     "carbon": indices,
                     "species":{"type":"array","minItems":1,"description":"Stride 1. Optional tips define water orientation. Condition resolves orientation and residence by coordination and supplied hydrogen bonds. In density mode supply condition, tips and a time grid.","items":object_schema({"name":{"type":"string"},"sites":indices,"tips":{"type":"array","items":{**indices,"minItems":2,"maxItems":2}},"condition":object_schema({"neighbors":indices,"cutoff_nm":{"type":"number","exclusiveMinimum":0}},required=["neighbors","cutoff_nm"])},required=["name","sites"])},
                     "nitrogen": indices,
-                    "alignment": indices,
+                    "alignment": {
+                        **indices,
+                        "description": "Full analysis: equal-weight fit to the first retained frame. Supply a connected molecules bond graph containing all fit atoms for whole-molecule RMSD and RMSF. Otherwise use nearest images of the first fit atom.",
+                    },
                     "extract": {**indices, "description": "Zero-based selected frame indices. Density returns indexed raw frames without reconstructing continuous coordinates."},
                     "site_tracking": {
                         **site_tracking,
@@ -492,6 +495,7 @@ def tools() -> list[ToolSpec]:
                     "molecules":{"type":"array","description":"Disjoint connected bond graphs or atom_index for monatomic ions. Provide masses in ascending atom index order for whole-molecule COM trajectories.","items":object_schema({"atom_index":{"type":"integer","minimum":0},"bonds":{"type":"array","minItems":1,"items":{**indices,"minItems":2,"maxItems":2}},"masses_da":{"type":"array","items":{"type":"number","exclusiveMinimum":0}}},required=["masses_da"])},
                     "orientation": {
                         "type": "array",
+                        "description": "Directed pairs. Full analysis uses the reconstructed vector for endpoints in the same declared molecule; otherwise use the minimum image.",
                         "items": {**indices, "minItems": 2, "maxItems": 2},
                     },
                     "edges_nm": edges,

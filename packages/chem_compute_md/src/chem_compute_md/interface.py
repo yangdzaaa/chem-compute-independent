@@ -491,9 +491,24 @@ def analyze_frames(
             frame_times=t,
             single=single,
         )
+    # Reuse the same whole molecules as snapshots and COM. Endpoints may be farther
+    # apart than half a cell even when every bond has an unambiguous nearest image.
+    owners = {}
+    if orientation or alignment:
+        owners = {i: k for k, row in enumerate(molecular) for i in row["atom_indices"]}
     if orientation:
         a, b = zip(*(indices(pair) for pair in orientation), strict=True)
         v = _vectors(x[:, b] - x[:, a], box)
+        if owners:
+            bonded = np.array([i in owners and owners[i] == owners.get(j) for i, j in orientation])
+            if np.any(bonded):
+                v[:, bonded] = (
+                    continuous[:, np.asarray(b)[bonded]] - continuous[:, np.asarray(a)[bonded]]
+                )
+            result["orientation_vectors"] = dict(
+                bond_graph_pairs=int(bonded.sum()),
+                minimum_image_pairs=int((~bonded).sum()),
+            )
         norms = np.linalg.norm(v, axis=2)
         if np.any(norms == 0):
             raise ValueError("zero orientation vector")
@@ -586,7 +601,15 @@ def analyze_frames(
         from scipy.spatial.transform import Rotation
 
         ids = indices(alignment)
-        whole = _vectors(x[:, ids] - x[:, ids[:1]], box)
+        one_graph = ids[0] in owners and all(owners.get(i) == owners[ids[0]] for i in ids)
+        if one_graph:
+            whole = continuous[:, ids]
+        else:
+            whole = _vectors(x[:, ids] - x[:, ids[:1]], box)
+            result["limitations"].append(
+                "Alignment spans undeclared or distinct molecules. Check that all fit atoms "
+                "are nearest images of the first fit atom; long objects may fold."
+            )
         centered = whole - whole.mean(axis=1, keepdims=True)
         if np.any(np.linalg.matrix_rank(centered) < 2):
             raise ValueError("alignment needs noncollinear atoms")
@@ -595,6 +618,7 @@ def analyze_frames(
         )
         result["aligned"] = dict(
             indices=ids,
+            image_policy="bond_graph" if one_graph else "first_atom_minimum_image",
             rmsd_nm=np.sqrt(((fitted - fitted[0]) ** 2).sum(axis=2).mean(axis=1)).tolist(),
             rmsf_nm=np.sqrt(fitted.var(axis=0).sum(axis=1)).tolist(),
         )
