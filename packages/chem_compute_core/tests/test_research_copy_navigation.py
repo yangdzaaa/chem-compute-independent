@@ -2,6 +2,7 @@
 
 import shutil
 
+import pytest
 from _mcp_router_helpers import load_chem_mcp_server, load_mcp_module
 
 
@@ -74,3 +75,59 @@ def test_reopen_copied_plan_from_compact_and_preview(tmp_path, monkeypatch):
     assert set(plans) == {first["plan"]["plan_id"], second["plan"]["plan_id"]}
     assert all(p["steps"][-1]["depends_on"] == ["slab", "gas"] for p in plans.values())
     assert snapshot(old) == original
+
+
+@pytest.mark.parametrize("case", ["explicit_step", "inherited_root", "queue"])
+def test_copied_waiting_plan_is_a_receipt_not_local_execution(tmp_path, monkeypatch, case):
+    from test_research_entry_recovery import entry
+    from test_research_queue_entry import project, screening_arguments
+
+    old = project.__wrapped__(tmp_path, monkeypatch)
+    server, args, calls, _, store = entry.__wrapped__(old, monkeypatch)
+    if case == "queue":
+        args = {**screening_arguments.__wrapped__(old), "execute": True, "dispatch_limit": 0}
+    else:
+        nested = {"project_root": str(old)} if case == "explicit_step" else {}
+        args["steps"] = [{
+            "step_id": "watch", "stage_kind": "monitor", "tool_name": "chem_compute_project_status",
+            "arguments": {"task_id": "sample", **nested},
+        }]
+    first = server.chem_compute_research_orchestrate(args)
+    assert first["status"] == "waiting"
+    calls.clear()
+    new = tmp_path / "second" / old.name
+    shutil.copytree(old, new)
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(new))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(new.parent / "absent"))
+
+    def files():
+        return {p: p.stat().st_mtime_ns for root in (old, new) for p in root.rglob("*")}
+
+    before = files()
+    listed = server.chem_compute_research_list_plans({"project_root": str(new)})
+    item, = listed["plans"]
+    params = {"project_root": str(new), "plan_id": item["plan_id"], "resume_token": item["resume_token"]}
+    resume = server.chem_compute_research_continue
+    original = store.read(first["plan_id"])
+    with monkeypatch.context() as patch:
+        def no_lock(*args):
+            pytest.fail("no execution lock may be opened on a historical project copy")
+
+        patch.setattr(type(store), "execution_lock", no_lock)
+        invalid = resume({**params, "execute": False, "resume_token": "invalid"})
+        assert invalid["blockers"] == ["research_resume_token_invalid"]
+        viewed = resume({**params, "execute": False})
+        assert viewed["status"] == "waiting" and viewed["historical_read_only"]
+        assert viewed["plan_persistence"]["status"] == "saved" and not viewed["side_effects_executed"]
+        evidence = "stage_bindings" if case == "queue" else "completed_steps"
+        assert viewed[evidence] == original["latest_receipt"][evidence]
+        assert not viewed["next_action_handoffs"]
+        rejected = resume({**params, "execute": True})
+        assert rejected["blockers"] == ["research_project_root_conflict"]
+        assert not calls and files() == before and not (new.parent / "absent").exists()
+
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(old))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "evidence"))
+    same = resume({**params, "project_root": str(old), "execute": False})
+    assert same["status"] == "waiting" and not same.get("historical_read_only")
+    assert store.read(first["plan_id"]) == original

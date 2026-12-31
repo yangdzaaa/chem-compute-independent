@@ -17,6 +17,7 @@ from mcp_research_context import (
     _research_persistence_error,
     _research_plan_view,
     _research_project_root,
+    _research_validate_arguments_scope,
     _research_validate_step_scope,
     _revised_research_scope,
 )
@@ -652,6 +653,46 @@ def chem_compute_research_list_plans(arguments: JsonDict) -> JsonDict:
     }
 
 
+def _historical_continuation(
+    plan: JsonDict, store: ResearchPlanStore, token: str, *, read_only: bool,
+) -> JsonDict | None:
+    """A synchronized receipt is readable, but its task names are not local bindings."""
+    try:
+        _research_project_root({
+            "project_root": str(store.project_root), "available_resources": plan.get("resource_scope") or {},
+        })
+        for step in plan.get("steps") or []:
+            if isinstance(step, dict):
+                _research_validate_arguments_scope(step.get("arguments") or {}, store.project_root)
+        return None
+    except (ValueError, OSError):
+        pass
+    latest = plan.get("latest_receipt") or {}
+    if not token or not isinstance(latest, dict) or (token != latest.get("resume_token") and not (
+        plan.get("execution_backend") == "queue" and token == latest.get("continuation_request_ref")
+    )):
+        return _research_blocked("research_resume_token_invalid", plan=_research_plan_view(plan))
+    reason = "research_project_root_conflict"
+    if read_only:
+        result = {
+            **latest,
+            "plan": _research_plan_view(plan),
+            "side_effects_executed": False,
+            "execution_skipped_reason": reason,
+            "next_action_handoffs": [],
+        }
+        result.pop("next_call", None)
+    else:
+        result = _research_blocked(reason, plan=_research_plan_view(plan))
+    return {
+        **result,
+        "historical_read_only": True,
+        "plan_persistence": {"status": "saved", "recoverable": True},
+        "next_action": "当前目录与计划记录的项目根不一致。这里只能查看历史回执, "
+                       "请在原项目核对任务和回收文件后再接续, 不要按同名任务重提。",
+    }
+
+
 def chem_compute_research_continue(arguments: JsonDict, *, observe_only: bool = False) -> JsonDict:
     from chem_compute_campaign.autonomous_orchestration import (
         AutonomousResearchRequest,
@@ -674,14 +715,22 @@ def chem_compute_research_continue(arguments: JsonDict, *, observe_only: bool = 
         # Reading an atomic snapshot must not create execution locks, including
         # for missing plans. Direct continuations historically default to run;
         # queued continuations require explicit execute=true.
-        snapshot = store.read(plan_id) if arguments.get("execute") is not True else None
+        snapshot = store.read(plan_id)
         read_only = arguments.get("execute") is False or (
             arguments.get("execute") is None and (not snapshot or snapshot.get("execution_backend") == "queue")
         )
+        if snapshot and (history := _historical_continuation(
+            snapshot, store, supplied_token, read_only=read_only,
+        )):
+            return history
         with nullcontext() if read_only else store.execution_lock(plan_id):
             plan = snapshot if read_only else store.read(plan_id)
             if plan is None:
                 return _research_blocked("research_plan_missing")
+            if not read_only and plan != snapshot and (history := _historical_continuation(
+                plan, store, supplied_token, read_only=False,
+            )):
+                return history
             latest = plan.get("latest_receipt")
             if plan.get("execution_backend") == "queue":
                 if not supplied_token or not isinstance(latest, dict):
