@@ -183,3 +183,58 @@ def test_common_thermo_window_from_three_native_grids(tmp_path, monkeypatch):
     with (tmp_path / "gap/dynamics.csv").open("a") as stream:
         stream.write("\n")
     assert "SHA-256" in str(call()["error"])
+
+
+def test_relative_recut_of_disjoint_archives(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools" / "mcp"))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    from mcp_router_call import chem_compute_call_tool
+
+    saved = []
+    for label, base, stride in [("slow", 0, 100), ("fast", 5000, 40)]:
+        path = tmp_path / f"{label}.xvg"
+        ticks = base + np.arange(20) * stride
+        np.savetxt(
+            path,
+            np.column_stack((ticks, np.arange(20) ** 2)),
+            header='@ xaxis label "Time (fs)"\n@ yaxis label "(bar)"\n@ s0 legend "Pressure"',
+            comments="",
+        )
+        report = summarize(
+            tmp_path.joinpath, [dict(path=path.name)], "Pressure", ticks[1] / 1000, tmp_path / label
+        )["report"]
+        saved.append(
+            dict(label=label, path=f"{label}/manifest.json", sha256=report["manifest_sha256"])
+        )
+        path.unlink()
+
+    def call(**options):
+        args = dict(path=str(tmp_path), column="pressure_bar", thermo_saved=saved, **options)
+        return chem_compute_call_tool(
+            dict(server="md-analysis", tool="md_analysis_energy_table", arguments=args)
+        )
+
+    window = [0.2, 0.51]
+    assert call(thermo_window_ps=window)["status"] == "error"
+    relative = dict(thermo_window_origin="first_retained")
+    assert call(**relative)["status"] == "error"
+    assert call(**relative, thermo_window_ps=[0, 1])["status"] == "error"
+    reply = call(
+        **relative, thermo_window_ps=window, execute=True, thermo_report=dict(destination="aligned")
+    )
+    assert reply["status"] == "ok", str(reply)[:500]
+    a, b = reply["result"]["series"]
+    assert a["first_retained_ps"] == 0.1 and b["first_retained_ps"] == 5.04
+    assert a["requested_absolute_window_ps"] == [0.3, 0.61]
+    assert b["requested_absolute_window_ps"] == [5.24, 5.55]
+    assert [a["start_ps"], a["end_ps"]] == [0.3, 0.6]
+    assert [b["start_ps"], b["end_ps"]] == [5.24, 5.52]
+    assert a["observed_elapsed_ps"] == [0.2, 0.5]
+    assert b["observed_elapsed_ps"] == [0.2, 0.48]
+    assert a["mean"] == np.mean(np.arange(3, 7) ** 2)
+    assert b["mean"] == np.mean(np.arange(6, 14) ** 2)
+    folder = tmp_path / "aligned"
+    assert "first retained sample" in json.loads((folder / "thermo.plot.json").read_text())["title"]
+    with (folder / "means.csv").open() as handle:
+        rows = list(csv.DictReader(handle))
+    assert json.loads(rows[1]["observed_elapsed_ps"]) == [0.2, 0.48]

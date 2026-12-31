@@ -240,21 +240,30 @@ def test_thermo_receipt_stdio(tmp_path, monkeypatch):
                 )
             # Same archived trajectories with different original discards are not
             # independent conditions. Recut both on a single absolute clock.
-            recut = await request(
-                dict(
-                    path=str(root),
-                    column="temperature_k",
-                    thermo_window_ps=[0.024, 0.086],
-                    thermo_saved=[
-                        dict(
-                            label=tag,
-                            path=f"{tag}/manifest.json",
-                            sha256=data["report"]["manifest_sha256"],
-                        )
-                        for tag, data in [("all", full), ("review", published)]
-                    ],
-                )
+            archived = dict(
+                path=str(root),
+                column="temperature_k",
+                thermo_window_ps=[0.024, 0.086],
+                thermo_saved=[
+                    dict(
+                        label=tag,
+                        path=f"{tag}/manifest.json",
+                        sha256=data["report"]["manifest_sha256"],
+                    )
+                    for tag, data in [("all", full), ("review", published)]
+                ],
             )
+            recut = await request(archived)
+            relative = await request(
+                archived | dict(thermo_window_origin="first_retained", thermo_window_ps=[0, 0.062])
+            )
+            for i, item in enumerate(relative["series"]):
+                offset = 0 if i < 2 else 5
+                original = rows[i % 2][offset : offset + 32, 3] * 2 / (9 * 0.00831446261815324)
+                assert item["row_count"] == 32
+                assert item["first_retained_ps"] == item["start_ps"] == (0.01 if i < 2 else 0.02)
+                assert item["observed_elapsed_ps"] == [0, 0.062]
+                assert item["mean"] == pytest.approx(original.mean())
             sample = [raw[7:39, 3] * 2 / (9 * 0.00831446261815324) for raw in rows]
             for index, series_row in enumerate(recut["series"]):
                 original = sample[index % 2]

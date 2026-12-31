@@ -79,7 +79,11 @@ def compare(
     destination: Path | None,
     *,
     window: list[float] | None = None,
+    window_origin: str = "absolute",
 ) -> JsonDict:
+    relative = window_origin == "first_retained"
+    if window_origin not in {"absolute", "first_retained"} or (relative and window is None):
+        raise ValueError("choose absolute or first_retained for a thermo_window_ps")
     if column not in _FIELDS:
         raise ValueError(
             "compare reported pressure_bar, temperature_k, volume_nm3 or density_kg_m3 only"
@@ -136,13 +140,29 @@ def compare(
             mean = source["mean"]
             sem = source.get("replica_sem") if engine == "openmm" else None
             if window is not None:
-                runs = [recut(resolve, spec, receipt, source, run, engine, window) for run in runs]
+                runs = [
+                    recut(
+                        resolve, spec, receipt, source, run, engine, window, first_retained=relative
+                    )
+                    for run in runs
+                ]
                 mean, sem = replica_values(runs)
             for run in runs:
                 item = _series(run, source, spec["label"], engine)
                 if window is not None:
                     item.update(
                         {k: run[k] for k in ("csv_sha256", "first_data_row", "last_data_row")}
+                    )
+                if relative:
+                    item.update(
+                        {
+                            k: run[k]
+                            for k in (
+                                "first_retained_ps",
+                                "requested_absolute_window_ps",
+                                "observed_elapsed_ps",
+                            )
+                        }
                     )
                 series.append(item)
             conditions.append(
@@ -171,7 +191,13 @@ def compare(
     if window is not None:
         result.update(
             thermo_window_ps=window,
-            scope="Closed absolute ps interval within each retained production window. Equal native observation weights; actual first/last times may differ. No interpolation or paired-time assumption. Within-run SEM assumes stationarity. OpenMM replica SEM assumes independent seeds within a report. No pooling across reports.",
+            thermo_window_origin=window_origin,
+            scope=(
+                "Closed ps interval since each run's first retained observation, not equilibration or evidence of matched conditions. "
+                if relative
+                else "Closed absolute ps interval within each retained production window. "
+            )
+            + "Equal native observation weights; actual first/last times may differ. No interpolation or paired-time assumption. Within-run SEM assumes stationarity. OpenMM replica SEM assumes independent seeds within a report. No pooling across reports.",
         )
     for condition in conditions:
         name = condition["label"]
@@ -216,7 +242,14 @@ def _publish(result: JsonDict, encoded: bytes, destination: Path) -> JsonDict:
             title=(
                 "Run means and available within-run SEM"
                 if "thermo_window_ps" not in result
-                else "Run means over " + " to ".join(map(str, result["thermo_window_ps"])) + " ps"
+                else "Run means over "
+                + " to ".join(map(str, result["thermo_window_ps"]))
+                + " ps"
+                + (
+                    " since first retained sample"
+                    if result["thermo_window_origin"] == "first_retained"
+                    else ""
+                )
             ),
             kind="scatter",
             x_axis=dict(

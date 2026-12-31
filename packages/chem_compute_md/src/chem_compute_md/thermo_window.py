@@ -8,6 +8,7 @@ import io
 import json
 import math
 from collections.abc import Callable
+from decimal import Decimal
 from pathlib import Path
 
 import numpy as np
@@ -40,6 +41,8 @@ def recut(
     row: JsonDict,
     engine: str,
     window: list[float],
+    *,
+    first_retained: bool = False,
 ) -> JsonDict:
     if manifest.get("schema_version") != f"chem.compute.md.{engine}-thermo.v1":
         raise ValueError("wrong engine or unsupported thermo manifest")
@@ -89,6 +92,13 @@ def recut(
         raise ValueError("archived OpenMM column disagrees with its retained mean")
     # Never bring back observations excluded from the original report.
     lo, hi = window
+    clock = {}
+    if first_retained:
+        # Use the reported decimal ps labels; 0.1 + 0.2 must not exclude
+        # an observation at 0.3 on a closed boundary.
+        origin = Decimal(str(float(times[skip])))
+        lo, hi = (float(origin + Decimal(str(offset))) for offset in window)
+        clock = dict(first_retained_ps=float(origin), requested_absolute_window_ps=[lo, hi])
     if lo < times[skip] or hi > times[-1]:
         raise ValueError("window outside retained production interval")
     start = int(np.searchsorted(times, lo))
@@ -96,6 +106,10 @@ def recut(
     if stop - start < 2:
         raise ValueError("need at least two real observations per requested window")
     selected = data[start:stop]
+    if first_retained:
+        clock["observed_elapsed_ps"] = [
+            float(Decimal(str(float(t))) - origin) for t in selected[[0, -1], 0]
+        ]
     estimate = sampling_diagnostics(
         selected,
         sample_count=len(selected),
@@ -115,6 +129,7 @@ def recut(
         csv_sha256=digest,
         first_data_row=start,
         last_data_row=stop - 1,
+        **clock,
     )
 
 

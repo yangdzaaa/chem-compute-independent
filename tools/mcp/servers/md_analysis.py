@@ -622,7 +622,8 @@ def tools() -> list[ToolSpec]:
                     }, required=["destination"]) | {
                         "description":"OpenMM, LAMMPS or GROMACS project only. With execute=true, write full production CSV per series and one selected trace to a new report directory directly under path. Never edits existing outputs."
                     },
-                    "thermo_window_ps":{**edges,"minItems":2,"maxItems":2,"description":"With thermo_saved pointing to pinned manifest.json files rather than analysis.json. Recompute each mean and diagnostics over this closed absolute ps interval using archived CSVs, without reintroducing discarded rows or interpolating. OpenMM may also select another archived comparison column."},
+                    "thermo_window_origin":{"enum":["absolute","first_retained"],"description":"Only with thermo_window_ps. Default absolute; first_retained measures ps from each run's first archived selected observation, not an equilibration estimate."},
+                    "thermo_window_ps":{**edges,"minItems":2,"maxItems":2,"description":"With thermo_saved pointing to pinned manifest.json files rather than analysis.json. Recompute each mean and diagnostics over this closed ps interval (absolute by default) using archived CSVs, without reintroducing discarded rows or interpolating. OpenMM may also select another archived comparison column."},
                     "thermo_saved":{"type":"array","minItems":2,"maxItems":6,
                         "items":object_schema({
                             "label":{"type":"string","pattern":"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,11}$"},
@@ -1595,6 +1596,8 @@ def md_analysis_energy_table(arguments: JsonDict) -> JsonDict:
     engines = {"openmm_production", "lammps_production", "gromacs_energy", "thermo_saved"}.intersection(arguments)
     if len(engines) > 1:
         raise ValueError("choose one thermo engine")
+    if "thermo_window_origin" in arguments and "thermo_window_ps" not in arguments:
+        raise ValueError("thermo_window_origin requires thermo_window_ps")
     if "thermo_window_ps" in arguments and "thermo_saved" not in arguments:
         raise ValueError("thermo_window_ps requires saved thermo manifests")
     production = bool(engines)
@@ -1620,6 +1623,7 @@ def md_analysis_energy_table(arguments: JsonDict) -> JsonDict:
             result = compare(
                 paths.file, arguments["thermo_saved"], column, destination,
                 window=arguments.get("thermo_window_ps"),
+                window_origin=arguments.get("thermo_window_origin", "absolute"),
             )
         elif "gromacs_energy" in arguments:
             from chem_compute_md.gromacs_thermo import summarize as summarize_gromacs
