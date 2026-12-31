@@ -3,8 +3,10 @@
 import json
 import math
 import re
+from collections.abc import Callable
 from functools import partial
 from itertools import pairwise
+from typing import Any
 
 from scipy.constants import Boltzmann, h, physical_constants
 from scipy.special import logsumexp
@@ -667,7 +669,9 @@ def weighted_spectrum(request, rows, read):
     return result
 
 
-def _thermal_sources(spec, read):
+def _thermal_sources(
+    spec: dict[str, Any], read: Callable[[str], tuple[bytes, str]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Expand only selected, complete vibrational ensembles to normal manual bindings."""
     allowed = {"reaction_path", "reaction_sha256", "species", "case_ids", "spectral_case_id",
                "kind", "fwhm", "options"}
@@ -694,7 +698,7 @@ def _thermal_sources(spec, read):
     else:
         raise ValueError("spectral_temperature_cases_require_cycle_report")
 
-    def complete(case):
+    def complete(case: dict[str, Any]) -> list[dict[str, Any]]:
         ensemble = case["ensembles"].get(name, {})
         selected = [row for row in case.get("conformers", []) if row["species"] == name]
         if (ensemble.get("status") != "complete" or not selected
@@ -714,11 +718,13 @@ def _thermal_sources(spec, read):
         if not finite(width) or width <= 0 or not finite(scale) or scale <= 0:
             raise ValueError("positive_spectrum_width_and_scale_required")
         laser = settings.get("laser_wavelength_nm")
-        limit = 1e7 / laser if spec["kind"] == "raman" and finite(laser) and laser > 0 else math.inf
+        limit = 1e7 / laser if spec["kind"] == "raman" and laser is not None and finite(laser) and laser > 0 else math.inf
         centers = [v * scale for row in inventory for v in row["frequencies_cm1"] if finite(v) and 0 < v < limit]
         if centers:
             settings["bounds"] = list(default_spectrum_bounds(centers, width))
-    sources, weighted, groups = [], [], {}
+    sources: list[dict[str, Any]] = []
+    weighted: list[dict[str, Any]] = []
+    groups: dict[str, list[dict[str, int]]] = {}
     for key in targets:
         target = cases[key]
         complete(target)

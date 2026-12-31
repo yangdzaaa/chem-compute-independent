@@ -472,7 +472,10 @@ def _match(params, read, result):
     ))
 
 
-def check_initial_direction(data, mode_cm1, frame, order, path, limit):
+def check_initial_direction(
+    data: dict[str, Any], mode_cm1: float, frame: tuple[list[int], list[list[float]]],
+    order: list[int], path: dict[str, Any], limit: float,
+) -> dict[str, Any]:
     """Compare the signed change in pair distances, independent of rigid orientation."""
     if not finite(limit) or not 0 < limit <= 1:
         raise ValueError("invalid_irc_mode_overlap_threshold")

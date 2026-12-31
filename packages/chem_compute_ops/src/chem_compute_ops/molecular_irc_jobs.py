@@ -446,7 +446,7 @@ def _checked_frames(record, mapping, numbers, direction, state, model, masses, s
     return frames
 
 
-def _handoff_source(source, mapping):
+def _handoff_source(source: dict[str, Any], mapping: list[int]) -> dict[str, Any]:
     return {"path": source["path"], "expected_sha256": source["sha256"],
             "segment_index": source["segment"]["segment_index"], "atom_map": mapping,
             **({"expected_trajectory_sha256": source["trajectory"]["sha256"]} if "trajectory" in source else {}),

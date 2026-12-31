@@ -16,7 +16,9 @@ def _ensemble_row(group: dict[str, Any], sources: list[dict[str, Any]]) -> dict[
         raise ValueError("plot_requires_available_weighted_spectra:" + group["reason"])
     binding = group["request"]
     first = sources[group["members"][0]["case"]]
-    members, sticks, omitted = [], [], []
+    members: list[dict[str, Any]] = []
+    sticks: list[dict[str, Any]] = []
+    omitted: list[dict[str, Any]] = []
     outputs = {}
     for member in group["members"]:
         row = sources[member["case"]]
