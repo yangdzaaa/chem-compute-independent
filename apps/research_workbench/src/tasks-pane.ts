@@ -1,7 +1,7 @@
 import { InputDialog } from "@jupyterlab/apputils";
 import { WorkbenchApi, errorText } from "./api";
 import { download, type Structure } from "./structure-visuals";
-import { analysisAlert, compareSites, comparisonCsv, comparisonNotice, hasAnalysisValues, jobGroup, activeReading, formatDiagnostic, formatDuration, formatEndpointReview, formatLocalTime, formatMonitor, formatResource, formatSource, formatStatus, formatText, frameFlagged, frameReading, measurement, operationFeedback, progressReading, rawValue, regionalForceCounts, resultValues, reviewNotes, snapshotOnly, taskActionReason, taskEngine } from "./task-presentation";
+import { analysisAlert, compareSites, comparisonCsv, comparisonNotice, metricComparison, metricOptions, metricCsv, hasAnalysisValues, jobGroup, activeReading, formatDiagnostic, formatDuration, formatEndpointReview, formatLocalTime, formatMonitor, formatResource, formatSource, formatStatus, formatText, frameFlagged, frameReading, measurement, operationFeedback, progressReading, rawValue, regionalForceCounts, resultValues, reviewNotes, snapshotOnly, taskActionReason, taskEngine } from "./task-presentation";
 
 type Task = Record<string, any>;
 
@@ -124,6 +124,7 @@ export class TasksPane {
   private readonly compareTable = document.createElement("div");
   private readonly count = document.createElement("span");
   private page = 0;
+  private metricKey = "";
   private readonly compared = new Map<string, string>();
   private playback?: { key: string; view: HTMLDetailsElement };
   private selectionRevision = 0;
@@ -417,7 +418,7 @@ export class TasksPane {
   }
 
   private comparisonKey(task: Task): string {
-    return JSON.stringify([this.api.project.id, this.runKey(task), task.analysis_id, task.output_identity, task.review, task.endpoint_review]);
+    return JSON.stringify([this.api.project.id, this.api.project.root, this.runKey(task), task.analysis_id, task.output_identity, task.review, task.endpoint_review]);
   }
 
   private comparisonTools(rows: Task[]): () => void {
@@ -431,25 +432,72 @@ export class TasksPane {
     };
     if (this.compared.size && (!ready() || selection(rows).length !== this.compared.size)) reset();
     clear.textContent = "清空选择";
+    const picker = document.createElement("select"), preview = document.createElement("section");
+    picker.setAttribute("aria-label", "对照所选指标");
+    preview.setAttribute("aria-label", "所选指标对照");
     const update = () => {
-      save.textContent = "导出所选 CSV（" + this.compared.size + "）";
+      const chosen = selection(rows);
+      const options = metricOptions(chosen);
+      if (!options.some(item => item.key === this.metricKey)) this.metricKey = "";
+      const all = document.createElement("option");
+      all.value = ""; all.textContent = "全部列 · 可选单项对照";
+      picker.replaceChildren(all);
+      for (const {label, key, count} of options) {
+        const option = document.createElement("option");
+        option.value = key; option.textContent = label + " · " + count + "/" + chosen.length;
+        picker.append(option);
+      }
+      picker.value = this.metricKey;
+      picker.disabled = !chosen.length;
+      preview.replaceChildren();
+      const result = metricComparison(chosen, this.metricKey);
+      if (result) {
+        const note = document.createElement("p"), table = document.createElement("table");
+        note.textContent = result.notice;
+        const header = table.createTHead().insertRow(), body = table.createTBody();
+        for (const label of ["所选任务", "引擎", result.label, "记录口径", "标签与复核项"]) {
+          const cell = document.createElement("th"); cell.scope = "col"; cell.textContent = label; header.append(cell);
+        }
+        for (const {task, engine, value, context, notes} of result.rows) {
+          const row = body.insertRow(), link = document.createElement("button");
+          link.textContent = this.id(task);
+          link.onclick = () => { this.comparison.open = false; this.choose(task); };
+          row.insertCell().append(link);
+          for (const text of [engine, value, context, notes]) row.insertCell().textContent = String(text ?? "—");
+        }
+        preview.append(note, table);
+      }
+      save.textContent = (result ? "导出所选指标 CSV（" : "导出所选 CSV（") + this.compared.size + "）";
       save.disabled = !ready() || !this.compared.size;
       clear.disabled = !this.compared.size;
     };
+    picker.onchange = () => { this.metricKey = picker.value; update(); };
     update();
     clear.onclick = () => { this.compared.clear(); this.renderComparison(this.filtered()); };
-    save.onclick = () => {
+    save.onclick = async () => {
       if (!this.compared.size || this.collection !== "已回收有分析值") return;
       if (this.loading) { this.notify("请等待任务刷新完成后再导出。", true); return; }
+      const metric = this.metricKey;
+      if (metric) {
+        // Reconcile the chosen analysis IDs and output identities with current receipts.
+        // A changed selection while the GET is in flight is not authorization for a new export.
+        const before = new Map(this.compared), revision = this.selectionRevision;
+        await this.refresh();
+        if (this.closed || revision !== this.selectionRevision || this.metricKey !== metric ||
+            !this.comparison.open || before.size !== this.compared.size ||
+            [...before].some(([id, key]) => this.compared.get(id) !== key)) return;
+      }
       const chosen = selection(this.filtered());
       if (!ready() || chosen.length !== this.compared.size) {
         reset(); this.renderComparison(this.filtered()); return;
       }
-      const csv = comparisonCsv(this.api.project.id, chosen);
-      download(new Blob([csv], {type: "text/csv;charset=utf-8"}), "recorded-analysis.csv");
+      const result = metricComparison(chosen, metric);
+      if (metric && !result) return;
+      const csv = result ? metricCsv(this.api.project.id, result) : comparisonCsv(this.api.project.id, chosen);
+      download(new Blob([csv], {type: "text/csv;charset=utf-8"}), result ? "recorded-metric.csv" : "recorded-analysis.csv");
     };
-    bar.append(save, clear);
-    this.compareTable.append(bar);
+    bar.append(picker, save, clear);
+    this.compareTable.append(bar, preview);
     return update;
   }
 

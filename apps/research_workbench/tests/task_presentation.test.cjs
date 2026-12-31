@@ -169,10 +169,15 @@ test("CSV uses only a verified MSD candidate and preserves the actual lag window
   const csv=exportsObject.comparisonCsv("project",[task]);
   assert.match(csv,/候选 D \(cm²\/s\).*实际拟合滞后起点 \(ps\).*实际拟合滞后终点 \(ps\)/);
   assert.match(csv,/0\.00001,1235,1238,4,7,"a{64}".*科学资格未评估/);
+  const metric = () => exportsObject.metricComparison([task], "candidate_diffusion_cm2_s");
+  const compact = exportsObject.metricCsv("project", metric());
+  assert.match(compact,/候选 D \(cm²\/s\)/);
+  assert.match(compact,/0\.00001,.*1235–1238 ps.*4\/7.*科学资格未评估.*a{64}/);
   for (const change of [{slope:1}, {source_sha256:"f".repeat(64)}, {actual_fit_window:[1,0]},
     {qualification:"accepted"}, {profile_id:null}]) {
     obs.msd_fit_diagnostics={...fit,...change};
     assert.ok(!exportsObject.hasAnalysisValues(task));
+    assert.equal(metric(),undefined);
     assert.doesNotMatch(exportsObject.comparisonCsv("project",[task]).split("\r\n")[1],/候选 D|0\.00001/);
   }
 });

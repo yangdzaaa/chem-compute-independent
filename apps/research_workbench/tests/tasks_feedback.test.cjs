@@ -1414,3 +1414,89 @@ test("recovery source picker makes a preview distinct from creating another run"
     assert.doesNotMatch(choices[1].label,/unrelated/);
   } finally { chooseInput=saved; }
 });
+
+test("one metric compares cross-page selections with original values, qualifications and source-bound export", async () => {
+  const rows = Array.from({length:51},(_,i)=>({
+    task_id:"trial-"+i,engine:"gaussian",calculation_id:"calc-"+i,analysis_id:"parse-"+i,
+    output_origin:"collected",output_identity:{"out.log":{bytes:3,sha256:"c".repeat(64)}},
+    review:{analysis_id:"parse-"+i,observations:i===50?{sum_electronic_thermal_gibbs_hartree:-1.111111123,temperature_kelvin:300,pressure_atm:1}:
+      i===1?{energy_hartree:-99,energy_scope:"QM",energy_label:"other"}:
+      {sum_electronic_thermal_gibbs_hartree:0,temperature_kelvin:298.15,pressure_atm:1}}
+  }));
+  const project = {id:"demo",root:"/private"};
+  const api={project,get:async()=>({tasks:structuredClone(rows)})};
+  const pane=new TasksPane(new Element("section"),api,()=>{},()=>false,()=>{});
+  await pane.refresh();
+  pane.filter.value="trial";pane.filter.oninput();
+  pane.collectionFilters.get("已回收有分析值").onclick();
+  const named = label=>all(pane.compareTable).find(n=>n.attributes["aria-label"]===label);
+  const button = text=>all(pane.compareTable).find(n=>n.tagName==="button"&&n.textContent.startsWith(text));
+  function check(i) {const box=named("选择分析 trial-"+i);box.checked=true;box.onchange();}
+  check(0);check(1);button("下一页").onclick();check(50);
+  const picker=named("对照所选指标");
+  assert.ok(picker,"must not have to export all columns to see both pages");
+  picker.value="sum_electronic_thermal_gibbs_hartree";picker.onchange();
+  const preview=()=>named("所选指标对照");
+  assert.match(preview().textContent,/记录 G \(Eh\).*trial-0.*298.15 K.*trial-1.*缺测.*trial-50.*-1.111111123.*300 K/);
+  assert.match(preview().textContent,/口径.*不一致/);
+  assert.doesNotMatch(preview().textContent,/trial-3|-99/);
+  await button("导出所选指标").onclick();
+  const {blob,name}=downloads.pop();
+  assert.equal(name,"recorded-metric.csv");
+  const csv=await blob.text();
+  assert.match(csv,/记录 G \(Eh\)/);
+  assert.equal(csv.trim().split("\r\n").length,4);
+  assert.match(csv,/demo.*trial-0.*calc-0.*parse-0.*?,0,.*298.15 K/);
+  assert.match(csv,/trial-1.*缺测/);
+  assert.doesNotMatch(csv,/private|-99|SCF|undefined/);
+  assert.equal(pane.page,1);
+  assert.equal(pane.filter.value,"trial");
+  rows[50].output_identity["out.log"].sha256="e".repeat(64);
+  await button("导出所选指标").onclick();
+  assert.equal(downloads.length,0);
+  assert.equal(pane.compared.size,0);
+});
+
+test("single energy field never substitutes SCF, endpoint energy or another scope, including zero and missing data", () => {
+  const data = [
+    {energy_hartree:-4,energy_scope:"QM",energy_label:"HF",last_scf_energy_hartree:-77},
+    {energy_hartree:0,energy_scope:"total",energy_label:"=unsafe"},
+    {last_scf_energy_hartree:-5},
+  ].map((observations,i)=>({task_id:"t"+i,engine:"orca",calculation_id:"run"+i,analysis_id:"parse"+i,
+    endpoint_review:{original_species_metric_eligible:true,original_species_energy_ev:-88},
+    review:{analysis_id:"parse"+i,observations}}));
+  const result=presentation.metricComparison(data,"energy_hartree");
+  assert.match(result.notice,/口径不一致/);
+  const csv=presentation.metricCsv("project",result);
+  assert.match(csv,/t0.*,-4,"HF · QM"/);
+  assert.match(csv,/t1.*,0,"'=unsafe · total"/);
+  assert.match(csv,/t2.*,"","缺测或不适用"/);
+  assert.doesNotMatch(csv,/-5|-77|-88/);
+  data[0].review.source_issue="changed";
+  assert.equal(presentation.metricComparison(data,"energy_hartree"),undefined);
+});
+
+test("metric download cannot finish under a namesake project, another selection or an inactive task view", async () => {
+  const task = {task_id:"A",engine:"orca",calculation_id:"run",analysis_id:"parse",
+    output_origin:"collected",output_identity:{"a.out":{bytes:1,sha256:"f".repeat(64)}},
+    review:{analysis_id:"parse",observations:{energy_hartree:-3}}};
+  for(const change of ["project","path","metric","cleared","left"]){
+    const project={id:"first",name:"water",root:"/first/water"};
+    const api={project,get:async()=>({tasks:[task]})};
+    const pane=new TasksPane(new Element("section"),api,()=>{},()=>false,()=>{});
+    await pane.refresh();pane.collectionFilters.get("已回收有分析值").onclick();
+    const named = label=>all(pane.compareTable).find(n=>n.attributes["aria-label"]===label);
+    const box=named("选择分析 A");box.checked=true;box.onchange();
+    const picker=named("对照所选指标");picker.value="energy_hartree";picker.onchange();
+    let release;
+    api.get=()=>new Promise(resolve=>{release=resolve});
+    const pending=all(pane.compareTable).find(n=>n.tagName==="button"&&n.textContent.startsWith("导出所选指标")).onclick();
+    if(change==="project")project.id="second";
+    if(change==="path")project.root="/second/water";
+    if(change==="metric"){picker.value="";picker.onchange();}
+    if(change==="cleared")all(pane.compareTable).find(n=>n.textContent==="清空选择").onclick();
+    if(change==="left")pane.leaveView();
+    release({tasks:[task]});await pending;
+    assert.equal(downloads.length,0,change);
+  }
+});

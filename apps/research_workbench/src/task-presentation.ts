@@ -208,6 +208,67 @@ function csvCell(value: unknown): string {
   return '"' + safe.replace(/"/g, '""') + '"';
 }
 
+const diffusionMetric = "candidate_diffusion_cm2_s";
+const metrics: [string, string][] = [...comparisonFields, ["候选 D (cm²/s)", diffusionMetric]];
+
+function metricValue(task: Record<string, any>, key: string): number | undefined {
+  if (key === diffusionMetric) return exportFit(task)?.candidate_diffusion_cm2_s;
+  return comparisonNumber(task.review.observations, key);
+}
+
+export function metricOptions(tasks: Record<string, any>[]) {
+  return metrics.map(([label, key]) => ({
+    label, key, count: tasks.filter(t => metricValue(t, key) !== undefined).length
+  })).filter(item => item.count);
+}
+
+// Context is descriptive, never evidence that two methods/constraints are equivalent.
+function metricContext(task: Record<string, any>, key: string): string {
+  const obs = task.review.observations;
+  const scope = obs.energy_scope || "能量范围未记录";
+  if (key === "energy_hartree") return (obs.energy_label || "能量定义未记录") + " · " + scope;
+  if (key === "last_scf_energy_hartree") return "末次 SCF · " + scope;
+  if (key === "sum_electronic_thermal_gibbs_hartree") {
+    const t = obs.temperature_kelvin, p = obs.pressure_atm;
+    return [Number.isFinite(t) ? t + " K" : "缺温度", Number.isFinite(p) ? p + " atm" : "缺压力", scope].join(" · ");
+  }
+  if (key === diffusionMetric) {
+    const fit = exportFit(task)!;
+    return "实际滞后 " + fit.actual_fit_window.join("–") + " ps · 拟合 " + fit.fit_count + "/" + fit.sample_count +
+      " 点 · 科学资格未评估";
+  }
+  if (key === "active_max_force_ev_per_ang")
+    return "活动自由度 " + (obs.active_degrees_of_freedom ?? "未记录") + " · 请核对约束";
+  return [task.review.task_family, obs.analysis_kind].filter(Boolean).join(" · ") || "计算类型未记录";
+}
+
+export function metricComparison(tasks: Record<string, any>[], key: string) {
+  const label = metrics.find(([, field]) => key === field)?.[0];
+  if (!label || !tasks.length || !tasks.every(hasAnalysisValues)) return;
+  const rows = tasks.map(task => {
+    const value = metricValue(task, key);
+    const context = value === undefined ? "缺测或不适用" : metricContext(task, key);
+    return {task, value, context, engine: taskEngine(task),
+      notes: reviewNotes(task.review)};
+  });
+  const measured = rows.filter(row => row.value !== undefined);
+  if (!measured.length) return;
+  const different = new Set(measured.map(row => JSON.stringify([row.engine, row.context]))).size > 1;
+  const notice = (different ? "引擎或记录口径不一致，不能直接比较。" : "同单位不代表方法、约束或条件相同。") +
+    "仅列已记录原值，不排名，未重读源文件。";
+  return {label, rows, notice, key};
+}
+
+export function metricCsv(project: string, result: NonNullable<ReturnType<typeof metricComparison>>): string {
+  const fit = result.key === diffusionMetric;
+  const headers = ["项目 ID", "任务 ID", "引擎", "计算 ID", "分析 ID", result.label, "记录口径",
+    ...(fit ? ["XVG SHA-256"] : []), "标签与复核项", "说明"];
+  const rows = result.rows.map(({task, value, context, notes, engine}) =>
+    [project, task.task_id, engine, task.calculation_id, task.analysis_id, value, context,
+      ...(fit ? [exportFit(task)?.source_sha256] : []), notes, result.notice]);
+  return "\ufeff" + [headers, ...rows].map(row => row.map(csvCell).join(",")).join("\r\n") + "\r\n";
+}
+
 export const comparisonNotice = "仅导出已记录的分析值，未重读文件。空白表示缺测或不适用。不同方法、约束、能量定义或热力学条件不能直接比较。";
 
 export function comparisonCsv(project: string, tasks: Record<string, any>[]): string {
