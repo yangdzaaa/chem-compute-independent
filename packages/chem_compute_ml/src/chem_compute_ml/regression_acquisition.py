@@ -38,7 +38,9 @@ if TYPE_CHECKING:
         MultiobjectiveSelection,
     )
 
-MULTIOBJECTIVE_METHODS = ("multiobjective_pareto_v1", "multiobjective_botorch_qlognehvi_v1")
+MANUAL = "manual_selection_v1"
+JOINT_MANUAL = "multiobjective_manual_selection_v1"
+MULTIOBJECTIVE_METHODS = ("multiobjective_pareto_v1", "multiobjective_botorch_qlognehvi_v1", JOINT_MANUAL)
 
 
 class AcquisitionRow(_Record):
@@ -96,6 +98,10 @@ class Acquisition(_Record):
     cost_unit: ExactIdentifier
     continuation: AcquisitionContinuation | None = Field(default=None, exclude_if=lambda value: value is None)
     exclude_candidates: list[ExactIdentifier] = Field(default_factory=list, exclude_if=lambda value: not value)
+    manual_sample_ids: list[ExactIdentifier] = Field(
+        default_factory=list, min_length=1, exclude_if=lambda value: not value,
+        description="Exact ordered choices this round only; no automatic additions or substitutions.",
+    )
     diversity_weight: float = Field(ge=0, le=1)
     outside: Literal["explore", "exclude"]
     constraints: AcquisitionConstraints | None = Field(
@@ -482,12 +488,16 @@ def propose(request, predictions, input_links, domain, scale, center, vectors, c
         from ase.data import atomic_numbers
     constraints = plan.constraints
     by_vector = dict(zip(by_id, vectors, strict=True))
-    eligible, unavailable = {}, Counter()
+    manual = plan.manual_sample_ids
+    requested = set(manual)
+    eligible = {}
+    unavailable: Counter[str] = Counter()
     protected_groups = set()
     group_labels = {}
     conflicting_groups = set()
     for group, row in zip(groups, plan.rows, strict=True):
         key = row.sample_id
+        before = unavailable.copy() if key in requested else None
         identity = row.model_dump()
         identity.update(links[key])
         metadata = context.get(key, {})
@@ -568,6 +578,9 @@ def propose(request, predictions, input_links, domain, scale, center, vectors, c
             unavailable.update(outcomes["excluded"][key])
         else:
             eligible[key] = (group, identity)
+        if before is not None and key not in eligible:
+            reasons = ",".join(sorted(unavailable - before))
+            raise ValueError(f"manual_selection_ineligible:{key}:{reasons}")
     for key, (group, _) in list(eligible.items()):
         if group in protected_groups:
             del eligible[key]
@@ -575,6 +588,20 @@ def propose(request, predictions, input_links, domain, scale, center, vectors, c
         elif group in conflicting_groups:
             del eligible[key]
             unavailable["conflicting_group_category"] += 1
+    if manual:
+        if len(manual) != len(set(manual)) or len(manual) > plan.count:
+            raise ValueError("manual_selection_duplicate_or_over_count")
+        for key in manual:
+            if key not in by_id:
+                raise ValueError("manual_selection_unknown:" + key)
+            if key not in eligible:
+                raise ValueError("manual_selection_linked_holdout_or_conflict:" + key)
+        if sum(eligible[key][1]["cost"] for key in manual) > plan.budget:
+            raise ValueError("manual_selection_over_budget")
+        if len({eligible[key][0] for key in manual}) != len(manual):
+            raise ValueError("manual_selection_linked_candidates")
+        if outcomes is not None and len({tuple(by_vector[key]) for key in manual}) != len(manual):
+            raise ValueError("manual_selection_repeated_joint_descriptors")
     pareto = plan.selection_mode == "pareto"
     bayesian = outcomes is None and plan.bayesian is not None
     batch_acquisition = outcomes.get("batch_acquisition") if outcomes is not None else None
@@ -616,11 +643,44 @@ def propose(request, predictions, input_links, domain, scale, center, vectors, c
             )
     else:
         ranks = {key: 0 for key in eligible}
+    has_spread = all(by_id[key].get("tree_std") is not None for key in eligible)
+    base = dict(
+        parameters=plan.model_dump(exclude={"rows"}),
+        artifact_sha256=request.expected_sha256,
+        parent_request_sha256=artifact["request_sha256"],
+        dataset_sha256=training_data["sha256"],
+        pool_sha256=pool_digest,
+        available=len(eligible), excluded=dict(unavailable), cost_unit=plan.cost_unit,
+    )
+    if prior_structures:
+        base["electronic_review"] = dict(
+            purpose_sha256=purposes, known_structures=review,
+            same_pool_observations=len(observations) - len(set(observations.values())) if observations else None,
+            scope="Same declared model target, reference, settings and electronic observations. "
+                  "No inference of energy equivalence or actual payment.",
+        )
+    if manual:
+        # Keep eligible-pool diagnostics but never fill, substitute or attribute
+        # an algorithmic score to a caller's choices.
+        choices = [dict(eligible[key][1], domain=domains[key]["status"]) for key in manual]
+        reviewed = dict(
+            **base, selected=choices, cost=sum(row["cost"] for row in choices),
+            method=MANUAL if outcomes is None else JOINT_MANUAL, selection_mode="manual",
+            selection_scope="Caller-selected eligible IDs in supplied order. No optimization or submission.",
+        )
+        if outcomes is None:
+            reviewed["selected_predictions"] = {key: by_id[key] for key in manual}
+            reviewed["uncertainty_basis"] = "Tree spread is a heuristic." if has_spread else "unavailable"
+        if pareto:
+            reviewed["pareto_front_ids"] = sorted(key for key, rank in ranks.items() if rank == 0)
+            if plan.front_verification:
+                reviewed["front_verification"] = verification
+        return reviewed | {"plan_sha256": digest(reviewed)}
+
     indices = {key: index for index, key in enumerate(eligible)}
     normalized = (np.asarray([by_vector[key] for key in eligible]) - center) / scale if eligible else None
 
     # Rank by tree disagreement, then favor descriptor distance from the chosen batch.
-    has_spread = all(by_id[key].get("tree_std") is not None for key in eligible)
     if outcomes is None and not pareto and not bayesian and not has_spread:
         raise ValueError("acquisition_requires_ensemble_uncertainty")
     spreads = {key: by_id[key].get("tree_std") or 0.0 for key in eligible}
@@ -720,16 +780,9 @@ def propose(request, predictions, input_links, domain, scale, center, vectors, c
             "pareto_tree_disagreement_and_diversity_v1" if has_spread
             else "pareto_prediction_cost_and_diversity_v1"
         ) if pareto else "tree_disagreement_and_greedy_feature_diversity_v1",
-        parameters=plan.model_dump(exclude={"rows"}),
-        artifact_sha256=request.expected_sha256,
-        parent_request_sha256=artifact["request_sha256"],
-        dataset_sha256=training_data["sha256"],
-        pool_sha256=pool_digest,
+        **base,
         selected=selected,
-        available=len(eligible),
-        excluded=dict(unavailable),
         cost=plan.budget - remaining,
-        cost_unit=plan.cost_unit,
         random_baseline=dict(
             selected=random_selected,
             count=len(random_selected),
@@ -773,13 +826,6 @@ def propose(request, predictions, input_links, domain, scale, center, vectors, c
             method="botorch_log_ei_cost_and_diversity_v1", selection_mode="bayesian",
             bayesian=bayes_report, uncertainty_basis="Exploratory fixed GP posterior.",
             selection_scope="Deterministic budget selection with a fixed posterior across the batch.",
-        )
-    if prior_structures:
-        result["electronic_review"] = dict(
-            purpose_sha256=purposes, known_structures=review,
-            same_pool_observations=len(observations) - len(set(observations.values())) if observations else None,
-            scope="Same declared model target, reference, settings and electronic observations. "
-                  "No inference of energy equivalence or actual payment.",
         )
     return result | {"plan_sha256": digest(result)}
 
@@ -869,6 +915,12 @@ def _check_feedback_budget(
         selection = selection_type.model_validate({**parameters, "rows": rows})
     except ValueError as exc:
         raise ValueError(error) from exc
+    method = MANUAL if selection_type is Acquisition else JOINT_MANUAL
+    if (
+        bool(selection.manual_sample_ids) != (plan.get("method") == method)
+        or (selection.manual_sample_ids and selection.manual_sample_ids != [row.sample_id for row in selection.rows])
+    ):
+        raise ValueError("manual_selection_feedback_mismatch")
     if selection.continuation:
         model, pool = plan.get("artifact_sha256"), plan.get("pool_sha256")
         if not isinstance(model, str) or not isinstance(pool, str):
@@ -879,7 +931,7 @@ def _check_feedback_budget(
     total = sum(row.cost for row in selection.rows)
     if selection_type is not Acquisition and (
         type(plan.get("selection_shortfall")) is not int
-        or plan["selection_shortfall"] != selection.count - len(selected)
+        or plan["selection_shortfall"] != (len(selection.manual_sample_ids) or selection.count) - len(selected)
     ):
         raise ValueError(error)
     if (
@@ -914,7 +966,7 @@ def bind_feedback(previous, incoming, provenance, raw, *, joint_projection=False
             "pareto_tree_disagreement_and_diversity_v1",
             "pareto_prediction_cost_and_diversity_v1",
             "botorch_log_ei_cost_and_diversity_v1",
-            *MULTIOBJECTIVE_METHODS,
+            MANUAL, *MULTIOBJECTIVE_METHODS,
         )
         or digest(plan) != feedback.expected_plan_sha256
         or feedback.plan.get("plan_sha256") != feedback.expected_plan_sha256

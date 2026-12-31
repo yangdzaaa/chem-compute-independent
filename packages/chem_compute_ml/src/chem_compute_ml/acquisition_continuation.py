@@ -51,7 +51,9 @@ class AcquisitionContinuation(_Record):
     def check(self, parameters: JsonDict, model: str, pool: str) -> None:
         from chem_compute_ml.matrix_regression import digest
 
-        if self.binding_sha256 != digest([self.history_sha256, model, pool, parameters]):
+        # One-shot caller choices can only narrow the bound eligible pool.
+        limits = {key: value for key, value in parameters.items() if key != "manual_sample_ids"}
+        if self.binding_sha256 != digest([self.history_sha256, model, pool, limits]):
             raise ValueError("acquisition_continuation_model_pool_or_parameters_mismatch")
 
 
@@ -127,6 +129,7 @@ def next_round(
     plan = feedback.plan
     params = dict(plan["parameters"])
     params.pop("continuation", None)
+    params.pop("manual_sample_ids", None)
     ledger = options.budget
     report: JsonDict = dict(
         status="blocked", parameters=None, previous_plan_sha256=feedback.expected_plan_sha256,

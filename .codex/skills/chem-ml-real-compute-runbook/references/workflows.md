@@ -46,6 +46,23 @@
 - 再用原预测请求和原始 `rows`。单目标将 `artifact`、`expected_sha256` 换成新回执的 `artifact`、`artifact_sha256`；多目标换 `bundle`、`expected_bundle_sha256`。用 `receipt.next_round.parameters` **替换**原 `acquisition` 或 `selection`，再补回原 `rows`。不要复用旧预测分页摘要、旧对照模型或旧数据版本校验值。重查候选、前沿和同预算基线。下一次回填将本轮完整 `feedback` 放入 `feedback.previous`。若换池、换价格或变更选样目标，重新核对身份与在途名单，按原手工接口重新规划。
 - 这里按已验证身份排除样本，不将未完成值当标签，也不为在途任务虚构预测值。可对照 [BoTorch 的异步目标掩码](https://botorch.readthedocs.io/en/stable/acquisition.html) 理解按目标区分在途结果的必要性。此交接不模拟在途后验，不提交、扣费或证明标签独立。
 
+### 手工指定本轮子集
+
+已审阅候选预测时，在原单目标 `acquisition` 或多目标 `selection` **内**加入
+`"manual_sample_ids":["8","6","7"]`，用实际样本标识替换例值。保留完整计价
+`rows`、矩阵、模型摘要、原有 `exclude_candidates` 和预算。单目标若已分页，
+用旧页 `page.pool_sha256` 作 `expected_pool_sha256` 复核同一模型与输入；
+这不是含价格的计划摘要。先检查本轮价格和计量单位，再单独留存新计划摘要。
+
+- 列表非空且不超过 `count`，逐一检查总价、组别、保留集和约束；不自动替补、不填满。
+  `selection_mode=manual` 是回执标记，不能作为下一轮输入模式。
+  核对 `selected` 顺序、`selected_predictions`、`cost` 和 `excluded`。
+  树间离散度仅是诊断，不代表人工选择来自算法，也不是置信区间。
+- 依下节预览。只有实际核对过的结果才回填。预览不表示提交或完成。
+  下一轮使用完整 `next_round.parameters` 加原 `rows`；不会沿用人工名单。
+  可重新明确指定本轮子集，或不填而按原策略续选。
+  不要用排除所有未选项的方式模拟手选，这会误挡后续候选。
+
 ### 从所选样本预览计算输入
 
 适用于原始 DOS 样本附带项目内 POSCAR 结构证据、且电子回执返回完整 `dataset` 的情况。将原预测请求放入 `request`，不要删除候选或改变顺序。首次照常选样；批量预览时，在和 `request` 同级的 `selection_structures` 中复用电子分析时的 `workdir`、`dos_batch.samples` 整个列表和单独保存的计划摘要。单目标和联选都走同一工具。每一项需要原来的 `id`、`task_id`、`source_sha256`、`path` 和 `evidence.structure.path`，不按列表位置配对。例中的网格、物理周期轴、截断能和任务类型只演示传参；实际须按体系明确设置。

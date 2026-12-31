@@ -227,6 +227,7 @@ def workflow(tmp_path_factory: pytest.TempPathFactory) -> Iterator[tuple[Path, I
         assert "reuse_descriptors_sha256" in schema["ReusedMatrixBatch"]["properties"]
         for name in ("Acquisition", "MultiobjectiveSelection"):
             assert "continuation" in schema[name]["properties"]
+            assert schema[name]["properties"]["manual_sample_ids"]["minItems"] == 1
         yield Path(project), invoke, descriptors, route
     finally:
         server.terminate()
@@ -407,8 +408,9 @@ def test_reentry_requires_fresh_time_after_the_appended_measurement(call: Invoke
     assert call(again)["receipt"]["acquisition"]["cost"] <= params["budget"]
 
 
+@pytest.mark.parametrize("manual", [False, True])
 def test_backfill_completed_adsorption_only(
-    workflow: tuple[Path, Invoke, Invoke, Invoke], monkeypatch: pytest.MonkeyPatch,
+    workflow: tuple[Path, Invoke, Invoke, Invoke], monkeypatch: pytest.MonkeyPatch, manual: bool,
 ) -> None:
     root, ml, render, route = workflow
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "chem_compute_core/tests"))
@@ -420,7 +422,7 @@ def test_backfill_completed_adsorption_only(
     (back,) = train.pop("additional_batches")
     train.update(render(synthetic.inputs(root)))
     fit = ml(train)["receipt"]
-    pool = root / "pool"
+    pool = root / ("manual_pool" if manual else "pool")
     pool.mkdir()
     args = synthetic.inputs(pool)
     rows = []
@@ -455,9 +457,19 @@ def test_backfill_completed_adsorption_only(
     query = dict(operation="predict_grouped_v1", artifact=fit["artifact"],
                  expected_sha256=fit["artifact_sha256"], **render(preview),
                  acquisition=dict(rows=rows, count=3, diversity_weight=0.5, budget=4, cost_unit="job", outside="explore"))
+    if manual:
+        # The reviewed prediction page is pinned separately from the priced plan.
+        predicted = ml({**{k: v for k, v in query.items() if k != "acquisition"}, "page_size": 4})["receipt"]
+        query["expected_pool_sha256"] = predicted["page"]["pool_sha256"]
+        query["acquisition"].update(manual_sample_ids=["8", "6", "7"], count=4)
     result = ml(query)
     assert "receipt" in result, str(result)[:500]
     plan = result["receipt"]["acquisition"]
+    if manual:
+        assert plan["method"] == "manual_selection_v1" and plan["cost"] == 3
+        assert [r["sample_id"] for r in plan["selected"]] == ["8", "6", "7"]
+        assert not any("acquisition_score" in r for r in plan["selected"])
+        assert all("tree_std" in r for r in plan["selected_predictions"].values())
     done, failed, running = [s["sample_id"] for s in plan["selected"]]
     _check_previews(route, root, preview, query, plan, train)
     back.update(render(args))
@@ -472,6 +484,8 @@ def test_backfill_completed_adsorption_only(
     assert "receipt" in refit, str(refit)[:500]
     receipt = refit["receipt"]
     assert receipt["matrix"]["feedback"]["appended"] == [done]
+    query.pop("expected_pool_sha256", None)  # A new fit changes this prediction pin.
+    assert "manual_sample_ids" not in receipt["next_round"]["parameters"]
     query.update(artifact=receipt["artifact"], expected_sha256=receipt["artifact_sha256"],
                  acquisition=dict(receipt["next_round"]["parameters"], rows=rows))
     next_plan = ml(query)["receipt"]["acquisition"]
@@ -590,9 +604,12 @@ def _check_previews(
     _check_joint_previews(route, project, train, query, options)
     wrong_atoms = deepcopy(body)
     wrong_atoms["arguments"]["request"]["dataset"]["sample_metadata"][selected[0]]["atoms"] = [1]
-    assert route(wrong_atoms)["receipt"]["selection_structures"]["blocked"] == {
-        selected[0]: "adsorbate_atom_mismatch",
-    }
+    if "expected_pool_sha256" in query:
+        assert "prediction_pool_digest_mismatch" in route(wrong_atoms)["message"]
+    else:
+        assert route(wrong_atoms)["receipt"]["selection_structures"]["blocked"] == {
+            selected[0]: "adsorbate_atom_mismatch",
+        }
     samples = {sample["id"]: sample for sample in options["samples"]}
     samples[selected[0]]["task_id"] = "different"
     samples[selected[1]]["evidence"]["structure"]["path"] = "../1.pos"
@@ -632,3 +649,60 @@ def _check_joint_previews(
     assert batch["items"] and not batch["blocked"]
     assert batch["plan_sha256"] == result["plan"]["plan_sha256"]
     assert set(batch["items"]) == {r["sample_id"] for r in result["plan"]["selected"]}
+    if "manual_sample_ids" in selection:
+        assert result["plan"]["method"] == "multiobjective_manual_selection_v1"
+        assert result["plan"]["selection_shortfall"] == 0
+        assert set(batch["items"]) == set(selection["manual_sample_ids"])
+        plan = result["plan"]
+        feedback = dict(
+            plan=plan, expected_plan_sha256=plan["plan_sha256"], new_batches={}, next_round={},
+            outcomes={name: [dict(sample_id="6", status="running")] for name in plan["targets"]},
+        )
+        updated = route(dict(body, arguments=dict(
+            project_root=str(project), request=dict(fit, feedback=feedback),
+        )))["receipt"]
+        params = updated["next_round"]["parameters"]
+        assert "manual_sample_ids" not in params and params["budget"] == 1
+        assert set(params["exclude_candidates"]) == {"8", "6", "7"}
+
+
+def test_manual_subset_is_one_round_only_and_cannot_override_a_hold(call: Invoke) -> None:
+    fit, query = _query(call)
+    request = query["acquisition"]
+    request.update(manual_sample_ids=["s12"], exclude_candidates=["s14"])
+    plan = call(query)["receipt"]["acquisition"]
+    assert [row["sample_id"] for row in plan["selected"]] == ["s12"]
+    assert plan["excluded"] == {"excluded_candidate": 1}
+    feedback = dict(plan=plan, expected_plan_sha256=plan["plan_sha256"], new_batches=0,
+                    outcomes=[dict(sample_id="s12", status="running")], next_round={})
+    changed = deepcopy(plan)
+    changed["parameters"]["manual_sample_ids"] = ["s11"]
+    del changed["plan_sha256"]
+    changed["plan_sha256"] = digest(changed)
+    rejected = call(dict(fit, feedback=dict(feedback, plan=changed, expected_plan_sha256=changed["plan_sha256"])))
+    assert "manual_selection_feedback_mismatch" in rejected["message"]
+    params = call(dict(fit, feedback=feedback))["receipt"]["next_round"]["parameters"]
+    assert params["budget"] == 1 and params["exclude_candidates"] == ["s12", "s14"]
+    assert "manual_sample_ids" not in params
+    follow = dict(params, rows=request["rows"])
+    auto = call(dict(query, acquisition=follow))["receipt"]["acquisition"]
+    assert auto["cost"] == 1 and "acquisition_score" in auto["selected"][0]
+    for key in ("s12", "s14"):
+        denied = call(dict(query, acquisition=dict(follow, manual_sample_ids=[key])))
+        assert f"{key}:excluded_candidate" in denied["message"]
+    other = dict(query, acquisition=dict(follow, manual_sample_ids=["s11"]))
+    second = call(other)["receipt"]["acquisition"]
+    assert second["cost"] == 1
+    retry = dict(feedback, previous=feedback, plan=second, expected_plan_sha256=second["plan_sha256"],
+                 outcomes=[dict(sample_id="s11", status="pending")])
+    assert call(dict(fit, feedback=retry))["receipt"]["next_round"]["status"] == "budget_exhausted"
+    for keys, reason in [
+        (["s10"], "over_budget"), (["s11", "s11"], "duplicate_or_over_count"),
+        (["not-in-pool"], "unknown"), (["s11", "s12", "s13"], "duplicate_or_over_count"),
+    ]:
+        bad = call(dict(query, acquisition=dict(request, manual_sample_ids=keys)))
+        assert "manual_selection_" + reason in bad["message"]
+    request["rows"][1]["parent_id"] = "s12"
+    assert "linked_candidates" in call(dict(query, acquisition=dict(
+        request, manual_sample_ids=["s11", "s12"],
+    )))["message"]

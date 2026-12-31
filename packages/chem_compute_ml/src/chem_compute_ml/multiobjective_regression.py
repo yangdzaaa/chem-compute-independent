@@ -97,6 +97,10 @@ class MultiobjectiveSelection(_Record):
     cost_unit: ExactIdentifier
     continuation: AcquisitionContinuation | None = Field(default=None, exclude_if=lambda value: value is None)
     exclude_candidates: list[ExactIdentifier] = Field(default_factory=list, exclude_if=lambda value: not value)
+    manual_sample_ids: list[ExactIdentifier] = Field(
+        default_factory=list, min_length=1, exclude_if=lambda value: not value,
+        description="Exact ordered choices this round only; no automatic additions or substitutions.",
+    )
     diversity_weight: float = Field(ge=0, le=1)
     outside: Literal["explore", "exclude"]
     predicted_at: str | None = None
@@ -550,16 +554,19 @@ def _predict_pool(request):
         plan.pop("pareto_front_ids")
         plan["pareto_front"] = {"count": len(front), "sha256": digest(front)}
     plan["targets"] = proofs
-    plan["diversity_scaling"] = "pooled_training_range_v1"
+    if not selection.manual_sample_ids:
+        plan["diversity_scaling"] = "pooled_training_range_v1"
     plan["units"] = {key: model["artifact"]["target"]["unit"] for key, model in models.items()}
-    plan["selection_shortfall"] = selection.count - len(plan["selected"])
+    requested = len(selection.manual_sample_ids) or selection.count
+    plan["selection_shortfall"] = requested - len(plan["selected"])
     chosen = {row["sample_id"] for row in plan["selected"]}
     plan["selected_predictions"] = {key: value for key, value in scored.items() if key in chosen}
     if comparison is not None:
         plan["disagreement"] = dict(
             target=comparison.target, unit=plan["units"][comparison.target],
             alternative_sha256=comparison.comparison.sha256,
-            scope="Absolute same-target prediction gap. Used within Pareto fronts.",
+            scope="Absolute same-target prediction gap." if selection.manual_sample_ids else
+                  "Absolute same-target prediction gap. Used within Pareto fronts.",
         )
     plan["candidate_analysis_sha256"] = digest([ids, scored, excluded, disagreement])
     plan["plan_sha256"] = digest(plan)
