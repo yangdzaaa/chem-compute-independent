@@ -1848,10 +1848,6 @@ def _child_workload(service, engine, policy, proposals, target_temperature_k):
                            for k in ("input_path", "candidate_id", "level"))
                 or "read_budget_bytes" in spec):
             raise ValueError("explicit_child_input_and_output_required")
-        key = spec["candidate_id"], spec["level"]
-        if key in seen:
-            raise ValueError("ambiguous_followup_output")
-        seen.add(key)
         title = spec["candidate_id"]
         entry = {k: spec[k] for k in ("candidate_id", "level", "input_path", "path", "task_id") if k in spec}
         results.append(entry)
@@ -1903,12 +1899,30 @@ def _child_workload(service, engine, policy, proposals, target_temperature_k):
             entry["status"] = check["status"]
             if "temperature_review" in check:
                 entry["temperature_review"] = check["temperature_review"]
+                if gas_freq:
+                    entry["temperature_review"].update(
+                        scope="gas_frequency_inventory_only",
+                        next_action="仅列出气相频率的温度表;固定几何溶剂单点无需补气相热校正,也不提供溶液自由能。",
+                    )
         except ProjectFileError as exc:
             if exc.status_code != 404:
                 raise
             entry.update(status="unresolved", reason="missing_followup_input")
         except (ValueError, KeyError, OSError, TypeError, IndexError, OverflowError) as exc:
             entry.update(status="unresolved", reason=str(exc))
+    # The same title and energy level can appear in several media. Exclude
+    # jobs outside the reviewed representatives and proven different decks.
+    # Never choose between two possible matches by order or success.
+    for entry in results:
+        if entry["candidate_id"] not in proposals:
+            continue
+        if ("observed_input_sha256" in entry
+                and entry["observed_input_sha256"] != entry["expected_input_sha256"]):
+            continue
+        key = entry["candidate_id"], entry["level"]
+        if key in seen:
+            raise ValueError("ambiguous_followup_output")
+        seen.add(key)
     return results
 
 
@@ -1934,7 +1948,7 @@ def optimization_workload(service, request, params, rows, writer, suffix):
     high = policy.get("single_point_model")
     separate = solvent_on_gas_geometry(policy)
     target = policy.get("temperature_k")
-    if "temperature_k" in policy and (not finite(target) or target <= 0 or separate or "child_review" not in policy):
+    if "temperature_k" in policy and (not finite(target) or target <= 0 or "child_review" not in policy):
         raise ValueError("positive_temperature_requires_thermal_child_review")
     if "single_point_model" in policy and (not isinstance(high, dict)
             or not high.get("method") or not high.get("basis")
@@ -2027,7 +2041,7 @@ def optimization_workload(service, request, params, rows, writer, suffix):
     elif checked and reps:
         action = ("review_fixed_geometry_electronic_energies_only" if separate
                   else "review_thermal_conditions_before_comparison")
-        if any(row.get("temperature_review", {}).get("matching_table_count") == 0 for row in children):
+        if not separate and any(row.get("temperature_review", {}).get("matching_table_count") == 0 for row in children):
             action = "recover_target_tables_or_recompute_thermochemistry_from_verified_modes"
     return {
         **({"requested_temperature_k": target, "thermal_corrections_credited": False} if target is not None else {}),

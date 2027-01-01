@@ -8879,6 +8879,35 @@ def test_review_optimization_workload_rechecks_decks_and_outputs_without_dispatc
     assert audit()["reusable_child_counts"] == {"frequency": 1, "single_point": 0}
     sp_path.write_text(expected_route + "\n" + sp.split("\n", 1)[1])
     assert audit()["reusable_child_counts"] == {"frequency": 1, "single_point": 1}
+    # A returned water MP2 and old gas MP2 have the same title and level.
+    # Keep both receipts; only the target deck and matching output may count.
+    gas_path = root / f"{stem}-old-gas.out"
+    gas_path.write_text(sp)
+    children.append(dict(old_sp, path=gas_path.name))
+    mixed = audit()
+    water_path = root / f"{stem}-returned-water.out"
+    water_path.write_bytes(sp_path.read_bytes())
+    water_receipt = dict(children[1], path=water_path.name)
+    assert mixed["reusable_child_counts"] == {"frequency": 1, "single_point": 1}
+    assert mixed["child_inventory"][2]["reason"] == "followup_input_revision_mismatch"
+    policy["temperature_k"] = 320.0
+    changed_temperature = audit()
+    assert changed_temperature["additional_job_upper_bounds"] == {"optimization": 0, "frequency": 0, "single_point": 1}
+    assert not changed_temperature["solution_thermochemistry"] and not changed_temperature["thermal_corrections_credited"]
+    gas_table = changed_temperature["child_inventory"][0]["temperature_review"]
+    assert gas_table["scope"] == "gas_frequency_inventory_only"
+    assert gas_table["matching_table_count"] == 0 and gas_table["printed_temperatures_k"] == [298.15]
+    assert "temperature_review" not in changed_temperature["child_inventory"][1]
+    policy["single_point_model"] = high
+    del policy["single_point_approximation"]
+    original_medium = audit()
+    assert original_medium["child_inventory"][2]["status"] == "retained"
+    assert original_medium["child_inventory"][1]["reason"] == "followup_input_revision_mismatch"
+    assert original_medium["additional_job_upper_bounds"] == {"optimization": 0, "frequency": 1, "single_point": 1}
+    children.append(children[-1])
+    assert invoke(review_only=True, workload_review=policy)["status"] == "blocked"
+    del children[2:], policy["temperature_k"]
+    policy.update(single_point_approximation=mode, single_point_model=aqueous)
     pairing = dict(candidates=[point], max_rmsd_angstrom=0.001)
     sources = dict(sources=[children[1]], include_thermal_sources=True, followup_review=pairing)
     linked = call(operation="output_summaries", parameters=sources)["followup_review"]
@@ -8900,7 +8929,11 @@ def test_review_optimization_workload_rechecks_decks_and_outputs_without_dispatc
     for model in ("electronic_model", "single_point_model"):
         policy[model].update(environment="Water", solvation_model="CPCM")
     options[route] += " CPCM(Water)" if engine == "orca" else " SCRF=(CPCM,Solvent=Water)"
+    # Neither SP qualifies after changing the optimization medium as well.
+    children.append(water_receipt)
+    policy["temperature_k"] = 320.0
     changed = audit()
+    assert {item["reason"] for item in changed["child_inventory"]} == {"no_matching_reviewed_representative"}
     assert changed["ready_optimization_count"] == changed["identical_input_count"] == 0
     assert changed["reusable_child_counts"] == {"frequency": 0, "single_point": 0}
     assert changed["additional_job_upper_bounds"] == {"optimization": 3, "frequency": 3, "single_point": 3}

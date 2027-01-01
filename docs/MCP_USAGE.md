@@ -277,7 +277,11 @@ XYZ 只含元素和坐标，优化时还须由 Codex 提供 SMILES 拓扑，原�
 `visualization_molecular_analysis`。这是气相工作量复核，不是水中计算预算。水中重优化只把原几何作初猜；
 仅明确选择水中单点近似时才用 `solvent_on_gas_geometry`，不能当作水中自由能。
 
-只改温度时，可同时给 `workload_review.temperature_k=320`（不适用于仅比较溶剂单点电子能）。
+同一几何、同一能级的气相和溶剂单点回执可以一起核对。先按目标输入摘要排除不匹配的原输入，
+再核验实际输出；若仍有多份可能匹配，不按顺序任选一份。固定气相几何的溶剂单点复核中，
+`temperature_k` 仅盘点已有气相频率表（`gas_frequency_inventory_only`），不改变单点工作量。
+
+只改温度时，可同时给 `workload_review.temperature_k=320`。
 检查 `workload.child_inventory` 中已核实频率的 `temperature_review`。若有多表，按唯一温度选择并复核压力；
 若缺表，先找目标温度的热化学记录，再评估能否用原几何和频率仅重做热化学分析。
 即使三项作业上界都为零，也不代表新温度的自由能已经算好；工作量核对不会沿用旧热校正。
