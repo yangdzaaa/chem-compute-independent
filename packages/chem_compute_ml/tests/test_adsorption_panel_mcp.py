@@ -52,6 +52,36 @@ def test_adsorption_panel_by_surface(workflow: tuple[Path, Invoke, Invoke, Invok
     assert fit["needs_labels"] == [dict(sample_id="Co-b", missing_layers=["O"])]
     assert len(set(fit["folds"].values())) == 4
     assert all(fit["folds"][m] == fit["folds"][m + "-b"] for m in ("Co", "Ni", "Cu", "Fe"))
+    # Same elemental adsorbate, two different heights, no ML descriptors needed.
+    assert "requires_same_stoichiometry" in ml(dict(
+        request, covered_cell_contrast=dict(left="O", right="N"),
+    ))["message"]
+    folder = root / "higher"
+    folder.mkdir()
+
+    def higher_xml(symbols, energy, density):
+        return xml(symbols, energy + 0.25, density) if "C" in symbols else xml(symbols, energy, density)
+
+    higher = _replicated_metal_inputs(folder, "C", fixture.inputs, higher_xml)
+    for sample in higher["dos_batch"]["samples"]:
+        for name in (sample["path"], sample["evidence"]["structure"]["path"]):
+            file = folder / name
+            file.write_text(file.read_text().replace(" .5 .5", " .5 .6"))
+        sample["source_sha256"] = sha256((folder / sample["path"]).read_bytes()).hexdigest()
+        sample["task_id"] += "-higher"
+    out = route(dict(server="electronic-post", tool="sumo_band_dos_render", arguments=higher))
+    path = root / "higher.json"
+    path.write_text(json.dumps(out))
+    pin = dict(receipt_path=str(path), expected_file_sha256=sha256(path.read_bytes()).hexdigest())
+    pair = dict(request, studies={"C:a": pins["C"], "C:b": pin}, descriptors=[],
+                objectives={"C:a": "minimize", "C:b": "minimize"},
+                covered_cell_contrast=dict(left="C:a", right="C:b"))
+    response = ml(pair)
+    assert response.get("receipt"), str(response)[:500]
+    assert response["receipt"]["sparse_request"] is None
+    delta = response["receipt"]["covered_cell_contrast"]
+    assert delta["shared_isolated_reference"] and len(delta["rows"]) == 8
+    assert all(row["delta_ev"] == pytest.approx(-.25) and row["lower"] == "C:a" for row in delta["rows"].values())
     # Swap references between two facets of the same metal. Each study
     # separately still has a one-to-one clean reference and balanced atoms.
     files = data["dataset"]["files"]

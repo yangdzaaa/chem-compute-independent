@@ -1,6 +1,8 @@
 """Prepare a reviewable sparse input from separate, pinned adsorption studies."""
 
 from collections import Counter
+from decimal import Decimal
+from math import isclose, isfinite
 from pathlib import Path
 from typing import Literal
 
@@ -13,12 +15,20 @@ from pydantic import BaseModel, ConfigDict, Field
 from servers.ml_reopen import SavedElectronic, _checked_bytes, _one_electronic, _parse
 
 
+class CoveredCellContrast(BaseModel):
+    """Signed difference of measured adsorbed-cell totals, not a contrast of model outputs."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    left: ExactIdentifier
+    right: ExactIdentifier
+
+
 class AdsorptionPanel(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     operation: Literal["adsorption_panel_v1"]
     studies: dict[ExactIdentifier, SavedElectronic] = Field(min_length=2, max_length=12)
     facets: dict[ExactIdentifier, ExactIdentifier] = Field(min_length=1, max_length=128)
-    descriptors: list[ExactIdentifier] = Field(min_length=1)
+    descriptors: list[ExactIdentifier]
     objectives: dict[ExactIdentifier, Literal["minimize", "maximize"]] = Field(min_length=1, max_length=8)
     evidence_kind: Literal["synthetic", "replay"]
     seed: int = Field(ge=0, le=4294967295)
@@ -27,6 +37,7 @@ class AdsorptionPanel(BaseModel):
         description="For NOH (H on O) and NHO (H on N): require exactly that H contact by MIC. "
                     "Required to distinguish both in one panel; not a bond-order determination.",
     )
+    covered_cell_contrast: CoveredCellContrast | None = None
     completion: SparseCompletion | None = None
 
 
@@ -53,6 +64,46 @@ def _hydrogen_contact(key: str, obs: JsonDict, ads: JsonDict, metadata: JsonDict
     return dict(atoms_1based=atoms, mic_angstrom=distances, max_angstrom=cutoff, contact=_H_CONTACT[key])
 
 
+def _covered_cells(
+    pair: CoveredCellContrast, records: JsonDict, studies: JsonDict, sources: dict[tuple[str, str], JsonDict],
+) -> JsonDict:
+    """The clean slab and method were checked on joining. Gas energies do not enter this subtraction."""
+    import numpy as np
+    from chem_compute_vasp.electronic_adsorption import same_periodic_geometry
+
+    left, right = pair.left, pair.right
+    references = {k: studies[k]["reference"] for k in (left, right)}
+    rows, excluded = {}, {}
+    for sid, entries in sorted(records.items()):
+        missing = [k for k in (left, right) if k not in entries]
+        if missing:
+            excluded[sid] = ["missing:" + k for k in missing]
+            continue
+        a, b = (sources[k, sid] for k in (left, right))
+        issues = []
+        if Counter(a["symbols"]) != Counter(b["symbols"]):
+            issues.append("covered_composition_mismatch")
+        if not np.allclose(a["lattice_angstrom"], b["lattice_angstrom"], atol=1e-5, rtol=0):
+            issues.append("cell_mismatch")
+        if not isclose(a["electrons"], b["electrons"], abs_tol=1e-6, rel_tol=0):
+            issues.append("electron_count_mismatch")
+        if a["source_sha256"] == b["source_sha256"] or same_periodic_geometry(a, b):
+            issues.append("same_source_or_periodic_geometry")
+        if issues:
+            excluded[sid] = issues
+            continue
+        delta = Decimal(str(a["total_ev"])) - Decimal(str(b["total_ev"]))
+        rows[sid] = dict(delta_ev=float(delta), lower=left if delta < 0 else right if delta > 0 else None,
+                         total_ev={left: a["total_ev"], right: b["total_ev"]})
+    return dict(
+        **pair.model_dump(), operation="left_minus_right", unit="eV/cell", rows=rows, excluded=excluded,
+        references=references, shared_isolated_reference=references[left] == references[right],
+        scope="Vasprun.final_energy of the two covered cells only. Both studies require verified isolated "
+              "references; different references preclude direct adsorption-label subtraction. No predictions, "
+              "free energies, significance test, bond assignment or confirmation of relaxed minima.",
+    )
+
+
 def adsorption_panel(project: Path, raw: JsonDict) -> JsonDict:
     """Never use the metal alone, a filename, row order or equal energies as join keys."""
     from ase.formula import Formula
@@ -71,15 +122,26 @@ def adsorption_panel(project: Path, raw: JsonDict) -> JsonDict:
     clean_values: dict[str, float] = {}
     titles: dict[str, str] = {}
     compositions: dict[str, str] = {}
-    if _H_CONTACT.keys() <= spec.studies.keys() and spec.hydrogen_contact_max_angstrom is None:
+    contrast = spec.covered_cell_contrast
+    compared = {contrast.left, contrast.right} if contrast else set()
+    covered: dict[tuple[str, str], JsonDict] = {}
+    if not features and (not contrast or spec.completion or compared != spec.objectives.keys()):
+        raise ValueError("empty_descriptors_only_for_covered_cell_contrast_without_completion")
+    if contrast and (len(compared) != 2 or not compared <= spec.objectives.keys()):
+        raise ValueError("covered_cell_contrast_requires_two_distinct_objectives")
+    formulas = {key: key.partition(":")[0] if key in compared else key for key in spec.studies}
+    counts = {key: Formula(formula, strict=True).count() for key, formula in formulas.items()}
+    if contrast and counts[contrast.left] != counts[contrast.right]:
+        raise ValueError("covered_cell_contrast_requires_same_stoichiometry")
+    if _H_CONTACT.keys() <= set(formulas.values()) and spec.hydrogen_contact_max_angstrom is None:
         raise ValueError("adsorption_panel_NOH_NHO_requires_hydrogen_contact_max_angstrom")
     common = None
     remaining = 64 * 1024 * 1024
     for key, source in sorted(spec.studies.items()):
-        composition = Formula(key, strict=True).count()
+        composition = counts[key]
         prior = compositions.setdefault(digest(composition), key)
         if (not composition or not composition.keys() <= set("CHON")
-                or (prior != key and {prior, key} != _H_CONTACT.keys())):
+                or (prior != key and {prior, key} not in (_H_CONTACT.keys(), compared))):
             raise ValueError("adsorption_panel_requires_distinct_CHON_formulas")
         content, kind = _checked_bytes(project, source)
         remaining -= len(content)
@@ -91,8 +153,11 @@ def adsorption_panel(project: Path, raw: JsonDict) -> JsonDict:
         if not audit["labels_from_study"]:
             raise ValueError("adsorption_panel_requires_study:" + key)
         # Reuse the same CSV, matrix, reference, task and energy checks as a single study.
-        batch, _ = convert(request)
         study = request["adsorption_study"]
+        if key in compared and any(not (obs.get("isolated") or {}).get("source_sha256")
+                                   for obs in study["observations"]):
+            raise ValueError("covered_cell_study_requires_isolated_reference:" + key)
+        batch, _ = convert(request)
         labels = {r["sample_id"]: r for r in batch["rows"]}
         original = data.get("result", data)["sources"]
         sources = {r["id"]: r for r in original}
@@ -128,9 +193,18 @@ def adsorption_panel(project: Path, raw: JsonDict) -> JsonDict:
                 raise ValueError(f"adsorption_panel_ambiguous_surface:{key}:{sid}")
             entries[key] = dict(sample_id=sample, task_id=obs["task_id"], source_sha256=obs["source_sha256"],
                                 label=label["label"])
-            if key in _H_CONTACT and spec.hydrogen_contact_max_angstrom is not None:
+            if key in compared:
+                from chem_compute_vasp.electronic_adsorption import structure_context
+
+                if (not obs.get("structure_fingerprint") or structure_context(ads) != obs["structure_fingerprint"]
+                        or not isfinite(ads["total_ev"]) or not isfinite(ads["electrons"])
+                        or not ads["electronic_converged"] or not ads["ionic_converged"] or ads["method_issues"]
+                        or not set(ads["symbols"]) <= ads["potential_titles"].keys()):
+                    raise ValueError(f"covered_cell_source_mismatch:{key}:{sid}")
+                covered[key, sid] = ads
+            if formulas[key] in _H_CONTACT and spec.hydrogen_contact_max_angstrom is not None:
                 entries[key]["hydrogen_contact"] = _hydrogen_contact(
-                    key, obs, ads, request["dataset"]["sample_metadata"][sample], spec.hydrogen_contact_max_angstrom,
+                    formulas[key], obs, ads, request["dataset"]["sample_metadata"][sample], spec.hydrogen_contact_max_angstrom,
                 )
             studies[key] = dict(**audit, reference=label["reference"], settings_hash=label["settings_hash"])
     if spec.facets.keys() != surfaces.keys() or not common:
@@ -148,7 +222,7 @@ def adsorption_panel(project: Path, raw: JsonDict) -> JsonDict:
         if absent or targets:
             missing.append(dict(sample_id=sid, element=surface["element"], reaction_context=context,
                                 missing_descriptors=absent, missing_layers=targets))
-        if absent:
+        if absent or not features:
             continue
         # Bind descriptor tasks, not target availability, into the stable subject pin.
         pin = digest([entries[k] for k in spec.descriptors])
@@ -177,11 +251,14 @@ def adsorption_panel(project: Path, raw: JsonDict) -> JsonDict:
         if spec.completion:
             panel["completion"] = spec.completion.model_dump()
         SparseMultiobjective.model_validate(panel)
-    return dict(
+    result = dict(
         evidence_kind=spec.evidence_kind, studies=studies, surfaces=surfaces, conditions=common,
         observations=records, missing=missing, sparse_request=panel,
-        scope="Declared species and facets; hydrogen_contact when present checks distances only; "
+        scope="Declared species, variants and facets; hydrogen_contact when present checks distances only; "
               "compare reference hashes before interpreting differences. One row per substrate and species. "
               "Metal-grouped CV only; no independent test. "
               "Missing descriptors excluded. Review source tasks before calculation. No XML reread or training.",
     )
+    if contrast:
+        result["covered_cell_contrast"] = _covered_cells(contrast, records, studies, covered)
+    return result
