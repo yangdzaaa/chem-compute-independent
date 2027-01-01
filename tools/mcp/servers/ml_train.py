@@ -419,6 +419,8 @@ def tools() -> list[ToolSpec]:
                 " For a feedback batch with an intact adsorption_study, labels='completed_from_study'"
                 " selects explicitly completed outcomes reported in that round, retaining all evidence checks."
                 " Supply additional_batches of the same columns before splitting. For replay use matching datasets and feature_matrices."
+                " In predict_grouped_v1, feature_matrices also accepts ordered saved electronic result references"
+                " ({receipt_path, expected_file_sha256} per batch) instead of inline matrices and datasets."
                 " export_model returns a data-only JSON artifact. Use predict_grouped_v1 with artifact,"
                 " independently retained expected_sha256 and matching feature_matrix or features and candidates."
                 " Set page_size to page candidate records, reuse page.pool_sha256 as expected_pool_sha256 with the complete input for the next page."
@@ -672,6 +674,11 @@ def _evaluation_schema() -> JsonDict:
             fields = (regression["$defs"]["MatrixRegression"] if model is MultiobjectiveFit else body)["properties"]
             fields["feature_matrix"] = {"oneOf": [fields["feature_matrix"], SavedElectronic.model_json_schema()]}
         if model is PredictGrouped:
+            fields = body["properties"]
+            fields["feature_matrices"] = {"oneOf": [
+                fields["feature_matrices"],
+                {"type": "array", "minItems": 1, "items": SavedElectronic.model_json_schema()},
+            ]}
             acquisition = regression["$defs"]["Acquisition"]["properties"]
             acquisition["rows"] = {"oneOf": [
                 acquisition["rows"], {"const": "review_csv"}, CsvReference.model_json_schema(), SavedPricePool.model_json_schema(),

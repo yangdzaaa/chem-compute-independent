@@ -270,6 +270,23 @@ def reopen_electronic(project: Path, request: JsonDict) -> tuple[JsonDict, JsonD
                 audit = dict(audit or {}, batch_sources=sources)
         return expanded, audit
 
+    if operation == "predict_grouped_v1":
+        matrices = request.get("feature_matrices")
+        if isinstance(matrices, list) and any(isinstance(m, dict) and "receipt_path" in m for m in matrices):
+            if {"dataset", "datasets", "feature_matrix", "adsorption_study"} & request.keys():
+                raise ValueError("saved_electronic_result_conflicting_sources")
+            # Each file owns its own metadata; never broadcast one dataset to
+            # the other batches or silently drop evidence from just one batch.
+            options = {k: request[k] for k in ("screen", "acquisition") if k in request}
+            parts = [expand(dict(options, feature_matrix=m)) for m in matrices]
+            if any(audit is None for _, audit in parts):
+                raise ValueError("saved_electronic_batches_require_all_references")
+            expanded = dict(request, feature_matrices=[item["feature_matrix"] for item, _ in parts])
+            if any("dataset" in item for item, _ in parts):
+                if not all("dataset" in item for item, _ in parts):
+                    raise ValueError("saved_electronic_batches_inconsistent_datasets")
+                expanded["datasets"] = [item["dataset"] for item, _ in parts]
+            return expanded, dict(batch_sources=[audit for _, audit in parts])
     if operation == "matrix_regression_v1":
         return training(_reopen_plans(project, request) if request.get("feedback") else request)
     if operation == "multiobjective_matrix_v1":

@@ -271,14 +271,30 @@ def test_two_descriptor_directories_with_identically_named_structures(
             spec["adsorption"].update(parent_id=key, substrate_id=key)
             files[key] = spec
             candidates.append(dict(sample_id=key, material_id=key, parent_id=key, rotation_group=key, cost=1))
-        batches.append(render(args))
+        batches.append(route(dict(server="electronic-post", tool="sumo_band_dos_render", arguments=args)))
         origins.append(dict(workdir=str(folder), samples=samples))
 
     query = dict(operation="predict_grouped_v1", artifact=fit["artifact"], expected_sha256=fit["artifact_sha256"],
                  feature_matrices=[b["feature_matrix"] for b in batches], datasets=[b["dataset"] for b in batches],
                  acquisition=dict(rows=candidates, count=2, manual_sample_ids=["B2", "A1"], budget=2,
                                   cost_unit="job", diversity_weight=0.2, outside="explore"))
-    plan = ml(query)["receipt"]["acquisition"]
+    query["cache_policy"] = "use"
+    original = ml(query)["receipt"]
+    plan = original["acquisition"]
+    pins = []
+    for origin, result in zip(origins, batches, strict=True):
+        path = Path(origin["workdir"]) / "electronic.json"
+        path.write_text(json.dumps(result))
+        pins.append(dict(receipt_path=str(path), expected_file_sha256=hashlib.sha256(path.read_bytes()).hexdigest()))
+    query.pop("datasets")
+    query["feature_matrices"] = pins
+    reopened = ml(query)
+    assert not reopened["training_executed"] and not reopened["prediction_executed"]
+    assert reopened["receipt"]["predictions"] == original["predictions"]
+    assert reopened["receipt"]["acquisition"] == plan
+    assert [b["file_sha256"] for b in reopened["receipt"]["reopened_electronic"]["batch_sources"]] == [
+        p["expected_file_sha256"] for p in pins
+    ]
 
     def preview(**sources: object) -> JsonDict:
         options = dict(**sources, expected_plan_sha256=plan["plan_sha256"], task_family="static",
@@ -307,6 +323,9 @@ def test_two_descriptor_directories_with_identically_named_structures(
     blocked = preview(**origins[0], additional_sources=[dict(origins[1], workdir=str(root.parent))])
     assert blocked["blocked"] == {"B2": "invalid_descriptor_workdir"}
     assert set(blocked["items"]) == {"A1"}
+    # A cached plan for both batches cannot stand in for a changed second file.
+    Path(pins[1]["receipt_path"]).write_text("{}")
+    assert "saved_electronic_file_digest_mismatch" in ml(query)["message"]
 
 
 def test_adsorption_study_cannot_be_spliced_from_another_dos_window(
