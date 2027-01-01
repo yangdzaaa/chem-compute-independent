@@ -116,6 +116,85 @@ def _site_declarations(
     )
 
 
+def _grid(cards):
+    lines = [line.split("!", 1)[0].strip() for line in cards]
+    headers = [i for i, text in enumerate(lines) if re.match(r"^k_points\b", text, re.I)]
+    if len(headers) != 1:
+        return None
+    i = headers[0]
+    mode = lines[i][8:].strip(" (){}").casefold()
+    if mode == "gamma":
+        return dict(card=mode, mesh=[1] * 3, offsets=[0] * 3)
+    if mode == "automatic":
+        values = next((text for text in lines[i+1:] if text), "").split()
+        if (len(values) == 6 and all(re.fullmatch(r"[0-9]{1,10}", x) and int(x) for x in values[:3])
+                and set(values[3:]) <= {"0", "1"}):
+            return dict(card=mode, mesh=list(map(int, values[:3])), offsets=list(map(int, values[3:])))
+    return None
+
+
+class KPointReview:
+    """Check membership of printed Cartesian points, not symmetry reduction or completeness of a mesh."""
+
+    def __init__(self, grid):
+        self.grid = grid
+        self.axes = []
+        self.count = None
+        self.reading = self.invalid = False
+        self.seen = 0
+        self.off_grid = None
+        self.preview = []
+
+    def record(self, line):
+        text = line.strip()
+        if text.startswith("a(") and self.count is None:
+            match = re.fullmatch(r"a\(\s*([123])\)\s*=\s*\(([^()]+)\)", text)
+            if match and int(match[1]) == len(self.axes) + 1:
+                axis = match[2].split()
+                if len(axis) == 3 and all(re.fullmatch(r"-?\d{1,10}\.\d{6,}", x) for x in axis):
+                    self.axes.append(list(map(float, axis)))
+        if text.startswith("number of k points"):
+            match = re.match(r"number of k points\s*=\s*(\d{1,10})\b", text)
+            if self.count is not None or not match:
+                self.invalid = True
+            else:
+                self.count = int(match[1])
+        if self.count and not self.seen and text == "cart. coord. in units 2pi/alat":
+            self.reading = True
+        elif self.reading:
+            match = re.match(r"k\(\s*(\d{1,10})\)\s*=\s*\(([^()]+)\),\s*wk\s*=", text)
+            if not match or int(match[1]) != self.seen + 1:
+                self.reading = False
+                return
+            xyz = match[2].split()
+            if len(xyz) != 3 or not all(re.fullmatch(r"-?\d{1,10}\.\d{7,}", x) for x in xyz):
+                self.invalid = True
+                return
+            point = np.array(xyz, dtype=float)
+            self.seen += 1
+            if self.seen <= 8:
+                self.preview.append(point.tolist())
+            if self.grid and len(self.axes) == 3:
+                # a_i in alat, k in 2pi/alat. Propagate PWscf's rounded axes and k components.
+                axes = np.asarray(self.axes)
+                mesh = self.grid["mesh"]
+                index = (axes @ point) * mesh - np.array(self.grid["offsets"]) / 2
+                error = (np.abs(axes).sum(axis=1) * 5e-8 + abs(point).sum() * 5e-7 + 1e-12) * mesh
+                if np.any(error >= .25):
+                    self.invalid = True
+                elif self.off_grid is None and np.any(abs(index - np.rint(index)) > error):
+                    self.off_grid = self.seen
+
+    def report(self):
+        status = "unverified"
+        if self.grid and not self.invalid and self.count and self.seen == self.count and len(self.axes) == 3:
+            status = "off_grid" if self.off_grid else "on_grid"
+        return dict(check=status, declared=self.grid, reported_count=self.count,
+                    printed_rows=self.seen, first_off_grid_1based=self.off_grid,
+                    preview_cartesian_2pi_over_alat=self.preview,
+                    scope="Printed point membership only; mesh equivalence, weights and symmetry not verified.")
+
+
 def input_evidence(path):
     text = _read_text(path, 1024 * 1024)
     sections, cards = read_fortran_namelist(StringIO(text))
@@ -146,6 +225,7 @@ def input_evidence(path):
     return dict(
         **smearing,
         calculation=mode,
+        **({"kpoints": _grid(cards)} if mode == "scf" else {}),
         sites=sites,
         occupations=occupations,
         pseudo_dir=control.get("pseudo_dir"),
@@ -337,6 +417,11 @@ def normalized_images(segment, evidence, *, capture_scf_forces=False):
             native_dynamics_thermo="not_bound_to_geometry_in_stdout_replay",
             job_done=complete,
         )
+        if declared == "scf" or (not declared and len(marks) == 1 and not runs):
+            review = KPointReview(input_metadata.get("kpoints"))
+            for line in lines:
+                review.record(line)
+            evidence["pwscf"]["kpoint_review"] = review.report()
         sites = input_metadata.get("sites", {})
         types = sites.get("atom_types_1based")
         evidence["pwscf"]["site_label_check"] = "matched" if types else "no_input"
@@ -382,7 +467,14 @@ def normalized_images(segment, evidence, *, capture_scf_forces=False):
         RuntimeError,
         AssertionError,
     ) as exc:
-        raise TrajectorySourceError("qe_output_unusable", str(exc), path=path) from exc
+        message = str(exc)
+        points = evidence.get("pwscf", {}).get("kpoint_review", {})
+        if isinstance(exc, IndexError) and points.get("reported_count") and points["printed_rows"] < points["reported_count"]:
+            message = (
+                f"PWscf frame parsing failed; only {points['printed_rows']} of "
+                f"{points['reported_count']} reported k-point rows recognized. Check stdout completeness."
+            )
+        raise TrajectorySourceError("qe_output_unusable", message, path=path) from exc
 
 
 def _check_cell_cards(lines, bounds, declared):

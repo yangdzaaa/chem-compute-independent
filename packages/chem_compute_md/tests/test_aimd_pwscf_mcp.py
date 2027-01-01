@@ -982,3 +982,51 @@ def test_qe_gaussian_archive_keeps_declared_and_printed_width_on_label(tmp_path)
                     assert _ok(label)["qe_smearing"] == review
 
     asyncio.run(run())
+
+
+def test_scf_replay_checks_printed_points_and_native_pseudo_digests(tmp_path):
+    deck = _INPUT.replace("MODE", "scf").replace("gamma", "automatic\n2 1 1 0 0 0")
+    inp = tmp_path / "scf.in"
+    inp.write_text(deck)
+    out = tmp_path / "scf.out"
+    for label in ("O", "H"):
+        (tmp_path / (label + ".upf")).write_text(label)
+    checksum = hashlib.md5(b"O", usedforsecurity=False).hexdigest()
+    header = _HEADER + f"""     PseudoPot. # 1 for O read from file:
+     ./O.upf
+     MD5 check sum: {checksum}
+     PseudoPot. # 2 for H read from file: H.upf
+     number of k points=     2
+                       cart. coord. in units 2pi/alat
+        k(    1) = (   0.0000000   0.0000000   0.0000000), wk =   1.0000000
+        k(    2) = (  -0.5000000   0.0000000   0.0000000), wk =   1.0000000
+"""
+    out.write_text(header + _RESULTS + "\n JOB DONE.\n")
+
+    async def run():
+        async with _router(tmp_path) as client:
+            async def check():
+                return (await _call(
+                    client, tmp_path, "inspect_engine_run", engine="qe", input_path=inp.name,
+                    output_path=out.name, log_mode="full", artifacts={"O.upf": "O.upf", "H.upf": "H.upf"},
+                ))["result"]
+
+            result = await check()
+            assert result["log"]["kpoint_review"]["check"] == "on_grid"
+            assert result["log"]["qe_pseudopotential_checks"] == {"O": "matched", "H": "unverified"}
+            for grid, index in (("3 1 1 0 0 0", 2), ("2 1 1 1 0 0", 1)):
+                inp.write_text(deck.replace("2 1 1 0 0 0", grid))
+                bad = await check()
+                assert bad["blockers"] == ["qe_input_output_kpoint_conflict"]
+                assert bad["log"]["kpoint_review"]["first_off_grid_1based"] == index
+            segment = dict(format="qe_pw_output", path=out.name, input_path=inp.name, source_kind="synthetic")
+            _ok(await _call(client, tmp_path, "ingest", execute=True, store_path="qe.db", segments=[segment]))
+            audit = _ok(await _call(client, tmp_path, "inspect", store_path="qe.db"))
+            review = audit["segments"]["items"][0]["companions"]["pwscf"]["kpoint_review"]
+            assert review == bad["log"]["kpoint_review"]
+            out.write_text(out.read_text().replace("points=     2", "points=     3"))
+            assert (await check())["log"]["kpoint_review"]["check"] == "unverified"
+            (tmp_path / "O.upf").write_text("changed")
+            assert (await check())["blockers"] == ["qe_input_output_pseudopotential_digest_conflict"]
+
+    asyncio.run(run())

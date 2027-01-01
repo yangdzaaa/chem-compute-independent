@@ -6,7 +6,7 @@ from pathlib import PurePosixPath
 
 from .aimd_cp2k_input import input_evidence as cp2k_input
 from .aimd_cp2k_input import thermostat_matches
-from .aimd_pwscf import _DYNAMICS, _START, _VERSION, record_smearing, smearing_review
+from .aimd_pwscf import _DYNAMICS, _START, _VERSION, KPointReview, record_smearing, smearing_review
 from .aimd_pwscf import input_evidence as qe_input
 from .aimd_trajectory import _fingerprint, _receipt
 from .aimd_trajectory_logs import _CP_RUN_TYPE, _CP_STEP
@@ -44,16 +44,17 @@ def _stream_lines(handle, digest):
             yield raw.decode("utf-8").rstrip("\r\n")
 
 
-def _log_evidence(engine, head, tail=None):
+def _log_evidence(engine, head, tail=None, *, review=None):
     version = mode = last_step = pending_pseudo = thermostat_type = None
     version_count = 0
     error_seen = terminated = False
     optimization = "unverified"
     pseudos = {}
+    checksums = {}
     printed = {}
     conflicts = set()
     for lines in (head,) if tail is None else (head, tail):
-        pending_pseudo = None
+        pending_pseudo = last_pseudo = None
         if lines is tail:
             last_step = None
         for line in lines:
@@ -74,6 +75,12 @@ def _log_evidence(engine, head, tail=None):
                 if "MAXIMUM NUMBER OF OPTIMIZATION STEPS REACHED" in signal and signal.startswith("*"):
                     optimization = "step_limit"
                 continue
+            if review is not None:
+                review.record(line)
+                if (last_pseudo and (digest := re.fullmatch(r"MD5 check sum:\s*([a-f0-9A-F]{32})", signal))
+                        and checksums.setdefault(last_pseudo, digest[1].lower()) != digest[1].lower()):
+                    conflicts.add(last_pseudo)
+                last_pseudo = None
             record_smearing(line, printed)
             if _START.match(line):
                 match = _VERSION.search(line)
@@ -92,6 +99,7 @@ def _log_evidence(engine, head, tail=None):
                 name = PurePosixPath(signal).name
                 if pseudos.setdefault(pending_pseudo, name) != name:
                     conflicts.add(pending_pseudo)
+                last_pseudo = pending_pseudo
                 pending_pseudo = None
     state = "termination_unknown"
     if version_count > 1:
@@ -107,6 +115,7 @@ def _log_evidence(engine, head, tail=None):
         last_reported_tail_step=last_step,
         **({"reported_smearing": printed} if printed else {}),
         reported_pseudopotential_filenames=pseudos,
+        **({"printed_md5": checksums, "kpoint_review": review.report()} if review is not None else {}),
         conflicting_pseudopotential_labels=sorted(conflicts),
         optimization_termination=optimization,
         state=state,
@@ -115,19 +124,19 @@ def _log_evidence(engine, head, tail=None):
     )
 
 
-def _log(engine, path, log_mode):
+def _log(engine, path, log_mode, *, review=None):
     stamp = _fingerprint(path)
     size = stamp[2]
     if log_mode == "full":
         digest = hashlib.sha256()
         with path.open("rb") as handle:
-            result = _log_evidence(engine, _stream_lines(handle, digest))
+            result = _log_evidence(engine, _stream_lines(handle, digest), review=review)
             bytes_read = handle.tell()
         excerpt_hashes, whole_hash = [], digest.hexdigest()
     else:
         windows = _log_windows(path, size)
         if len(windows) == 1:
-            result = _log_evidence(engine, _lines(windows[0]))
+            result = _log_evidence(engine, _lines(windows[0]), review=review)
         else:
             result = _log_evidence(engine, _lines(windows[0]), _lines(windows[1].partition(b"\n")[2]))
         bytes_read = sum(map(len, windows))
@@ -166,7 +175,8 @@ def inspect_engine_run(engine, input_path, output_path, dependencies, expected_v
         blockers.append("declared_input_artifacts_missing")
     if metadata.get("status") == "unresolved_preprocessor_directives":
         blockers.append("cp2k_preprocessor_unresolved")
-    log = _log(engine, output_path, log_mode) if output_path is not None else None
+    review = KPointReview(metadata.get("kpoints")) if engine == "qe" and metadata["calculation"] == "scf" else None
+    log = _log(engine, output_path, log_mode, review=review) if output_path is not None else None
     if expected_version is not None and (log is None or log["version"] != expected_version):
         blockers.append("engine_version_unverified_or_conflicting")
     if log is not None and log["version"] is None and "engine_version_unverified_or_conflicting" not in blockers:
@@ -189,6 +199,22 @@ def inspect_engine_run(engine, input_path, output_path, dependencies, expected_v
             if thermostat_matches(thermostat.get("kind"), log["thermostat_type"]) is False:
                 blockers.append("cp2k_input_output_thermostat_conflict")
         if engine == "qe":
+            if review is not None:
+                grid = log.setdefault("kpoint_review", review.report())
+                if grid["check"] == "off_grid":
+                    blockers.append("qe_input_output_kpoint_conflict")
+                checks = {}
+                for label, filename in metadata["pseudopotentials"].items():
+                    printed = log.get("printed_md5", {}).get(label)
+                    checks[label] = "unverified"
+                    if printed and filename in dependencies:
+                        # Native PWscf identity evidence, not a replacement for SHA-256 receipts.
+                        with dependencies[filename].open("rb") as stream:
+                            actual = hashlib.file_digest(stream, lambda: hashlib.md5(usedforsecurity=False))
+                        checks[label] = "matched" if actual.hexdigest() == printed else "conflict"
+                log["qe_pseudopotential_checks"] = checks
+                if "conflict" in checks.values():
+                    blockers.append("qe_input_output_pseudopotential_digest_conflict")
             log.update(smearing_review(metadata, log.pop("reported_smearing", {})))
             if log.get("qe_smearing", {}).get("check") == "conflict":
                 blockers.append("qe_input_output_smearing_conflict")
@@ -220,6 +246,9 @@ def inspect_engine_run(engine, input_path, output_path, dependencies, expected_v
         missing_artifact_references=missing,
         expected_version=expected_version,
         log=log,
-        artifact_identity_basis="digests_of_explicit_local_copies_native_log_names_only",
+        artifact_identity_basis=(
+            "explicit_local_copies_and_available_native_MD5" if review is not None and log and log.get("printed_md5")
+            else "digests_of_explicit_local_copies_native_log_names_only"
+        ),
         evidence_scope="input_and_log_inspection_without_execution",
     )
