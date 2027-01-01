@@ -132,7 +132,9 @@ def _update_monitor(directory: Path, arguments: JsonDict) -> JsonDict:
         if observation_changed:
             if state["status"] not in {"starting", "monitoring", "running", "event_ready"}:
                 raise ValueError("monitor_membership_inactive")
-            if reason := _recovery_binding_error({**state, "settings": settings}):
+            if reason := _recovery_binding_error(
+                {**state, "settings": settings}, evidence_root=directory.parent.parent,
+            ):
                 raise ValueError(reason)
         revision = int(state.get("settings_revision") or 0) + 1
         _atomic_json(directory / "settings.json", {
@@ -295,7 +297,7 @@ def background_monitor_control(arguments: JsonDict, *, read_only: bool = False) 
                 }
             if _finalize_requested_stop(directory, state):
                 return {"status": "stopped", "monitor_id": monitor_id, "remote_job_touched": False}
-            if reason := _recovery_binding_error(state):
+            if reason := _recovery_binding_error(state, evidence_root=directory.parent.parent):
                 return {"status": "blocked", "monitor_id": monitor_id, "reason": reason,
                         "can_promote_to_success": False}
             renewal = {}

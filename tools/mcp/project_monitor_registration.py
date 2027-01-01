@@ -53,8 +53,9 @@ def _task_references(settings: JsonDict) -> list[str]:
     return settings.get("task_refs") or ([settings["task_ref"]] if settings.get("task_ref") else [])
 
 
-def _recovery_binding_error(state: JsonDict) -> str | None:
+def _recovery_binding_error(state: JsonDict, *, evidence_root: Path | None = None) -> str | None:
     """Recheck the current task binding before resuming a submission monitor."""
+    from chem_compute_ops.project_authorization import project_authorization_scope
     from chem_compute_ops.project_task_store import latest_task, read_task_record
 
     settings = state.get("settings") or {}
@@ -65,11 +66,16 @@ def _recovery_binding_error(state: JsonDict) -> str | None:
     if not root:
         return "monitor_project_root_required"
     jobs, paths = set(), set()
+    args = {"project_root": root}
+    if evidence_root is not None:
+        # Resolve both records from this monitor's store, never an unrelated
+        # default evidence directory on the machine running the new worker.
+        args["evidence_root"] = str(evidence_root)
     for ref in refs:
         try:
-            args = {"project_root": root}
-            bound = read_task_record(ref, args)
-            record = latest_task({**args, "task_id": bound["task_id"]})
+            with project_authorization_scope(root, read_only=True):
+                bound = read_task_record(ref, args)
+                record = latest_task({**args, "task_id": bound["task_id"]})
         except (KeyError, OSError, ValueError):
             return "monitor_task_identity_unavailable"
         if not record or record.get("submission_uncertain"):
@@ -174,7 +180,7 @@ def recover_background_monitors(
                     continue
                 if _finalize_requested_stop(directory, state):
                     continue
-                if reason := _recovery_binding_error(state):
+                if reason := _recovery_binding_error(state, evidence_root=directory.parent.parent):
                     errors.append(f"{directory.name}:{reason}")
                     continue
                 try:

@@ -114,3 +114,52 @@ def test_moved_project_does_not_claim_an_old_monitor(reopen, tmp_path):
     assert recover(project_root=str(after))["errors"] == ["same:monitor_recovery_binding_mismatch"]
     assert recover(action="recover", project_root=str(after), monitor_id="same")["status"] == "blocked"
     assert not started and bg._read_state(copied) == prior
+
+
+@pytest.mark.parametrize("action", ["recover_all", "recover"])
+def test_reopen_checks_task_receipts_in_the_monitor_evidence_root(reopen, tmp_path, action):
+    import project_background as bg
+    from chem_compute_ops.project_task_store import save_task_event
+    from project_monitor_config import _monitor_directory
+
+    _, recover, started, _ = reopen
+    project = tmp_path / "project"
+    project.mkdir()
+    alternate = tmp_path / "sync"
+    alternate.mkdir()
+    scope = {"project_root": str(project), "evidence_root": str(alternate)}
+    default = tmp_path / "evidence" / "projects"
+    task = dict(task_id="run", backend="remote", engine="vasp", target="fixture",
+                remote_root="/calc", remote_workdir="/calc/run")
+    settings = dict(submission_followup=True, target="fixture", monitor_kind="slurm", job_ids=["234"])
+    mid = "monitor.run"
+    directory = _monitor_directory(scope, mid)
+    directory.mkdir(parents=True)
+    state = dict(schema_version=bg.MONITOR_SCHEMA, project_root=str(project), monitor_id=mid,
+                 deadline=time.time()+1800, status="monitoring", settings=settings)
+    request = {**scope, "action": action}
+    if action == "recover":
+        request["monitor_id"] = mid
+
+    def submit_receipt(**location):
+        return save_task_event({**task, **location}, action="submit",
+                               result={"status": "submitted", "job_id": "234"})
+
+    settings["task_refs"] = [submit_receipt(**scope)]
+    bg._atomic_json(directory / "state.json", state)
+    assert recover(**request)["status"] == ("ok" if action == "recover_all" else "recovered")
+    assert started == [directory] and not default.exists()
+
+    # A stale copy containing only the monitor must not resume based on a
+    # matching job, target, project and event in the machine's default store.
+    settings["task_refs"] = [submit_receipt(project_root=str(project))]
+    other = "monitor.old"
+    copied = _monitor_directory(scope, other)
+    copied.mkdir()
+    bg._atomic_json(copied / "state.json", {**state, "monitor_id": other})
+    if action == "recover":
+        request["monitor_id"] = other
+        assert recover(**request)["reason"] == "monitor_task_identity_unavailable"
+    else:
+        assert recover(**request)["errors"] == [f"{other}:monitor_task_identity_unavailable"]
+    assert started == [directory]
