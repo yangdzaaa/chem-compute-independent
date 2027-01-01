@@ -591,7 +591,7 @@ def _index(rows, key):
     return indexed
 
 
-def _input_manifest(inputs, group_by):
+def _input_manifest(inputs, group_by, *, conflicts=None):
     base_labels = {key: i for i, key in enumerate(_GROUP_BY)}
     strata = {}
     identities = Counter()
@@ -617,8 +617,14 @@ def _input_manifest(inputs, group_by):
             )
         ):
             raise ValueError("invalid_historical_input_hash")
-        if any(hashes.get(k) != v for k, v in observed.items()):
-            raise ValueError("historical_input_hash_mismatch")
+        if changed := [k for k, v in observed.items() if hashes.get(k) != v]:
+            if conflicts is None:
+                raise ValueError("historical_input_hash_mismatch")
+            conflicts[rel] = dict(
+                reason="historical_input_hash_mismatch", workdir=rel,
+                fields=sorted(k for k in changed if isinstance(k, str) and re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", k))[:20],
+            )
+            continue
         identities[
             "full_hash_match"
             if hashes and hashes == observed
@@ -812,7 +818,8 @@ def _historical_report(spec):
     ):
         raise ValueError("invalid_historical_group_by")
     group_by = tuple(group_by)
-    labels, identities, references = _input_manifest(inputs, group_by)
+    input_conflicts = {}
+    labels, identities, references = _input_manifest(inputs, group_by, conflicts=input_conflicts)
     hardware_pos = group_by.index("hardware") if "hardware" in group_by else None
     remote_root = spec.get("remote_root")
     if remote_root is not None:
@@ -834,12 +841,16 @@ def _historical_report(spec):
     details = {}
     excluded = 0
     chargeable = []
-    conflicts = []
+    conflicts = list(input_conflicts.values())
     requested = set(_detail_ids(spec))
     if not requested <= receipts.keys():
         raise ValueError("unknown_historical_job")
     for jid, r in receipts.items():
         rel = r["workdir"]
+        if rel in input_conflicts:
+            # Never attach a changed input to any existing job or count it
+            # as an unsubmitted case. Keep independent receipts inspectable.
+            continue
         manifest = inputs[rel]
         allocation = allocations.get(jid)
         review = reviews.get(jid)
@@ -905,7 +916,14 @@ def _historical_report(spec):
 
     check_distinct_allocations(chargeable)
     if conflicts:
-        raise HistoricalBindingError(conflicts, jobs)
+        error = HistoricalBindingError(conflicts, jobs)
+        if input_conflicts:
+            missing = sorted(labels.keys() - references - {r["workdir"] for r in receipts.values()})
+            error.diagnostics.update(
+                missing_submission_receipt_count=len(missing),
+                missing_submission_receipts=missing[:20],
+            )
+        raise error
     keys = sorted({row["group"] for row in jobs}) if group_by else []
     selected, next_cursor = _group_page(
         keys,

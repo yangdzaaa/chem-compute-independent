@@ -281,6 +281,21 @@ def test_historical_pagination_skill_stdio(tmp_path, monkeypatch):
         )
         review["poscar_sha256"] = "a" * 64
         assert call_mcp_tool(process, TOOL, args, 8)["efficiency"]["history"] == first
+
+        # The repeated basename is not an identity. A changed Cu input
+        # must not invalidate Ag, hide an unrelated gap or count a reference.
+        history["inputs"].append(dict(rel="Zn_FCC111/01_NO3"))
+        cu = next(row for row in history["inputs"] if row["rel"] == "Cu_FCC111/01_NO3")
+        cu["observed_hashes"]["POSCAR"] = "d" * 64
+        rejected = call_mcp_tool(process, TOOL, args, 9)
+        assert rejected["status"] == "BLOCK" and "efficiency" not in rejected
+        diagnostics = rejected["history_diagnostics"]
+        assert diagnostics["conflicts"] == [dict(reason="historical_input_hash_mismatch",
+                                                  workdir=cu["rel"], fields=["POSCAR"])]
+        assert diagnostics["unaffected"]["receipts"] == 1
+        assert diagnostics["unaffected"]["dft_core_hours"]["sum"] is None
+        assert diagnostics["missing_submission_receipt_count"] == 1
+        assert diagnostics["missing_submission_receipts"] == ["Zn_FCC111/01_NO3"]
     finally:
         process.terminate()
         process.communicate(timeout=10)
