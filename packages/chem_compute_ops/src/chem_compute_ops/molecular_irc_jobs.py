@@ -301,6 +301,7 @@ def _stationary_xyz(
     """Write the verified minima, not the terminal path points, in the user's common atom order."""
     from io import StringIO
 
+    import numpy as np
     from ase import Atoms
     from ase.io import write
 
@@ -311,6 +312,18 @@ def _stationary_xyz(
             "charge": checked["charge"], "multiplicity": checked["multiplicity"], "stationary_role": role,
             "source_sha256": "sha256:" + source["expected_sha256"], "source_segment_index": source["segment_index"],
         })
+        # XYZ rows use the common IRC order. Keep the printed row of each
+        # stationary atom, and the parent row if frequency was a separate job.
+        printed = source["atom_map"]
+        atoms.arrays["source_index"] = np.asarray(printed, dtype=int)
+        if optimization := source.get("optimization"):
+            atoms.info.update(
+                optimization_sha256="sha256:" + optimization["expected_sha256"],
+                optimization_segment_index=optimization["segment_index"],
+            )
+            atoms.arrays["optimization_index"] = np.asarray(
+                [optimization["atom_map"][i] for i in printed], dtype=int
+            )
         stream = StringIO()
         write(stream, atoms, format="extxyz")
         raw = stream.getvalue().encode()

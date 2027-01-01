@@ -7983,3 +7983,59 @@ def test_one_verified_irc_supports_both_equations_and_reopened_reverse_levels(an
     for row in rejected["reactions"]:
         assert row["reason"] == "irc_endpoint_outside_reaction:reactant"
         assert "forward_barrier_kj_mol" not in row and "irc_sides" not in row
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_stationary_xyz_recovers_printed_frequency_and_parent_optimization_indices(
+    analysis, engine
+):
+    from ase.io import read
+    from packages.chem_compute_ops.tests.test_molecular_reactions import (
+        batch,
+        separate_product_frequency,
+    )
+
+    root, call = analysis
+    parent = separate_product_frequency(root, engine, batch(root, engine))
+    # Printed optimization H,C,O -> printed frequency C,O,H -> shared IRC order O,H,C.
+    before, after = (
+        (" C 0 0 0\n O 2.8 0 0\n H 1.85 0 0", " H 1.85 0 0\n C 0 0 0\n O 2.8 0 0")
+        if engine == "orca"
+        else (
+            " 1 6 0 0 0 0\n 2 8 0 2.8 0 0\n 3 1 0 1.85 0 0",
+            " 1 1 0 1.85 0 0\n 2 6 0 0 0 0\n 3 8 0 2.8 0 0",
+        )
+    )
+    assert before in parent.read_text()
+    parent.write_text(parent.read_text().replace(before, after))
+    request = _example(engine, "irc_barrier")
+    request["output_stem"] = engine + "-indexed"
+    settings = request["parameters"]["prepare"]
+    settings["parent_atom_map"] = [1, 2, 0]
+    settings["irc"].update(
+        atomnos=[8, 1, 6], expected_bonds={"reactant": [[1, 2]], "product": [[0, 1]]}
+    )
+    for item in (*settings["paths"].values(), *settings["minima"].values()):
+        item["atom_map"] = [1, 2, 0]
+    product = settings["minima"]["product"]
+    product["optimization"] = dict(path=parent.name, max_rmsd_angstrom=0.001, atom_map=[1, 2, 0])
+    done = call(**request)
+    assert done["status"] == "endpoints_matched", done["directions"]
+    assert call(**done["reaction_request"])["status"] == "complete"
+    for role, item in done["structures"].items():
+        atoms = read(root / item["path"])
+        assert atoms.numbers.tolist() == [8, 1, 6]
+        assert atoms.arrays["source_index"].tolist() == [1, 2, 0]
+        if role == "product":
+            assert atoms.positions[:, 0] == pytest.approx([2.8, 1.85, 0.0])
+            assert atoms.arrays["optimization_index"].tolist() == [2, 0, 1]
+            assert (
+                atoms.info["optimization_sha256"]
+                == "sha256:" + hashlib.sha256(parent.read_bytes()).hexdigest()
+            )
+            assert atoms.info["optimization_segment_index"] == 0
+        else:
+            assert "optimization_index" not in atoms.arrays
+    product["optimization"]["atom_map"] = [2, 0, 1]
+    bad = call(**request)
+    assert "reaction_request" not in bad and "structures" not in bad
