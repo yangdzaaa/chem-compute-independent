@@ -46,11 +46,16 @@ def _extract(payload, project):
     if not isinstance(prediction, dict) or prediction.get("type") != "cantera_surface_transient":
         raise ValueError("expected_cantera_surface_prediction")
     request = payload.get("request", {})
+    if not isinstance(request, dict):
+        raise ValueError("invalid_cantera_archive_metadata")
     task = request.get("task", payload.get("task", {}))
+    provenance = prediction.get("provenance", {})
+    if not isinstance(task, dict) or not isinstance(provenance, dict):
+        raise ValueError("invalid_cantera_archive_metadata")
     if task and (task.get("task_id") != response.get("task_id") or task.get("task_family") != "microkinetics"):
         raise ValueError("cantera_archive_task_mismatch")
     declared = False
-    for row in (payload, request, task, response, prediction, prediction.get("provenance", {})):
+    for row in (payload, request, task, response, prediction, provenance):
         if "project_root_sha256" in row:
             declared = True
             if row["project_root_sha256"] != project:

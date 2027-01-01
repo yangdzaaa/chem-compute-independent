@@ -1164,3 +1164,6 @@ def test_project_cantera_archive_reuses_one_pinned_prediction(run):
     plot(dict(path=path.name), "expected_one_successful_cantera_prediction")
     path.write_text('{"response": {}, "response": {}}')
     plot(dict(path=path.name), "duplicate_cantera_archive_key")
+    for key, malformed in (("request", []), ("task", 42), ("provenance", "missing")):
+        path.write_text(json.dumps({**prediction, key: malformed}))
+        plot(dict(path=path.name), "invalid_cantera_archive_metadata")
