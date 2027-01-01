@@ -19,7 +19,8 @@ from chem_compute_core.local_engine_files import local_reference_path
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from chem_compute_ml.dataset_ops import DatasetSnapshot, _read_csv_rows, _stable_hash
-from chem_compute_ml.training_preview import MlTrainingPreparationRequest
+from chem_compute_ml.target_units import target_unit
+from chem_compute_ml.training_preview import MlTrainingPreparationRequest, _training_unit
 
 TRAINING_MANIFEST_VERSION: Final = "chem_compute_ml.prepared_training_manifest.v1"
 
@@ -114,6 +115,30 @@ def _numeric(value: str) -> float:
     return number
 
 
+def _target_scale(prep: MlTrainingPreparationRequest, headers: tuple[str, ...]) -> tuple[str, str] | None:
+    """Resolve only explicitly bound metadata or the literal target/target_unit pair."""
+    spec = prep.input_preview.target_spec
+    snapshot = prep.input_preview.dataset_snapshot
+    recipe = snapshot.feature_recipe
+    occupied = {
+        recipe.target_column, *recipe.feature_columns, snapshot.split_strategy.split_column,
+        *snapshot.group_columns,
+    }
+    unit = _training_unit(prep)
+    if "unit_column" in spec:
+        column = spec["unit_column"]
+        if not isinstance(column, str) or not column.strip() or column not in headers:
+            raise ValueError(f"target_spec.unit_column must name an existing CSV column: {column!r}")
+        if column in occupied:
+            raise ValueError(f"target_spec.unit_column must be separate metadata: {column!r}")
+        if unit is None:
+            raise ValueError("target_spec.unit_column requires target_spec.unit or model_output_contract.target_unit")
+        return column, unit
+    if unit and recipe.target_column == "target" and "target_unit" in headers and "target_unit" not in occupied:
+        return "target_unit", unit
+    return None
+
+
 def _training_data(request: MlTrainingManifestRequest) -> MlPreparedTrainingData:
     snapshot = request.training_preparation.input_preview.dataset_snapshot
     path = local_reference_path(snapshot.source_hashes[0].source_path)
@@ -123,7 +148,7 @@ def _training_data(request: MlTrainingManifestRequest) -> MlPreparedTrainingData
         raise ValueError("training manifest dataset byte budget exceeded")
     if hashlib.sha256(content).hexdigest() != snapshot.content_hash:
         raise ValueError("training dataset changed before numeric projection")
-    rows, _ = _read_csv_rows(content)
+    rows, headers = _read_csv_rows(content)
     if len(rows) > request.data_limits.max_rows:
         raise ValueError("training manifest row budget exceeded")
     feature_columns = snapshot.feature_recipe.feature_columns
@@ -133,12 +158,24 @@ def _training_data(request: MlTrainingManifestRequest) -> MlPreparedTrainingData
         "train": [],
         "validation": [],
     }
+    scale = _target_scale(request.training_preparation, headers)
     excluded: Counter[str] = Counter()
     for index, row in enumerate(rows):
         split = row[snapshot.split_strategy.split_column].strip()
         if split not in selected:
             excluded[split] += 1
             continue
+        if scale:
+            column, expected = scale
+            actual = row[column]
+            try:
+                target_unit(actual, expected)
+            except ValueError as exc:
+                detail = repr(actual[:64]) if actual.strip() else "missing"
+                raise ValueError(
+                    f"CSV record {index + 2} ({split}) {column}: expected {expected!r}, got {detail}; "
+                    "check the recorded scale and re-freeze; no implicit conversion"
+                ) from exc
         selected[split].append(
             (
                 index,

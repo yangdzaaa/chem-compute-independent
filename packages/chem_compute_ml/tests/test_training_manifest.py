@@ -380,3 +380,38 @@ def test_old_manifest_cannot_reopen_excluded_feature(manifest_request):
     snapshot["feature_recipe"]["excluded_columns"] = ["feature"]
     with pytest.raises(ValueError, match="excluded_columns conflict: 'feature'"):
         ml.MlPreparedTrainingManifest.model_validate_json(json.dumps(saved))
+
+
+def test_manifest_checks_only_bound_target_units_on_consumed_rows(tmp_path, manifest_request):
+    source = tmp_path / "submission_case.csv"
+    prep = manifest_request["training_preparation"]
+    prep["model_output_contract"]["target_unit"] = "eV"
+    spec = prep["input_preview"]["target_spec"]
+
+    def load():
+        _refreeze_payload(manifest_request, source)
+        request = ml.MlTrainingManifestRequest.model_validate_json(json.dumps(manifest_request))
+        return ml.load_ml_training_manifest(ml.compile_ml_training_manifest(request))
+
+    source.write_text(
+        'structure_group,reaction_group,feature,target,target_unit,scale,split,comment\n'
+        's1,r1,1,2,eV,eV,train,"two\nlines"\ns2,r2,2,3000,meV,eV,train,B\n'
+        's3,r3,3,4,eV,eV,validation,C\ns4,r4,4,withheld,Ha,,test,D\n'
+    )
+    with pytest.raises(ValueError, match=r"record 3 .*target_unit: expected 'eV', got 'meV'"):
+        load()
+    spec["unit_column"] = "scale"
+    assert load().train.targets == (2.0, 3000.0)  # explicit metadata takes precedence, no conversion
+    source.write_text(source.read_text().replace("4,eV,eV,validation", "4,eV,,validation"))
+    with pytest.raises(ValueError, match=r"record 4 .*scale: expected 'eV', got missing"):
+        load()
+    spec["unit_column"] = "absent"
+    with pytest.raises(ValueError, match="existing CSV column"):
+        load()
+
+    del spec["unit_column"]
+    prep["model_output_contract"]["target_unit"] = "dimensionless"
+    source.write_text(source.read_text().replace(",meV,", ",1,").replace(",eV,", ",dimensionless,"))
+    assert load().validation.targets == (4.0,)
+    source.write_text(source.read_text().replace("target_unit", "detector_unit").replace(",1,dimensionless,train", ",Ha,dimensionless,train"))
+    assert load().validation.targets == (4.0,)  # no unit column bound for this target
