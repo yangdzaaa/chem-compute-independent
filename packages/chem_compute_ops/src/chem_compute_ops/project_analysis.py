@@ -7,8 +7,9 @@ import json
 import os
 import re
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from chem_compute_core.molecular_operations import OPERATIONS as OPERATIONS
 from chem_compute_core.molecular_scene import MolecularScene, render_animation, render_scene
@@ -24,6 +25,14 @@ from chem_compute_ops.project_plots import (
 )
 
 
+class _ImportHint(NamedTuple):
+    stamp: tuple[int, ...]
+    default_key: str
+    key: str
+    requested: int | None
+    final_index: int | None
+
+
 class ProjectAnalysisService:
     def __init__(self, files: ProjectFileStore, *, readers=None, field_registry=None, read_task=None):
         self.files, self.readers, self.field_registry = files, readers or {}, field_registry
@@ -31,6 +40,8 @@ class ProjectAnalysisService:
         import threading
 
         self._cancelled = threading.Event()
+        # One small hint, never file contents or mutable analysis arrays.
+        self._last_import: _ImportHint | None = None
 
     def cancel(self):
         self._cancelled.set()
@@ -168,6 +179,82 @@ class ProjectAnalysisService:
             if (before.st_size, before.st_mtime_ns, before.st_ctime_ns) != (after.st_size, after.st_mtime_ns, after.st_ctime_ns):
                 raise ValueError("source_changed_during_analysis_read")
         return raw, hashlib.sha256(raw).hexdigest()
+
+    def _import_document(self, request: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+        path, engine = request["source_path"], request["engine"]
+        version, reader = self.readers[engine]
+        options = request.get("parameters") or {}
+        index = request.get("segment_index")
+        read_options = {"segment_index": index} if index is not None else {}
+        if "relaxed_scan" in options:
+            if engine != "orca" or options["relaxed_scan"] is not True or set(options) != {"relaxed_scan"}:
+                raise ValueError("explicit_orca_relaxed_scan_import_required")
+            read_options["relaxed_scan"] = True
+
+        hint = self._last_import
+        raw = None
+        with self.files.open_binary(path) as stream:
+            info = os.fstat(stream.fileno())
+            stamp = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+            # Metadata only chooses the read strategy. Always hash the entire
+            # current file, including jobs outside the selected segment.
+            if (hint and hint.stamp == stamp and info.st_size >= (1 << 20)
+                    and (index == hint.requested or (hint.final_index is not None and index in (None, hint.final_index)))):
+                checksum = hashlib.sha256()
+                while chunk := stream.read(128 * 1024):
+                    checksum.update(chunk)
+                digest = checksum.hexdigest()
+            else:
+                raw = stream.read()
+                digest = hashlib.sha256(raw).hexdigest()
+
+        task = self._task_source(request, digest=digest)[0] if "task_id" in request else {}
+
+        def cache_key(selector: int | None) -> str:
+            binding = [digest, engine, version, path, selector, task]
+            if "relaxed_scan" in read_options:
+                binding.append("orca.relaxed_scan.v1")
+            return molecular.identity(binding)
+
+        key = cache_key(index)
+        default_key = cache_key(None) if index is not None else key
+        # The two selector spellings name the same final bytes. ORCA stores
+        # the spelling in source.selection, which also changes analysis_id.
+        if (hint and hint.default_key == default_key and hint.key != key and hint.final_index is not None
+                and (index is None or (type(index) is int and index == hint.final_index))):
+            previous, found = self._cached_projection("molecular-analysis", hint.key, None)
+            if found:
+                source = previous["source"]
+                if engine == "orca":
+                    source["selection"] = "last_job_only" if index is None else "explicit"
+                    previous = molecular.result_document(previous["data"], engine=engine, source=source)
+                return previous, True
+
+        def parse() -> dict[str, Any]:
+            payload = raw
+            if payload is None:
+                # Cache evicted or damaged: pin the actual parser input too.
+                payload, revision = self._source(path)
+                if digest != revision:
+                    raise ValueError("source_changed_during_analysis_read")
+            parsed = reader(path, payload, **read_options)
+            source = parsed["source"]
+            if source.get("sha256", digest) != digest or source.get("path", path) != path:
+                raise ValueError("analysis_source_identity_mismatch")
+            return molecular.result_document(parsed["data"], engine=engine,
+                source={"path": path, "sha256": digest, "parser_version": version, **source, **task})
+
+        document, reused = self._cached_projection("molecular-analysis", key, parse)
+        source = document["source"]
+        selected = source.get("segment_index")
+        last = None
+        if (version.startswith(engine + ".scientific-reader.") and type(selected) is int
+                and source.get("segment_count") == selected + 1 and index in (None, selected)
+                and ((engine == "gaussian" and source.get("policy") == "current_segment_only")
+                     or (engine == "orca" and source.get("selection") in ("last_job_only", "explicit")))):
+            last = selected
+        self._last_import = _ImportHint(stamp, default_key, key, index, last)
+        return document, reused
 
     def _task_source(self, request, *, digest=None):
         """Bind explicit task selections before numerical work or cache lookup."""
@@ -497,33 +584,7 @@ class ProjectAnalysisService:
                         "parser_contract": result.get("parser_contract"), "sha256": parsed.get("source_sha256")})
             return self._finish(request, document)
         if operation == "import":
-            path, engine = request["source_path"], request["engine"]
-            raw, digest = self._source(path)
-            task = self._task_source(request, digest=digest)[0] if "task_id" in request else {}
-            version, reader = self.readers[engine]
-            options = request.get("parameters") or {}
-            read_options: dict[str, Any] = {}
-            if request.get("segment_index") is not None:
-                read_options["segment_index"] = request["segment_index"]
-            # Keep the default import cache and cclib operations separate
-            # from the explicitly requested one-frame-per-scan-point view.
-            cache_identity = [digest, engine, version, path, request.get("segment_index"), task]
-            if "relaxed_scan" in options:
-                if engine != "orca" or options["relaxed_scan"] is not True or set(options) != {"relaxed_scan"}:
-                    raise ValueError("explicit_orca_relaxed_scan_import_required")
-                read_options["relaxed_scan"] = True
-                cache_identity.append("orca.relaxed_scan.v1")
-            key = molecular.identity(cache_identity)
-
-            def parse():
-                parsed = reader(path, raw, **read_options)
-                source = parsed["source"]
-                if source.get("sha256", digest) != digest or source.get("path", path) != path:
-                    raise ValueError("analysis_source_identity_mismatch")
-                return molecular.result_document(parsed["data"], engine=engine,
-                    source={"path": path, "sha256": digest, "parser_version": version, **source, **task})
-
-            document, reused = self._cached_projection("molecular-analysis", key, parse)
+            document, reused = self._import_document(request)
             if request.get("output_path"):
                 return {**self._save(request["output_path"], document, request.get("base_sha256")), "parser_reused": reused}
             return {"status": "ok", "document": document, "parser_reused": reused}
@@ -834,7 +895,10 @@ class ProjectAnalysisService:
     def _thermal_projection(self, key, calculate):
         return self._cached_projection("molecular-thermochemistry", key, calculate)
 
-    def _cached_projection(self, namespace, key, calculate, *, require_available=False):
+    def _cached_projection(
+        self, namespace: str, key: str, calculate: Callable[[], dict[str, Any]] | None, *,
+        require_available: bool = False,
+    ) -> tuple[Any, bool]:
         from chem_compute_ops.project_field_store import ProjectFieldStore
 
         root = self.files.evidence_root / namespace / self.files.project_identity
@@ -846,6 +910,8 @@ class ProjectAnalysisService:
                 return result, True
         except (OSError, ValueError, KeyError, TypeError, RecursionError):
             pass
+        if calculate is None:
+            return None, False
         result = molecular.scientific_json(calculate())
         if not require_available or result["status"] == "available":
             try:

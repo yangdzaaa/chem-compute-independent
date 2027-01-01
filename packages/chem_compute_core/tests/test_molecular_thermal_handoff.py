@@ -7367,3 +7367,54 @@ def test_orca_relaxed_scan_reuses_evaluated_interior_point_not_optimizer_cycles(
     prior = call(**args, segment_index=0)["document"]
     assert prior["source"]["segment_index"] == 0 and prior["source"]["segment_count"] == 2
     assert prior["source"]["normal_termination"] and prior["data"]["lowest_sampled_points"] == [2]
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+@pytest.mark.parametrize("explicit_first", [False, True])
+def test_import_last_selector_reuses_exact_segment_without_stale_metadata(
+    analysis, engine, explicit_first
+):
+    import os
+
+    root, call = analysis
+    path = root / f"two-{engine}-{explicit_first}.log"
+    first = _outputs(engine, "a" * 64)[0][0]
+    last = first.replace("0.97", "0.98")
+    sep = "--Link1--\n" if engine == "gaussian" else ""
+    padding = (" " + " 0.0000000" * 10 + "\n") * (11000 if explicit_first else 1)
+    path.write_text(padding + first + sep + last)
+    try:
+        args = dict(operation="import", engine=engine, source_path=path.name)
+        default, explicit = {}, dict(segment_index=1)
+        a, b = (explicit, default) if explicit_first else (default, explicit)
+        initial = call(**args, **a)
+        assert initial["parser_reused"] is False, initial
+        target = call(**args, **b)
+        assert target["parser_reused"] is True
+        one, two = (v["document"] for v in (initial, target))
+        assert one["data"] == two["data"]
+        if engine == "orca":
+            assert one["source"]["selection"] == ("explicit" if explicit_first else "last_job_only")
+            assert one["analysis_id"] != two["analysis_id"]
+        else:
+            assert one == two
+        prior = call(**args, segment_index=0)
+        assert not prior["parser_reused"], prior
+        assert prior["document"]["source"]["segment_index"] == 0
+        assert prior["document"]["data"]["atomcoords"] != one["data"]["atomcoords"]
+        # Compare alias reuse to the actual, independently parsed target.
+        independent = call(**args, **b)
+        assert not independent["parser_reused"] and independent["document"] == two
+        before = path.stat()
+        with path.open("r+b") as stream:
+            stream.seek(-len(last), 2)
+            stream.write(last.replace("0.98", "0.99").encode())
+        os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+        current = call(**args, **a)
+        assert not current["parser_reused"]
+        assert (
+            current["document"]["source"]["sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+        )
+        assert current["document"]["data"]["atomcoords"] != one["data"]["atomcoords"]
+    finally:
+        path.unlink()

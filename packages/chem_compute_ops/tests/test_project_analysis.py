@@ -427,3 +427,55 @@ def test_native_crosscheck_isolates_same_name_revision_change(application, monke
     ))["result"]["rows"]
     assert first["status"] == "incomplete"
     assert second["reason"] == "native_wavefunction_changed_during_batch"
+
+
+def test_reimport_streams_large_hits_and_revalidates_evicted_source(application, monkeypatch):
+    from contextlib import contextmanager
+
+    app, _, root, evidence = application
+    files = ProjectFileStore(root, evidence, durable_store=app.durable_store)
+    path = root / "output.log"
+    path.write_bytes(b"A" * (1 << 20))
+    sizes = []
+    open_binary = files.open_binary
+
+    @contextmanager
+    def monitored(name):
+        with open_binary(name) as stream:
+            read = stream.read
+
+            def record(size=-1):
+                sizes.append(size)
+                return read(size)
+
+            stream.read = record
+            yield stream
+
+    def reader(name, raw):
+        return {"data": {"first": raw[0]}, "source": {"segment_index": 0}}
+
+    monkeypatch.setattr(files, "open_binary", monitored)
+    service = ProjectAnalysisService(files, readers={"orca": ("test.v1", reader)})
+    request = dict(operation="import", engine="orca", source_path=path.name)
+    try:
+        first = service.execute(request)
+        sizes.clear()
+        again = service.execute(request)
+        assert again["parser_reused"] and again["document"] == first["document"]
+        assert len(sizes) > 1 and 0 < min(sizes) <= max(sizes) < path.stat().st_size
+        (entry,) = (evidence / "molecular-analysis").glob("*/*.json")
+        entry.write_bytes(b"{")
+        assert service.execute(request) == first
+        entry.write_bytes(b"{")
+        get_source = service._source
+
+        def replaced(name):
+            path.write_bytes(b"B" * (1 << 20))
+            return get_source(name)
+
+        monkeypatch.setattr(service, "_source", replaced)
+        with pytest.raises(ValueError, match="source_changed_during_analysis_read"):
+            service.execute(request)
+        assert service.execute(request)["document"]["data"]["first"] == ord("B")
+    finally:
+        path.unlink()
