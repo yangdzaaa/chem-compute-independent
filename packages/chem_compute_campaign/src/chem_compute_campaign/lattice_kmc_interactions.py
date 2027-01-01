@@ -113,6 +113,74 @@ def _embedding_delta(model, compiled, instance, energies, interaction_kinds, spl
     return Correction(constant, tuple(neighbors), -split / kbt, (1 - split) / kbt)
 
 
+def _cycle_balance(model, rates):
+    """Kolmogorov test on the declared single-site multigraph, not sampled counts."""
+    if model.network or model.inventory or any(rate.reservoir_change for rate in rates):
+        return dict(status="not_assessed", reason="reservoir_or_open_network")
+    if model.thermodynamics.pair_energies or any(len(rule.roles) != 1 for rule in model.rules):
+        return dict(status="not_assessed", reason="requires_independent_single_site_rules")
+    if any(not rate.forward or not rate.reverse for rate in rates):
+        return dict(status="not_assessed", reason="requires_positive_reversible_rates")
+
+    # Tree paths set log population differences. Each non-tree channel closes
+    # one independent cycle, including parallel channels with distinct IDs.
+    graph = {}
+    for rule, rate in zip(model.rules, rates, strict=True):
+        role = rule.roles[0]
+        a, b = (role.site_type, role.before), (role.site_type, role.after)
+        ratio = math.log(rate.forward) - math.log(rate.reverse)
+        graph.setdefault(a, []).append((b, rule.id, 1, ratio))
+        graph.setdefault(b, []).append((a, rule.id, -1, -ratio))
+
+    potential, parent, seen = {}, {}, set()
+    count, worst = 0, None
+    for root in graph:
+        if root in potential:
+            continue
+        potential[root] = 0.0
+        queue = [root]
+        for a in queue:
+            for b, key, sign, delta in graph[a]:
+                if key in seen:
+                    continue
+                seen.add(key)
+                if b not in potential:
+                    parent[b] = (a, key, sign)
+                    potential[b] = potential[a] + delta
+                    queue.append(b)
+                    continue
+                count += 1
+                residual = math.fsum((potential[a], delta, -potential[b]))
+                if worst is None or abs(residual) > abs(worst[0]):
+                    worst = residual, a, b, key, sign
+
+    result = dict(scope="declared_single_site_rates_assuming_no_external_drive",
+                  independent_cycles=count, status="no_cycles")
+    if worst is None:
+        return result
+
+    def path(node):
+        edges = []
+        while node in parent:
+            node, key, sign = parent[node]
+            edges.append((key, sign))
+        return edges
+
+    residual, a, b, key, sign = worst
+    left, right = path(a), path(b)
+    while left and right and left[-1] == right[-1]:
+        left.pop()
+        right.pop()
+    cycle = [*reversed(left), (key, sign), *((k, -s) for k, s in right)]
+    return dict(result,
+                status="consistent" if abs(residual) <= model.thermodynamics.log_ratio_tolerance
+                else "inconsistent",
+                max_abs_log_residual=abs(residual), signed_log_residual=residual,
+                cycle_length=len(cycle), truncated=len(cycle) > 32,
+                worst_cycle=[dict(rule_id=k, direction="forward" if s == 1 else "reverse")
+                             for k, s in cycle[:32]])
+
+
 def compile_interactions(model: Model, compiled: Compiled) -> Interactions | None:
     thermo = model.thermodynamics
     if thermo is None:
@@ -233,6 +301,7 @@ def compile_interactions(model: Model, compiled: Compiled) -> Interactions | Non
             "log_ratio_tolerance": thermo.log_ratio_tolerance,
             "max_abs_log_residual": max(residuals, default=None),
             "rules": rows,
+            "cycle_balance": _cycle_balance(model, compiled.rates),
             "equilibrium_state_function": "checked" if grand_energies is not None else "undeclared",
         },
     )

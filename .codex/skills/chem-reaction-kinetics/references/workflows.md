@@ -605,6 +605,24 @@ Use `rate_study.advance_samples` to advance a subset while retaining other sampl
 
 For size sensitivity, set `options.size_study.larger` to successively larger periodic shapes with disjoint replica seeds and `size_study.tolerance` to the physical tolerances for coverage, pair probability and TOF. Inspect `finite_size.adjacent_comparisons`. Each observable family reports the largest point difference and separate uncertainty evidence from approximate Welch intervals with a Bonferroni adjustment within that family. Sparse replicas, zero estimated variance and intervals crossing the tolerance boundary can leave the comparison unresolved. Adjacent comparisons share ensembles. Resume a partial size study by passing the entire returned checkpoint and the same study definition. The event budget applies to each replica on each call, and `stop_time_s` is an absolute time. Once any replica has passed a proposed stop time, use a later stop time.
 
+### 只有可逆速率表：热平衡环路是否自洽？
+
+同一温度、标准态和参照下，封闭、无外驱动的独立单点状态转变可用下例复核。填写 `thermodynamics` 和正逆速率，不需要编造状态能或逐步 ΔG。下例三条路径均为合成数据，A→B→C→A 的正逆速率比乘积是 2×3/4，而非 1。
+
+```json mcp=chem_compute_campaign_plan_followups case=closed-rate-cycle
+{"task":{"task_family":"microkinetics","task_id":"ring","gate_status":"PASS","handoff":{
+ "model":"lattice_kmc","options":{"event_budget":100},"document":{
+ "lattice":{"mode":"explicit","source":"synthetic","sites":[{"id":"1","site_type":"top","initial":"A"}]},
+ "site_types":{"top":["A","B","C"]},"thermodynamics":{"temperature_k":300,"reference_state":"1 bar","source":"synthetic"},
+ "seeds":[7],"equilibration_s":0,"end_time_s":1,
+ "rules":[
+ {"id":"ab","roles":[{"site_type":"top","before":"A","after":"B"}],"rate":{"mode":"supplied","unit":"s^-1","forward_s_inv":2,"reverse_s_inv":1,"source":"example","evidence_kind":"synthetic"}},
+ {"id":"bc","roles":[{"site_type":"top","before":"B","after":"C"}],"rate":{"mode":"supplied","unit":"s^-1","forward_s_inv":3,"reverse_s_inv":1,"source":"example","evidence_kind":"synthetic"}},
+ {"id":"ac","roles":[{"site_type":"top","before":"A","after":"C"}],"rate":{"mode":"supplied","unit":"s^-1","forward_s_inv":4,"reverse_s_inv":1,"source":"example","evidence_kind":"synthetic"}}]}}}}
+```
+
+查 `required_followups[0].local_detailed_balance.cycle_balance`。逐步 `checked` 不等于全环通过。检查以输入速率而不是采样事件计数为准，对每个独立基本环沿指定方向累加 ln(k正/k逆)，用 `log_ratio_tolerance` 比较。上例 `inconsistent`，最大绝对残差约 0.4055。按 `worst_cycle` 核对各步方向和参照（最多列 32 步），不能单凭残差认定哪条速率错。无环返回 `no_cycles`。有储库交换、开放网络、多点耦合或非正速率时返回 `not_assessed`。外驱动下非零环流不自动表示数据错误，速率自洽也不能证明已达到平衡。
+
 ## Candidate-specific CHE coverage and product selectivity · 吸附自由能接入动力学网格
 
 First run `adsorption-backfill` in the [electrocatalysis Skill](../../chem-electrocatalysis/SKILL.md).

@@ -517,3 +517,44 @@ def test_lattice_state_energy_and_chemical_identity_must_be_unique(run):
         del table[f" {key} "]
     result = run(h)
     assert result["local_detailed_balance"]["equilibrium_state_function"] == "checked"
+
+
+def test_closed_rate_cycle_without_shared_energies(run):
+    h = example("closed-rate-cycle")
+    d = h["document"]
+    result = run(h)["local_detailed_balance"]
+    assert result["status"] == "unchecked" and result["equilibrium_state_function"] == "undeclared"
+    cycle = result["cycle_balance"]
+    assert cycle["status"] == "inconsistent" and cycle["independent_cycles"] == 1
+    assert cycle["signed_log_residual"] == pytest.approx(math.log(1.5))
+    assert [r["direction"] for r in cycle["worst_cycle"]] == ["forward", "forward", "reverse"]
+
+    # A tree alone is not a cycle test. Restore the third edge consistently.
+    ac = d["rules"].pop()
+    assert run(h)["local_detailed_balance"]["cycle_balance"]["status"] == "no_cycles"
+    ac["rate"]["forward_s_inv"] = 6
+    ac["pathway"] = "direct"
+    d["rules"].append(ac)
+    assert run(h)["local_detailed_balance"]["cycle_balance"]["status"] == "consistent"
+
+    # Each pathway agrees with its own declared delta, but not with the others.
+    from scipy.constants import Boltzmann, elementary_charge
+
+    rival = deepcopy(ac)
+    rival.update(id="other", pathway="other")
+    rival["rate"]["forward_s_inv"] = 3
+    d["rules"].append(rival)
+    for row in d["rules"]:
+        delta = -Boltzmann * 300 / elementary_charge * math.log(row["rate"]["forward_s_inv"])
+        row["local_balance"] = dict(delta_omega_ev=delta, source="synthetic")
+    report = run(h)["local_detailed_balance"]
+    assert report["status"] == "checked"
+    cycle = report["cycle_balance"]
+    assert cycle["status"] == "inconsistent" and cycle["independent_cycles"] == 2
+    assert cycle["max_abs_log_residual"] == pytest.approx(math.log(2))
+    assert {r["rule_id"] for r in cycle["worst_cycle"]} == {"ac", "other"}
+
+    open_case = example("spatial_adsorption")
+    open_case["document"]["thermodynamics"] = d["thermodynamics"]
+    open_case["options"]["event_budget"] = 1000
+    assert run(open_case)["local_detailed_balance"]["cycle_balance"]["status"] == "not_assessed"
