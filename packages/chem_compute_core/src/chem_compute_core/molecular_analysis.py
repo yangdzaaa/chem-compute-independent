@@ -590,6 +590,8 @@ def trajectory(document: dict[str, Any], *, coordinate: list[int] | None = None,
             "coordinate": measured, "source_frame": index})
         if scan:
             point = scan[index]
+            if "raw_hartree" in point:
+                rows[-1].update(raw_hartree=point["raw_hartree"], printed_scan_coordinates=point["coordinates"])
             rows[-1].update(scan_point=point["point"], energy_hartree=point["energy_hartree"],
                             lowest_sampled=point["point"] in data["lowest_sampled_points"],
                             constraints=[{**v, "measured": _internal_coordinate(atoms, v["printed_atom_indices"])}

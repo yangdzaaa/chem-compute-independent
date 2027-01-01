@@ -305,12 +305,70 @@ def selected_segment(
     return segment, previous, source
 
 
+def _relaxed_scan(segment: str, source: dict[str, Any]) -> dict[str, Any]:
+    """Pair each optimized summary column with the geometry evaluated at its own final SCF."""
+    from bisect import bisect_left
+
+    from cclib.parser.utils import convertor
+
+    from .electronic_state import read_state
+    from .family_evidence import NUMBER
+    from .irc import printed_orientations
+    from .log_metadata import finite_number
+
+    state = read_state(segment, None, include_scan=True)
+    if state["blockers"]:
+        raise ValueError(state["blockers"][0])
+    table = state.get("scan_table")
+    if not table or table["format"] != "optimized":
+        raise ValueError("one_optimized_gaussian_scan_required")
+    points = table["points"]
+    ends = [m.start() for m in re.finditer(r"(?im)^[ \t]*Optimization completed\b", segment)]
+    if len(ends) != len(points):
+        raise ValueError("gaussian_scan_completion_count_mismatch")
+    record, headers = printed_orientations(segment, "scan")
+    starts = [h.start() for h in headers]
+    energies = list(re.finditer(r"(?m)^[ \t]*SCF Done:([^\r\n]*)", segment))
+    offsets = [m.start() for m in energies]
+    frames = []
+    previous = -1
+    for point, end in zip(points, ends, strict=True):
+        last = bisect_left(offsets, end) - 1
+        if last < 0 or offsets[last] <= previous:
+            raise ValueError("gaussian_scan_point_scf_missing")
+        match = re.match(rf"\s*E\([^)]+\)\s*=\s*({NUMBER})(?=\s|$)", energies[last][1])
+        # Gaussian's optimized scan summary normally prints five decimal places.
+        if not match or abs(finite_number(match[1]) - point["energy_hartree"]) > 5.0001e-6:
+            raise ValueError("gaussian_scan_point_energy_mismatch")
+        index = bisect_left(starts, offsets[last]) - 1
+        if index < 0 or starts[index] <= max(previous, offsets[last - 1] if last else -1):
+            raise ValueError("gaussian_scan_point_geometry_missing")
+        numbers, xyz = record["frames"][index]
+        if numbers != state["evaluated_frame"][0]:
+            raise ValueError("gaussian_scan_atom_order_mismatch")
+        frames.append(xyz)
+        previous = end
+    minimum = min(p["energy_hartree"] for p in points)
+    data = dict(atomnos=state["evaluated_frame"][0], atomcoords=frames,
+                charge=state["state"][0], mult=state["state"][1],
+                # R1/D2 labels alone do not identify atom indices or a scan constraint.
+                relaxed_scan_points=[dict(p, constraints=[]) for p in points],
+                scanenergies=[convertor(p["energy_hartree"], "hartree", "eV") for p in points],
+                lowest_sampled_points=[p["point"] for p in points if p["energy_hartree"] == minimum])
+    source.update(relaxed_scan=True, segment_sha256=state["segment"]["segment_sha256"],
+                  normal_termination=True, route=state["route"], offset_hartree=table["offset_hartree"],
+                  energy_label="optimized_scan_summary_checked_against_scf",
+                  geometry="evaluated_step_final_not_unconstrained_stationary",
+                  custom_isotopes=bool(re.search(r"(?i)\bReadIsotopes\b|\bIso\s*=|\bIsotope\s*=", segment)))
+    return dict(data=data, source=source, parser_version=VERSION)
+
+
 def read_scientific(
     path: str, raw: bytes, *, segment_index: int | None = None,
     irc_role: str | None = None, irc_prepare: dict[str, Any] | None = None,
     fragment_energy: bool = False, summary_level: str | None = None,
     progress_state: dict[str, Any] | None = None, spectral: bool = False,
-    summary_evidence: bool = False, scoped_segment: bool = False,
+    summary_evidence: bool = False, scoped_segment: bool = False, relaxed_scan: bool = False,
     review_blocks: Iterable[bytes] | None = None, review_stream: bool = False,
 ) -> dict[str, Any] | _SummaryStream | tuple[str, dict[str, Any], dict[str, Any]]:
     if progress_state is not None:
@@ -348,6 +406,10 @@ def read_scientific(
         parser = Gaussian
     if parser is Gaussian and contains_orca_output(segment):
         raise ValueError("gaussian_log_contains_orca_output")
+    if relaxed_scan:
+        if parser is not Gaussian:
+            raise ValueError("complete_gaussian_log_required")
+        return _relaxed_scan(segment, source)
     if spectral:
         lower = segment.lower()
         ending = _NORMAL_END.search(segment)

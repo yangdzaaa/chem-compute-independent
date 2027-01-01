@@ -122,7 +122,10 @@ description: Use for Gaussian molecular inputs, job execution, monitoring, scans
 
 ## 科学判断与证据
 
-扫描先核对点号、坐标、偏置和逐点优化证据。驻点验收把构型、频率模式、热化学温压与标准态绑定到同一计算步骤。另见 [ORCA 专项](../chem-orca/SKILL.md)和[分子分析](../chem-scientific-analysis/SKILL.md)。
+扫描先核对点号、坐标、偏置和逐点优化证据。
+要提取最低采样点的实际结构，用 `visualization_molecular_analysis` 的 `import`（`engine=gaussian`、`source_path`、`output_path`、`parameters={"relaxed_scan":true}`）再对保存的路径调用 `trajectory`。表中 `raw_hartree` 加 `scan_source.offset_hartree` 才是 `energy_hartree`；`relative_energy_ev` 以首点为零。逐点核对收敛、末次 SCF 和对应坐标失败时只查原表，不拿末帧代替。用 `lowest_sampled` 标记的各帧的 `frame_index` 作 `export_data` 的参数；它们是解除约束再优化的候选，不是已证实的自由极小值。
+
+驻点验收把构型、频率模式、热化学温压与标准态绑定到同一计算步骤。另见 [ORCA 专项](../chem-orca/SKILL.md)和[分子分析](../chem-scientific-analysis/SKILL.md)。
 
 先按问题查[判断与复算](references/decisions.md)。GQ01–06 处理电子态、基组、重启和优化，GQ07–10 判断扫描、鞍点和频率，GQ11–17 复核热化学、激发态和多层模型。[审阅笔记索引](references/expert.md)另列入门示例。
 

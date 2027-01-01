@@ -278,8 +278,8 @@ class ProjectAnalysisService:
         index = request.get("segment_index")
         read_options = {"segment_index": index} if index is not None else {}
         if "relaxed_scan" in options:
-            if engine != "orca" or options["relaxed_scan"] is not True or set(options) != {"relaxed_scan"}:
-                raise ValueError("explicit_orca_relaxed_scan_import_required")
+            if engine not in {"orca", "gaussian"} or options["relaxed_scan"] is not True or set(options) != {"relaxed_scan"}:
+                raise ValueError(f"explicit_{engine}_relaxed_scan_import_required")
             read_options["relaxed_scan"] = True
 
         hint = self._last_import
@@ -294,7 +294,7 @@ class ProjectAnalysisService:
         def cache_key(selector: int | None) -> str:
             binding = [digest, engine, version, path, selector, task]
             if "relaxed_scan" in read_options:
-                binding.append("orca.relaxed_scan.v1")
+                binding.append(f"{engine}.relaxed_scan.v1")
             return molecular.identity(binding)
 
         key = cache_key(index)

@@ -8945,3 +8945,62 @@ def test_research_orca_pair_selects_unique_printed_temperature_per_log(analysis)
     assert no_modes["rejected"] == {"rotamer-b-320": "orca_single_vibrational_block_required"}
     assert no_modes["source_evidence"]["rotamer-b-320"]["vibrations"]["status"] == "unavailable"
     assert "完整频率输出" in no_modes["next_action"] and "不要重投优化" in no_modes["next_action"]
+
+
+def test_gaussian_offset_scan_binds_evaluated_interior_geometry_through_mcp(analysis):
+    """Synthetic parser fixture, not a physical H2 energy."""
+    from ase.io import read
+
+    root, call = analysis
+    path = root / "gaussian-offset-scan.log"
+    rows = ["#p HF/STO-3G Opt=ModRedundant", "", "scan fixture", "", "Charge = 0 Multiplicity = 1"]
+    values = [-0.54720 - i * 0.001 for i in range(1, 14)]
+    values[6] = -0.56220
+    for i, value in enumerate(values, 1):
+        for distance, energy in [(0.60, -8222.0), (0.67 + i / 100, -8221 + value)]:
+            rows.extend([
+                " Standard orientation:", " -----", " Center Atomic Atomic Coordinates (Angstroms)",
+                " Number Number Type X Y Z", " -----", " 1 1 0 0 0 0", f" 2 1 0 0 0 {distance:.5f}", " -----",
+                f" SCF Done: E(RHF) = {energy:.8f} A.U.", f" Step number 1 on scan point {i} out of 13",
+            ])
+        rows.append(" Optimization completed.")
+    rows.append(" Summary of Optimized Potential Surface Scan (add -8221.0 to energies):")
+    for start in (1, 6, 11):
+        ids = range(start, min(start + 5, 14))
+        rows.extend([" ".join(map(str, ids)), " Eigenvalues -- " + "".join(f"{values[i-1]:.5f}" for i in ids),
+                     " R1 " + " ".join(f"{0.67+i/100:.5f}" for i in ids)])
+    text = "\n".join([*rows, " Normal termination of Gaussian 16", ""])
+    path.write_text(text)
+    args = dict(operation="import", engine="gaussian", source_path=path.name, parameters={"relaxed_scan": True})
+    saved = call(**args, output_path="gaussian-scan.json")
+    assert "path" in saved, saved
+    result = call(operation="trajectory", path=saved["path"])
+    frames = result["frames"]
+    assert len(frames) == 13 and frames[-1]["energy_hartree"] == pytest.approx(-8221.56020, abs=1e-10)
+    assert result["scan_source"]["offset_hartree"] == -8221
+    assert frames[-1]["raw_hartree"] == pytest.approx(-0.56020)
+    assert frames[-1]["relative_energy_ev"] == pytest.approx(-0.012 * 27.211385)
+    lowest, = [frame for frame in frames if frame["lowest_sampled"]]
+    assert (lowest["scan_point"], lowest["frame_index"]) == (7, 6)
+    assert lowest["energy_hartree"] == pytest.approx(-8221.56220, abs=1e-10)
+    chosen = call(operation="export_data", path=saved["path"], output_path="gaussian-low.extxyz", format="xyz",
+                  parameters=dict(frame_index=lowest["frame_index"],
+                                  optimization_candidate=dict(smiles="[H][H]", rmsd_angstrom=0.001)))
+    assert chosen["frame_origins"][0]["scan_sample"]["scan_point"] == 7
+    assert read(root / chosen["path"]).get_distance(0, 1) == pytest.approx(0.74)
+    preview = call(**dict(chosen["candidate_preview_template"], engine="gaussian", output_stem="free-opt"))
+    assert "selection" in preview and preview["review_only"]
+    # No orientation for the final cycle of the minimum: the previous trial must not be used.
+    start = text.rindex(" Standard orientation:", 0, text.index("-8221.56220000"))
+    absent = text[:start] + text[text.index(" SCF Done:", start):]
+    unrelaxed = text.split(" Summary of Optimized")[0] + (
+        " Summary of the potential surface scan:\n N R1 Energy\n1 0.7 -1\n2 0.8 -2\n"
+        " Normal termination of Gaussian 16\n"
+    )
+    for bad in (absent, unrelaxed, text.replace("-8221.56220000", "-8221.53000000"),
+                text.replace("Optimization completed.", "Optimization stopped.", 1),
+                text.replace("0.78000 0.79000 0.80000", "0.78000 0.79000")):
+        assert bad != text
+        path.write_text(bad)
+        rejected = call(**args)
+        assert rejected["status"] == "blocked" and "data" not in rejected, rejected

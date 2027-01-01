@@ -85,7 +85,7 @@ def _stopped_optimization(segment: str, parsed: dict[str, Any], last_scf: int) -
 
 
 def read_state(
-    text: str, index: int | None, *, for_restart: bool = False,
+    text: str, index: int | None, *, for_restart: bool = False, include_scan: bool = False,
     _bounds: tuple[list[tuple[int, int]], int] | None = None,
 ) -> dict[str, Any]:
     segment, previous, source = selected_segment(
@@ -194,6 +194,8 @@ def read_state(
             table = family["scan_segments"][-1]
             point = table["points"][-1]
             result["scan_endpoint"] = point
+            if include_scan and len(family["scan_segments"]) == 1:
+                result["scan_table"] = table
             completions = list(re.finditer(r"(?im)^[ \t]*Optimization completed\b", segment))
             # A table can survive a partial tail. The last point must have
             # its own evaluated geometry after the previous point finished.
