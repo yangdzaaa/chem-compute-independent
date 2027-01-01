@@ -711,3 +711,86 @@ def test_pwscf_ase_public_stdout_excerpt_through_mcp(tmp_path):
                 )
 
     asyncio.run(run())
+
+
+def test_pwscf_type_order_and_declared_if_pos_survive_replay(tmp_path):
+    import sqlite3
+
+    # Two species labels share an element. File atom order differs from type order.
+    deck = (
+        _INPUT.replace("MODE", "scf")
+        .replace("O 16 O.upf", "Fe1 56 Fe.upf")
+        .replace("H 1 H.upf", "Fe2 56 Fe.upf")
+        .replace("O 0.0 0.0 0.0", "Fe2 0.0 0.0 0.0 0 1 0")
+        .replace("H 0.3 0.0 0.0", "Fe1 0.3 0.0 0.0 1 1 1")
+    )
+    header = _HEADER.replace(" O   tau", " Fe2 tau").replace(" H   tau", " Fe1 tau")
+    forces = _RESULTS.replace("1 type  1", "1 type  2").replace("2 type  2", "2 type  1")
+    (tmp_path / "fe.pwi").write_text(deck)
+    output = tmp_path / "fe.pwo"
+    closed = header + forces + "\n JOB DONE.\n"
+    output.write_text(closed)
+    spec = dict(format="qe_pw_output", path="fe.pwo", input_path="fe.pwi", source_kind="synthetic", expected_last_step=0)
+
+    async def run():
+        async with _router(tmp_path) as client:
+            async def ingest(name, source=spec, **kwargs):
+                return (await _call(
+                    client, tmp_path, "ingest", execute=True, store_path=name, segments=[source], **kwargs
+                ))["result"]
+
+            async def review(name):
+                report = _ok(await _call(client, tmp_path, "inspect", store_path=name))
+                return report["segments"]["items"][0]["companions"]["pwscf"]
+
+            assert (await ingest("fe.db"))["frame_count"] == 1
+            info = await review("fe.db")
+            assert info["force_type_check"] == "observed_rows_match_input"
+            assert info["site_label_check"] == "matched"
+            assert info["input_metadata"]["sites"] == dict(
+                species_labels_in_type_order=["Fe1", "Fe2"],
+                atom_types_1based=[2, 1],
+                explicit_cartesian_if_pos=[
+                    dict(atom_1based=1, if_pos=[0, 1, 0]),
+                    dict(atom_1based=2, if_pos=[1, 1, 1]),
+                ],
+            )
+            frame = _ok(await _call(client, tmp_path, "frame", store_path="fe.db", step=0))
+            u = create_units("2006")
+            assert frame["symbols"] == ["Fe", "Fe"]
+            assert frame["thermo"]["potential_ev"] == pytest.approx(-21.2 * u.Ry)
+            assert frame["positions_angstrom"][1] == pytest.approx([3 * u.Bohr, 0, 0])
+            # Input constraints must not replace the native force components with zero.
+            assert frame["forces_ev_per_angstrom"][0] == pytest.approx(
+                np.array([0.01, 0.02, 0]) * u.Ry / u.Bohr
+            )
+            with sqlite3.connect(tmp_path / "fe.db") as db:
+                db.execute("UPDATE segments SET audit=json_set(audit, '$.parser_version', ?)",
+                           ("chem.compute.md.native-evidence.v2",))
+            db.close()
+            assert (await ingest("fe.db"))["parser_refresh_from_segment"] == 0
+            fresh = await ingest("fe.db", replace_changed_suffix=True)
+            assert fresh["normalized_source_frames_read"] == 1
+            assert "parser_refresh_from_segment" not in fresh and await review("fe.db") == info
+            assert (await ingest("fe.db"))["normalized_source_frames_read"] == 0
+
+            output.write_text(closed.replace(" Fe2 tau", " Fe1 tau"))
+            assert "species label Fe1" in (await ingest("label.db"))["error"]["message"]
+            output.write_text(closed.replace("tau(   1)", "tau(   2)"))
+            assert "site number" in (await ingest("number.db"))["error"]["message"]
+            output.write_text(closed.replace(" Fe2 tau", " Fe  tau"))
+            assert (await ingest("less.db"))["frame_count"] == 1
+            assert (await review("less.db"))["site_label_check"] == "incomplete"
+            output.write_text(closed.replace("1 type  2", "1 type  1"))
+            bad = await ingest("bad.db")
+            assert bad["frame_count"] == 0 and "force type 1" in bad["error"]["message"]
+            unpaired = {k: v for k, v in spec.items() if k != "input_path"}
+            assert (await ingest("unpaired.db", unpaired))["frame_count"] == 1
+            assert (await review("unpaired.db"))["force_type_check"] == "no_input"
+            output.write_text(header + forces.partition("     Forces acting")[0] + " JOB DONE.\n")
+            assert (await ingest("energy.db"))["frame_count"] == 1
+            assert (await review("energy.db"))["force_type_check"] == "no_force_table"
+            (tmp_path / "fe.pwi").write_text(deck.replace(" 0 1 0\n", " 0 2 0\n"))
+            assert "if_pos" in (await ingest("invalid.db"))["error"]["message"]
+
+    asyncio.run(run())

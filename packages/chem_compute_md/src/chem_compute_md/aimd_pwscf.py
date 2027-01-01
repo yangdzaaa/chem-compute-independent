@@ -4,6 +4,7 @@ import math
 import re
 from io import StringIO
 from itertools import pairwise
+from typing import Any
 
 import numpy as np
 from ase.calculators.singlepoint import SinglePointCalculator
@@ -28,6 +29,7 @@ from .aimd_qe_checkpoint import (
 MAX_PW_OUTPUT_BYTES = 16 * 1024 * 1024
 MAX_PW_IMAGES = 4096
 _START = re.compile(r"^\s*Program PWSCF\b")
+_SITE = re.compile(r"^\s*(\d+)\s+(\S+)\s+tau\(\s*(\d+)\s*\)\s*=")
 _POSITIONS = re.compile(r"^\s*ATOMIC_POSITIONS\b")
 _CELL = re.compile(r"^\s*CELL_PARAMETERS\b")
 _VERSION = re.compile(r"Program PWSCF\s+v[.\s]*([^\s]+)")
@@ -47,6 +49,32 @@ def _read_text(path, limit):
     return body.decode("utf-8")
 
 
+def _site_declarations(
+    cards: list[str], species: list[tuple[str, float, str]], count: int
+) -> dict[str, Any]:
+    """Keep PWscf type indices before ASE reduces labels like Fe1 and Fe2 to Fe."""
+    types = {label: index for index, (label, _, _) in enumerate(species, 1)}
+    rows = iter(line for line in cards if line.strip() and not line.startswith("#"))
+    next(line for line in rows if line.startswith("ATOMIC_POSITIONS"))
+    by_atom = []
+    flags = []
+    for number in range(1, count + 1):
+        fields = re.split(r"[!#]", next(rows), maxsplit=1)[0].split()
+        if fields[0] not in types:
+            raise ValueError(f"PWscf atom {number} label is not declared in ATOMIC_SPECIES")
+        by_atom.append(types[fields[0]])
+        if len(fields) > 4:
+            mask = [int(x) for x in fields[4:]]
+            if len(mask) != 3 or not set(mask) <= {0, 1}:
+                raise ValueError(f"PWscf atom {number} requires three binary if_pos flags")
+            flags.append(dict(atom_1based=number, if_pos=mask))
+    return dict(
+        species_labels_in_type_order=list(types),
+        atom_types_1based=by_atom,
+        explicit_cartesian_if_pos=flags,
+    )
+
+
 def input_evidence(path):
     text = _read_text(path, 1024 * 1024)
     sections, cards = read_fortran_namelist(StringIO(text))
@@ -62,12 +90,14 @@ def input_evidence(path):
         if not species or len({item[0] for item in species}) != len(species):
             raise ValueError("PWscf input requires distinct atomic species labels")
         atoms = read_espresso_in(StringIO(text))
+        sites = _site_declarations(cards, species, len(atoms))
     except (KeyError, StopIteration, TypeError, IndexError, AssertionError) as exc:
         raise ValueError(
             "PWscf input has incomplete or unsupported geometry or species cards"
         ) from exc
     return dict(
         calculation=mode,
+        sites=sites,
         occupations=occupations,
         pseudo_dir=control.get("pseudo_dir"),
         pseudopotentials={label: filename for label, _, filename in species},
@@ -254,13 +284,21 @@ def normalized_images(segment, evidence):
             native_dynamics_thermo="not_bound_to_geometry_in_stdout_replay",
             job_done=complete,
         )
+        sites = input_metadata.get("sites", {})
+        types = sites.get("atom_types_1based")
+        evidence["pwscf"]["site_label_check"] = "matched" if types else "no_input"
+        evidence["pwscf"]["force_type_check"] = "no_force_table" if types else "no_input"
         expected_count = last_observed + 1
         for ordinal, (atoms, (begin, end)) in enumerate(
             zip(images, bounds[:expected_count], strict=True)
         ):
             if ordinal == 0 and input_atoms is not None:
                 _match_input(input_atoms, atoms, segment.pbc)
-            _check_force_indices(lines[begin:end], atoms)
+            if sites and not _match_site_labels(lines, begin, end, sites):
+                evidence["pwscf"]["site_label_check"] = "incomplete"
+            _check_force_indices(lines[begin:end], atoms, types)
+            if types and "forces" in atoms.calc.results:
+                evidence["pwscf"]["force_type_check"] = "observed_rows_match_input"
             basis = _energy_basis(lines[begin:end], occupations)
             if xml_steps is not None:
                 precise = evaluated_frame(xml_steps[ordinal], atoms, statuses[ordinal])
@@ -343,7 +381,36 @@ def _match_input(reference, actual, pbc, *, allow_displaced=False):
             raise ValueError("PWscf positions disagree between the paired sources")
 
 
-def _check_force_indices(lines, atoms):
+def _match_site_labels(lines: list[str], begin: int, end: int, sites: dict[str, Any]) -> bool:
+    """Compare native site numbers and type labels, never an ASE-inferred suffix."""
+    labels = sites["species_labels_in_type_order"]
+    types = sites["atom_types_1based"]
+    if _POSITIONS.match(lines[begin]):
+        rows = lines[begin + 1 : min(begin + 1 + len(types), end)]
+        if len(rows) != len(types) or any(not line.strip() for line in rows):
+            return False
+        observed = [line.split()[0] for line in rows]
+    else:
+        header = next((i for i in range(begin, end) if "site n." in lines[i] and "positions" in lines[i]), None)
+        if header is None:
+            return False
+        observed = []
+        for i, line in enumerate(lines[header + 1 : header + 1 + len(types)], 1):
+            if not (row := _SITE.match(line)):
+                return False
+            if int(row[1]) != i or int(row[3]) != i:
+                raise ValueError(f"PWscf site number disagrees with atom order at atom {i}")
+            observed.append(row[2])
+    complete = len(observed) == len(types)
+    for i, label in enumerate(observed):
+        if label != labels[types[i] - 1]:
+            if label in labels:
+                raise ValueError(f"PWscf atom {i + 1} species label {label} disagrees with input")
+            complete = False  # e.g. output shows only the element for multiple types.
+    return complete
+
+
+def _check_force_indices(lines: list[str], atoms: Any, types: list[int] | None) -> None:
     if "forces" not in atoms.calc.results:
         return
     header = next(i for i, line in enumerate(lines) if _RESULT_BLOCKS[0] in line)
@@ -352,7 +419,12 @@ def _check_force_indices(lines, atoms):
         len(lines),
     )
     rows = [_FORCE.match(line) for line in lines[first : first + len(atoms)]]
-    if len(rows) != len(atoms) or any(
-        match is None or int(match[1]) != index for index, match in enumerate(rows, 1)
-    ):
+    if len(rows) != len(atoms) or (types is not None and len(rows) != len(types)):
         raise ValueError("PWscf force atom indices disagree with the output atom order")
+    for index, row in enumerate(rows, 1):
+        if row is None or int(row[1]) != index:
+            raise ValueError("PWscf force atom indices disagree with the output atom order")
+        if types is not None and int(row[2]) != types[index - 1]:
+            raise ValueError(
+                f"PWscf atom {index} force type {row[2]} disagrees with input type {types[index - 1]}"
+            )

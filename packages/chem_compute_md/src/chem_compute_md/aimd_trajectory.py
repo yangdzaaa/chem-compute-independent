@@ -49,6 +49,9 @@ UNITS = dict(
 
 
 def _parser_version(source: dict) -> str:
+    if source.get("format") == "qe_pw_output" and source.get("input_path"):
+        # Prior paired imports retained only chemical symbols, not QE type/if_pos evidence.
+        return "chem.compute.md.pwscf-paired.v1"
     # The CP2K-style XYZ reader also supplies indexed force/velocity companions.
     # Earlier versions silently kept the last duplicate step, time or energy.
     # Sealed vasprun.xml now uses the same document checks as a growing tail.
