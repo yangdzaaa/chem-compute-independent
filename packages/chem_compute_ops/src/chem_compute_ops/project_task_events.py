@@ -532,6 +532,13 @@ def _analysis_values(record: Any, previous: Any, result: dict[str, Any], *, acti
     elif collecting and result.get("collection_status") == "partial":
         pending.update(record["output_identity"])
         pending.update(interrupted_artifact_names(result))
+    elif (collecting and same_calculation and previous.get("lifecycle_stage") == "running"
+          and record.get("job_ids") and record["job_ids"] == previous.get("job_ids")
+          and not record.get("scheduler_terminal_confirmed") and result.get("output_identity")
+          and record.get("output_origin") == "collected"):
+        # A complete download from an active job is a snapshot, not the
+        # terminal result. Preserve the bytes and the scope to recheck later.
+        pending.update(record["output_identity"])
     elif (pending and collecting and (result.get("collection_status") == "completed"
           or (action == "collect" and result.get("status") == "collected"))
           and pending.issubset(record["output_identity"])):
@@ -618,6 +625,9 @@ def _qualification_values(record: Any, previous: Any, result: dict[str, Any], *,
     ):
         stage = previous_stage
     pending = bool(incomplete_collection_names(record))
+    if (pending and same_calculation and previous_stage == "running" and stage == "collected"
+            and record.get("job_ids") and not record.get("scheduler_terminal_confirmed")):
+        stage = previous_stage
     if pending and same_calculation and previous_stage in {"failed", "timeout", "cancelled", "completed"} and (
         stage in {"planned", "submitted", "running", "collected"}
     ):

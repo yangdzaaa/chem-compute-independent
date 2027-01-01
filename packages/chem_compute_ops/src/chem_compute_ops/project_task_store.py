@@ -309,6 +309,7 @@ def _has_collected_gaussian_analysis(record: JsonDict) -> bool:
     return bool(
         (record.get("context") or {}).get("engine") == "gaussian"
         and record.get("scheduler_terminal_confirmed") is True
+        and not incomplete_collection_names(record)
         and record.get("output_origin") == "collected"
         and record.get("parser_contract")
         and record.get("analysis_id")
