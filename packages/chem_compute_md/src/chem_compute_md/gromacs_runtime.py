@@ -260,7 +260,7 @@ def tools() -> list[ToolSpec]:
             name="md_system_preflight",
             description=(
                 "Check whether MD system/topology/force-field/backend references are declared. "
-                "Optionally plan packing, check local GRO/TOP or AMBER pairs with OpenMM, or render a GROMACS chain."
+                "Optionally plan packing, check local GRO/TOP or AMBER pairs with OpenMM, or render a GROMACS chain. 旧目录只读检查生产进度和检查点: parameters.gromacs_directory."
             ),
             input_schema=object_schema(
                 {
@@ -272,6 +272,10 @@ def tools() -> list[ToolSpec]:
                     "backend_profile_ref": {"type": "string"},
                     "trajectory_ref": {"type": "string"},
                     "parameters": {"type": "object", "properties": {
+                        "gromacs_directory": {
+                            "type": "string", "minLength": 1,
+                            "description": "Use alone. Inspect staged local pipeline files inside project/evidence root by seed. No scheduler query, launch or inference of never started.",
+                        },
                         "openmm_final_gro": {
                             "type": "object",
                             "description": "Optional OpenMM replica final_gro receipt for local openmm_check + gromacs_pipeline. Compare current GRO/TOP hashes and declared nonbonded settings; no physical continuation.",
@@ -608,6 +612,15 @@ def md_system_preflight(arguments: JsonDict) -> JsonDict:
     blockers = ["md_system_readiness_refs_missing"] if missing else []
     details = {}
     parameters = arguments.get("parameters") or {}
+    if "gromacs_directory" in parameters:
+        from .gromacs_directory import inspect_directory
+
+        if set(parameters) != {"gromacs_directory"} or set(arguments) - {"parameters", "task_id"}:
+            raise ValueError("use parameters.gromacs_directory alone")
+        return md_engine_boundary_payload(
+            inspect_directory(parameters["gromacs_directory"]),
+            evidence_ceiling="local_gromacs_directory_observation_only",
+        )
     verify_positions = parameters.get("verify_packmol_positions", False)
     if not missing and ("packmol" in parameters or parameters.get("openmm_check") or "cutoff_nm" in parameters or verify_positions):
         from chem_compute_md.solution import packing, topology_check

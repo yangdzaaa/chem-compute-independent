@@ -431,3 +431,47 @@ def test_confirmed_unstarted_production_requires_intact_preparation(tmp_path):
     assert run(deck).returncode == 0
     assert run(deck).returncode == 66
     assert log.read_bytes() == original + b"production:running\nproduction:checks_passed\n"
+
+
+def test_directory_inspection_never_declares_unstarted_or_resubmits(tmp_path, monkeypatch):
+    from packages.chem_compute_md.tests.test_gromacs_thermo_pipeline import STUB
+
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    directory = tmp_path / "old"
+    directory.mkdir()
+    for name in ("input.gro", "system.top"):
+        (directory / name).write_text("input\n")
+
+    def inspect():
+        request = dict(parameters=dict(gromacs_directory=str(directory)))
+        result = md_system_preflight(request)
+        assert result["scheduler_state"] == "unknown"
+        assert not result["execution_performed"] and not result["can_promote_to_success"]
+        seed, = result["replicas"]
+        assert seed["seed"] == 7
+        return seed
+
+    def run(script):
+        subprocess.run(["bash", "-ec", STUB + script], cwd=directory, check=True)
+
+    script = plan()["pipeline"]["replicas"][0]["bash"]
+    remaining = script[script.index("echo production:running"):]
+    run(script[: -len(remaining)])
+    pre = inspect()
+    assert pre["state"] == "production_inputs_present" and not pre["start_evidence"]
+    assert "observed_step" not in pre and "trajectory_file" not in pre
+    assert not (directory / "r7_production.launch-claim").exists()
+    run(remaining.split("gmx mdrun")[0])
+    assert inspect()["state"] == "launch_evidence_missing_checkpoint"
+    run(remaining[remaining.index("gmx mdrun"):])
+    done = inspect()
+    assert done["state"] == "production_complete"
+    assert done["target_step"] == done["observed_step"] == 100
+    assert done["trajectory_file"] == "r7_production.xtc"
+    xtc = directory / done["trajectory_file"]
+    xtc.write_bytes(b"wrong trajectory")
+    assert inspect()["state"] == "inconsistent_records"
+    assert xtc.read_bytes() == b"wrong trajectory"
+    checkpoint = directory / "r7_production.cpt"
+    checkpoint.write_bytes(b"")
+    assert inspect()["state"] == "launch_evidence_missing_checkpoint"

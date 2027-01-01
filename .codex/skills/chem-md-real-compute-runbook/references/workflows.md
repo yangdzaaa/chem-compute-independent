@@ -1456,6 +1456,13 @@ OpenMM 新版 `bias_window.openmm_source` 将有序轨迹摘要、温度、原�
 
 **只有上次 GROMACS 目录时先只读核对。** 找原任务回执、提交脚本、各种子的阶段记录和校验清单；恢复原 MDP、输入散列、种子、附加选项和时间轴，缺少未执行阶段参数就向用户索取，不套用示例。结合调度和作业日志确认旧作业已停止，不能凭没有 CPT 或只有 TPR 推定从未启动。无法判定时不要提交。预览不会检查远端文件；脚本运行时才逐项复核。
 
+本地归档用 `md-engine` 的 `md_system_preflight`，只传 `{"parameters":{"gromacs_directory":"/absolute/project/old-run"}}`，换成配置的项目或证据根内的实际目录。适用于本工具生成的分阶段流水线；不执行脚本，不请求调度器，不改原件。读取阶段日志、MDP 与摘要，核对 NPT 交接、生产输入中的 TPR、MDP、NPT GRO、处理后 TOP，以及已有重启和结束记录；大轨迹验摘要需要读全文件。看各 `replicas[].state`，不要将顶层 `observed` 当成功。
+
+- `npt_handoff_only` 只看到 NPT 交接。 `production_inputs_present` 有已准备输入而未观察到启动痕迹，**不是从未启动的证明**。
+- `launch_evidence_missing_checkpoint` 有启动记录或疑似产物，但缺可读非空 CPT；`checkpoint_unverified` 缺重启摘要。可能还在运行，不要覆盖或从头启动。
+- `production_checkpoint_before_target` 重启文件与摘要一致、日志步数低于目标。先确认作业已停止、检查 CPT 内实际步时和日志原因，再决定段内续算。日志有 `Finished mdrun` 仍可能未到末步。
+- `production_complete` 日志末步与时间符合目标，有检查通过记录且核对了轨迹及末帧 GRO 摘要。`expected_last_frame_step` 仅指计划末帧，不是实际读取帧或 CPT 步数。其他状态查 `diagnostic`、阶段日志与缺失原件，不猜测继续方式。
+
 若作业恰好停在两段之间，先确认已停止，上一段有 `checks_passed` 和原始 `r{seed}_{stage}.handoff.sha256`，下一段没有任何同名前缀的产物。保留原工作目录、输入与校验文件，换新 `deffnm`，用 `resume="after_em"` 从最小化末帧新建 NVT；`after_nvt` 或 `after_npt` 则用 [grompp -t](https://manual.gromacs.org/2025.2/onlinehelp/gmx-grompp.html) 从前一检查点准备下一阶段，核对步号、时间和耦合设置。不是延续原系综。不同种子可分别指定，例如 `"resume":{"17":"after_em","23":"nvt"}`：后者是 NVT **段内**中断，使用原 TPR 和 CPT 追加。旧任务无交接校验文件时不要补造；已开段仍按原段内方法恢复。
 
 **仅生产段已编译、确认从未启动。** 若核实原作业在生产 `grompp` 成功并写完输入清单后、记录 `production:running` 前停止，且未另行启动生产，用原 `pipeline` 和新 `deffnm`，逐种子明确声明 `resume` 值为 `confirmed_unstarted_production`。脚本复核 NPT 交接、各段输入、原生产 TPR 与 `.sha256`，遇启动记录、已有输出或 `.launch-claim` 不重复启动。仅首次运行原生产 TPR，不重做预平衡、不用 `-cpi`。已有启动痕迹但缺 CPT 时保留现场、核对备份和作业记录，不删除文件绕过检查。

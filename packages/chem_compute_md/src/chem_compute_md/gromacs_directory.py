@@ -1,0 +1,180 @@
+"""Read staged GROMACS pipeline evidence without submitting or inferring job liveness."""
+
+import hashlib
+import math
+import os
+import re
+from pathlib import Path
+
+from .stage_chain import _settings, _trajectory
+
+
+def _file(root, name):
+    path = root / name
+    if path.is_symlink() or not path.is_file() or not path.stat().st_size:
+        raise ValueError(f"missing or unsafe {name}")
+    return path
+
+
+def _text(root, name):
+    with _file(root, name).open("rb") as stream:
+        data = stream.read(65537)
+    if len(data) > 65536:
+        raise ValueError(f"oversized {name}")
+    return data.decode()
+
+
+def _verify(root, receipt, names):
+    """Check only names derived from the seed, never follow paths in manifests."""
+    rows = _text(root, receipt).splitlines()
+    for name in names:
+        with _file(root, name).open("rb") as stream:
+            digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        if rows.count(f"{digest}  {name}") != 1 or sum(r.endswith(f"  {name}") for r in rows) != 1:
+            raise ValueError(f"{receipt} mismatch: {name}")
+
+
+def _replica(root, names, seed):
+    prefix = f"r{seed}_"
+    prod, npt = prefix + "production", prefix + "npt"
+    data = dict(
+        seed=seed, state="inconsistent_records", start_evidence=[], checkpoint_present=False
+    )
+    prepared = {
+        prod + ext for ext in (".tpr", ".mdp", ".processed.top", ".processed.mdp", ".sha256")
+    }
+    artifacts = {n for n in names if n.startswith((prod + ".", prod + "_", "#" + prod + "."))}
+    if artifacts - prepared:
+        data["start_evidence"].append("production_artifacts_or_launch_claim")
+    try:
+        checkpoint = root / (prod + ".cpt")
+        data["checkpoint_present"] = (
+            not checkpoint.is_symlink() and checkpoint.is_file() and checkpoint.stat().st_size > 0
+        )
+        stages = _text(root, prefix + "stages.log").splitlines()
+        data["last_stage_record"] = stages[-1][:120]
+        if any(s.startswith("production:") for s in stages):
+            data["start_evidence"].append("production_stage_record")
+        if data["start_evidence"] and not data["checkpoint_present"]:
+            data["state"] = "launch_evidence_missing_checkpoint"
+        if "npt:checks_passed" not in stages:
+            data["state"] = "npt_completion_not_recorded"
+            return data
+        _verify(
+            root,
+            npt + ".handoff.sha256",
+            [npt + suffix for suffix in (".sha256", ".gro", ".log", ".restart.sha256")],
+        )
+        _verify(
+            root,
+            npt + ".restart.sha256",
+            [npt + suffix for suffix in (".cpt", ".log", ".tpr", ".edr")],
+        )
+        data["npt_handoff_verified"] = True
+        if not data["start_evidence"] and stages[-1] != "npt:checks_passed":
+            raise ValueError("unexpected stage records after NPT")
+        if not artifacts and not data["start_evidence"]:
+            data["state"] = "npt_handoff_only"
+            return data
+        _verify(
+            root,
+            prod + ".sha256",
+            [
+                prod + ".tpr",
+                prod + ".mdp",
+                npt + ".gro",
+                prod + ".processed.top",
+            ],
+        )
+        mdp = _settings("production", _text(root, prod + ".mdp"))
+        start = int(mdp.get("init-step", 0))
+        end = start + int(mdp["nsteps"])
+        target_ps = float(mdp.get("tinit", 0)) + end * float(mdp["dt"])
+        if not math.isfinite(target_ps):
+            raise ValueError("invalid production clock")
+        suffix, _, contract = _trajectory(
+            mdp, dict(start_step=start, end_step=end, dt_ps=float(mdp["dt"]))
+        )
+        data.update(
+            target_step=end,
+            target_time_ps=target_ps,
+            expected_last_frame_step=contract["expected_last_step"],
+        )
+        if not data["start_evidence"]:
+            data["state"] = "production_inputs_present"
+            return data
+        if prod + ".log" in names:
+            with _file(root, prod + ".log").open("rb") as stream:
+                stream.seek(max(0, os.fstat(stream.fileno()).st_size - 262144))
+                tail = stream.read(262144)
+            matches = re.findall(rb"(?m)^\s*Step\s+Time\s*\n\s*(\d+)\s+([0-9.eE+-]+)\s*$", tail)
+            if matches:
+                step, time = matches[-1]
+                if math.isfinite(float(time)):
+                    data.update(observed_step=int(step), observed_time_ps=float(time))
+        if not data["checkpoint_present"]:
+            return data
+        if prod + ".restart.sha256" not in names:
+            data["state"] = "checkpoint_unverified"
+            return data
+        _verify(
+            root,
+            prod + ".restart.sha256",
+            [prod + suffix for suffix in (".cpt", ".log", ".tpr", ".edr")],
+        )
+        data["restart_receipt_verified"] = True
+        if "observed_step" not in data:
+            raise ValueError("no readable step/time in production log tail")
+        step = data["observed_step"]
+        expected_ps = float(mdp.get("tinit", 0)) + step * float(mdp["dt"])
+        if not start <= step <= end or abs(data["observed_time_ps"] - expected_ps) > 1e-5:
+            raise ValueError("production clock mismatch")
+        if step < end:
+            if "production:checks_passed" in stages or prod + ".trajectory.sha256" in names:
+                raise ValueError("completion markers conflict with production log")
+            data["state"] = "production_checkpoint_before_target"
+        elif (
+            stages[-1] != "production:checks_passed"
+            or "production:running" not in stages
+            or prod + ".trajectory.sha256" not in names
+            or b"Finished mdrun" not in tail
+        ):
+            data["state"] = "target_logged_incomplete_receipts"
+        else:
+            _verify(root, prod + ".trajectory.sha256", [prod + "." + suffix, prod + ".gro"])
+            data.update(state="production_complete", trajectory_file=prod + "." + suffix)
+    except (OSError, ValueError, OverflowError) as exc:
+        data["diagnostic"] = str(exc)
+    return data
+
+
+def inspect_directory(directory):
+    root = Path(directory).resolve(strict=True)
+    if not root.is_dir() or not any(
+        root.is_relative_to(Path(value).resolve())
+        for key in ("CHEM_COMPUTE_EVIDENCE_ROOT", "CHEM_COMPUTE_PROJECT_ROOT")
+        if (value := os.environ.get(key)) and Path(value).is_absolute()
+    ):
+        raise ValueError("use a directory inside the configured project or evidence root")
+    names = set(os.listdir(root))
+    seeds = sorted(
+        {
+            int(match[1])
+            for name in names
+            if (match := re.match(r"r([1-9][0-9]{0,9})_(?:stages\.log$|production[._])", name))
+        }
+    )
+    if not seeds or len(seeds) > 64:
+        raise ValueError("expected 1-64 GROMACS pipeline seeds with stage or production records")
+    return dict(
+        status="observed",
+        execution_performed=False,
+        scheduler_state="unknown",
+        replicas=[_replica(root, names, seed) for seed in seeds],
+        qualification_boundary=(
+            "Local files only. Check scheduler and launch history; absent evidence never proves "
+            "production was not started. Steps come from the log, not binary checkpoint decoding. "
+            "Verify original inputs and full pipeline before recovery. No restart authorization, "
+            "trajectory frame validation or equilibration assessment."
+        ),
+    )
