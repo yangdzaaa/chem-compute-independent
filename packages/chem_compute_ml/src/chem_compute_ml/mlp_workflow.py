@@ -1762,8 +1762,8 @@ def run_mlp_workflow(arguments, *, project: Path):
         if ase_files and ase_files & {ref.file_ref() for ref in frames.imports}:
             raise MlpError("mlp_conflicting_label_file_formats")
         if ase_files:
-            # Earlier receipts may predate unit, electronic state and AIMD binding checks.
-            request_data["ase_label_revision"] = 6
+            # Earlier receipts could store sigma-zero energy as an explicitly bound free energy.
+            request_data["ase_label_revision"] = 7
         if isinstance(operation, EvaluateOperation) and operation.previous_evaluation:
             request_data["generation_comparison_revision"] = GENERATION_COMPARISON_REVISION
         if isinstance(operation, ScoreOperation):

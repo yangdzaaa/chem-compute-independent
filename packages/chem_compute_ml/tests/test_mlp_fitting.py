@@ -530,6 +530,7 @@ def test_vasp_parser_same_step_free_energy_and_raw_force(tmp_path):
     ('stress="1 0 0 0 1 0 0 0 1" stress_sign=pressure_positive', "stress_sign"),
     ('stress="1 0 0 0 1 0 0 0 1" stress_unit=GPa', "stress_unit"),
     ("energy_unit=Ha", "energy_unit"),
+    ("energy_basis=per_atom", "energy_basis"),
     ("force_unit=Ha/bohr", "force_unit"),
     ("force_basis=constrained", "force_basis"),
     ("scf_status=failed", "scf_status"),
@@ -560,6 +561,33 @@ def test_ase_label_metadata_must_match_training_conventions(extra, reason):
     binding["source"]["source_sha256"] = checksum
     with pytest.raises(MlpError, match=reason):
         labeled_frames_from_extxyz(text, checksum, [binding])
+
+
+def test_extxyz_dual_channel_free_energy_reaches_training_export():
+    row = frame(3, 2.5)
+    binding = {k: row[k] for k in ("frame_id", "source", "split", "trajectory_id", "parent_id")}
+
+    def load(kind, fields):
+        text = (
+            '2\nLattice="9 0 0 0 9 0 0 0 9" Properties=species:S:1:pos:R:3:forces:R:3 '
+            f"{fields}\nNa 0 0 0 0 0 0\nCl 2.5 0 0 0 0 0\n"
+        )
+        checksum = sha256(text.encode()).hexdigest()
+        binding["source"].update(energy_kind=kind, source_sha256=checksum)
+        return labeled_frames_from_extxyz(text, checksum, [binding])[0]
+
+    fields = "energy=-3.001 free_energy=-3"
+    assert load("sigma_zero_energy", fields)["energy"] == -3.001
+    free = load("free_energy", fields)
+    assert free["energy"] == -3
+    exported, _ = mace_label_extxyz([dict(frame=free, label_sha256=digest(free))])
+    assert next(read_extxyz(io.StringIO(exported))).info["REF_energy"] == -3
+    assert load("free_energy", "energy=-4")["energy"] == -4  # single-field AIMD
+    assert load("free_energy", "free_energy=-5")["energy"] == -5
+    with pytest.raises(MlpError, match="free_energy_unit"):
+        load("free_energy", fields + " free_energy_unit=eV/atom")
+    with pytest.raises(MlpError, match="extxyz_energy_or_raw_forces_missing"):
+        load("sigma_zero_energy", "free_energy=-5")
 
 
 def test_labeled_extxyz_roundtrip_and_fail_closed():

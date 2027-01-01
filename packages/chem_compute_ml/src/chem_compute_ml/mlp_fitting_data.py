@@ -443,8 +443,8 @@ def _check_extxyz_provenance(info, binding):
 def labeled_frames_from_extxyz(text, expected_sha256, bindings, *, select_by_source_index=False):
     """Read ASE extxyz labels with explicit per-frame provenance and canonical ASE units.
 
-    The source digest binds the UTF-8 document. Energy must be stored as energy,
-    forces as raw Cartesian forces, and stress as ASE tensile-positive stress.
+    The source digest binds the UTF-8 document. Use per-cell energy (explicit
+    free_energy for that channel when present), raw forces and ASE tensile-positive stress.
     A single file belongs to one split. Geometry-only trajectory exports lack
     the label fields and are rejected here.
     """
@@ -481,13 +481,25 @@ def labeled_frames_from_extxyz(text, expected_sha256, bindings, *, select_by_sou
         ):
             raise MlpError("extxyz_frame_provenance_mismatch", binding.frame_id)
         results = atoms.calc.results if atoms.calc else {}
+        # ASE VASP exports can contain BOTH sigma->0 energy and force-consistent
+        # free_energy. Preserve single-channel AIMD exports bound via energy_kind.
+        free = binding.source.energy_kind == "free_energy"
+        channel = "free_energy" if free and "free_energy" in results else "energy"
         if (
             atoms.info.get("label_status") == "unlabeled"
-            or "energy" not in results
+            or channel not in results
             or "forces" not in results
         ):
             raise MlpError("extxyz_energy_or_raw_forces_missing", binding.frame_id)
         _check_extxyz_provenance(atoms.info, binding)
+        if free:
+            for key in ("free_energy_unit", "free_energy_units"):
+                if key in atoms.info and str(atoms.info[key]).casefold().replace(" ", "") != "ev":
+                    raise MlpError("extxyz_label_convention_mismatch", key)
+        for basis in (("energy_basis", "free_energy_basis") if free else ("energy_basis",)):
+            value = str(atoms.info.get(basis, "")).casefold().replace("-", "_").replace(" ", "_")
+            if value in {"atom", "per_atom", "peratom"}:
+                raise MlpError("extxyz_label_convention_mismatch", basis)
         stress_options = {}
         if "stress" in results:
             stress = np.asarray(results["stress"])
@@ -503,7 +515,7 @@ def labeled_frames_from_extxyz(text, expected_sha256, bindings, *, select_by_sou
         frame = MlpLabeledFrame(
             **binding.model_dump(),
             geometry=MlpGeometry.from_ase(atoms),
-            energy=results["energy"],
+            energy=results[channel],
             energy_unit="eV",
             forces=results["forces"].tolist(),
             force_basis="raw",
