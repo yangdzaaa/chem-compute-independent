@@ -530,3 +530,100 @@ def test_native_project_reuses_checked_pipeline_by_task_id(tmp_path, monkeypatch
     assert [row["mean"] for row in analysis["result"]["gromacs_runs"]] == [112, 114]
     (work / "r9_production.Temperature.xvg").write_text("file replaced")
     assert read_temperature()["status"] == "error"
+
+
+@pytest.mark.parametrize("failure", ["return 61", 'kill -TERM "$BASHPID"'])
+def test_restore_thermo_without_restarting_production(tmp_path, monkeypatch, failure):
+    """A stopped second export must neither publish partial data nor rerun its siblings."""
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools" / "mcp"))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "evidence"))
+    monkeypatch.setenv("CHEM_REMOTE_SSH_TARGET", "md-fixture")
+    work = tmp_path / "project" / "runs"
+    work.mkdir(parents=True)
+    args = request(tmp_path, work, collect_thermo=["Pressure", "Temperature"])
+    for name in args["expected_input_identity"]:
+        (work / name).write_text("input\n")
+    calls = work / "calls"
+    trace = STUB.replace("mdrun)", "mdrun) echo mdrun:$base >> calls").replace(
+        'case "$term" in', 'echo "$term:$seed" >> calls; case "$term" in'
+    )
+    broken = trace.replace(
+        "Temperature) units=K", f'Temperature) echo incomplete > "$file"; {failure}'
+    )
+
+    def run(params, index, stub=trace):
+        plan, blockers = _gromacs_run_plan(params, run_id="review")
+        assert not blockers
+        row = plan["pipeline"]["replicas"][index]
+        return subprocess.run(
+            ["bash", "-ec", stub + f"seed={row['seed']}\n" + row["bash"]],
+            cwd=work,
+            capture_output=True,
+            text=True,
+        )
+
+    assert run(args, 0, broken).returncode != 0
+    assert run(args, 1).returncode == 0
+    stamp = work / "r7_production.trajectory.sha256"
+    pressure = work / "r7_production.Pressure.xvg"
+    temperature = work / "r7_production.Temperature.xvg"
+    assert pressure.is_file() and not temperature.exists() and not stamp.exists()
+    before = calls.read_text().splitlines()
+    assert sum(line.startswith("mdrun:") for line in before) == 8
+    retry = args | dict(
+        deffnm="recover", pipeline=args["pipeline"] | dict(resume={"7": "thermo", "9": "complete"})
+    )
+    from mcp_router_call import chem_compute_call_tool
+
+    preview = chem_compute_call_tool(
+        dict(server="md-engine", tool="md_engine_gromacs_run", arguments=retry)
+    )
+    assert preview["status"] == "ok", str(preview)[:400]
+    plan = preview["result"]
+    assert plan["status"] == "planned" and not plan["submission_performed"]
+    pending, finished = plan["plan"]["pipeline"]["replicas"]
+    assert "gmx energy" in pending["bash"] and "gmx energy" not in finished["bash"]
+    assert not any("gmx mdrun" in r["bash"] for r in (pending, finished))
+    changed = retry | dict(
+        pipeline=retry["pipeline"] | dict(collect_thermo=["Pressure", "Density"])
+    )
+    assert "THERMO_SOURCE_MISMATCH" in run(changed, 0).stderr
+    for path, reason, code in [
+        (work / "r7_production.xtc", "THERMO_SOURCE_MISMATCH", 67),
+        (work / "r7_production.edr", "RESTART_MISMATCH", 1),
+        (pressure, "THERMO_OUTPUT_MISMATCH", 67),
+    ]:
+        data = path.read_bytes()
+        path.write_bytes(b"wrong bytes\n")
+        failed = run(retry, 0)
+        assert failed.returncode == code and reason in failed.stderr
+        assert path.read_bytes() == b"wrong bytes\n" and not stamp.exists()
+        path.write_bytes(data)
+    assert calls.read_text().splitlines() == before
+
+    def observed():
+        return {
+            p.name: (p.stat().st_mtime_ns, p.read_bytes()) for p in work.glob("r*") if p.is_file()
+        }
+
+    frozen = observed()
+    assert run(retry, 1).returncode == 0
+    assert observed() == frozen
+    done = run(retry, 0)
+    assert done.returncode == 0, done.stderr
+    assert calls.read_text().splitlines() == [*before, "Temperature:7"]
+    assert observed() == frozen | {
+        p.name: (p.stat().st_mtime_ns, p.read_bytes()) for p in (temperature, stamp)
+    }
+    assert run(retry, 0).returncode == 66
+    checked = retry | dict(
+        pipeline=retry["pipeline"] | dict(resume={"7": "complete", "9": "complete"})
+    )
+    assert run(checked, 0).returncode == 0
+    assert calls.read_text().splitlines() == [*before, "Temperature:7"]
+    (work / "recover.replicas.tsv").write_text("seed\texit_code\n7\t0\n9\t0\n")
+    collected = _project_collect(retry, work)
+    assert collected["status"] == "collected", str(collected)[:400]
+    for report in collected["thermo_results"]:
+        assert report["status"] == "ok"
+        assert set(report["thermo_inputs"]) == {"Pressure", "Temperature"}

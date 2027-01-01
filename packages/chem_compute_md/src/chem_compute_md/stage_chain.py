@@ -4,6 +4,7 @@ import hashlib
 import math
 import re
 import shlex
+from collections.abc import Iterator
 from itertools import pairwise
 
 STAGES = ("em", "nvt", "npt", "production")
@@ -235,6 +236,57 @@ def _checks(base, checks, *, replay=False):
         yield ")"
 
 
+def _thermo_exports(
+    base: str, sources: list[str], exports: dict[str, str], retry: bool
+) -> Iterator[str]:
+    """Bind the production inputs before gmx energy; promote each complete XVG once."""
+    state = f"{base}.thermo-pending"
+    stamp = f"{state}/sources.sha256"
+    final = f"{base}.trajectory.sha256"
+    yield f"test ! -e {final} && test ! -L {final} || exit 66"
+    yield f"for src in {' '.join(sources)}; do"
+    yield 'test -f "$src" && test -s "$src" && test ! -L "$src" || exit 67'
+    yield "done"
+    # The prefix becomes the unmodified production manifest. Bind the
+    # complete export selection and both stage receipts to this retry.
+    check = (
+        f"(sha256sum {' '.join(sources)} {base}.sha256 {base}.restart.sha256 "
+        f"&& echo {' '.join(exports)})"
+    )
+    if retry:
+        yield f"test -d {state} && test ! -L {state} && test -f {stamp} && test ! -L {stamp} || exit 67"
+        yield f"{check} | cmp - {stamp} || {{ echo THERMO_SOURCE_MISMATCH >&2; exit 67; }}"
+    else:
+        yield f"mkdir -m 700 -- {state}"
+        yield f"{check} > {stamp}"
+    # Stage the XVG and checksum as a directory, then publish the file.
+    # A stop between these operations leaves a verified output for retry.
+    yield f"prod={base}; pending={state}"
+    yield f"for metric in {' '.join(exports)}; do"
+    yield r"""out="$prod.$metric.xvg"
+part="$pending/$metric"
+if ! test -e "$part"; then
+    test ! -L "$part" && test ! -e "$out" && test ! -L "$out" || exit 66
+    (
+        scratch=$(mktemp -d "$pending/.partial.XXXXXXXX")
+        trap 'rm -f -- "$scratch/$out" "$scratch/digest"; rmdir -- "$scratch"' EXIT
+        gmx energy -f "$prod.edr" -o "$scratch/$out" -xvg xmgrace <<< "$metric"$'\n0'
+        (cd "$scratch"; test -f "$out" && test -s "$out" && test ! -L "$out" || exit 67
+         sha256sum "$out" > digest)
+        mv -T -- "$scratch" "$part"
+        trap - EXIT
+    )
+fi
+test -d "$part" && test ! -L "$part" && test -f "$part/digest" && test ! -L "$part/digest" || exit 67
+if ! test -e "$out"; then
+    test -f "$part/$out" && test ! -L "$part/$out" || exit 67
+    mv -nT -- "$part/$out" "$out"
+fi
+test -f "$out" && test -s "$out" && test ! -L "$out" || exit 67
+sha256sum "$out" | cmp - "$part/digest" || { echo THERMO_OUTPUT_MISMATCH >&2; exit 67; }
+done"""
+
+
 def stage_plan(options, coordinate, topology):
     if not isinstance(options, dict) or set(options) - {
         "mdp",
@@ -276,9 +328,9 @@ def stage_plan(options, coordinate, topology):
         if (
             not resume
             or set(resume) - set(map(str, seeds))
-            or any(v not in (*STAGES[1:], "complete") for v in resume.values())
+            or any(v not in (*STAGES[1:], "complete", "thermo") for v in resume.values())
         ):
-            raise ValueError("resume maps declared seed strings to dynamics stages or complete")
+            raise ValueError("resume maps declared seed strings to dynamics stages, complete or thermo")
     elif resume is not None and resume not in STAGES[1:]:
         raise ValueError("resume requires a dynamics stage")
     for filename, suffix in [(coordinate, ".gro"), (topology, ".top")]:
@@ -350,6 +402,11 @@ def stage_plan(options, coordinate, topology):
     replicas = []
     for seed in seeds:
         restart = resume.get(str(seed)) if isinstance(resume, dict) else resume
+        retry_thermo = restart == "thermo"
+        if retry_thermo:
+            if not thermo:
+                raise ValueError("thermo resume requires the original collect_thermo selection")
+            restart = "complete"  # Verify all stages without launching mdrun.
         prefix = f"r{seed}_"
         production_base = prefix + "production"
         dhdl_path = f"{production_base}.dhdl.xvg" if dhdl else None
@@ -503,19 +560,12 @@ def stage_plan(options, coordinate, topology):
             edr = f"{production_base}.edr"
             deck = f"{production_base}.mdp"
             exports = {term: f"{production_base}.{term}.xvg" for term in sorted(thermo)}
-            if restart != "complete":
-                for term, output in exports.items():
-                    lines.extend(
-                        [
-                            f"test ! -e {output} && test ! -L {output} || exit 66",
-                            f"gmx energy -f {edr} -o {output} -xvg xmgrace <<< $'{term}\\n0'",
-                        ]
-                    )
+            artifacts.extend(name for name in (edr, deck) if name not in artifacts)
+            if restart != "complete" or retry_thermo:
+                lines.extend(_thermo_exports(production_base, artifacts, exports, retry_thermo))
                 # Reject an EDR or input deck changed during export.
                 lines.extend([verify_restart, f"{input_hashes} | cmp - {production_base}.sha256"])
-            artifacts.extend(
-                name for name in (edr, deck, *exports.values()) if name not in artifacts
-            )
+            artifacts.extend(exports.values())
             current["thermo_plan"] = dict(
                 source_edr=edr,
                 source_mdp=deck,
@@ -523,12 +573,27 @@ def stage_plan(options, coordinate, topology):
                 exports=exports,
             )
         manifest = f"{production_base}.trajectory.sha256"
-        lines.extend(
-            f"test -f {name} && test -s {name} && test ! -L {name} || exit 67" for name in artifacts
-        )
+        if not thermo or (restart == "complete" and not retry_thermo):
+            lines.extend(
+                f"test -f {name} && test -s {name} && test ! -L {name} || exit 67" for name in artifacts
+            )
         lines.append(f"test ! -L {manifest}")
         hashes = f"sha256sum {' '.join(artifacts)}"
-        if restart == "complete":
+        if thermo and (restart != "complete" or retry_thermo):
+            state = f"{production_base}.thermo-pending"
+            receipts = " ".join(f"{state}/{term}/digest" for term in exports)
+            lines.extend(
+                [
+                    f"ready=$(mktemp {state}/.ready.XXXXXXXX)",
+                    f'head -n {len(artifacts) - len(exports)} {state}/sources.sha256 > "$ready"',
+                    f'sha256sum {" ".join(exports.values())} >> "$ready"',
+                    f'cat {receipts} | cmp - <(tail -n {len(exports)} "$ready") || exit 67',
+                    f'ln -T -- "$ready" {manifest}',
+                    'rm -f -- "$ready"',
+                    f"mv -T -- {state}/sources.sha256 {state}/published.sha256",
+                ]
+            )
+        elif restart == "complete":
             lines.append(f"test -f {manifest}")
             lines.append(
                 f"{hashes} | cmp - {manifest} || "

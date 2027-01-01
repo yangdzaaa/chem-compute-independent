@@ -290,7 +290,7 @@ def tools() -> list[ToolSpec]:
                                       "items": {"type": "integer", "minimum": 1, "maximum": 2147483647}},
                             "resume": {
                                 "type": ["string", "object"],
-                                "description": "Dynamics stage or per-seed stage map. A completed seed requires its original trajectory checksum manifest including the final production GRO.",
+                                "description": "Dynamics stage or per-seed stage map. A completed seed requires its original trajectory checksum manifest including the final production GRO. After a collect_thermo export interruption only, map that seed to thermo with the same selection to verify pending sources and finish missing XVGs without mdrun. Use complete for already finished seeds.",
                             },
                             "collect_thermo": {
                                 "type": "array", "minItems": 1, "maxItems": 4, "uniqueItems": True,
