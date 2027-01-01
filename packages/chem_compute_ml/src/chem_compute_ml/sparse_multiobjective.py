@@ -628,6 +628,23 @@ def _evaluate(
     return report
 
 
+def _affordable_bundles(
+    pending: list[tuple[int, str, list[str]]], groups: dict[str, str], available: int, limit: int,
+) -> list[tuple[int, str, list[str]]]:
+    """Cheapest complete bundles, at most one subject per connected training family."""
+    families = set()
+    selected = []
+    for cost, sid, missing in sorted(pending):
+        if groups[sid] in families or cost > available:
+            continue
+        selected.append((cost, sid, missing))
+        families.add(groups[sid])
+        available -= cost
+        if len(selected) == limit:
+            break
+    return selected
+
+
 def _completion_plan(
     panel: SparseMultiobjective, subjects: list[SparseSubject], groups: dict[str, str],
     labels: dict[str, dict[str, SparseObservation]], binding: str, available: int,
@@ -661,12 +678,9 @@ def _completion_plan(
             pending.append((sum(options.layer_costs[k] for k in missing), sid, missing))
     owners = {s.sample_id: s for s in subjects}
     selected = []
-    families = set()
     remaining = available
     unknown = sorted(k for k in panel.objectives if not labels[k])
-    for cost, sid, missing in sorted(pending):
-        if unknown or groups[sid] in families or cost > remaining:
-            continue
+    for cost, sid, missing in _affordable_bundles([] if unknown else pending, groups, available, options.max_parents):
         s = owners[sid]
         selected.append(dict(
             sample_id=sid, parent_id=s.parent_id, material_id=s.material_id, group=groups[sid],
@@ -676,10 +690,7 @@ def _completion_plan(
             missing_layers=missing,
             completion_keys={k: digest([binding, history, sid, k]) for k in missing},
         ))
-        families.add(groups[sid])
         remaining -= cost
-        if len(selected) == options.max_parents:
-            break
     return dict(
         binding_sha256=binding, selected=selected, remaining_before_plan=available,
         planned_cost=available - remaining, remaining_after_plan=remaining,
@@ -953,6 +964,42 @@ def saved_layer(panel: JsonDict, key: str, *, review_only: bool = False) -> tupl
     return layer, obs
 
 
+def _contrast_completion(panel: JsonDict, budget: AcquisitionBalance) -> JsonDict:
+    """Count recoverable training pairs only, never predicted accuracy gains."""
+    audit = panel.get("table_audit", {})
+    if budget.cost_unit != "covered_states" or "missing_branches" not in audit:
+        raise ValueError("requires_contrast_csv_gap_inventory_and_covered_states")
+    keys = audit["column_keys"]
+    labels = {k: {r["sample_id"] for r in panel["layers"][k]["observations"]} for k in keys}
+    gaps = {r["sample_id"]: r for r in audit["missing_branches"] if r["split"] == "train"}
+    pending = []
+    for sid in panel["folds"]:
+        missing = sorted(k for k in keys if sid not in labels[k])
+        if missing != sorted(gaps.get(sid, {}).get("missing_layers", [])):
+            raise ValueError("contrast_csv_gap_inventory_mismatch:" + sid)
+        if missing:
+            pending.append((len(missing), sid, missing))
+    available = max(0, budget.total - budget.spent - budget.reserved)
+    choices = _affordable_bundles(pending, panel["groups"], available, len(gaps))
+    selected = [dict(gaps[sid], cost=cost) for cost, sid, _ in choices]
+    cost = sum(r["cost"] for r in selected)
+    # Multiple sites on one facet need not all become paired with a single return.
+    facets = {(r["material_id"], r["reaction_context"]["facet"]) for r in gaps.values()}
+    chosen = {r["sample_id"] for r in selected}
+    remaining = {(r["material_id"], r["reaction_context"]["facet"]) for sid, r in gaps.items() if sid not in chosen}
+    return dict(
+        status="review_only" if selected else "complete" if not pending else
+               "insufficient_budget" if available else "budget_exhausted",
+        budget=budget.model_dump(), remaining_before_plan=available, planned_cost=cost,
+        remaining_after_plan=available - cost, selected=selected,
+        unpaired_training_rows=len(pending), potential_new_pairs=len(selected),
+        incomplete_training_facets=len(facets), potential_completed_facets=len(facets - remaining),
+        scope="Missing training labels only, one covered state per empty cell. Cheapest complete rows, "
+              "then sample ID, one per family. A material/facet completes only if all its rows pair. "
+              "Conditional on comparable returns. No assumed accuracy gain, authorization or reservation.",
+    )
+
+
 def _review_covered_states(panel: JsonDict, balance: AcquisitionBalance) -> JsonDict:
     """Budget a read-only evidence audit, never a new completion or label."""
     contrast = panel.get("energy_contrast", {})
@@ -1112,7 +1159,7 @@ def _contrast_trace(panel: JsonDict, material: str, source: tuple[CsvReference, 
 
 def review_sparse_panel(
     panel: JsonDict, balance: AcquisitionBalance | None = None, *, material: str | None = None,
-    source: tuple[CsvReference, bytes] | None = None,
+    source: tuple[CsvReference, bytes] | None = None, completion_budget: AcquisitionBalance | None = None,
 ) -> JsonDict:
     """Review the retained split and budget, never generate a new fit or acquisition."""
     inventory = {}
@@ -1133,6 +1180,7 @@ def review_sparse_panel(
     return dict(
         source_receipt_sha256=panel["receipt_sha256"], label_inventory=inventory,
         **({"contrast_review": _review_covered_states(panel, balance)} if balance else {}),
+        **({"contrast_completion": _contrast_completion(panel, completion_budget)} if completion_budget else {}),
         **({"contrast_trace": _contrast_trace(panel, material, source)} if material is not None else {}),
         expansion=panel["expansion"], joint_test=panel["joint_test"], needs_labels=panel["needs_labels"],
         retained_plan=({k: plan[k] for k in (

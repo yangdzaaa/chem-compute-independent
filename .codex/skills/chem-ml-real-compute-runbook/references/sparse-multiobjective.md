@@ -132,6 +132,14 @@ rows 仅列可配对的记录：csv_record_number 从表头 1 起计，label_col
 不附表时只读存档。表的列序、行序或内容已变，不能把旧行号套给新表；另存新版本并重新导入。
 此查询不指定复算预算，不改标签或筛选名单。
 
+**只够补两条时**：对已有 missing_branches 索引的配对 CSV 回执，用文首 review_only 和 previous_panel，
+另加 `"contrast_completion_budget":{"cost_unit":"covered_states","total":5,"spent":1,"reserved":2}`。
+查看 contrast_completion.selected 的 material_id、reaction_context.facet、sample_id 和 missing_layers。
+一个缺列算一项；优先补完一行，每个训练连通组最多一行，同价按样本 ID；留出组不候选，两列均缺不拆包。
+potential_new_pairs 是可新增配对行数，potential_completed_facets 是可补齐所有缺行的材料与晶面组合数。
+只有回算可比且成功才有这些增益，不保证精度，不预留或提交。勿与四态复核 contrast_review_budget 混用。
+按下段回填后，改用新回执和更新后的累计预算复核，不要沿用旧名额。
+
 **只补空白分支**：核对 `table_audit.missing_branches` 的晶面、条件、已有列和缺列；按材料重开时看
 `contrast_trace.missing_branches`（旧版未留此索引时同时提供原 source_table）。确认新值与原表同一方法、
 设置、参考、能量定义及单位，不能拿代理势、不同孤立物参照或空值代替。另存完整 CSV，仅填训练行原先

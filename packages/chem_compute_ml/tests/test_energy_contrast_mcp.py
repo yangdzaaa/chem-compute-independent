@@ -431,6 +431,11 @@ def test_paired_csv_keeps_ids_missing_and_common_holdout(
     previous = query["previous_panel"]
     gap, = receipt["table_audit"]["missing_branches"]
     assert gap["sample_id"] == "s1" and gap["missing_layers"] == ["NHO"]
+    budget = dict(cost_unit="covered_states", total=3, reserved=1, spent=1)
+    plan = ml(dict(operation=query["operation"], previous_panel=previous, review_only=True,
+                   contrast_completion_budget=budget))["receipt"]["contrast_completion"]
+    assert plan["potential_new_pairs"] == plan["potential_completed_facets"] == 1
+    assert plan["selected"] == [dict(gap, cost=1)]
     rows[-2]["NHO"] = 0.0
     filled = invoke(previous_panel=previous)["receipt"]
     assert filled["table_audit"]["added"] == [{"layer": "NHO", "sample_id": "s1"}]
@@ -438,5 +443,10 @@ def test_paired_csv_keeps_ids_missing_and_common_holdout(
     assert filled["layers"]["NOH"]["observations"] == receipt["layers"]["NOH"]["observations"]
     assert filled["folds"] == receipt["folds"] and filled["test_subjects"] == receipt["test_subjects"]
     assert filled["energy_contrast"]["rows"]["s1"]["label"] == 2.0
+    updated = project / "filled.json"
+    updated.write_text(json.dumps(filled))
+    done = ml(dict(operation=query["operation"], review_only=True, contrast_completion_budget=budget,
+                   previous_panel=dict(receipt_path=str(updated), expected_file_sha256=hashlib.sha256(updated.read_bytes()).hexdigest())))
+    assert done["receipt"]["contrast_completion"]["status"] == "complete"
     rows[-2]["NOH"] = 0.5
     assert "contrast_csv_existing_label_changed" in invoke(previous_panel=previous)["message"]
