@@ -192,3 +192,55 @@ def test_streamed_cache_retains_final_cycle_with_full_scan_identity(tmp_path, mo
     path.write_text(compact)
     assert scan(path, path.stat().st_size, limit)[0] == compact
     assert reader.vasp_parse_neb({"workdir": str(tmp_path)})["images"][1]["local_moments_status"] == "missing"
+
+
+def test_vtst_sampled_profile_remains_readable_when_native_outputs_diverge(tmp_path):
+    from _mcp_router_helpers import load_mcp_module
+
+    summarize = load_mcp_module("mcp_vaspkit_tools").vtst_neb_summarize
+    profile = tmp_path / "neb.dat"
+    profile.write_text("0 0.0000\n1 0.4000\n2 0.3000\n3 0.1000\n")
+    for i, energy in enumerate((-3., -2.6, -2.7, -2.9)):
+        image = tmp_path / f"{i:02d}"
+        image.mkdir()
+        endpoint = i in (0, 3)
+        (image / ("POSCAR" if endpoint else "CONTCAR")).write_text(STRUCTURE)
+        frame = FRAME.replace("-2 eV", f"{energy - i*.01:.8f} eV").replace("= -2\n", f"= {energy:.8f}\n")
+        frame = frame.replace(" NEB: projections", " NEB: forces: par spring, perp REAL, dneb 0 0.1 0\n NEB: projections")
+        (image / "OUTCAR").write_text(HEADER + (frame.replace("15(", "2(") if endpoint else frame) + END)
+
+    def read():
+        return summarize({"workdir": str(tmp_path)})
+
+    sample = read()
+    review = sample["current_output_review"]
+    assert sample["status"] == "ok" and review["status"] == "unverified"
+    assert review["energy_comparison"]["sigma0"]["common_offset_within_print_precision"]
+    assert not review["energy_comparison"]["TOTEN"]["common_offset_within_print_precision"]
+    assert not review["source_binding_verified"] and not review["saddle_verified"]
+    assert review["internal_ionic_steps"] == {"01": 15, "02": 15}
+    path = tmp_path / "02/OUTCAR"
+    original = path.read_text()
+    path.write_text(original.replace("15(", "14("))
+    lag = read()
+    assert lag["status"] == "partial" and lag["current_output_review"]["behind_highest_step"] == ["02"]
+    path.write_text(original + "Iteration 16( 1)\n")
+    torn = read()
+    assert torn["images"][2]["max_force"] is None
+    assert torn["images"][2]["outcar_energies_ev"] == {}
+    assert torn["current_output_review"]["missing_current_force_pair"] == ["02"]
+    assert torn["current_output_review"]["energy_comparison"] == {}
+    path.write_text(original)
+    endpoint = tmp_path / "03/POSCAR"
+    endpoint.write_text(STRUCTURE.replace("Direct\n0", "Direct\n0.1"))
+    bad = read()
+    assert bad["images"][3]["endpoint_force_frame"]["status"] == "different_positions"
+    assert bad["current_output_review"]["endpoint_position_conflicts"] == ["03"]
+    for result in (lag, torn, bad):
+        assert result["status"] == "partial" and result["barrier"] == sample["barrier"]
+        assert "ts_candidate" not in result["geometry_review"]
+    endpoint.write_text(STRUCTURE)
+    profile.write_text(profile.read_text().replace("0.4000", "0.4800"))
+    stale = read()
+    assert stale["current_output_review"]["conflicts"] == ["sampled_energy_offsets_disagree"]
+    assert stale["status"] == "partial" and stale["barrier"] == .48

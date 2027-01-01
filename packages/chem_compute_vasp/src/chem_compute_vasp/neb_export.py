@@ -64,6 +64,13 @@ def report_files(analysis: dict) -> dict[str, bytes]:
     sheet.append(["Reaction", f"=C{end}-C2"])
     sheet.append(["Source", Path(data["path"]).name])
     sheet.append(["Reference", "First image"])
+    if review := analysis.get("current_output_review"):
+        sheet.append(["Current output binding", "Unverified; sampled profile only"])
+        for issue in review["conflicts"]:
+            sheet.append(["Review", issue])
+        for key in ("behind_highest_step", "missing_current_force_pair", "endpoint_position_conflicts"):
+            if review[key]:
+                sheet.append([key, ", ".join(review[key])])
     for column in sheet.columns:
         sheet.column_dimensions[column[0].column_letter].width = 27
         for cell in column:

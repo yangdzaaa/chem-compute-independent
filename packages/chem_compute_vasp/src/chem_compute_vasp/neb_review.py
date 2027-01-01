@@ -2,8 +2,10 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import re
 from collections import deque
+from decimal import Decimal, InvalidOperation
 from io import StringIO
 from itertools import pairwise
 from pathlib import Path
@@ -11,7 +13,7 @@ from typing import Any, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from chem_compute_vasp.neb_band_reader import _ITER, optimizer_summary
+from chem_compute_vasp.neb_band_reader import _ITER, frame_energy, optimizer_summary
 from chem_compute_vasp.neb_progress import _perpendicular
 from chem_compute_vasp.walltime_monitor import parse_outcar_loop_seconds
 
@@ -32,6 +34,7 @@ class BandTrace:
         self._begin_frame()
 
     def _begin_frame(self):
+        self._energy_lines = []
         self._table = False
         self._invalid = False
         self._neb_line = ""
@@ -72,6 +75,11 @@ class BandTrace:
             else:
                 self._begin_frame()
             self._table = True
+        elif self._table and ("TOTEN" in line or "energy(sigma->0)" in line):
+            # Retain only the ionic footer. A repeated record is ambiguous;
+            # never select the last of two or fall back to an SCF energy.
+            if len(self._energy_lines) < 3:
+                self._energy_lines.append(line)
         elif "NEB:" in line:
             if match := re.search(r"NEB:\s+LCLIMB\s+([TF])\b", line):
                 self.climbing = match[1] == "T"
@@ -88,6 +96,16 @@ class BandTrace:
         if "LOOP:" in line and (sample := parse_outcar_loop_seconds(line)):
             self.elapsed += sample[1]
             self.samples += 1
+
+    def current_table(self):
+        return self._table and not self._invalid
+
+    def ionic_energies(self):
+        if (not self.current_table() or not self._step or not self._energy_lines
+                or len(self._energy_lines) > 2 or not self._energy_lines[-1].endswith("\n")):
+            return {}
+        total, _, sigma = frame_energy("".join(self._energy_lines))
+        return {k: v for k, v in (("TOTEN", total), ("sigma0", sigma)) if v is not None}
 
     def summary(self):
         latest = self._pair()
@@ -130,6 +148,98 @@ def compare_force_positions(atoms: Any, positions: list[tuple[float, ...]]) -> C
         status="different_positions" if distance > 9e-6 else "matching_positions",
         atom_1based=index+1, maximum_position_difference_angstrom=distance,
     )
+
+
+def endpoint_frame(directory: Path, positions: list[tuple[float, ...]]) -> dict:
+    """Compare each fixed endpoint independently, even if an interior CONTCAR is missing."""
+    source = directory / "POSCAR"
+    result = {"source": str(source), "status": "unavailable"}
+    try:
+        from chem_compute_vasp.calculation_analysis import _read_endpoint
+
+        if source.is_file() and not source.is_symlink():
+            atoms = _read_endpoint(source.read_text(encoding="utf-8"))
+            if atoms is not None:
+                if len(atoms) != len(positions):
+                    return dict(result, status="atom_count_mismatch")
+                result.update(compare_force_positions(atoms, positions).model_dump())
+    except (ImportError, OSError, ValueError, RuntimeError, ArithmeticError, IndexError):
+        pass
+    return result
+
+
+def _energy_review(images, profile):
+    """Compare one convention across the entire path, allowing a common energy zero."""
+    if not images or profile["parser_blockers"]:
+        return {}
+    points = profile["neb_dat"]["points"]
+    # Half a printed place on each side (native OUTCAR prints eight
+    # decimals). This is a rounding check, not a convergence tolerance.
+    radii = []
+    for point in points:
+        token = point["raw"].partition("#")[0].split()[2 if "image_index" in point else 1]
+        try:
+            exponent = Decimal(token.upper().replace("D", "E")).as_tuple().exponent
+        except InvalidOperation:
+            return {}
+        if not isinstance(exponent, int):
+            return {}
+        radii.append(0.5 * 10.0 ** min(308, exponent) + 5.1e-9)
+    result = {}
+    for kind in ("TOTEN", "sigma0"):
+        if not all(kind in row["outcar_energies_ev"] for row in images):
+            continue
+        offsets = [p["energy"] - row["outcar_energies_ev"][kind]
+                   for p, row in zip(points, images, strict=True)]
+        spread = max(offsets) - min(offsets)
+        if not math.isfinite(spread):
+            continue
+        lower = max(x - r for x, r in zip(offsets, radii, strict=True))
+        upper = min(x + r for x, r in zip(offsets, radii, strict=True))
+        result[kind] = {"common_offset_within_print_precision": lower <= upper,
+                        "offset_spread_ev": spread}
+    return result
+
+
+def sampled_output_review(images, profile, geometry):
+    """Keep sampled energies readable; a force frame alone cannot date neb.dat."""
+    internal = images[1:-1]
+    steps = {r["image"]: r["latest_ionic_step"] for r in internal if r["latest_ionic_step"]}
+    highest = max(steps.values(), default=0)
+    behind = [i for i, step in steps.items() if step < highest]
+    missing = [r["image"] for r in internal if None in r["latest_perpendicular_and_optimizer_ev_per_ang"]]
+    conflicts = []
+    if behind:
+        conflicts.append("internal_ionic_step_mismatch")
+    incomplete = [r["image"] for r in internal if r["latest_ionic_step"] and (
+        r["max_force"] is None or r["latest_perpendicular_and_optimizer_ev_per_ang"][1] is None
+    )]
+    if incomplete:
+        conflicts.append("current_force_frame_incomplete")
+    mismatches = [r["image"] for r in images if r.get("endpoint_force_frame", {}).get("status")
+                  in ("different_positions", "atom_count_mismatch")]
+    if mismatches:
+        conflicts.append("endpoint_force_frame_mismatch")
+    if geometry.get("candidate_review", {}).get("blockers"):
+        conflicts.append("candidate_geometry_conflict")
+    energies = _energy_review(images, profile)
+    if energies and not any(v["common_offset_within_print_precision"] for v in energies.values()):
+        conflicts.append("sampled_energy_offsets_disagree")
+    return {
+        "status": "needs_review" if conflicts else "unverified",
+        "source_binding_verified": False, "saddle_verified": False,
+        "conflicts": conflicts, "internal_ionic_steps": steps, "behind_highest_step": behind,
+        "unknown_internal_steps": [r["image"] for r in internal if not r["latest_ionic_step"]],
+        "missing_current_force_pair": missing, "incomplete_current_frames": incomplete,
+        "endpoint_position_conflicts": mismatches, "energy_comparison": energies,
+        "unchecked_endpoints": [
+            r["image"] for r in (images[:1] + images[-1:] if len(images) >= 3 else [])
+            if r.get("endpoint_force_frame", {}).get("status", "unavailable") == "unavailable"
+        ],
+        "next_check": "Match endpoint POSCARs and internal CONTCARs to the force tables, collect the same "
+                      "ionic step for all internal images and regenerate neb.dat with one energy convention. "
+                      "Agreement alone cannot verify provenance or a saddle.",
+    }
 
 
 def _candidate_review(

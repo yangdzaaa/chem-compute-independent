@@ -450,7 +450,9 @@ def vaspkit_vtst_tools(_handlers: dict[str, Any]) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="vtst_neb_summarize",
-            description="Review sampled NEB profiles and optionally export a new neb-report directory.",
+            description="Review sampled NEB profiles and optionally export a new neb-report directory. "
+                        "Check current_output_review for endpoint, ionic step, force and energy conflicts; "
+                        "partial can retain a sampled profile, not a verified saddle.",
             input_schema=object_schema({"workdir": {"type": "string"}, "write": {"type": "boolean"}},
                                        required=["workdir"]),
             annotations={"readOnlyHint": False, "destructiveHint": False},

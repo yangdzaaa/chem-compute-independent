@@ -486,6 +486,7 @@ def vtst_neb_check(arguments: JsonDict) -> JsonDict:
         reason for reason in neb["parser_blockers"]
         if neb["neb_dat"]["exists"] or reason.startswith(("neb_image_", "neb_incar_"))
     )
+    blockers.extend(neb["current_output_review"]["conflicts"])
     for image in neb["images"]:
         if not image["has_poscar"]:
             blockers.append(f"image_{image['image']}_missing_poscar")
@@ -502,7 +503,7 @@ def vtst_neb_check(arguments: JsonDict) -> JsonDict:
 def vtst_neb_summarize(arguments: JsonDict) -> JsonDict:
     workdir = Path(str(arguments["workdir"])).resolve()
     neb = parse_vtst_neb(workdir)
-    if arguments.get("write") is True and _neb_profile_status(neb) == "ok":
+    if arguments.get("write") is True and neb["neb_dat"]["exists"] and not neb["parser_blockers"]:
         from chem_compute_vasp.neb_export import report_files
         from servers.vasp_charge_post import publish_new_vasp_bundle
 
@@ -526,4 +527,4 @@ def vtst_neb_summarize(arguments: JsonDict) -> JsonDict:
 def _neb_profile_status(neb: JsonDict) -> str:
     if not neb["neb_dat"]["exists"]:
         return "missing_input"
-    return "partial" if neb["parser_blockers"] else "ok"
+    return "partial" if neb["parser_blockers"] or neb["current_output_review"]["conflicts"] else "ok"
