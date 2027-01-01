@@ -229,6 +229,8 @@ def project_task_tools(executor: Any, *, facade: Any=None) -> Any:
         ),
         ToolSpec(
             "chem_compute_project_recover",
+            "VASP 没收敛想接着算: 防重复提交先查 project_tasks。几何续算用 final_geometry, execute=false。"
+            "远端预览看 source_review, planned 不代表可提交。"
             "Recover inputs into a new task. VASP final_geometry accepts explicit relaxation overrides and an optional VASPKIT 402 selective dynamics policy for native collected tasks. Never submits or overwrites.",
             object_schema(
                 {

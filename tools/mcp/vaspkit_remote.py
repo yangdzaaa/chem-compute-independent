@@ -463,7 +463,7 @@ def _collected_geometry_check(source, record, config):
     return dict(check, verification_source="hash_bound_local_pair", source_sha256=expected)
 
 
-def recovery_script(source, arguments, record, *, old, new):
+def _recovery_config(source, arguments, record, *, old, new):
     spec = dict(source.get("scientific_spec") or {})
     if spec.get("frozen_parent_path"):
         from servers.authorization import assert_no_reparse_path
@@ -506,6 +506,35 @@ def recovery_script(source, arguments, record, *, old, new):
         .get("sha256", "").removeprefix("sha256:"),
         "incar_overrides": relaxation_overrides(arguments),
     }
+    return config
+
+
+def recovery_preview(source, arguments, record, *, old, new):
+    """Inspect only local evidence; never imply a remote directory or job is ready."""
+    from chem_compute_ops.project_task_store import task_recovery_card
+
+    config = _recovery_config(source, arguments, record, old=old, new=new)
+    review = {
+        "remote_verified": False,
+        "scheduler_terminal_confirmed": record.get("scheduler_terminal_confirmed") is True,
+        "unrecorded_input_hashes": sorted({"POSCAR", "INCAR", "KPOINTS", "POTCAR"} - config["parent_hashes"].keys()),
+    }
+    if task_recovery_card(record)["next_action"] == "reconcile":
+        return dict(review, status="identity_unresolved", next_tool="chem_compute_project_reconcile")
+    if not review["scheduler_terminal_confirmed"]:
+        return dict(review, status="terminal_unconfirmed", next_tool="chem_compute_project_status")
+    check = _collected_geometry_check(source, record, config)
+    if check is None:
+        missing = [name for name, value in (("POSCAR", config["parent_hashes"].get("POSCAR")),
+                                           ("CONTCAR", config["contcar_hash"])) if not value]
+        return dict(review, status="geometry_unverified", missing_hashes=missing,
+                    required_pair=["POSCAR", "CONTCAR"], next_tool="chem_compute_project_tasks")
+    return dict(review, status="geometry_blocked" if check["blockers"] else "local_geometry_checked",
+                geometry=check)
+
+
+def recovery_script(source, arguments, record, *, old, new):
+    config = _recovery_config(source, arguments, record, old=old, new=new)
     # Never accept an asserted check from MCP arguments or a previous assessment.
     if arguments.get("execute") is True:
         config["collected_geometry"] = _collected_geometry_check(source, record, config)

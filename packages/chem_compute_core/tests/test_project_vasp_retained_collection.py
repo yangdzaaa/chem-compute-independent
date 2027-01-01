@@ -1332,3 +1332,69 @@ def test_mixed_job_collection_rechecks_restart_before_transfer(retained_case):
     assert report["first_scheduler_acceptance"]["yes"] == 3
     assert report["first_dispatch_evidence"]["collected"] == 1
     assert case.calls.count("transfer") == 2 and "parser" not in case.calls
+
+
+def test_geometry_preview_separates_unverified_job_and_unbound_endpoint(retained_case, monkeypatch):
+    from chem_compute_ops.project_execution import file_identity
+
+    case = retained_case
+    monkeypatch.setattr(load_mcp_module("project_vasp"), "mutation", lambda *_a, **_kw: pytest.fail("remote write"))
+    tools = case.server.build_tools("compute")
+    root = str(case.project)
+
+    def call(name, **args):
+        reply = case.server.invoke_mcp_tool("compute", "chem_compute_" + name, tools, args)
+        assert reply["call_status"] == "ok", reply.get("error")
+        return reply["payload"]
+
+    question = "上次没收敛\uff0c现有文件够不够接着算\uff1f有没有可能重复提交\uff1f"
+    cards = call("list_tools", server="compute", detail="index", query=question)["tools"]
+    assert {"chem_compute_project_tasks", "chem_compute_project_recover"} <= {c["name"] for c in cards}
+    jobs = ["201", "202", "203", "204"]
+    for job in jobs:
+        name = "job-" + job
+        folder = case.project / "03_计算" / name
+        folder.mkdir(parents=True)
+        args = dict(case.arguments, task_id=name, task_family="relax", workdir=str(folder),
+                    local_dir=str(folder), remote_workdir="/validation/" + job)
+        parent = "Cu\n1\n4 0 0\n0 4 0\n0 0 4\nCu\n1\nDirect\n0 0 0\n"
+        (folder / "POSCAR").write_text(parent)
+        (folder / "OUTCAR").write_text("electronic not converged")
+        (folder / "CONTCAR").write_text(parent.replace("Direct\n0 ", "Direct\n0.1 "))
+        case.tasks.save_task_event(args, action="submit", result=dict(
+            status="submitted", job_id=job, input_identity={"POSCAR": file_identity(folder / "POSCAR")},
+        ))
+        if job != "201":
+            case.tasks.save_task_event(args, action="status", result=dict(
+                status="completed", job_ids=[job], scheduler_terminal_confirmed=True,
+            ))
+            files = ["OUTCAR"] if job == "202" else ["OUTCAR", "CONTCAR"]
+            case.tasks.save_task_event(args, action="collect", result=dict(
+                status="collected", job_id=job, output_origin="collected",
+                output_identity={n: file_identity(folder / n) for n in files},
+            ))
+        if job == "204":
+            case.tasks.save_task_event(args, action="status", result=dict(
+                status="unknown", job_ids=[job], blockers=["scheduler_restart_identity_mismatch"],
+            ))
+
+    query = dict(project_root=root, job_ids=[*jobs, "999"], view="results", fields=["vasp_evidence.structure"])
+    page = call("project_tasks", **query)
+    assert page["missing_job_ids"] == ["999"]
+    reviews = {}
+    for row in page["tasks"]:
+        plan = call("project_recover", project_root=root, task_id=row["task_id"], new_task_id=row["task_id"] + "-new",
+                    recovery_mode="final_geometry", execute=False)
+        assert plan["status"] == "planned" and not plan["submission_performed"]
+        assert not Path(plan["workdir"]).exists() and not plan["source_review"]["remote_verified"]
+        reviews[row["job_ids"][0]] = plan["source_review"]
+    assert reviews["201"]["next_tool"] == "chem_compute_project_status"
+    assert reviews["202"]["missing_hashes"] == ["CONTCAR"]
+    assert reviews["203"]["geometry"]["verification_source"] == "hash_bound_local_pair"
+    assert reviews["203"]["status"] == "local_geometry_checked"
+    assert reviews["204"]["next_tool"] == "chem_compute_project_reconcile" and "geometry" not in reviews["204"]
+    assert call("project_tasks", **query)["task_version"] == page["task_version"] and not case.calls
+    (case.project / "03_计算/job-203/CONTCAR").write_text("different geometry")
+    changed = call("project_recover", project_root=root, task_id="job-203", new_task_id="job-203-new",
+                   recovery_mode="final_geometry", execute=False)
+    assert "recovery_local_geometry_changed:CONTCAR" in changed["blockers"]

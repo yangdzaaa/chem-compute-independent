@@ -369,7 +369,7 @@ def recover_remote_geometry(arguments, source, record, executor):
     if not electronic:
         from chem_compute_ops.project_recovery import geometry_recovery_report
         from chem_compute_vasp.calculation_analysis import relaxation_overrides
-        from vaspkit_remote import recovery_script
+        from vaspkit_remote import recovery_preview, recovery_script
 
         overrides = relaxation_overrides(arguments)
         if arguments.get("execute") is True and not record.get("scheduler_terminal_confirmed"):
@@ -397,9 +397,10 @@ def recover_remote_geometry(arguments, source, record, executor):
             "submission_performed": False,
             "readback_verified": False,
         }
-        script = recovery_script(source, arguments, record, old=old, new=new)
         if arguments.get("execute") is not True:
+            result["source_review"] = recovery_preview(source, arguments, record, old=old, new=new)
             return result
+        script = recovery_script(source, arguments, record, old=old, new=new)
         execution = mutation(
             next_args, executor, script, paths=[old, new], action="prepare_vasp_inputs"
         )
