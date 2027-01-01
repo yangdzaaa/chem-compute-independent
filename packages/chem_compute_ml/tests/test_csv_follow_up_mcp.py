@@ -225,6 +225,33 @@ def test_emt_receipt_feedback_by_sample_not_result_order(workflow: tuple[Path, I
     corrupted = _save(project / "bad-preview.json", dict(record, feedback=wrong))
     refused = ml(dict(direct, emt_feedback=corrupted))
     assert not refused["training_executed"] and "csv_digest_mismatch" in refused["message"]
+    # Admit one current result; no replacement or second budget for a delayed sibling.
+    selection = body["arguments"]["selection_structures"]
+    selection["emt_feedback"] = dict(results=_save(project / "one.json", {first: complete[first]}),
+                                     deferred={second: "missing"})
+    partial = route(body)
+    accepted = _save(project / "partial.json", partial)
+    partial_fit = ml(dict(direct, emt_feedback=accepted))
+    partial_receipt = partial_fit["receipt"]
+    check = partial_receipt["feedback_round"]
+    assert check["prior_plan_count"] == check["prior_plan_budget"] == 2
+    assert check["completed"] == [first] and check["deferred"] == {second: "missing"}
+    assert second not in {p["sample_id"] for p in partial_receipt["remaining_pool"]["prediction_order"]}
+    assert second in {p["sample_id"] for p in partial_receipt["candidates"]}
+    bad = _save(project / "bad-unit.json", {**complete, second: dict(complete[second], unit="eV/atom")})
+    selection["emt_feedback"] = dict(results=bad, deferred={second: "missing"})
+    assert route(body)["status"] == "BLOCK"
+    selection["emt_feedback"]["deferred"][second] = "quarantined"
+    assert set(route(body)["receipt"]["emt_feedback"]["observations"]) == {first}
+    prior = dict(before=direct["before"], after=_save(project / "partial-fit.json", partial_fit), feedback=accepted)
+    selection["emt_feedback"] = dict(results=bad, partial_round=prior)
+    assert "only_deferred_results" in route(body)["message"]
+    selection["emt_feedback"]["results"] = _save(project / "late.json", {second: complete[second]})
+    resumed = route(body)
+    final = ml(dict(direct, emt_feedback=_save(project / "resumed.json", resumed)))["receipt"]
+    assert final["artifact_sha256"] == updated["artifact_sha256"]
+    assert final["feedback_round"]["reused_sample_ids"] == [first]
+    assert final["feedback_round"]["prior_plan_count"] == 2
     _check_round(ml, project, body["arguments"]["request"]["artifact"], record, again)
     # A smaller budget: only one of the two previously admitted labels is wanted.
     archive = dict(

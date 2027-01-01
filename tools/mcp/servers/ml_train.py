@@ -481,6 +481,8 @@ def tools() -> list[ToolSpec]:
                 " exact POSCAR structure_sha256 in the original training CSV."
                 " For matching neutral periodic ASE_EMT energy labels only, selection_structures.emt_feedback"
                 " accepts prepare or a pinned sample-ID map of successful local EMT screen results."
+                " For a partial batch supply {results, deferred:{id:missing|quarantined}}; "
+                "finish with {results,partial_round:{before,after,feedback}} on the original plan."
                 " Or supply {reuse_round:{before,after,feedback}} with three pinned files for an accepted"
                 " mixed EMT round covering the new shortlist. No reuse of raw expired screens."
                 " Check emt_feedback.csv_preview; no execution or writing by this tool."

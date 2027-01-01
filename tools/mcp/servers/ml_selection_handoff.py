@@ -47,6 +47,22 @@ class EmtReuse(BaseModel):
     reuse_round: EmtRound
 
 
+class EmtPartial(BaseModel):
+    """Explicitly account for every unavailable label. Neither case frees a slot."""
+
+    model_config = SelectionSource.model_config
+    results: SavedRegression
+    deferred: dict[str, Literal["missing", "quarantined"]] = Field(min_length=1)
+
+
+class EmtResume(BaseModel):
+    """Complete the original plan with only outstanding receipts, not another acquisition."""
+
+    model_config = SelectionSource.model_config
+    results: SavedRegression
+    partial_round: EmtRound
+
+
 class SelectionStructures(BaseModel):
     """Reuse original DOS samples or the pinned mixed CSV. Preview only."""
 
@@ -60,7 +76,7 @@ class SelectionStructures(BaseModel):
         default_factory=list,
         description="Further project-local DOS workdirs with samples. Multibatch previews rehash selected XML.",
     )
-    emt_feedback: Literal["prepare"] | SavedRegression | EmtReuse | None = Field(
+    emt_feedback: Literal["prepare"] | SavedRegression | EmtReuse | EmtPartial | EmtResume | None = Field(
         default=None, description="Mixed CSV only. Prepare local EMT calls or check pinned results by sample ID, or reuse an accepted round.",
     )
     task_family: Literal["static", "relax"]

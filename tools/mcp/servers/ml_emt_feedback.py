@@ -32,7 +32,7 @@ from servers.ml_reopen import (
     read_feedback,
     read_table,
 )
-from servers.ml_selection_handoff import EmtReuse, EmtRound
+from servers.ml_selection_handoff import EmtPartial, EmtResume, EmtReuse, EmtRound
 
 _REFERENCE = "ASE_EMT_neutral_periodic_no_medium_v1"
 
@@ -185,7 +185,7 @@ def _reuse(
     )
     observations = {}
     for key, item in binding["items"].items():
-        if key not in prior:
+        if key not in prior or key not in evidence["observations"]:
             raise ValueError("emt_reuse_missing_archived_label:" + key)
         if any(prior[key][k] != item["selection"][k] for k in (
             "parent_id", "material_id", "task_id", "element", "structure_sha256", "source_sha256",
@@ -204,7 +204,8 @@ def _reuse(
 
 
 def emt_feedback(
-    project: Path, original: JsonDict, artifact: JsonDict, binding: JsonDict, source: Literal["prepare"] | SavedRegression | EmtReuse,
+    project: Path, original: JsonDict, artifact: JsonDict, binding: JsonDict,
+    source: Literal["prepare"] | SavedRegression | EmtReuse | EmtPartial | EmtResume,
 ) -> JsonDict:
     from servers.vasp_modeling_tools import _emt_identity
 
@@ -219,29 +220,47 @@ def emt_feedback(
     if binding["blocked"] or not binding["items"]:
         raise ValueError("emt_feedback_requires_all_selected_structures")
     items = binding["items"]
+    deferred: dict[str, str] = {}
     if isinstance(source, EmtReuse):
         observations, results_sha = _reuse(project, source.reuse_round, binding, method)
     else:
         calls = {key: _call(project, key, item, binding["plan_sha256"]) for key, item in items.items()}
         if source == "prepare":
             return dict(calls=calls, calculator=method, executed=False, reference=_REFERENCE)
-        results = _read_project_json(project, source)
-        if results.keys() != calls.keys():
+        inputs = source.results if isinstance(source, (EmtPartial, EmtResume)) else source
+        results = _read_project_json(project, inputs)
+        observations = {}
+        if isinstance(source, EmtPartial):
+            deferred = dict(source.deferred)
+            missing = {k for k, status in deferred.items() if status == "missing"}
+            if not deferred.keys() < calls.keys() or results.keys() != calls.keys() - missing:
+                raise ValueError("emt_partial_requires_exact_status_and_at_least_one_result")
+        elif isinstance(source, EmtResume):
+            archive = source.partial_round
+            saved = read_feedback(project, archive.feedback)
+            if (archive.before != SavedRegression.model_validate(original["artifact"])
+                    or saved["plan"]["plan_sha256"] != binding["plan_sha256"]
+                    or not results or results.keys() != saved["evidence"].get("deferred", {}).keys()):
+                raise ValueError("emt_resume_requires_same_plan_and_only_deferred_results")
+            retained = {k: v for k, v in items.items() if k not in results}
+            observations, _ = _reuse(project, archive, dict(binding, items=retained), method)
+        elif results.keys() != calls.keys():
             raise ValueError("emt_feedback_requires_exact_selected_results")
-        observations = {
-            key: _energy(key, call, results[key], method["model_version"]) for key, call in calls.items()
-        }
-        results_sha = source.expected_file_sha256
+        for key in calls:
+            if key not in deferred and key not in observations:
+                observations[key] = _energy(key, calls[key], results[key], method["model_version"])
+        results_sha = inputs.expected_file_sha256
     preview = _update(project, original, items, observations, digest(method))
     evidence = dict(
         plan_sha256=binding["plan_sha256"], artifact_sha256=binding["artifact_sha256"],
         calculator=method, reference=_REFERENCE, results_file_sha256=results_sha,
         observations=observations, original_file_sha256=preview["original_file_sha256"],
         updated_file_sha256=preview["rows"]["expected_file_sha256"],
+        **({"deferred": deferred} if deferred else {}),
     )
     return dict(
         **evidence, evidence_sha256=digest(evidence), csv_preview=preview,
-        reused_sample_ids=sorted(observations) if isinstance(source, EmtReuse) else [],
+        reused_sample_ids=sorted(k for k, obs in observations.items() if "reused_from" in obs),
         origin_authenticated=False, files_written=False, retrained=False,
         scope="ASE EMT per-cell potential energies only. Receipt integrity, not issuer authentication or DFT.",
     )
@@ -282,10 +301,12 @@ def refit_emt(project: Path, source: EmtRefit) -> JsonDict:
     receipt.update(feedback_round=report["feedback_round"], budget_guidance=report["budget_guidance"])
     # Show the updated order under the original constraints. Budget is not renewed.
     order = []
+    exclusions = sorted(set(options.exclude_sample_ids) | evidence.get("deferred", {}).keys())
     if batch.candidates:
         pool = CandidateCsv(
             csv_path=table.csv_path, expected_file_sha256=table.expected_file_sha256,
-            target=batch.target, from_training_table=True, follow_up=options.model_copy(update={"budget": 0}),
+            target=batch.target, from_training_table=True,
+            follow_up=options.model_copy(update={"budget": 0, "exclude_sample_ids": exclusions}),
         )
         prediction, records = expand_pool(dict(
             operation="predict_grouped_v1", artifact=receipt["artifact"], expected_sha256=receipt["artifact_sha256"],

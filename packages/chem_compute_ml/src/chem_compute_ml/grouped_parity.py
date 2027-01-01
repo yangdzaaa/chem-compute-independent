@@ -568,7 +568,8 @@ def check_mixed_update(
     if (
         not isinstance(plan, dict) or not isinstance(evidence, dict)
         or digest({k: v for k, v in plan.items() if k != "plan_sha256"}) != plan["plan_sha256"]
-        or digest({k: evidence[k] for k in keys}) != evidence["evidence_sha256"]
+        or digest({k: evidence[k] for k in (*keys, "deferred") if k in evidence}) != evidence["evidence_sha256"]
+        or not set(keys) <= evidence.keys()
         or plan["plan_sha256"] != evidence["plan_sha256"]
         or not plan["artifact_sha256"] == evidence["artifact_sha256"] == previous["artifact_sha256"]
         or not plan["pool_sha256"] == evidence["original_file_sha256"] == previous["table_audit"]["file_sha256"]
@@ -577,11 +578,16 @@ def check_mixed_update(
         raise ValueError("mixed_feedback_plan_or_evidence_mismatch")
     old = previous["request"]
     observations = evidence["observations"]
-    chosen = {row["sample_id"]: row for row in plan["selected"]}
+    selected = {row["sample_id"]: row for row in plan["selected"]}
+    deferred = evidence.get("deferred", {})
+    if (not isinstance(deferred, dict) or not deferred.keys() < selected.keys()
+            or any(status not in ("missing", "quarantined") for status in deferred.values())):
+        raise ValueError("mixed_feedback_invalid_deferred_samples")
+    chosen = {k: row for k, row in selected.items() if k not in deferred}
     if (
         not chosen or plan["status"] != "review_only" or not isinstance(observations, dict)
-        or chosen.keys() != observations.keys() or len(chosen) != len(plan["selected"])
-        or type(plan["budget"]) is not int or len(chosen) > plan["budget"]
+        or chosen.keys() != observations.keys() or len(selected) != len(plan["selected"])
+        or type(plan["budget"]) is not int or len(selected) > plan["budget"]
         or old["target"] != dict(name="energy", unit="eV", source="ASE_EMT")
         or digest(dict(new, rows=old["rows"], candidates=old["candidates"])) != previous["request_sha256"]
         or [r for r in new["rows"] if r["sample_id"] not in chosen] != old["rows"]
@@ -620,7 +626,8 @@ def _mixed_feedback_link(current: JsonDict, previous: JsonDict, saved: JsonDict)
         previous_artifact_sha256=previous["artifact_sha256"], current_artifact_sha256=current["artifact_sha256"],
         training_rows_before=previous["dataset_version"]["partitions"]["train"]["count"],
         training_rows_after=current["dataset_version"]["partitions"]["train"]["count"],
-        prior_plan_budget=plan["budget"], prior_plan_count=len(chosen),
+        prior_plan_budget=plan["budget"], prior_plan_count=len(plan["selected"]),
+        **({"deferred": saved["evidence"]["deferred"]} if "deferred" in saved["evidence"] else {}),
         **({"reused_sample_ids": reused} if reused else {}),
         scope="Retained model and feedback evidence only. Not a fresh test, issuer verification or authorization.",
     )

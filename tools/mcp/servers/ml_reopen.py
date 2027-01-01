@@ -470,7 +470,15 @@ def _training_snapshot(content: bytes, kind: str, expected: str) -> JsonDict:
     receipt = _receipt(_parse(content, kind))
     snapshot = _validated_training(receipt, expected)
     if snapshot["request"].get("compare_baselines") and snapshot["table_audit"]:
-        snapshot["budget_guidance"] = budget_guidance(receipt)
+        advice = budget_guidance(receipt)
+        prior = receipt.get("feedback_round")
+        if isinstance(prior, dict) and prior.get("current_artifact_sha256") == expected:
+            if prior.get("deferred"):
+                snapshot["deferred"] = prior["deferred"]
+            if (prior.get("observed_improvement") is False
+                    and advice["model_driven_expansion"] == "requires_independent_evidence"):
+                advice.update(model_driven_expansion="pause_no_fixed_test_improvement")
+        snapshot["budget_guidance"] = advice
     return snapshot
 
 
@@ -592,7 +600,13 @@ def reopen_regression(project: Path, request: JsonDict) -> tuple[JsonDict, JsonD
     version, labels = artifact["dataset_version"], artifact.get("label_provenance")
     if isinstance(request.get("candidates"), dict):
         pool = CandidateCsv.model_validate(request["candidates"])
+        deferred = receipt.get("deferred") if pool.from_training_table else None
+        if pool.follow_up and deferred:
+            exclusions = sorted(set(pool.follow_up.exclude_sample_ids).union(deferred))
+            pool = pool.model_copy(update={"follow_up": pool.follow_up.model_copy(update={"exclude_sample_ids": exclusions})})
         request, audit = expand_pool(request, batch, pool, partial(read_table, project), receipt, _structure_reader(project))
+        if deferred:
+            audit["deferred"] = deferred
         if pool.follow_up:
             audit["budget_guidance"] = receipt["budget_guidance"]
         extra["candidate_table"] = audit
