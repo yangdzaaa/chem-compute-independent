@@ -7,12 +7,18 @@ from chem_compute_core.runtime_support import JsonDict
 from chem_compute_ml.acquisition_continuation import AcquisitionBalance
 from chem_compute_ml.matrix_regression import digest
 from chem_compute_ml.mlp_relaxation_seed import SeedPreview, _ordered_poscar, _preview
-from chem_compute_ml.sparse_multiobjective import preview_completion
+from chem_compute_ml.sparse_multiobjective import (
+    SparseMultiobjective,
+    SparseObservation,
+    joined_completion_delta,
+    preview_completion,
+)
 from pydantic import BaseModel, ConfigDict, Field
 
 from servers.authorization import assert_no_reparse_path
+from servers.ml_adsorption_table import AdsorptionTable, adsorption_table
 from servers.ml_emt_feedback import ExpiredEmtReceipt, checked_emt_scores
-from servers.ml_reopen import SavedRegression, _checked_bytes, _parse
+from servers.ml_reopen import SavedRegression, _checked_bytes, _parse, _read_project_json
 
 
 class SparsePreview(BaseModel):
@@ -21,6 +27,7 @@ class SparsePreview(BaseModel):
     adsorbates: list[JsonDict] = Field(max_length=64)
     existing: dict[str, Literal["in_flight", "receipt"]]
     emt_screen: list[SavedRegression] | None = Field(default=None, max_length=128)
+    adsorption_return: SavedRegression | None = None
     current_budget: AcquisitionBalance | None = Field(
         default=None, description="Optional cumulative balance including newly completed or reserved work. "
         "Narrows the pinned slots without changing completion keys.",
@@ -199,6 +206,21 @@ def sparse_preview(project: Path, raw: JsonDict, previous: JsonDict | None) -> J
                 item.update(status=hold, prior_review=item["status"])
     if results:
         raise ValueError("unmatched_emt_screening_manifest")
+    if options.adsorption_return:
+        try:
+            feedback = _adsorption_return(project, options.adsorption_return, items, panel, previous)
+            if feedback["request"] is not None:
+                feedback["request"]["previous_panel"] = raw["previous_panel"]
+        except (ValueError, OSError, KeyError) as exc:
+            # An unrelated or unverified result cannot consume the slot. Retain
+            # the original candidates for inspection, never dispatch a retry.
+            feedback = dict(status="review_only", request=None, reason=str(exc)[:400])
+        reconciliation["completion_return"] = feedback
+        for item in items:
+            if "preview_call" in item or "screening_call" in item:
+                item.update(status="return_review", prior_review=item["status"])
+            item.pop("preview_call", None)
+            item.pop("screening_call", None)
     return dict(
         previous_receipt_sha256=previous["receipt_sha256"], completion=plan, items=items,
         declared_budget=panel.completion.budget.model_dump(), **reconciliation,
@@ -270,3 +292,59 @@ def _screen_poses(item: JsonDict, variants: list[JsonDict], results: dict[str, J
         status="preview", receipt_checked=True, selected_candidate_id=winner, preview_call=calls[winner],
         screening=dict(**checked, file_sha256=saved["file_sha256"], backend="ase_emt", version=version),
     )
+
+
+def _adsorption_return(
+    project: Path, source: SavedRegression, items: list[JsonDict], panel: SparseMultiobjective, previous: JsonDict,
+) -> JsonDict:
+    """Re-read the covered, bare and reference XML; do not trust a copied energy or completion key."""
+    table = _read_project_json(project, source)
+    spec = AdsorptionTable.model_validate(table)
+    if spec.reference_mode != "frozen_slab":
+        raise ValueError("selected_pose_requires_frozen_slab")
+    selected = {r["selected_candidate_id"]: r for r in items if r.get("receipt_checked") and "preview_call" in r}
+    subjects = {s.sample_id: s for s in panel.subjects}
+    layers = {layer.key: layer for layer in panel.layers}
+    expected = {}
+    for sid, pair in spec.samples.items():
+        key = pair.adsorbed.task_id
+        item = selected.get(key)
+        if not item or item["sample_id"] != sid:
+            raise ValueError("static_return_requires_selected_candidate")
+        pose, = (v for v in item["poses"] if v["status"] == "selected")
+        mapping = pose["atom_mapping"]["source_to_output"]
+        atoms = pose["candidate"]["structure"]["atom_identity"]
+        indices = [mapping[i] + 1 for i, atom in enumerate(atoms) if atom["role"] == "adsorbate"]
+        layer = layers[item["layer"]]
+        context = item["reaction_context"]
+        if (pair.clean.task_id != subjects[sid].task_id or pair.atoms_1based != indices
+                or pair.facet != context["facet"] or pair.site_label != context["site"]
+                or layer.target.name != "Eads-" + "".join(spec.species) or layer.target.unit != "eV/cell"
+                or layer.target.source != "vasp.final_energy.v1"
+                or layer.reference != "isolated:" + spec.isolated.source_sha256):
+            raise ValueError("static_return_surface_or_reference_mismatch")
+        expected[key] = item["preview_call"]["arguments"]["poscar_content"].encode()
+    report = adsorption_table(project, table, selected_poscars=expected)
+    links = []
+    for row in report["rows"]:
+        key = row["adsorbed_task"]
+        item = selected[key]
+        layer = layers[item["layer"]]
+        subject = subjects[row["sample_id"]]
+        args = item["preview_call"]["arguments"]
+        if (row["material_id"] != subject.material_id or row["parent_id"] != subject.parent_id
+                or row["rotation_group"] != subject.rotation_group or layer.settings_hash != row["settings_sha256"]
+                or report["conditions"]["method"]["kpoints"] != ["Gamma", args["kpoints"], [0, 0, 0]]):
+            raise ValueError("static_return_group_or_method_mismatch")
+        layer.observations.append(SparseObservation.model_validate(dict(
+            sample_id=subject.sample_id, reaction_context=item["reaction_context"], label=row["delta_e_ev"],
+            observation_sha256=digest(row), label_evidence=dict(
+                kind="dft", method=layer.target.source, unit=layer.target.unit,
+                artifact_sha256=report["export"]["sha256"], observation_id=key,
+            ),
+        )))
+        links.append(dict(candidate_id=key, completion_key=item["completion_key"],
+                          poscar_sha256=args["expected_structure_sha256"], observation=row))
+    delta = joined_completion_delta(panel.model_dump(exclude_none=True), previous)
+    return dict(**delta, sources=links, table_request_sha256=source.expected_file_sha256,
+                evidence_scope="File consistency and pose checked, not authenticated DFT execution. No charge or training.")

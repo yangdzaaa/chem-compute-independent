@@ -261,7 +261,9 @@ def _write_table(rows: list[JsonDict], train: list[JsonDict], features: list[Col
     return dict(format="csv", media_type="text/csv", content=content, sha256=sha256(content.encode()).hexdigest())
 
 
-def adsorption_table(project: Path, raw: JsonDict) -> JsonDict:
+def adsorption_table(
+    project: Path, raw: JsonDict, *, selected_poscars: dict[str, bytes] | None = None,
+) -> JsonDict:
     import numpy as np
     from chem_compute_vasp.electronic_adsorption import (
         cross_group_geometry_conflicts,
@@ -306,7 +308,8 @@ def adsorption_table(project: Path, raw: JsonDict) -> JsonDict:
             if sum(stamp[1][2] for stamp in stamps) > 512_000_000:
                 raise ValueError("static_xml_collection_too_large")
             try:
-                cache[ref] = _read_evidence(pin[0], relaxation=role.endswith("_relaxation"))
+                expected = selected_poscars[ref.task_id] if selected_poscars is not None and role == "adsorbed" else None
+                cache[ref] = _read_evidence(pin[0], relaxation=role.endswith("_relaxation"), expected_poscar=expected)
             except _RunIssue as exc:
                 raise ValueError(f"{role}:{ref.task_id}:{exc}") from exc
             except ImportError:

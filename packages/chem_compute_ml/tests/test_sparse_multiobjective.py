@@ -560,6 +560,17 @@ def test_sparse_static_preview_skips_claimed_work_and_matches_pinned_slab(panel,
     assert sorted(p["status"] for p in picked["poses"]) == ["alternative", "selected"]
     expected = next(v for v in (first, other) if v["candidate"]["candidate_id"] == picked["selected_candidate_id"])
     assert picked["preview_call"] == expected["preview_call"]
+    # A copied summary, even carrying a valid slot and candidate ID, is
+    # not a source request. It must not consume the slot or lose the seeds.
+    opts["adsorption_return"] = _save(tmp_path / "declared.json", dict(
+        sample_id="s0", candidate_id=picked["selected_candidate_id"], completion_key=first["completion_key"],
+        delta_e_ev=scores["ranking"][0]["score"],
+    ))
+    review = call(panel)["receipt"]
+    assert review["completion_return"]["status"] == "review_only"
+    assert review["completion_return"]["request"] is None
+    assert review["static_preview_count"] == 0 and review["items"][0]["poses"] == picked["poses"]
+    del opts["adsorption_return"]
     # Keep the pinned plan; the cumulative balance only narrows it. A
     # previously scored slot can close without discarding the geometry.
     opts["current_budget"] = dict(panel["completion"]["budget"], reserved=1)
