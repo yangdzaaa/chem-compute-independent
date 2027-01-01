@@ -100,7 +100,7 @@ def project_task_tools(executor: Any, *, facade: Any=None) -> Any:
                     "review_filter": {
                         "type": "object", "additionalProperties": False, "minProperties": 1,
                         "description": "Filter each results page. AND across fields, OR within values. Follow next_cursor even on empty pages. Total counts unfiltered records. "
-                                       "findings includes scheduler_failed, scheduler_timeout, scheduler_cancelled, reconcile and partial_collection. "
+                                       "findings includes scheduler_failed, scheduler_timeout, scheduler_cancelled, local_failed, local_timeout, reconcile and partial_collection. "
                                        "For partial collection check review.collection.expected_names against the original scope before retrying.",
                         "properties": {
                             **{k: {"type": "array", "minItems": 1, "maxItems": 100,

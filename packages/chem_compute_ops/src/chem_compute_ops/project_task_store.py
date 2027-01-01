@@ -766,6 +766,9 @@ def _task_review(record: JsonDict, bound: JsonDict | None, *, replay: bool = Fal
         flags.append("reconcile")
     if failed_stage := _scheduler_failure_stage(record):
         flags.append("scheduler_" + failed_stage)
+    local = _local_exit_observation(record)
+    if local.get("local_process_status") in {"failed", "timeout"}:
+        flags.append("local_" + local["local_process_status"])
     if expected := incomplete_collection_names(record):
         flags.append("partial_collection")
         # This is the known retry scope, not an instruction to fetch just
@@ -877,6 +880,20 @@ def _pending_cancellations(record: JsonDict) -> JsonDict:
                   and checked.get("run_id") != receipt["run_id"]}}
 
 
+def _local_exit_observation(record: JsonDict) -> JsonDict:
+    """Only a terminal observation of this local run can explain its exit."""
+    observed = record.get("last_observation")
+    if (
+        record.get("local_run_id") and record.get("local_terminal_confirmed") is True
+        and isinstance(observed, dict) and observed.get("local_terminal_confirmed") is True
+        and observed.get("local_run_id") == record["local_run_id"]
+        and observed.get("local_process_status") == record.get("local_process_status")
+        and observed.get("local_process_status") in {"failed", "timeout", "completed"}
+    ):
+        return observed
+    return {}
+
+
 def _scheduler_failure_stage(record: JsonDict) -> str | None:
     # Old records may carry the terminal stage only until the first collection.
     if not record.get("job_ids") or record.get("scheduler_terminal_confirmed") is not True:
@@ -930,8 +947,8 @@ def recorded_result_card(record: JsonDict, *, include_next_call: bool = False) -
     if record.get("local_run_id"):
         result.update({key: card[key] for key in ("local_run_id", "local_process_status", "local_terminal_confirmed")
                        if key in card})
-        if "exit_code" in observation:
-            result["exit_code"] = observation["exit_code"]
+        if "exit_code" in card:
+            result["exit_code"] = card["exit_code"]
     if record.get("action") == "assess" and not accepted:
         result["assessment_status"] = (
             record.get("status")
@@ -969,6 +986,12 @@ def _matches_retained_collection(record: JsonDict) -> bool:
 
 def collection_stage(record: JsonDict, stage: str, *, pending: bool) -> str:
     """Distinguish completed execution from complete collection for this attempt."""
+    if stage == "planned" and record.get("action") in {"collect", "analyze", "supplement"}:
+        # A rejected download or annotation cannot undo a confirmed solver
+        # failure. Apply this on read too, for already persisted task cards.
+        local = _local_exit_observation(record)
+        if local.get("local_process_status") in {"failed", "timeout"}:
+            return str(local["local_process_status"])
     if pending:
         # A narrower successful read does not complete the original transfer.
         if stage == "collected":
@@ -1085,6 +1108,14 @@ def _recovery_card(record: JsonDict, analysis: JsonDict | None) -> JsonDict:
     )
     monitor = _safe_background_monitor(record.get("background_monitor")) or {}
     recovery: JsonDict = {}
+    local = _local_exit_observation(record)
+    if "exit_code" in local:
+        recovery["exit_code"] = local["exit_code"]
+    if local.get("local_process_status") in {"failed", "timeout"}:
+        failure_codes = sorted(set(failure_codes).union(
+            code for code in _safe_authority_messages(local.get("blockers"))
+            if re.fullmatch(r"local_run_[a-z0-9_]+", code)
+        ))
     if failed_stage := _scheduler_failure_stage(record):
         recovery["scheduler_failure_stage"] = failed_stage
     if context.get("aimd_run_id") and next_action in {"prepare", "recover", "analyze"}:

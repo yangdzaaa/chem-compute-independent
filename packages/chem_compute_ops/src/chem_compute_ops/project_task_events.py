@@ -722,7 +722,7 @@ def _history_values(record: Any, previous: Any, arguments: dict[str, Any], resul
             "diagnostics": [{"source_id": source.get("source_id"), **(source.get("error") or {})}
                             for source in (result.get("scheduler") or {}).get("sources", [])
                             if source.get("error")]}
-        if not failed or damaged_collection or not previous.get("last_observation"):
+        if not failed or damaged_collection or not record.get("last_observation"):
             record["last_observation"] = observation
         else:
             record["last_observation_attempt"]["retained_previous"] = True
@@ -737,7 +737,7 @@ def _history_values(record: Any, previous: Any, arguments: dict[str, Any], resul
         from chem_compute_ops.task_record_storage import compact_operation_payload
 
         record["operation_results"] = {
-            **previous.get("operation_results", {}), action: deepcopy(compact_operation_payload({
+            **record.get("operation_results", {}), action: deepcopy(compact_operation_payload({
                 key: value for key, value in result.items()
                 if not key.startswith("_") and key not in {"task_card", "preparation_plan", "input_identity"}
             })),
@@ -843,14 +843,24 @@ def _save_task_event_locked(
     verified_requeue = action == "reconcile" and bool(result.get("scheduler_identity")) and bool(
         result.get("verified_requeue_submit_times")
     )
-    if verified_requeue:
+    local_changed = bool(
+        previous.get("local_run_id") and result.get("local_run_id")
+        and result["local_run_id"] != previous["local_run_id"]
+    )
+    if local_changed:
+        # An identical input bundle does not identify a process invocation.
+        for key in ("last_observation", "last_observation_attempt", "last_queried_at_ns",
+                    "local_terminal_confirmed", "local_process_status"):
+            if key not in result:
+                record.pop(key, None)
+    if verified_requeue or local_changed:
         # Historical revisions still carry these results. Downstream readers
         # of the current revision must recollect for the new run.
         operations = record.get("operation_results") or {}
         for name in ("collect", "analyze", "assess", "status_analysis"):
             operations.pop(name, None)
         record.pop("scheduler_resources", None)
-    same_attempt = same_calculation and not verified_requeue
+    same_attempt = same_calculation and not (verified_requeue or local_changed)
     if action in {"monitor", "collect"} and arguments.get("aimd_run_id") and result.get("output_identity") == {}:
         same_attempt = False
         operations = record.get("operation_results") or {}
