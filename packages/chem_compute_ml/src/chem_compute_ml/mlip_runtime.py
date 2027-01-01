@@ -508,7 +508,9 @@ def tools() -> list[ToolSpec]:
         if specification.name == "mlip_relax_short":
             specification.input_schema["properties"]["output"]["description"] = (
                 "Local: new unlabeled ExtXYZ by default. Choose .traj for ASE trajectory output "
-                "to retain FixScaled direct-axis constraints. Remote format is unchanged."
+                "to retain FixScaled direct-axis constraints. For a reviewed ABC arm C proposal, "
+                "pass mlip_frame={output_sha256, structure_sha256} to structure_convert_with_ase "
+                "instead of a frame index (.traj to VASP). Remote format is unchanged."
             )
             specification.input_schema["properties"]["expected_weight_sha256"] = {
                 "type": "string", "pattern": "^[0-9a-f]{64}$",

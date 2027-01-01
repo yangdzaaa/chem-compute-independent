@@ -2259,3 +2259,36 @@ def test_shared_endpoint_miss_and_reported_break_survive_compact_review(call):
         assert frame.get("endpoint_review_reasons") == {
             "0": ["site_mismatch"], "1": ["dissociation_reported"],
         }.get(frame["candidate_id"])
+
+
+def test_abc_endpoint_selector_requires_exact_order_pbc_and_direct_constraints():
+    from ase import Atoms
+    from ase.constraints import FixCartesian, FixScaled
+    from chem_compute_core.project_structure_conversion import select_mlip_frame
+    from chem_compute_ml.aligned_validation import plan_branches
+    from chem_compute_ml.local_worker import ordered_geometry
+
+    request = plan()["abc_plan"]
+    origin = request["origins"][0]
+    a = Atoms("CuH", positions=[[0, 0, 0], [0, 0, 1.5]],
+              cell=[[3, 0, 0], [1, 3, 0], [0, 0, 12]], pbc=True)
+    mask = [True, False, False]
+    a.set_constraint(FixScaled(0, mask=mask))
+    frame = dict(geometry=ordered_geometry(a), active_mask=[[False, True, True], [True]*3])
+    after = a.copy()
+    after.positions[1, 2] += .2
+    row = dict(frame, geometry=ordered_geometry(after), mask_basis="direct", initial_hash=digest(frame))
+    origin.update(initial=dict(frame, mask_basis="direct"), relaxed=[row], adsorption=dict(adsorbate_indices=[1]))
+    branch = plan_branches(request)["structures"][-1]
+    assert branch["status"] == "proposal"
+    pin = branch["structure_sha256"]
+    wrong_basis = after.copy()
+    wrong_basis.set_constraint(FixCartesian(0, mask=mask))
+    nonperiodic = after.copy()
+    nonperiodic.pbc[2] = False
+    others = [wrong_basis, a, after[::-1], nonperiodic]
+    assert select_mlip_frame([*others, after], pin) == len(others)
+    with pytest.raises(ValueError, match="mlip_frame_not_found"):
+        select_mlip_frame(others, pin)
+    with pytest.raises(ValueError, match="mlip_frame_ambiguous"):
+        select_mlip_frame([after, a, after], pin)

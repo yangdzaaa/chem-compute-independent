@@ -94,6 +94,13 @@ def structure_convert_with_ase(arguments: JsonDict, *, process_executor) -> Json
 
 
 def _convert(arguments: JsonDict, process_executor, receipt: Path) -> JsonDict:
+    selector = arguments.get("mlip_frame")
+    if "mlip_frame" in arguments and (
+        not isinstance(selector, dict) or set(selector) != {"output_sha256", "structure_sha256"}
+        or any(not isinstance(v, str) or not re.fullmatch("[a-f0-9]{64}", v) for v in selector.values())
+        or "frame" in arguments or "append_input_paths" in arguments
+    ):
+        raise ValueError("invalid_mlip_frame_selector")
     if arguments.get("append_input_paths") and "frame" in arguments:
         raise ValueError("trajectory_append_and_single_frame_are_mutually_exclusive")
     if "group_by_element" in arguments and (
@@ -106,6 +113,7 @@ def _convert(arguments: JsonDict, process_executor, receipt: Path) -> JsonDict:
     parser_root = str(Path(vasp_spec.origin).parent) if vasp_spec and vasp_spec.origin else None
     code = (
         ase_with_core()
+        + f"selector = {selector!r}\n"
         + f"vasp_parser_root = {parser_root!r}\n"
         + f"group_by_element = {arguments.get('group_by_element')!r}\n"
         + """
@@ -218,6 +226,8 @@ if append_paths:
         raise ValueError("trajectory_has_no_frames")
 else:
     fmt = checked_format(input_path)
+    if selector and (fmt!="traj" or output_type!="vasp"):
+        raise ValueError("mlip_frame_requires_traj_to_vasp")
     selected = int(frame) if frame else None
     if fmt == "cif" and output_type == "vasp":
         from chem_compute_core.project_cif_io import select_ordered_cif
@@ -253,9 +263,15 @@ else:
         with open_with_compression(input_path,"rb") as stream:
             before = os.fstat(stream.fileno())
             digest = file_digest(stream,"sha256").hexdigest()
+            if selector and digest != selector["output_sha256"]:
+                raise ValueError("mlip_trajectory_digest_mismatch")
             stream.seek(0)
             with Trajectory(stream) as trajectory:
                 count = len(trajectory)
+                if selector:
+                    from chem_compute_core.project_structure_conversion import select_mlip_frame
+                    selected = select_mlip_frame(trajectory, selector["structure_sha256"])
+                    report["mlip_frame"] = selector
                 index = selected_frame(count,selected,"multiple_structure_frames_require_explicit_frame_selection")
                 atoms = trajectory[index]
                 restore_trajectory_columns(atoms)
@@ -464,6 +480,8 @@ print(f"converted {len(atoms)} frames" if append_paths else f"converted {len(ato
             "cif_selected_structure_invalid", "cif_block_inventory_failed",
             "cif_source_changed", "structure_has_no_frames",
             "trajectory_changed_during_read",
+            "mlip_frame_requires_traj_to_vasp", "mlip_trajectory_digest_mismatch",
+            "mlip_frame_not_found", "mlip_frame_ambiguous",
             "element_grouping_requires_xyz_or_traj_to_vasp",
             "invalid_conformer_parent_mapping",
             "invalid_assembly_parent_mapping",

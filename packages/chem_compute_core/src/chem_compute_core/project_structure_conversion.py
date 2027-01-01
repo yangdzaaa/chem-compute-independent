@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import io
+import json
 from collections.abc import Mapping, Sequence
 from hashlib import sha256
 from typing import Any, cast
@@ -29,6 +30,31 @@ from chem_compute_core.project_structure_io import (
     is_site_charge_column,
     particle_properties,
 )
+
+
+def select_mlip_frame(trajectory: Any, structure_sha256: str) -> int:
+    """Match the ABC arm C ordered geometry and direct active-mask digest before POSCAR grouping."""
+    found = None
+    for index, atoms in enumerate(trajectory):
+        active = [[True] * 3 for _ in atoms]
+        constraints = constraints_from_ase(atoms, [str(i) for i in range(len(atoms))])
+        if any(c["basis"] != "fractional" and not all(c["mask"]) for c in constraints):
+            # ABC cannot represent partially fixed Cartesian axes by a direct mask.
+            continue
+        for constraint in constraints:
+            active[int(constraint["site_id"])] = [not fixed for fixed in constraint["mask"]]
+        geometry = dict(
+            species=atoms.get_chemical_symbols(), positions_angstrom=atoms.positions.tolist(),
+            cell_angstrom=atoms.cell.tolist(), pbc=atoms.pbc.tolist(),
+        )
+        frame = dict(geometry=geometry, active_mask=active)
+        if sha256(json.dumps(frame, sort_keys=True, allow_nan=False).encode()).hexdigest() == structure_sha256:
+            if found is not None:
+                raise ValueError("mlip_frame_ambiguous")
+            found = index
+    if found is None:
+        raise ValueError("mlip_frame_not_found")
+    return found
 
 
 def order_for_poscar(atoms: Any, *, group_by_element: bool = True) -> tuple[Any, dict[str, Any]]:

@@ -391,7 +391,19 @@ def geometry_tools(_handlers) -> list[ToolSpec]:
                     "output_path": {"type": "string"},
                     "input_format": {"type": "string"},
                     "output_format": {"type": "string"},
-                    "frame": _FRAME,
+                    "frame": {**_FRAME, "description": "Zero-based, negative from end. For multiple records supply frame or mlip_frame."},
+                    "mlip_frame": {
+                        **object_schema({
+                            "output_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+                            "structure_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+                        }, required=["output_sha256", "structure_sha256"]),
+                        "description": (
+                            "Instead of frame, match a unique ASE .traj endpoint for VASP. Pin "
+                            "mlip_relax_short.output_sha256 and the reviewed C proposal's structure_sha256 "
+                            "from mlip_compare_model_agreement.abc.structures. Geometry and direct-axis "
+                            "constraints only; no identity verdict, energies or electronic settings transferred."
+                        ),
+                    },
                     "group_by_element": {"type":"boolean", "description":"Only XYZ/ExtXYZ or ASE traj to VASP. Stable first-occurrence grouping. Confirm identical elements may share a potential before enabling."},
                     "timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 600},
                 },
