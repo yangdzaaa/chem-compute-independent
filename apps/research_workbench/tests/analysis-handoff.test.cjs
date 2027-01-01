@@ -378,3 +378,35 @@ test("only a unique digest match can name a recorded output; analysis files over
   assert.doesNotMatch(get("origin").textContent,/real.out/);
   assert.equal(context.requestBody().analysis_binding,undefined);
 });
+
+test("saved spectrum figures reopen as project documents, not as the current task", async () => {
+  const {get,context}=await open("task=new");
+  const links=[];
+  get("artifacts").append=link=>links.push(link);
+  context.document.createElement=tag=>({tag});
+  const path="results/IR #1 + reference.plot.json";
+  const save=async(plot,attached=false)=>{
+    context.fetch=async()=>({ok:true,json:async()=>attached
+      ? {status:"saved",path:"numbers.json",plot} : {status:"ok",result:{plot}}});
+    await context.execute({operation:"ir",plot_path:path});
+  };
+  await save({status:"blocked",path});
+  await save({status:"saved",path:"previous.json"});
+  assert.equal(links.length,0);
+  for (const attached of [false,true]) await save({status:"saved",path},attached);
+  assert.equal(links.length,2);
+  for (const link of links) {
+    const url=new URL(link.href,context.location);
+    assert.deepEqual(Object.fromEntries(url.searchParams),{project:"A",file:path});
+    assert.equal(link.rel,"noopener");
+  }
+  const document={schema_version:"chem.compute.scientific-plot.v1",kind:"spectrum",
+    datasets:[{source:{task_id:"original"}}],x_axis:{unit:"cm^-1"},y_axis:{unit:"relative"}};
+  context.fetch=async()=>({ok:true,json:async()=>({status:"ok",document,sha256:"saved-plot"})});
+  get("path").value=path;
+  await context.execute({operation:"load",path});
+  assert.match(get("status").textContent,/历史.*original.*cm\^-1.*relative/);
+  assert.equal(context.location.searchParams.has("task"),false);
+  get("operation").value="plot_export";
+  assert.equal(context.requestBody().document_binding.sha256,"saved-plot");
+});

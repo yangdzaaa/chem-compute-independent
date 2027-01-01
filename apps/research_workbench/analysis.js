@@ -21,6 +21,7 @@ const examples = {
 const drafts = new Map();
 const entry = new URLSearchParams(location.search);
 const fields = ["operation", "engine", "task", "source", "path", "output", "stem", "parameters", "options", "document"];
+const spectra = new Set(["ir","raman","uv_vis"]);
 const molecularViews = new Set(["scene","vibration","orbitals","tables","trajectory","ir","uv_vis","raman","export_data"]);
 const documentViews = new Set([...molecularViews,"plot_export","slice_export","render","animation","sequence"]);
 let analysisBinding = null, taskOutput = "", generation = 0;
@@ -92,7 +93,13 @@ function molecularReading(body, reply){
   const data = snapshot ? reply.document : reply.result;
   if (reply.status !== "ok" || !data) return "";
   const prefix = snapshot ? "历史文件，未复核来源 · " : "";
-  if (snapshot || ["ir","raman","uv_vis"].includes(body.operation)) {
+  if (snapshot && data.schema_version === "chem.compute.scientific-plot.v1" && data.kind === "spectrum" &&
+      Array.isArray(data.datasets) && data.datasets.length && data.x_axis?.unit && data.y_axis?.unit) {
+    const task = data.datasets.length === 1 && data.datasets[0]?.source?.task_id;
+    const label = task ? "记录任务 " + task : data.datasets.length + " 组数据";
+    return prefix + `光谱图 · ${label} · 横轴 ${data.x_axis.unit} · 纵轴 ${data.y_axis.unit}`;
+  }
+  if (snapshot || spectra.has(body.operation)) {
     if (data.status === "unavailable" && data.reason === "no_usable_spectral_data")
       return prefix + "无可用光谱数据，请核对原始输出与缺测项。";
     if (data.status === "available" && Array.isArray(data.sticks) && data.sticks.length &&
@@ -169,6 +176,8 @@ function changeProject(){
   updateReadLink();
   updateControls();
 }
+const local = path => typeof path === "string" && path && !/[\r\n]/.test(path) &&
+  !/^(?:[\\/]|[a-z]:)/i.test(path) && !path.split(/[\\/]/).includes("..");
 // Rebuild only the confirmed, read-only selector. Form edits, exports and
 // failed reads must never become actions when the tab is reopened.
 function updateReadLink(){
@@ -176,7 +185,6 @@ function updateReadLink(){
   url.search = "";
   const params = url.searchParams;
   if (active) params.set("project",active);
-  const local = path => path && !/^(?:[\\/]|[a-z]:)/i.test(path) && !path.split(/[\\/]/).includes("..");
   if (analysisBinding) {
     const {task_id,source_path,engine,segment_index} = analysisBinding;
     if (local(task_id) && !source_path) params.set("task",task_id);
@@ -412,16 +420,19 @@ async function execute(body,automaticLog=false){
       const link=document.createElement("a");link.href=url;link.textContent=artifact.path;link.download="";$("artifacts").append(link);
       if(/\.(png|gif)$/i.test(artifact.path)){const img=document.createElement("img");img.src=url;img.alt=artifact.path;$("artifacts").append(img);}
     }
-    if (result.status === "saved" && result.path && /\.json$/i.test(result.path) &&
-        ["field","combine","isosurface"].includes(body.operation)) {
+    const plot = result.plot || result.result?.plot;
+    const savedSpectrum = spectra.has(body.operation) && ["ok","saved"].includes(result.status) &&
+      plot?.status === "saved" && plot.path === body.plot_path;
+    const file = savedSpectrum ? plot.path : result.status === "saved" &&
+      ["field","combine","isosurface"].includes(body.operation) && result.path;
+    if (local(file) && /\.json$/i.test(file)) {
       const link = document.createElement("a");
-      link.href = "?" + new URLSearchParams({project, file:result.path});
+      link.href = "?" + new URLSearchParams({project, file});
       link.target = "_blank";
       link.rel = "noopener";
-      link.textContent = "打开已保存文件：" + result.path;
+      link.textContent = (savedSpectrum ? "打开光谱图文件（当前版本）：" : "打开已保存文件：") + file;
       $("artifacts").append(link);
     }
-    const plot = result.plot || result.result?.plot;
     const snapshot = body.operation === "load";
     const reading = plot?.status === "blocked" ? "" : molecularReading(body,result);
     const energies = snapshot ? result.document : body.operation === "fragment_energies" ? result.result : null;
@@ -442,7 +453,7 @@ async function execute(body,automaticLog=false){
       $("status").textContent = "操作未完成，请查看结果中的原因。";
     } else if (result.status === "partial" || result.result?.status === "partial") {
       $("status").textContent = "部分完成，请核对缺失项。";
-    } else if (result.status === "saved" && ["ir","raman","uv_vis","orbitals"].includes(body.operation)) {
+    } else if (result.status === "saved" && (spectra.has(body.operation) || body.operation === "orbitals")) {
       $("status").textContent = "已保存文件，请读取 JSON 核对可用数据。";
     } else {
       $("status").textContent = "已完成";
