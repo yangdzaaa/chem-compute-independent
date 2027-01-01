@@ -82,6 +82,16 @@ class ProjectAnalysisService:
                     return selected_followups(self, request, save)
                 version, reader = self.readers[engine]
                 return followup_inputs(request, self._source, version, reader, save)
+        if "spin_multiplicity" in params:
+            from chem_compute_core.project_structure_declarations import state_integer
+
+            # Validate both labels before projecting settings onto a candidate;
+            # only its canonical multiplicity reaches the engine writers.
+            params = params.copy()
+            spin = state_integer(params.pop("spin_multiplicity"), "multiplicity")
+            if "multiplicity" in params and state_integer(params["multiplicity"], "multiplicity") != spin:
+                raise ValueError("conflicting_spin_multiplicity")
+            params.setdefault("multiplicity", spin)
         raw,digest=self._source(request["source_path"])
         if params.get("expected_sha256", digest) != digest:
             raise ValueError("candidate_source_revision_mismatch")

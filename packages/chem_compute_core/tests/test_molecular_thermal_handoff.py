@@ -8542,3 +8542,53 @@ def test_single_point_frame_rechecks_mass_echo_on_cached_import(analysis, engine
         "optimization_source_revision_mismatch"
     ]
     assert not (root / blocked).exists()
+
+
+@pytest.mark.parametrize("source", ["gaussian", "orca"])
+def test_cross_engine_oh_candidate_respects_spin_multiplicity_alias(analysis, source):
+    root, call = analysis
+    stem = source + "-oh-alias"
+    log = root / (stem + ".out")
+    log.write_text(_outputs(source, "b" * 64)[0][2])
+    saved = call(
+        operation="import", engine=source, source_path=log.name, output_path=stem + ".json"
+    )
+    transfer = call(
+        operation="export_data",
+        path=saved["path"],
+        format="xyz",
+        output_path=stem + ".extxyz",
+        parameters=dict(
+            frame_index=0,
+            optimization_candidate=dict(
+                smiles="[OH]", rmsd_angstrom=0.001, source_role="single_point"
+            ),
+        ),
+    )
+    target = "orca" if source == "gaussian" else "gaussian"
+    plan = dict(transfer["candidate_preview_template"], engine=target, output_stem=stem)
+    params = plan["parameters"]
+    review = call(**plan)
+    assert params["multiplicity"] == 2 and params["charge"] == 0
+    params.update(review_only=False, selection=review["selection"])
+    if target == "orca":
+        params.update(keywords="UHF def2-SVP SP", nprocs=1, maxcore_mb=512)
+    else:
+        params.update(route="#p UHF/def2-SVP SP", nprocshared=1, memory="512MB")
+    params["spin_multiplicity"] = 4
+    refused = call(**plan)
+    assert refused.get("blockers") == ["conflicting_spin_multiplicity"], refused
+    for invalid in (True, 2.0, "2.1", 0):
+        params["spin_multiplicity"] = invalid
+        assert call(**plan)["blockers"] == ["invalid_multiplicity"]
+    assert not list(root.glob(stem + "-*.inp")) and not list(root.glob(stem + "-*.gjf"))
+    params["spin_multiplicity"] = "2"
+    (job,) = call(**plan)["candidates"]
+    state_line = "* xyz 0 2" if target == "orca" else "0 2"
+    assert state_line in (root / job["artifact"]["path"]).read_text().splitlines()
+    del params["multiplicity"]
+    params["spin_multiplicity"] = 4
+    assert call(**plan)["blockers"] == ["candidate_electronic_state_mismatch"]
+    params["spin_multiplicity"] = 2
+    (again,) = call(**plan)["candidates"]
+    assert again["artifact"]["sha256"] == job["artifact"]["sha256"]
