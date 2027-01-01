@@ -377,8 +377,17 @@ class DosStream(BandStream):
         self.atom_text = None
         self.partial = False
         self.suppress = False
+        self.calculations = 0
+        self.in_calculation = False
+        self.dos_calculation = None
 
     def start(self, tag, attrs):
+        if tag == "calculation":
+            self.calculations += 1
+            self.in_calculation = True
+        elif tag == "dos" and attrs.get("comment") != "kpoints_opt" and self.skip is None:
+            # Vasprun retains the last ordinary DOS, not necessarily the last ionic step.
+            self.dos_calculation = self.calculations if self.in_calculation else None
         if self.elements:
             if tag == "array" and attrs.get("name") == "atoms":
                 self.reading_atoms = True
@@ -416,6 +425,8 @@ class DosStream(BandStream):
             super().data(text)
 
     def end(self, tag):
+        if tag == "calculation":
+            self.in_calculation = False
         if self.reading_atoms and tag == "c" and self.atom_text is not None:
             self.atom_symbols.append("".join(self.atom_text).strip())
             self.atom_text = None
@@ -489,7 +500,12 @@ def read_site_dos(path, sample, selections):
             return super()._parse_atominfo(elem)
 
         def _parse(self, stream, **kwargs):
-            super()._parse(DosStream(stream, ions, elements), **kwargs)
+            filtered = DosStream(stream, ions, elements)
+            super()._parse(filtered, **kwargs)
+            self.dos_calculation = filtered.dos_calculation
+            self.dos_structure = None
+            if self.dos_calculation and len(self.ionic_steps) == filtered.calculations:
+                self.dos_structure = self.ionic_steps[self.dos_calculation - 1].get("structure")
 
     return SelectedDos(
         path,

@@ -67,3 +67,42 @@ def test_absolute_energies_set_resolution_without_extending_the_spectrum():
     assert moments(axis, density, [-.1, .1], reference_ev=4.2)[0] == pytest.approx(.2)
     assert moments(axis, density, [-.100000001, .1], reference_ev=4.2)[0] is None
     assert moments(axis, density, [.1, np.nextafter(.1, 1.)], reference_ev=4.2)[0] is None
+
+
+def test_site_evidence_tracks_ordinary_dos_calculation_not_finalpos(tmp_path, monkeypatch):
+    from copy import deepcopy
+    from xml.etree import ElementTree as ET
+
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "evidence"))
+    pos = b"Fe2\n1\n4 0 0\n0 4 0\n0 0 4\nFe\n2\nDirect\n0 0 0\n.5 .5 .5\n"
+    (tmp_path / "CONTCAR").write_bytes(pos)
+    samples = []
+    for name in ("shift", "swapped", "missing", "later"):
+        xml = ET.fromstring(spectrum(["Fe", "Fe"], [1, 2], 4))
+        calc = xml.find("calculation")
+        if name == "later":
+            tail = deepcopy(calc)
+            tail.remove(tail.find("dos"))
+            xml.insert(list(xml).index(calc) + 1, tail)
+            calc = tail
+        xyz = calc.find("structure/varray[@name='positions']")
+        if name == "missing":
+            calc.remove(calc.find("structure"))
+        elif name == "shift":
+            xyz[0].text = "1 0 0"
+        else:
+            xyz[0].text, xyz[1].text = xyz[1].text, xyz[0].text
+        sample = _source(tmp_path, name + ".xml", ET.tostring(xml))
+        sample["evidence"] = {"structure": {"path": "CONTCAR", "sha256": hashlib.sha256(pos).hexdigest()}}
+        samples.append(sample)
+
+    batch = dict(samples=samples, window_ev=[-1, 1], near_fermi_ev=.1, persistent_cache=True,
+                 selections=[dict(site="metal", orbital="s", atoms=[1])])
+    report = _call(tmp_path, dos_batch=batch)
+    checks = report["source_checks"]
+    assert checks["swapped.xml"]["structure"]["reason"] == "ordered_positions_mismatch"
+    assert checks["missing.xml"]["structure"]["reason"] == "dos_calculation_structure_unavailable"
+    assert checks["later.xml"]["status"] == checks["shift.xml"]["status"] == "matched"
+    assert all(s["dos_frame"]["calculation_1based"] == 1 for s in report["sources"])
+    assert [r["spin"] for r in report["rows"]] == ["up", "down", "sum"] * 4
+    assert _call(tmp_path, dos_batch=batch)["source_checks"] == checks

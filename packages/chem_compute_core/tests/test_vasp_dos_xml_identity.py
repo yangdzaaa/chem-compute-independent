@@ -334,7 +334,8 @@ def test_adsorption_manifest_separates_shared_oxygen_and_feeds_editable_plot(tmp
     exported = call("visualization_scientific_plot", operation="export", output_stem="oh", formats=["svg"], **args)
     assert exported["status"] == "exported", exported
     assert b"<svg" in (project / "oh.svg").read_bytes()
-    positions = model.findall(".//structure[@name='finalpos']/varray/v")
+    # Exercise the ionic frame that produced the PDOS, not the trailing finalpos.
+    positions = model.findall("./calculation/structure/varray[@name='positions']/v")
     positions[0].text, positions[1].text = positions[1].text, positions[0].text
     assert measure()["reason"] == "ordered_positions_mismatch"
 

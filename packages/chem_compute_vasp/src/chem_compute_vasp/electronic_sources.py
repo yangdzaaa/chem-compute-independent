@@ -36,14 +36,17 @@ def structure_check(raw, source, rows):
     structure = Poscar.from_str(text, read_velocities=False).structure
     if [s.specie.symbol for s in structure] != source["symbols"]:
         return {"status": "conflict", "reason": "element_order_mismatch"}
+    frame = source.get("dos_frame", source)
+    if "fractional" not in frame:
+        return {"status": "unknown", "reason": "dos_calculation_structure_unavailable"}
     tolerance = 1e-5
     if not np.allclose(
-        structure.lattice.matrix, source["lattice_angstrom"], atol=tolerance, rtol=0
+        structure.lattice.matrix, frame["lattice_angstrom"], atol=tolerance, rtol=0
     ):
         return {"status": "conflict", "reason": "lattice_mismatch"}
     distances = [
         float(structure.lattice.get_distance_and_image(a, b)[0])
-        for a, b in zip(source["fractional"], structure.frac_coords, strict=True)
+        for a, b in zip(frame["fractional"], structure.frac_coords, strict=True)
     ]
     if not all(map(math.isfinite, distances)):
         return {"status": "unknown", "reason": "invalid_positions"}

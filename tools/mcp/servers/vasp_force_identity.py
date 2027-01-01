@@ -70,6 +70,10 @@ def map_review_atoms(
         index for frame in frames
         for field in ("max_force_atom_1based", "active_max_force_atom_1based", "max_displacement_atom_1based")
         if (index := frame.get(field)) is not None
+    } | {
+        pair[field] for frame in frames
+        for pair in frame.get("adsorbate_nearest_other", {}).get("pairs", [])
+        for field in ("adsorbate_1based", "other_1based")
     })
     if not indices:
         return {"status": "no_selected_atoms"}

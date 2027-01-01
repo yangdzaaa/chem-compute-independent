@@ -537,6 +537,8 @@ ISIF 3–8 允许晶胞形状或体积变化，监控按末态晶胞核对冻结
 
 只有目录和吸附物行号时，用 `vasp_recovery_advice` 加 `adsorbate_indices_1based`，不必先猜接触对。按 `diagnosis.trajectory_health.segments[].frames` 查看每个完整力表；紧凑模式可用 `ionic_iterations` 查看 `step_review.frames`。把同一行的 `scf_converged`、`ionic_iteration`（紧凑模式另见 `force_table_line`）与 `adsorbate_nearest_other` 一起读：在输入原子顺序保持不变的前提下，`distance_ang` 是选定组到所有未选原子的三维周期最小像距离，`pairs` 列出最近对的两端行号及吸附原子的原始笛卡尔力（eV/Å）。以距离保留九位小数处理数值并列，最多展示八对，总数见 `pair_count`。未选组可能包含溶剂、共吸附物或对面周期镜像；最近对变化不能直接判定成键、迁移或脱附。检查过程中的换位、远离和回返，不把优化步当作动力学时间，电子未收敛步仅供诊断，截断力表不作末态。
 
+按优化末态查 PDOS 时核实 `terminal_geometry_review.status=matched`、力表步号与 `step_review.atom_mapping.status=initial_rows_matched`，按 `other_1based` 查元素。例如已确认 O17 最近行为 Au5 时，在 `sumo_band_dos_render` 的 `dos_batch` 中用 `selections=[{"site":"metal","mapped":true,"element":"Au","orbital":"d"}]`，该 XML 的样本填 `site_atoms={"metal":[5]}`、`source_sha256` 和 `evidence.structure`（CONTCAR 相对路径及已核对的 SHA-256）。查看 `sources[].dos_frame.calculation_1based` 和 `source_checks`：比对的是普通 DOS 所在 calculation 的有序坐标，不用 finalpos 或尾步替代。缺帧或位置冲突仍可读原始自旋通道，但不要把该行解释为已核实的目标位点。共线自旋用 `sum` 看合计，不把绘图镜像当负密度。
+
 已知锚点时可附上 `vasp_diagnose_convergence` 同格式的 `bonds` 和 `adsorbate_indices_1based`。下例的距离范围仅作示例，按体系替换。末帧跨界面原子对越界时读 `contact_review`，保留构型并复核其他锚点和位点。单对超限不足以判定脱附。
 
 ```json mcp=vasp_recovery_advice case=anchor_review
