@@ -323,6 +323,10 @@ def test_packing():
     plan = check(packmol=spec)["packing"]
     assert "inside box 1 1 1 19 19 29" in plan["input"]
     assert "SOL 220" in plan["molecules"]
+    assert "add_amber_ter" not in plan["input"]
+    spec["components"][1]["fixed"] = True
+    assert "add_amber_ter" in check(packmol=spec)["packing"]["input"]
+    spec["components"][1].pop("fixed")
     spec["components"].pop()
     assert check(packmol=spec)["status"] == "BLOCK"
 
@@ -519,6 +523,12 @@ def test_packmol_periodic_contacts_in_preflight(tmp_path, monkeypatch):
     assert guard["target_nm"] == 0.2
     assert guard["minimum_allowed_nm"] == pytest.approx(0.19 - 3**0.5 * 0.0011)
     assert guard["mobile_molecules"] == 2
+    spec["components"][0]["count"] = 3
+    top.write_text(ARGON_TOP.replace("ARG 2", "ARG 3"))
+    short = review(0.5)
+    assert short["status"] == "BLOCK"
+    assert "GRO has 2 atoms, expected 3" in short["solution_diagnostic"]
+    assert "add_amber_ter" in short["solution_diagnostic"]
 
 
 def test_packmol_water_ions_and_fixed_templates(tmp_path):
@@ -576,3 +586,46 @@ def test_packmol_water_ions_and_fixed_templates(tmp_path):
     assert data["packing_placement"]["periodic_contacts"]["mobile_molecules"] == 4
     with pytest.raises(ValueError, match="periodic intermolecular"):
         inspect(1.99)
+
+
+@pytest.mark.skipif(not shutil.which("packmol"), reason="Packmol unavailable")
+def test_fixed_bound_water_and_mobile_water_keep_atom_order(tmp_path):
+    pytest.importorskip("openmm")
+    md = pytest.importorskip("mdtraj")
+    from openmm.app import PDBFile
+
+    # A fixed zinc plus its water already ends in HOH A 1, the same labels
+    # Packmol assigns to the first bulk water. Do not renumber the complex.
+    water = [
+        "   O HOH A   1      10.000  10.000  10.000  1.00  0.00           O",
+        "  H1 HOH A   1      10.957  10.000  10.000  1.00  0.00           H",
+        "  H2 HOH A   1       9.760  10.927  10.000  1.00  0.00           H",
+    ]
+    zinc = "  ZN  ZN P  30      10.000  10.000   7.500  1.00  0.00          Zn"
+    for name, rows in [("BND", [zinc, *water]), ("SOL", water)]:
+        (tmp_path / f"{name}.pdb").write_text(
+            "".join(f"HETATM{i:5d} {row}\n" for i, row in enumerate(rows, 1)) + "END\n"
+        )
+    spec = dict(
+        box_nm=[3, 3, 3],
+        seed=17,
+        tolerance_angstrom=2.0,
+        components=[
+            dict(name="BND", fixed=True, count=1, charge_e=0),
+            dict(name="SOL", count=3, charge_e=0),
+        ],
+    )
+    deck = tmp_path / "packmol.inp"
+    deck.write_text(check(packmol=spec)["packing"]["input"])
+    with deck.open() as source:
+        subprocess.run(
+            ["packmol"], stdin=source, cwd=tmp_path, timeout=15, check=True, capture_output=True
+        )
+    packed = tmp_path / "packed.pdb"
+    top = PDBFile(str(packed)).topology
+    assert [atom.name for atom in top.atoms()] == ["ZN", *(["O", "H1", "H2"] * 4)]
+    assert [(r.name, r.id, r.chain.id) for r in top.residues()][:2] == [
+        ("ZN", "30", "P"),
+        ("HOH", "1", "A"),
+    ]
+    assert md.load(str(packed)).n_atoms == 13

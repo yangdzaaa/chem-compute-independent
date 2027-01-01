@@ -91,6 +91,12 @@ def packing(spec, coordinate):
         raise ValueError("provide packing components or salts")
     local = {}
     lines = [f"tolerance {tol:g}", f"seed {seed}", "filetype pdb", "output packed.pdb"]
+    # Fixed PDBs retain their original labels. If the next template also
+    # starts at chain A, residue 1, PDB readers can merge the two molecules
+    # and drop duplicate atom names. TER preserves multi-residue templates.
+    delimit = len(components) > 1 and any(row.get("fixed") for row in components)
+    if delimit:
+        lines.append("add_amber_ter")
     names = set()
     molecules = ["[ molecules ]"]
     charge = 0
@@ -177,6 +183,13 @@ def packing(spec, coordinate):
     return dict(
         input="\n".join(lines) + "\n",
         command="packmol < packmol.inp",
+        **(
+            dict(
+                pdb_boundaries="Requires Packmol add_amber_ter. Preserve TER between molecules; verify atom counts after conversion."
+            )
+            if delimit
+            else {}
+        ),
         molecules="\n".join(molecules) + "\n",
         nominal_mol_L=molarity,
         region_mol_L=local,
@@ -360,6 +373,13 @@ def _inspect_topology(
             f"cutoff_nm exceeds half minimum cell height {limit:g} nm or is nonpositive"
         )
     if [a.name for a in top.topology.atoms()] != gro.atomNames:
+        if recipe and len(gro.atomNames) < top.topology.getNumAtoms():
+            raise ValueError(
+                "coordinate and topology atom count or names differ: GRO has "
+                f"{len(gro.atomNames)} atoms, expected {top.topology.getNumAtoms()}. "
+                "Check packed.pdb and TOP molecule counts. If residue labels repeat at "
+                "template boundaries, regenerate with add_amber_ter and preserve TER during conversion."
+            )
         raise ValueError("coordinate and topology atom count or names differ")
     atoms = iter(top.topology.atoms())
     for name, count in top._molecules:
