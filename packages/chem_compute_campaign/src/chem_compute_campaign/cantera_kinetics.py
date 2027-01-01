@@ -10,6 +10,7 @@ from ase.formula import Formula
 from pydantic import Field, ValidationError, model_validator
 from scipy.constants import Avogadro, Boltzmann, elementary_charge
 
+from .cantera_project import ProjectMechanism, project_yaml
 from .kinetic_handoff import Input, Name
 from .kinetics_inference_forward import digest
 from .open_kinetics import (
@@ -31,12 +32,13 @@ _MECHANISMS = {
 
 
 class CanteraSurfaceInput(Input):
-    mechanism: Literal["ptcombust.yaml", "diamond.yaml"]
+    mechanism: Literal["ptcombust.yaml", "diamond.yaml"] | ProjectMechanism
     gas_phase: Name = "gas"
     surface_phase: Name
     temperature_k: Positive
     additional_temperatures_k: list[Positive] = Field(
-        default_factory=list, max_length=15,
+        # Match the open kinetic sweep summary page: one reference + 63 solves.
+        default_factory=list, max_length=63,
         description="Independent fixed-feed endpoints for selectivity_products relative to temperature_k.",
     )
     pressure_pa: Positive
@@ -57,9 +59,10 @@ class CanteraSurfaceInput(Input):
             temperatures = [self.temperature_k, *self.additional_temperatures_k]
             if len(set(temperatures)) != len(temperatures):
                 raise ValueError("cantera_comparison_temperatures_must_be_distinct")
-        expected = _MECHANISMS[self.mechanism]
-        if self.gas_phase != expected["gas"] or self.surface_phase != expected["surface"]:
-            raise ValueError("cantera_phase_not_allowed_for_declared_mechanism")
+        if isinstance(self.mechanism, str):
+            expected = _MECHANISMS[self.mechanism]
+            if self.gas_phase != expected["gas"] or self.surface_phase != expected["surface"]:
+                raise ValueError("cantera_phase_not_allowed_for_declared_mechanism")
         if self.sample_times_s and (
             self.sample_times_s != sorted(set(self.sample_times_s))
             or self.sample_times_s[-1] > self.time_s
@@ -197,7 +200,10 @@ def cantera_capabilities(*, module_found):
     ]
     native = runtime["native_operations"]
     if mechanisms and callable(getattr(interface, "advance_coverages_to_steady_state", None)):
-        native["cantera_surface"] = {"status": "available", "mechanisms": mechanisms}
+        native["cantera_surface"] = {
+            "status": "available", "mechanisms": mechanisms,
+            "project_mechanism": "self_contained_surface_yaml_requires_project_path_and_sha256",
+        }
     else:
         native["cantera_surface"]["reason"] = "bundled_mechanism_or_steady_api_missing"
     if all(
@@ -315,10 +321,14 @@ def _validate_products(products, available):
         raise ValueError("cantera_selectivity_product_must_be_gas_species")
 
 
-def cantera_surface_transient(data):
+def cantera_surface_transient(data, *, read_mechanism=None):
     config = CanteraSurfaceInput.model_validate(data)
     ct = _load_cantera()
-    baseline = _surface_endpoint(config, ct)
+    # Pin once for the entire isothermal comparison, including the reference.
+    project = None
+    if isinstance(config.mechanism, ProjectMechanism):
+        project = project_yaml(config, read_mechanism)
+    baseline = _surface_endpoint(config, ct, project)
     if not config.additional_temperatures_k:
         return baseline
 
@@ -327,7 +337,7 @@ def cantera_surface_transient(data):
     for temperature in config.additional_temperatures_k:
         # Start each isotherm from the supplied coverages, not the previous endpoint.
         try:
-            result = _surface_endpoint(config.model_copy(update={"temperature_k": temperature}), ct)
+            result = _surface_endpoint(config.model_copy(update={"temperature_k": temperature}), ct, project)
         except (ValueError, ArithmeticError) as exc:
             rows.append(dict(temperature_k=temperature, status="failed", reason=str(exc)))
             continue
@@ -380,16 +390,28 @@ def _temperature_row(result, baseline, products):
     )
 
 
-def _surface_endpoint(config, ct):
-    bundle = _bundled_data(ct)
-    source = bundle / config.mechanism
+def _surface_endpoint(config, ct, project):
     try:
-        surface = ct.Interface(str(source), config.surface_phase)
+        if project is None:
+            bundle = _bundled_data(ct)
+            mechanism = config.mechanism
+            surface = ct.Interface(str(bundle / mechanism), config.surface_phase)
+            provenance = {
+                name: sha256((bundle / name).read_bytes()).hexdigest()
+                for name in (mechanism, "gri30.yaml")
+            }
+            policy = "allowlisted_bundled_mechanism"
+            source = f"Cantera {ct.__version__} bundled mechanism {mechanism}"
+        else:
+            mechanism = config.mechanism.path
+            yaml, reaction_count = project
+            surface = ct.Interface(yaml=yaml, name=config.surface_phase)
+            if surface.n_reactions != reaction_count:
+                raise ValueError("cantera_project_reactions_not_fully_loaded")
+            provenance = {mechanism: config.mechanism.sha256}
+            policy = "sha256_bound_self_contained_project_yaml"
+            source = f"Cantera {ct.__version__} project mechanism {mechanism}"
         gas = surface.adjacent[config.gas_phase]
-        provenance = {
-            name: sha256((bundle / name).read_bytes()).hexdigest()
-            for name in (config.mechanism, "gri30.yaml")
-        }
     except (OSError, RuntimeError, ValueError) as exc:
         raise ValueError(f"cantera_mechanism_load_failed:{exc}") from exc
     # ThermoPhase bounds apply to all species within a phase. The interface
@@ -462,7 +484,7 @@ def _surface_endpoint(config, ct):
         "kind": "prediction",
         "engine": "Cantera",
         "cantera_version": ct.__version__,
-        "mechanism": config.mechanism,
+        "mechanism": mechanism,
         "gas_phase": config.gas_phase,
         "surface_phase": config.surface_phase,
         "temperature_k": config.temperature_k,
@@ -523,9 +545,9 @@ def _surface_endpoint(config, ct):
             "tolerance_s_inv": config.steady_tolerance_s_inv,
         },
         "provenance": {
-            "source": f"Cantera {ct.__version__} bundled mechanism {config.mechanism}",
+            "source": source,
             "execution": "native_local_surface_interface",
-            "configuration_policy": "allowlisted_bundled_mechanism",
+            "configuration_policy": policy,
             "mechanism_file_sha256": provenance,
             "scientific_qualification": "not_assessed",
         },

@@ -743,7 +743,7 @@ def test_molecular_consumer_checks_signed_modes_and_segment_identity(run):
 def test_bundled_surface_temperature_rates_match_independent_mcp_runs(run):
     pytest.importorskip("cantera")
     fields = run({"cantera_schema": "surface"})["properties"]
-    assert fields["additional_temperatures_k"]["maxItems"] == 15
+    assert fields["additional_temperatures_k"]["maxItems"] == 63
     payload = example("cantera-surface-native")
     cfg = payload["cantera_surface"]
     cfg.update(temperature_k=800, additional_temperatures_k=[900, 4000, 1000])

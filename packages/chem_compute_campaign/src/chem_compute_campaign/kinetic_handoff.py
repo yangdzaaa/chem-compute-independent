@@ -322,7 +322,7 @@ def eyring_pair(
     return forward, reverse
 
 
-def kinetic_transient(data):
+def kinetic_transient(data, *, read_mechanism=None):
     operations = {
         "cantera_surface",
         "cantera_mapped",
@@ -361,7 +361,7 @@ def kinetic_transient(data):
     if "cantera_surface" in data:
         from .cantera_kinetics import cantera_surface_transient
 
-        return cantera_surface_transient(data["cantera_surface"])
+        return cantera_surface_transient(data["cantera_surface"], read_mechanism=read_mechanism)
     if isinstance(data, dict) and data.get("model") == "closed" and "periodic_state" in data:
         from .kinetic_channel import closed_hops
 

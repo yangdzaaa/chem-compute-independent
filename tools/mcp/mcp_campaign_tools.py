@@ -953,9 +953,10 @@ def chem_compute_campaign_plan_followups(arguments: JsonDict) -> JsonDict:
                 followups.append(molecular_transient(task["handoff"]))
                 caveats.append("unimolecular_eyring_prediction_only")
             else:
+                from cantera_project_file import read_mechanism
                 from chem_compute_campaign.kinetic_handoff import kinetic_transient
 
-                prediction = kinetic_transient(task["handoff"])
+                prediction = kinetic_transient(task["handoff"], read_mechanism=read_mechanism)
                 followups.append(prediction)
                 if {"cantera_schema", "catmap_schema"}.intersection(task["handoff"]):
                     caveats.append("input_schema_only_no_calculation")
