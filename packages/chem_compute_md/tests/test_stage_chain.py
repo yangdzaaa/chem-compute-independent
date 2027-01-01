@@ -442,8 +442,8 @@ def test_directory_inspection_never_declares_unstarted_or_resubmits(tmp_path, mo
     for name in ("input.gro", "system.top"):
         (directory / name).write_text("input\n")
 
-    def inspect():
-        request = dict(parameters=dict(gromacs_directory=str(directory)))
+    def inspect(**options):
+        request = dict(parameters=dict(gromacs_directory=str(directory), **options))
         result = md_system_preflight(request)
         assert result["scheduler_state"] == "unknown"
         assert not result["execution_performed"] and not result["can_promote_to_success"]
@@ -475,6 +475,17 @@ def test_directory_inspection_never_declares_unstarted_or_resubmits(tmp_path, mo
     assert inputs["step_interval"] == 10 and inputs["expected_last_step"] == 100
     assert inputs["gromacs_binding"]["last_step"] == 100
     assert "input.gro" in done["interface_file_sha256"]
+    assert "extension_plan" not in done
+    for extra, count in ((9, 0), (10, 1), (21, 2)):
+        planned = inspect(extend_production_steps=extra)
+        assert planned["interface_inputs"] == inputs
+        preview = planned["extension_plan"]
+        assert preview["status"] == "schedule_only" and not preview["execution_supported"]
+        assert preview["new_frame_count"] == count
+        assert preview["first_new_frame_step"] == (110 if count else None)
+        assert preview["last_new_frame_step"] == (100 + count * 10 if count else None)
+    with pytest.raises(ValueError, match="positive integer"):
+        inspect(extend_production_steps=0)
     for name in ("input.gro", "r7_nvt.mdp", "r7_em.sha256"):
         path = directory / name
         original = path.read_bytes()
@@ -490,6 +501,27 @@ def test_directory_inspection_never_declares_unstarted_or_resubmits(tmp_path, mo
     checkpoint = directory / "r7_production.cpt"
     checkpoint.write_bytes(b"")
     assert inspect()["state"] == "launch_evidence_missing_checkpoint"
+    assert inspect(extend_production_steps=40)["extension_plan"]["status"] == "unavailable"
+
+
+def test_extension_starts_at_logged_target_not_last_scheduled_frame():
+    from chem_compute_md.gromacs_directory import _extension
+
+    replica = dict(
+        state="production_complete",
+        observed_step=303, observed_time_ps=1.606, target_time_ps=1.606,
+        expected_last_frame_step=300,
+        interface_inputs=dict(step_interval=10, step_clock=dict(dt_ps=0.002, origin_ps=1)),
+    )
+    plan = _extension(replica, 7)
+    assert plan["projected_target_step"] == plan["first_new_frame_step"] == 310
+    assert plan["first_new_frame_time_ps"] == pytest.approx(1.62)
+    assert plan["additional_time_ps"] == pytest.approx(0.014)
+    assert plan["new_frame_count"] == 1
+    assert _extension(replica, 6)["new_frame_count"] == 0
+    for state in ("production_checkpoint_before_target", "inconsistent_records"):
+        denied = _extension(dict(replica, state=state), 100)
+        assert denied["status"] == "unavailable" and "projected_target_step" not in denied
 
 
 def test_directory_msd_choices_come_from_checked_top_not_gro_names(tmp_path, monkeypatch):

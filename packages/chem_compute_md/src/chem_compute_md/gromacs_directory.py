@@ -216,12 +216,15 @@ def _replica(root, names, seed):
         if prod + ".restart.sha256" not in names:
             data["state"] = "checkpoint_unverified"
             return data
-        _verify(
+        restart = _verify(
             root,
             prod + ".restart.sha256",
             [prod + suffix for suffix in (".cpt", ".log", ".tpr", ".edr")],
         )
+        if restart[prod + ".tpr"] != verified[prod + ".tpr"]:
+            raise ValueError("production TPR changed during inspection")
         data["restart_receipt_verified"] = True
+        data["checkpoint_sha256"] = restart[prod + ".cpt"]
         if "observed_step" not in data:
             raise ValueError("no readable step/time in production log tail")
         step = data["observed_step"]
@@ -262,7 +265,64 @@ def _replica(root, names, seed):
     return data
 
 
-def inspect_directory(directory):
+def _extension(replica, extra):
+    """Project the original output grid beyond the logged endpoint, never beyond a pause."""
+    plan = dict(
+        additional_steps=extra,
+        status="unavailable",
+        execution_supported=False,
+        scope="resume=production only continues to the original TPR target. No extension "
+        "execution here. Check job history, original TPR and decoded CPT step/time first.",
+    )
+    if replica["state"] == "production_checkpoint_before_target":
+        return dict(plan, reason="Interrupted: verify checkpoint and finish original target first.")
+    if replica["state"] != "production_complete" or "interface_inputs" not in replica:
+        return dict(
+            plan,
+            reason="Check original CPT, TPR, completion and trajectory receipts; "
+            "an MDP or last frame cannot establish restart state.",
+        )
+    inputs = replica["interface_inputs"]
+    interval = inputs["step_interval"]
+    clock = inputs["step_clock"]
+    dt, origin = clock["dt_ps"], clock["origin_ps"]
+    end = replica["observed_step"]
+    target = end + extra
+    try:
+        duration = extra * dt
+        target_ps = origin + target * dt
+    except OverflowError:
+        return dict(plan, reason="Extension clock overflow")
+    if not math.isfinite(target_ps) or target_ps <= replica["target_time_ps"]:
+        return dict(plan, reason="Extension time not representable")
+    last = replica["expected_last_frame_step"]
+    count = (target - last) // interval
+    return dict(
+        plan,
+        status="schedule_only",
+        logged_end_step=end,
+        logged_end_time_ps=replica["observed_time_ps"],
+        additional_time_ps=duration,
+        projected_target_step=target,
+        projected_target_time_ps=target_ps,
+        previous_scheduled_frame_step=last,
+        previous_scheduled_frame_time_ps=origin + last * dt,
+        first_new_frame_step=last + interval if count else None,
+        last_new_frame_step=last + count * interval if count else None,
+        first_new_frame_time_ps=origin + (last + interval) * dt if count else None,
+        last_new_frame_time_ps=origin + (last + count * interval) * dt if count else None,
+        new_frame_count=count,
+        continuity="Assumes unchanged output grid. Validate actual steps and times. Count only "
+        "new steps beyond the logged endpoint; verify matching overlap coordinates and boxes "
+        "before deduplication. Treat the continuation as the same trajectory, not a replica.",
+    )
+
+
+def inspect_directory(directory, extend_production_steps=None):
+    if extend_production_steps is not None and (
+        type(extend_production_steps) is not int or extend_production_steps <= 0
+    ):
+        raise ValueError("extend_production_steps must be a positive integer")
     root = Path(directory).resolve(strict=True)
     if not root.is_dir() or not any(
         root.is_relative_to(Path(value).resolve())
@@ -280,11 +340,15 @@ def inspect_directory(directory):
     )
     if not seeds or len(seeds) > 64:
         raise ValueError("expected 1-64 GROMACS pipeline seeds with stage or production records")
+    replicas = [_replica(root, names, seed) for seed in seeds]
+    if extend_production_steps is not None:
+        for replica in replicas:
+            replica["extension_plan"] = _extension(replica, extend_production_steps)
     return dict(
         status="observed",
         execution_performed=False,
         scheduler_state="unknown",
-        replicas=[_replica(root, names, seed) for seed in seeds],
+        replicas=replicas,
         qualification_boundary=(
             "Local files only. Check scheduler and launch history; absent evidence never proves "
             "production was not started. Steps come from the log, not binary checkpoint decoding. "

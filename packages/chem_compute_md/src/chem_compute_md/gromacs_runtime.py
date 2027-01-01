@@ -274,7 +274,11 @@ def tools() -> list[ToolSpec]:
                     "parameters": {"type": "object", "properties": {
                         "gromacs_directory": {
                             "type": "string", "minLength": 1,
-                            "description": "Use alone. Inspect staged local pipeline files inside project/evidence root by seed. For completed runs, pass replicas[].interface_inputs to md_analysis_interface with analysis options, or check interface_diagnostic for missing original files. For supported GRO/TOP pairs, merge msd_options.sampling and one groups[].com or groups[].sites[].options into interface_inputs. No scheduler query, launch or inference of never started.",
+                            "description": "Use alone or with extend_production_steps. Inspect staged local pipeline files inside project/evidence root by seed. For completed runs, pass replicas[].interface_inputs to md_analysis_interface with analysis options, or check interface_diagnostic for missing original files. For supported GRO/TOP pairs, merge msd_options.sampling and one groups[].com or groups[].sites[].options into interface_inputs. No scheduler query, launch or inference of never started.",
+                        },
+                        "extend_production_steps": {
+                            "type": "integer", "minimum": 1,
+                            "description": "With gromacs_directory only: 只读规划延长生产段. Preview extra steps beyond verified completion and scheduled NEW frames, not resume or execution. No TPR edits or checkpoint decoding.",
                         },
                         "openmm_final_gro": {
                             "type": "object",
@@ -328,7 +332,7 @@ def tools() -> list[ToolSpec]:
                                       "items": {"type": "integer", "minimum": 1, "maximum": 2147483647}},
                             "resume": {
                                 "type": ["string", "object"],
-                                "description": "Interrupted dynamics stage or per-seed map. Use after_em, after_nvt or after_npt for a completed boundary with a handoff manifest and no next-stage outputs. confirmed_unstarted_production explicitly confirms a stopped job with a prepared production TPR and no prior production launch. Check scheduler history and original receipts first; missing CPT alone is not evidence. A completed seed requires its original trajectory checksum manifest including the final production GRO. After a collect_thermo export interruption only, map that seed to thermo with the same selection to verify pending sources and finish missing XVGs without mdrun. Use complete for already finished seeds.",
+                                "description": "Interrupted dynamics stage or per-seed map. production resumes the original TPR target only, never extends it. Use after_em, after_nvt or after_npt for a completed boundary with a handoff manifest and no next-stage outputs. confirmed_unstarted_production explicitly confirms a stopped job with a prepared production TPR and no prior production launch. Check scheduler history and original receipts first; missing CPT alone is not evidence. A completed seed requires its original trajectory checksum manifest including the final production GRO. After a collect_thermo export interruption only, map that seed to thermo with the same selection to verify pending sources and finish missing XVGs without mdrun. Use complete for already finished seeds.",
                             },
                             "fixed_box_omissions": {
                                 "type": "array", "minItems": 1, "maxItems": 2, "uniqueItems": True,
@@ -612,13 +616,17 @@ def md_system_preflight(arguments: JsonDict) -> JsonDict:
     blockers = ["md_system_readiness_refs_missing"] if missing else []
     details = {}
     parameters = arguments.get("parameters") or {}
-    if "gromacs_directory" in parameters:
+    if "gromacs_directory" in parameters or "extend_production_steps" in parameters:
         from .gromacs_directory import inspect_directory
 
-        if set(parameters) != {"gromacs_directory"} or set(arguments) - {"parameters", "task_id"}:
-            raise ValueError("use parameters.gromacs_directory alone")
+        if (
+            "gromacs_directory" not in parameters
+            or set(parameters) - {"gromacs_directory", "extend_production_steps"}
+            or set(arguments) - {"parameters", "task_id"}
+        ):
+            raise ValueError("use parameters.gromacs_directory alone or with extend_production_steps")
         return md_engine_boundary_payload(
-            inspect_directory(parameters["gromacs_directory"]),
+            inspect_directory(parameters["gromacs_directory"], parameters.get("extend_production_steps")),
             evidence_ceiling="local_gromacs_directory_observation_only",
         )
     verify_positions = parameters.get("verify_packmol_positions", False)

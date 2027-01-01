@@ -1469,6 +1469,10 @@ OpenMM 新版 `bias_window.openmm_source` 将有序轨迹摘要、温度、原�
 - `production_checkpoint_before_target` 重启文件与摘要一致、日志步数低于目标。先确认作业已停止、检查 CPT 内实际步时和日志原因，再决定段内续算。日志有 `Finished mdrun` 仍可能未到末步。
 - `production_complete` 日志末步与时间符合目标，有检查通过记录且核对了轨迹及末帧 GRO 摘要。`expected_last_frame_step` 仅指计划末帧，不是实际读取帧或 CPT 步数。其他状态查 `diagnostic`、阶段日志与缺失原件，不猜测继续方式。
 
+**延长已完成生产，还是恢复中断？** 在上述 `parameters` 中与 `gromacs_directory` 并列给正整数 `extend_production_steps`（追加步数，不是总步数或 ps）。看每个副本的 `extension_plan`：只在完成记录、输入和轨迹回执已核对时给 `schedule_only`。例如生产日志达到 303 步，每 10 步存帧，步长 0.002 ps，末帧计划在 300；追加 6 步不会新增计划帧，追加 7 步才覆盖 310。以日志末步为起点，不从末帧补算；另用轨迹分析核对实测步号、时间和盒。延长段不算独立副本，衔接时同一步同一时刻的重叠记录还需坐标和盒一致才去重，缺帧不插值。
+
+**此入口不执行延长。** `resume=production` 只用于原目标未达、作业已停止的段内恢复，原 TPR 不会自动加长；改 MDP 的 `nsteps` 再恢复与输入回执冲突。按 [GROMACS 续算说明](https://manual.gromacs.org/2025.2/user-guide/managing-simulations.html) 核对原 TPR 和实际解码的 CPT 状态、步时、原模型及外部依赖，在独立目录规划延长；本预览只核文件摘要和日志，不解码二进制状态，不生成启动命令。缺原件先找回核对，不用末帧 GRO 或 MDP 代替检查点。
+
 **从已完成的本地目录读回生产轨迹。** 先核对原计划的种子、`pipeline.interface_inputs` 时钟以及原输入 GRO 摘要与 `replicas[].interface_file_sha256` 是否一致。将该副本的 `interface_inputs` 整体传给 `md_analysis_interface`，保留其中的 `project_root`、相对路径、采样时钟和 `gromacs_binding`，仅另加所需分析参数（选区、弃帧、步幅、分块等）。核对返回的 `gromacs_binding.status` 和实际帧步、时刻。这里只绑定本地归档的坐标与时钟，不证明远端回收、元素质量或采样独立。若只有 `interface_diagnostic`，先恢复原件，例如 EM 输入清单第 4 项对应的起始 GRO 和带种子的 NVT MDP；不以生产末帧 GRO 代替原拓扑，也不因缺少分析输入重跑动力学。
 
 **只有旧目录，能看扩散吗？** 若完成副本提供 `msd_options`，先核对 `groups[].name`（TOP 分子类型）和重复数。将三个对象平铺合并为一次 `md_analysis_interface` 请求：该副本的 `interface_inputs`、`msd_options.sampling`、以及**二选一**的所选组 `com`（按键或约束拼回完整分子后计算质量加权质心）或 `sites[].options`（同一局部位置在各分子的原子，例如指定 O 位点）。位点名不是元素证据。两种曲线不可混成重复样本。选项限小型自包含 GRO 和处理后 TOP（各不超过 64 KiB）；复用 OpenMM 读入顺序、质量和连接，不解码 TPR。缺库、顺序或拓扑不支持时查 `msd_diagnostic`，保留原轨迹入口，不猜质量。
