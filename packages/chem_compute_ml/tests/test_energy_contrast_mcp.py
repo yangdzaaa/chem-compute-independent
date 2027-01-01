@@ -473,10 +473,10 @@ def test_paired_csv_keeps_ids_missing_and_common_holdout(
         row["label"] for row in contrast["rows"].values() if row["split"] == "train"
     ))
 
-    # Same samples and missing branch, reversed order, one new synthetic descriptor.
-    rows.pop()
-    rows.pop()
-    rows[-2]["NHO"] = ""
+    # Same prospective and measured subjects, reversed order, one new synthetic descriptor.
+    saved.write_text(json.dumps(fresh))
+    previous = dict(receipt_path=str(saved), expected_file_sha256=hashlib.sha256(saved.read_bytes()).hexdigest())
+    rows.reverse()
     for i, record in enumerate(rows):
         record.update(d=-i / 10, d_unit="eV")
     features.append(dict(name="d", unit="eV", source="fixture"))
@@ -485,18 +485,23 @@ def test_paired_csv_keeps_ids_missing_and_common_holdout(
     def compare() -> JsonDict:
         extended.write_text(json.dumps(invoke()))
         return ml(dict(
-            operation=query["operation"], review_only=True, compare_to=previous,
+            operation=query["operation"], review_only=True, compare_to=previous, contrast_completion_budget=budget,
             previous_panel=dict(receipt_path=str(extended), expected_file_sha256=hashlib.sha256(extended.read_bytes()).hexdigest()),
         ))
 
     reviewed = compare()
     assert not reviewed["training_executed"]
     comparison = reviewed["receipt"]["contrast_comparison"]
+    assert list(comparison["unlabelled"]) == ["Au"]
+    candidate = comparison["unlabelled"]["Au"]
+    assert candidate["baseline"]["prediction"] == estimate["prediction"]
+    assert candidate["cost"] == 2 and not candidate["affordable_alone"]
+    assert not reviewed["receipt"]["contrast_completion"]["selected"]
     for scope in ("oof", "test"):
         stats = comparison[scope]
-        assert stats["macro_mae_change"] == pytest.approx(stats["extended"]["macro_mae"] - paired[scope]["macro_mae"])
+        assert stats["macro_mae_change"] == pytest.approx(stats["extended"]["macro_mae"] - contrast[scope]["macro_mae"])
         for group in stats["groups"].values():
             for row in group["rows"]:
-                assert row["baseline"] == paired["rows"][row["sample_id"]]["prediction"]
-    rows[0]["NHO"] = ""
+                assert row["baseline"] == contrast["rows"][row["sample_id"]]["prediction"]
+    rows[2]["NHO"] = ""
     assert "contrast_comparison_unpaired" in compare()["message"]

@@ -140,6 +140,14 @@ ridge_prediction 和 ridge_direction（线性对照），training_mean_predictio
 `test` 只供固定方案事后复核，非新一批独立样本；不据此调参。旧回执若缺描述符与样本摘要，
 按原设置重放两张表，不可只取恰好相同的留出行。输入来源仍为声明，不自动核实 DOS 方法。
 
+**新金属两个面都没标签**：同一比较请求可加下述 `contrast_completion_budget`。
+`contrast_comparison.unlabelled` 只列两模型都能预测的双空训练池样本。
+按 sample_id、晶面和方向看 `direction_check`：opposite 是明确反向，one_unresolved 是一方未决，
+不能写成相反；agree 不证明正确。检查各支 training_element_status，即使数值在范围内也可能外推。
+为了覆盖，按 `contrast_completion.selected`；为了验证分歧，可另选一个有争议的面补两支。
+`affordable_alone` 按原剩余额度单独核算，不能与覆盖计划叠加；`in_coverage_plan` 标出重合项。
+不以留出误差选面，不自动排优先级或申请新额度。同金属多面仍是一组。
+
 **按材料追查错判**：将完整回执存入项目，只传 `operation="sparse_multiobjective_v1"`、`review_only=true`、
 `previous_panel={receipt_path,expected_file_sha256}` 和 `contrast_material_id="Ni"`（用表中的 material_id）。
 读 `contrast_trace` 的 csv_sha256、reference、left、right、degeneracy_ev 和 facet_review。

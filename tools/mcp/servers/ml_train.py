@@ -577,7 +577,9 @@ def tools() -> list[ToolSpec]:
                 "checks the original bytes. Request separately from budget review. "
                 "For nested contrast CSV panels use review_only with previous_panel (extended) and compare_to "
                 "(baseline pin). Append descriptors only; keep samples, folds, labels and estimator fixed. "
-                "Use contrast_comparison.oof for selection, test for audit only. "
+                "Use contrast_comparison.oof for selection, test for audit only. Under unlabelled compare "
+                "training-pool directions. With contrast_completion_budget check affordable_alone instead "
+                "of (not in addition to) coverage. Agreement is not validation. "
                 "For missing paired CSV branches add contrast_completion_budget={cost_unit:covered_states,"
                 "total,spent,reserved} to review_only. Read contrast_completion.selected, potential_new_pairs "
                 "and potential_completed_facets. Training blanks only; no promised accuracy gain. "
@@ -1200,7 +1202,7 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                         completion_budget = (AcquisitionBalance.model_validate(raw["contrast_completion_budget"])
                                              if "contrast_completion_budget" in raw else None)
                         baseline = previous_sparse_panel(project, raw["compare_to"]) if "compare_to" in raw else None
-                        if sum(x is not None for x in (material, balance, completion_budget, baseline)) > 1:
+                        if sum(x is not None for x in (material, balance, completion_budget or baseline)) > 1:
                             raise ValueError("contrast_trace_separate_from_budget_review")
                         content = None
                         if "source_table" in raw:

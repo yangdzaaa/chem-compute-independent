@@ -1186,7 +1186,7 @@ def _contrast_trace(panel: JsonDict, material: str, source: tuple[CsvReference, 
     )
 
 
-def _compare_contrasts(panel: JsonDict, base: JsonDict) -> JsonDict:
+def _compare_contrasts(panel: JsonDict, base: JsonDict, completion: JsonDict | None) -> JsonDict:
     """Paired ablation from stored predictions. Never choose features on the holdout."""
     before, after = base.get("table_audit", {}), panel.get("table_audit", {})
     if not all(a.get("contrast_cohort_sha256") and a.get("descriptor_sha256") for a in (before, after)):
@@ -1239,6 +1239,45 @@ def _compare_contrasts(panel: JsonDict, base: JsonDict) -> JsonDict:
             **{title: {k: result[name][k] for k in ("count", "macro_mae", "opposite", "unresolved") if k in result[name]}
                for title, result in (("baseline", a), ("extended", b))},
         )
+    # Never use the OOF/test outcomes above to pick a prospective measurement.
+    # Each alternative uses the same *original* balance, not a second budget.
+    alternatives = {}
+    for gap in after["missing_branches"]:
+        if gap["split"] != "train" or len(gap["missing_layers"]) != 2:
+            continue
+        sid = gap["sample_id"]
+        forecasts = [result.get("unlabelled_predictions", {}).get(sid, {}) for result in (a, b)]
+        if not all("prediction" in forecast for forecast in forecasts):
+            continue
+        item = dict(gap)
+        for title, forecast in zip(("baseline", "extended"), forecasts, strict=True):
+            if (forecast["split"] != "train" or forecast["material_id"] != gap["material_id"]
+                    or forecast["reaction_context"] != gap["reaction_context"]):
+                raise ValueError("contrast_comparison_candidate_mismatch:" + sid)
+            branches = forecast["branches"]
+            item[title] = dict(
+                prediction=forecast["prediction"], direction=forecast["predicted_direction"],
+                outside_features=sorted({f for branch in branches.values() for f in branch["outside_features"]}),
+                training_element_status={k: r["training_element_status"] for k, r in branches.items()},
+            )
+        signs = {r["predicted_direction"] for r in forecasts}
+        if "unresolved" in signs:
+            item["direction_check"] = "both_unresolved" if len(signs) == 1 else "one_unresolved"
+        else:
+            item["direction_check"] = "agree" if len(signs) == 1 else "opposite"
+        if completion is not None:
+            cost = len(gap["missing_layers"])
+            available = completion["remaining_before_plan"]
+            item.update(cost=cost, affordable_alone=cost <= available,
+                        in_coverage_plan=any(r["sample_id"] == sid for r in completion["selected"]))
+        alternatives[sid] = item
+    if alternatives:
+        comparison["unlabelled"] = alternatives
+        comparison["scope"] += (
+            " Unlabelled directions are hypotheses, not accuracy or kinetics. Disagreement can motivate a "
+            "targeted check; agreement is not validation. Affordable alone means instead of the coverage "
+            "plan, never additional spending. No ranking, reservation or new independent groups."
+        )
     return comparison
 
 
@@ -1263,11 +1302,12 @@ def review_sparse_panel(
     if not inventory:
         raise ValueError("empty_sparse_panel")
     plan = panel.get("completion")
+    completion = _contrast_completion(panel, completion_budget) if completion_budget else None
     return dict(
         source_receipt_sha256=panel["receipt_sha256"], label_inventory=inventory,
-        **({"contrast_comparison": _compare_contrasts(panel, compare_to)} if compare_to is not None else {}),
+        **({"contrast_comparison": _compare_contrasts(panel, compare_to, completion)} if compare_to is not None else {}),
         **({"contrast_review": _review_covered_states(panel, balance)} if balance else {}),
-        **({"contrast_completion": _contrast_completion(panel, completion_budget)} if completion_budget else {}),
+        **({"contrast_completion": completion} if completion else {}),
         **({"contrast_trace": _contrast_trace(panel, material, source)} if material is not None else {}),
         expansion=panel["expansion"], joint_test=panel["joint_test"], needs_labels=panel["needs_labels"],
         retained_plan=({k: plan[k] for k in (
