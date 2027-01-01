@@ -242,7 +242,7 @@ OpenMM 8.6 的 [DCDReporter](https://github.com/openmm/openmm/blob/master/wrappe
 
 若读取期间拓扑或轨迹身份变化，先稳定文件再重试。共用拓扑变化会使整个副本请求缺证，需重新核对原子映射，并用确认后的拓扑重建状态。
 
-**从力场读取静态电荷。** 已有中性全体系 XTC/TRR 时，传 `project_root`、以同序 GRO 作 `topology`，并将 `charge_profile` 中的 `charges_e` 和 `source_ref` **同时替换**为 `processed_top={"path":"processed.top","coordinate_sha256":"…","topology_sha256":"…","same_atom_order":true}`。用项目内不含 include 或条件指令的预处理 TOP；两处省略号换为 GRO 和 TOP 的真实摘要，例如同一种子 `trr_current.expected_sha256` 的 `coordinate` 与 `topology`。可继续给 `electrode_atoms`。支持 `full` 和 `density`，要求 OpenMM 可解析、无虚拟位点和炼金扰动。若 XDR 经筛选或重排，不要确认 `same_atom_order`。工具检查 GRO/TOP 原子和残基顺序，不能用无标签的轨迹证明身份。核对 `charge_profile.fixed_charge_source` 的来源与有序电荷摘要；这是指定力场的静态输入，不是动态原子电荷，不能搭配 `time_dependent`。
+**从力场读取静态电荷。** 已有中性全体系 XTC/TRR 时，传 `project_root`、以同序 GRO 作 `topology`，并将 `charge_profile` 中的 `charges_e` 和 `source_ref` **同时替换**为 `processed_top={"path":"processed.top","coordinate_sha256":"…","topology_sha256":"…","same_atom_order":true}`。用项目内不含 include 或条件指令的预处理 TOP；两处省略号换为 GRO 和 TOP 的真实摘要，必须对应本次实际传入的文件；`trr_current` 的末帧 GRO 摘要不能替代 `interface_inputs.topology` 的初始 GRO 摘要。可继续给 `electrode_atoms`。支持 `full` 和 `density`，要求 OpenMM 可解析、无炼金扰动。静态剖面可含虚拟位点，轨迹必须逐帧保存其真实位置，工具不重建；速度电流仍不接受虚拟位点。若 XDR 经筛选或重排，不要确认 `same_atom_order`。工具检查 GRO/TOP 原子和残基顺序，不能用无标签的轨迹证明身份。核对 `charge_profile.fixed_charge_source` 的来源与有序电荷摘要；这是指定力场的静态输入，不是动态原子电荷，不能搭配 `time_dependent`。
 
 **读取 LAMMPS 逐帧电荷。** 使用上方原生 LAMMPS `detail="full"`，声明 `native.engine` 为 `lammps_real`（dt 为 fs）或 `lammps_metal`（dt 为 ps）。若每帧皆有标准 `q` 列，例如 `dump frames all custom 10 trace.lammpstrj id type x y z q`，可给 `charge_profile={"lammps_q":true,"electrode_atoms":[0]}`；电极可省略，索引为按 ID 排序后的零基位置。两种单位制的 q 均以 e 计。逐帧核对 ID、元素、时步、重叠帧的电荷，以及可用的 `ITEM: UNITS` 和 `TIME`；无标签时以原生单位制和时钟声明为准。缺列不补零。先查全段后做去重、裁剪和抽帧；最多 500 万个原子位置，保留电荷不超过 100 万个原子帧。核对 `charge_profile.lammps_q_source` 的实际起始步、抽帧后步距和有序电荷摘要，以及 `time_dependent_charge` 的净电荷范围。不可混用静态电荷、外部逐帧电荷或将结果直接用作固定电荷电流。
 
@@ -1128,14 +1128,14 @@ OpenMM 本地双种子调用共用解析后的输入，每个种子独立构造�
 }
 ```
 
-`export_final_gro` 默认关闭，限单帧 GRO 配套 TOP；不要求猜测元素。核对 `final_gro.status=verified`，用 `structure_inputs` 覆盖原请求的坐标和拓扑，**更换输出目录并设 execute=false** 复核新起点。保留原 TOP 与各级 include、核对 `topology_sources`。原生产段仍用原 `interface_inputs` 分析，不替换其拓扑或时钟。若文件冲突或固定列溢出会报告 blocked，保留检查点，不截断数字。
+`export_final_gro` 默认关闭，限单帧 GRO 配套 TOP；不要求猜测元素。GRO 原子名整列须按序匹配 TOP 原名（如 OW/HW1/HW2）或 OpenMM 规范名。若有 `virtual_site_blocks`，相应速度列只是占位，不能当作实测速率；半步速度仅适用于正质量粒子。核对 `final_gro.status=verified`，用 `structure_inputs` 覆盖原请求的坐标和拓扑，**更换输出目录并设 execute=false** 复核新起点。保留原 TOP 与各级 include、核对 `topology_sources`。原生产段仍用原 `interface_inputs` 分析，不替换其拓扑或时钟。若文件冲突或固定列溢出会报告 blocked，保留检查点，不截断数字。
 按 [GROMACS GRO 约定](https://manual.gromacs.org/2022/reference-manual/file-formats.html#gro) 保存输入标识、末步晶胞及坐标（nm，分辨率 0.001）、检查点速度（nm/ps，分辨率 0.0001）。标题时间对应坐标；[LangevinMiddle](https://docs.openmm.org/latest/api-python/generated/openmm.openmm.LangevinMiddleIntegrator.html) 返回半步速度，不是整步速度。新 OpenMM 运行最小化后重新生成速度，从零计时。跨引擎使用前复核半步约定、约束、偏置、温压耦合及参数并重编 TPR；这不是连续重启或无损交接。只核查（max_segments=0）或选择部分种子推进时，两种导出均须关闭。
 
 已完成的同一运行可开启导出重调，无须重新积分。`max_segments` 默认每种子每次新算一段。`execution_performed` 表示本次启动了最小化或积分，`execution_completed` 表示所有种子已跑完，`files_written` 表示本次写入了检查点段或构型。只补导出时可见 `false / true / true`，再读同一结果则为 `false / true / false`。若 `complete=true` 且 `final_frame.status=blocked`，按诊断检查环境和同名文件，程序保留原文件。核实来源并解决冲突后复用原参数重试。若检查点本身损坏，先恢复原始段及对应记录。
 
 转为周期结构起点时，调用 `structure_convert_with_ase`，把已核验的 `final_frame.path` 传给 `input_path`，指定 `input_format="extxyz"`、`frame=0`、`output_format="vasp"`，用尚不存在的 POSCAR 绝对路径作为 `output_path`。回读并逐项对照元素顺序、晶胞和笛卡尔坐标。混合体系正式建模前还需核对元素分组、赝势顺序及原子映射，重新设置约束、电荷和自旋。
 
-- 在 `parameters.packmol.components` 中，固定电极使用 `fixed=true`、`count=1` 和已定位的 PDB。流动组分可指定 `z_nm=[lo,hi]`，按接触留边前的区域几何体积取整。对照区域浓度 `region_mol_L` 和整盒浓度 `nominal_mol_L`。Packmol 盒为正交盒。已有倾斜 GRO 可单独配合 TOP 和 `parameters.cutoff_nm` 核验最低盒高、约束和力场类型。查看 `atom_blocks` 的零基起点和不含终点的索引范围。
+- 在 `parameters.packmol.components` 中，固定电极使用 `fixed=true`、`count=1` 和已定位的 PDB。流动组分可指定 `z_nm=[lo,hi]`，按接触留边前的区域几何体积取整。对照区域浓度 `region_mol_L` 和整盒浓度 `nominal_mol_L`。Packmol 盒为正交盒。固定块或分层装箱时请保留 `conversion_argv` 的 `-noc`，避免 editconf 重新居中。已有倾斜 GRO 可单独配合 TOP 和 `parameters.cutoff_nm` 核验最低盒高、约束和力场类型。查看 `atom_blocks` 的零基起点和不含终点的索引范围。
 
 #### 比较已保存的生产时序报告
 
@@ -1180,7 +1180,7 @@ OpenMM 本地双种子调用共用解析后的输入，每个种子独立构造�
 
 对无偏 GRO/TOP 运行，保留原 `md_engine_openmm_run` 的输入、协议和种子，在请求中加入 `"msd_handoff":{"molecule_type":"SOL","block_frames":4,"msd_block_max_lag_frames":3,"fit_ps":[0.002,0.006]}`，名称必须是 TOP 中真实的 `[ moleculetype ]`，不是 GRO 残基名。这里假设每 0.002 ps 存帧，极短窗只用于检查交接。这里的 `fit_ps` 仅请求均值斜率和对数指数诊断，不直接给出扩散系数；省略即不拟合。每块的分子数乘帧数不超过 16384。仅支持正质量、由实际键或约束连通的完整分子。
 
-1. `execute=false` 检查 `msd_plan.molecule_blocks`：全局起始索引、重复数、分子内零基键和实际粒子质量（Da）。不要按元素名猜质量。
+1. `execute=false` 检查 `msd_plan.molecule_blocks`：全局起始索引、重复数、分子内零基键和实际粒子质量（Da）。四点水的 `virtual_sites_local` 为零基虚拟位点，保留其原始序号但不计入质心质量。不要按元素名猜质量。
 2. 只核验已有段时改为 `execute=true, max_segments=0`，禁用末帧导出且不传 `advance_seeds`。核验并读取检查点，不重新最小化、积分或追加段。新运行也可一开始就传 `msd_handoff`，全部副本齐备后才返回 `analysis_inputs`。
 3. 把 `analysis_inputs` 原样交给 `md_analysis_interface`，不要把分块模板逐副本展开。核对各副本 `openmm_binding.status`（核验轨迹和时钟，不认证手工改过的选组），检查 `msd_comparison` 的分子数、误差、滞后支持和有无扩散区间。此处使用全部生产帧，不认定已平衡；可按上文加只写新目录的 `profile_report`。
 
