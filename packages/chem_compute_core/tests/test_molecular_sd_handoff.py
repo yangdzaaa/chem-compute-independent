@@ -1177,3 +1177,41 @@ def test_noncanonical_aspirin_search_to_multiple_orca_inputs(modeling):
         assert hashlib.sha256(deck.read_bytes()).hexdigest() == row["artifact"]["sha256"]
     target.write_bytes(target.read_bytes() + b"\n")
     assert review(params)["blockers"] == ["candidate_source_revision_mismatch"]
+
+
+def test_ring_component_screening_preview_preserves_product_order(modeling):
+    root, invoke = modeling
+    initial, product, frames = (root / name for name in ("open.sdf", "ring.sdf", "ring3d.sdf"))
+    with Chem.SDWriter(str(initial)) as writer:
+        writer.write(Chem.MolFromSmiles("[O-]CCCCBr"))
+    result = invoke(
+        "structure", "structure_build_reaction_complex",
+        fragment_paths=[str(initial)], output_path=str(product),
+        assembly=dict(reaction_smarts="[O-:1][C:2][C:3][C:4][C:5][Br:6]>>[O+0:1]1[C:2][C:3][C:4][C:5]1.[Br-:6]"),
+    )
+    candidate, = result["candidates"]
+    assert candidate["canonical_smiles"] == "C1CCOC1.[Br-]"
+    result = invoke(
+        "structure", "structure_conformer_search", input_path=str(product), component_index=0,
+        num_conformers=8, write_converged_sdf=True, output_path=str(frames),
+    )
+    assert result["formal_charge"] == 0 and result["output_to_source"][:5] == [0, 1, 2, 3, 4]
+
+    def review(**settings):
+        return invoke(
+            "visualization", "visualization_molecular_analysis", project_root=str(root),
+            operation="conformer_inputs", engine="orca", source_path=frames.name,
+            output_stem="ring-opt", parameters=dict(multiplicity=1, rmsd_angstrom=0.05, **settings),
+        )
+
+    wrong = review(review_only=True, smiles=result["canonical_smiles"], charge=0)
+    assert wrong["blockers"] == ["candidate_declared_graph_mismatch"]
+    preview = result["candidate_preview_parameters"]
+    assert preview["smiles"] != result["canonical_smiles"]
+    assert preview["expected_sha256"] == result["output_receipt"]["sha256"]
+    checked = review(**preview)
+    selected = checked["selection"]
+    assert 1 < len(selected["frame_indices"]) < checked["frame_count"], selected
+    assert not list(root.glob("ring-opt*.inp"))
+    frames.write_bytes(frames.read_bytes() + b"\n")
+    assert review(**preview)["blockers"] == ["candidate_source_revision_mismatch"]

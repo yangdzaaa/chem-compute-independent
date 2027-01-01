@@ -904,7 +904,7 @@ def molecule_tools(_handlers) -> list[ToolSpec]:
                     "write_converged_sdf": {
                         "type": "boolean", "default": False,
                         "description": "Write all converged candidates to one .sdf in ascending force-field energy order. Retain original conformer IDs. Screening energies are not quantum Gibbs energies. "
-                        "For one molecule from SMILES, pass output_receipt.project_relative_path as source_path "
+                        "For a single molecule with a verified atom-order handoff, pass output_receipt.project_relative_path as source_path "
                         "and candidate_preview_parameters plus multiplicity and rmsd_angstrom to "
                         "visualization_molecular_analysis(operation=conformer_inputs).",
                     },

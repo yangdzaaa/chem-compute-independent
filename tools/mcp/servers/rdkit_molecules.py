@@ -174,6 +174,27 @@ def optimize_conformers(mol: Any, conf_ids: list[int]) -> tuple[str, list[dict[s
     return force_field, results
 
 
+def _ordered_preview_smiles(mol: Any) -> str | None:
+    """Offer a file-derived traversal only when AddHs reconstructs the exact SD rows."""
+    from rdkit import Chem
+
+    if any(atom.GetIsotope() for atom in mol.GetAtoms()):
+        return None
+    smiles = Chem.MolToSmiles(Chem.RemoveHs(mol), canonical=False, isomericSmiles=True)
+    graph = Chem.MolFromSmiles(smiles)
+    if graph is None or any(str(s.specified) == "Unspecified" for s in Chem.FindPotentialStereo(graph)):
+        return None
+    restored = Chem.AddHs(graph)
+    if [a.GetAtomMapNum() for a in mol.GetAtoms()] != [a.GetAtomMapNum() for a in restored.GetAtoms()]:
+        return None
+    # Comparing unlabelled SMILES would miss a permutation of like elements.
+    source = Chem.Mol(mol)
+    for copy in (source, restored):
+        for atom in copy.GetAtoms():
+            atom.SetAtomMapNum(atom.GetIdx() + 1)
+    return smiles if Chem.MolToSmiles(source) == Chem.MolToSmiles(restored) else None
+
+
 def prepare_molecule(action: str, args: dict[str, Any]) -> dict[str, Any]:
     from rdkit import Chem, rdBase
     from rdkit.Chem import AllChem
@@ -331,11 +352,12 @@ def prepare_molecule(action: str, args: dict[str, Any]) -> dict[str, Any]:
                 output_sha256=hashlib.sha256(data).hexdigest(), sd_frame_count=len(offsets),
                 energy_scope="converged_force_field_screening_not_gibbs",
             )
-            if not args.get("input_path") and len(Chem.GetMolFrags(mol)) == 1:
-                # The canonical SMILES may traverse atoms in a different order
-                # than the SD frames. Preserve the exact input for the reader.
+            preview = None
+            if len(Chem.GetMolFrags(mol)) == 1:
+                preview = args.get("smiles") or _ordered_preview_smiles(mol)
+            if preview:
                 identity["candidate_preview_parameters"] = {
-                    "smiles": args["smiles"], "charge": Chem.GetFormalCharge(mol),
+                    "smiles": preview, "charge": Chem.GetFormalCharge(mol),
                     "review_only": True, "expected_sha256": identity["output_sha256"],
                 }
     # Serialize completely before attempting an exclusive creation.
