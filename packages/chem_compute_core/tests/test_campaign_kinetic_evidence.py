@@ -102,6 +102,12 @@ def test_diamond_material_balance_and_precision_floor(run):
         assert set(rate["element_balance_error"]) == {"C", "H"}
         assert max(map(abs, rate["element_balance_error"].values())) < 1e-16
     assert observed["C(d)"] > 1e-8
+    flux = run(dict(cantera_reaction_flux=dict(prediction=out, species="CH4", element="C",
+                                               temperature_k=1200, time_s=cfg["time_s"])))
+    balance = flux["element_balance"]
+    assert balance["phases"]["diamond"]["kind"] == "bulk"
+    assert balance["phases"]["diamond"]["element_net"] == pytest.approx(observed["C(d)"])
+    assert abs(balance["residual"]) < 1e-16
     cfg["expected_site_density_mol_cm2"] *= 10
     run(payload, "site_density_mismatch")
     platinum = example("cantera-surface-native")
@@ -974,8 +980,26 @@ def test_cantera_reaction_flux_replays_nonreference_endpoint(run):
         assert single["reaction_equations"][i] == part["equation"]
         assert abs(part["net"]) == pytest.approx(single["rates"]["forward_rates_of_progress"][i])
     request["limit"] = 1
+    assert "element_balance" not in flux
+    request["element"] = "C"
     truncated = run(data)
     assert truncated["omitted_count"] == 1 and truncated["net"] == flux["net"]
+    ledger = truncated["element_balance"]
+    gas = ledger["phases"][single["gas_phase"]]
+    surface = ledger["phases"][single["surface_phase"]]
+    for name in ("CH4", "CO", "CO2"):
+        assert gas["species"][name]["element_net"] == pytest.approx(single["rates"]["gas_species_net_production"][name])
+    assert surface["element_net"] > 0
+    assert abs(ledger["residual"]) < 1e-15
+    request["element"] = "O"
+    oxygen = run(data)["element_balance"]["phases"][single["gas_phase"]]["species"]
+    assert oxygen["CO2"]["element_net"] == pytest.approx(2 * gas["species"]["CO2"]["species_net"])
+    assert "CH4" not in oxygen
+    request["element"] = "Xe"
+    missing = run(data)
+    assert missing["net"] == flux["net"] and missing["element_balance"]["status"] == "unavailable"
+    assert "C" in missing["element_balance"]["available_elements"]
+    del request["element"]
     request["species"] = "CO2"
     assert run(data)["net"] == pytest.approx(single["rates"]["gas_species_net_production"]["CO2"])
     request["time_s"] = 0.01

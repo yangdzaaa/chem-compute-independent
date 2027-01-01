@@ -2551,6 +2551,8 @@ Keep the parent prediction when handing off `temperature_comparison`: its `prove
 
 若问“同一产物瞬态净生成为什么变小”，对同一份回执、温度和物种分别查两个已存时刻，核对 `source.prediction_sha256`、`source.denominator_species`（原产物列表，不对本次通量归一化）及单位。比较 `production` 和 `consumption` 的变化。参考温度用 `source.history_index` 对应的已存正逆反应进度速率，不用后续稳态值；其他温度在已存终态复算。两者均用同版 Cantera 和同摘要机理核对覆盖度、温度、压力和固定进料下的瞬时速率，**不积分、不插值**。项目机理须显式重给原 `project_mechanism: {path, sha256}`。按原 `reaction_equations` 的零基 `reaction_index` 查式，不合并同式不同反应。正逆反应进度速率为 f、r，气体反应物和产物系数为 a、b，则生成为 bf+ar、消耗为 af+br，净值为生成减消耗，单位 kmol m⁻² s⁻¹。按生成加消耗降序列出至多 `limit` 项，总数值含省略项。查看 `recorded.raw_rate` 和 `gas_flux_status`；未分辨值不作方向判断。缺条件、版本或摘要不符时不要套用其他机理，回看原记录。分项不等于总收率或速率控制度。
 
+若问“CO 消耗是否都变成 CO₂”，在同一次 `cantera_reaction_flux` 加 `"element":"C"`（也可用机理中的其他元素符号）。`element_balance.phases` 按实际相名列出所有含该元素的物种，包括未列作产物的进料和体相；`species_net × atoms = element_net`。同一保存状态复算，负为消耗、正为生成，表面正值是积累**速率**而非库存。检查全相 `residual`，近零残差不证明单独碳源去向。固定气氛无出口流量，不能据此给收率；缺元素看 `available_elements`，不要用零代替。
+
 ### Cantera 前因子扰动 · 复用基线和正负对照估计瞬态灵敏度
 
 用同一入口的 `handoff={"cantera_schema":"rate_sensitivity"}` 查格式。把 `cantera_surface` 三次运行的 `required_followups[0]` 分别放入 `handoff.cantera_rate_sensitivity` 的 `baseline.prediction`、`minus.prediction`、`plus.prediction`。每份并列附原 `project_mechanism: {path, sha256}`，明确授权核对项目 YAML；不按文件名猜测扰动。另给 `species`、三份历史都有的 `time_s` 和 `target`（`net_consumption` 取净速率相反数，`net_production` 取净速率）。

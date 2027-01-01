@@ -31,6 +31,10 @@ class CanteraReactionFlux(Input):
     time_s: Amount = Field(
         description="Exact history time at reference temperature or recorded transient horizon at other temperatures."
     )
+    element: Name | None = Field(
+        default=None, description="Optional exact mechanism element (e.g. C) for all-phase instantaneous balance, "
+        "including surface accumulation; not outlet yield or atom provenance."
+    )
     limit: int = Field(default=8, ge=1, le=32, description="Largest gross contributions; totals include all reactions.")
     project_mechanism: ProjectMechanism | None = Field(
         default=None, description="For project YAML only, explicitly repeat the original project path and SHA256."
@@ -159,7 +163,7 @@ def _replay(request, source, coverage, read_mechanism):
         raise ValueError("cantera_mechanism_or_reaction_order_mismatch")
     if set(coverage) != set(surface.species_names):
         raise ValueError("cantera_incomplete_endpoint_coverage")
-    indices, _, _ = _surface_inventory(surface)
+    indices, compositions, _ = _surface_inventory(surface)
     k = indices[gas.name].start + gas.species_index(request.species)
     forward, reverse = surface.forward_rates_of_progress, surface.reverse_rates_of_progress
     if "history_index" in source:
@@ -188,5 +192,38 @@ def _replay(request, source, coverage, read_mechanism):
     parts.sort(key=lambda r: r["production"] + r["consumption"], reverse=True)
     totals = {key: math.fsum(row[key] for row in parts) for key in ("production", "consumption", "net")}
     allowance = math.ulp(max(totals["production"], totals["consumption"])) * 64 * surface.n_reactions
-    return dict(**totals, roundoff_allowance=allowance, contributions=parts[:request.limit],
-                omitted_count=max(0, len(parts) - request.limit))
+    result = dict(**totals, roundoff_allowance=allowance, contributions=parts[:request.limit],
+                  omitted_count=max(0, len(parts) - request.limit))
+    if request.element is not None:
+        result["element_balance"] = _element_balance(request.element, surface, gas, indices, compositions)
+    return result
+
+
+def _element_balance(element, surface, gas, indices, compositions):
+    """All species at the verified state, independent of the product list and reaction display limit."""
+    if element not in compositions:
+        return dict(status="unavailable", element=element, reason="element_not_in_mechanism",
+                    available_elements=sorted(compositions))
+    production = surface.net_production_rates
+    weights = compositions[element]
+    phases = {}
+    for phase in (surface, *surface.adjacent.values()):
+        kind = "surface" if phase.name == surface.name else "gas" if phase.name == gas.name else "bulk"
+        species = {}
+        for i, name in enumerate(phase.species_names, indices[phase.name].start):
+            count = float(weights[i])
+            if not count:
+                continue
+            rate = float(production[i])
+            if not math.isfinite(count * rate):
+                return dict(status="unavailable", element=element, reason="nonfinite_element_flux")
+            species[name] = dict(atoms=count, species_net=rate, element_net=count * rate)
+        phases[phase.name] = dict(kind=kind, species=species,
+                                  element_net=math.fsum(row["element_net"] for row in species.values()))
+    return dict(
+        status="evaluated", element=element, basis="instantaneous_interface_sources_at_replayed_state",
+        units="kmol_element_m^-2_s^-1", species_units="kmol_m^-2_s^-1", phases=phases,
+        residual=math.fsum(row["element_net"] for phase in phases.values() for row in phase["species"].values()),
+        interpretation="Positive surface net is accumulation rate, not inventory. Fixed gas: no outlet yield "
+                       "or attribution of product atoms to individual feeds.",
+    )
