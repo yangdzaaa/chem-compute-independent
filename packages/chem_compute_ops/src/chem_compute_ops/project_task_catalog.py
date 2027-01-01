@@ -57,6 +57,7 @@ def project_task_tools(executor: Any, *, facade: Any=None) -> Any:
             "chem_compute_project_tasks",
             "VASP 没收敛是否值得续算: recovery_children。"
             "计算中断后补哪些文件用 vasp_evidence 分查结构、力、能量和电子检查点。昨天收回的结果查 result_window。"
+            "集群已完成但本地结果不完整: 查 review.collection 分辨缺失和未核实, 不凭同名认定已收齐。"
             "按日期核对项目记录中导入的本地 VASP 目录: 用 vasp_adsorption_run 查缺件和吸附能对照参数。"
             "项目计算进度与待处理任务: 只读翻完各页, 区分补收、诊断和待核结果。"
             "排队是否重复提交: 按 target 分站核对作业号、目录和重排记录; 只读核对状态和等待原因, 不更改队列。"
@@ -85,6 +86,10 @@ def project_task_tools(executor: Any, *, facade: Any=None) -> Any:
                         "type": "array", "minItems": 1, "maxItems": 32, "uniqueItems": True,
                         "items": {"type": "string", "pattern": r"^[\w-]+(?:\.[\w-]+){0,7}$", "maxLength": 256},
                         "description": "Paths in each selected task, e.g. context.remote_workdir in full, review and optional next_call in results. "
+                                       "A completed job is not a complete local collection. For retained VASP files "
+                                       "request retained_vasp_collection.artifacts and output_identity in full. "
+                                       "Check relative_path entries via chem_compute_campaign_hash_manifest "
+                                       "with source_root=project_root. Compare each status and sha256. "
                                        "For local VASP imports, request vasp_adsorption_run in current results to recheck "
                                        "files for vasp_real_adsorption_qualify. Keep each run separate; confirm role, "
                                        "expected_atom_count and execution_evidence_ref independently. "
@@ -130,7 +135,8 @@ def project_task_tools(executor: Any, *, facade: Any=None) -> Any:
                         "description": "For view=results pass previously reviewed result_refs from result_window pages. "
                                        "result_comparison compares output and analysis within a task and allocation. "
                                        "For a different binding, matching_files_ref links the first baseline event with "
-                                       "identical recorded output names and hashes. This does not prove a shared run. "
+                                       "identical recorded output names and hashes. This proves neither a shared run "
+                                       "nor completeness or current local availability. "
                                        "Group repeated events by non-null output_key across pages. not_in_baseline "
                                        "means absent from these refs only, not necessarily newly run or complete. "
                                        "Check review.findings, review.collection and current tasks for missing outputs.",

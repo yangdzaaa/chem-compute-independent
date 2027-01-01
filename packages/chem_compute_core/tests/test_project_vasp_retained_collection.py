@@ -680,6 +680,45 @@ def test_collect_parse_rechecks_xml_before_reconnecting(retained_case, monkeypat
     assert attempts == [(name, 0) for name in data] + [("vasprun.xml", 0 if changed else 12)]
 
 
+def test_completed_job_rechecks_local_files_separately_from_receipts(retained_case, monkeypatch):
+    case = retained_case
+    case.tasks.save_task_event(case.arguments, action="status", result={
+        "status": "completed", "job_id": "123", "scheduler_terminal_confirmed": True,
+    })
+    tools = case.server.build_tools("compute")
+
+    def invoke(tool, /, **arguments):
+        response = case.server.invoke_mcp_tool("compute", tool, tools, arguments)
+        assert response["call_status"] == "ok", response.get("error")
+        return response["payload"]
+
+    assert invoke("chem_compute_project_collect", **case.arguments)["status"] == "collected"
+    _forbid_remote(case, monkeypatch)
+    question = "集群显示完成\uff0c为什么电脑里仍没完整结果\uff1f"
+    card = invoke("chem_compute_list_tools", query=question, detail="index")["tools"][0]
+    assert card["name"] == "chem_compute_project_tasks"
+    spec, = invoke("chem_compute_list_tools", server="compute", tool=card["name"], detail="input")["tools"]
+    verify = "chem_compute_campaign_hash_manifest"
+    assert verify in spec["inputSchema"]["properties"]["fields"]["description"]
+    query = dict(project_root=str(case.project), job_ids=["123"])
+    record, = invoke(card["name"], **query, view="full",
+                     fields=["retained_vasp_collection.artifacts", "output_identity"])["tasks"]
+    artifact, = record["retained_vasp_collection"]["artifacts"]
+    expected = record["output_identity"]["OUTCAR"]["sha256"]
+
+    def local():
+        item, = invoke(verify, source_root=query["project_root"], paths=[artifact["relative_path"]])["files"]
+        return item
+
+    assert local()["sha256"] == expected
+    case.file.rename(case.file.with_suffix(".saved"))
+    assert local()["status"] == "missing"
+    case.file.write_text("same name, different output")
+    assert local()["sha256"] != expected
+    row, = invoke(card["name"], **query, view="results")["tasks"]
+    assert row["stage"] == "collected" and not row["source_rechecked"]
+
+
 def test_job_lookup_reopens_unassessed_outcar_for_local_diagnosis(retained_case, monkeypatch):
     case = retained_case
     case.tasks.save_task_event(
