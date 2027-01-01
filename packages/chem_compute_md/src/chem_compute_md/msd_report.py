@@ -9,7 +9,7 @@ from chem_compute_core.scientific_plot import ScientificPlot
 from chem_compute_core.scientific_plot_render import render_plot
 
 from .bias_report import _style
-from .msd_comparison import Record
+from .msd_comparison import Record, _mean_fit
 
 
 def msd_files(conditions: list[Record]) -> list[tuple[str, bytes]]:
@@ -77,6 +77,12 @@ def msd_files(conditions: list[Record]) -> list[tuple[str, bytes]]:
             review = (motion.get("mean_fit") if aggregate else fit) or {}
             if "requested_fit_ps" not in review:
                 review = {}
+            # Native directional fits already have an exact measured window.
+            # Diagnose that support without changing the block fit or marking
+            # it as a user-requested refit. Regional curves may contain gaps.
+            log_review = review
+            if support and not review and "marker" not in motion:
+                log_review = _mean_fit(curve, motion["dimensions"], [support[0], support[-1]])
             errors = curve.get("sem_nm2" if aggregate else "block_sem_nm2")
             points = []
             origins = curve.get("origin_pairs")
@@ -118,10 +124,10 @@ def msd_files(conditions: list[Record]) -> list[tuple[str, bytes]]:
                         atom_count or None,
                         molecule_count or None,
                         review.get("reason", review.get("status")),
-                        review.get("log_log_exponent"),
-                        review.get("exponent_unavailable", review.get("reason")),
-                        t in review["positive_log_lag_ps"]
-                        if review.get("log_log_exponent") is not None
+                        log_review.get("log_log_exponent"),
+                        log_review.get("exponent_unavailable", log_review.get("reason")),
+                        t in log_review["positive_log_lag_ps"]
+                        if log_review.get("log_log_exponent") is not None
                         else None,
                         t in motion["shared_lag_ps"] if motion.get("shared_lags_only") else None,
                         motion["status"],

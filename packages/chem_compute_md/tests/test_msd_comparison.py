@@ -94,6 +94,8 @@ def test_directional_comparison_stdio(tmp_path):
                 rows = list(csv.DictReader(stream))
             assert len(rows) == 9 and rows[-1]["sem_kind"] == "replica"
             assert float(rows[-1]["msd_nm2"]) == pytest.approx(expected[-1])
+            assert float(rows[-1]["log_log_exponent"]) == diagnostics["log_log_exponent"]
+            assert all(row["log_log_point"] == "True" and not row["refit_status"] for row in rows)
             for path in tmp_path.glob("*.trr"):
                 path.unlink()
             (tmp_path / "top.gro").unlink()
@@ -118,6 +120,7 @@ def test_directional_comparison_stdio(tmp_path):
 def test_keep_nonpositive_slopes_and_native_support(tmp_path):
     from chem_compute_md.interface import analyze_segments
     from chem_compute_md.msd_comparison import compare_msd
+    from chem_compute_md.msd_report import msd_files
 
     args = _inputs(tmp_path)
     selection = args["msd_comparison"]
@@ -154,6 +157,15 @@ def test_keep_nonpositive_slopes_and_native_support(tmp_path):
     assert inspected["slope_nm2_ps"] == pytest.approx(result["slope_nm2_ps"])
     assert inspected["replicas"][1]["fit"]["exponent_unavailable"] == "negative_msd_slope"
     assert result["nonpositive_slope_seeds"] == [19]
+    condition = dict(
+        label="Walk", msd_comparison=result, profile_file="walk.json", profile_sha256="a" * 64
+    )
+    files = dict(msd_files([condition]))
+    rows = list(csv.DictReader(files["msd.csv"].decode().splitlines()))
+    negative = [row for row in rows if row["seed"] == "19"]
+    assert negative and all(row["log_log_unavailable"] == "negative_msd_slope" for row in negative)
+    assert all(not row["log_log_exponent"] and not row["log_log_point"] for row in negative)
+    assert float(rows[-1]["log_log_exponent"]) == inspected["mean_fit"]["log_log_exponent"]
     assert result["slope_nm2_ps"] == pytest.approx((0.0625 - 0.75 * 0.125**2 / 0.5) / 2)
     options["msd_directional"] = {"drift_atoms": [0]}
     _walk(tmp_path / "walk-b.trr", 0.25, spacing=0.5)
