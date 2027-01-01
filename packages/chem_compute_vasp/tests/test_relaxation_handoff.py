@@ -511,7 +511,7 @@ def test_static_parent_input_options_survive_directory_change_and_site_seed(tmp_
     output.write_text(output.read_text().replace(
         "NELM = 2", params + "number of ions NIONS = 2\nVRHFIN =Cu:\nVRHFIN =H:\nions per type = 1 1\n"
         "generate k-points for: 8 6 1\nk-points in reciprocal lattice and weights:\n"
-        "0.0625 0.08333333 0 1\nNELM = 2",
+        "0.0625 0.08333333 0 1\n\nNELM = 2",
     ))
     grid.write_text("MP\n0\nMonkhorst-Pack\n8 6 1\n0 0 0\n")
     # One partially fixed atom in addition to the fixed support.
