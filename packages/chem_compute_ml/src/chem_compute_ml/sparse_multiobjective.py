@@ -107,6 +107,17 @@ def expand_contrast_csv(
                      **table.model_dump(include={"settings_hash", "reference", "fidelity", "energy_kind"}))
         for c in columns
     }
+    # A file hash changes with row order or an appended descriptor. Bind every
+    # subject (including gaps), target and shared input independently of those changes.
+    ordered = sorted(rows, key=lambda r: r["sample_id"])
+    audit["contrast_cohort_sha256"] = digest([
+        table.model_dump(exclude={"csv_path", "expected_file_sha256"}), pair.left, pair.right, pair.degeneracy_ev,
+        [{k: v for k, v in r.items() if k != "values"} for r in ordered],
+    ])
+    audit["descriptor_sha256"] = {
+        feature.name: digest([feature.model_dump(), [r["values"][i] for r in ordered]])
+        for i, feature in enumerate(request.features)
+    }
     audit.update(missing_branches=_contrast_gaps(rows, list(layers)), label_kind=table.kind)
     materials: dict[str, str] = {}
     for row in rows:
@@ -1175,9 +1186,66 @@ def _contrast_trace(panel: JsonDict, material: str, source: tuple[CsvReference, 
     )
 
 
+def _compare_contrasts(panel: JsonDict, base: JsonDict) -> JsonDict:
+    """Paired ablation from stored predictions. Never choose features on the holdout."""
+    before, after = base.get("table_audit", {}), panel.get("table_audit", {})
+    if not all(a.get("contrast_cohort_sha256") and a.get("descriptor_sha256") for a in (before, after)):
+        raise ValueError("contrast_comparison_requires_audited_csv_panels")
+    if (before["contrast_cohort_sha256"] != after["contrast_cohort_sha256"]
+            or any(panel[k] != base[k] for k in ("groups", "folds", "test_subjects", "calibration_subjects"))):
+        raise ValueError("contrast_comparison_unpaired_subjects_labels_or_split")
+    old, new = before["descriptor_sha256"], after["descriptor_sha256"]
+    n = len(base["features"])
+    if (len(new) <= len(old) or panel["features"][:n] != base["features"]
+            or any(new.get(k) != v for k, v in old.items())):
+        raise ValueError("contrast_comparison_requires_unchanged_features_plus_appended_columns")
+    for key in before["column_keys"]:
+        layer, _ = saved_layer(base, key)
+        if any(layer.get(k) != panel["layers"][key].get(k) for k in ("estimator", "sklearn")):
+            raise ValueError("contrast_comparison_estimator_mismatch")
+    if base["seed"] != panel["seed"] or base["trees"] != panel["trees"]:
+        raise ValueError("contrast_comparison_estimator_mismatch")
+    a, b = base["energy_contrast"], panel["energy_contrast"]
+    if a["rows"].keys() != b["rows"].keys() or a["excluded"] != b["excluded"]:
+        raise ValueError("contrast_comparison_unpaired_predictions")
+    comparison: JsonDict = dict(
+        baseline_receipt_sha256=base["receipt_sha256"], added_features=panel["features"][n:],
+        left=a["left"], right=a["right"], unit=a["unit"], degeneracy_ev=a["degeneracy_ev"],
+        scope="Forest errors on paired rows. MAE change = extended minus baseline; negative is lower. "
+              "Use training OOF only for selection. Test is a shared audit, not new evidence or a selection rule.",
+    )
+    for name, split in (("oof", "train"), ("test", "test")):
+        groups: JsonDict = {}
+        for sid, row in a["rows"].items():
+            if row["split"] != split:
+                continue
+            other = b["rows"][sid]
+            if ("prediction" not in row or "prediction" not in other
+                    or any(row.get(k) != other.get(k) for k in ("group", "fold", "split", "label"))):
+                raise ValueError("contrast_comparison_unpaired_predictions:" + sid)
+            group = groups.setdefault(row["group"], dict(fold=row.get("fold"), rows=[]))
+            group["rows"].append(dict(
+                sample_id=sid, material_id=row["material_id"], facet=row["reaction_context"]["facet"],
+                observed=row["label"], observed_direction=row["observed_direction"],
+                baseline=row["prediction"], baseline_direction=row["predicted_direction"],
+                extended=other["prediction"], extended_direction=other["predicted_direction"],
+            ))
+        for group in groups.values():
+            for model in ("baseline", "extended"):
+                group[model + "_mae"] = fmean(abs(r[model] - r["observed"]) for r in group["rows"])
+            group["mae_change"] = group["extended_mae"] - group["baseline_mae"]
+        comparison[name] = dict(
+            groups=groups, macro_mae_change=fmean(g["mae_change"] for g in groups.values()) if groups else None,
+            **{title: {k: result[name][k] for k in ("count", "macro_mae", "opposite", "unresolved") if k in result[name]}
+               for title, result in (("baseline", a), ("extended", b))},
+        )
+    return comparison
+
+
 def review_sparse_panel(
     panel: JsonDict, balance: AcquisitionBalance | None = None, *, material: str | None = None,
     source: tuple[CsvReference, bytes] | None = None, completion_budget: AcquisitionBalance | None = None,
+    compare_to: JsonDict | None = None,
 ) -> JsonDict:
     """Review the retained split and budget, never generate a new fit or acquisition."""
     inventory = {}
@@ -1197,6 +1265,7 @@ def review_sparse_panel(
     plan = panel.get("completion")
     return dict(
         source_receipt_sha256=panel["receipt_sha256"], label_inventory=inventory,
+        **({"contrast_comparison": _compare_contrasts(panel, compare_to)} if compare_to is not None else {}),
         **({"contrast_review": _review_covered_states(panel, balance)} if balance else {}),
         **({"contrast_completion": _contrast_completion(panel, completion_budget)} if completion_budget else {}),
         **({"contrast_trace": _contrast_trace(panel, material, source)} if material is not None else {}),

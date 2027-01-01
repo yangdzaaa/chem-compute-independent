@@ -385,6 +385,8 @@ def test_paired_csv_keeps_ids_missing_and_common_holdout(
         for i, metal in enumerate(("Fe", "Fe", "Ni", "Ni", "Cu", "Cu", "Pt", "Pt", "Ag", "Ag"))
     ]
 
+    features = [dict(name="x", unit="1", source="fixture")]
+
     def invoke(**extra: object) -> JsonDict:
         with path.open("w", newline="") as f:
             writer = csv.DictWriter(f, list(rows[0]))
@@ -393,7 +395,7 @@ def test_paired_csv_keeps_ids_missing_and_common_holdout(
         return ml(dict(
             operation="sparse_multiobjective_v1", seed=1, trees=4,
             energy_contrast=dict(left="NOH", right="NHO", degeneracy_ev=.01),
-            features=[dict(name="x", unit="1", source="fixture")],
+            features=features,
             contrast_csv=dict(csv_path=str(path), expected_file_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
                               method="fixture", reference="shared", settings_hash="same", fidelity="fixture",
                               kind="electronic_structure", energy_kind="reaction_energy"),
@@ -470,3 +472,31 @@ def test_paired_csv_keeps_ids_missing_and_common_holdout(
     assert estimate["training_mean_prediction"] == pytest.approx(fmean(
         row["label"] for row in contrast["rows"].values() if row["split"] == "train"
     ))
+
+    # Same samples and missing branch, reversed order, one new synthetic descriptor.
+    rows.pop()
+    rows.pop()
+    rows[-2]["NHO"] = ""
+    for i, record in enumerate(rows):
+        record.update(d=-i / 10, d_unit="eV")
+    features.append(dict(name="d", unit="eV", source="fixture"))
+    extended = project / "extended.json"
+
+    def compare() -> JsonDict:
+        extended.write_text(json.dumps(invoke()))
+        return ml(dict(
+            operation=query["operation"], review_only=True, compare_to=previous,
+            previous_panel=dict(receipt_path=str(extended), expected_file_sha256=hashlib.sha256(extended.read_bytes()).hexdigest()),
+        ))
+
+    reviewed = compare()
+    assert not reviewed["training_executed"]
+    comparison = reviewed["receipt"]["contrast_comparison"]
+    for scope in ("oof", "test"):
+        stats = comparison[scope]
+        assert stats["macro_mae_change"] == pytest.approx(stats["extended"]["macro_mae"] - paired[scope]["macro_mae"])
+        for group in stats["groups"].values():
+            for row in group["rows"]:
+                assert row["baseline"] == paired["rows"][row["sample_id"]]["prediction"]
+    rows[0]["NHO"] = ""
+    assert "contrast_comparison_unpaired" in compare()["message"]

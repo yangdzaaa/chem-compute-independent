@@ -131,6 +131,15 @@ ridge_prediction 和 ridge_direction（线性对照），training_mean_predictio
 域外、两模型意见不一或近简并时优先实算核对。留出空行仅标 reserved_test 或 reserved_calibration，
 单支缺值仍按原缺项处理。两支未算时不产生实测差值、排名或验证得分，不把供参考的符号当成动力学选择性。
 
+**新增描述符是否有用**：固定同一配对 CSV 的样本、缺项、分组、标签、阈值、训练参数与原特征，
+另存一表（行序不限），只在 features 末尾追加新列。先确认新列推断时确实可得，不能从待预测结果反推。
+保存两次返回后用 `operation="sparse_multiobjective_v1"`、`review_only=true`，
+`previous_panel` 指向扩展版、`compare_to` 指向基准版（都用 receipt_path 和 expected_file_sha256）。
+只读 `contrast_comparison.oof` 做训练折选择；按 groups 核每个金属的森林预测、符号与 MAE。
+`macro_mae_change` 是扩展减基准，负值才表示组均误差下降。注意判反变成 unresolved 不是判对。
+`test` 只供固定方案事后复核，非新一批独立样本；不据此调参。旧回执若缺描述符与样本摘要，
+按原设置重放两张表，不可只取恰好相同的留出行。输入来源仍为声明，不自动核实 DOS 方法。
+
 **按材料追查错判**：将完整回执存入项目，只传 `operation="sparse_multiobjective_v1"`、`review_only=true`、
 `previous_panel={receipt_path,expected_file_sha256}` 和 `contrast_material_id="Ni"`（用表中的 material_id）。
 读 `contrast_trace` 的 csv_sha256、reference、left、right、degeneracy_ev 和 facet_review。
