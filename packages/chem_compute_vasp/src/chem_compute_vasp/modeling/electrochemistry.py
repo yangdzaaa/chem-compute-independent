@@ -49,6 +49,7 @@ from chem_compute_vasp.modeling.common import ModelingRequestBase
 def _fixed_charge_outcar(path: Path) -> dict[str, Any]:
     from chem_compute_core.log_stream import scan_text_log
 
+    from chem_compute_vasp.execution_settings import OutcarSettings
     from chem_compute_vasp.input_validation import last_finite_record_float
     from chem_compute_vasp.text_output import ElectronicCycleTracker, outcar_collector
 
@@ -56,6 +57,7 @@ def _fixed_charge_outcar(path: Path) -> dict[str, Any]:
     vacuum_marker = re.compile(r"vacuum level on the upper side and lower side of the slab\s*[:=]?", re.I)
     fermi = upper = lower = nelect = None
     settings: dict[str, Any] = {}
+    execution = OutcarSettings()
     titles: list[str] = []
     counts: list[int] = []
     consume_outcar, take_summary = outcar_collector(
@@ -65,6 +67,7 @@ def _fixed_charge_outcar(path: Path) -> dict[str, Any]:
     def consume(text: str) -> None:
         nonlocal nelect, fermi, upper, lower
         consume_outcar(text)
+        execution.consume(text)
         for line in text.splitlines():
             if re.match(r"\s*vasp\.\d", line):
                 settings.clear()
@@ -102,6 +105,15 @@ def _fixed_charge_outcar(path: Path) -> dict[str, Any]:
             or not summary["completed"] or summary["error_markers"] or summary["nelm_reached"]
             or not summary["electronic_cycles"]["all_cycles_converged"]):
         raise ValueError(f"charge_point_incomplete_or_unconverged:{path}")
+    # A shortened METAGGA display can only use the full same-run input echo.
+    echo = execution.echo.get("METAGGA", "").upper()
+    printed = execution.parameters.get("METAGGA", "").upper()
+    abbreviated = execution.short_metagga_field and echo.startswith(printed)
+    if ((echo and printed and echo != printed and not abbreviated)
+            or "METAGGA" in execution.prior_echo or "METAGGA" in execution.prior_parameters):
+        settings["METAGGA_conflict"] = {"incar_echo": echo, "parameters": printed}
+    elif echo or printed:
+        settings["METAGGA"] = echo or printed
     # Group by species, not POSCAR ordering: series members can have reordered blocks.
     composition = {}
     headers = {"VRHFIN": summary["initial_geometry"].get("species_blocks", [])}
@@ -317,8 +329,8 @@ def fixed_charge_work_function_series(
     if curve is not None and reference_options is not None:
         raise ValueError("one_fixed_charge_reference_required")
     options = curve if curve is not None else reference_options
-    basis = _charge_reference(reference_ev, options) if options else {}
-    effective_ev = basis.get("effective_reference_energy_ev", reference_ev)
+    issues: list[str] = []
+    unreadable = []
     rows = []
     windows = locpot_windows or {}
     series_context = None
@@ -333,9 +345,16 @@ def fixed_charge_work_function_series(
     for charge, path, locpot in sources:
         if not math.isfinite(charge):
             raise ValueError("finite_charge_required")
-        point = _fixed_charge_outcar(path)
+        try:
+            point = _fixed_charge_outcar(path)
+        except (OSError, ValueError) as exc:
+            issues.append(str(exc))
+            unreadable.append({"source_outcar": str(path), "charge_e": charge, "reason": str(exc)})
+            continue
         fermi, upper, lower = point["fermi"], point["upper"], point["lower"]
         context = point["settings"]
+        if "METAGGA_conflict" in context:
+            issues.append(f"charge_point_conflicting_metagga:{path}")
         if context.get("EFIELD", 0) and (
             context.get("LDIPOL") not in ("T", "TRUE", 1) or context.get("IDIPOL") != 3
             or vacuum_side == "mean"
@@ -344,7 +363,7 @@ def fixed_charge_work_function_series(
         if series_context is None:
             series_context = context
         elif context != series_context:
-            raise ValueError("charge_series_inconsistent_settings:" + str(path))
+            issues.append("charge_series_inconsistent_settings:" + str(path))
         vacuum_source = "OUTCAR"
         evidence = {}
         if locpot_component != "scalar" and locpot is None:
@@ -361,9 +380,9 @@ def fixed_charge_work_function_series(
             if reference_lattice is not None and not np.allclose(
                 reference_lattice, evidence["lattice_angstrom"], rtol=0, atol=1e-6,
             ):
-                raise ValueError("charge_series_locpot_lattice_mismatch")
+                issues.append("charge_series_locpot_lattice_mismatch")
             if reference_grid is not None and reference_grid != evidence["grid"]:
-                raise ValueError("charge_series_locpot_grid_mismatch")
+                issues.append("charge_series_locpot_grid_mismatch")
             reference_lattice = evidence["lattice_angstrom"]
             reference_grid = evidence["grid"]
             for name in ("distance_angstrom", "native_fraction", "planar_potential_ev"):
@@ -392,12 +411,12 @@ def fixed_charge_work_function_series(
         cell = point["frame"].get("cell_ang") or point["input_cell"] or evidence.get("lattice_angstrom")
         if cell is not None:
             if reference_cell is not None and not np.allclose(cell, reference_cell, rtol=0, atol=2e-5):
-                raise ValueError("charge_series_lattice_mismatch:" + str(path))
+                issues.append("charge_series_lattice_mismatch:" + str(path))
             if reference_cell is None:
                 reference_cell = cell
         for key, observed in point["composition"].items():
             if reference_composition.setdefault(key, observed) != observed:
-                raise ValueError(f"charge_series_composition_mismatch:{key}:{path}")
+                issues.append(f"charge_series_composition_mismatch:{key}:{path}")
         needed_sides = {"upper": (upper,), "lower": (lower,), "mean": (upper, lower)}[vacuum_side]
         if any(value is None or not math.isfinite(value) for value in (fermi, *needed_sides)):
             raise ValueError(f"outcar_fermi_and_vacuum_levels_required:{path}")
@@ -409,8 +428,39 @@ def fixed_charge_work_function_series(
             "upper_vacuum_ev": upper, "lower_vacuum_ev": lower,
             "vacuum_source": vacuum_source, "outcar_sha256": point["sha256"],
             **({"locpot_review": evidence} if evidence else {}),
-            "work_function_ev": work_function, "potential_v": work_function - effective_ev,
+            "work_function_ev": work_function, "observed_settings": context,
         })
+    try:
+        if issues:
+            raise ValueError(issues[0])
+        return _fit_fixed_charge_points(
+            rows, reference_ev=reference_ev, options=options, curve=curve,
+            target_potential_v=target_potential_v, vacuum_side=vacuum_side, windows=windows,
+        )
+    except (ValueError, KeyError) as exc:
+        # Work functions are independent of the electrode zero. Do not attach
+        # a shared potential axis or a target to incompatible point evidence.
+        return {
+            "status": "BLOCK", "blockers": ["fixed_charge_series_analysis_failed"],
+            "reason": str(exc), "issues": issues or [str(exc)],
+            "fit_available": False, "constant_potential_verified": False,
+            "vacuum_side": vacuum_side, "point_readbacks": rows, "unreadable_points": unreadable,
+            "next_action": "Check the electrode reference and each source's settings, cell, charge "
+                           "and composition. Do not compare these observations on a common potential axis.",
+        }
+
+
+def _fit_fixed_charge_points(
+    readbacks: list[dict[str, Any]], *, reference_ev: float, options: dict[str, Any] | None,
+    curve: dict[str, Any] | None, target_potential_v: float | None,
+    vacuum_side: str, windows: dict[str, list[float]],
+) -> dict[str, Any]:
+    import numpy as np
+
+    basis = _charge_reference(reference_ev, options) if options else {}
+    effective_ev = basis.get("effective_reference_energy_ev", reference_ev)
+    rows = [dict(row, potential_v=row["work_function_ev"] - effective_ev) for row in readbacks]
+    series_context = rows[0]["observed_settings"] if rows else None
     neutral = None
     if any(row["nelect"] is not None for row in rows):
         if any(row["nelect"] is None for row in rows):

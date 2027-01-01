@@ -395,3 +395,35 @@ def test_one_charge_series_can_be_read_on_she_or_rhe_without_rezeroing_twice(tmp
     del options["ph"]
     assert run(reference_energy_scale="SHE")["reason"] == "rhe_requires_ph_and_temperature"
     assert run(reference_energy_scale="SHE", electrode="custom")["status"] == "BLOCK"
+
+
+def test_fixed_charge_failed_comparison_retains_independent_readbacks(tmp_path, charge):
+    options = native_charge_points(tmp_path)
+    for item in options["points"]:
+        path = tmp_path / item["outcar"]
+        path.write_text(path.read_text().replace(" LVHAR", " METAGGA = SCAN\n LVHAR"))
+
+    def run(**extra):
+        return charge(tmp_path, "fixed_charge_series", **options, target_potential_v=.1, **extra)
+
+    same = run()
+    assert same["target"]["estimated_charge_e"] == pytest.approx(.1)
+    reference = run(electrode="RHE", reference_energy_scale="SHE", reference_ref="test", temperature_k=298)
+    assert reference["reason"] == "rhe_requires_ph_and_temperature"
+    middle = tmp_path / "OUTCAR.0"
+    original = middle.read_text()
+    middle.write_text(original.replace("SCAN", "R2SCAN"))
+    mixed = run()
+    assert "charge_series_inconsistent_settings" in mixed["reason"]
+    assert [r["observed_settings"]["METAGGA"] for r in mixed["point_readbacks"]] == ["SCAN", "R2SCAN", "SCAN"]
+    for report in (mixed, reference):
+        assert report["status"] == "BLOCK" and not report["fit_available"]
+        assert "target" not in report and "fit" not in report and not report["constant_potential_verified"]
+        assert [r["work_function_ev"] for r in report["point_readbacks"]] == pytest.approx([3.44, 4.44, 5.44])
+        assert all("potential_v" not in r for r in report["point_readbacks"])
+    assert mixed["point_readbacks"][1]["outcar_sha256"] == hashlib.sha256(middle.read_bytes()).hexdigest()
+    middle.write_text(original + " EFERMI_REF = -4.44\n")
+    controlled = run()
+    assert controlled["reason"] == "constant_potential_control_in_fixed_charge_series"
+    assert [r["charge_e"] for r in controlled["point_readbacks"]] == [-1, 1]
+    assert controlled["unreadable_points"][0]["source_outcar"] == str(middle)

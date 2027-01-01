@@ -1272,6 +1272,8 @@ For two-channel LOCPOT choose `component` explicitly (`spin_up` or `spin_down`),
 
 `reference_energy_scale` 是输入绝对零点的标尺，`electrode` 是目标和输出的标尺。二者不同才按同一溶液条件换算：U_RHE = U_SHE + kT ln(10) pH/e。核对 `potential_shift_v` 和 `effective_reference_energy_ev`；省略输入标尺时沿用已给电极的绝对零点，**不再加 pH 项**。若要同时复核多个目标，把 `target_potential_v` 换成 `target_potentials_v` 数组，并指定 `energy_convention="vacuum_minus_fermi"`、`reference_uncertainty_v` 和 `target_tolerance_v`。超出实测区间不外推。换标尺不等于改变溶液或重新计算界面响应，插值电荷也不等于恒电位计算结果。
 
+若标尺条件缺失或不同点的参数冲突导致拟合受阻，查 `point_readbacks` 中各点的 OUTCAR 路径与哈希、费米能、所选面功函数及 `observed_settings`，另查 `unreadable_points`。这些观测不共享已验证的电位轴。不同吸附构型各自建立序列，在相同电极零点、溶液条件与取面约定下分别定位目标电位。两条曲线的试算电荷之差不是吸附能差；不能把定电荷插值当作恒电位能量或自由能。
+
 ### Density cross-check and data sets
 
 For an asymmetric slab inspect each entry in `dataset.sources[].platforms` and vary the declared windows when several plateau candidates are plausible. Check `side_clearance_angstrom`, `span_ev` and `dipole_correction` against the actual c-oriented slab. A thin, overlapping or nonflat window excludes its side from work functions and projected-band alignment. Applied dipole corrections require `IDIPOL=3` for this orientation. Local site potentials have their own values relative to that run's Fermi level.
