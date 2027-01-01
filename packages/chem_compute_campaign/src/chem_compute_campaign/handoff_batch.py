@@ -315,6 +315,8 @@ def _with_energy_parents(
 
 
 def replay(task, invoke):
+    if "md_frozen_pair" in task and "batch_ref" in task:
+        raise ValueError("md_frozen_pair_requires_inline_batch")
     snapshot = None
     system = task.get("system_ref")
     if "system_ref" in task and (not isinstance(system, str) or not system.strip()):
@@ -834,6 +836,10 @@ def replay(task, invoke):
         delta["matching_row_count"] = len(delta["rows"])
         delta["rows_truncated"] = len(delta["rows"]) > summary_limit
         delta["rows"] = delta["rows"][:summary_limit]
+    if "md_frozen_pair" in task:
+        from .md_frozen_pair import compare_pair
+
+        delta["md_frozen_pair"] = compare_pair(task["md_frozen_pair"], by_id, results)
     untouched = len(snapshot.untouched) if snapshot else 0
     return dict(
         status="partial"
