@@ -210,6 +210,31 @@ def test_local_aimd_stdio_prepare_execute_and_import(tmp_path, engine, task):
         observed = _ok(await _engine(client, observe | {"attempt": 2}))
         assert observed["receipt_sha256"] == result["receipt_sha256"]
         assert _ok(await _engine(client, retry))["reused"]
+        if engine == "qe" and task == "optimization":
+            # With nstep=1 the trailing card is an unevaluated proposal.
+            first = log.partition("ATOMIC_POSITIONS")[0]
+            limit = "     The maximum number of steps has been reached.\n"
+            for name, output in (
+                ("limit", first + limit + updated + " JOB DONE.\n"),
+                ("open", first + limit + updated),
+                ("unexplained", first + updated + " JOB DONE.\n"),
+            ):
+                _stub(binaries, engine, version, "", code=f"print({output!r}); sys.exit(3)")
+                failed = (await _engine(client, run | {"run_id": name}))["result"]
+                assert failed["state"] == "failed" and failed["exit_code"] == 3
+                if name != "limit":
+                    assert "ingest_segment" not in failed
+                    continue
+                limited = (await _engine(client, observe | {"run_id": name}))["result"]
+                assert limited["inspection"]["log"]["optimization_termination"] == "step_limit"
+                assert limited["parsed_trajectory"]["last_native_step"] == 0
+                folder = Path(limited["attempt_path"])
+                _ok(await _call(client, folder, "ingest", execute=True, store_path="limit.db",
+                                segments=[limited["ingest_segment"]]))
+                start = _ok(await _call(client, folder, "frame", store_path="limit.db", step=0))
+                assert start["positions_angstrom"][1][0] == pytest.approx(1.587531625)
+                assert start["scf"] == "converged" and start["forces_ev_per_angstrom"]
+            _stub(binaries, engine, version, log, code=program)
         staged = project / ("basis" if engine == "cp2k" else "O.upf")
         staged.unlink()
         replay = _ok(await _engine(client, retry))

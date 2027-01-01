@@ -112,7 +112,7 @@ CP2K 恒温示例沿用下方 `local-aimd-prepare` 的 H₂，按本机版本填
 }
 ```
 
-运行回执将进程退出码、全日志检查和科学资格分别记录。用 `attempt_path` 作分析项目根，把 `inspect_request` 交给 `md_analysis_aimd`。核对输出摘要后，将 `ingest_segment` 放入 `ingest.segments`，以新项目内缓存执行导入。用 `frame` 查力、应力、单位和 SCF 证据。PWscf 重启片段必须带 `qe_xml_path`，因为 stdout 的开头坐标可能仍是旧输入。XML 的 `step` 与 stdout 的能量、力和拉伸为正的规范化应力相互核查。只对已完成力评估的帧做选帧与标注。优化看 `inspection.log.optimization_termination`，并核对末态收敛判据。CP2K BFGS 将优化步的 SCF 和应力与其原生能量行对齐。短 MD 可核验连续性和字段配对，平衡和采样充分性须单独判断。 [CP2K 2025.1 TRAJECTORY](https://manual.cp2k.org/cp2k-2025_1-branch/CP2K_INPUT/MOTION/PRINT/TRAJECTORY.html) · [QE Dynamics](https://github.com/QEF/q-e/blob/master/PW/src/dynamics_module.f90)
+运行回执将进程退出码、全日志检查和科学资格分别记录。用 `attempt_path` 作分析项目根，把 `inspect_request` 交给 `md_analysis_aimd`。核对输出摘要后，将 `ingest_segment` 放入 `ingest.segments`，以新项目内缓存执行导入。用 `frame` 查力、应力、单位和 SCF 证据。PWscf 重启片段必须带 `qe_xml_path`，因为 stdout 的开头坐标可能仍是旧输入。XML 的 `step` 与 stdout 的能量、力和拉伸为正的规范化应力相互核查。只对已完成力评估的帧做选帧与标注。优化看 `inspection.log.optimization_termination`，并核对末态收敛判据。QE 定胞 `relax` 达步数上限时可能同时输出 `JOB DONE.` 和退出码 3。若失败回执中有 `step_limit` 与 `ingest_segment`，仍可按上述方式导入，按 `parsed_trajectory.last_native_step` 查看已评估几何、SCF、能量和力。末尾坐标或 XML 的 output 可能已是下一试探构型，不得直接与上一帧能量、力配对。CP2K BFGS 将优化步的 SCF 和应力与其原生能量行对齐。短 MD 可核验连续性和字段配对，平衡和采样充分性须单独判断。 [CP2K 2025.1 TRAJECTORY](https://manual.cp2k.org/cp2k-2025_1-branch/CP2K_INPUT/MOTION/PRINT/TRAJECTORY.html) · [QE Dynamics](https://github.com/QEF/q-e/blob/master/PW/src/dynamics_module.f90)
 
 若 `status` 报告 `evidence_changed`，先对照 `output_artifacts` 的大小和摘要检查源文件及缺失记录。只有复核通过的回执可交给 `ingest` 和续算。启动记录与回执身份不一致时核对项目根、运行 ID 和尝试编号，保留原目录，不用相同标识覆盖。
 

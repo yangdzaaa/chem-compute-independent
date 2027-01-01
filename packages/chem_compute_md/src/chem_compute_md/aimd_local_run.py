@@ -1154,19 +1154,25 @@ def _execute(
                     diagnostic=f"PWscf MD XML could not be verified: {exc}",
                 ),
             )
+    # PWscf can close a complete relax log at nstep with exit 3.
+    # Preserve the failed attempt, but let verified evaluations reach frame replay.
+    qe_relax_exit = engine == "qe" and protocol.task == "optimization" and process["exit_code"] == 3
     if process["exit_code"] != 0 and not (process["exit_code"] == 255 and qe_status == 255):
-        return _publish(
-            path,
-            outcome | dict(status="failed", state="failed", failure=process.get("failure_class")),
-        )
+        outcome.update(status="failed", state="failed", failure=process.get("failure_class"))
+        if not qe_relax_exit:
+            return _publish(path, outcome)
     try:
         inspection, inspect_request, segment = _handoff(
             path, protocol, mapped, parent, qe_status=qe_status
         )
     except (OSError, ValueError, KeyError) as exc:
+        if qe_relax_exit:
+            return _publish(path, outcome | dict(diagnostic=str(exc)))
         return _publish(
             path, outcome | dict(status="partial", state="output_unverified", diagnostic=str(exc))
         )
+    if qe_relax_exit and (segment is None or inspection["log"]["optimization_termination"] != "step_limit"):
+        return _publish(path, outcome)
     result = outcome | dict(inspection=inspection, inspect_request=inspect_request)
     if qe_status is not None:
         result["native_exit_status"] = qe_status
@@ -1192,6 +1198,8 @@ def _execute(
     try:
         summary, output_artifacts, last_frame = _readback(path, segment, protocol, parent)
     except (OSError, ValueError, TrajectorySourceError) as exc:
+        if qe_relax_exit:
+            return _publish(path, result | dict(diagnostic=str(exc)))
         return _publish(
             path, result | dict(status="partial", state="output_unverified", diagnostic=str(exc))
         )
@@ -1215,6 +1223,12 @@ def _execute(
         method_ref=protocol.method_ref,
         trajectory_id=parent["trajectory_id"] if parent else task_scope,
     )
+    if qe_relax_exit:
+        return _publish(path, result | dict(
+            ingest_segment=segment, output_artifacts=output_artifacts, parsed_trajectory=summary,
+            diagnostic="PWscf relax reached the step limit. Inspect the last evaluated frame, not the "
+                       "trailing trial positions. These are not converged geometry results.",
+        ))
     return _publish(
         path,
         result
