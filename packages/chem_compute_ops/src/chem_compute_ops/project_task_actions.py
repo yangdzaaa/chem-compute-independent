@@ -374,7 +374,10 @@ class _ProjectTaskActions:
                 + failure,
                 f'test "$cluster" = {quote_linux(cluster)} {failure}',
             ])
-        if sluid := identity.get("sluid"):
+        # squeue reports the run's OriginalSLUID. sacct SLUID additionally
+        # changes when the run is resized; it is not the live action guard.
+        binding = record.get("scheduler_identity") or record.get("historical_job") or {}
+        if sluid := (binding.get("original_sluid") if identity else None) or identity.get("sluid"):
             checks.extend([
                 'sluid=$(squeue --local --noheader --array --jobs="$job" --Format=SLUID:64 | '
                 """awk 'NF {print $1}') """ + failure,
@@ -413,19 +416,19 @@ class _ProjectTaskActions:
         return True
 
     @staticmethod
-    def verified_requeue(record: dict[str, Any], job: str, metadata: dict[str, str]) -> bool:
+    def verified_requeue(record: dict[str, Any], job: str, metadata: dict[str, str], *, new_run: bool = False) -> bool:
         identity = record.get("scheduler_identity") or record.get("historical_job") or {}
-        if str(identity.get("job_id")) != job or not all(
-            metadata.get(key) and metadata[key] == identity.get(key)
-            for key in ("cluster", "original_sluid")
-        ):
+        if (str(identity.get("job_id")) != job or not metadata.get("cluster")
+                or metadata["cluster"] != identity.get("cluster")
+                or not metadata.get("original_sluid") or not identity.get("original_sluid")
+                or (metadata["original_sluid"] != identity["original_sluid"]) != new_run):
             return False
         if not identity.get("sluid") or not metadata.get("sluid") or metadata["sluid"] == identity["sluid"]:
             return False
         old_restarts, new_restarts = str(identity.get("restarts", "")), metadata.get("restarts", "")
         return (old_restarts.isascii() and old_restarts.isdecimal()
                 and new_restarts.isascii() and new_restarts.isdecimal()
-                and int(new_restarts) > int(old_restarts))
+                and int(old_restarts) < int(new_restarts) < 4294967294)
 
     def listing(self, arguments: dict[str, Any]) -> Any:
         view = arguments.get("view", "summary")
@@ -861,6 +864,20 @@ class _ProjectTaskActions:
             queue_output,
             *failure,
         ))
+        binding = record.get("scheduler_identity") or historical_job
+        if len(indexed_jobs) == 1 and binding.get("original_sluid") and (
+            prior_submit := self.submit_time(record, indexed_jobs[0])
+        ):
+            # Only a changed submit time needs the additional live run ID.
+            # Older sites without this column can still reconcile the same run.
+            command += "\n" + "\n".join((
+                f"""if [[ "${{queue:-}}" == "{search_jobs}|"* && "${{queue}}" != *"|{prior_submit}|"* ]]; then""",
+                '  if live=$(squeue --local --noheader --array --user="$(id -un)" '
+                f'--jobs={search_jobs} --Format=SLUID:64 2>/dev/null); then',
+                """    printf '%s\\n' "$live" | awk 'NF {print "QUEUE_SLUID=" $1}'""",
+                "  fi",
+                "fi",
+            ))
         if indexed_jobs:
             for job in indexed_jobs:
                 if (job, "adjust_queue") in reservations:
@@ -908,6 +925,7 @@ class _ProjectTaskActions:
         accounting_rows = {}
         observed_settings = {}
         queue_rows = []
+        live_runs = []
         account_columns = ""
         actual = None
         for line in str(execution.get("stdout") or "").splitlines():
@@ -915,6 +933,8 @@ class _ProjectTaskActions:
                 actual = line.removeprefix("WORKDIR=")
             elif line.startswith("ACCOUNT_USER="):
                 owner = line.removeprefix("ACCOUNT_USER=")
+            elif line.startswith("QUEUE_SLUID="):
+                live_runs.append(line.removeprefix("QUEUE_SLUID="))
             elif line.startswith("ACCOUNT_FIELDS="):
                 account_columns = line.removeprefix("ACCOUNT_FIELDS=")
             elif hint and line.startswith("LOCK_JOB=") and line.removeprefix("LOCK_JOB=") != hint:
@@ -961,6 +981,7 @@ class _ProjectTaskActions:
         accounting = {}
         accounting_times = {}
         requeue_candidates = {}
+        resized = set()
         accounting_identity_conflicts = set()
         accounting_current_conflicts = set()
         conflicting_jobs = []
@@ -969,6 +990,8 @@ class _ProjectTaskActions:
         for job, rows in accounting_rows.items():
             matched = {}
             descendants = {}
+            live_candidates = {}
+            segments = {}
             expected_time = self.submit_time(record, job)
             for row in rows:
                 if account_value_count is not None and len(row) != account_value_count:
@@ -1000,6 +1023,52 @@ class _ProjectTaskActions:
                 elif ((not expected_time or row[4:5] == [expected_time])
                       and self.scheduler_identity_matches(record, job, metadata, require_accounting_identity=True)):
                     matched[tuple(row)] = metadata
+                elif (expected_time and len(row) >= 5 and valid_submit_time(row[4]) and row[4] > expected_time
+                      and metadata.get("original_sluid") and live_runs == [metadata["original_sluid"]]
+                      and metadata["original_sluid"] != binding.get("original_sluid")
+                      and confirmed_slurm_state({"JobState": row[0]}) in {"PENDING", "RUNNING", "CONFIGURING"}
+                      and self.verified_requeue(record, job, metadata, new_run=True)
+                      and self.scheduler_identity_matches(record, job, {
+                          k: v for k, v in metadata.items() if k not in {"sluid", "original_sluid"}
+                      })):
+                    live_candidates[tuple(row)] = metadata
+                elif (expected_time and row[4:5] == [expected_time]
+                      and row[0] != "RESIZING" and metadata.get("sluid") and binding.get("sluid")
+                      and metadata.get("restarts") == str(binding.get("restarts"))
+                      and metadata["restarts"].isascii() and metadata["restarts"].isdecimal()
+                      and int(metadata["restarts"]) < 4294967294
+                      and all(metadata.get(key) and metadata[key] == binding.get(key)
+                              for key in ("cluster", "original_sluid"))
+                      and self.scheduler_identity_matches(record, job, {
+                          k: v for k, v in metadata.items() if k != "sluid"
+                      })):
+                    segments[tuple(row)] = metadata
+            prior_bound = (
+                indexed_jobs == [job] and len(matched) == 1 and owner == expected_owner
+                and binding.get("owner") == owner and binding.get("cluster")
+                and binding.get("target", arguments.get("target")) == arguments.get("target")
+                and binding.get("workdir", scheduler_workdir) == scheduler_workdir
+                and next(iter(matched.values())).get("restarts") == str(binding.get("restarts"))
+            )
+            # A RESIZING accounting row hands off to another segment of
+            # this run. Never infer the successor from sacct output order.
+            if (prior_bound and segments and next(iter(matched))[0] == "RESIZING"
+                    and all(confirmed_slurm_state({"JobState": key[0]}) != "UNKNOWN" for key in segments)):
+                matched = segments
+                resized.add(job)
+            # sacct --duplicates may return the retired allocation last. The
+            # live queue must identify the new run, and the old run must be
+            # present with its exact identity and restart count.
+            if (prior_bound and live_candidates and len(matched) == 1
+                    and len(queue_rows) == 1 and queue_rows[0][0] == job):
+                queue_fields = queue_rows[0][1].split("|")
+                if len(queue_fields) >= 2 and queue_fields[0] == scheduler_workdir:
+                    replacements = {key: meta for key, meta in live_candidates.items()
+                                    if key[4] == queue_fields[1]}
+                    if len(replacements) > 1:
+                        conflicting_jobs.append(job)
+                        continue
+                    descendants.update(replacements)
             if descendants:
                 newest = max(int(value["restarts"]) for value in descendants.values())
                 matched = {
@@ -1152,13 +1221,19 @@ class _ProjectTaskActions:
                 metadata = {k: v for k, v in accounting[identity_job].items() if k not in {"state", "exit_code"}}
                 if identity_job in verified_times:
                     result["scheduler_identity"] = {
-                        **{k: v for k, v in identity.items() if k not in {"allocation_epoch", "identity_observed_at", "start_time"}},
+                        **{k: v for k, v in identity.items() if k not in {
+                            "allocation_epoch", "identity_observed_at", "start_time", "requeue_segment_sluid",
+                        }},
                         **metadata,
                         "submit_time": verified_times[identity_job],
                         "requeue_verified": True,
                     }
                 elif stamp and stamp == self.submit_time(record, identity_job):
                     enriched = {**identity, **{k: v for k, v in metadata.items() if not identity.get(k)}}
+                    if identity_job in resized:
+                        if identity.get("requeue_verified"):
+                            enriched.setdefault("requeue_segment_sluid", identity["sluid"])
+                        enriched["sluid"] = metadata["sluid"]
                     if enriched != identity:
                         result["scheduler_identity"] = enriched
             repaired = {}

@@ -690,7 +690,9 @@ def label_binding(record: JsonDict) -> str | None:
         # A verified requeue keeps the job number and inputs but starts another run.
         identity = record.get("scheduler_identity") or {}
         if identity.get("requeue_verified"):
-            attempt = [record["calculation_id"], identity.get("sluid"), identity.get("submit_time")]
+            # A resize changes the accounting segment, not this run's labels.
+            segment = identity.get("requeue_segment_sluid", identity.get("sluid"))
+            attempt = [record["calculation_id"], segment, identity.get("submit_time")]
             return hashlib.sha256(json.dumps(attempt).encode()).hexdigest()
         return str(record["calculation_id"])
     if record.get("analysis_id") and record.get("output_identity"):
