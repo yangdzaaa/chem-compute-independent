@@ -341,6 +341,36 @@ class RelaxationStep:
         }
 
 
+def _fixed_coordinate_conflict(
+    step: JsonDict, text: str, mask: tuple[tuple[bool, ...], ...]
+) -> int | None:
+    """Test fixed *direct* components against the evaluated force positions, not a trial CONTCAR."""
+    import io
+
+    import numpy as np
+    from ase import Atoms
+    from ase.io import ParseError, read
+
+    try:
+        original = read(io.StringIO(text), format="vasp")
+        cell = np.asarray(step["cell_ang"])
+        positions = np.asarray(step["positions_ang"])
+        if (not isinstance(original, Atoms) or len(original) != len(mask) or positions.shape != (len(mask), 3)
+                or cell.shape != (3, 3) or not np.isfinite(cell).all()):
+            return None
+        inverse = np.linalg.inv(cell)
+        delta = positions @ inverse - original.get_scaled_positions(wrap=False)
+        # OUTCAR prints Cartesian positions to five decimals. Bound fractional
+        # rounding error separately along each reciprocal vector, even for tilted slabs.
+        tol = 2e-5 * np.linalg.norm(inverse, axis=0)
+        moved = ~np.asarray(mask) & (np.abs(delta - np.rint(delta)) > tol)
+        if moved.any():
+            return int(np.flatnonzero(moved.any(axis=1))[0]) + 1
+    except (ParseError, ValueError, IndexError, KeyError, AssertionError, StopIteration, np.linalg.LinAlgError):
+        pass
+    return None
+
+
 def _requires_frame_cell(structure: Path) -> bool:
     """Read the local constraint policy only for a mixed direct-coordinate mask."""
     from chem_compute_vasp.calculation_analysis import incar_values, variable_cell
@@ -487,6 +517,7 @@ def outcar_collector(
     tail = ""
     temperatures = 0
     forces = ForceMetrics(capture_final_step=capture_relaxation_step)
+    structure_text = None
     mask_digest = None
     try:
         if structure.is_file() and project_lattice_forces:
@@ -753,6 +784,13 @@ def outcar_collector(
         elif relaxation is not None and (health_options or {}).get("_review_terminal_geometry"):
             # Diagnostics need final coordinates without limiting the force history.
             summary["_terminal_frame"] = relaxation.result(forces)
+        step = summary.get("_terminal_frame") or summary.get("final_ionic_step")
+        if (step and (health_options or {}).get("_review_terminal_geometry")
+                and structure_text and forces.mask and not forces.mask_warning and not all(map(all, forces.mask))
+                and step["force_table_complete"] and step["force_table_is_final"]
+                and (not require_observed_lattice or step["cell_from_force_iteration"])
+                and (atom := _fixed_coordinate_conflict(step, structure_text, forces.mask))):
+            summary["fixed_coordinate_conflict_atom_1based"] = atom
         if relaxation is not None and capture_initial_geometry:
             summary["initial_geometry"] = {
                 "cell_ang": relaxation.input_cell,

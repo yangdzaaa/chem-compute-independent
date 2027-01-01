@@ -625,3 +625,32 @@ def test_outcar_only_prefix_keeps_unfinished_scf_separate_from_mobile_force_wind
             assert "stall" in pending["recommendations"][0]
         if state:
             assert "force table" in pending["recommendations"][0]
+
+
+def test_fixed_atom_force_is_not_an_active_peak_or_a_stop_when_mask_conflicts(tmp_path, compute):
+    run_files(tmp_path, [.4, .01])
+    tool = "vasp_diagnose_convergence"
+    outcar = tmp_path / "OUTCAR"
+    # Equivalent periodic images do not count as motion along a frozen direction.
+    outcar.write_text(outcar.read_text().replace("0 0 0 9 0 0", "5 0 0 9 0 0"))
+    matched = compute(tmp_path, tool)
+    raw = matched["outcar_summary"]
+    assert raw["max_force_ev_per_ang"] == 9 and raw["max_force_atom_1based"] == 1
+    assert raw["active_max_force_ev_per_ang"] == .01 and raw["active_max_force_atom_1based"] == 2
+    assert matched["convergence"]["status"] == "converged"
+    contcar = tmp_path / "CONTCAR"
+    contcar.write_text(POSCAR.replace("F F F", "T T T"))
+    changed = compute(tmp_path, tool)
+    assert changed["convergence"]["status"] == "unknown"
+    assert changed["outcar_summary"]["force_constraint_conflicts"] == ["selective_dynamics_mask_changed"]
+    contcar.unlink()
+    outcar.write_text(outcar.read_text().replace("5 0 0 9 0 0", "5.1 0 0 9 0 0"))
+    conflict = compute(tmp_path, tool)
+    raw = conflict["outcar_summary"]
+    assert raw["fixed_coordinate_conflict_atom_1based"] == 1
+    assert raw["max_force_ev_per_ang"] == 9
+    assert raw["active_max_force_ev_per_ang"] is None and raw["poscar_projected_max_force_ev_per_ang"] == .01
+    assert conflict["trajectory_health"]["endpoint_force_below_negative_ediffg"] is None
+    assert conflict["trajectory_health"]["trajectory_advice"]["action"] == "review_geometry"
+    assert conflict["failure_class"] == "force_constraints_unverified"
+    assert conflict["convergence"]["status"] == "unknown"

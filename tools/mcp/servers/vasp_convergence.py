@@ -564,7 +564,7 @@ def vasp_diagnose_convergence(arguments: JsonDict, *, observe_outcar: Callable[[
                 "path": str(outcar_path),
                 "max_bytes": 2_000_000,
                 "_health_options": {**arguments, "_all_imaginary_modes": True,
-                                    "_review_terminal_geometry": contcar_path.is_file()},
+                                    "_review_terminal_geometry": True},
                 "_capture_site_geometry": arguments.get("_capture_site_geometry"),
                 "_forecast_initial_geometry": frequency_task or arguments.get("_forecast_initial_geometry"),
                 "_require_observed_lattice": variable_cell(incar),
@@ -599,6 +599,26 @@ def vasp_diagnose_convergence(arguments: JsonDict, *, observe_outcar: Callable[[
         summary = parse_poscar_summary_text(text)
         if summary and not structure_issues:
             contcar_summary = {"path": str(contcar_path), **summary}
+    ionic_mode = ((outcar or {}).get("ionic_settings") or {}).get("IBRION", incar.get("IBRION"))
+    if outcar and not frequency_task and str(ionic_mode) in {"1", "2", "3"}:
+        if outcar.get("fixed_coordinate_conflict_atom_1based"):
+            structure_issues.append("fixed_coordinate_moved_in_force_frame")
+        mask_issues = [issue for issue in structure_issues if issue in {
+            "selective_dynamics_mask_changed", "frozen_parent_coordinates_changed", "fixed_coordinate_moved_in_force_frame",
+        }]
+        if mask_issues:
+            # Retain the arithmetic projection as a diagnostic, not a verified active force.
+            outcar["force_constraint_conflicts"] = mask_issues
+            outcar["active_force_available"] = False
+            for field in ("max_force_ev_per_ang", "max_force_atom_1based", "degrees_of_freedom", "atom_count"):
+                outcar["poscar_projected_" + field] = outcar.get("active_" + field)
+                outcar["active_" + field] = None
+            if health := outcar.get("trajectory_health"):
+                health["endpoint_force_below_negative_ediffg"] = None
+                health["active_force_scope"] = "conditional_on_conflicting_poscar_mask"
+                health["trajectory_advice"].update(action="review_geometry", reason="force_constraints_unverified")
+    elif outcar:
+        outcar.pop("fixed_coordinate_conflict_atom_1based", None)
     runbook_summary = parse_runbook_summary(runbook_path) if runbook_path.is_file() else None
     convergence = classify_vasp_convergence(
         task_type=optional_string(arguments.get("task_type")),
@@ -668,6 +688,9 @@ def vasp_diagnose_convergence(arguments: JsonDict, *, observe_outcar: Callable[[
     elif outcar and (outcar["nelm_reached"] or convergence.get("mode") == "failed_final_scf"):
         failure_class = "electronic_nonconvergence"
         action = "inspect NELM/ALGO/MIXING/EDIFF settings and restart policy"
+    elif (outcar or {}).get("force_constraint_conflicts"):
+        failure_class = "force_constraints_unverified"
+        action = "核对同次 POSCAR 固定方向、OUTCAR 受力步和末态约束。不要按有冲突的活动力判断是否续算。"
     elif convergence["status"] == "converged" and outcar and outcar["completed"]:
         failure_class = "converged"
         action = "collect final artifacts and run acceptance check"

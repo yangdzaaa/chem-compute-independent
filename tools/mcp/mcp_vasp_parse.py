@@ -46,7 +46,7 @@ def local_vasp_output_names(output_dir: Path, *, neb: bool, parser: str | None =
 def _parser_version():
     from mcp_identity import runtime_server_version
 
-    versions = [runtime_server_version(), "vasp.output-alignment.v6"]
+    versions = [runtime_server_version(), "vasp.output-alignment.v7"]
     for lib in ("ase", "pymatgen", "pymatgen-core", "numpy"):
         try:
             versions.append(version(lib))
@@ -768,7 +768,8 @@ def _project_facade_vasp_parse_snapshot(arguments: JsonDict, *, project_root: Pa
     projected["scientific_warnings"] = sorted(
         set(projected["scientific_warnings"]).union(scientific_warnings)
     )
-    if analysis_result.get("xml_observation") and analysis_result.get("suggested_next_action"):
+    if (analysis_result.get("suggested_next_action")
+            and (analysis_result.get("xml_observation") or "vasp_force_constraints_unverified" in scientific_warnings)):
         projected["next_step"] = analysis_result["suggested_next_action"]
     return projected
 
@@ -862,6 +863,9 @@ def _diagnostic_summary(diagnosis, outcar, health, files):
         "unknown_scf_steps": total("unknown_scf_steps"),
         "total_scf_iterations": total("total_scf_iterations"),
         "nelm_limit_contacts": (diagnosis.get("iteration_limits") or {}).get("nelm_limit_contacts"),
+        "max_force_atom_1based": outcar.get("max_force_atom_1based"),
+        "force_ionic_iteration": (outcar.get("force_history") or [{}])[-1].get("ionic_iteration"),
+        "fixed_coordinate_conflict_atom_1based": outcar.get("fixed_coordinate_conflict_atom_1based"),
         "active_max_force_ev_per_ang": outcar.get("active_max_force_ev_per_ang"),
         "active_max_force_atom_1based": outcar.get("active_max_force_atom_1based"),
         "force_scope": outcar.get("force_scope"),
@@ -911,6 +915,8 @@ def _project_facade_vasp_analysis_result(
     health = diagnosis.get("trajectory_health") or {}
     summary = _diagnostic_summary(diagnosis, outcar, health, files)
     warnings: list[str] = []
+    if outcar.get("force_constraint_conflicts"):
+        warnings.extend(["vasp_force_constraints_unverified", *outcar["force_constraint_conflicts"]])
     if convergence.get("mode") == "output_alignment":
         warnings.append("vasp_output_alignment_unverified")
         warnings.extend(convergence["evidence"]["blockers"])
