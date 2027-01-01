@@ -24,6 +24,7 @@ from .molecular_irc import (
     assess_paths,
     check_initial_direction,
     check_isotopes,
+    check_minimum_modes,
     check_model,
     check_spin,
     mode_recovery,
@@ -346,6 +347,28 @@ def check_thermal_reference(p: dict[str, Any], temperature: float, source_pressu
         raise ValueError("temperature_or_reference_pressure_mismatch")
 
 
+def _temperature_review(row, record, p, temperatures):
+    """Offer only reanalysis of the checked Opt/Freq pair, never a substitute G."""
+    check_minimum_modes(record, np.asarray(record["frames"][-1][1]), "followup")
+    _population_routes("orca", row, compare_dispersion=True)
+    target = p["temperature_k"]
+    matches = sum(abs(t - target) <= 0.001 for t in temperatures)
+    review = dict(requested_temperature_k=target, reference=p["reference"],
+                  printed_temperatures_k=temperatures, frequency_count=len(record["frequencies_cm1"]))
+    if len(temperatures) > 1 and matches == 1 and not p.get("select_thermal_by_temperature"):
+        review.update(parameters_patch={"select_thermal_by_temperature": True},
+                      next_action="原表已有目标温度,按温度重读并核对压力,无需重投。")
+    elif matches:
+        review.update(next_action="核对目标温度的唯一表头、原始数值和压力,不按顺序选表。")
+    else:
+        review.update(next_action=(
+            f"先查该构象在 {target:g} K 的原表。若缺表,优先复用已核对的优化几何和频率,"
+            "核实质量、对称数、低频处理和参考压力后仅补热化学分析,无需重跑优化。"
+            "不得插值或直接套用旧自由能;RRHO 估算不是实测值。"
+        ))
+    row["temperature_review"] = review
+
+
 def _read_energy(row, record, spec, conf, p, shift, engine, summary):
     numbers, xyz = record["frames"][-1]
     n = len(numbers)
@@ -361,6 +384,10 @@ def _read_energy(row, record, spec, conf, p, shift, engine, summary):
     nel = sum(numbers) - charge
     if mult < 1 or mult > nel + 1 or (nel - mult + 1) % 2:
         raise ValueError("invalid_multiplicity")
+    if "thermal_selection_error" in record:
+        row.update(route=record["route"], state=record["state"])
+        _temperature_review(row, record, p, record["printed_temperatures_k"])
+        raise ValueError(record["thermal_selection_error"])
     if not all(finite(record[k]) for k in ("temperature", "pressure", "freeenergy", "electronic")):
         raise ValueError("nonfinite_thermochemistry")
     correction = record["freeenergy"] - record["electronic"]
@@ -390,6 +417,9 @@ def _read_energy(row, record, spec, conf, p, shift, engine, summary):
         row["thermal_correction_hartree"] = rrho["g_hartree"] - record["electronic"]
         record = dict(record, freeenergy=rrho["g_hartree"], enthalpy=rrho["h_hartree"])
     else:
+        if (engine == "orca" and p.get("ensemble_only") and "followup_summary" in row
+                and "optimization" in conf and abs(record["temperature"] - p["temperature_k"]) > 0.001):
+            _temperature_review(row, record, p, [record["temperature"]])
         check_thermal_reference(p, record["temperature"], record["pressure"])
     if not np.isfinite(xyz).all():
         raise ValueError("nonfinite_coordinates")
@@ -1200,7 +1230,7 @@ def reaction_batch(engine, version, p, source, reader, *, resolve_task=None):
             snapshots[path] = source(path)
         return snapshots[path]
 
-    def read(spec, role):
+    def read(spec, role, *, inventory_only=False):
         path = spec["path"]
         raw, digest = snapshot(path)
         # Report a stale pinned SP before diagnosing a different file's geometry.
@@ -1215,7 +1245,7 @@ def reaction_batch(engine, version, p, source, reader, *, resolve_task=None):
             else "stationary"
         )
         has_trajectory = engine == "orca" and kind in {"forward", "reverse"}
-        key = (digest, segment, kind, path if has_trajectory else None)
+        key = (digest, segment, kind, path if has_trajectory else None, inventory_only)
         if key not in cache:
             try:
                 if kind == "counterpoise":
@@ -1244,9 +1274,10 @@ def reaction_batch(engine, version, p, source, reader, *, resolve_task=None):
                         raise ValueError("single_point_energy_geometry_segment_mismatch")
                 else:
                     extra: dict[str, Any] = {"irc_source": source} if has_trajectory else {}
-                    if by_temperature and role == "stationary":
+                    if by_temperature and role == "stationary" and not inventory_only:
                         extra["thermal_temperature_k"] = temperature
-                    rec = reader(path, raw, segment_index=segment, irc_role=kind, **extra)
+                    rec = reader(path, raw, segment_index=segment,
+                                 irc_role="frequency_inventory" if inventory_only else kind, **extra)
                     check_model(rec["route"], p)
                     if rec.get("energy_scope", "molecular") != p.get("energy_scope", "molecular"):
                         raise ValueError("incompatible_energy_scope")
@@ -1346,8 +1377,18 @@ def reaction_batch(engine, version, p, source, reader, *, resolve_task=None):
                     or not conf.get("expected_sha256") or type(conf.get("segment_index")) is not int
                 ):
                     raise ValueError("hess_requires_pinned_orca_ts_and_mode_overlap")
-                record = read(conf, "stationary")
-                if by_temperature:
+                try:
+                    record = read(conf, "stationary")
+                except ValueError as exc:
+                    if not (engine == "orca" and only and followup and "optimization" in conf and str(exc) in {
+                        "orca_unique_matching_thermal_temperature_required", "orca_single_thermal_block_required",
+                        "orca_thermal_temperature_mismatch",
+                    }):
+                        raise
+                    # Inventory still passes the same pin, state and parent geometry checks.
+                    record = read(conf, "stationary", inventory_only=True)
+                    record["thermal_selection_error"] = str(exc)
+                if by_temperature and "thermal_selection_error" not in record:
                     row["thermal_block"] = record["thermal_block"]
                 if record.get("echoed_candidate_id"):
                     row["echoed_candidate_id"] = record["echoed_candidate_id"]

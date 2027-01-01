@@ -9338,3 +9338,57 @@ def test_gaussian_scan_peak_to_orca_optimization_review(analysis):
         "candidate_title_missing_or_mismatched",
     ]
     assert all("followup_request" not in r["optimization"] for r in rows[2:])
+
+
+def test_orca_temperature_review_from_saved_frequency_receipt(analysis):
+    """Synthetic two-geometry inventory: no new jobs or inferred thermochemistry."""
+    root, call = analysis
+    stem = "orca-temp-bridge"
+    planned, sources, policy = _partial_panel(root, call, "orca", suffix="-temp-bridge-source")
+    low, _, _ = _frequency_plan(call, "orca", planned, stem)
+
+    def archive(label):
+        saved = call(operation="output_summaries", output_path=f"{stem}-{label}.json", parameters=dict(
+            sources=sources[2::-2], detail="compact", include_thermal_sources=True,
+            followup_review=dict(policy, candidates=low)))
+        assert saved["followup_status"] == "linked", saved
+        study = saved["ensemble_templates"]["thermal"]
+        settings = study["parameters"]
+        settings.update(reference="1atm", target="1atm", temperature_k=400.0)
+        settings["species"]["molecule"]["rmsd_angstrom"] = 0.001
+        return study
+
+    first = call(operation="reaction_free_energies", **archive("one"))
+    assert first["status"] == "blocked"
+    for row in first["conformers"]:
+        review = row["temperature_review"]
+        assert review["printed_temperatures_k"] == [298.15]
+        assert "无需重跑优化" in review["next_action"] and "weight" not in row
+
+    for i, spec in enumerate(sources[::2]):
+        path = root / spec["path"]
+        t = 400 + 30 * i
+        path.write_text(path.read_text().replace(
+            "Temperature ... 298.15 K",
+            f"THERMOCHEMISTRY AT {t}.0K\nTemperature ... {t}.0 K\nPressure ... 1.00 atm\n"
+            "Final Gibbs free energy ... -74.96 Eh\nTHERMOCHEMISTRY AT 298.15K\nTemperature ... 298.15 K",
+        ))
+    study = archive("two")
+    p = study["parameters"]
+    p["temperature_k"] = 298.15
+    before = call(operation="reaction_free_energies", **study)
+    assert before["status"] == "blocked"
+    p.update(before["conformers"][0]["temperature_review"]["parameters_patch"])
+    assert call(operation="reaction_free_energies", **study)["status"] == "complete"
+    p["temperature_k"] = 400.0
+    present, missing = call(operation="reaction_free_energies", **study)["conformers"]
+    assert present["status"] == "used" and present["observed_temperature_k"] == 400
+    assert missing["reason"] == "orca_unique_matching_thermal_temperature_required"
+    review = missing["temperature_review"]
+    assert review["printed_temperatures_k"] == [430, 298.15] and review["frequency_count"] == 1
+    assert "400 K" in review["next_action"] and "parameters_patch" not in review
+    assert "weight" not in missing and "g_hartree" not in missing
+    parent = root / missing["optimization"]["path"]
+    parent.write_text(parent.read_text() + "\n")
+    stale = call(operation="reaction_free_energies", **study)["conformers"][1]
+    assert stale["reason"] == "optimization_source_revision_mismatch" and "temperature_review" not in stale

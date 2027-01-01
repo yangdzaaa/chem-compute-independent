@@ -529,6 +529,8 @@ Multiwfn ELF 可用 `family="grid"`、`native_operation="generate"` 和 `paramet
 
 **同一次频率计算、多个打印温度**：[ORCA 6.1 §4.7](https://www.faccts.de/docs/orca/6.1/manual/contents/structurereactivity/thermochemistry.html) 的 `%freq Temp` 支持一组温度。用 `output_summaries` 查看时，给来源项 `include_evidence:true`、参数 `include_thermal_sources:true`，从 `evidence.thermochemistry.printed_temperatures_k` 查打印过的温度，将同一行 `thermal_source` 带入构象记录。多表时单值状态仍为 `unavailable`，温度清单不证明热化学值已通过审查。若一个频率段已有多份带标题的热化学表，在各个 ORCA `ensemble_only` 案例的 `parameters` 中设置 `select_thermal_by_temperature:true` 和对应 `temperature_k`（例如 298.15、400 两个独立案例），两处可引用同一份日志和同一段。检查输出 `thermal_block.index`（零基）、`temperatures_k` 及压力；只取唯一匹配的原表，不按顺序拼接或插值。目标温度缺失、同温重复、跨结构/频率步骤均不能合并。普通单温日志不需要此选项；无频率证据的独立热化学重打印不适用。
 
+从已保存、分别核过优化和频率的回执取 `ensemble_templates.thermal` 或 `corrected` 改温度时，查看 `reaction_free_energies` 被拒行的 `temperature_review`。若各构象均有唯一匹配的带标题原表，按提示把 `parameters_patch` 合入案例参数后重读；有缺表时只对缺项核查旧几何、频率与热化学约定，优先补目标温压的热化学分析，不重投已完成的优化。清单不是自由能，不得用其他温度的结果代替或把部分布居当作完整排序。
+
 同一物种的权重还要逐层核对 `route_corrections` 中识别出的色散关键词（如 `D3BJ`）和溶剂模型关键词。同名方法/基组但显式修正不同，不选第一行作准，应按计算设置拆成不同 `cases`。独立单点与热化学层的色散可不同，但同一层应一致。空列表仅指未识别到关键词，不证明程序默认设置一致。
 
 也可直接用同项目 `chem_compute_project_tasks(view="results")` 中已分析的任务。仅在 `ensemble_only:true` 下，构象、独立的 `optimization` 和 `single_point` 来源各自可用 `task_id` 和该行的 `analysis_id` 替代 `path`，保留简并度、模型与几何匹配要求。仅支持唯一登记的日志与已分析段；若同时给路径或摘要，必须一致。任务失效时检查该行 `reason` 和 `requested_tasks`，不要把其余构象的条件权重当作全体分布。
