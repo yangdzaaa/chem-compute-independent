@@ -67,6 +67,14 @@ prepare an explicit revision. Do not substitute a sibling POSCAR.
 {"engine":"vasp","task_id":"slab-static","backend":"remote","target":"test-cluster","remote_root":"/scratch/project","remote_workdir":"/scratch/project/calculations/slab_static_01","task_family":"static","input_path":"03_计算/slab/CONTCAR","execute":false}
 ```
 
+## 构象优化后还差哪些频率或单点
+
+用户问“已有一批构象结果，还差多少？改介质能沿用哪些？”时，先区分已写输入、已核验结果和活动作业。Gaussian 或 ORCA 的 `visualization_molecular_analysis(operation="conformer_inputs")` 可保留原来的 `selection`、`output_stem`、纯 Opt 路由和资源，用 `parameters.review_only=true` 与 `workload_review` 只读复盘。不要把 PySCF、其他引擎或不同介质的输出算在内。
+
+- `workload_review` 传原来的 `electronic_model`、`geometry_review.rmsd_angstrom`、显式 Opt `sources`（初始候选 ID、engine、level、path），按需传 `spin_tolerance` 和同介质的 `single_point_model`。
+- 已有子任务时加 `child_review={max_rmsd_angstrom,sources}`。从优化后候选的 `review_sources.frequency` 或 `.single_point` 复制 engine、level 和优化后 ID，补上同角色 `artifacts` 的路径为 `input_path`、输出的 `path` 或已分析的 `task_id`。固定版本时沿用 `expected_sha256` 和段落信息。不要用初始 ID 代替优化后 ID。
+- `child_inventory` 分项解释，`unverified_representative_jobs` 只列已有代表几何的证据缺口。优化未决时，`additional_job_upper_bounds` 仍包含最坏情形。写出输入不是执行，缺结果不是重投授权；查活动作业与回收状态再安排计算。更换溶剂时用新模型与对应路由重新复核。复用频率只认振动证据，不表示温压、自由能或论文结论已核验。
+
 ## Local molecular single point
 
 “用 PBE/def2-SVP 算一下气相中性单重态 H₂ 在 0.74 Å 的单点总能量”指定了模型，没指定程序。先核对已有输入、输出、项目约定和授权。如已指定 Gaussian、ORCA 或要求与旧结果可比，不擅自换引擎。若只需读现成输出，不运行新计算。

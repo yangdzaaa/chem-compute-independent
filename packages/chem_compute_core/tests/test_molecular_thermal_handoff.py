@@ -8652,12 +8652,62 @@ def test_review_optimization_workload_rechecks_decks_and_outputs_without_dispatc
     complete = audit()
     assert complete["ready_optimization_count"] == 3
     assert complete["additional_job_upper_bounds"] == {"optimization": 0, "frequency": 2, "single_point": 2}
+    # Only the first optimized representative has reviewed child evidence.
+    proposal = _example(engine, "optimized_inputs")
+    proposal["output_stem"] = stem
+    proposal["parameters"]["optimization_source"] = complete["candidates"][1]["optimization_source"]
+    job, = call(**proposal)["candidates"]
+    _, freq, sp = _outputs(engine, job["candidate_id"])[0]
+    children = [
+        dict(job["review_sources"][kind], input_path=job["artifacts"][kind]["path"], path=f"{stem}-{kind}.out")
+        for kind in ("frequency", "single_point")
+    ]
+    policy["child_review"] = dict(sources=children, max_rmsd_angstrom=0.001)
+    assert audit()["additional_job_upper_bounds"] == complete["additional_job_upper_bounds"]
+    freq_path, sp_path = [root / item["path"] for item in children]
+    if engine == "orca":
+        freq = freq.replace("def2-SVP Freq", "def2-SVP Freq NoAutoStart")
+        sp = sp.replace("def2-TZVP SP", "def2-TZVP SP NoAutoStart")
+    freq_path.write_text(freq)
+    assert audit()["additional_job_upper_bounds"] == {"optimization": 0, "frequency": 1, "single_point": 2}
+    sp_path.write_text(sp)
+    paired = audit()
+    assert paired["additional_job_upper_bounds"] == {"optimization": 0, "frequency": 1, "single_point": 1}
+    assert paired["reusable_child_counts"] == {"frequency": 1, "single_point": 1}
+    assert paired == audit()
+    assert paired["unverified_representative_jobs"] == [
+        {"candidate_id": complete["candidates"][2]["optimized_candidate_id"], "role": kind}
+        for kind in ("frequency", "single_point")
+    ]
+    children[1]["expected_sha256"] = hashlib.sha256(sp_path.read_bytes()).hexdigest()
+    sp_path.write_text(sp + "\n")
+    changed_output = audit()
+    assert changed_output["child_inventory"][1]["reason"] == "reviewed_source_revision_mismatch"
+    assert changed_output["reusable_child_counts"] == {"frequency": 1, "single_point": 0}
+    del children[1]["expected_sha256"]
+    sp_path.write_text(sp.replace("def2-TZVP", "def2-TZVP CPCM(Water)" if engine == "orca"
+                                  else "def2-TZVP SCRF=(CPCM,Solvent=Water)"))
+    assert audit()["additional_job_upper_bounds"] == {"optimization": 0, "frequency": 1, "single_point": 2}
+    sp_path.write_text(sp)
+    freq_path.write_text(freq.replace("3500.00", "-3500.00"))
+    assert audit()["additional_job_upper_bounds"] == {"optimization": 0, "frequency": 2, "single_point": 1}
+    freq_path.write_text(freq)
+    sp_path.write_text(sp.replace("0.97", "1.08"))
+    assert audit()["additional_job_upper_bounds"] == {"optimization": 0, "frequency": 1, "single_point": 2}
+    sp_path.write_text(sp)
+    deck = root / children[1]["input_path"]
+    original = deck.read_bytes()
+    deck.write_bytes(original + b"\n")
+    assert audit()["additional_job_upper_bounds"] == {"optimization": 0, "frequency": 1, "single_point": 2}
+    deck.write_bytes(original)
     before = {path: path.read_bytes() for path in root.glob(stem + "-*")}
     for model in ("electronic_model", "single_point_model"):
         policy[model].update(environment="Water", solvation_model="CPCM")
     options[route] += " CPCM(Water)" if engine == "orca" else " SCRF=(CPCM,Solvent=Water)"
     changed = audit()
     assert changed["ready_optimization_count"] == changed["identical_input_count"] == 0
+    assert changed["reusable_child_counts"] == {"frequency": 0, "single_point": 0}
+    assert changed["additional_job_upper_bounds"] == {"optimization": 3, "frequency": 3, "single_point": 3}
     assert {c["input_status"] for c in changed["candidates"]} == {"conflict"}
     assert before == {path: path.read_bytes() for path in root.glob(stem + "-*")}
     # New, matching solution decks must not rescue the old gas-phase logs.

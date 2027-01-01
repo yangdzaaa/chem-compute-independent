@@ -50,7 +50,11 @@ def tools() -> list[ToolSpec]:
                 "For conformer_inputs, audit an explicit Opt selection without writing: keep deck settings and "
                 "output_stem, set parameters.review_only=true and workload_review={electronic_model, "
                 "geometry_review:{rmsd_angstrom}, sources:[{candidate_id,engine,path,level}]} "
-                "with optional spin_tolerance and single_point_model. Missing logs do not authorize resubmission. "
+                "with optional spin_tolerance and single_point_model. For existing Freq/SP receipts include "
+                "workload_review.child_review={max_rmsd_angstrom,sources:[...]}. Each source uses the optimized "
+                "candidate's review_sources entry plus input_path from artifacts and the returned log path or task_id. "
+                "Inspect child_inventory and unverified_representative_jobs. No scheduler lookup or thermal "
+                "qualification. Missing logs do not authorize resubmission. "
                 "Use capabilities first for supported operations and explicit parameters."),
             input_schema=object_schema({
                 "operation": {"type": "string", "enum": OPERATIONS},

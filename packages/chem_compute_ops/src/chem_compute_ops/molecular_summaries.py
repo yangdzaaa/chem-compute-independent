@@ -657,7 +657,7 @@ def _unavailable_child(service: Any, output: dict[str, Any]) -> dict[str, Any]:
 def _review_children(
     service: Any, engine: str, settings: dict[str, Any], member: dict[str, Any], limit: float,
     output: dict[str, Any] | None, *, allow_rejection: bool, combined: bool = False,
-    frequency_output: dict[str, Any] | None = None,
+    frequency_output: dict[str, Any] | None = None, reviewed_deck: str | None = None,
 ) -> dict[str, Any]:
     """Check returned fixed-geometry jobs independently of the echoed title."""
     import numpy as np
@@ -696,6 +696,12 @@ def _review_children(
         record.update(sha256=sha, path=ref["path"], reader=service.readers[engine][0])
         verify_thermal_source(ref, record, kind)
         check_model(record["route"], model)
+        if reviewed_deck is not None and kind in {"frequency", "single_point"}:
+            marker = "!" if engine == "orca" else "#"
+            routes = [line.lstrip("!").casefold().split() for line in reviewed_deck.splitlines()
+                      if line.startswith(marker)]
+            if routes != [record["route"].casefold().split()]:
+                raise ValueError("followup_route_mismatch")
         check_spin(record, settings.get("spin_tolerance"))
         if not record["frames"]:
             raise ValueError(kind + "_geometry_required")
@@ -732,6 +738,8 @@ def _review_children(
             if "frequencies_cm1" in frequency:
                 rejected["imaginary_cm1"] = [v for v in frequency["frequencies_cm1"] if v < 0]
             return rejected
+        if reviewed_deck is not None:
+            return {"status": "retained"}
     if output is None:
         return {"status": "missing", "reason": "missing_single_point_output"}
     evidence = {k: output[k] for k in (
@@ -1626,6 +1634,75 @@ def optimization_frame(
     return content, origins, settings
 
 
+def _child_workload(service, engine, policy, proposals):
+    """Count only current, verified child outputs of the selected representatives."""
+    from chem_compute_core.molecular_analysis import finite
+    from chem_compute_core.molecular_followup import child_sources, validated_followup
+
+    if (not isinstance(policy, dict) or set(policy) != {"sources", "max_rmsd_angstrom"}
+            or not isinstance(policy["sources"], list) or not finite(policy["max_rmsd_angstrom"])
+            or policy["max_rmsd_angstrom"] <= 0):
+        raise ValueError("explicit_child_workload_policy_required")
+    limit = policy["max_rmsd_angstrom"]
+    results, plans, seen = [], {}, set()
+    for spec in policy["sources"]:
+        if (not isinstance(spec, dict) or spec.get("engine") != engine
+                or not all(isinstance(spec.get(k), str) and spec[k]
+                           for k in ("input_path", "candidate_id", "level"))
+                or "read_budget_bytes" in spec):
+            raise ValueError("explicit_child_input_and_output_required")
+        key = spec["candidate_id"], spec["level"]
+        if key in seen:
+            raise ValueError("ambiguous_followup_output")
+        seen.add(key)
+        title = spec["candidate_id"]
+        entry = {k: spec[k] for k in ("candidate_id", "level", "input_path", "path", "task_id") if k in spec}
+        results.append(entry)
+        if title not in proposals:
+            entry.update(status="unresolved", reason="no_matching_reviewed_representative")
+            continue
+        try:
+            job = proposals[title]
+            settings = job["parameters"]
+            if title not in plans:
+                plans[title] = validated_followup(job, service._source, service.readers[engine][1])
+            candidate, inputs = plans[title]
+            expected = child_sources(engine, title, inputs, settings)
+            roles = [name for name, source in expected.items() if source["level"] == spec["level"]]
+            if candidate["candidate_id"] != title or len(roles) != 1:
+                raise ValueError("followup_input_roles_mismatch")
+            role = roles[0]
+            digest = hashlib.sha256(inputs[role].encode()).hexdigest()
+            entry.update(role=role, expected_input_sha256=digest)
+            entry["observed_input_sha256"] = service.files.get(spec["input_path"], content=False)["hash"]
+            if entry["observed_input_sha256"] != digest:
+                raise ValueError("followup_input_revision_mismatch")
+            source = {**spec, "include_evidence": True}
+            row, = summaries(service, {"parameters": {"sources": [source], "include_thermal_sources": True}})["rows"]
+            if row.get("status") != "available" or "thermal_source" not in row:
+                raise ValueError(row.get("reason", "verified_followup_output_required"))
+            pin = {**row["thermal_source"], **{k: row[k] for k in ("task_id", "task_analysis_id", "calculation_id")
+                                             if row.get(k)}}
+            entry["source"] = pin
+            parent = settings["optimization_source"]
+            if role == "frequency":
+                parent = _parent_order(parent, pin, len(candidate["atomnos"]), reopen=False)
+                member = {**pin, "optimization": {**parent, "max_rmsd_angstrom": limit}}
+            else:
+                member = {"optimization": parent, "single_point": pin}
+                settings = dict(settings, followup_kind="single_point")
+            check = _review_children(service, engine, settings, member, limit, row,
+                                     allow_rejection=False, reviewed_deck=inputs[role], frequency_output=row)
+            entry["status"] = check["status"]
+        except ProjectFileError as exc:
+            if exc.status_code != 404:
+                raise
+            entry.update(status="unresolved", reason="missing_followup_input")
+        except (ValueError, KeyError, OSError, TypeError, IndexError, OverflowError) as exc:
+            entry.update(status="unresolved", reason=str(exc))
+    return results
+
+
 def optimization_workload(service, request, params, rows, writer, suffix):
     """Read-only inventory for reviewed Opt decks, not a scheduler or a result cache."""
     from chem_compute_core.molecular_analysis import finite
@@ -1637,7 +1714,7 @@ def optimization_workload(service, request, params, rows, writer, suffix):
             or not isinstance(policy.get("electronic_model"), dict)
             or not isinstance(policy.get("geometry_review"), dict)
             or policy.keys() - {"sources", "electronic_model", "geometry_review", "spin_tolerance",
-                                "single_point_model"}):
+                                "single_point_model", "child_review"}):
         raise ValueError("explicit_optimization_workload_policy_required")
     geometry = policy["geometry_review"]
     if (geometry.keys() - {"rmsd_angstrom", "symmetry_aware"}
@@ -1654,7 +1731,7 @@ def optimization_workload(service, request, params, rows, writer, suffix):
             or any(word in route.lower() for word in ("freq", "irc", "modredundant"))):
         raise ValueError("workload_requires_plain_optimization_route")
     check_model(route, policy["electronic_model"])
-    options = {k: v for k, v in policy.items() if k != "sources"}
+    options = {k: v for k, v in policy.items() if k not in {"sources", "child_review"}}
     resources = ("nprocs", "maxcore_mb") if engine == "orca" else ("nprocshared", "memory")
     options.update({k: params[k] for k in ("smiles", "charge", "multiplicity", *resources)})
     inventory = {}
@@ -1689,7 +1766,7 @@ def optimization_workload(service, request, params, rows, writer, suffix):
             inventory[key]["reason"] = "verify_original_input_before_result_reuse"
         else:
             sources.append(spec)
-    group = {}
+    group, proposals = {}, {}
     if sources:
         summary = summaries(service, {
             "output_stem": request["output_stem"],
@@ -1715,20 +1792,37 @@ def optimization_workload(service, request, params, rows, writer, suffix):
     ready = sum(entry["optimization_status"] == "ready_for_followup" for entry in items)
     unresolved = len(items) - ready
     reps = [sources[i - 1]["candidate_id"] for i in group.get("representative_outputs", [])]
-    # Additional optimizations may converge to the same minimum. No child
-    # outputs or active jobs are inventoried here, so no positive lower bound.
+    # Active jobs and the outcomes of unresolved optimizations remain unknown.
+    checked = "child_review" in policy
+    if reps and checked:
+        for i in group["representative_outputs"]:
+            review = summary["rows"][i - 1]["optimization"]
+            proposals[review["candidate_id"]] = review["followup_request"]
+    children = _child_workload(service, engine, policy["child_review"], proposals) if checked else []
+    verified = {(row["candidate_id"], row["role"]) for row in children if row["status"] == "retained"}
+    retained = {role: sum(kind == role for _, kind in verified) for role in ("frequency", "single_point")}
+    roles = ("frequency", "single_point") if high else ("frequency",)
+    gaps = [{"candidate_id": title, "role": role}
+            for title in proposals for role in roles if (title, role) not in verified]
     upper = len(reps) + unresolved if reps else len(items)
+    action = "review_existing_child_outputs_before_submission"
+    if unresolved or gaps:
+        action = "check_active_jobs_and_recover_logs_before_submission"
+    elif checked and reps:
+        action = "review_thermal_conditions_before_comparison"
     return {
         "candidates": items, "selected_count": len(items),
         "identical_input_count": sum(item["input_status"] == "identical" for item in items),
         "ready_optimization_count": ready, "unresolved_optimization_count": unresolved,
         "reviewed_representative_input_ids": reps, "geometry_review_blocker": group.get("reason"),
+        **({"child_inventory": children, "reusable_child_counts": retained,
+            "unverified_representative_jobs": gaps} if checked else {}),
         "additional_job_upper_bounds": {
-            "optimization": unresolved, "frequency": upper,
-            "single_point": upper if "single_point_model" in policy else 0,
+            "optimization": unresolved, "frequency": upper - retained["frequency"],
+            "single_point": upper - retained["single_point"] if "single_point_model" in policy else 0,
         },
-        "next_action": "check_active_jobs_and_recover_logs_before_submission" if unresolved
-                       else "review_existing_child_outputs_before_submission",
-        "scope": "supplied_optimization_evidence_only_no_scheduler_or_child_output_check",
+        "next_action": action,
+        "scope": "supplied_optimization_and_child_evidence_no_scheduler_or_thermal_qualification" if checked
+                 else "supplied_optimization_evidence_only_no_scheduler_or_child_output_check",
         "bounds_assume": "reviewed_representatives_first_one_job_per_role_excluding_retries",
     }
