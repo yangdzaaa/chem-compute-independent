@@ -9,6 +9,7 @@ from typing import Any
 
 from chem_compute_vasp.force_metrics import parse_force_metrics
 from chem_compute_vasp.input_compile import slab_vacuum_gap_angstrom
+from chem_compute_vasp.live_log import OSZICAR_ELECTRONIC_PREFIX
 from chem_compute_vasp.structure_tail import is_ionic_velocity_block
 
 JsonDict = dict[str, Any]
@@ -390,7 +391,7 @@ def parse_oszicar(path: Path) -> JsonDict:
         return {"exists": False, "ionic_step_count": 0, "electronic_step_count": 0}
     text = path.read_text(encoding="utf-8", errors="replace")
     ionic = re.findall(r"^\s*\d+\s+F=", text, flags=re.M)
-    electronic = re.findall(r"^\s*(?:DAV|RMM|CG)\s*:", text, flags=re.M)
+    electronic = OSZICAR_ELECTRONIC_PREFIX.findall(text)
     temperatures = [
         float(match.group(1)) for match in re.finditer(r"\bT=\s*([+-]?\d+(?:\.\d+)?)", text)
     ]

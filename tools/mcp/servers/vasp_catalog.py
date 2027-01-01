@@ -2774,7 +2774,7 @@ def execution_tools(_handlers) -> list[ToolSpec]:
                 "Classify VASP tasks with energy, ionic steps and signed ediffg. Local project_root "
                 "scans static, relaxation and AIMD outputs. oszicar_last_electronic_iteration is "
                 "the printed N at the last closed ionic footer; oszicar_pending_electronic_rows "
-                "counts later DAV/RMM/CG rows, not a convergence verdict. For the last complete "
+                "counts later DAV/RMM/CG/CGA rows, not a convergence verdict. For the last complete "
                 "table compare active_max_force_ev_per_ang with a negative EDIFFG in magnitude. "
                 "max_force_ev_per_ang includes fixed atoms. Incomplete or missing evidence cannot verify a force stop."
             ),

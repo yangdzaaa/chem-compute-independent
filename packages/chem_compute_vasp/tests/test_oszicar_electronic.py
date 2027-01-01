@@ -141,3 +141,40 @@ def test_compact_cycle_end_scan_checks_mutation_and_preserves_missing_iterations
     monkeypatch.setattr(electronic, "_load_oszicar", changed)
     result = electronic.scan_cycle_ends(path, blocks.append)
     assert result == {"reason": "artifact_hash_mismatch_or_source_changed"}
+
+
+def test_pending_cga_agrees_with_native_history_across_append_and_restart(tmp_path, monkeypatch):
+    from .test_relaxation_segments import _call
+
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "evidence"))
+    path = tmp_path / "OSZICAR"
+    path.write_text(HEADER + "DAV: 1 -1 -1 -1 4 1\n 1 F= -1 E0= -1 d E = -1\n")
+
+    def read(**options):
+        return _call("vasp_parse_oszicar", path=str(path), **options)
+
+    live = {"incremental": True, "persistent_cursor": True}
+    assert read(**live)["electronic_step_count"] == 1
+    with path.open("a") as stream:
+        stream.write(" CGA: 1 -1.1 -0.1 -0.2 4 0.1")
+    pending = read(**live)
+    assert pending["status"] == "partial" and pending["pending_electronic_steps"] == 0
+    with path.open("a") as stream:
+        stream.write("\n")
+    update = read(**live)
+    assert update["read_strategy"] == "append"
+    full = read()
+    assert full["electronic_history"]["electronic_step_count"] == 2
+    for result in (update, full):
+        assert result["pending_electronic_steps"] == 1
+        assert result["electronic_step_count"] == 2
+        assert result["last_electronic_step"]["delta_energy_ev"] == pytest.approx(-0.1)
+    assert read(**live)["bytes_read"] == 0
+    with path.open("a") as stream:
+        stream.write(" 1 F= -1.1 E0= -1.1 d E = -.1\n")
+    restarted = read(**live)
+    assert restarted["segment"] == 2 and restarted["electronic_step_count"] == 1
+    assert restarted["pending_electronic_steps"] == 0
+    path.write_text("DAV: 1 -2 -1 -1 4 1\n")
+    assert read(**live)["read_strategy"] == "rescan"
+    assert read(**live)["last_free_energy"] is None

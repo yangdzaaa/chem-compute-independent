@@ -24,10 +24,12 @@ from chem_compute_vasp.text_output import outcar_collector
 _HISTORY = 12
 _CACHE_LOCK = Lock()
 _CHECKPOINT_LIMIT = 4 * 1024 * 1024
-_CHECKPOINT_VERSION = "vasp-live-log-v15"
+# A corrected OSZICAR row count should not force replay of unrelated large OUTCARs.
+_CHECKPOINT_VERSION = {"OUTCAR": "vasp-live-log-v15", "OSZICAR": "vasp-live-log-v16"}
 _NUMBER = r"([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?)"
+OSZICAR_ELECTRONIC_PREFIX = re.compile(r"^[ \t]*(?:DAV|RMM|CGA|CG)[ \t]*:", re.M)
 _ELECTRONIC_ROW = re.compile(
-    rf"^\s*(?:DAV|RMM|CG)\s*:\s*(\d+)\s+{_NUMBER}\s+{_NUMBER}\s+{_NUMBER}(?=\s|$)"
+    rf"\s*(\d+)\s+{_NUMBER}\s+{_NUMBER}\s+{_NUMBER}(?=\s|$)"
 )
 _MARKERS = re.compile(
     r"(?im)^[ \t]*(?P<header>vasp\.\d)"
@@ -82,10 +84,10 @@ class OszicarSteps:
                 self.pending = 0
                 if self.live:
                     del self.steps[:-_HISTORY]
-            elif re.match(r"^\s*(DAV|RMM|CG)\s*:", line):
+            elif prefix := OSZICAR_ELECTRONIC_PREFIX.match(line):
                 self.electronic += 1
                 self.pending += 1
-                match = _ELECTRONIC_ROW.match(line)
+                match = _ELECTRONIC_ROW.match(line, prefix.end())
                 if match:
                     energy, delta_e, delta_eps = map(float, match.groups()[1:])
                     self.last = ({
@@ -122,7 +124,7 @@ def _structure(path: Path) -> tuple[int, ...] | None:
 
 
 def _log_version(path, kind, policy, source, poscar, incar) -> str:
-    return hashlib.sha256(repr((_CHECKPOINT_VERSION, str(path), kind, policy, source, poscar, incar)).encode()).hexdigest()
+    return hashlib.sha256(repr((_CHECKPOINT_VERSION[kind], str(path), kind, policy, source, poscar, incar)).encode()).hexdigest()
 
 
 def current_outcar_version(path: Path, policy: str) -> str | None:
@@ -152,7 +154,7 @@ def _sample(file: BinaryIO, size: int) -> tuple[bytes, int]:
 def _checkpoint_file(path: Path, kind: str, prefix_verification: str) -> Path | None:
     if not (root := os.environ.get("CHEM_COMPUTE_EVIDENCE_ROOT")):
         return None
-    folder = Path(root).resolve() / _CHECKPOINT_VERSION
+    folder = Path(root).resolve() / _CHECKPOINT_VERSION[kind]
     try:
         folder.mkdir(mode=0o700, parents=True, exist_ok=True)
         if not folder.is_symlink():

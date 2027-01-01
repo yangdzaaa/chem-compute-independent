@@ -27,7 +27,7 @@ In each task's metrics, `ionic_steps` counts closed OSZICAR footers across
 restarts. `oszicar_last_step` is the last printed ionic index, which may reset.
 `oszicar_last_electronic_iteration` is the final readable electronic N for
 that footer, not a row count. `oszicar_pending_electronic_rows` counts later
-DAV/RMM/CG rows. A trailing incomplete record is flagged and excluded.
+DAV/RMM/CG/CGA rows. A trailing incomplete record is flagged and excluded.
 Read the OUTCAR tail's TOTEN and force independently: files can advance at
 different times. Neither a completed footer nor touching NELM proves the
 calculation finished or failed. Check MD duration with `vasp_parse_aimd`.
