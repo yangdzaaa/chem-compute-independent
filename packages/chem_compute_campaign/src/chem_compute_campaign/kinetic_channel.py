@@ -170,9 +170,9 @@ def recorded_channel(
     names = list(dict.fromkeys(name for hop in hops for name in (hop.initial, hop.final)))
     if selection.pathways:
         names = [row["state_id"] for row in table["rows"]]
-    if selection.pathways and (missing := table.get("unavailable_states")):
+    if selection.pathways and (omitted := table.get("unavailable_states")):
         # A dropped minimum invalidates both adjoining mappings, not independent hops.
-        hops = [hop for hop in hops if hop.initial not in missing and hop.final not in missing]
+        hops = [hop for hop in hops if hop.initial not in omitted and hop.final not in omitted]
     binding = dict(species=names, system_ref=system)
     resolved, _ = _bind_signed_state({"species": {}}, dict(binding, free_energy=table))
     species = resolved["species"]
