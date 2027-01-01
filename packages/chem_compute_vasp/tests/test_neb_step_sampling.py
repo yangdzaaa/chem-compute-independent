@@ -360,3 +360,35 @@ def test_diagnostic_fixed_cell_check_respects_explicit_variable_cell_and_missing
     assert broken["structure_review"]["unreadable_images"] == ["03"]
     assert broken["status"] == "partial"
     assert broken["internal_energy_profile"]["highest_internal_images"] == ["01", "02"]
+
+
+def test_last_common_peak_requires_intact_rows_and_same_iteration_scf(band):
+    _setup(band)
+    first = band / "01/OUTCAR"
+    second = band / "02/OUTCAR"
+    projection = " NEB: projections on to tangent (spring, REAL) 0.03 0.3\n"
+    prior = _log(1, 1).replace(" FORCES:", projection + " FORCES:")
+    first.write_text(HEADER + prior + _log(2, 2))
+    second.write_text(HEADER + prior.replace("TOTEN = -1", "TOTEN = -1.5") + _log(2, 2))
+    osz = band / "02/OSZICAR"
+    osz.write_text(" 1 F= -1.5 E0= -1.5\n 2 F= -2 E0= -2\n")
+    matched = diagnose_band(read_band(band))
+    assert matched["last_common_sample"]["highest_internal_images"] == ["01", "02"]
+    assert matched["last_common_sample"]["missing_tangent_projection"] == ["01", "02"]
+    previous = matched["last_common_sample_with_tangent"]
+    assert previous["step"] == 1 and previous["highest_internal_images"] == ["01"]
+    assert not previous["electronic_markers_complete"]
+    osz.write_text(" 1 F= -1.5 E0= -1.5\n")
+    second.write_text(second.read_text().partition(" Iteration 2")[0])
+    lagged = diagnose_band(read_band(band))
+    assert lagged["common_step"] is None and lagged["last_common_sample"] == previous
+    assert not lagged["internal_energy_profile"]["highest_internal_images"]
+    for bad in (
+        prior.replace(" 8 8 8 0 0 0\n", ""),
+        prior.replace(" POSITION", " aborting loop because EDIFF was not reached\n POSITION"),
+        prior.replace("TOTEN = -1", "TOTEN = -1.2"),
+    ):
+        first.write_text(HEADER + bad + _log(2, 2))
+        report = diagnose_band(read_band(band))
+        assert report["last_common_sample"] is None
+        assert report["images"][0]["energy_ev"] == -2

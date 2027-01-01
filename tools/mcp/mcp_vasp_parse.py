@@ -461,6 +461,33 @@ def _neb_internal_readout(observation: JsonDict, image_ids: list[str]) -> JsonDi
             "missing_endpoint_outputs": missing, "unconverged_images": unfinished}
 
 
+def _neb_sampling_review(directory: Path, observation: JsonDict) -> JsonDict:
+    """Read a bounded diagnostic from these exact bytes, never replace the terminal observation."""
+    from chem_compute_vasp.neb_band import diagnose_band
+    from chem_compute_vasp.neb_band_reader import read_band
+
+    internal = [r for r in observation.get("images", []) if r.get("role") == "internal"]
+    review = {
+        "scope": "internal_images_only_OSZICAR_F_checked_against_OUTCAR_TOTEN",
+        "history_steps": 3, "barrier_verified": False, "transition_state_verified": False,
+        "terminal_steps": {r["image_id"]: r.get("ionic_step") for r in internal},
+        "missing_terminal_optimizer_force": [
+            r["image_id"] for r in internal if r.get("neb_optimizer_max_force_ev_per_ang") is None
+        ],
+        "missing_terminal_tangent_projection": [
+            r["image_id"] for r in internal if r.get("tangent_force_ev_per_ang") is None
+        ],
+    }
+    try:
+        band = diagnose_band(read_band(directory, history_steps=3, allow_missing_images=True))
+    except (ValueError, OSError, TypeError, KeyError, IndexError, ImportError):
+        return {**review, "last_common_sample": None, "history_unavailable": True}
+    return {**review, "last_common_sample": band["last_common_sample"],
+            "last_common_sample_with_tangent": band["last_common_sample_with_tangent"],
+            "unverified_atom_projections": band["unverified_atom_projections"],
+            "newer_cycle_images": band["image_review"]["newer_cycle_images"]}
+
+
 def _project_facade_vasp_parse_neb_outputs(arguments: JsonDict, *, project_root: Path, task_id: str, workdir: Path, output_dir: Path, backend: str, execute_requested: bool, collection: JsonDict | None, delegate) -> JsonDict:
     from output_identity import verified_output_snapshot
     from project_neb import safe_neb_artifact_name
@@ -525,6 +552,7 @@ def _project_facade_vasp_parse_neb_outputs(arguments: JsonDict, *, project_root:
             blockers = list(observation.get("parser_blockers") or [])
             complete = observation.get("status") == "completed" and not blockers
             readout = _neb_internal_readout(observation, image_ids)
+            sampling = _neb_sampling_review(snapshot.directory, observation)
             payload = {
                 "status": "ok" if complete else "partial" if readout else "blocked",
                 "blockers": blockers or ([] if complete else ["neb_parser_observation_incomplete"]),
@@ -548,6 +576,8 @@ def _project_facade_vasp_parse_neb_outputs(arguments: JsonDict, *, project_root:
                     "parser_contract": "chem_compute_vasp.neb_observation.v1",
                     **({"analysis_input_identity": prepared} if prepared else {}),
                     "parser_parameters": {"analysis_kind": "neb"},
+                    "neb_sampling_review": sampling,
+                    "next_step": "最近共同离子步只比较中间像。核对末步同步、电子收敛、NEB 投影力与两端基准后再评估势垒。",
                     "analyze_executed": True,
                     "source_mode": "real.local",
                     "output_collected": True,

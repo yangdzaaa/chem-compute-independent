@@ -84,6 +84,25 @@ def tangent_projection(text: str) -> "tuple[float, float] | None":
     return float(match[1]), float(match[2])
 
 
+def _table(text, width, count=None):
+    rows = []
+    for line in text.splitlines():
+        if not line.strip() or set(line.strip()) == {"-"}:
+            if rows:
+                break
+            continue
+        fields = line.split()
+        if len(fields) != width:
+            break
+        values = tuple(float(x) for x in fields)
+        if not all(math.isfinite(x) for x in values):
+            raise ValueError("nonfinite_force_table")
+        rows.append(values[-3:])
+    if count is not None and len(rows) != count:
+        raise ValueError(f"incomplete_force_table:{width}:{len(rows)}/{count}")
+    return rows
+
+
 def _moment_totals(block: str) -> "list[float] | None":
     """Read the last collinear projection in this iteration only."""
     headers = list(re.finditer(r"^[ \t]*magnetization\s*\(([xyz])\)[ \t]*$", block, re.M))
@@ -137,6 +156,7 @@ def _frames(
     *,
     current_run: "str | None" = None,
     electronic_markers: "list[str] | None" = None,
+    frame_checks: "dict | None" = None,
 ) -> "Iterator[str]":
     """Keep positions and tangents together, before the next SCF iteration."""
     text = current_neb_run(text) if current_run is None else current_run
@@ -191,16 +211,28 @@ def _frames(
             lines = re.findall(r"(?im)^[ \t]*LOOP\+:[^\r\n]*(?=\r?\n)", block[end:])
             if len(lines) == 1 and len(lines[0]) <= 256:
                 timings[str(step)] = lines[0]
-        if step == latest:
-            if electronic_markers is not None:
-                # Keep only marker lines in the last electronic iteration of
-                # this matched ionic step, never earlier cycles or a new DAV.
-                for line in text[iteration:stop].splitlines():
-                    if "EDIFF" in line or "NELM" in line or "self-consistency" in line:
-                        if len(line) > 512 or len(electronic_markers) >= 16:
-                            electronic_markers.clear()
+        if frame_checks is not None:
+            try:
+                count = len(_table(block.partition("\n")[2], 6))
+            except ValueError:
+                count = None
+            frame_checks[str(step)] = dict(rows=count, tangent_reported=tangent_projection(block) is not None,
+                                           markers=[])
+        markers = electronic_markers if step == latest else []
+        if markers is not None and (frame_checks is not None or step == latest):
+            # Bind marker lines to the last electronic iteration of this step only.
+            for line in text[iteration:stop].splitlines():
+                if "EDIFF" in line or "NELM" in line or "self-consistency" in line:
+                    if len(line) > 512 or len(markers) >= 16:
+                        markers.clear()
+                        if step == latest:
                             raise ValueError("neb_electronic_marker_window_invalid")
-                        electronic_markers.append(line)
+                        frame_checks[str(step)]["rows"] = None
+                        break
+                    markers.append(line)
+            if frame_checks is not None:
+                frame_checks[str(step)]["markers"] = markers
+        if step == latest:
             yield block[:end]
 
 
@@ -406,8 +438,9 @@ def read_band(root, restart=False, history_steps=3, inherit_settings=False, *, s
                 row["moments"] = {}
                 row["timings"] = {}
                 row["electronic_markers"] = []
+                row["frame_checks"] = {}
                 frames = list(_frames(out, history, row["moments"], row["timings"], current_run=run,
-                                      electronic_markers=row["electronic_markers"]))
+                                      electronic_markers=row["electronic_markers"], frame_checks=row["frame_checks"]))
                 if len(frames) == 1 and len(frames[0]) <= 2*1024*1024:
                     row["frame"] = frames[0]
                     index = run.rfind("Iteration")

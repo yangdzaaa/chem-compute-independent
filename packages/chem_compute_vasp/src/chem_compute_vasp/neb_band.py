@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 from chem_compute_vasp.calculation_analysis import incar_values
 from chem_compute_vasp.force_metrics import ForceMetrics, poscar_mask_text
-from chem_compute_vasp.neb_band_reader import tangent_projection
+from chem_compute_vasp.neb_band_reader import _table, tangent_projection
 from chem_compute_vasp.neb_progress import electronic_stop
 from chem_compute_vasp.walltime_monitor import parse_outcar_loop_seconds
 
@@ -105,25 +105,6 @@ def restart_path(snapshot, expected_step):
     return build_neb_candidate_path(request, tuple(candidates), from_contcar=True)
 
 
-def _table(text, width, count):
-    rows = []
-    for line in text.splitlines():
-        if not line.strip() or set(line.strip()) == {"-"}:
-            if rows:
-                break
-            continue
-        fields = line.split()
-        if len(fields) != width:
-            break
-        values = tuple(float(x) for x in fields)
-        if not all(math.isfinite(x) for x in values):
-            raise ValueError("nonfinite_force_table")
-        rows.append(values[-3:])
-    if len(rows) != count:
-        raise ValueError(f"incomplete_force_table:{width}:{len(rows)}/{count}")
-    return rows
-
-
 def _project(row, image, tags, top_atoms, structure):
     # Standard NEB: F + (spring_parallel - F_parallel) * unit_tangent.
     # Never infer CI or DNEB contributions from the standard projection.
@@ -179,6 +160,17 @@ def _aligned_history(rows):
         entry = {"step": step}
         if None not in forces:
             entry["max_optimizer_force_ev_per_ang"] = max(forces)
+            if all(item.get("table_checked") and item["electronic_stop"] != "failure_reported"
+                   for item in values):
+                maximum = max(item["energy_ev"] for item in values)
+                entry.update(
+                    highest_internal_images=[row["image_id"] for row, item in zip(rows, values, strict=True)
+                                             if item["energy_ev"] == maximum],
+                    max_energy_ev=maximum,
+                    electronic_markers_complete=all(item["electronic_stop"] == "ediff_reported" for item in values),
+                    missing_tangent_projection=[row["image_id"] for row, item in zip(rows, values, strict=True)
+                                                if not item["tangent_reported"]],
+                )
             times = [item.get("ionic_loop_seconds") for item in values]
             if None not in times:
                 shortest, longest = min(times), max(times)
@@ -312,6 +304,12 @@ def diagnose_band(snapshot, top_atoms=3, moment_atoms_1based=None):
         # A failed frame check suppresses its summary in this result only.
         history = [dict(entry) for entry in image.get("history", [])]
         for item in history:
+            if evidence := image.get("frame_checks", {}).get(str(item["step"])):
+                item["electronic_stop"] = electronic_stop(evidence["markers"])
+                item["tangent_reported"] = evidence["tangent_reported"]
+                item["table_checked"] = image_id in structures and evidence["rows"] == len(structures[image_id][0])
+                if not item["table_checked"]:
+                    item.pop("optimizer_max_ev_per_ang", None)
             line = image.get("timings", {}).get(str(item["step"]), "")
             if line and (sample := parse_outcar_loop_seconds(line)) and sample[0] == "LOOP+":
                 item["ionic_loop_seconds"] = sample[1]
@@ -359,6 +357,7 @@ def diagnose_band(snapshot, top_atoms=3, moment_atoms_1based=None):
     threshold = float(tags.get("EDIFFG", "0").upper().replace("D", "E"))
     threshold = -threshold if math.isfinite(threshold) and threshold < 0 else None
     aligned = _aligned_history(rows) if comparable else []
+    peaks = [h for h in aligned if h.get("highest_internal_images")]
     timed = [h for h in aligned if "step_max_seconds" in h]
     matched = complete and len(timed) == len(aligned) and bool(timed)
     counts: dict[str, int] = {}
@@ -385,6 +384,10 @@ def diagnose_band(snapshot, top_atoms=3, moment_atoms_1based=None):
                 },
                 collection_issues_by_image=collection_issues,
                 images=rows, band_history=aligned, timing=timing,
+                last_common_sample=peaks[-1] if peaks else None,
+                last_common_sample_with_tangent=next(
+                    (h for h in reversed(peaks) if not h["missing_tangent_projection"]), None
+                ),
                 unverified_atom_projections={r["image_id"]: r["projection_status"] for r in rows
                                              if r["projection_status"] != "verified_against_optimizer_max"},
                 local_moments=_site_moments(rows, snapshot["images"], tags, moment_atoms_1based, top_atoms,
