@@ -165,6 +165,15 @@ class ProjectAnalysisService:
             document: dict[str, Any] = json.loads(stream.read())
             return document
 
+    def _archive_snapshot(self, request: dict[str, Any]) -> tuple[dict[str, Any], str]:
+        options = request.get("parameters") or {}
+        if "expected_sha256" in options and ("document" in request or not request.get("path")):
+            raise ValueError("pinned_analysis_requires_single_saved_path")
+        raw, digest = self._source(request["path"])
+        if options.get("expected_sha256", digest) != digest:
+            raise ValueError("analysis_archive_revision_mismatch")
+        return json.loads(raw), digest
+
     def _save(self, path: str, document: dict[str, Any], base: str | None = None) -> dict[str, Any]:
         saved = self.files.save(path, {"format": "text", "type": "file",
             "content": json.dumps(document, ensure_ascii=False, allow_nan=False, indent=2) + "\n", "base_sha256": base})
@@ -603,9 +612,8 @@ class ProjectAnalysisService:
                 return {**self._save(request["output_path"], document, request.get("base_sha256")), "parser_reused": reused}
             return {"status": "ok", "document": document, "parser_reused": reused}
         if operation == "load":
-            raw, digest = self._source(request["path"])
-            document = json.loads(raw)
-            loaded = {"status": "ok", "document": document, "sha256": digest}
+            document, digest = self._archive_snapshot(request)
+            loaded: dict[str, Any] = {"status": "ok", "document": document, "sha256": digest}
             if isinstance(document, dict) and document.get("schema_version") == "molecular.summary.v1":
                 from chem_compute_ops.molecular_summaries import (
                     ensemble_templates,
@@ -770,6 +778,7 @@ class ProjectAnalysisService:
                     replay["plot"] = self._save_plot(request, chart)
             return self._finish(request, replay)
         paired_plot: ScientificPlot | None = None
+        export_source: dict[str, Any] | None = None
         if operation == "export_data" and {"plot_series", "plot_ensemble"}.intersection(request.get("parameters") or {}):
             from chem_compute_core.molecular_cycles import archived_populations
             from chem_compute_core.molecular_spectra import (
@@ -812,6 +821,11 @@ class ProjectAnalysisService:
                     series.source.spectrum_parameters["archive_source"] = archive
                 else:
                     series.source.field_parameters["archive_source"] = archive
+        elif operation == "export_data" and "expected_sha256" in (request.get("parameters") or {}):
+            document, digest = self._archive_snapshot(request)
+            export_source = {"path": request["path"], "sha256": digest, "analysis_id": document.get("analysis_id")}
+            request = {**request, "parameters": {k: v for k, v in request["parameters"].items()
+                                                 if k != "expected_sha256"}}
         elif operation == "scene" and "document" not in request:
             raw, digest = self._source(request["path"])
             document = json.loads(raw)
@@ -887,6 +901,8 @@ class ProjectAnalysisService:
             result = getattr(molecular, operation)(document, **parameters)
         elif operation == "export_data":
             exported = self._export_data(request, document)
+            if export_source is not None:
+                exported["archive_source"] = export_source
             if paired_plot is not None:
                 exported.update(archive_source=document["archive_source"], plot=self._save_plot(request, paired_plot))
             return {"status": "exported", "result": exported}

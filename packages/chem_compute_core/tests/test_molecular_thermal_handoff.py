@@ -7602,3 +7602,32 @@ def test_vibration_archive_orca_raman_rebuilds_without_reindexing(analysis, deta
     sticks = new["source"]["spectrum_parameters"]["raw_sticks"]
     assert [line["mode_index"] for line in sticks] == [5, 6, 8]
     assert [line["activity_angstrom4_dalton"] for line in sticks] == [3, 2, 1]
+
+
+def test_single_export_pins_moved_archive_not_same_name_replacement(analysis):
+    root, call = analysis
+    args, _ = _ir_overlay(analysis, "ir-revisions")
+    first = call(**args, output_path="ir-results.json")
+    args["parameters"]["ensemble"]["fwhm"] = 25
+    second = call(**args, output_path="ir-results.json", base_sha256=first["sha256"])
+    assert second["analysis_id"] != first["analysis_id"]
+    source = dict(path=first["path"], parameters=dict(expected_sha256=first["sha256"]))
+    target = dict(operation="export_data", output_path="exported-ir.xlsx", format="xlsx")
+    for request in (dict(operation="load"), target):
+        assert call(**request, **source)["blockers"] == ["analysis_archive_revision_mismatch"]
+    assert not (root / target["output_path"]).exists()
+    latest = call(operation="load", path=second["path"])
+    assert latest["sha256"] == second["sha256"]
+    source["parameters"]["expected_sha256"] = second["sha256"]
+    assert call(**target, **source, document=latest["document"])["blockers"] == [
+        "pinned_analysis_requires_single_saved_path"
+    ]
+    assert call(operation="load", **source) == latest
+    receipt = call(**target, **source)
+    assert receipt["archive_source"] == {
+        key: second[key] for key in ("path", "sha256", "analysis_id")
+    }
+    book = load_workbook(root / target["output_path"], read_only=True)
+    header, row, *_ = book["Spectra"].values
+    assert json.loads(row[header.index("request")])["fwhm"] == 25
+    book.close()
