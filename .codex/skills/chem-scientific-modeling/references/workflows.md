@@ -96,11 +96,17 @@ SD 吸附物的 `mapped_adsorbate.source_ctab_atoms` 按输入顺序列出同位
 
 省略 `fixed_layer_indices` 时从已核对的清单读取，缺清单时不推断预期固定层。显式 `[]` 表示要求无固定行。部分固定另核对 `frozen_direct_axes`，斜胞中 Direct 轴沿晶格方向。约束分组须与载体和吸附物行号一致。映射失败时回查父结构、元素顺序、零基源行号和约束，重新生成匹配的清单，不能只更新校验和。
 
+## 双齿吸附物的末态复核：一个锚点离开表面、单齿位姿与脱附
+
 以下示例用三行 Cu 和 O、C、O 三行吸附物，底层第 2 行全冻结。两端分别接触第 0、1 行 Cu。使用实际体系的物种、位点和结合方式确定接触范围。示例的 `ranges` 为距离与 ASE 共价半径和之比。局部修正用 `pair_ranges`，键由升序的两个零基行号拼成，如 `"1-5"`。每条 `required_contacts` 按吸附物、底物的顺序填写。
 
 ```json mcp=structure_adsorption_preflight case=two_anchors
 {"server":"structure","tool":"structure_adsorption_preflight","arguments":{"structure_path":"/project/POSCAR.OCO","slab_indices":[0,1,2],"adsorbate_indices":[3,4,5],"fixed_layer_indices":[2],"adsorbate_bond_pairs":[[3,4],[4,5]],"xy_centering_policy":"off","reference":{"path":"/project/POSCAR.OCO","target_indices":[0,1,2,3,4,5]},"adsorption":{"required_contacts":[[3,0],[5,1]],"ranges":{"Cu-Cu":[0.5,1.35],"Cu-O":[0.55,1.2],"Cu-N":[0.55,1.12],"C-Cu":[0.6,1.1],"O-O":[0.45,1.25],"N-O":[0.45,1.25],"C-O":[0.65,1.17],"C-N":[0.65,1.17]}}}}
 ```
+
+示例用同一文件核对初态。比较末态时把 `structure_path` 改为末态路径，按行序更新映射、分组和各边的目标行号，保留初态参照与原要求。看 `reference_comparison.endpoint_contact_state` 和逐边的 `adsorption.contacts`、`lost_contacts`。例如 N/O 双齿分子的 N 远离、O 仍接触，分子图保持且齿数从 2 降到 1，属于 `contacted` 下的 `anchor_switch`，不能沿用原双齿标签，也不等于脱附。缺少 Cu–O 等接触判据时可能是 `unknown`；只有 `no_contact` 才表示按完整判据未见任何接触，仍需另核脱附。
+
+保留初末态文件、摘要、原清单与比较报告。复核分子连接、剩余接触、意外接触和碰撞后，另开单齿候选：以末态为输入，显式给出核对后的目标行分组、固定行、分子键和新模式的 `required_contacts`，不传旧清单或旧参照。下一轮再用该末态作 `reference.path`，不能用自比通过替代原来的变化记录。
 
 检查 `adsorption.fragment_contacts` 中的接触边数 `coordination` 和参与接触的吸附物原子数 `denticity`。同一个 O 桥联两个金属时两者分别为 2、1，两个 O 各接触一个金属时分别为 2、2。多分子用 `fragments` 分开声明。意外接触、断失接触或缺乏范围都要复核，即使参考结构也有同一偏差。周期像按法向真空间隙展开计算高度，原始越界仍会提示。
 
