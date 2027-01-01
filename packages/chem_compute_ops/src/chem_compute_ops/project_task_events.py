@@ -444,6 +444,17 @@ def _submission_values(record: Any, previous: Any, arguments: dict[str, Any], re
 
 def _observation_values(record: Any, previous: Any, result: dict[str, Any], *, action: Any,
                         same_calculation: Any, same_attempt: bool) -> None:
+    # Volatile observations (including logs) stay out of history. Preserve
+    # only the matched process exit when it is actually observed.
+    if action in {"status", "monitor", "reconcile"} and result.get("local_terminal_confirmed") is True:
+        terminal = tasks._local_exit_observation({**record, "last_observation": result})
+        if terminal:
+            record["local_exit"] = {key: terminal[key] for key in (
+                "local_run_id", "local_process_status", "local_terminal_confirmed", "exit_code"
+            ) if key in terminal}
+            record["local_exit"]["blockers"] = tasks._local_exit_codes(terminal)
+    elif same_attempt and previous.get("local_exit"):
+        record["local_exit"] = previous["local_exit"]
     if (
         same_attempt
         and previous.get("scheduler_terminal_confirmed") is True

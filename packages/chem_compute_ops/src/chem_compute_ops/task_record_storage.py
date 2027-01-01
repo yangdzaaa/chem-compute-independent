@@ -236,6 +236,7 @@ def meaningful_task_change(previous: JsonDict, record: JsonDict, result: JsonDic
         "local_run_id",
         "local_process_status",
         "local_terminal_confirmed",
+        "local_exit",
         "input_identity",
         "output_identity",
         "incomplete_collection",

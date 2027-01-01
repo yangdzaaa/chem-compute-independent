@@ -63,8 +63,11 @@ def test_reopen_mixed_local_failures_after_collection_refused(project_root):
         (directory / "local-run-exit.json").write_text(json.dumps(receipt))
         assert call("status", task_id=task, execute=True, receipt_detail="full")["status"] == status
         if status != "completed":
+            pinned = call("tasks", task_id=task, view="results")["task"]["task_record_ref"]
             blocked = call("collect", task_id=task, artifact_names=[output], execute=True, receipt_detail="full")
             assert "completed_local_run_required" in blocked["blockers"]
+            old = call("tasks", record_ref=pinned, view="results")["task"]
+            assert old["historical"] and old["exit_code"] == code and old["stage"] == status
 
     tools = server.build_tools("compute")
     summary = {row["task_id"]: row for row in call("tasks")["tasks"]}
@@ -98,6 +101,7 @@ def test_local_exit_is_run_scoped(project_root, terminal, code):
     previous = latest_task(args)
     if terminal != "completed":
         legacy = dict(previous, action="collect", lifecycle_stage="planned", status="blocked")
+        legacy.pop("local_exit")
         assert recorded_result_card(legacy)["stage"] == terminal
         assert "exit_code" not in recorded_result_card(dict(legacy, local_run_id="b" * 32))
     save_task_event(args, action="submit", result=dict(
@@ -107,3 +111,26 @@ def test_local_exit_is_run_scoped(project_root, terminal, code):
     assert new["stage"] == "submitted" and new["next_action"] == "monitor"
     assert not new.get("local_terminal_confirmed") and "exit_code" not in new
     assert recorded_result_card(previous)["exit_code"] == code
+
+
+def test_local_exit_correction_keeps_distinct_pinned_version(project_root):
+    from chem_compute_ops.project_task_store import (
+        latest_task,
+        read_task_record,
+        recorded_result_card,
+    )
+    from chem_compute_ops.task_record_storage import task_record_ref
+
+    args = dict(project_root=str(project_root), task_id="failed-run", engine="orca", backend="local")
+    failure = dict(status="failed", local_process_status="failed", local_terminal_confirmed=True,
+                   exit_code=7, local_run_id="b" * 32)
+    save_task_event(args, action="status", result=failure)
+    original = task_record_ref(latest_task(args))
+    save_task_event(args, action="status", result=dict(failure, logs={"text": "not archived"}))
+    assert original == task_record_ref(latest_task(args))
+    save_task_event(args, action="status", result=dict(failure, exit_code=8))
+    current = latest_task(args)
+    assert original != task_record_ref(current) and recorded_result_card(current)["exit_code"] == 8
+    prior = read_task_record(original, args)
+    assert "last_observation" not in prior and "logs" not in prior["local_exit"]
+    assert recorded_result_card(prior)["exit_code"] == 7

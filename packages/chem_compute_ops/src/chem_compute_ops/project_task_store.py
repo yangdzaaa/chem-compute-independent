@@ -880,9 +880,14 @@ def _pending_cancellations(record: JsonDict) -> JsonDict:
                   and checked.get("run_id") != receipt["run_id"]}}
 
 
+def _local_exit_codes(observation: JsonDict) -> list[str]:
+    return [code for code in _safe_authority_messages(observation.get("blockers"))
+            if re.fullmatch(r"local_run_[a-z0-9_]+", code)]
+
+
 def _local_exit_observation(record: JsonDict) -> JsonDict:
     """Only a terminal observation of this local run can explain its exit."""
-    observed = record.get("last_observation")
+    observed = record.get("local_exit") or record.get("last_observation")
     if (
         record.get("local_run_id") and record.get("local_terminal_confirmed") is True
         and isinstance(observed, dict) and observed.get("local_terminal_confirmed") is True
@@ -1112,10 +1117,7 @@ def _recovery_card(record: JsonDict, analysis: JsonDict | None) -> JsonDict:
     if "exit_code" in local:
         recovery["exit_code"] = local["exit_code"]
     if local.get("local_process_status") in {"failed", "timeout"}:
-        failure_codes = sorted(set(failure_codes).union(
-            code for code in _safe_authority_messages(local.get("blockers"))
-            if re.fullmatch(r"local_run_[a-z0-9_]+", code)
-        ))
+        failure_codes = sorted(set(failure_codes).union(_local_exit_codes(local)))
     if failed_stage := _scheduler_failure_stage(record):
         recovery["scheduler_failure_stage"] = failed_stage
     if context.get("aimd_run_id") and next_action in {"prepare", "recover", "analyze"}:
