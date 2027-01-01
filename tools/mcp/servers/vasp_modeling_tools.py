@@ -30,6 +30,7 @@ from chem_compute_vasp.incar_annotations import missing_task_parameter_reasons
 from chem_compute_vasp.input_compile import (
     VaspExplicitInputRenderingReceipt,
     VaspExplicitInputRenderingRequest,
+    VaspInputRenderingRequest,
     VaspKpointsSpec,
     VaspPotcarPolicyManifest,
     render_explicit_vasp_input_bundle,
@@ -1038,6 +1039,17 @@ def vasp_modeling_rank_candidates(arguments: JsonDict) -> JsonDict:
     }
 
 
+def _render_sampling_review(request: VaspExplicitInputRenderingRequest | VaspInputRenderingRequest) -> JsonDict | None:
+    """Expose the pinned grid without modifying the receipt or requiring a separate parser."""
+    if "KSPACING" not in request.incar_tags or request.kpoints is None:
+        return None
+    from chem_compute_vasp.periodic_sampling import kspacing_review
+
+    grid = request.kpoints.model_dump(mode="json")
+    grid["mode"] = request.kpoints.mode.capitalize()
+    return kspacing_review(request.incar_tags, grid)
+
+
 def vasp_modeling_reevaluation_render(arguments: JsonDict) -> JsonDict:
     context = _required_context(arguments)
     record = PreoptimizationRecord.model_validate(arguments.get("record"))
@@ -1062,6 +1074,7 @@ def vasp_modeling_reevaluation_render(arguments: JsonDict) -> JsonDict:
         vasp_version=arguments.get("vasp_version"),
     )
     receipt = render_vasp_input_bundle(request)
+    sampling = _render_sampling_review(request)
     return {
         "status": "ok",
         "operation": "vasp_reevaluation_render",
@@ -1070,7 +1083,9 @@ def vasp_modeling_reevaluation_render(arguments: JsonDict) -> JsonDict:
             missing_task_parameter_reasons(request.incar_tags, request.parameter_reasons)
         ),
         "qualification_ceiling": "engineering_validation",
+        **({"sampling_review": sampling} if sampling else {}),
         "warnings": [
+            *([sampling["code"]] if sampling else []),
             "rendering creates an in-memory input receipt only",
             "final-input approval, materialization, POTCAR verification, and submission remain separate gates",
         ],
@@ -1134,6 +1149,7 @@ def _explicit_render(arguments: JsonDict, *, restore: bool) -> JsonDict:
             json.dumps(payload, allow_nan=False)
         )
         receipt = render_explicit_vasp_input_bundle(request)
+    sampling = _render_sampling_review(receipt.request)
     return {
         "status": "ok",
         "operation": "vasp_input_restore" if restore else "vasp_input_render",
@@ -1143,7 +1159,9 @@ def _explicit_render(arguments: JsonDict, *, restore: bool) -> JsonDict:
         "missing_incar_parameter_reasons": list(receipt.missing_incar_parameter_reasons),
         "side_effects_executed": False,
         "qualification_ceiling": "engineering_validation",
+        **({"sampling_review": sampling} if sampling else {}),
         "warnings": [
+            *([sampling["code"]] if sampling else []),
             "In-memory rendering only; no file materialization, POTCAR verification or execution.",
             "Source references are caller declarations, not authenticated evidence.",
             "Charge, spin and method metadata do not infer INCAR electronic-state settings.",

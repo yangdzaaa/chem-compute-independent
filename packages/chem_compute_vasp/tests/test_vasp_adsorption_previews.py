@@ -207,6 +207,12 @@ def _check_group_publication(run, project, seed, paths, monkeypatch):
     draft = run(tool, **args)
     assert draft["status"] == "preview" and not dest.exists()
     assert set(draft["common"]) == {"INCAR", "KPOINTS"}
+    assert all("sampling_review" not in row for row in draft["results"])
+    conflict = run(tool, **dict(args, incar_overrides={"KSPACING": 0.16}))
+    assert conflict["status"] == "preview" and not dest.exists()
+    assert conflict["common"]["KPOINTS"] == draft["common"]["KPOINTS"]
+    for item in conflict["results"]:
+        assert item["sampling_review"]["ignored_incar"] == {"KSPACING": "0.16"}
     assert all("INCAR" not in row and "KPOINTS" not in row for row in draft["results"])
     assert run(tool, **dict(args, write=True, expected_batch_sha256=draft["batch_sha256"]))[
         "blockers"

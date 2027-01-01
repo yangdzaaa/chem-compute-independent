@@ -518,3 +518,32 @@ def test_direct_invalid_schema_cannot_trigger_source_reads(publication_case, mon
             result = module.vasp_input_publish({**publication_case, field: value})
             assert result["status"] == "BLOCK", result
             assert not result["write_attempted"]
+
+
+def test_spacing_notice_survives_restore_without_revising_receipt(publication_case):
+    server = load_chem_mcp_server()
+    request = copy.deepcopy(publication_case["receipt"]["request"])
+    request.pop("execution_mode")
+    request["incar_tags"]["KSPACING"] = .18
+    request["parameter_reasons"]["KSPACING"] = "合成测试保留已声明的间距以核对优先级。"
+
+    def invoke(tool, **args):
+        response = server.chem_compute_call_tool({
+            "server": "vasp", "execution_mode": "assist", "tool": tool, "arguments": args,
+        })
+        assert response["call_status"] == "ok", response.get("error")
+        return response["result"]
+
+    preview = invoke("vasp_input_render", request=request)
+    pinned = dict(receipt=preview["render_receipt"], receipt_sha256=preview["receipt_sha256"])
+    assert "sampling_review" not in pinned["receipt"]
+    restored = invoke("vasp_input_restore", **pinned)
+    assert restored["receipt_sha256"] == pinned["receipt_sha256"]
+    written = call(publication_case | pinned)["result"]
+    replay = call(written["replay_request"])["result"]
+    assert written["manifest"]["receipt"] == pinned["receipt"]
+    assert written["manifest_sha256"] == replay["manifest_sha256"]
+    for result in (preview, restored, written, replay):
+        assert "incar_kspacing_ignored_by_kpoints" in result["warnings"]
+        assert result["sampling_review"]["mesh"] == [3, 3, 1]
+        assert result["sampling_review"]["ignored_incar"] == {"KSPACING": "0.18"}

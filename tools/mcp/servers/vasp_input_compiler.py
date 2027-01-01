@@ -1085,9 +1085,14 @@ def _compile_input_bundle(arguments: JsonDict, *, batch_child: bool = False) -> 
         )
     sampling = None
     if "KSPACING" in tags and files["KPOINTS"]:
-        grid = observed_kpoints_mesh(files["KPOINTS"])
-        grid["mode"] = kpoints_plan["mode"]
-        sampling = kspacing_review(tags, grid)
+        # Both the built-in plan and verified VASPKIT mesh already give
+        # the actual divisions. Line-mode plans have no regular grid.
+        mode = kpoints_plan["mode"]
+        sampling = kspacing_review(tags, {
+            "mode": {"Slab-2D": "Gamma", "Monkhorst-Pack": "Monkhorst"}.get(mode, mode),
+            "mesh": None if mode == "Line-mode" else kpoints_plan["mesh"],
+            "shift": None if mode == "Line-mode" else kpoints_plan.get("shift", [0.0] * 3),
+        })
         if sampling:
             incar_annotation_warnings.append(sampling["message"])
     if missing_incar_parameter_reasons:

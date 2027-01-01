@@ -20,7 +20,7 @@ from servers.authorization import (
     assert_no_reparse_path,
     resolve_project_root,
 )
-from servers.vasp_modeling_tools import _explicit_render_schema
+from servers.vasp_modeling_tools import _explicit_render_schema, _render_sampling_review
 
 MAX_POTCAR_BYTES = 128 * 1024 * 1024
 MANIFEST_NAME = "input-publication.json"
@@ -201,6 +201,7 @@ def vasp_input_publish(arguments: JsonDict) -> JsonDict:
         digest = hashlib.sha256(manifest_bytes).hexdigest()
         if payload.get("expected_manifest_sha256", digest) != digest:
             raise ValueError("project input publication manifest differs from pinned digest")
+        sampling = _render_sampling_review(receipt.request)
         write_attempted = True
         publication = _publish_vasp_compiled_inputs(
             workdir, {MANIFEST_NAME: manifest_bytes, **planned} if payload.get("record_manifest") else planned
@@ -215,7 +216,9 @@ def vasp_input_publish(arguments: JsonDict) -> JsonDict:
             **({"manifest_path": str(workdir / MANIFEST_NAME)} if payload.get("record_manifest") else {}),
             manifest_sha256=digest,
             replay_request={**payload, "expected_manifest_sha256": digest},
+            **({"sampling_review": sampling} if sampling else {}),
             warnings=[
+                *([sampling["code"]] if sampling else []),
                 "Source content hashes do not authenticate POTCAR licensing, identity or scientific suitability.",
                 "Single-file exclusive publication is not a multi-file or power-loss transaction.",
                 "Retain original sources for replay; failures after write_attempted may leave complete files.",
