@@ -276,8 +276,12 @@ POSCAR shortcut in the runbook (`local_mesh_scan`; ≤10,000 atoms, ≤8 MB). Su
 Use `expected_settings.mesh` for an encut scan or `expected_settings.ENCUT`
 for a kpoints scan. For encut_kpoints, supply a request_id and
 `values={"encut":[400,450],"kpoints":[[3,3,3],[5,5,5]]}` plus a positive
-`interaction_tolerance_ev_per_atom`. Only the mesh scan supports a partially
-periodic cell. Fixed settings carry over to each preview. The default mesh is
+`interaction_tolerance_ev_per_atom`. For a chain or sheet all three scans require
+a full-rank supercell and one unshifted point per vacuum axis. For example,
+a chain periodic along b can use `[[1,3,1],[1,5,1]]` for the cross scan
+and a separate `encut` scan at fixed `expected_settings.mesh=[1,5,1]`.
+A boxed molecule supports only `encut` at `[1,1,1]`. These scans test
+sampling and cutoff, not vacuum convergence. Fixed settings carry over to each preview. The default mesh is
 Gamma centered with zero shift; use `scheme="Monkhorst"` or an explicit
 `shift` inside expected_settings to change it. Keep the source file unchanged
 and check point keys before writing any individual bundle. A CONTCAR here is

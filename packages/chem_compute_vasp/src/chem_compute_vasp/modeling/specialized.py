@@ -98,6 +98,41 @@ def _review_parameters(axis: str, parameters: dict[str, Any]) -> set[str]:
     return optional
 
 
+def _scan_sampling(source: LocalStructureSnapshot, axis: str, parameters: dict[str, Any]) -> dict[str, Any]:
+    """Only fixed-cell scans can reuse physical axes without a geometry transform."""
+    if not source.species:
+        raise ValueError("periodic_source_required")
+    if all(source.pbc):
+        return {}
+    if (axis not in ("kpoints", "encut", "encut_kpoints") or parameters.get("observable")
+            or (not any(source.pbc) and axis != "encut")):
+        raise ValueError("periodic_source_required")
+    if np.linalg.matrix_rank(source.lattice_angstrom) != 3:
+        raise ValueError("convergence_requires_full_supercell")
+    limits = parameters.get("maximum_reciprocal_spacing_inv_angstrom")
+    if limits and any(not active and limit is not None for active, limit in zip(source.pbc, limits, strict=True)):
+        raise ValueError("vacuum_axis_spacing_limit_must_be_null")
+    expected = parameters.get("expected_settings", {})
+    shift = expected.get("shift", [0, 0, 0])
+    if (not isinstance(shift, list) or len(shift) != 3
+            or any(type(v) not in (int, float) or not np.isfinite(v) for v in shift)
+            or expected.get("scheme", "Gamma") not in ("Gamma", "Monkhorst")):
+        raise ValueError("convergence_invalid_scheme_or_shift")
+    sampling: dict[str, Any] = {}
+    if "shift" in expected:
+        sampling["shift"] = shift
+    if "scheme" in expected:
+        sampling["kpoints_strategy"] = expected["scheme"].lower()
+    if axis == "encut":
+        mesh = expected.get("mesh")
+        if not isinstance(mesh, list) or len(mesh) != 3 or any(type(n) is not int or n < 1 for n in mesh):
+            raise ValueError("convergence_encut_requires_expected_settings_mesh")
+        sampling["kpoints"] = mesh
+    if issues := grid_problems(source.pbc, sampling.get("kpoints", [1, 1, 1]), shift):
+        raise ValueError(issues[0])
+    return {"fixed_sampling": sampling} if sampling else {}
+
+
 def _convergence_series(request: dict[str, Any], parameters: dict[str, Any]) -> list[dict[str, Any]]:
     from math import prod
 
@@ -174,18 +209,7 @@ def _convergence_series(request: dict[str, Any], parameters: dict[str, Any]) -> 
     if not isinstance(values, list) or not 3 <= len(values) <= 32:
         raise ValueError("convergence_requires_3_to_32_points")
     source = LocalStructureSnapshot.model_validate(request["source_structure"])
-    # Only a fixed-cell mesh scan can reuse low-dimensional snapshots directly.
-    # Surface references and cell transformations have their own geometry contracts.
-    if not source.species or (not all(source.pbc) and (
-        axis != "kpoints" or not any(source.pbc) or observable
-    )):
-        raise ValueError("periodic_source_required")
-    if not all(source.pbc):
-        if np.linalg.matrix_rank(source.lattice_angstrom) != 3:
-            raise ValueError("convergence_requires_full_supercell")
-        limits = parameters.get("maximum_reciprocal_spacing_inv_angstrom")
-        if limits and any(not active and limit is not None for active, limit in zip(source.pbc, limits, strict=True)):
-            raise ValueError("vacuum_axis_spacing_limit_must_be_null")
+    sampling = _scan_sampling(source, axis, parameters)
     if observable:
         reference = LocalStructureSnapshot.model_validate(parameters["reference_structure"])
         if not all(reference.pbc) or not reference.species:
@@ -239,7 +263,7 @@ def _convergence_series(request: dict[str, Any], parameters: dict[str, Any]) -> 
                 atoms.center(vacuum=gap / 2, axis=2)
             atoms = atoms[sorted(range(len(atoms)), key=lambda i: source.species.index(atoms[i].symbol))]
             snapshot = _snapshot_with_constraints(atoms, key)
-        meta = {"role": "scan", "axis": axis, "value": value}
+        meta = {"role": "scan", "axis": axis, "value": value, **sampling}
         if observable:
             area = float(np.linalg.norm(np.cross(*atoms.cell.array[:2])))
             if not np.isfinite(area) or area <= 0:
@@ -326,11 +350,13 @@ def _cutoff_mesh_series(request: dict[str, Any], parameters: dict[str, Any]) -> 
     ) or meshes[0] == meshes[1] or any(a > b for a, b in zip(*meshes, strict=True))):
         raise ValueError("cutoff_mesh_requires_two_increasing_meshes")
     source = LocalStructureSnapshot.model_validate(request["source_structure"])
-    if not all(source.pbc) or not source.species:
-        raise ValueError("periodic_source_required")
+    sampling = _scan_sampling(source, "encut_kpoints", parameters)
+    for mesh in meshes:
+        if issues := grid_problems(source.pbc, mesh, (0, 0, 0)):
+            raise ValueError(issues[0])
     constraints = {k: request[k] for k in ("selective_dynamics_flags",) if k in request}
     return [_entry(f"point-{index:03d}", source, {
-        **constraints,
+        **constraints, **sampling,
         "role": "scan", "axis": "encut_kpoints", "value": {"encut": cutoff, "kpoints": mesh},
     }) for index, (cutoff, mesh) in enumerate(product(cutoffs, meshes))]
 
@@ -416,15 +442,16 @@ def point_input(entry: dict[str, Any]) -> dict[str, Any]:
         if axis == "encut":
             args["incar_overrides"] = {"ENCUT": value}
         return args
+    flags = entry.get("structure", {}).get("pbc")
+    sampling = dict(entry["metadata"].get("fixed_sampling", {}))
+    if flags and not all(flags):
+        sampling["periodic_boundary_flags"] = list(flags)
     if axis == "encut":
-        return {"incar_overrides": {"ENCUT": value}}
+        return {**sampling, "incar_overrides": {"ENCUT": value}}
     if axis == "kpoints":
-        flags = entry.get("structure", {}).get("pbc")
-        if flags and not all(flags):
-            return {"kpoints": value, "periodic_boundary_flags": list(flags)}
-        return {"kpoints": value}
+        return {**sampling, "kpoints": value}
     if axis == "encut_kpoints":
-        return {"incar_overrides": {"ENCUT": value["encut"]}, "kpoints": value["kpoints"]}
+        return {**sampling, "incar_overrides": {"ENCUT": value["encut"]}, "kpoints": value["kpoints"]}
     return {"poscar_content": entry["poscar"]}
 
 
@@ -1678,7 +1705,7 @@ def read_specialized_observation(directory: str, entry: dict[str, Any], *, obser
                 or not np.array_equal(planned_mesh.kpts, run.kpoints.kpts)
                 or not np.allclose(planned_mesh.kpts_shift, run.kpoints.kpts_shift, rtol=0, atol=1e-10)):
             raise ValueError("convergence_collected_kpoints_mismatch")
-        if axis == "kpoints" and not all(expected.pbc):
+        if axis in ("kpoints", "encut", "encut_kpoints") and not all(expected.pbc):
             for grid in (planned_mesh, run.kpoints):
                 if issues := grid_problems(expected.pbc, grid.kpts[0], grid.kpts_shift):
                     raise ValueError(issues[0])

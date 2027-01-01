@@ -268,11 +268,11 @@ def test_missing_or_mismatched_final_output_never_borrows_prior_step(tmp_path, d
         read_specialized_observation(str(tmp_path), entry)
 
 
-@pytest.mark.parametrize(("kind", "terminal", "converged"), [
-    (kind, terminal, True) for kind in ("phonon", "elastic", "defect", "convergence")
+@pytest.mark.parametrize(("kind", "terminal", "converged", "wire"), [
+    (kind, terminal, True, False) for kind in ("phonon", "elastic", "defect", "convergence")
     for terminal in ("completed", "failed", "cancelled", "unknown")
-] + [("convergence", "completed", False)])
-def test_finite_series_real_generators_to_analysis_with_wait_and_resume(tmp_path, kind, terminal, converged):
+] + [("convergence", "completed", False, False), ("convergence", "completed", True, True)])
+def test_finite_series_real_generators_to_analysis_with_wait_and_resume(tmp_path, kind, terminal, converged, wire):
     from chem_compute_vasp.modeling import (
         DefectFormationEnergyRequest,
         ElasticAnalysisRequest,
@@ -283,6 +283,11 @@ def test_finite_series_real_generators_to_analysis_with_wait_and_resume(tmp_path
     )
 
     inputs = inputs_for(tmp_path, kind)
+    if wire:
+        model = inputs["modeling_request"]
+        source = LocalStructureSnapshot.model_validate(model["source_structure"])
+        model["source_structure"] = source.model_copy(update={"pbc": (False, True, False)}).model_dump(mode="json")
+        inputs["analysis_parameters"]["expected_settings"] = {"mesh": [1]*3, "shift": [0]*3, "scheme": "Gamma"}
     series = build_specialized_series(kind, inputs["modeling_request"], inputs["analysis_parameters"])
     by_key = {item["key"]: item for item in series}
     calls = []
@@ -312,7 +317,11 @@ def test_finite_series_real_generators_to_analysis_with_wait_and_resume(tmp_path
         key = Path(args.get("remote_workdir", "")).name
         if tool == "chem_compute_project_prepare":
             if kind == "convergence":
-                assert args["input_bundle_arguments"]["incar_overrides"]["ENCUT"] == by_key[key]["metadata"]["value"]
+                bundle = args["input_bundle_arguments"]
+                assert bundle["incar_overrides"]["ENCUT"] == by_key[key]["metadata"]["value"]
+                if wire:
+                    assert bundle["periodic_boundary_flags"] == [False, True, False]
+                    assert bundle["shift"] == [0]*3 and bundle["kpoints_strategy"] == "gamma"
             return {"status": "planned", "execution_performed": True, "blockers": [],
                     "prepare_stages": {"readback_verified": True, "input_identity": {
                         "POSCAR": {"sha256": hashlib.sha256(by_key[key]["poscar"].encode()).hexdigest()},

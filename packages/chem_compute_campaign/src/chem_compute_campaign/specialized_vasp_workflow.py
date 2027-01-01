@@ -185,8 +185,9 @@ def _entry_context(invocation: Any, series: Any) -> Any:
         overrides = point_input(entry)
         if "incar_overrides" in overrides:
             execution["incar_overrides"] = {**incar, **overrides["incar_overrides"]}
-        if "kpoints" in overrides:
-            execution["kpoints"] = overrides["kpoints"]
+        for name in ("kpoints", "periodic_boundary_flags", "kpoints_strategy", "shift"):
+            if name in overrides:
+                execution[name] = overrides[name]
     if any(incar.get(name) != value for name, value in {"NSW": 0, "IBRION": -1, "ISIF": 2}.items()):
         raise ValueError("specialized_v1_requires_explicit_NSW0_IBRIONminus1_ISIF2")
     if "NELECT" in incar:
@@ -319,7 +320,8 @@ def _advance(invocation: Any, invoke_tool: Any) -> Any:
             **_runtime_arguments(context),
             "engine": "vasp", "execute": True, "local_bundle_dir": args["local_bundle_dir"],
             "input_bundle_arguments": {**{name: args[name] for name in (
-                "potential_family", "potential_mapping", "kpoints_strategy", "kpoints", "incar_overrides")
+                "potential_family", "potential_mapping", "kpoints_strategy", "kpoints", "incar_overrides",
+                "periodic_boundary_flags", "shift")
                 if args.get(name) is not None}, "poscar_content": entry["poscar"]},
         })
         prepared = result.get("prepare_stages") or {}

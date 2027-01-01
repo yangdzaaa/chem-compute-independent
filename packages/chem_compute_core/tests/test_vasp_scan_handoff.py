@@ -149,7 +149,7 @@ def test_collected_local_scan_matches_snapshot_and_isolates_wrong_mask(tmp_path)
     assert preview["poscar_path"] == str(source) and preview["write"] is False
 
 
-def _joint_fixture(tmp_path, axis, energies):
+def _joint_fixture(tmp_path, axis, energies, *, flags=None):
     """Use independent final energy and free-energy series on a skew three-site cell."""
     from packages.chem_compute_campaign.tests.test_specialized_vasp_workflow import xml_for
 
@@ -163,7 +163,9 @@ def _joint_fixture(tmp_path, axis, energies):
         "fractional_coordinates": [[0, 0, 0], [.25, .25, .25], [.5, .5, .5]],
     }}
     params = dict(policy="static-specialized-series.v1", tolerance_ev_per_atom=.001)
-    meshes = [[3, 2, 2], [6, 4, 4]]
+    flags = flags if flags is not None else [True] * 3
+    meshes = [[n if active else 1 for n, active in zip(mesh, flags, strict=True)]
+              for mesh in ([3, 2, 2], [6, 4, 4])]
     if axis == "encut_kpoints":
         values = {"encut": [380, 520], "kpoints": meshes}
         params["interaction_tolerance_ev_per_atom"] = .0004
@@ -172,7 +174,7 @@ def _joint_fixture(tmp_path, axis, energies):
         params["expected_settings"] = {"mesh": meshes[-1]}
     args = dict(workdir=str(tmp_path), task_family="convergence", backend="local", mode="preflight",
                 modeling_request=dict(axis=axis, values=values, request_id="Al-grid",
-                                      structure_path="POSCAR", periodic_boundary_flags=[True]*3),
+                                      structure_path="POSCAR", periodic_boundary_flags=flags),
                 analysis_parameters=params)
     planned = call(CHECK, args)
     assert planned["status"] == "ok", planned
@@ -248,3 +250,39 @@ def test_joint_scan_does_not_hide_large_shift_or_two_point_tail(tmp_path, monkey
     assert tail["status"] == "extend_series" and tail["recommended_value"] is None
     assert tail["remaining_range_ev_per_atom"] == pytest.approx([.008, .008, 0, 0])
     assert tail["refinement"]["stable_suffix_points"] == 2
+
+
+@pytest.mark.parametrize("axis,flags", [
+    ("encut", [False, False, True]),
+    ("encut_kpoints", [True, False, True]),
+    ("encut", [False, False, False]),
+])
+def test_skew_fixed_scans_recheck_vacuum_even_when_xml_matches_kpoints(tmp_path, axis, flags):
+    args = _joint_fixture(tmp_path, axis, [-21, -21.0009, -21.0015, -21.0021], flags=flags)
+    report = call(CHECK, args)
+    assert report["status"] == "ok", report
+    # Simulate a consistent but physically wrong original calculation, not file tampering.
+    i = flags.index(False)
+    shift = ["0"] * 3
+    shift[i] = "0.5"
+    offset = " ".join(shift)
+    directory = tmp_path / "point-001"
+    grid = directory / "KPOINTS"
+    grid.write_text(grid.read_text().replace("0 0 0", offset))
+    xml = directory / "vasprun.xml"
+    xml.write_text(xml.read_text().replace('name="usershift">0 0 0', f'name="usershift">{offset}'))
+    args["input_sha256_by_point"]["point-001"]["KPOINTS"] = hashlib.sha256(grid.read_bytes()).hexdigest()
+    retry = call(CHECK, args)
+    assert retry["retry_points"] == ["point-001"]
+    reason = f"vacuum_axis_{'abc'[i]}_requires_one_point_zero_shift"
+    assert retry["points"][1]["blocker"] == reason
+    bundle = retry["points"][1]["input_bundle_arguments"]
+    assert bundle["periodic_boundary_flags"] == flags
+    assert bundle["shift"] == [0, 0, 0]
+    assert bundle["kpoints"] == [n if active else 1 for n, active in zip([6, 4, 4], flags, strict=True)]
+    request = args["modeling_request"]
+    if axis == "encut":
+        args["analysis_parameters"]["expected_settings"]["mesh"][i] = 2
+    else:
+        request["values"]["kpoints"][1][i] = 2
+    assert call(CHECK, dict(args, mode="preflight"))["blockers"] == [reason]
