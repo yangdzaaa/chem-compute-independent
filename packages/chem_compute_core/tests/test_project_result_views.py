@@ -625,6 +625,51 @@ def test_project_handoff_by_scheduler_numbers(project, monkeypatch):
     assert len(pages) == 1 and sorted(pages[0]) == ["a", "c"]
 
 
+def test_reopen_duplicate_files_keeps_task_and_analysis_identity(project):
+    server, args = project
+    tools = server.build_tools("compute")
+
+    def invoke(action, **options):
+        reply = server.invoke_mcp_tool(
+            "compute", "chem_compute_project_" + action, tools,
+            dict(project_root=args["project_root"], **options), execution_mode="assist",
+        )
+        assert reply["call_status"] == "ok", reply.get("error")
+        return reply["payload"]
+
+    def analyze(task, directory, **options):
+        result = invoke("analyze", engine="vasp", backend="local", task_id=task, task_family="relax",
+                        vasp_output_dir=directory, execute=True, **options)
+        assert result["status"] == "ok"
+
+    analyze("first", "a")
+    window = dict(start="2020-01-01T00:00Z", end="2100-01-01T00:00Z")
+    baseline = invoke("tasks", view="results", result_window=window)["result_refs"]
+    analyze("first", "b")
+    analyze("copy", "b")
+    tools = server.build_tools("compute")
+
+    def check(task):
+        row = invoke("tasks", view="results", task_id=task, seen_result_refs=baseline,
+                     fields=["review.findings"])["task"]
+        return row["result_comparison"]
+
+    original = check("first")
+    assert original["output"] == original["analysis"] == "seen"
+    duplicate = check("copy")
+    assert duplicate["matching_files_ref"] == baseline[0]
+    assert duplicate["output"] == duplicate["analysis"] == "not_in_baseline"
+    assert original["output_key"] != duplicate["output_key"]
+    analyze("first", "b", analysis_kind="convergence")
+    updated = check("first")
+    assert updated["output"] == "seen" and updated["analysis"] == "not_in_baseline"
+    source = Path(args["project_root"]) / "b" / "OUTCAR"
+    source.write_text(source.read_text().replace("-12.34560000", "-11.34560000"))
+    assert check("copy") == duplicate  # Only a new import can replace recorded evidence.
+    analyze("copy", "b")
+    assert "matching_files_ref" not in check("copy")
+
+
 def test_export_selected_window_results_preserves_prior_versions(project):
     import hashlib
     import json

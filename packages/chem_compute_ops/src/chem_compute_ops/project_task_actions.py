@@ -469,6 +469,13 @@ class _ProjectTaskActions:
             return self.blocked("seen_result_refs_require_results")
         seen_outputs = set()
         seen_analyses = set()
+        seen_files = {}
+
+        def file_set(record):
+            # Only after result_output_key validated the complete identity map.
+            # Byte equality is a review hint, not an allocation or analysis match.
+            return frozenset((name, item["sha256"]) for name, item in record["output_identity"].items())
+
         criteria = arguments.get("review_filter")
         if criteria is not None and (view != "results" or "task_id" in arguments
                                      or "record_ref" in arguments or not isinstance(criteria, dict)
@@ -525,6 +532,8 @@ class _ProjectTaskActions:
                         "analysis": ("unavailable" if not key or not analysis else "seen"
                                      if (key, analysis) in seen_analyses else "not_in_baseline"),
                     }
+                    if key and key not in seen_outputs and (ref := seen_files.get(file_set(record))):
+                        row["result_comparison"]["matching_files_ref"] = ref
                 if include_children and not historical and row.get("engine") == "vasp":
                     row["recovery_children"] = _store.recovery_children(arguments, record)
                 if include_evidence and not historical and row.get("engine") == "vasp":
@@ -576,6 +585,7 @@ class _ProjectTaskActions:
                 for prior in _store.selected_result_events(baseline):
                     if key := _store.result_output_key(prior):
                         seen_outputs.add(key)
+                        seen_files.setdefault(file_set(prior), task_record_ref(prior))
                         if _store._bound_analysis(prior):
                             seen_analyses.add((key, prior["analysis_id"]))
             result = self._list_records(arguments, project_record)

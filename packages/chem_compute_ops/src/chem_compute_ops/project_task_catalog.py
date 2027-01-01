@@ -128,7 +128,9 @@ def project_task_tools(executor: Any, *, facade: Any=None) -> Any:
                         "type": "array", "minItems": 1, "maxItems": 100, "uniqueItems": True,
                         "items": {"type": "string", "maxLength": 256},
                         "description": "For view=results pass previously reviewed result_refs from result_window pages. "
-                                       "result_comparison compares recorded output bytes and analysis separately. "
+                                       "result_comparison compares output and analysis within a task and allocation. "
+                                       "For a different binding, matching_files_ref links the first baseline event with "
+                                       "identical recorded output names and hashes. This does not prove a shared run. "
                                        "Group repeated events by non-null output_key across pages. not_in_baseline "
                                        "means absent from these refs only, not necessarily newly run or complete. "
                                        "Check review.findings, review.collection and current tasks for missing outputs.",
