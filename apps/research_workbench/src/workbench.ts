@@ -57,7 +57,8 @@ class Workbench {
   private active: Workspace | null = null;
   private view: View = "hub";
   private eventStream: EventSource | null = null;
-  private resultKey = "";
+  private resultOwner?: Workspace;
+  private resultTarget: string | null = null;
   private resultSelection?: { task: string; history: boolean };
 
   constructor(readonly root: HTMLElement, private catalog: Project[], initialError?: string) {
@@ -70,13 +71,7 @@ class Workbench {
     const add = document.createElement("button"); add.textContent = "添加项目"; add.onclick = () => { this.show("hub"); this.hub.showAdd(); };
     this.analysis.textContent = "高级分析与出图";
     this.analysis.href = "./analysis.html";
-    window.addEventListener("message", event => {
-      if (event.origin !== location.origin || event.source !== this.results.contentWindow ||
-          this.view !== "results" || event.data?.type !== "chem-result-scope" ||
-          event.data.project !== this.active?.api.project.id || typeof event.data.task !== "string") return;
-      this.resultSelection = { task: event.data.task, history: event.data.history === true };
-      this.syncLocation();
-    });
+    window.addEventListener("message", event => this.resultScopeChanged(event));
     header.append(title, this.projects, add, this.projectPath, this.analysis, this.connection);
     const navigation = document.createElement("nav"); navigation.className = "wb-tabs"; navigation.setAttribute("aria-label", "项目工作步骤");
     for (const [id, label] of [["hub", "全部项目 / 任务总览"], ["files", "项目文件"], ["tasks", "检查 · 提交 · 跟踪"], ["results", "结果与历史"]] as [View, string][]) {
@@ -170,12 +165,7 @@ class Workbench {
     const taskNotice = (text: string, error?: boolean) => {
       if (this.active === workspace && this.view !== "hub") this.notify(text, error);
     };
-    workspace.tasks = new TasksPane(views.tasks, api, taskNotice, () => this.dirty(workspace), () => {
-      if (this.active === workspace) {
-        this.syncLocation();
-        if (this.view === "results") this.updateResults();
-      }
-    }, text => {
+    workspace.tasks = new TasksPane(views.tasks, api, taskNotice, () => this.dirty(workspace), () => this.taskSelectionChanged(workspace), text => {
       if (this.active === workspace && this.message.textContent === text) this.message.hidden = true;
     });
     workspace.files = new FilePane(fileHost, api, this.notify,
@@ -220,6 +210,30 @@ class Workbench {
     this.message.hidden = true; this.show(this.view === "hub" ? "files" : this.view);
   }
 
+  private resultScopeChanged(event: MessageEvent): void {
+    const owner = this.resultOwner;
+    if (!owner || event.origin !== location.origin || event.source !== this.results.contentWindow ||
+        event.data?.type !== "chem-result-scope" || event.data.project !== owner.api.project.id ||
+        typeof event.data.task !== "string") return;
+    // A cached frame can finish loading while hidden. Keep its read-only
+    // scope, but never apply it to the task controls or another project.
+    this.resultSelection = { task: event.data.task, history: event.data.history === true };
+    if (this.active === owner && this.view === "results") this.syncLocation();
+  }
+
+  private taskSelectionChanged(workspace: Workspace): void {
+    // Invalidate on selection, not only when next opening the frame. A→C→A
+    // can otherwise reuse A's old frame even though it is now displaying B.
+    if (this.resultOwner === workspace && (this.resultTarget !== workspace.tasks.taskId ||
+        this.resultSelection?.task !== (workspace.tasks.taskId || ""))) {
+      this.resultOwner = undefined;
+      this.resultSelection = undefined;
+    }
+    if (this.active !== workspace) return;
+    if (this.view === "results") this.updateResults();
+    this.syncLocation();
+  }
+
   private syncLocation(): void {
     const workspace = this.view === "hub" ? undefined : this.active;
     const current = new URL(location.href);
@@ -230,7 +244,7 @@ class Workbench {
       if (workspace?.tasks.taskId) url.searchParams.set("task", workspace.tasks.taskId);
       else url.searchParams.delete("task");
     }
-    if (workspace && this.view === "results" && this.resultSelection) {
+    if (workspace && this.view === "results" && this.resultOwner === workspace && this.resultSelection) {
       const selected = this.resultSelection;
       if (selected.task) analysis.searchParams.set("task", selected.task);
       else analysis.searchParams.delete("task");
@@ -240,6 +254,13 @@ class Workbench {
     // selection replaces it; the analysis link never inherits an old task.
     if (this.active && current.href !== location.href) history.replaceState(null, "", current);
     this.analysis.href = analysis.href;
+    if (workspace && (this.view === "tasks" || this.view === "results")) {
+      const task = analysis.searchParams.get("task");
+      const scope = analysis.searchParams.has("history") ? "历史或待核对结果" : "查看结果";
+      this.fileStatus.textContent = this.view === "results" ? `${scope}：${task || "全部任务"}`
+        : task ? `当前任务：${task}` : "";
+      this.fileStatus.title = "";
+    }
   }
 
   private show(view: View, taskId?: string, calculationId?: string): void {
@@ -301,9 +322,9 @@ class Workbench {
 
   private updateResults(): void {
     if (!this.active) return;
-    const key = `${this.active.api.project.id}/${this.active.tasks.taskId || ""}`;
-    if (this.resultKey === key) return;
-    this.resultKey = key;
+    if (this.resultOwner === this.active) return;
+    this.resultOwner = this.active;
+    this.resultTarget = this.active.tasks.taskId;
     this.resultSelection = undefined;
     this.syncLocation();
     const url = new URL("/results/index.html", location.origin);
@@ -327,10 +348,7 @@ class Workbench {
     else {
     const workspace = this.active;
     this.updateFileStatusFor(workspace);
-    if (!isFileView(this.view)) {
-      this.fileStatus.textContent = workspace.tasks.taskId ? `当前任务：${workspace.tasks.taskId}` : "";
-      this.fileStatus.title = "";
-    } else {
+    if (isFileView(this.view)) {
     const state = workspace.files.drive.documentState(workspace.path);
     this.fileStatus.textContent = workspace.path ? `${workspace.path} · ${state && !state.hash ? "正在加载版本" : state?.readOnly ? "只读 · 已封存输入或不可写文件" : state?.dirty ? "未保存" : state ? "已保存 · 待检查" : "已选择"}${state?.recordingPending ? " · 版本记录未完成" : ""}${state?.external ? " · 外部版本已变" : ""}` : "未保存草稿仅在浏览器；显式保存后写入真实项目文件";
     this.fileStatus.title = state?.hash ? `加载 / 保存版本 SHA-256 ${state.hash}` : "";

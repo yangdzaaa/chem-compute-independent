@@ -103,3 +103,55 @@ test("hub reads once at the initial SSE cursor, refreshes across gaps, and toler
   events.onopen();events.snapshot();
   assert.equal(calls,6); // abandoned connection
 });
+
+test("browsing results is read-only, but choosing another task invalidates the cached result even on a round trip", () => {
+  const source = fs.readFileSync(path.join(__dirname, "../src/workbench.ts"), "utf8")
+    .replace("void main();", "export {Workbench};");
+  const js = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } }).outputText;
+  const exports = {}, location = new URL("https://workbench.invalid/");
+  const history = {replaceState: (_, _title, url) => { location.href = url; }};
+  const frame = () => ({contentWindow:{}, replaceWith(){}});
+  vm.runInNewContext(js, {exports, require: () => ({}), URL, location, history, document:{createElement: frame}});
+  const app = Object.create(exports.Workbench.prototype);
+  const project = id => ({api:{project:{id}}, tasks:{taskId:"A"}});
+  const first = project("first"), second = project("second");
+  Object.assign(app,{active:first,results:frame(),analysis:{},fileStatus:{},view:"results"});
+  const select = (task, source, project="first", history=false) => app.resultScopeChanged({
+    origin:location.origin, source, data:{type:"chem-result-scope", task, project, history}
+  });
+  const link = () => new URL(app.analysis.href).searchParams;
+  app.updateResults();
+  const old = app.results.contentWindow;
+  select("B",old);
+  assert.equal(link().get("task"),"B");
+  assert.equal(app.fileStatus.textContent,"查看结果：B");
+  assert.equal(location.searchParams.get("task"),"A");
+  app.view="tasks"; app.syncLocation();
+  select("B",old,"first",true); // event finished while hidden
+  assert.equal(link().get("task"),"A");
+  assert.equal(app.fileStatus.textContent,"当前任务：A");
+  app.view="results"; app.syncLocation(); app.updateResults();
+  assert.equal(app.results.contentWindow,old);
+  assert.equal(link().get("history"),"1");
+  app.view="tasks";
+  for (const id of ["C","A"]) {
+    first.tasks.taskId=id; app.taskSelectionChanged(first);
+    assert.equal(link().get("task"),id);
+    assert.equal(app.fileStatus.textContent,"当前任务："+id);
+  }
+  app.view="results"; app.syncLocation(); app.updateResults();
+  assert.notEqual(app.results.contentWindow,old);
+  select("B",old);
+  assert.equal(link().get("task"),"A");
+  assert.equal(link().has("history"),false);
+  const previous=app.results.contentWindow;
+  app.active=second; app.syncLocation(); app.updateResults();
+  select("B",previous);
+  select("B",app.results.contentWindow,"first");
+  assert.equal(link().get("task"),"A");
+  assert.equal(link().get("project"),"second");
+  select("",app.results.contentWindow,"second");
+  assert.equal(link().has("task"),false);
+  assert.equal(app.fileStatus.textContent,"查看结果：全部任务");
+  assert.equal(location.searchParams.get("task"),"A");
+});
