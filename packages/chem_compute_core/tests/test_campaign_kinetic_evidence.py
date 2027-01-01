@@ -943,3 +943,50 @@ def test_bundled_surface_temperature_rates_match_independent_mcp_runs(run):
     run(payload, "comparison_temperatures_must_be_distinct")
     cfg.update(additional_temperatures_k=[900], selectivity_products=[])
     run(payload, "comparison_requires_selectivity_products")
+
+
+def test_cantera_reaction_flux_replays_nonreference_endpoint(run):
+    pytest.importorskip("cantera")
+    cfg = example("cantera-surface-native")["cantera_surface"]
+    cfg.update(temperature_k=800, additional_temperatures_k=[900], sample_times_s=[], time_s=1e-4,
+               gas_mole_fractions=dict(CH4=0.1, O2=0.2, AR=0.69, CO=0.01),
+               steady_state=False, selectivity_products=["CO", "CO2"])
+    saved = run(dict(cantera_surface=cfg))
+    single = run(dict(cantera_surface=dict(cfg, temperature_k=900, additional_temperatures_k=[])))
+    assert "time_s" in run({"cantera_schema": "reaction_flux"})["required"]
+    data = example("cantera-reaction-flux")
+    request = data["cantera_reaction_flux"]
+    request["prediction"] = saved
+    flux = run(data)
+    assert flux["status"] == "evaluated" and flux["time_integrations"] == 0
+    assert flux["units"] == "kmol_m^-2_s^-1" and flux["source"]["condition_index"] == 1
+    assert flux["production"] > 0 and flux["net"] < 0 and flux["omitted_count"] == 0
+    assert flux["net"] == pytest.approx(flux["production"] - flux["consumption"])
+    assert flux["net"] == pytest.approx(single["rates"]["gas_species_net_production"]["CO"])
+    for part in flux["contributions"]:
+        i = part["reaction_index"]
+        assert single["reaction_equations"][i] == part["equation"]
+        assert abs(part["net"]) == pytest.approx(single["rates"]["forward_rates_of_progress"][i])
+    request["limit"] = 1
+    truncated = run(data)
+    assert truncated["omitted_count"] == 1 and truncated["net"] == flux["net"]
+    request["species"] = "CO2"
+    assert run(data)["net"] == pytest.approx(single["rates"]["gas_species_net_production"]["CO2"])
+    request["time_s"] = 0.01
+    run(data, "cantera_exact_transient_endpoint_required")
+    request["time_s"] = cfg["time_s"]
+    request["species"] = "CO"
+    for change in ("version", "order", "coverage", "missing"):
+        raw = request["prediction"] = deepcopy(saved)
+        row = raw["temperature_comparison"]["conditions"][1]
+        if change == "version":
+            raw["cantera_version"] = "different"
+        elif change == "order":
+            raw["reaction_equations"].reverse()
+        elif change == "coverage":
+            row["coverage"] = raw["initial_coverages"]
+        else:
+            del row["coverage"]
+        result = run(data)
+        assert result["status"] == "unavailable" and "contributions" not in result
+        assert result["recorded"]["raw_rate"] == flux["recorded"]["raw_rate"]

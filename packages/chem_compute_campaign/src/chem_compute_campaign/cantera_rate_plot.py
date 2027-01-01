@@ -238,9 +238,8 @@ def _carbon_split(row: _Endpoint, counts: dict[str, float]) -> tuple[dict[str, f
     return _selectivity(counts, rates, floors), math.fsum(rates.values()), consumed
 
 
-def rate_plot(data):
-    request = CanteraRatePlot.model_validate(data)
-    result = _Prediction.model_validate(request.prediction)
+def checked_comparison(prediction):
+    result = _Prediction.model_validate(prediction)
     grid = result.temperature_comparison
     rows = grid.conditions
     first = rows[0]
@@ -265,9 +264,10 @@ def rate_plot(data):
         raise ValueError("cantera_mechanism_digest_required")
     from .cantera_kinetics import surface_source_digest
 
-    surface_id = surface_source_digest(request.prediction)
+    surface_id = surface_source_digest(prediction)
     # Historical receipts declare the surface once, without per-isotherm evidence.
     pinned = first.surface_source_sha256 is not None
+    consistent = True
     recorded = first.gas_species_net_production.keys()
     composition = result.standard_state.gas_composition
     feed = {k: v for k, v in composition.items() if v > 0}
@@ -281,7 +281,7 @@ def rate_plot(data):
         ):
             raise ValueError("inconsistent_cantera_species_across_temperatures")
         if row.surface_source_sha256 != (surface_id if pinned else None):
-            raise ValueError("inconsistent_cantera_mechanism_or_initial_coverages")
+            consistent = False
         inlet = row.feed
         if (inlet is None) != (first.feed is None):
             raise ValueError("inconsistent_cantera_fixed_feed")
@@ -293,6 +293,20 @@ def rate_plot(data):
             or inlet.gas_flux_resolution.keys() != extras
         ):
             raise ValueError("inconsistent_cantera_fixed_feed")
+    return result, first, surface_id if consistent else None, feed, legacy
+
+
+def rate_plot(data):
+    request = CanteraRatePlot.model_validate(data)
+    result, first, surface_id, feed, legacy = checked_comparison(request.prediction)
+    if not surface_id:
+        raise ValueError("inconsistent_cantera_mechanism_or_initial_coverages")
+    grid = result.temperature_comparison
+    rows = grid.conditions
+    hashes = result.provenance.mechanism_file_sha256
+    pinned = first.surface_source_sha256 is not None
+    recorded = first.gas_species_net_production.keys()
+    composition = result.standard_state.gas_composition
     carbon = request.metric == "carbon_share"
     shares = request.metric != "net_rate"
     products = list(recorded)

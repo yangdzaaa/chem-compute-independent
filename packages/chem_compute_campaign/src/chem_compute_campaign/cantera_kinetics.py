@@ -133,11 +133,15 @@ def cantera_schema(mode):
         from .cantera_rate_plot import CanteraRatePlot
 
         return CanteraRatePlot.model_json_schema()
+    if mode == "reaction_flux":
+        from .cantera_flux import CanteraReactionFlux
+
+        return CanteraReactionFlux.model_json_schema()
     if mode == "history_window":
         from .cantera_rate_plot import CanteraHistoryWindow
 
         return CanteraHistoryWindow.model_json_schema()
-    raise ValueError("cantera_schema_requires_surface_mapped_compare_rate_plot_or_history_window")
+    raise ValueError("cantera_schema_requires_surface_mapped_compare_rate_plot_history_window_or_reaction_flux")
 
 
 def _load_cantera():
@@ -425,7 +429,7 @@ def _temperature_row(result, baseline, products):
     )
 
 
-def _surface_endpoint(config, ct, project):
+def _surface_state(config, ct, project):
     try:
         if project is None:
             bundle = _bundled_data(ct)
@@ -478,6 +482,11 @@ def _surface_endpoint(config, ct, project):
     except ct.CanteraError as exc:
         raise ValueError(f"cantera_surface_state_initialization_failed:{exc}") from exc
     _check_gas_pressure(gas, config.pressure_pa)
+    return surface, gas, mechanism, provenance, policy, source, minimum, maximum
+
+
+def _surface_endpoint(config, ct, project):
+    surface, gas, mechanism, provenance, policy, source, minimum, maximum = _surface_state(config, ct, project)
     inventory = _surface_inventory(surface)
     initial = dict(zip(surface.species_names, surface.coverages.tolist(), strict=True))
     sample_times = sorted(set([*config.sample_times_s, config.time_s]))

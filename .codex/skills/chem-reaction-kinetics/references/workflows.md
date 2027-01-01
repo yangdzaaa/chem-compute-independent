@@ -2509,6 +2509,18 @@ To compare product rates, set `temperature_k: 800` and add `"additional_temperat
 
 Keep the parent prediction when handing off `temperature_comparison`: its `provenance` gives the Cantera version, mechanism and file hashes, and `standard_state` gives the feed. Read `sampling` before plotting. For each named gas, `gas_flux_status` distinguishes resolved net production from net consumption and unresolved flux (including zero). Neither a positive number below resolution nor a share in a resolved total proves that an individual product is formed. Check `steady.requested` and `steady.status` separately: passing the endpoint residual is not a stability test.
 
+### Cantera 温度扫描 · 哪条反应生成或消耗了 CO？按保存的终时点拆分净通量
+
+**Fragment:** 将带 `temperature_comparison` 的完整 `required_followups[0]` 填入 `prediction`。选择已记录的气体、温度和瞬态终时 `transient_horizon_s`；稳态解没有对应的实际终时。通过 `{"cantera_schema":"reaction_flux"}` 查输入。
+
+```json mcp=chem_compute_campaign_plan_followups case=cantera-reaction-flux
+{"task":{"task_family":"microkinetics","task_id":"flux","gate_status":"PASS",
+  "handoff":{"cantera_reaction_flux":{"prediction":{},"species":"CO","temperature_k":900,
+    "time_s":0.0001,"limit":8}}}}
+```
+
+用同版 Cantera 和同摘要机理在已存覆盖度、温度、压力和固定进料下重新求瞬时速率，**不积分**。项目机理须显式重给原 `project_mechanism: {path, sha256}`。按原 `reaction_equations` 的零基 `reaction_index` 查式，不合并同式不同反应。正逆反应进度速率为 f、r，气体反应物和产物系数为 a、b，则生成为 bf+ar、消耗为 af+br，净值为生成减消耗，单位 kmol m⁻² s⁻¹。按生成加消耗降序列出至多 `limit` 项，总数值含省略项。查看 `recorded.raw_rate` 和 `gas_flux_status`；未分辨值不作方向判断。缺条件、版本或摘要不符时不要套用其他机理，回看原记录。分项不等于总收率或速率控制度。
+
 ### Cantera 瞬态时间窗 · 两产物累计净生成量与进料净消耗
 
 **Fragment:** 以已有 `cantera_surface` 的完整 `required_followups[0]` 替换 `prediction`。先查 `history[].time_s`，选择实际记录过的起止秒数。若想从零算起，运行时在 `sample_times_s` 显式保留 0。通过 `{"cantera_schema":"history_window"}` 查输入。
