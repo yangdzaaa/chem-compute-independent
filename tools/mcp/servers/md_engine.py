@@ -29,6 +29,8 @@ def tools() -> list[ToolSpec]:
                 "validation.frames[].dft for raw same-frame forces (mask_basis=direct, 3D PBC). Compare energies "
                 "with compare_qe_to={run_id,attempt,receipt_sha256,kind}. Use kind=configuration for "
                 "two poses on the same grid or mesh (default) for a sampling check. "
+                "For paired QE k-point refinement (位点能差漂移), status.qe_gap_scan takes pinned "
+                "pairs of current/reference and tolerance_mev_per_cell for a local last-three spread check. "
                 "For md_analysis_aimd use trajectory_ingest.project_root and ordered "
                 "trajectory_ingest.segment entries to join verified attempts. Finished "
                 "segments include the final native step for sealed replay. "

@@ -119,8 +119,26 @@ class QeReference(Continuation):
     kind: Literal["mesh", "configuration"] = "mesh"
 
 
+class QeGapPair(Parameters):
+    current: Continuation
+    reference: Continuation
+
+
+class QeGapScan(Parameters):
+    pairs: list[QeGapPair] = Field(
+        min_length=1, max_length=32,
+        description="Coarse to fine, pinned same-grid current minus reference, fixed poses across grids. "
+        "The last current must be the status attempt. Requires sealed QE XML and fixed occupations.",
+    )
+    tolerance_mev_per_cell: float = Field(gt=0, strict=True)
+
+
 class Status(Attempt):
     operation: Literal["status"]
+    qe_gap_scan: QeGapScan | None = Field(
+        default=None, description="Check the range of the last three signed configuration gaps "
+        "against a supplied tolerance. Local sampling check only, not global convergence.",
+    )
     compare_qe_to: QeReference | None = Field(
         default=None,
         description="Pinned QE single point. Use kind=mesh for two grids at one geometry or "
@@ -1290,6 +1308,17 @@ def local_aimd_run(arguments, *, check_path, qe_source_mobility=None):
                     current["qe_force_review"] = review
                 except (OSError, ValueError, TrajectorySourceError) as exc:
                     current["qe_force_review"] = dict(status="unavailable", diagnostic=str(exc))
+            if scan := request.qe_gap_scan:
+                from .aimd_qe_mesh import compare_gap_scan
+
+                def read_attempt(pin):
+                    if (pin.run_id, pin.attempt) == (request.run_id, request.attempt):
+                        return current
+                    return _state(_attempt(project, pin))
+
+                current["qe_gap_scan"] = compare_gap_scan(
+                    scan, request, read_attempt, lambda record: _read(Path(record["attempt_path"]) / _DECK, _LIMIT)
+                )
             if reference := request.compare_qe_to:
                 from .aimd_qe_mesh import compare_configurations, compare_meshes
 

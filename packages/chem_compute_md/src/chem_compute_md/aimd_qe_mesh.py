@@ -276,3 +276,86 @@ def compare_configurations(current, prior, reference, read_deck):
         scope="Numerical electronic energy ordering of the two supplied configurations only. "
               "Not an adsorption energy, relaxed stability, or a convergence assessment.",
     )
+
+
+def _gap_row(pair, read_attempt, read_deck):
+    row = pair.model_dump(mode="json")
+    records = {}
+    for role in ("current", "reference"):
+        pin = getattr(pair, role)
+        try:
+            record = read_attempt(pin)
+        except (OSError, ValueError):
+            return row | dict(reason=f"{role}_unreadable_attempt")
+        if record.get("receipt_sha256") != pin.receipt_sha256:
+            return row | dict(reason=f"{role}_receipt_unavailable_or_changed")
+        if record.get("state") == "evidence_changed":
+            return row | dict(reason=f"{role}_evidence_changed")
+        records[role] = record
+    comparison = compare_configurations(records["current"], records["reference"], pair.reference, read_deck)
+    if "reason" in comparison:
+        return row | dict(reason=comparison["reason"])
+    if comparison["energy_source"] != "xml_hartree_checked_against_stdout":
+        return row | dict(reason="missing_verified_xml")
+    point = comparison["current_point"]
+    grid = point["declared_sampling"]
+    row.update(
+        mesh=grid["mesh"], offsets=grid["offsets"], periodic_boundary_flags=point["periodic_boundary_flags"],
+        gap_mev_per_cell=1000 * comparison["delta_ev_per_cell"],
+    )
+    # Each side must retain its own geometry and method, not merely the same composition.
+    for role in records:
+        series = comparison[role + "_point"].get("series_sha256")
+        if not series:
+            return row | dict(reason=f"{role}_missing_series_identity")
+        row[role].update(series_sha256=series, executable_sha256=records[role]["executable"]["sha256"])
+    return row
+
+
+def compare_gap_scan(scan, request, read_attempt, read_deck):
+    """Local check on supplied pairs only. Never skip failed entries or sort the user's sequence."""
+    rows = [_gap_row(pair, read_attempt, read_deck) for pair in scan.pairs]
+    result = dict(
+        rows=rows, difference="current_minus_reference", tolerance_mev_per_cell=scan.tolerance_mev_per_cell,
+        status="unassessed", target_met=None, scientific_qualification="not_evaluated",
+        energy_source="fixed_occupation_xml_hartree_checked_against_stdout",
+        scope="Range of the last three signed fixed-occupation gaps (meV per cell) on supplied meshes only. "
+              "Not global convergence, independent axis convergence, adsorption energy or a site recommendation.",
+    )
+    anchor = scan.pairs[-1].current
+    if (anchor.run_id, anchor.attempt) != (request.run_id, request.attempt):
+        return result | dict(reason="last_current_must_match_status_attempt")
+    previous = None
+    for row in rows:
+        if "reason" in row:
+            previous = None
+            continue
+        mesh, offsets = row["mesh"], row["offsets"]
+        if any(not active and (n != 1 or shift != 0)
+               for active, n, shift in zip(row["periodic_boundary_flags"], mesh, offsets, strict=True)):
+            row.update(reason="invalid_vacuum_sampling")
+            previous = None
+            continue
+        if previous:
+            if any(row[role][key] != previous[role][key] for role in ("current", "reference")
+                   for key in ("series_sha256", "executable_sha256")):
+                row.update(reason="changed_pose_method_boundary_or_executable")
+            elif offsets != previous["offsets"]:
+                row.update(reason="changed_grid_offsets")
+            elif any(a < b for a, b in zip(mesh, previous["mesh"], strict=True)) or mesh == previous["mesh"]:
+                row.update(reason="not_strict_mesh_refinement")
+            else:
+                row.update(drift_mev_per_cell=row["gap_mev_per_cell"] - previous["gap_mev_per_cell"])
+        previous = row
+    if any("reason" in row for row in rows):
+        return result | dict(reason="incomplete_or_inconsistent_pairs")
+    if len(rows) < 3:
+        return result | dict(reason="need_three_paired_meshes")
+    window = rows[-3:]
+    gaps = [row["gap_mev_per_cell"] for row in window]
+    spread = max(gaps) - min(gaps)
+    axes = [axis for axis, a, b in zip("abc", window[0]["mesh"], window[-1]["mesh"], strict=True) if a < b]
+    return result | dict(
+        status="assessed", target_met=spread <= scan.tolerance_mev_per_cell,
+        last_three_range_mev_per_cell=spread, last_three_refined_axes=axes,
+    )

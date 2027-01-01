@@ -113,13 +113,11 @@ def test_missing_xml_or_different_series_never_yields_a_delta():
         assert result["reason"] == reason
 
 
-def test_configuration_axis_holds_model_constant_but_not_coordinates():
+@pytest.fixture
+def sealed():
     import hashlib
 
-    from chem_compute_md.aimd_local_run import QeReference
-    from chem_compute_md.aimd_qe_mesh import compare_configurations
-
-    def sealed(name, x, energy, *, symbol="H", height=12, cutoff=40, potential="a", offset=0):
+    def record(name, x, energy, *, symbol="H", height=12, cutoff=40, potential="a", offset=0, n=2):
         raw = f"""&CONTROL
 calculation = 'scf'
 /
@@ -130,7 +128,7 @@ ATOMIC_SPECIES
 C 12 C.upf
 {symbol} 1 {symbol}.upf
 K_POINTS automatic
-2 2 1  {offset} 0 0
+{n} 2 1  {offset} 0 0
 CELL_PARAMETERS angstrom
 4 0 0
 0 4 0
@@ -149,9 +147,16 @@ C 0 0 4
             parsed_trajectory=dict(qe_single_point=dict(
                 verification="stdout_only", energy_basis="fixed_occupation_total_per_cell",
                 total_energy_ev=energy, scf="converged", periodic_boundary_flags=[True, True, False],
-                declared_sampling=dict(mesh=[2, 2, 1], offsets=[offset, 0, 0]),
+                declared_sampling=dict(mesh=[n, 2, 1], offsets=[offset, 0, 0]),
             )),
         )
+
+    return record
+
+
+def test_configuration_axis_holds_model_constant_but_not_coordinates(sealed):
+    from chem_compute_md.aimd_local_run import QeReference
+    from chem_compute_md.aimd_qe_mesh import compare_configurations
 
     ref = sealed("top", 0, -20)
     pin = QeReference(run_id="top", receipt_sha256=ref["receipt_sha256"], kind="configuration")
@@ -175,6 +180,51 @@ C 0 0 4
     ref_point.pop("gaussian_smearing_ry")
     ref_point.update(energy_basis="fixed_occupation_total_per_cell", scf="failed")
     assert compare()["reason"] == "reference_energy_or_scf_unconfirmed"
+
+
+def test_gap_scan_checks_signed_range_not_only_latest_drift(sealed):
+    from chem_compute_md.aimd_local_run import Status
+    from chem_compute_md.aimd_qe_mesh import compare_gap_scan
+
+    records, pairs = {}, []
+    for n, gap in enumerate((12, -0.9, 0, 0.8), 1):
+        pair = {}
+        for x, role in enumerate(("current", "reference")):
+            name = f"{role}{n}"
+            energy = -100 * n + (gap / 1000 if not x else 0)
+            item = records[name] = sealed(name, x, energy, n=n)
+            item["output_artifacts"][NATIVE_XML] = {}
+            item["parsed_trajectory"]["qe_single_point"].update(
+                series_sha256=role, verification="xml_and_stdout", xml_total_energy_hartree=energy / units["Hartree"]
+            )
+            pair[role] = dict(run_id=name, receipt_sha256=item["receipt_sha256"])
+        pairs.append(pair)
+
+    def scan(tol=1, rows=pairs):
+        request = Status(operation="status", project_root="/project", run_id="current4",
+                         qe_gap_scan=dict(pairs=rows, tolerance_mev_per_cell=tol))
+        return compare_gap_scan(request.qe_gap_scan, request, lambda pin: records.get(pin.run_id, {}),
+                                lambda r: r["deck"])
+
+    result = scan()
+    assert result["target_met"] is False
+    assert result["last_three_range_mev_per_cell"] == pytest.approx(1.7)
+    assert result["last_three_refined_axes"] == ["a"]
+    assert result["rows"][-1]["drift_mev_per_cell"] == pytest.approx(0.8)
+    assert scan(2)["target_met"] is True
+    assert scan(2, pairs[-2:])["target_met"] is None
+    assert scan(100, [pairs[1], pairs[0], *pairs[2:]])["rows"][1]["reason"] == "not_strict_mesh_refinement"
+    assert scan(100, [pairs[0], pairs[0], *pairs[2:]])["target_met"] is None
+    pairs[1]["current"], pairs[1]["reference"] = pairs[1]["reference"], pairs[1]["current"]
+    assert scan(100)["target_met"] is None
+    assert scan(100)["rows"][1]["reason"] == "changed_pose_method_boundary_or_executable"
+    pairs[1]["current"] = pairs[0]["current"]
+    assert scan(100)["rows"][1]["reason"] == "changed_grid_or_offsets"
+    pairs[1]["current"] = dict(run_id="missing", receipt_sha256="0"*64)
+    missing = scan(100)
+    assert missing["target_met"] is None and "gap_mev_per_cell" not in missing["rows"][1]
+    assert "drift_mev_per_cell" not in missing["rows"][2]
+    assert missing["rows"][3]["drift_mev_per_cell"] == pytest.approx(0.8)
 
 
 def test_public_paw_pbe_components_require_the_whole_qe_tuple():

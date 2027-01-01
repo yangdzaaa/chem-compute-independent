@@ -38,6 +38,10 @@ CP2K 恒温示例沿用下方 `local-aimd-prepare` 的 H₂，按本机版本填
 
 在 `md-engine` 发现 `md_engine_aimd_run` 和完整 schema。用 `prepare` 检查结构及计算协议。素材须位于项目目录内，以 SHA-256 指定基组、CP2K 势文件或每元素的 QE UPF 文件。准备结果中的 `input_text` 可核对 PBE、采样、周期、自旋和打印设置。QE 单点默认固定占据，只有明确选择高斯展宽时才填正数 `protocol.method.gaussian_smearing_ry`（Ry）。对应能量是每胞展宽电子自由能，不能与固定占据或不同展宽混比。单点用 `task="single_point"`，MD 用 `"md"` 并传 `steps`、`timestep_fs` 和 `temperature_k`，固定晶胞优化用 `"optimization"` 和 `steps`。这里的温度用于 NVE 的初始速度。小体系、单线程和最多 20 步用于验收与故障诊断。基组、赝势、截断、电子态及采样适用性须按科研目标核对。
 
+**QE 固定胞两位点的 k 点复核。** 在已有 `md_engine_aimd_run` 的 `operation="status"` 请求中加 `qe_gap_scan`，填写正数 `tolerance_mev_per_cell` 和按粗到密排列的 `pairs`。每行示意 `{"current":{"run_id":"n2","attempt":1,"receipt_sha256":"<N回执摘要>"},"reference":{"run_id":"b2","attempt":1,"receipt_sha256":"<B回执摘要>"}}`。最后一行 current 必须是所查的 run_id、attempt。每组同网格、固定占据且原生 XML 与 stdout 核对；每一列固定几何、方法和程序，各轴不变稀，至少一轴增加，偏移不变，真空轴始终 1 点零偏移。
+
+读 `qe_gap_scan.rows` 的 `gap_mev_per_cell`（N−B）及 `drift_mev_per_cell`（此组减上组），不要以总能漂移代替。仅当所列配对全可比且至少三组，才用**末三组有符号能差的极差**与容差比较。例：−0.652、−2.304、−0.519 meV/胞，极差约 1.785，在 1 meV 下仍需加密，2 meV 下只满足这段局部检查。`last_three_refined_axes` 仅列实际加密方向，不代表独立检验每个方向或全局收敛。不自动选择位点。缺件或错配时查 `reason` 和各行回执，补齐后重查；无法识别未列入清单的计算。
+
 回读 QE 展宽单点，先在 `md_analysis_aimd` 的 `inspect_engine_run` 查看 `log.qe_smearing`；归档后 `frame` 和 `label` 中的 `qe_smearing` 区分输入 `input_degauss_ry` 与输出原文 `stdout.width_ry`。例如 `0.02004` 和 `0.0200` 只在打印精度内相容，不等于两个输入的展宽相同。未核实（`unverified`）时查原始输入或 XML；冲突（`conflict`）时保留诊断帧，核对文件配对后再导出 `electronic_free_energy_ev` 标签。旧缓存提示 `parser_refresh_from_segment` 时按原始文件用 `replace_changed_suffix=true` 刷新。
 
 ```json mcp=md_engine_aimd_run case=local-aimd-prepare
