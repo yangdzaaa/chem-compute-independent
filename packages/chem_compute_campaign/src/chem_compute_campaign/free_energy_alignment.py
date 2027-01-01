@@ -1,0 +1,182 @@
+"""Match as-written CHE steps in supplied receipts, never by step label or position."""
+
+import hashlib
+import json
+import math
+from collections import Counter, defaultdict
+from typing import Any
+
+from chem_compute_core.electrochemistry import (
+    ElectrochemicalReservoirConvention,
+    electrochemical_reservoir_corrections,
+)
+from pydantic import Field
+
+from .free_energy_checks import check_energy_context, formula_counts
+from .free_energy_profile import ReactionStep, Reservoir, _Name, _profile_rows, _ProfileInput
+from .periodic_handoff import _finite_number
+
+
+class PathSide(_ProfileInput):
+    path_id: _Name
+    receipts: dict[_Name, dict[str, Any]] = Field(
+        min_length=1, description="Source ID to complete project_free_energy response, not a figure."
+    )
+    included_support: _Name | None = Field(
+        default=None, description="Only if every surface net_formula includes one whole support, give its formula."
+    )
+
+
+class CHEAlignment(_ProfileInput):
+    left: PathSide
+    right: PathSide
+    state_map: dict[_Name, _Name] = Field(min_length=2, description="Explicit left to right state correspondence.")
+
+
+def _checked_step(step, states, side, target, reference, temperature):
+    """Reconcile the recorded difference and both carrier corrections with the selected rows."""
+    terms = step.stoichiometry
+    check_energy_context(states[k] for k in terms)
+    signature, conventions = {}, {}
+    references = defaultdict(list)
+    for name in terms:
+        state = states[name]
+        # Whole support references cancel in a surface hop. Retain any
+        # uncancelled gas terms even when both receipts call the origin CHE.
+        for key, coefficient in state["reference_stoichiometry"].items():
+            references[key].append(terms[name] * coefficient)
+        atoms = Counter(formula_counts(state["net_formula"], "invalid_step_formula"))
+        if side.included_support and state["sites"]:
+            atoms.subtract(formula_counts(side.included_support, "invalid_included_support"))
+            if min(atoms.values()) < 0:
+                raise ValueError("included_support_not_in_state")
+        signature[name] = dict(
+            composition=dict(+atoms), charge=state["charge"], site_counts=sorted(state["sites"].values()),
+        )
+        conventions[name] = dict(
+            standard_state=state.get("standard_state"), method_version=state.get("method_version"),
+            energy_reference=state.get("energy_reference"),
+        )
+    shifts = electrochemical_reservoir_corrections(
+        convention=ElectrochemicalReservoirConvention(
+            potential_scale=target.scale, potential_reference_scale=reference.scale),
+        electrons_consumed=1, protons_consumed=1, potential_v=target.potential_v,
+        potential_reference_v=reference.potential_v, ph=target.ph, ph_reference=reference.ph,
+        temperature_k=temperature,
+    )
+    baseline = math.fsum(states[k]["delta_g_ev"] * n for k, n in terms.items())
+    net_refs = {k: n for k, values in references.items() if (n := math.fsum(values))}
+    return signature, conventions, net_refs, baseline, shifts
+
+
+def _record(side, receipt, source, mapping, unmatched):
+    profile = receipt["che_profile"]
+    temperature = receipt["temperature_k"]
+    if (receipt["status"] not in ("ok", "partial") or receipt["unit"] != "eV"
+            or profile["unit"] != "eV" or profile["temperature_k"] != temperature
+            or profile["pathway_model"] != "fixed_charge_che.v1"
+            or profile["basis"] != "cumulative_from_common_reference"):
+        raise ValueError("signed_CHE_receipt_required")
+    reference = Reservoir.model_validate(profile["reference"])
+    rows, missing = _profile_rows(receipt, pathway_reference=profile["reference_ref"])
+    states = {row["state_id"]: row for row in rows}
+    context = dict(reference=reference.model_dump(), reference_ref=profile["reference_ref"],
+                   method_profile=receipt["method_profile"])
+    if not profile["series"]:
+        raise ValueError("missing_conditions")
+    for series in profile["series"]:
+        target = Reservoir.model_validate(series["condition"])
+        entry = dict(source, condition=dict(target.model_dump(), temperature_k=temperature))
+        paths = [p for p in series["pathways"] if p["path_id"] == side.path_id]
+        if len(paths) != 1 or not paths[0]["steps"]:
+            unmatched.append(dict(entry, reason="missing_or_ambiguous_path"))
+            continue
+        path = paths[0]
+        for index, raw in enumerate(path["steps"]):
+            point = dict(entry, path_status=path["status"], step_index=index, step_id=raw["step_id"],
+                         stoichiometry=raw["stoichiometry"])
+            terms = raw["stoichiometry"]
+            if raw["status"] != "balanced" or not terms.keys() <= states.keys():
+                unmatched.append(dict(point, reason="unresolved_step", blockers=raw.get("blockers", []),
+                                      state_issues={**raw.get("state_issues", {}),
+                                                    **{k: missing.get(k, "missing_state") for k in terms if k not in states}}))
+                continue
+            try:
+                step = ReactionStep(step_id=raw["step_id"], stoichiometry=terms)
+                identity, conventions, refs, base, shifts = _checked_step(
+                    step, states, side, target, reference, temperature)
+                ne, nh = raw["electrons_consumed"], raw["protons_consumed"]
+                if not _finite_number(ne) or not _finite_number(nh):
+                    raise ValueError("invalid_carrier_count")
+                tol = 1e-12 * min(1.0, max(map(abs, terms.values())))
+                charge = math.fsum(identity[k]["charge"] * n for k, n in terms.items())
+                hydrogen = math.fsum(identity[k]["composition"].get("H", 0) * n for k, n in terms.items())
+                if abs(charge + ne - nh) > tol or abs(hydrogen - nh) > tol:
+                    raise ValueError("carrier_balance_mismatch")
+                parts = (base, ne * shifts[0], nh * shifts[1])
+                expected = (*parts, math.fsum(parts))
+                fields = ("reference_delta_g_ev", "electron_shift_ev", "proton_shift_ev", "delta_g_ev")
+                if not all(_finite_number(raw[k]) and math.isclose(raw[k], v, abs_tol=1e-9, rel_tol=0)
+                           for k, v in zip(fields, expected, strict=True)):
+                    raise ValueError("step_energy_mismatch")
+            except (ValueError, TypeError, KeyError, AttributeError, ArithmeticError) as exc:
+                unmatched.append(dict(point, reason=str(exc)))
+                continue
+            point.update(net_reference_stoichiometry=refs, delta_g_ev=raw["delta_g_ev"], electrons_consumed=ne, protons_consumed=nh,
+                         system_refs={k: states[k].get("system_ref") for k in terms})
+            if not terms.keys() <= mapping.keys():
+                unmatched.append(dict(point, reason="unmapped_state"))
+                continue
+            key = (temperature, target, tuple(sorted((mapping[k], v) for k, v in terms.items())))
+            method = dict(context, conventions={mapping[k]: v for k, v in conventions.items()})
+            yield key, (point, method, {mapping[k]: v for k, v in identity.items()})
+
+
+def compare_che_steps(data):
+    request = CHEAlignment.model_validate(data)
+    mapping = request.state_map
+    if len(set(mapping.values())) != len(mapping):
+        raise ValueError("one_to_one_CHE_state_map_required")
+    unmatched, pairs, sources = [], [], []
+    conditions = defaultdict(set)
+    groups = defaultdict(lambda: {"left": [], "right": []})
+    for label, side, translate in (("left", request.left, mapping),
+                                   ("right", request.right, {v: v for v in mapping.values()})):
+        for name, receipt in side.receipts.items():
+            digest = hashlib.sha256(json.dumps(receipt, sort_keys=True, allow_nan=False).encode()).hexdigest()
+            source = dict(side=label, source=name, path_id=side.path_id)
+            profile = receipt.get("che_profile") or {}
+            sources.append(dict(source, receipt_sha256=digest, included_support=side.included_support,
+                                method_profile=receipt.get("method_profile"), temperature_k=receipt.get("temperature_k"),
+                                reference=profile.get("reference") if isinstance(profile, dict) else None,
+                                reference_ref=profile.get("reference_ref") if isinstance(profile, dict) else None))
+            try:
+                entries = list(_record(side, receipt, source, translate, unmatched))
+            except (ValueError, TypeError, KeyError, AttributeError, ArithmeticError) as exc:
+                unmatched.append(dict(source, reason=str(exc)))
+                continue
+            for key, entry in entries:
+                conditions[key[:2]].add(label)
+                groups[key][label].append(entry)
+    for key, bucket in groups.items():
+        left, right = bucket["left"], bucket["right"]
+        if len(left) != 1 or len(right) != 1:
+            reason = "missing_reaction" if len(conditions[key[:2]]) == 2 else "no_usable_matching_condition"
+            if max(len(left), len(right)) > 1:
+                reason = "ambiguous_step"
+        else:
+            a, b = left[0][0], right[0][0]
+            if any(a[k] != b[k] for k in ("electrons_consumed", "protons_consumed")):
+                reason = "carrier_mismatch"
+            elif left[0][1] != right[0][1] or a["net_reference_stoichiometry"] != b["net_reference_stoichiometry"]:
+                reason = "method_or_reference_mismatch"
+            elif left[0][2] != right[0][2]:
+                reason = "mapped_state_mismatch"
+            else:
+                pairs.append(dict(left=a, right=b, right_minus_left_ev=b["delta_g_ev"] - a["delta_g_ev"]))
+                continue
+        unmatched.extend(dict(entry[0], reason=reason) for entry in left + right)
+    return dict(type="che_step_comparison", unit="eV", state_map=mapping, sources=sources,
+                status=("partial" if pairs else "unavailable") if unmatched else "ok",
+                pairs=pairs, unmatched=unmatched, solver_invocations=0, kinetics_evaluated=False,
+                selectivity_evaluated=False, scope="as_written_exact_conditions_user_mapped_states")

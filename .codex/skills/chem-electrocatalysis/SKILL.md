@@ -423,6 +423,22 @@ H₂ 的热力学差，不是平衡吸附等温线。
 - 合成自检：将 OOH* 静态项改成 4.02 eV，仅把 release 系数改成 −2 和 +2，两条线为 −0.8 + U 和 −1.2 + 2U，0.40 V 切换，0.60 V 为上界。此时净反应还消耗一份 OOH*，不要与原净反应等同。
 - `plot` 改成 `net_delta_g_ev` 画路径净反应自由能；省略则只给数表。将 `potential_comparison.document` 交给原绘图工具校验、保存、导出，不影响原阶梯图。
 
+### 两种催化剂的已存 CHE 路径：多个电位下逐步自由能对照表
+
+用 `chem_compute_campaign_plan_followups` 传 `{"task":{"task_family":"periodic_review","schema":"che_step_comparison"}}` 查字段。选各自的路径，明确写出左到右的一对一状态对应关系，包含气体和空位。只有当表面行的 `net_formula` 包含一整份基底时才给 `included_support`，例如 PtO₂ 对 PdO₂；若已扣除基底则省略。先人工核对中间体构型与位点，不能用化学式或步骤同名代替。
+
+**Fragment:** 用项目里已保存的完整 `chem_compute_project_free_energy` 返回对象替换每个空对象，不传路径字符串、截图或仅有图稿的摘要。每侧 `receipts` 可给多个有独立来源名的温度或电位批次。只使用已有通过记录的任务门状态。
+
+```json mcp=chem_compute_campaign_plan_followups case=stored-che-step-comparison
+{"task":{"task_family":"periodic_review","task_id":"compare-che","gate_status":"PASS",
+ "handoff":{"che_step_comparison":{
+ "left":{"path_id":"Pt","included_support":"Pt","receipts":{"Pt-run":{}}},
+ "right":{"path_id":"Pd","included_support":"Pd","receipts":{"Pd-run":{}}},
+ "state_map":{"Pt:O2+*":"Pd:O2+*","Pt:OOH*":"Pd:OOH*","Pt:H2O2+*":"Pd:H2O2+*"}}}}}
+```
+
+查 `required_followups[0].pairs`，逐行读两侧 `condition`、`stoichiometry`、`delta_g_ev` 及 `right_minus_left_ev`。只有温度、pH、电位值和标度相同、映射后有向计量和载流子数一致的步骤才比较。不插值，不自动换标度。按 `sources` 的来源名和回执摘要回查。查看 `unmatched` 的异参照、重复候选、缺条件或缺态；未声明的标准态并未核实。局部步骤可用不代表整条路径可用，勿由步差排名催化速率。
+
 ## 双位点解离的无电荷转移对照
 
 用下面的合成 H₂ + 2* ⇌ 2H* 算例核对位点数和储库。采用冻结自由能，H₂ 参考压强为 1 bar。这里人为令振动和参考修正为零。没有电子和质子交换，改变电位或 pH 不改变反应自由能。

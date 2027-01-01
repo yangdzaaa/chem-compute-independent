@@ -817,6 +817,10 @@ def chem_compute_campaign_plan_followups(arguments: JsonDict) -> JsonDict:
         from chem_compute_campaign.kinetic_handoff import kinetics_backend_probe
 
         return {"status": "ok", **kinetics_backend_probe(), "can_promote_to_success": False}
+    if task == {"task_family": "periodic_review", "schema": "che_step_comparison"}:
+        from chem_compute_campaign.free_energy_alignment import CHEAlignment
+
+        return {"status": "ok", "schema": CHEAlignment.model_json_schema(), "can_promote_to_success": False}
     if task == {"task_family": "microkinetics", "schema": "flow_review"}:
         from chem_compute_campaign.kinetic_flow_review import FlowReview
 
@@ -869,7 +873,12 @@ def chem_compute_campaign_plan_followups(arguments: JsonDict) -> JsonDict:
             if family == "periodic_review":
                 from chem_compute_campaign.periodic_handoff import review_periodic
 
-                followups.append(review_periodic(task["handoff"]))
+                if isinstance(task["handoff"], dict) and set(task["handoff"]) == {"che_step_comparison"}:
+                    from chem_compute_campaign.free_energy_alignment import compare_che_steps
+
+                    followups.append(compare_che_steps(task["handoff"]["che_step_comparison"]))
+                else:
+                    followups.append(review_periodic(task["handoff"]))
                 caveats.append("historical_observation_only")
             elif family == "md_interface":
                 from chem_compute_campaign.interface_handoff import (

@@ -835,3 +835,53 @@ def test_surface_conventions_follow_potential_comparison(invoke):
     partial = compare()
     assert partial["pathways"][1]["status"] == "unresolved"
     assert partial["document"]["datasets"] == matched["document"]["datasets"][:1]
+
+
+def test_saved_che_alignment_uses_reaction_not_step_label(invoke):
+    schema = invoke(TOOL, {"task": {"task_family": "periodic_review", "schema": "che_step_comparison"}})
+    assert "state_map" in schema["schema"]["required"]
+    doc = peroxide()
+    cfg = doc["che_profile"]
+    cfg["conditions"].append(dict(scale="RHE", potential_v=.4, ph=7))
+    for row in doc["states"]:
+        row.update(system_ref="Pt", standard_state="H2 1 bar")
+    pt = invoke(FREE, doc)
+    cfg["conditions"].pop(0)
+    cfg["pathways"][0]["steps"][0]["step_id"] = "bind"
+    cfg["pathways"][-1]["steps"][0]["step_id"] = "form"
+    for row in doc["states"]:
+        row.update(system_ref="Pd", net_formula=row["net_formula"].replace("Pt", "Pd"))
+        ref = doc["reference_stoichiometry"][row["state_id"]]
+        ref["Pd"] = ref.pop("Pt")
+    doc["states"][1]["delta_static_ev"] += .2
+    pd = invoke(FREE, doc)
+    request = dict(left=dict(receipts={"Pt table": pt}, path_id="peroxide", included_support="Pt"),
+                   right=dict(receipts={"Pd table": pd}, path_id="peroxide", included_support="Pd"),
+                   state_map={k: k for k in cfg["counts"]})
+
+    def compare():
+        task = dict(task_id="compare", task_family="periodic_review", gate_status="PASS",
+                    handoff=dict(che_step_comparison=request))
+        result = invoke(TOOL, {"task": task})
+        assert result["status"] == "ok", result
+        return result["required_followups"][0]
+
+    result = compare()
+    assert result["solver_invocations"] == 0 and not result["kinetics_evaluated"]
+    assert len(result["pairs"]) == 4 and len(result["unmatched"]) == 2
+    assert [r["right_minus_left_ev"] for r in result["pairs"]] == pytest.approx([.2, -.2, .2, -.2])
+    assert result["pairs"][0]["right"]["step_id"] == "bind"
+    assert {r["reason"] for r in result["unmatched"]} == {"no_usable_matching_condition"}
+    request["right"]["path_id"] = "concerted"
+    different = compare()
+    assert not different["pairs"] and "missing_reaction" in {r["reason"] for r in different["unmatched"]}
+    request["right"]["path_id"] = "peroxide"
+    for row in doc["states"]:
+        row.update(standard_state="H2 10 bar")
+    request["right"]["receipts"]["Pd table"] = invoke(FREE, doc)
+    mismatch = compare()
+    assert not mismatch["pairs"] and "method_or_reference_mismatch" in {r["reason"] for r in mismatch["unmatched"]}
+    request["right"]["receipts"]["Pd table"] = pd
+    pd["che_profile"]["series"][0]["pathways"][0]["steps"][0]["delta_g_ev"] += .3
+    stale = compare()
+    assert len(stale["pairs"]) == 3 and any(r["reason"] == "step_energy_mismatch" for r in stale["unmatched"])
