@@ -1,6 +1,7 @@
 """ORCA output/HESS quantities for portable shared scientific operations."""
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import math
 import re
@@ -51,7 +52,7 @@ from chem_compute_orca.results import (
 if TYPE_CHECKING:
     from chem_compute_core.molecular_log_evidence import LogObservations
 
-VERSION = "orca.scientific-reader.v54"
+VERSION = "orca.scientific-reader.v55"
 
 
 def _summary_thermochemistry(segment: str) -> dict[str, Any]:
@@ -87,6 +88,11 @@ def _summary_thermochemistry(segment: str) -> dict[str, Any]:
                 return dict(status="unavailable", reason="orca_invalid_thermal_record")
             values[key] = number
     complete = THERMAL_FIELDS.keys() <= values.keys()
+    if len(blocks) == 2:
+        # A comparison may pair one labelled table here with many in a second log.
+        # Only advertise temperatures that the strict selector can actually read.
+        with contextlib.suppress(ValueError):
+            _, _, values["printed_temperatures_k"] = labelled_thermal_blocks(segment)
     if corrections := printed.get("g-e(el)"):
         if len(corrections) != 1:
             return dict(status="unavailable", reason="ambiguous_printed_thermochemistry")

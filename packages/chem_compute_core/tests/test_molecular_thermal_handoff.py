@@ -9021,6 +9021,16 @@ def test_research_orca_pair_selects_unique_printed_temperature_per_log(analysis)
 
     path = root / outputs["rotamer-b"]
     original = path.read_text()
+    # The second output has only one labelled table, at the requested T.
+    single = original.split("THERMOCHEMISTRY AT 298.15K")[0] + "****ORCA TERMINATED NORMALLY****\n"
+    path.write_text(single)
+    mixed = compare(320)
+    assert mixed["parameters_patch"] == {"select_thermal_by_temperature": True}
+    assert compare(320, **mixed["parameters_patch"])["status"] == "complete"
+    path.write_text(single.replace("1.00 atm", "2.00 atm"))
+    wrong_pressure = compare(320, **mixed["parameters_patch"])
+    assert wrong_pressure["source_evidence"]["rotamer-b-320"]["observed_pressure_atm"] == 2
+    assert "ranking" not in wrong_pressure and "parameters_patch" not in wrong_pressure
     for temperature in ("298.15", "350.0"):
         path.write_text(original.replace("320.0", temperature))
         invalid = compare(320, select_thermal_by_temperature=True)
@@ -9915,3 +9925,26 @@ def test_gaussian_scan_dihedral_lowest_frame_retains_axis_on_free_opt(analysis):
     stale = call(**route["candidate_export_template"], document=document, output_path="torsion-stale.extxyz",
                  parameters=dict(frame_index=low["frame_index"], optimization_candidate=settings))
     assert "optimization_source_revision_mismatch" in stale["blockers"]
+
+
+def test_research_vibration_stability_reviews_conditions_before_choosing_energy(analysis):
+    root, call = analysis
+    files = {"a": "first-oh.log", "b": "second-oh.out"}
+    for name, engine in zip(files.values(), ("gaussian", "orca"), strict=True):
+        freq = _outputs(engine, "oh")[0][1]
+        if engine == "orca":
+            freq = freq.replace("298.15", "320.0").replace("1.00 atm", "2.00 atm")
+        (root / name).write_text(freq)
+    question = "我有两份不同温度的振动输出，算出来谁更稳定"  # noqa: RUF001
+    request = dict(tool="chem_compute_research_orchestrate", execute=True, available_resources={"local_outputs": files})
+    for suffix in ("", ",只比较电子能", ",按 320 K 的自由能"):
+        response = call(**request, research_question=question + suffix)
+        assert response["status"] == "planned" and not response["side_effects_executed"], response
+        handoff = response["analysis_handoff"]
+        assert not handoff["comparison_performed"] and "ranking" not in handoff
+        assert "电子能" in handoff["next_action"] and "自由能" in handoff["next_action"]
+    first, second = call(**handoff["summary_request"])["rows"]
+    assert [first["engine"], second["engine"]] == ["gaussian", "orca"]
+    observed = [row["evidence"]["thermochemistry"] for row in (first, second)]
+    assert [(v["temperature_kelvin"], v["pressure_atm"]) for v in observed] == [(298.15, 1), (320, 2)]
+    assert "analysis_handoff" not in call(**request, research_question="不要读取文件," + question)

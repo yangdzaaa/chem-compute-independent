@@ -6,6 +6,7 @@ import hashlib
 import json
 import re
 from contextlib import nullcontext
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from chem_mcp_shared import JsonDict
@@ -102,8 +103,12 @@ def chem_compute_research_orchestrate(arguments: JsonDict) -> JsonDict:
 
 def _local_molecular_preview(request: AutonomousResearchRequest, plan: AutonomousResearchPlan) -> JsonDict | None:
     """Resolve existing local Gaussian or ORCA logs, never an executable project step."""
+    from chem_compute_campaign.research_goal_classification import _vibration_stability_review
+
+    question = request.research_question.casefold()
+    stability = _vibration_stability_review(question)
     scan = "scan_minimum" in plan.research_task_kinds
-    kind = "scan_minimum" if scan else "spectroscopy"
+    kind = "quantum_output_analysis" if stability else "scan_minimum" if scan else "spectroscopy"
     if (request.steps or request.recipe_id or request.materials or plan.steps or plan.blockers
             or kind not in plan.research_task_kinds
             or set(plan.research_task_kinds) - {kind, "quantum_output_analysis"}):
@@ -113,9 +118,8 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     if not isinstance(sources, dict) or not 1 <= len(sources) <= 100:
         return None
     batch = len(sources) > 1
-    if scan and batch:
+    if (scan and batch) or (stability and len(sources) != 2):
         return None
-    question = request.research_question.casefold()
     # A single-log question with several supplied files remains ambiguous.
     if batch and not re.search(
         r"分别|逐个|逐份|逐一|各自|这些|多份|一批|批量|所有|比较|对比|[两二三四五六七八九十0-9][份个]|"
@@ -143,9 +147,11 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
             or scope.get("backend", "local") != "local"
             or ("log_path" in scope) == ("local_outputs" in scope)):
         return None
-    if not scan and not re.search(r"红外|(?<![a-z0-9_])(?:infrared|ir)(?![a-z0-9_])", question):
+    if not stability and not scan and not re.search(r"红外|(?<![a-z0-9_])(?:infrared|ir)(?![a-z0-9_])", question):
         return None
-    if re.search(r"拉曼|raman|vasp|自由能|收敛|convergence|gibbs|free energy|不看|不要读|不读取|"
+    if not stability and re.search(r"自由能|gibbs|free energy", question):
+        return None
+    if re.search(r"拉曼|raman|vasp|收敛|convergence|不看|不要读|不读取|"
                          r"(?:不要|禁止|不许|do not|don't|never)\s*(?:看|打开|分析|读取?|read|open|analy[sz]e)", question):
         return None
     if batch and any(not label.strip() or len(label) > 128 for label in sources):
@@ -161,7 +167,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     routes: JsonDict = {}
     for label, path in sources.items():
         if not isinstance(path, str) or not path.lower().endswith((".log", ".out")):
-            if not batch:
+            if not batch or stability:
                 return None
             routes[label] = {"reason": "local_ir_log_path_required"}
             continue
@@ -169,18 +175,43 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
             with files.open_binary(path) as stream:
                 engine = _quantum_stream_engine(stream)
         except (ValueError, OSError):
+            if stability:
+                return None
             if not batch:
                 raise
             routes[label] = {"reason": "local_ir_log_unreadable"}
             continue
         if engine not in {"gaussian", "orca"} or (requested and requested != engine):
-            if not batch:
+            if not batch or stability:
                 return None
             routes[label] = {"reason": "ir_engine_conflict" if engine else "ir_engine_unidentified"}
             continue
         if scan:
             return _scan_minimum_handoff(path) if engine == "gaussian" else None
-        routes[label] = _ir_handoff(engine, path)
+        if stability:
+            routes[label] = dict(engine=engine, path=path, include_evidence=True,
+                                 level="SCF" if engine == "gaussian" else "FINAL")
+        else:
+            routes[label] = _ir_handoff(engine, path)
+    if stability:
+        if len({Path(r["path"]) for r in routes.values()}) != 2:
+            return None
+        return {
+            "server": "visualization", "tool": "visualization_molecular_analysis",
+            "independent_sources": routes, "comparison_performed": False,
+            "summary_request": {"operation": "output_summaries",
+                                "parameters": {"sources": list(routes.values()), "detail": "compact"}},
+            "next_action": (
+                "先调用 summary_request 分列读取两份结果。energy_hartree 是指定层级的电子能,不是自由能。"
+                "先核对物种、电荷、自旋、几何和方法/基组、介质及引擎约定;跨引擎不自动相减。"
+                "仅比较电子能时不要加入热校正。若比较 Gibbs 自由能,先明确共同温度和参考压力,"
+                "检查 evidence.thermochemistry 和 vibrations。用 reaction_free_energies 核实驻点和条件;"
+                "ORCA 多表仅在目标温度唯一时按温度选表。缺表先查已有频率能否补热化学分析,"
+                "不沿用不同条件的自由能,不直接重投。若有原始构象选择和输入输出回执,用 conformer_inputs "
+                "的 review_only、workload_review.child_review 和 workload_review.temperature_k 核对缺口;"
+                "新增作业数为零不代表热校正已完成。"
+            ),
+        }
     if not batch:
         return next(iter(routes.values()))
     if not any("import_request" in route for route in routes.values()):
@@ -335,7 +366,8 @@ def _orchestrate_captured_research(arguments: JsonDict) -> JsonDict:
         else:
             engine = analysis_preview["import_request"]["engine"]
             identity = engine
-        review = "scan-minimum" if "trajectory_template" in analysis_preview else "ir"
+        review = ("stability" if "summary_request" in analysis_preview else
+                  "scan-minimum" if "trajectory_template" in analysis_preview else "ir")
         digest = hashlib.sha256((plan.plan_id + f":{identity}-{review}-preview").encode()).hexdigest()[:24]
         plan = plan.model_copy(update={
             "plan_id": "research-plan." + digest,

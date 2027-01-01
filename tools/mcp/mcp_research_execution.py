@@ -422,7 +422,7 @@ def _comparison_review(steps, rows, params, failures) -> JsonDict:
         )
     elif (reasons <= {"orca_thermal_temperature_mismatch", "orca_single_thermal_block_required"}
           and "select_thermal_by_temperature" not in params
-          and all(target in item.get("printed_temperatures_k", [])
+          and all(sum(abs(t - target) <= .001 for t in item.get("printed_temperatures_k", [])) == 1
                   and item["vibrations"].get("status") == "available" for item in evidence.values())):
         review["parameters_patch"] = {"select_thermal_by_temperature": True}
         review["next_action"] = (

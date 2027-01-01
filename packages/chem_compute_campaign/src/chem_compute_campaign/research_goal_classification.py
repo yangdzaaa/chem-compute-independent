@@ -581,7 +581,7 @@ def _classify_goal(user_goal_text: str) -> _GoalClassification:
     kinds = {item[0] for item in matches}
     # Keep the more specific route; do not infer an unrelated extra calculation.
     suppressed: set[str] = set()
-    if existing_quantum_output and conformer_stability:
+    if existing_quantum_output and (conformer_stability or _vibration_stability_review(goal)):
         suppressed.add("thermochemistry")
     if (existing_quantum_output and {"gaussian", "orca"}.intersection(output_engines or [])
             and re.search(r"自由能|free energy|gibbs|热化学|thermochemistry", goal)):
@@ -640,6 +640,16 @@ def _classify_goal(user_goal_text: str) -> _GoalClassification:
     )
 
 
+def _vibration_stability_review(goal: str) -> bool:
+    """Existing vibration reports, without assuming species, phase or energy basis."""
+    return bool(
+        not re.search(r"\b(?:vasp|outcar|gromacs|lammps|openmm)\b|分子动力学", goal)
+        and re.search(r"振动|频率|\b(?:vibrational|frequenc(?:y|ies))\b", goal)
+        and re.search(r"更稳定|稳定性|\b(?:more stable|stability)\b", goal)
+        and re.search(r"输出|日志|已有.{0,10}结果|\b(?:outputs?|logs?|existing results?)\b", goal)
+    )
+
+
 def _quantum_output_request(goal: str) -> tuple[list[str] | None, list[str]]:
     """Recognize output inspection, without interpreting a path or choosing physics."""
     engines = [
@@ -651,6 +661,8 @@ def _quantum_output_request(goal: str) -> tuple[list[str] | None, list[str]]:
         )
         if any(_goal_has_term(goal, term) for term in terms)
     ]
+    if _vibration_stability_review(goal):
+        return engines, []
     if _gas_conformer_stability(goal) and re.search(
         r"日志|输出|已有.{0,10}结果|\b(?:logs?|outputs?|existing results?)\b", goal
     ):
