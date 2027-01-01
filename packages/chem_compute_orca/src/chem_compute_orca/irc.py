@@ -21,6 +21,7 @@ from .results import (
     OPTIMIZATION_FAILURE,
     electronic_route,
     final_energy_records,
+    labelled_thermal_blocks,
     negative_rotational_entropy,
     printed_state_values,
     printed_symmetry_number,
@@ -297,6 +298,9 @@ def printed_frame(segment: str, role: str, start: int, stop: int) -> tuple[list[
 
 
 def endpoint_record(segment, role, *, path=None, irc_source=None, thermal_temperature_k=None):
+    inventory = role == "frequency_inventory"
+    if inventory:
+        role = "frequency"
     segment = without_credits(segment)
     if re.search(r"\bQM/?MM\b", segment, re.I):
         raise ValueError(role + "_orca_molecular_energy_scope_required")
@@ -404,6 +408,11 @@ def endpoint_record(segment, role, *, path=None, irc_source=None, thermal_temper
             raise ValueError("orca_single_vibrational_block_required")
         record["frequencies_cm1"] = printed_vibrations(vibration_text)["vibfreqs"]
     record["route"] = route
+    if inventory:
+        # A minimum handoff may check common modes before a researcher
+        # selects a specific thermal block. Do not return a Gibbs value.
+        _, _, record["printed_temperatures_k"] = labelled_thermal_blocks(vibration_text)
+        return record
     if role in ("stationary", "frequency", "reactant", "product"):
         # OptTS Calc_Hess can print a complete thermal analysis at the starting
         # structure too. Only the post-convergence block describes this endpoint.

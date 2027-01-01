@@ -943,7 +943,8 @@ def molecular_sheets(book, document):
                      "frequency_segment", "frequency_level", "frequency_energy_hartree",
                      "single_point_output", "status", "reason", "task_id", "task_analysis_id", "calculation_id",
                      "path", "level", "segment", "sha256", "energy_hartree", "energy_selection",
-                     "max_rmsd_angstrom", "rmsd_angstrom"],
+                     "max_rmsd_angstrom", "rmsd_angstrom",
+                     *(["imaginary_cm1"] if any("imaginary_cm1" in item for item in inventory) else [])],
                     inventory,
                 )
         if reviews:

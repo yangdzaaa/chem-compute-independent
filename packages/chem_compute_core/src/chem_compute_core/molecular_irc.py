@@ -251,7 +251,7 @@ def mapped_frames(
     return xyz[:, mapping]
 
 
-def check_minimum_modes(record, last, role):
+def check_minimum_modes(record: dict[str, Any], last: NDArray[np.float64], role: str) -> None:
     modes = record["frequencies_cm1"]
     linear = np.linalg.matrix_rank(last - last.mean(axis=0), tol=1e-5) == 1
     if len(modes) != 3 * len(last) - (5 if linear else 6) or any(

@@ -434,7 +434,7 @@ def read_scientific(
         record = {**endpoint_record(segment, irc_role, path=path, irc_source=irc_source,
                                     thermal_temperature_k=thermal_temperature_k), "segment": source,
                   "echoed_candidate_id": _candidate_title(segment),
-                  "s2": (_thermal_spin(segment) if irc_role in {"stationary", "optimization", "frequency"}
+                  "s2": (_thermal_spin(segment) if irc_role in {"stationary", "optimization", "frequency", "frequency_inventory"}
                          else printed_electronic(segment).get("s2"))}
         if irc_role == "optimization" or irc_prepare is not None:
             record["custom_isotopes"] = bool(re.search(

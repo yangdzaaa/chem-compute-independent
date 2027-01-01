@@ -5159,11 +5159,7 @@ def test_complete_only_unresolved_single_points(analysis, engine):
     assert prepare()["status"] == "blocked"
 
 
-@pytest.mark.parametrize("engine",["gaussian","orca"])
-def test_reopen_frequency_only_summary_for_selected_sp(analysis, engine):
-    root, call = analysis
-    stem = engine + "-archive-upgrade"
-    planned, sources, policy = _partial_panel(root, call, engine, suffix="-frequency-panel")
+def _frequency_plan(call, engine, planned, stem):
     low = []
     for item in planned:
         parameters = deepcopy(item["followup_parameters"])
@@ -5176,6 +5172,15 @@ def test_reopen_frequency_only_summary_for_selected_sp(analysis, engine):
             parameters=parameters,
         )["candidates"]
         low.append(freq)
+    return low, model, parameters
+
+
+@pytest.mark.parametrize("engine",["gaussian","orca"])
+def test_reopen_frequency_only_summary_for_selected_sp(analysis, engine):
+    root, call = analysis
+    stem = engine + "-archive-upgrade"
+    planned, sources, policy = _partial_panel(root, call, engine, suffix="-frequency-panel")
+    low, model, parameters = _frequency_plan(call, engine, planned, stem)
     saved = call(
         operation="output_summaries",
         output_path=stem + ".json",
@@ -7695,3 +7700,101 @@ def test_ready_optimization_review_parses_once_and_rechecks_replacement(
     assert stale["reason"] == "reviewed_source_revision_mismatch"
     assert "followup_request" not in stale["optimization"]
     assert reviews == [("a/same.out", files_to_review[0]["expected_sha256"], True)]
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_minimum_upgrade_does_not_promote_wrong_or_imaginary_frequency(analysis, engine):
+    root, call = analysis
+    stem = engine + "-minimum-review"
+    planned, sources, policy = _partial_panel(root, call, engine, suffix="-minimum-review-source")
+    low, high, _ = _frequency_plan(call, engine, planned, stem)
+    log = root / sources[0]["path"]
+    original = log.read_text()
+    review = dict(policy, candidates=low)
+
+    def check(options, **extra):
+        return call(
+            operation="output_summaries",
+            parameters=dict(
+                sources=sources[2::-2],
+                detail="compact",
+                include_thermal_sources=True,
+                followup_review=options,
+            ),
+            **extra,
+        )
+
+    if engine == "orca":
+        log.write_text(
+            original.replace(
+                "Temperature ... 298.15 K",
+                "THERMOCHEMISTRY AT 400.0K\nTemperature ... 400.0 K\nPressure ... 1.00 atm\n"
+                "Final Gibbs free energy ... -74.96 Eh\nTHERMOCHEMISTRY AT 298.15K\nTemperature ... 298.15 K",
+            )
+        )
+        multi = check(review)
+        assert multi["followup_review"]["status"] == "linked", multi["followup_review"]
+        assert multi["rows"][1]["evidence"]["thermochemistry"]["printed_temperatures_k"] == [
+            400,
+            298.15,
+        ]
+    for source, other, reason in (
+        ("0.97", "1.30", "optimization_frequency_geometry_mismatch"),
+        ("def2-SVP", "def2-TZVP", "method_or_basis_not_confirmed"),
+        (
+            "def2-SVP",
+            "def2-SVP " + ("SCRF=(SMD,Solvent=Water)" if engine == "gaussian" else "CPCM(Water)"),
+            "unexpected_solvation",
+        ),
+        ("3500.00", "-350.00", "followup_minimum_frequency_evidence_invalid"),
+    ):
+        log.write_text(original.replace(source, other))
+        summary = check(review)
+        assert summary["source_counts"] == {"available": 2, "blocked": 0}
+        assert summary["followup_review"] == {"status": "blocked", "reason": reason}
+    other_log = root / sources[2]["path"]
+    old = other_log.read_text()
+    other_log.write_text(old.replace("3500.00", "-140.00"))
+    rejected = check(dict(review, single_point_completion=high), output_path=stem + "-invalid.json")
+    assert rejected["followup_status"] == "blocked" and "single_point_selection" not in rejected
+    other_log.write_text(old)
+    saved = check(dict(review, single_point_completion=high), output_path=stem + ".json")
+    assert saved["followup_status"] == "partial" and "ensemble_templates" not in saved
+    reopened = call(operation="load", path=saved["path"])
+    selection = reopened["single_point_selection"]
+    assert selection["frequency_outputs"] == [1]
+    links = reopened["document"]["followup_review"]
+    bad, good = links["single_point_inventory"]
+    assert bad["status"] == "frequency_rejected" and bad["imaginary_cm1"] == [-350.0]
+    assert bad["frequency_output"] == 2 and good["status"] == "missing"
+    call(operation="export_data", path=saved["path"], format="xlsx", output_path=stem + ".xlsx")
+    book = load_workbook(root / (stem + ".xlsx"), read_only=True)
+    header, slot, _ = book["Single point inventory"].values
+    assert slot[header.index("status")] == "frequency_rejected"
+    assert json.loads(slot[header.index("imaginary_cm1")]) == [-350]
+    book.close()
+
+    def generate(sel):
+        return call(
+            operation="conformer_inputs",
+            engine=engine,
+            source_path=saved["path"],
+            output_stem=stem + "-sp",
+            parameters=dict(single_point_selection=sel),
+        )
+
+    assert generate(dict(selection, frequency_outputs=[2]))["status"] == "blocked"
+    prepared = generate(selection)
+    (item,) = prepared["candidates"]
+    assert item["candidate_id"] == planned[1]["candidate_id"]
+    assert (
+        item["artifacts"]["single_point"]["sha256"]
+        == planned[1]["artifacts"]["single_point"]["sha256"]
+    )
+    resume = prepared["resume_template"]
+    (retained,) = resume["parameters"]["sources"]
+    assert retained["path"] == sources[2]["path"]
+    log.write_text(original)
+    resume["parameters"]["sources"].extend([sources[0], sources[1], sources[3]])
+    done = call(**resume, output_path=stem + "-ready.json")
+    assert done["followup_status"] == "linked" and "corrected" in done["ensemble_templates"]

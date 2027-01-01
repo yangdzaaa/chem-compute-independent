@@ -599,10 +599,21 @@ def _unavailable_child(service: Any, output: dict[str, Any]) -> dict[str, Any]:
 def _review_children(
     service: Any, engine: str, settings: dict[str, Any], member: dict[str, Any], limit: float,
     output: dict[str, Any] | None, *, allow_rejection: bool, combined: bool = False,
+    frequency_output: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Check returned fixed-geometry jobs independently of the echoed title."""
-    from chem_compute_core.molecular_irc import check_model, check_spin, verify_thermal_source
-    from chem_compute_core.molecular_reactions import _bind_frequency, _single_point_alignment
+    import numpy as np
+    from chem_compute_core.molecular_irc import (
+        check_minimum_modes,
+        check_model,
+        check_spin,
+        verify_thermal_source,
+    )
+    from chem_compute_core.molecular_reactions import (
+        _bind_frequency,
+        _population_routes,
+        _single_point_alignment,
+    )
 
     reader = service.readers[engine][1]
 
@@ -612,10 +623,18 @@ def _review_children(
         data, sha = service._source(ref["path"])
         sp = kind == "single_point"
         model = settings["single_point_model" if sp else "electronic_model"]
-        extra = {"summary_level": model["method"]} if sp else {}
+        extra: dict[str, Any] = {"summary_level": model["method"]} if sp else {}
+        role = kind
+        if kind == "frequency" and engine == "orca" and frequency_output:
+            thermal = frequency_output.get("evidence", {}).get("thermochemistry", {})
+            temperatures = thermal.get("printed_temperatures_k") or []
+            if len(temperatures) > 1:
+                role = "frequency_inventory"
         record: dict[str, Any] = reader(
-            ref["path"], data, irc_role=kind, segment_index=ref["segment_index"], **extra,
+            ref["path"], data, irc_role=role, segment_index=ref["segment_index"], **extra,
         )
+        if role == "frequency_inventory" and record["printed_temperatures_k"] != temperatures:
+            raise ValueError("followup_temperature_inventory_mismatch")
         record.update(sha256=sha, path=ref["path"], reader=service.readers[engine][0])
         verify_thermal_source(ref, record, kind)
         check_model(record["route"], model)
@@ -631,12 +650,26 @@ def _review_children(
         order = member["optimization"].get("atom_map", list(range(len(z))))
         z, reference = [z[i] for i in order], [reference[i] for i in order]
         state = parent["state"]
+        if combined:
+            check_minimum_modes(parent, np.asarray(reference, dtype=float), "followup")
     else:
-        frequency = read(member, "frequency")
         parent = read(member["optimization"], "optimization")
-        _bind_frequency(frequency, parent, member["optimization"])
-        z, reference = frequency["frames"][-1]
-        state = frequency["state"]
+        frequency: dict[str, Any] = {}
+        try:
+            frequency = read(member, "frequency")
+            binding = _bind_frequency(frequency, parent, member["optimization"])
+            _population_routes(engine, {"route": frequency["route"], "optimization": binding},
+                               compare_dispersion=True)
+            z, reference = frequency["frames"][-1]
+            state = frequency["state"]
+            check_minimum_modes(frequency, np.asarray(reference, dtype=float), "followup")
+        except ValueError as exc:
+            if not allow_rejection:
+                raise
+            rejected: dict[str, Any] = {"status": "frequency_rejected", "reason": str(exc)}
+            if "frequencies_cm1" in frequency:
+                rejected["imaginary_cm1"] = [v for v in frequency["frequencies_cm1"] if v < 0]
+            return rejected
     if output is None:
         return {"status": "missing", "reason": "missing_single_point_output"}
     evidence = {k: output[k] for k in (
@@ -885,27 +918,32 @@ def _link_followups(service: Any, rows: list[dict[str, Any]], policy: Any) -> di
         }
         if "single_point" in paired:
             member["single_point"] = paired["single_point"]
-        if completion or "single_point" in member:
-            status = _review_children(service, engine, settings, member, limit, point_output, allow_rejection=completion)
-            if completion:
-                freq_row = rows[indices["frequency"] - 1]
-                inventory.append({
-                    "frequency_level": freq_row["level"], "frequency_segment": freq_row["segment"],
-                    "frequency_energy_hartree": freq_row.get("energy_hartree"),
-                    "candidate_id": title, "frequency_output": indices["frequency"],
-                    "frequency_path": member["path"], "frequency_sha256": member["expected_sha256"],
-                    "single_point_output": indices.get("single_point"), "max_rmsd_angstrom": limit, **status,
-                })
-                for role, pin in paired.items():
-                    if (role == "single_point" and status["status"] == "retained") or (role == "frequency" and not archived):
-                        retained.append({**expected[role], **pin})
+        freq_row = rows[indices["frequency"] - 1]
+        status = _review_children(service, engine, settings, member, limit, point_output,
+                                  allow_rejection=completion, frequency_output=freq_row)
+        if completion:
+            inventory.append({
+                "frequency_level": freq_row["level"], "frequency_segment": freq_row["segment"],
+                "frequency_energy_hartree": freq_row.get("energy_hartree"),
+                "candidate_id": title, "frequency_output": indices["frequency"],
+                "frequency_path": member["path"], "frequency_sha256": member["expected_sha256"],
+                "single_point_output": indices.get("single_point"), "max_rmsd_angstrom": limit, **status,
+            })
+            for role, pin in paired.items():
+                if status["status"] == "frequency_rejected":
+                    continue
+                if (role == "single_point" and status["status"] == "retained") or (role == "frequency" and not archived):
+                    retained.append({**expected[role], **pin})
         conformers.append(member)
         matches.append({"candidate_id": title, "outputs": indices})
     if children:
         raise ValueError("unexpected_followup_output")
     if completion and any(slot["status"] != "retained" for slot in inventory):
         return {
-            "status": "partial", "reason": "single_points_incomplete", "engine": engine,
+            "status": "blocked" if all(s["status"] == "frequency_rejected" for s in inventory) else "partial",
+            "engine": engine,
+            "reason": ("frequency_review_required" if any(s["status"] == "frequency_rejected" for s in inventory)
+                       else "single_points_incomplete"),
             "single_point_inventory": inventory, "completion_policy": original, "retained_sources": retained,
             "unassigned_failed_outputs": unassigned, "scientifically_qualified": False,
         }
