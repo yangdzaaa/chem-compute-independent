@@ -1159,6 +1159,15 @@ def collection_stage(record: JsonDict, stage: str, *, pending: bool) -> str:
     return stage
 
 
+def collection_allocation_digest(record: JsonDict) -> str:
+    """A requeue can preserve the calculation ID, job number and remote directory."""
+    identity = record.get("scheduler_identity") or record.get("historical_job") or {}
+    return _request_digest({
+        "calculation": _calculation_id(record),
+        "allocation": {key: identity.get(key) for key in ("cluster", "submit_time", "sluid", "restarts")},
+    })
+
+
 def scheduler_identity_rejection(record: JsonDict) -> str | None:
     """A positive mismatch supersedes retained state; a failed connection does not."""
     attempt = record.get("last_observation_attempt") or {}
@@ -1304,6 +1313,9 @@ def _recovery_card(record: JsonDict, analysis: JsonDict | None) -> JsonDict:
                 or next_call["arguments"].get("artifact_names") != collection.get("expected")
                 or set(collection.get("expected") or []) != incomplete_collection_names(record)):
             next_call = None
+    if (next_call and next_call["tool"] == "chem_compute_project_collect"
+            and context.get("engine") == "vasp" and context.get("backend") == "remote" and record.get("job_ids")):
+        next_call["arguments"]["expected_allocation_sha256"] = collection_allocation_digest(record)
     monitor = _safe_background_monitor(record.get("background_monitor")) or {}
     recovery: JsonDict = {}
     local = _local_exit_observation(record)

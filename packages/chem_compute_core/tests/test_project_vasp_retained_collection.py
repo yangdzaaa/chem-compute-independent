@@ -798,10 +798,11 @@ def test_result_window_reopens_prior_day_across_sites_after_later_edits(retained
     assert case.calls == before
 
 
-@pytest.mark.parametrize("changed", [False, True])
-def test_collect_resumes_xml_with_actual_transfer_receipts(retained_case, monkeypatch, tmp_path, changed):
+@pytest.mark.parametrize("scenario", ["unchanged", "changed", "requeue"])
+def test_collect_resumes_xml_with_actual_transfer_receipts(retained_case, monkeypatch, tmp_path, scenario):
     import shlex
 
+    changed = scenario == "changed"
     case = retained_case
     transfer = load_mcp_module("mcp_transfer")
     module = load_mcp_module("mcp_project_results")
@@ -819,7 +820,12 @@ def test_collect_resumes_xml_with_actual_transfer_receipts(retained_case, monkey
     xml.write_bytes(b"<old>calculation</old>" + padding)
     args = dict(case.arguments, task_id="xml-resume", remote_root=str(tmp_path), remote_workdir=str(remote),
                 local_dir="03_计算/restart", artifact_names=names, parse=True)
-    case.tasks.save_task_event(args, action="submit", result={"status": "submitted", "job_id": "431"})
+    case.tasks.save_task_event(args, action="submit", result=dict(
+        status="submitted", job_id="431", scheduler_identity=dict(
+            owner="fixture", job_id="431", submit_time="2026-01-02T10:00:00", cluster="site",
+            sluid="one", original_sluid="one", restarts="0",
+        ),
+    ))
     case.tasks.save_task_event(args, action="status", result={
         "status": "completed", "job_id": "431", "scheduler_terminal_confirmed": True,
     })
@@ -887,6 +893,32 @@ def test_collect_resumes_xml_with_actual_transfer_receipts(retained_case, monkey
         altered["operation_results"]["analyze"]["vasp_collection"].update(override)
         assert not task_recovery_card(altered).get("next_call")
     call = retry["next_call"]
+    if scenario == "requeue":
+        # Same job number, path, contents and manifest. Only the allocation changed.
+        def scheduler(**request):
+            assert request["tool_id"] == "squeue"
+            return dict(status="completed", stdout=(
+                f"WORKDIR={remote}\nACCOUNT_USER=fixture\n431|{remote}|2026-01-02T11:00:00|431|N/A\n"
+                "ACCOUNT_FIELDS=JobID,State,ExitCode,User,WorkDir,Submit,Cluster,SLUID,OriginalSLUID,Restarts\n"
+                f"ACCOUNT|431|COMPLETED|0:0|fixture|{remote}|2026-01-02T10:00:00|site|one|one|0\n"
+                f"ACCOUNT|431|RUNNING|0:0|fixture|{remote}|2026-01-02T11:00:00|site|two|one|1\n"
+            ))
+
+        monkeypatch.setattr(load_mcp_module("mcp_router_catalog"), "run_remote_process", scheduler)
+        tools = case.server.build_tools("compute")
+        rec = case.server.invoke_mcp_tool("compute", "chem_compute_project_reconcile", tools, dict(
+            project_root=str(case.project), task_id=args["task_id"], execute=True,
+        ))["payload"]
+        assert rec["verified_requeue_submit_times"] == {"431": "2026-01-02T11:00:00"}
+        current = case.tasks.latest_task(args)
+        case.calls.clear()
+        stale = case.server.invoke_mcp_tool("compute", call["tool"], tools, call["arguments"])["payload"]
+        assert stale["blockers"] == ["collection_allocation_changed"] and not stale["execution_performed"]
+        assert not case.calls and not parsed and len(sent) == 4 and case.tasks.latest_task(args) == current
+        refreshed = case.server.invoke_mcp_tool("compute", "chem_compute_project_tasks", tools, query)["payload"]
+        assert refreshed["tasks"][0]["next_action"] == "monitor"
+        assert "collection" not in refreshed["tasks"][0]["review"]
+        return
     done = case.server.invoke_mcp_tool("compute", call["tool"], tools, call["arguments"])["payload"]
     assert done["status"] == "ok", done.get("blockers")
     assert sent == [(name, 0) for name in names] + [(xml.name, 0 if changed else cut)]

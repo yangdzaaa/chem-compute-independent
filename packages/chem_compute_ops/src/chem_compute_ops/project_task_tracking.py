@@ -817,6 +817,13 @@ def project_task_call(handler: Any, *, action_name: str | None = None) -> Any:
                     "job_ids": record["job_ids"],
                     "next_step": "调度记录与已登记的作业轮次冲突。请先用 chem_compute_project_reconcile 对账。",
                 }, execution_mode=mode)
+            if (collecting and "expected_allocation_sha256" in arguments
+                    and (not record or arguments["expected_allocation_sha256"] != tasks.collection_allocation_digest(record))):
+                return _blocked_projection(action, hydrated, {
+                    "blockers": ["collection_allocation_changed"], "next_action": "refresh_task",
+                    "retry_permitted": False, "job_ids": (record or {}).get("job_ids"),
+                    "next_step": "回收请求不再匹配当前作业轮次。请用 chem_compute_project_tasks 重新读取 next_call。",
+                }, execution_mode=mode)
             if action == "submit" and "expected_check_id" in arguments:
                 # A resource-only recheck keeps the input hashes and calculation
                 # ID. Pin the complete plan before reuse or dispatch. The locked

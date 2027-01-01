@@ -896,6 +896,10 @@ def project_action_tools(_handlers, native_output_definitions, native_output_sch
                         "local_dir": {"type": "string"},
                         "backend": {"type": "string"},
                         "target": {"type": "string"},
+                        "expected_allocation_sha256": {
+                            "type": "string", "pattern": "^[a-f0-9]{64}$",
+                            "description": "Preserve this project task continuation pin to reject a stale call after requeue.",
+                        },
                         "artifact_names": {"type": "array", "items": {"type": "string"}},
                         "parse": {"type": "boolean", "default": False},
                         **_vasp_parse_options(),
