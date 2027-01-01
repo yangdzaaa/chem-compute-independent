@@ -160,6 +160,10 @@ class GroupedRegression(_Record):
     leave_out_by: Literal["element", "material_class", "parent_id", "material_id"] | None = None
     trees: int = Field(default=64, ge=2, le=256)
     coverage: float | None = Field(default=None, gt=0, lt=1)
+    compare_baselines: bool = Field(
+        default=False, exclude_if=lambda value: not value,
+        description="Compare median, Ridge and 1NN on identical grouped folds before CSV follow-up.",
+    )
     verify_reload: bool = False
     export_model: bool = False
     prospective_holdout: bool = False
@@ -318,6 +322,41 @@ def _group_error(rows: list[JsonDict]) -> JsonDict:
         group_mae=fmean(fmean(values) for values in errors.values()),
         baseline_group_mae=fmean(fmean(values) for values in baseline.values()),
         status="single_group_descriptive_only" if len(errors) == 1 else "descriptive",
+    )
+
+
+def _fit_baselines(x, y, held, results, keys):
+    """Use the same selected columns; neither scaling nor selection sees the held rows."""
+    import numpy as np
+    from scipy.spatial.distance import cdist
+    from sklearn.linear_model import Ridge
+    from sklearn.preprocessing import StandardScaler
+
+    order = sorted(range(len(keys)), key=keys.__getitem__)
+    scaler = StandardScaler().fit(x[order])
+    reference = scaler.transform(x[order])
+    query = scaler.transform(held)
+    ridge = Ridge(alpha=1.0).fit(reference, y[order]).predict(query)
+    # One distance vector at a time. Resolve exact ties by training ID.
+    for row, vector, estimate in zip(results, query, ridge, strict=True):
+        distances = cdist(vector[None, :], reference)[0]
+        if not np.isfinite(distances).all() or not np.isfinite(estimate):
+            raise ValueError("invalid_baseline_prediction")
+        nearest = order[distances.argmin()]
+        row.update(ridge_prediction=float(estimate), nearest_prediction=float(y[nearest]),
+                   nearest_sample_id=keys[nearest])
+
+
+def _compare_baselines(comparison: JsonDict, predictions: list[JsonDict]) -> None:
+    scores = {"training_median": comparison["baseline_group_mae"]}
+    for method in ("ridge", "nearest"):
+        scores[method] = _group_error([
+            dict(row, prediction=row[method + "_prediction"]) for row in predictions
+        ])["group_mae"]
+    comparison.update(
+        baseline_group_mae_by_method=scores,
+        baseline_policy="train_standardized_selected_ridge_alpha1_euclidean_1nn_id_tie_v1",
+        best_baseline=min(scores, key=lambda key: scores[key]),
     )
 
 
@@ -1099,6 +1138,8 @@ def grouped_regression(
         results = predict(train, held)
         # Same range scaling as feature_domain, fitted only on this fold.
         reference = x[train][:, selected]
+        if batch.compare_baselines:
+            _fit_baselines(reference, y[train], x[test][:, selected], results, [rows[i].sample_id for i in train])
         center = np.median(reference, axis=0)
         scale = np.ptp(reference, axis=0)
         scale[scale == 0] = 1
@@ -1166,13 +1207,17 @@ def grouped_regression(
         predictions.extend(results)
     by_id = {r["sample_id"]: r for r in predictions}
     comparison = _group_error(predictions)
+    threshold = comparison["baseline_group_mae"]
+    if batch.compare_baselines:
+        _compare_baselines(comparison, predictions)
+        threshold = min(comparison["baseline_group_mae_by_method"].values())
     comparison.update(
         nearest_method="fold_train_range_scaled_euclidean_selected_features_v1",
         similarity_transform="1/(1+distance)",
         candidate_stability={key: _candidate_stability(items) for key, items in winners.items()},
         model_driven_expansion=(
             "stop_baseline_not_improved"
-            if comparison["group_mae"] >= comparison["baseline_group_mae"]
+            if comparison["group_mae"] >= threshold
             else "requires_independent_evidence"
         ),
     )
@@ -1270,6 +1315,9 @@ def grouped_regression(
             [dict(split="train", element=r.element) for r in rows] + predictions, batch.coverage
         )
         tests = [row for row in predictions if row["split"] == "test"]
+        if batch.compare_baselines:
+            test_x = np.asarray([r.values for _, r in held if r.split == "test"])
+            _fit_baselines(x[:, selected], y, test_x[:, selected], tests, [r.sample_id for r in rows])
         result["test_transfer"] = _test_transfer(tests, rows, result["selected_features"])
         # A missing interval is not a missing point prediction. Keep the rows
         # available to independent explanations even without an exported model.
@@ -1289,6 +1337,8 @@ def grouped_regression(
             split="Explicit train/calibration/test with material, parent and rotation isolation",
             interpretation="OOF metrics on training only. Final forest fits train only. Group maximum absolute residual intervals. Tree spread is uncalibrated.",
         )
+        if batch.compare_baselines:
+            _compare_baselines(result["test_group_validation"], tests)
     if not forest:
         from importlib.metadata import version
 

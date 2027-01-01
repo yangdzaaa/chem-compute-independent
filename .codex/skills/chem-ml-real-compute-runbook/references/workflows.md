@@ -286,6 +286,8 @@ request["additional_batches"].append({**source, "labels": new_labels})
 }
 ```
 
+- **混合表下一批复核**：训练 `grouped_regression_v1` 时加 `compare_baselines=true`、`export_model=true`，补齐样本、材料、母体、旋转组、任务 ID 和来源 SHA-256。同折选列后仅用训练折标准化，比较 Ridge（α=1）、欧氏 1NN（同距取样本 ID 最小）与中位数的组等权 MAE，见 `group_validation.baseline_group_mae_by_method`；独立测试只报告，不参与选模。
+  在上例 `candidates` 加 `"follow_up":{"objective":"minimize","budget":2}`，不分页、不压缩、不用 `review_only`。也可最大化（`maximize`）或填目标数值取最近者。默认限域内，探索可设 `outside="explore"`。模型未胜过全部基线则不给清单。每个未见连通家族最多一个候选，每项计一次；把已安排的候选 ID 放入 `exclude_sample_ids` 可排除同家族。把 `candidate_table.follow_up.review_sample_ids` 复制到候选复核请求。此清单不提交、不追踪预算，也不证明泛化；核实补算结果后按原 ID 更新标签和 split，重算文件摘要再训练，固定独立测试集。
 - `candidate_table.export.content` 仅列当前页预测。另一个独立候选表也可使用 `export_format="csv"`，此时去掉 `from_training_table`、明确提供原 `features`，只交无响应列的候选表。
 - **只要点预测表**：在上例 `request` 中加 `"compact":true`。CSV 字节不变；不重复返回 `predictions`、`domain` 和 `candidate_table.records`。表的行数见 `candidate_table.export.rows`；`count` 和 `domain_summary` 仍指完整候选池。显式使用 `interval_policy="supported_only"` 时表中保留状态和原因；只有有支持的行给出目标单位下的上下界。`interval_nominal` 是校准时设定的名义组覆盖率，并非新候选已验证的覆盖率。默认诊断性区间只标 `diagnostic_only`，上下界不写入表。
 - 合并多张描述符 CSV 时，`joined_input_sha256` 绑定主表和所有附表；任一来源变化请从第一页重新核对。

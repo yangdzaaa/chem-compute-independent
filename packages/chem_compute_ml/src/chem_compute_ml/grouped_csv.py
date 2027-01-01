@@ -55,11 +55,24 @@ class GroupedCsv(JoinedCsv):
     other_targets: list[Column] = Field(default_factory=list, max_length=32)
 
 
+class FollowUp(BaseModel):
+    """Review only: one calculation per unseen family, unit cost, no scheduling."""
+
+    model_config = ConfigDict(strict=True, extra="forbid", allow_inf_nan=False)
+    objective: Literal["minimize", "maximize"] | float = Field(description="Number = nearest target in label units.")
+    budget: int = Field(ge=0, le=32)
+    outside: Literal["explore", "exclude"] = "exclude"
+    exclude_sample_ids: list[ExactIdentifier] = Field(default_factory=list)
+
+
 class CandidateCsv(JoinedCsv):
     """An unlabelled CSV pool, optionally the candidate rows of the original mixed table."""
 
     target: Column
     from_training_table: bool = False
+    follow_up: FollowUp | None = Field(
+        default=None, description="Full mixed table only. Requires compare_baselines and complete identities.",
+    )
     export_format: Literal["csv"] | None = None
     review_sample_ids: list[ExactIdentifier] = Field(default_factory=list, max_length=32)
     review_only: bool = Field(default=False, description="Return only the requested IDs, in place of paging.")
@@ -459,6 +472,12 @@ def expand_pool(
                 links[origin.poscar_sha256] = structure["structure_fingerprint"]
         replay = _descriptor_replay(batch, receipt, audit.pop("descriptor_source_owners", {}))
         records = _family_records(batch, list(origins), geometry=links, replay=replay)
+    if table.follow_up:
+        if not table.from_training_table or table.review_only or request.get("page_size") or request.get("compact"):
+            raise ValueError("follow_up_requires_full_mixed_training_table")
+        if not batch.compare_baselines or not receipt["artifact"].get("group_identity_complete"):
+            raise ValueError("follow_up_requires_compare_baselines_and_complete_training_identities")
+        audit["follow_up"] = _follow_up(table.follow_up, records, receipt["artifact"])
     if aliases:
         audit["formula_columns"] = aliases
     if sources := audit.get("descriptor_tables"):
@@ -642,8 +661,78 @@ def _family_records(
     return records
 
 
+def _follow_up(options: FollowUp, records: list[JsonDict], artifact: JsonDict) -> JsonDict:
+    """Project the saved all-pool graph, not just the best prediction or a page."""
+    origins = [_MixedOrigin.model_validate({k: row[k] for k in _MixedOrigin.model_fields}) for row in records]
+    if not set(options.exclude_sample_ids) <= {row.sample_id for row in origins}:
+        raise ValueError("follow_up_unknown_exclusion")
+    groups = components(origins)
+    blocked = set()
+    axis = artifact["leave_out_by"]
+    categories = {}
+    for row, record, group in zip(origins, records, groups, strict=True):
+        if not all(is_identifier(value) for value in (row.rotation_group, row.source_sha256, row.task_id)):
+            raise ValueError("follow_up_requires_complete_candidate_identities")
+        if record["linked_partitions"] or row.sample_id in options.exclude_sample_ids:
+            blocked.add(group)
+        if axis:
+            value = getattr(row, axis)
+            if (not is_identifier(value) or value in artifact["held_out_categories"]
+                    or categories.setdefault(group, value) != value):
+                blocked.add(group)
+    eligible = {r.sample_id: g for r, g in zip(origins, groups, strict=True) if g not in blocked}
+    return dict(options=options.model_dump(), eligible=eligible)
+
+
+def _shortlist(report: JsonDict, audit: JsonDict) -> JsonDict:
+    plan = audit["follow_up"]
+    options = plan["options"]
+    objective, budget = options["objective"], options["budget"]
+    families = plan["eligible"]
+    rows = {row["sample_id"]: row for row in audit["records"]}
+    domains = {row["sample_id"]: row["status"] for row in report["domain"]}
+    ranks = []
+    for prediction in report["predictions"]:
+        key, value = prediction["sample_id"], prediction["prediction"]
+        if key not in families or (options["outside"] == "exclude" and domains[key] != "inside"):
+            continue
+        if objective == "minimize":
+            score = value
+        elif objective == "maximize":
+            score = -value
+        else:
+            score = abs(value - objective)
+        if not math.isfinite(score):
+            raise ValueError("follow_up_nonfinite_score")
+        ranks.append((score, key, value))
+    selected: list[JsonDict] = []
+    status = report["model_driven_expansion"]
+    if not budget:
+        status = "budget_exhausted"
+    elif status == "requires_independent_evidence":
+        seen = set()
+        for _, key, value in sorted(ranks):
+            if families[key] in seen:
+                continue
+            seen.add(families[key])
+            row = rows[key]
+            selected.append(dict(sample_id=key, parent_id=row["parent_id"], prediction=value, domain=domains[key],
+                                 csv_record_number=row["csv_record_number"]))
+            if len(selected) == budget:
+                break
+        status = "review_only" if selected else "no_eligible_family"
+    return dict(
+        **options, status=status, eligible_families=len({families[k] for _, k, _ in ranks}), selected=selected,
+        review_sample_ids=[row["sample_id"] for row in selected],
+        scope="One job per unseen connected family. Objective score then ID. Numeric domain only. "
+              "Independent checks required. Not a reservation, submission or validated ranking.",
+    )
+
+
 def candidate_view(receipt: JsonDict, audit: JsonDict, offset: int) -> JsonDict:
     """Project a checked full-pool result without changing the prediction or cache identity."""
+    if "follow_up" in audit:
+        audit["follow_up"] = _shortlist(receipt, audit)
     pool_records = audit["records"]
     if audit.get("review_only"):
         ids = [item["sample_id"] for item in audit["review"]]
