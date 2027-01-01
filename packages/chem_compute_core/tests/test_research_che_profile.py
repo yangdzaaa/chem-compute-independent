@@ -208,7 +208,7 @@ def test_che_shift_reference_and_input_checks():
 
 
 def test_potential_step_clarifies_before_using_archived_che_profile(tmp_path):
-    from test_free_energy_archive import example
+    from test_free_energy_archive import create, example
 
     data = example(tmp_path)
     data.pop("project_root")
@@ -256,6 +256,30 @@ def test_potential_step_clarifies_before_using_archived_che_profile(tmp_path):
         assert [s["delta_g_ev"] for s in steps] == pytest.approx([-.25, 0, .20])
         assert [s["delta_g_sign"] for s in steps] == ["downhill", "near_zero", "uphill"]
         assert abs(steps[1]["delta_g_ev"]) <= steps[1]["sign_tolerance_ev"]
+
+        # Same endpoints; the proton-only branch is flat at fixed pH, unlike direct PCET.
+        goal = "两条竞争路径的分叉随电位变化时哪条上坡?"
+        assert "pathways" in call(8, levels, goal)["clarification_requests"][0]["question"]
+        create(tmp_path, "charged", {"Pt": 2, "H": 2}, -110.5)
+        ion = deepcopy(data["states"][-1])
+        ion.update(state_id="H2*+", charge=1)
+        ion["vasp_static"]["source_dir"] = "charged"
+        data["states"].append(ion)
+        data["reference_stoichiometry"]["H2*+"] = {"H2": -1}
+        profile = data["che_profile"]
+        profile["counts"]["H2*+"] = dict(electrons=1, protons=2)
+        profile["pathways"].append(dict(path_id="split", steps=[
+            dict(step_id="proton", stoichiometry={"H*": -1, "H2*+": 1}),
+            dict(step_id="electron", stoichiometry={"H2*+": -1, "H2*": 1}),
+        ]))
+        paired = call(9, data, goal)["completed_steps"][0]["result"]["che_profile"]
+        assert not paired["kinetics_evaluated"] and not paired["selectivity_evaluated"]
+        for point in paired["series"]:
+            direct, split = point["pathways"]
+            assert direct["net_delta_g_ev"] == pytest.approx(split["net_delta_g_ev"])
+            proton, electron = split["steps"]
+            assert proton["electron_shift_ev"] == 0
+            assert electron["proton_shift_ev"] == 0
 
 
 def test_step_question_does_not_assume_an_electrode_or_a_hydrogen_source():

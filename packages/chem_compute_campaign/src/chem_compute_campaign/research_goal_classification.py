@@ -267,8 +267,8 @@ def _conformer_thermal_excluded(goal: str) -> bool:
 
 
 def _che_uphill_goal(goal: str) -> bool:
-    """Distinguish a reaction step changing sign from the largest step changing identity."""
-    return bool(re.search(r"步骤|哪一?步|反应路径|基元反应|\bsteps?\b", goal)
+    """Recognize uphill/downhill steps within one pathway or across competing branches."""
+    return bool(re.search(r"步骤|哪一?步|(?:反应|竞争)(?:路径|分支)|分叉|基元反应|\b(?:steps?|competing pathways?)\b", goal)
                 and re.search(r"上坡|下坡|吸能|放能|\b(?:uphill|downhill)\b", goal))
 
 
