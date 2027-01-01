@@ -77,13 +77,13 @@ class SparseObservation(_Record):
 
 
 class SparseLayer(_Record):
-    key: str
+    key: GroupKey
     target: Column
     fidelity: str
     settings_hash: str
     reference: str
     observations: list[SparseObservation] = Field(max_length=128)
-    paired_baseline: str | None = None
+    paired_baseline: ExactIdentifier | None = None
     energy_kind: Literal[
         "reaction_energy", "reaction_free_energy", "activation_energy", "activation_free_energy",
     ] | None = Field(default=None, exclude_if=lambda value: value is None)
@@ -98,7 +98,7 @@ class SparseMultiobjective(_Record):
     feature_matrix: DescriptorMatrix | None = None
     dataset: JsonDict | None = Field(default=None, exclude_if=lambda value: value is None)
     layers: list[SparseLayer] = Field(min_length=2, max_length=8)
-    objectives: dict[str, Literal["minimize", "maximize"]] = Field(default_factory=dict, min_length=2)
+    objectives: dict[ExactIdentifier, Literal["minimize", "maximize"]] = Field(default_factory=dict, min_length=2)
     energy_contrast: EnergyContrast | None = None
     seed: int = Field(ge=0, le=4294967295)
     trees: int = Field(default=16, ge=2, le=64)

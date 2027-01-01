@@ -62,6 +62,20 @@ def test_preserve_sparse_observations_and_predict(call, panel):
     assert call(replay)["status"] == "BLOCK"
 
 
+@pytest.mark.parametrize("field", ["objectives", "key", "paired_baseline"])
+def test_sparse_layer_references_must_be_exact(call, panel, field):
+    if field == "objectives":
+        # Trimming would overwrite both directions and reverse the measured front.
+        panel["objectives"].update({"high ": "maximize", "saddle ": "maximize"})
+    else:
+        high = panel["layers"][1]
+        high[field] += " "
+    result = call(panel)
+    assert result["status"] == "BLOCK"
+    assert field in result["message"]
+    assert not result.get("receipt")
+
+
 def test_unobserved_bridge_and_test_labels_never_fit(panel):
     # s2 has no expensive label. It still joins s0 and s1 in the high layer.
     panel["subjects"][0]["parent_id"] = panel["subjects"][2]["parent_id"]
