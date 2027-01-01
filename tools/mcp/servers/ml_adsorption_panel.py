@@ -10,10 +10,21 @@ from chem_compute_core.runtime_support import JsonDict
 from chem_compute_ml.candidate_eligibility import ExactIdentifier
 from chem_compute_ml.grouped_regression import GroupedRegression
 from chem_compute_ml.matrix_regression import convert, digest
-from chem_compute_ml.sparse_multiobjective import SparseCompletion, SparseMultiobjective
+from chem_compute_ml.sparse_multiobjective import (
+    SparseCompletion,
+    SparseMultiobjective,
+    joined_completion_delta,
+)
 from pydantic import BaseModel, ConfigDict, Field
 
-from servers.ml_reopen import SavedElectronic, _checked_bytes, _one_electronic, _parse
+from servers.ml_reopen import (
+    SavedElectronic,
+    SavedRegression,
+    _checked_bytes,
+    _one_electronic,
+    _parse,
+    previous_sparse_panel,
+)
 
 
 class CoveredCellContrast(BaseModel):
@@ -44,6 +55,7 @@ class AdsorptionPanel(BaseModel):
     )
     covered_cell_contrast: CoveredCellContrast | None = None
     completion: SparseCompletion | None = None
+    previous_panel: SavedRegression | None = None
 
 
 _H_CONTACT = {"NOH": "O", "NHO": "N"}
@@ -282,6 +294,7 @@ def adsorption_panel(project: Path, raw: JsonDict) -> JsonDict:
             row = entries[k]
             layers[k].append(dict(
                 sample_id=sid, label=row["label"], reaction_context=context,
+                **({"observation_sha256": digest([k, row, surface])} if spec.completion else {}),
                 label_evidence=dict(kind="dft", method="vasp.final_energy.v1", unit="eV/cell",
                                     artifact_sha256=studies[k]["study_sha256"], observation_id=row["sample_id"]),
             ))
@@ -311,4 +324,14 @@ def adsorption_panel(project: Path, raw: JsonDict) -> JsonDict:
         result["covered_cell_contrast"] = _covered_cells(contrast, records, studies, covered)
         if features:
             _contrast_regression(result)
+    if spec.previous_panel:
+        if not panel:
+            raise ValueError("joined_completion_requires_panel")
+        locator = spec.previous_panel.model_dump()
+        delta = joined_completion_delta(panel, previous_sparse_panel(project, locator))
+        request = delta.pop("request")
+        result["sparse_request"] = dict(request, previous_panel=locator) if request else None
+        result["completion_return"] = delta
+        if not request and contrast:
+            result["covered_cell_contrast"]["regression_request"] = None
     return result

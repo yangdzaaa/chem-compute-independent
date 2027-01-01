@@ -1,6 +1,7 @@
 """Cross-species labels keep substrate identity and separate gas references."""
 
 import json
+from copy import deepcopy
 from hashlib import sha256
 from importlib import import_module
 from pathlib import Path
@@ -27,6 +28,7 @@ def test_adsorption_panel_by_surface(workflow: tuple[Path, Invoke, Invoke, Invok
         folder.mkdir()
         data = _replicated_metal_inputs(folder, species, fixture.inputs, xml)
         if species == "O":
+            complete = deepcopy(data)
             data["dos_batch"]["samples"] = [row for row in reversed(data["dos_batch"]["samples"]) if row["id"] != "2-b"]
             del data["dataset"]["files"]["2-b"]
         out = route(dict(server="electronic-post", tool="sumo_band_dos_render", arguments=data))
@@ -53,6 +55,34 @@ def test_adsorption_panel_by_surface(workflow: tuple[Path, Invoke, Invoke, Invok
     assert fit["needs_labels"] == [dict(sample_id="Co-b", missing_layers=["O"])]
     assert len(set(fit["folds"].values())) == 4
     assert all(fit["folds"][m] == fit["folds"][m + "-b"] for m in ("Co", "Ni", "Cu", "Fe"))
+    # The full O export changes its CSV hash and order. Keep prior observations
+    # byte-for-byte and pass only the open (substrate, layer) with its plan key.
+    def pinned(name, payload):
+        path = root / (name + ".json")
+        path.write_text(json.dumps(payload))
+        return dict(receipt_path=str(path), expected_file_sha256=sha256(path.read_bytes()).hexdigest())
+
+    first = dict(request, studies={k: pins[k] for k in "CO"}, objectives={"O": "minimize"},
+                 completion=dict(budget=dict(total=2, spent=0, reserved=0, cost_unit="tasks"),
+                                 max_parents=1, layer_costs={"O": 2}))
+    start = ml(ml(first)["receipt"]["sparse_request"])
+    follow = dict(first, previous_panel=pinned("previous", start))
+    pending = ml(follow)["receipt"]
+    assert pending["completion_return"]["pending"] == [dict(sample_id="Co-b", layer="O")]
+    assert pending["sparse_request"] is None
+
+    def refresh(name):
+        out = route(dict(server="electronic-post", tool="sumo_band_dos_render", arguments=complete))
+        return ml(dict(follow, studies=dict(first["studies"], O=pinned(name, out))))
+
+    delta = refresh("complete")["receipt"]["sparse_request"]
+    row, = delta["layers"][0]["observations"]
+    assert row["sample_id"] == "Co-b" and row["completion_key"]
+    restored = ml(delta)["receipt"]
+    assert restored["completion"]["status"] == "budget_exhausted" and not restored["needs_labels"]
+    assert all(r in restored["layers"]["O"]["observations"] for r in start["receipt"]["layers"]["O"]["observations"])
+    complete["dos_batch"]["samples"][0]["task_id"] += "-changed"
+    assert "prior_observation_changed" in refresh("changed")["message"]
     # Same elemental adsorbate, two different heights, no ML descriptors needed.
     assert "requires_same_stoichiometry" in ml(dict(
         request, covered_cell_contrast=dict(left="O", right="N"),

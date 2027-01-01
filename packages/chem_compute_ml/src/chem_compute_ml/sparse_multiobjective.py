@@ -78,6 +78,8 @@ class SparseObservation(_Record):
     sample_id: ExactIdentifier
     label: float
     label_evidence: LabelEvidence
+    # A pinned electronic observation survives row reorder/append even though its study CSV changes.
+    observation_sha256: str | None = Field(default=None, pattern="^[a-f0-9]{64}$", exclude_if=lambda v: v is None)
     completion_key: str | None = Field(default=None, pattern="^[a-f0-9]{64}$", exclude_if=lambda v: v is None)
     reaction_context: ReactionContext | None = Field(default=None, exclude_if=lambda value: value is None)
 
@@ -603,10 +605,17 @@ def _completion_plan(
     )
 
 
-def _restore_completion(
+def _completion_binding(panel: SparseMultiobjective, subject_sha: str, features: list[JsonDict], spec: JsonDict | None) -> str:
+    contract = {layer.key: layer.model_dump(exclude={"observations"}) for layer in panel.layers}
+    return digest([subject_sha, features, spec, contract, panel.model_dump(
+        exclude={"subjects", "features", "layers", "feature_matrix", "dataset"},
+    )])
+
+
+def _open_completion(
     panel: SparseMultiobjective, subjects: list[SparseSubject], groups: dict[str, str],
     previous: JsonDict, binding: str, ceiling: int,
-) -> int:
+) -> JsonDict:
     if (previous.get("method") != panel.operation
             or previous.get("receipt_sha256") != digest({k: v for k, v in previous.items() if k != "receipt_sha256"})
             or not isinstance(previous.get("completion"), dict)
@@ -616,18 +625,72 @@ def _restore_completion(
     available = prior["remaining_before_plan"]
     if type(available) is not int or not 0 <= available <= ceiling:
         raise ValueError("sparse_completion_invalid_balance")
-    additions = {layer.key: layer.observations for layer in panel.layers}
     for layer in panel.layers:
         old = previous["layers"][layer.key]
         if any(old[k] != v for k, v in layer.model_dump(exclude={"observations"}).items()):
             raise ValueError("sparse_completion_layer_changed")
-        if additions[layer.key] and not old["observations"]:
+        if layer.observations and not old["observations"]:
             raise ValueError("sparse_completion_requires_existing_method:" + layer.key)
         layer.observations = [SparseObservation.model_validate(r) for r in old["observations"]]
     labels = _observations(panel, groups)
     plan = _completion_plan(panel, subjects, groups, labels, binding, available)
     if not plan["selected"] or any(prior[k] != v for k, v in plan.items()):
         raise ValueError("sparse_completion_no_matching_open_plan")
+    return plan
+
+
+def joined_completion_delta(raw: JsonDict, previous: JsonDict) -> JsonDict:
+    """Return only pinned new observations from refreshed complete studies, without fitting or charging."""
+    panel = SparseMultiobjective.model_validate(raw)
+    if not panel.completion or not panel.features:
+        raise ValueError("joined_completion_requires_features_and_budget")
+    subjects = sorted(panel.subjects, key=lambda s: s.sample_id)
+    features, vectors, spec, subjects = _descriptors(panel, subjects)
+    groups = _partition(subjects)
+    current = _observations(panel, groups)
+    subject_sha = digest([dict(s.model_dump(), values=vectors[s.sample_id]) for s in subjects])
+    binding = _completion_binding(panel, subject_sha, features, spec)
+    ledger = panel.completion.budget
+    ceiling = max(0, ledger.total - ledger.spent - ledger.reserved)
+    plan = _open_completion(panel, subjects, groups, previous, binding, ceiling)
+    expected = {(r["sample_id"], k): token for r in plan["selected"] for k, token in r["completion_keys"].items()}
+    returned = []
+    for layer in panel.layers:
+        refreshed = current[layer.key]
+        for old in layer.observations:
+            row = refreshed.pop(old.sample_id, None)
+            # Do not trust equal labels alone. Only the outer CSV hash can change,
+            # and only when both rows carry the same individual source pin.
+            if not old.observation_sha256:
+                raise ValueError("joined_completion_requires_pinned_observations")
+            exclude: JsonDict = {"completion_key": True, "label_evidence": {"artifact_sha256"}}
+            if not row or old.model_dump(exclude=exclude) != row.model_dump(exclude=exclude):
+                raise ValueError(f"joined_completion_prior_observation_changed:{layer.key}:{old.sample_id}")
+        layer.observations = []
+        for sid, row in sorted(refreshed.items()):
+            key = expected.pop((sid, layer.key), None)
+            if not key:
+                raise ValueError(f"joined_completion_unplanned_observation:{layer.key}:{sid}")
+            row.completion_key = key
+            layer.observations.append(row)
+            returned.append(dict(sample_id=sid, layer=layer.key))
+    return dict(
+        status="awaiting_complete_bundle" if expected else "ready_for_review",
+        returned=returned, pending=[dict(sample_id=s, layer=k) for s, k in sorted(expected)],
+        planned_cost=plan["planned_cost"], cost_unit=plan["cost_unit"],
+        remaining_before_plan=plan["remaining_before_plan"], remaining_after_plan=plan["remaining_after_plan"],
+        scope="Complete bundles only. Remaining after plan is projected; no new charge, reservation or retry. "
+              "While pending, retain successful measurements and the same previous panel.",
+        request=None if expected else panel.model_dump(exclude_none=True),
+    )
+
+
+def _restore_completion(
+    panel: SparseMultiobjective, subjects: list[SparseSubject], groups: dict[str, str],
+    previous: JsonDict, binding: str, ceiling: int,
+) -> int:
+    additions = {layer.key: layer.observations for layer in panel.layers}
+    plan = _open_completion(panel, subjects, groups, previous, binding, ceiling)
     expected = {(row["sample_id"], k): token for row in plan["selected"] for k, token in row["completion_keys"].items()}
     for layer in panel.layers:
         for row in additions[layer.key]:
@@ -651,10 +714,7 @@ def fit_sparse_multiobjective(raw: JsonDict, *, previous: JsonDict | None = None
     folds = {sid: order[group] for sid, group in groups.items()}
     subject_sha = digest([dict(s.model_dump(), values=vectors[s.sample_id]) for s in subjects])
     if panel.completion:
-        contract = {layer.key: layer.model_dump(exclude={"observations"}) for layer in panel.layers}
-        binding = digest([subject_sha, features, spec, contract, panel.model_dump(
-            exclude={"subjects", "features", "layers", "feature_matrix", "dataset"},
-        )])
+        binding = _completion_binding(panel, subject_sha, features, spec)
         ledger = panel.completion.budget
         available = max(0, ledger.total - ledger.spent - ledger.reserved)
         if previous is not None:
