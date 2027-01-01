@@ -222,6 +222,22 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
 
     backend = resolve_vasp_backend(arguments)
     source_workdir = str(arguments["workdir"])
+    candidate_content = None
+    if "recovery_frame" in arguments or "poscar_content" in arguments:
+        invalid = {**_invalid_structure(backend, source_workdir, ""), "structure_path": None}
+        if (is_remote_backend(backend)
+                or normalize_task_family(str(arguments.get("task_family") or "relax")) not in {"relax", "static"}):
+            return {**invalid, "blockers": ["recovery_frame_requires_local_relax_or_static"]}
+        if any(key in arguments for key in (
+            "structure_path", "defect_source", "supercell_matrix", "candidate_manifest_path", "candidate_batch",
+            "modeling_candidate", "fixed_layer_count", "magnetic_order", "bare_slab_workdir",
+            "adsorbate_indices", "slab_indices", "atom_indices_index_base",
+        )):
+            return {**invalid, "blockers": ["recovery_frame_source_or_atom_groups_conflict"]}
+        text = arguments.get("poscar_content")
+        candidate_content = text.encode() if isinstance(text, str) else None
+        if not candidate_content or len(candidate_content) > 8_000_000:
+            return {**invalid, "blockers": ["recovery_frame_mismatch"]}
     if "defect_source" in arguments:
         from servers.authorization import AuthorizationTicketRootPolicyError
         from servers.vasp_defect_source import bind, select
@@ -245,7 +261,6 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
             arguments, supercell_source, supercell_masks = recommendation_source(arguments)
         except (ValueError, OSError, ImportError, RuntimeError, ArithmeticError) as exc:
             return {**_invalid_structure(backend, source_workdir, ""), "blockers": [str(exc)]}
-    candidate_content = None
     candidate_identity: JsonDict | None = None
     if "candidate_batch" in arguments:
         from servers.vasp_adsorption_previews import adsorption_previews
@@ -420,6 +435,12 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
             "blockers": ["structure_source_missing" if content is None else "structure_identity_changed"],
             "structure_sha256": digest,
         }
+    if "poscar_content" in arguments:
+        from servers.vasp_force_identity import matches_recovery_frame
+
+        if not matches_recovery_frame(arguments, digest):
+            return {**_invalid_structure(backend, source_workdir, ""), "structure_path": None,
+                    "blockers": ["recovery_frame_mismatch"]}
     if "defect_source" in arguments and content is not None:
         try:
             candidate_identity = bind(workdir, arguments["defect_source"], content)
@@ -511,7 +532,7 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
         ),
         fixed_layer_count=int(arguments.get("fixed_layer_count") or 1),
         preserve_unconstrained=(
-            "candidate_manifest_path" in arguments or "defect_source" in arguments
+            "candidate_manifest_path" in arguments or "defect_source" in arguments or "recovery_frame" in arguments
             or (candidate_identity or {}).get("operation") in {"supercell_transform", *_DEFECT_OPERATIONS}
         ),
         boundary=boundary,
@@ -600,6 +621,8 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
                 preview["supercell_source"] = supercell_source
             elif candidate_content is not None:
                 preview["poscar_content"] = candidate_content.decode()
+                if "recovery_frame" in arguments:
+                    preview["recovery_frame"] = arguments["recovery_frame"]
             else:
                 preview["poscar_path"] = str(workdir / selected)
     local_modes = recommendation.get("adsorbate_vibration")
@@ -633,6 +656,8 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
         "method_profile": method_profile,
         "structure_path": None if candidate_content is not None else str(structure_path),
         **({"modeling_source": candidate_identity} if candidate_identity else {}),
+        **({"recovery_frame": arguments["recovery_frame"], "source_files_rechecked": False}
+           if "recovery_frame" in arguments else {}),
         **({"supercell_source": supercell_source} if supercell_source else {}),
         "structure_sha256": digest,
         "structure_summary": structure_summary,

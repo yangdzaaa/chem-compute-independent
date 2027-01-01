@@ -2142,6 +2142,13 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
                     },
                     **periodic_sampling_properties(),
                     **vasp_structure_selection_properties(),
+                    "poscar_content": {
+                        "type": "string", "maxLength": 8_000_000,
+                        "description": "选中离子步重新推荐网格。Local relax/static only: reuse poscar_content, "
+                        "recovery_frame and expected_structure_sha256 from geometry_candidate.preview.arguments "
+                        "instead of structure_path. Confirm periodic_boundary_flags for a compilation preview.",
+                    },
+                    "recovery_frame": _recovery_frame_schema(),
                     "supercell_matrix": _supercell_matrix(),
                     "defect_source": {
                         "type": "object", "additionalProperties": False,

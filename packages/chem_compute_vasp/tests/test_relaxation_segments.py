@@ -448,3 +448,71 @@ def test_middle_step_force_and_gradient_match_selected_geometry_in_skew_cell(tmp
     outcar.write_text(outcar.read_text().replace("0 0 0 9 0 0", "0 0 0 0.02 0 0"))
     [peak] = _call(**args, candidate_iteration=2)["geometry_candidate"]["force_peaks"]["atoms"]
     assert peak == dict(mobile, max_raw=True)
+
+
+def test_variable_cell_snapshot_recommends_its_own_static_grid_without_staging(tmp_path):
+    from .test_relaxation_progress import CELL
+
+    source = tmp_path / "run"
+    _run(source, [0., .2, .4], [.6, .4, .2], stop="")
+    poscar = source / "POSCAR"
+    poscar.write_text(poscar.read_text().replace("T T T", "T F F"))
+    outcar = source / "OUTCAR"
+    header, *parts = outcar.read_text().replace("ISIF = 2", "ISIF = 3").split(" POSITION")
+    outcar.write_text(header + "".join(
+        CELL.replace("5 0 0", f"{length} 0 0") + " POSITION" + part
+        for length, part in zip([5, 7, 9], parts, strict=True)
+    ))
+    frames = []
+    for step in [1, 2]:
+        candidate = _call(workdir=str(source), compact=True, candidate_iteration=step)["geometry_candidate"]
+        preview = candidate["preview"]["arguments"]
+        frames.append({k: preview[k] for k in ("poscar_content", "expected_structure_sha256", "recovery_frame")})
+    source.rename(tmp_path / "archive")
+    tool = "vasp_recommend_task_settings"
+    params = dict(workdir=str(source), task_family="static", periodic_boundary_flags=[True, True, False],
+                  maximum_reciprocal_spacing_inv_angstrom=.2)
+    for frame, mesh in zip(frames, [[7, 7, 1], [5, 7, 1]], strict=True):
+        grid = _call(tool, **params, **frame)
+        assert grid["status"] == "REVIEW" and grid["structure_path"] is None
+        assert grid["recovery_frame"] == frame["recovery_frame"] and not grid["source_files_rechecked"]
+        assert grid["recommendation"]["selective_dynamics"]["partial_atom_indices"] == [2]
+        compiler = grid["application_plan"]["preview_tool"]
+        args = grid["application_plan"]["preview_parameters"]
+        assert args["kpoints"] == args["expected_kpoints"]["mesh"] == mesh
+        assert all(args[k] == v for k, v in frame.items())
+        dest = tmp_path / f"static-{mesh[0]}"
+        args.update(workdir=str(dest), project_root=str(tmp_path))
+        pre = _call(compiler, **args)
+        assert pre["status"] == "preview"
+        assert [int(n) for n in pre["files"]["KPOINTS"]["content"].splitlines()[3].split()] == mesh
+        assert not source.exists() and not dest.exists()
+    override = [9, 9, 1]
+    args["kpoints"] = override
+    assert "kpoints_expectation_mismatch" in _call(compiler, **args)["blockers"]
+    args["expected_kpoints"]["mesh"] = override
+    manual = _call(compiler, **args)
+    reasons = {k: f"合成中间帧静态网格已核验 {k}" for k in manual["missing_incar_parameter_reasons"]}
+    written = _call(compiler, **dict(args, write=True, parameter_reasons=reasons))
+    assert written["status"] == "partial" and written["deferred_inputs"] == ["POTCAR"], written.get("blockers")
+    assert (dest / "POSCAR").read_text() == frames[1]["poscar_content"]
+    assert (dest / "KPOINTS").read_text().splitlines()[3].split() == ["9", "9", "1"]
+    assert not source.exists()
+    invalid = dict(params, **frames[0])
+    assert _call(tool, **dict(invalid, recovery_frame=frames[1]["recovery_frame"]))["blockers"] == [
+        "recovery_frame_mismatch"
+    ]
+    assert _call(tool, **dict(invalid, poscar_content=frames[1]["poscar_content"]))["blockers"] == [
+        "structure_identity_changed"
+    ]
+    assert "conflict" in _call(tool, **invalid, structure_path="CONTCAR")["blockers"][0]
+    assert _call(tool, **dict(invalid, backend="remote"))["status"] == "BLOCK"
+    unconfirmed = dict(invalid, task_family="relax")
+    del unconfirmed["periodic_boundary_flags"]
+    assert _call(tool, **unconfirmed)["application_plan"]["preview_parameters"] is None
+    relaxed = _call(tool, **unconfirmed, periodic_boundary_flags=[True, False, True])
+    child = relaxed["application_plan"]["preview_parameters"]
+    assert child["task_family"] == "relax" and child["kpoints"] == [7, 1, 7]
+    assert _call(compiler, **child, workdir=str(tmp_path / "trial"))["status"] == "preview"
+    del invalid["recovery_frame"]
+    assert _call(tool, **invalid)["blockers"] == ["recovery_frame_mismatch"]

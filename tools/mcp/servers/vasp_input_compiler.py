@@ -1016,18 +1016,9 @@ def _compile_input_bundle(arguments: JsonDict, *, batch_child: bool = False) -> 
         })
     recovery_frame = arguments.get("recovery_frame")
     if recovery_frame is not None:
-        from servers.vasp_force_identity import frame_digest
+        from servers.vasp_force_identity import matches_recovery_frame
 
-        metadata = dict(recovery_frame) if isinstance(recovery_frame, dict) else {}
-        review_hash = metadata.pop("review_sha256", None)
-        if (
-            inline_poscar is None or not source_sha256 or arguments.get("expected_structure_sha256") != source_sha256
-            or set(metadata) != {"poscar_sha256", "outcar_sha256", "ionic_iteration", "force_table_line", "parent_convergence"}
-            or not all(re.fullmatch("[0-9a-f]{64}", str(metadata[k])) for k in ("poscar_sha256", "outcar_sha256"))
-            or not all(type(metadata[k]) is int and metadata[k] > 0 for k in ("ionic_iteration", "force_table_line"))
-            or metadata["parent_convergence"] not in ("converged", "not_converged", "unknown")
-            or review_hash != frame_digest(metadata, source_sha256)
-        ):
+        if not matches_recovery_frame(arguments, source_sha256):
             return {"status": "BLOCK", "blockers": ["recovery_frame_mismatch"], "files_written": False}
     potcar_assembly = None
     if potcar_root_value:

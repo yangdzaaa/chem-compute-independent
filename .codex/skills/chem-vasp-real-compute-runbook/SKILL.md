@@ -455,6 +455,8 @@ ISIF 3–8 允许晶胞形状或体积变化，监控按末态晶胞核对冻结
 
 如果只想在该试探几何上做单点，可在这份预览中明确改用 `task_family="static"`。若要从原子密度做自洽 DOS，选 `task_family="dos"` 并显式传 `incar_overrides={"ISTART":0,"ICHARG":2}`，核对网格、展宽和磁态。默认 DOS 为 ICHARG=11，需另核同一几何的静态 CHGCAR 来源，见 `recovery_frame.charge_density_review`。该候选不带任何电子文件。不要把它标作已优化结构。输入预览和写出的 `runbook.md` 都保留 `recovery_frame`：原 POSCAR/OUTCAR 的摘要、力表行号与离子步、原任务的收敛判定，以及候选和计划写出 POSCAR 的各自摘要。它是恢复时的记录，不会再读原始日志，不证明原文件当前未变；原任务收敛也不代表所选中间步离子收敛。若提示 `recovery_frame_mismatch`，回到同一份候选重新取整组参数，不混用不同步的记录。
 
+变胞后需要重新推荐网格时，不用先写 POSCAR。只取 `geometry_candidate.preview.arguments` 中的 `poscar_content`、`expected_structure_sha256`、`recovery_frame` 三项交给 `vasp_recommend_task_settings`，补本地 `workdir`、`task_family="static"` 或 `"relax"`、物理 `periodic_boundary_flags` 及需要的 `maximum_reciprocal_spacing_inv_angstrom`（含 2π）。不要同时指定其他结构来源。用返回的 `application_plan.preview_parameters` 加新目录交给 `vasp_input_bundle_compile`。若人工另选网格，同时确认 `kpoints` 与 `expected_kpoints.mesh`。核验的是所选快照，不重读父目录或证明已离子收敛。
+
 用 `chem_compute_list_tools` 在 `server="vasp"` 下按 `query="结构优化 卡住"` 或 `query="NELM 活动力"` 可找到短报。要把吸附结构中的编号对回原始基底和分子，提供建模时的候选清单。例如：
 
 ```json mcp=vasp_recovery_advice case=relax_selected_step

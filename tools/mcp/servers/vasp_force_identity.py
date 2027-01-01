@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from pathlib import Path
 
 from chem_mcp_shared import JsonDict
@@ -157,6 +158,23 @@ def frame_digest(metadata: JsonDict, structure_sha256: str) -> str:
     """Detect mixed preview records, not authenticate the source calculation."""
     record = {"recovery_frame": metadata, "structure_sha256": structure_sha256}
     return hashlib.sha256(json.dumps(record, sort_keys=True, allow_nan=False).encode()).hexdigest()
+
+
+def matches_recovery_frame(arguments: JsonDict, source_sha256: str | None) -> bool:
+    """Check one inline snapshot, not the state of the original working directory."""
+    if not source_sha256 or arguments.get("poscar_content") is None:
+        return False
+    frame = arguments.get("recovery_frame")
+    metadata = dict(frame) if isinstance(frame, dict) else {}
+    review_hash = metadata.pop("review_sha256", None)
+    return (
+        arguments.get("expected_structure_sha256") == source_sha256
+        and set(metadata) == {"poscar_sha256", "outcar_sha256", "ionic_iteration", "force_table_line", "parent_convergence"}
+        and all(re.fullmatch("[0-9a-f]{64}", str(metadata[k])) for k in ("poscar_sha256", "outcar_sha256"))
+        and all(type(metadata[k]) is int and metadata[k] > 0 for k in ("ionic_iteration", "force_table_line"))
+        and metadata["parent_convergence"] in ("converged", "not_converged", "unknown")
+        and review_hash == frame_digest(metadata, source_sha256)
+    )
 
 
 def selected_candidate(workdir: Path, diagnosis: JsonDict, review: JsonDict, iteration: int) -> JsonDict:
