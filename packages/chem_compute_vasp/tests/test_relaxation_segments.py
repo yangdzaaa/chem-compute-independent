@@ -405,3 +405,46 @@ def test_oszicar_only_short_report_without_upstream_header_is_bounded(tmp_path):
     assert [r["ionic_iteration"] for r in index["rows"]] == list(range(97, 102))
     assert index["rows"][-1]["footer_line"] == 202
     assert not report["restart_eligible"]
+
+
+def test_middle_step_force_and_gradient_match_selected_geometry_in_skew_cell(tmp_path):
+    import io
+
+    import numpy as np
+    from ase.io import read
+
+    source = tmp_path / "relax"
+    _run(source, [0., 0., 0.], [.6, .5, .3], failures=(3,), stop="")
+    poscar = source / "POSCAR"
+    poscar.write_text(poscar.read_text().replace("5 0 0", "5 5 0").replace("T T T", "T F F"))
+    outcar = source / "OUTCAR"
+    outcar.write_text(
+        outcar.read_text().replace("5 0 0\n0 5 0", "5 5 0\n0 5 0")
+        .replace("0.00000 0 1 0 0 0.5", "0.2 0.2 1 0.5 -0.1 0.8")
+    )
+    args = dict(workdir=str(source), compact=True)
+    result = _call(**args, candidate_iteration=2)["geometry_candidate"]
+    peaks = result["force_peaks"]
+    assert peaks["basis"] == "cartesian" and peaks["unit"] == "eV/angstrom"
+    substrate, mobile = peaks["atoms"]
+    assert substrate["max_raw"] and not substrate["max_active"]
+    assert substrate["force"] == [9, 0, 0] and substrate["active_force_norm"] == 0
+    assert mobile["poscar_row_1based"] == 2 and mobile["mobile_direct"] == [True, False, False]
+    assert mobile["max_active"] and not mobile["max_raw"]
+    assert mobile["force"] == [.5, -.1, .8] and mobile["gradient"] == [-.5, .1, -.8]
+    preview = result["preview"]
+    atoms = read(io.StringIO(preview["arguments"]["poscar_content"]), format="vasp")
+    assert atoms.positions[1] == pytest.approx(mobile["position_ang"])
+    axis = np.asarray(atoms.cell[0])
+    expected = abs(axis @ mobile["force"]) / np.linalg.norm(axis)
+    assert mobile["active_force_norm"] == pytest.approx(expected)
+    assert result["active_max_force_ev_per_ang"] == pytest.approx(expected)
+    assert _call(**args, candidate_iteration="last_scf_converged")["geometry_candidate"]["force_peaks"] == peaks
+    assert "force_peaks" not in _call(**args, candidate_iteration=3)["geometry_candidate"]
+    static = _call(preview["tool"], **dict(preview["arguments"], workdir=str(tmp_path / "new"),
+                   task_family="static", periodic_boundary_flags=[True, True, False], kpoints=[2, 2, 1]))
+    assert static["status"] == "preview"
+    assert static["recovery_frame"]["planned_poscar_sha256"] == preview["arguments"]["expected_structure_sha256"]
+    outcar.write_text(outcar.read_text().replace("0 0 0 9 0 0", "0 0 0 0.02 0 0"))
+    [peak] = _call(**args, candidate_iteration=2)["geometry_candidate"]["force_peaks"]["atoms"]
+    assert peak == dict(mobile, max_raw=True)

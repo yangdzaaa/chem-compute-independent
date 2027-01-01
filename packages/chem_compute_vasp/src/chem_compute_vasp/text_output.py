@@ -591,8 +591,21 @@ def outcar_collector(
                             health.bound["ionic_iteration"] == requested_iteration
                             or (requested_iteration == "last_scf_converged" and health.bound["scf_converged"] is True)
                         ):
+                            # Save only the two possible extrema from this table.
+                            # A later optimization step replaces forces.last.
+                            peaks = {
+                                row for row in (
+                                    health.bound.get("max_force_atom_1based"),
+                                    health.bound.get("active_max_force_atom_1based"),
+                                ) if row is not None
+                            }
                             selected_geometry.update(
                                 step=forces.steps,
+                                peak_forces=[
+                                    (row, forces.last[row - 1],
+                                     forces.last_active[row - 1] if forces.last_active else None)
+                                    for row in sorted(peaks) if forces.last
+                                ],
                                 # This per-table dictionary receives its own
                                 # ionic footer later in the stream.
                                 force_step=relaxation.step,

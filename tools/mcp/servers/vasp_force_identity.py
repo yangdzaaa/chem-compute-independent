@@ -240,6 +240,23 @@ def selected_candidate(workdir: Path, diagnosis: JsonDict, review: JsonDict, ite
     metadata["parent_convergence"] = (diagnosis.get("convergence") or {}).get("status", "unknown")
     return dict(
         result, status="candidate", lattice_source="fixed_POSCAR" if fixed else "force_iteration",
+        force_peaks={
+            "source": "OUTCAR TOTAL-FORCE", "unit": "eV/angstrom",
+            "basis": "cartesian", "gradient_convention": "negative_reported_force",
+            "scope": "unprojected_vectors_not_displacements",
+            "atoms": [
+                {
+                    "poscar_row_1based": i, "element": parsed["atom_symbols"][i - 1],
+                    "mobile_direct": flags[i - 1] if flags else [True] * 3,
+                    "position_ang": list(positions[i - 1]),
+                    "max_raw": i == frame["max_force_atom_1based"],
+                    "max_active": i == frame["active_max_force_atom_1based"],
+                    "force": list(force), "gradient": [-v for v in force],
+                    "active_force_norm": active,
+                }
+                for i, force, active in data["peak_forces"]
+            ],
+        },
         preview={
             "server": "vasp", "tool": "vasp_input_bundle_compile",
             "arguments": {
