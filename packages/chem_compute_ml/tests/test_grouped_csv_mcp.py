@@ -787,6 +787,16 @@ def test_external_polymorphs_keep_class_split_separate_from_numeric_support(tmp_
         assert all(r["descriptor_support"] == "inside" and r["interval_status"] == "empirical_radius" for r in saved)
         assert len({r["prediction"] for r in saved}) == 1
         assert "do not guarantee coverage" in export["scope"]
+        strict = ml(dict(query, interval_policy="transfer_supported_only"))["receipt"]
+        decisions = strict["predictions"]
+        assert [r["prediction"] for r in decisions] == [r["prediction"] for r in full["predictions"]]
+        assert [("lower" in r) for r in decisions] == [False, True, False, False, False]
+        assert strict["candidate_table"]["training_context_summary"]["counts"] == {
+            "observed": 1, "unseen": 3, "unknown": 1,
+        }
+        assert "training_material_class_unknown" in decisions[-1]["interval_evidence"]["reasons"]
+        assert "training_material_class_unseen" in decisions[0]["interval_evidence"]["reasons"]
+        assert [r["matching_training_groups"] for r in saved] == ["0", "6", "0", "0", "0"]
 
         # No test labels are model inputs, but a new dataset is a different archive.
         for row in rows[-6:]:

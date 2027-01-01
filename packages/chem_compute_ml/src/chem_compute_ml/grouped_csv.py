@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import math
+from collections import Counter, defaultdict
 from collections.abc import Callable
 from typing import Literal
 
@@ -63,6 +64,10 @@ class FollowUp(BaseModel):
     budget: int = Field(ge=0, le=32)
     outside: Literal["explore", "exclude"] = "exclude"
     exclude_sample_ids: list[ExactIdentifier] = Field(default_factory=list)
+    require_training_context: bool = Field(
+        default=False, exclude_if=lambda value: not value,
+        description="Shortlist only observed training elements and, when declared, element/material-class pairs.",
+    )
 
 
 class CandidateCsv(JoinedCsv):
@@ -499,6 +504,12 @@ def expand_pool(
     # Project after validating the archived mixed-table audit: don't change
     # its stored rows, or mistake a declared key for verified POSCAR bytes.
     _project_support(records, batch)
+    audit["training_context_summary"] = dict(
+        counts=dict(Counter(r["training_context"]["status"] for r in records)),
+        scope="Complete CSV pool. Counts connected training groups for each declared element and, where "
+              "supplied, the joint material class. Numeric support and interval availability are separate. "
+              "Neither an observed context nor a within-range prediction establishes transfer accuracy.",
+    )
     if checked_count:
         audit["checked_poscars"] = checked_count
     if table.review_only:
@@ -530,7 +541,17 @@ _CLASS_SCOPE = (
 def _project_support(records: list[JsonDict], batch: GroupedRegression) -> None:
 
     partitions: dict[str, set[str]] = {}
-    elements = set()
+    training = [r for r in batch.rows if r.split in (None, "train")]
+    elements = {r.element for r in training}
+    states = training_element_states(elements)
+    families = {r.material_class for r in training}
+    # A missing class must not earn support denied to a declared class in the same pool.
+    use_class = families != {None} or any(r.get("material_class") is not None for r in records)
+    complete = all(is_identifier(name) for name in families)
+    paired = complete and all(states.get(e) == "seen" for e in elements)
+    support: dict[tuple[str | None, str | None], set[int]] = defaultdict(set)
+    for row, group in zip(training, components(training), strict=True):
+        support[row.element, row.material_class].add(group)
     # The validated leave-class-out split binds each class to one partition.
     # Compare only the class names, never held-out labels or descriptors.
     classes = {}
@@ -539,9 +560,6 @@ def _project_support(records: list[JsonDict], batch: GroupedRegression) -> None:
             classes[row.material_class] = row.split or "train"
         if row.structure_sha256:
             partitions.setdefault(row.structure_sha256, set()).add(row.split or "train")
-        if row.split in (None, "train"):
-            elements.add(row.element)
-    states = training_element_states(elements)
     for record in records:
         if batch.leave_out_by == "material_class":
             name = record.get("material_class")
@@ -550,8 +568,30 @@ def _project_support(records: list[JsonDict], batch: GroupedRegression) -> None:
         if structure and structure in partitions:
             record.setdefault("structure_partitions", sorted(partitions[structure]))
         element = record.get("element")
+        state = states.get(element, "unknown")
         if element or record.get("species"):
-            record["training_element_status"] = states.get(element, "unknown")
+            record["training_element_status"] = state
+        name = record.get("material_class")
+        class_state = "not_declared"
+        if use_class:
+            class_state = "unknown"
+            if is_identifier(name):
+                if name in families:
+                    class_state = "seen"
+                elif complete:
+                    class_state = "unseen"
+        reasons = []
+        if state != "seen":
+            reasons.append("training_element_" + state)
+        if use_class and class_state != "seen":
+            reasons.append("training_material_class_" + class_state)
+        matches = len(support.get((element, name), set())) if not reasons else 0
+        if not reasons and not matches:
+            reasons.append("training_element_class_pair_" + ("unseen" if paired else "unknown"))
+        record["training_context"] = dict(
+            element=state, material_class=class_state, matching_groups=matches, reasons=reasons,
+            status="observed" if matches else "unseen" if any(r.endswith("_unseen") for r in reasons) else "unknown",
+        )
 
 
 def _review(
@@ -701,9 +741,13 @@ def _shortlist(report: JsonDict, audit: JsonDict) -> JsonDict:
     rows = {row["sample_id"]: row for row in audit["records"]}
     domains = {row["sample_id"]: row["status"] for row in report["domain"]}
     ranks = []
+    skipped = []
     for prediction in report["predictions"]:
         key, value = prediction["sample_id"], prediction["prediction"]
         if key not in families or (options["outside"] == "exclude" and domains[key] != "inside"):
+            continue
+        if options.get("require_training_context") and rows[key]["training_context"]["status"] != "observed":
+            skipped.append(key)
             continue
         if objective == "minimize":
             score = value
@@ -733,13 +777,18 @@ def _shortlist(report: JsonDict, audit: JsonDict) -> JsonDict:
             if len(selected) == budget:
                 break
         status = "review_only" if selected else "no_eligible_family"
+    criterion = "Observed training context required." if options.get("require_training_context") else "Numeric domain only."
     result = dict(
         artifact_sha256=report["artifact_sha256"],
         pool_sha256=audit.get("joined_input_sha256", audit["file_sha256"]),
         **options, status=status, eligible_families=len({families[k] for _, k, _ in ranks}), selected=selected,
         review_sample_ids=[row["sample_id"] for row in selected],
-        scope="One job per unseen connected family. Objective score then ID. Numeric domain only. "
+        scope=f"One job per unseen connected family. Objective score then ID. {criterion} "
               "Independent checks required. Not a reservation, submission or validated ranking.",
+    )
+    audit["training_context_summary"].update(
+        excluded_by_context=skipped,
+        selected={row["sample_id"]: rows[row["sample_id"]]["training_context"] for row in selected},
     )
     return dict(result, plan_sha256=digest(result))
 
@@ -808,6 +857,7 @@ def candidate_export(receipt: JsonDict, audit: JsonDict, offset: int, pool_recor
         "csv_record_number", *keys, *(["material_class_partition"] if class_split else []),
         "source_sha256", "target", "unit", "prediction",
         "parent_scope", "training_family_overlap", "linked_partitions", "descriptor_support",
+        "training_context_status", "training_material_class_status", "matching_training_groups", "training_context_reasons",
         "outside_features", "nearest_distance", "file_sha256", "model_sha256",
         *(["joined_input_sha256"] if joined else []), *structural,
         *(["element", "species", "training_element_status"] if context else []),
@@ -828,7 +878,10 @@ def candidate_export(receipt: JsonDict, audit: JsonDict, offset: int, pool_recor
             "sha256:" + row["source_sha256"] if row["source_sha256"] else "",
             "target:" + receipt["target"]["name"], "unit:" + receipt["target"]["unit"], prediction["prediction"],
             row["parent_scope"], "unknown" if overlap is None else str(overlap).lower(),
-            json.dumps(row["linked_partitions"]), domain["status"], json.dumps(domain["outside_features"]),
+            json.dumps(row["linked_partitions"]), domain["status"],
+            row["training_context"]["status"], row["training_context"]["material_class"],
+            row["training_context"]["matching_groups"], json.dumps(row["training_context"]["reasons"]),
+            json.dumps(domain["outside_features"]),
             domain["nearest_distance"], "sha256:" + audit["file_sha256"], "sha256:" + receipt["artifact_sha256"],
             *(["sha256:" + joined] if joined else []),
             *("sha256:" + row[k] if row.get(k) else "" for k in structural),

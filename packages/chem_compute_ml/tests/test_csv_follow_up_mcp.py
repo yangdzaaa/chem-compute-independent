@@ -34,6 +34,12 @@ def test_same_fold_controls_and_family_budget(workflow: tuple[Path, Invoke, Invo
             element="Cu", species="Cu", split=split, strain=i/100, strain_unit="1", energy_unit="eV",
             energy="" if split == "candidate" else (i-29)**2/100,
         ))
+    for row in rows:
+        row["material_class"] = "bulk"
+    rows[0].update(element="Ni", material_class="film")
+    rows[3]["material_class"] = "film"  # Cu and film seen separately, never together.
+    rows[8]["element"] = "Au"
+    rows[13]["material_class"] = ""
     rows[28]["parent_id"] = rows[33]["parent_id"]
     rows[23]["rotation_group"] = rows[22]["rotation_group"]
     for linear in (False, True):
@@ -76,6 +82,14 @@ def test_same_fold_controls_and_family_budget(workflow: tuple[Path, Invoke, Invo
         assert {"s28", "s33"}.intersection(plan["review_sample_ids"])
         _check_mixed_preview(tmp_path, route, query, plan)
         options = query["candidates"]["follow_up"]
+        strict = dict(query, candidates=dict(query["candidates"], follow_up=dict(options, require_training_context=True)))
+        checked = ml(strict)["receipt"]["candidate_table"]
+        summary = checked["training_context_summary"]
+        assert summary["excluded_by_context"] == ["s3", "s8", "s13"]
+        assert checked["records"][0]["training_context"]["reasons"] == ["training_element_class_pair_unseen"]
+        assert len(checked["follow_up"]["selected"]) == 2
+        assert checked["follow_up"]["plan_sha256"] != plan["plan_sha256"]
+        assert all(r["status"] == "observed" for r in summary["selected"].values())
         options.update(exclude_sample_ids=plan["review_sample_ids"], objective=0.)
         retry = ml(query)["receipt"]["candidate_table"]["follow_up"]
         assert not {"s28", "s33"}.intersection(retry["review_sample_ids"])

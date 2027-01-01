@@ -286,6 +286,8 @@ request["additional_batches"].append({**source, "labels": new_labels})
 }
 ```
 
+- **新元素或催化剂系列**：`descriptor_support=inside` 只说明数值范围及距离。查 `candidate_table.records[].training_context` 和导出列 `training_context_status`、`matching_training_groups`；仅按训练分区的连通组计数，校准、测试均不能补足覆盖。训练或候选表声明过 `material_class` 时核对元素和系列的**组合**，否则仅核对元素。`observed` 是训练中出现过，不是精度保证；`unseen` 表示缺少覆盖，`unknown` 表示声明或元素识别不足。不要将数值相同的预测当作可迁移的证据。
+  仅需探索时保留点预测；原 `supported_only` 检查元素/物种、标签条件和数值域，不检验系列。若还要排除类别外推的区间，设 `interval_policy="transfer_supported_only"`。混合表中可另设 `candidates.follow_up.require_training_context=true`，仅让出现过的训练组合参与复核选择，其他点预测仍返回，不增加预算。`candidate_table.training_context_summary` 汇总全池，并在复核时列出按此要求跳过的 ID 和入选项覆盖。区间过滤和清单过滤独立；二者都不构成新系列的独立验证。
 - **混合表下一批复核**：训练 `grouped_regression_v1` 时加 `compare_baselines=true`、`export_model=true`，补齐样本、材料、母体、旋转组、任务 ID 和来源 SHA-256。同折选列后仅用训练折标准化，比较 Ridge（α=1）、欧氏 1NN（同距取样本 ID 最小）与中位数的组等权 MAE，见 `group_validation.baseline_group_mae_by_method`；独立测试只报告，不参与选模。
   在上例 `candidates` 加 `"follow_up":{"objective":"minimize","budget":2}`，不分页、不压缩、不用 `review_only`。也可最大化（`maximize`）或填目标数值取最近者。默认限域内，探索可设 `outside="explore"`。模型未胜过全部基线则不给清单。每个未见连通家族最多一个候选，每项计一次；把已安排的候选 ID 放入 `exclude_sample_ids` 可排除同家族。把 `candidate_table.follow_up.review_sample_ids` 复制到候选复核请求。此清单不提交、不追踪预算，也不证明泛化；核实补算结果后按原 ID 更新标签和 split，重算文件摘要再训练，固定独立测试集。
 - **把混合表清单交给结构和 VASP 预览**：在训练前把相对于同一项目工作目录的 `poscar_path` 和对应原始 POSCAR 字节的 `structure_sha256` 放入原表，不能拿描述符来源摘要或几何指纹充当文件摘要。若旧表缺身份，核实后加列、更新表摘要、重新训练和选样；不要按行号或文件名猜对应关系。

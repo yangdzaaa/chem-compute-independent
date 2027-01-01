@@ -96,7 +96,10 @@ class PredictGrouped(_PredictionView):
     features: list[Column] | None = None
     candidates: list[_PredictionCandidate] | None = None
     local_sample_ids: list[ExactIdentifier] = Field(default_factory=list, max_length=32)
-    interval_policy: Literal["diagnostic", "supported_only"] = "diagnostic"
+    interval_policy: Literal["diagnostic", "supported_only", "transfer_supported_only"] = Field(
+        default="diagnostic",
+        description="transfer_supported_only adds CSV training element and joint material-class coverage checks.",
+    )
     interval_contexts: dict[str, IntervalContext] = Field(default_factory=dict)
 
 
@@ -580,6 +583,8 @@ def _qualify_intervals(
 ):
     """Filter numeric bounds to candidates with matching declared evidence."""
     pool = {row["sample_id"] for row in predictions}
+    if request.interval_policy == "transfer_supported_only" and not csv_records:
+        raise ValueError("transfer_intervals_require_saved_candidate_csv")
     if request.interval_contexts.keys() - pool:
         raise ValueError("interval_context_sample_mismatch")
     if request.interval_policy == "diagnostic":
@@ -606,6 +611,8 @@ def _qualify_intervals(
         context = request.interval_contexts.get(key)
         reasons = []
         recorded = (csv_records or {}).get(key, {})
+        if request.interval_policy == "transfer_supported_only":
+            reasons.extend(recorded["training_context"]["reasons"])
         conflicts = []
         if recorded and context is not None:
             conflicts = [k for k in fields if recorded.get(k) and getattr(context, k) != recorded[k]]
