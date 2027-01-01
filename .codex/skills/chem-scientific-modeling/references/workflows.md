@@ -86,7 +86,7 @@
 {"server":"structure","tool":"structure_adsorption_batch_preflight","arguments":{"structure_paths":["/project/CONTCAR.intact","/project/CONTCAR.broken","/project/CONTCAR.moved","/project/CONTCAR.lifted"],"candidate_manifest_path":"/project/poses/adsorption_candidates.json","reference":{"path":"/project/poses/POSCAR.ads_00_top","target_indices":[0,1,2,3,4]},"adsorption":{"ranges":{"Cu-Cu":[0.5,1.3],"Cu-O":[0.5,1.2],"Cu-H":[0.5,1.2],"H-O":[0.65,1.3],"O-O":[0.5,1.3]}}}}
 ```
 
-`target_indices` 按参考行依次列出目标零基行号，批内需用同一映射。范围为距离与 ASE 共价半径和之比，仅供此小胞演示，应按研究模型指定。仅在参考键图可判定时从参考构型提取内部键。O–H 从 1.0 拉至 2.2 Å 时，检查 `endpoint_identity.events` 中的解离及原 H 归属变化，带冒号的 VASP 事件行号从 1 开始。迁移或失去接触时分子图可能保持，`reference_comparison.retain_original_label` 只反映分子图。使用 `endpoint_identity.retain_original_label` 判断原吸附态是否仍可沿用，false 或 null 时另存新标签和原始路径、摘要、能量及力表，不以原吸附态进入能量差。失去接触需复核是否脱附。预检只读，`geometry_ready_paths` 可独立进入下一步，仍需另验收敛及能量参考。
+`target_indices` 按参考行依次列出目标零基行号，批内需用同一映射。范围为距离与 ASE 共价半径和之比，仅供此小胞演示，应按研究模型指定。仅在参考键图可判定时从参考构型提取内部键。O–H 从 1.0 拉至 2.2 Å 时，检查 `endpoint_identity.events` 中的解离及原 H 归属变化，带冒号的 VASP 事件行号从 1 开始。迁移或失去接触时分子图可能保持，单看连接关系请查 `reference_comparison.endpoint_graph_matches_initial`。若出现 `initial_short`，按 `reference_comparison.initial.short` 复核参考几何与原子对范围；即使弛豫后过短距离已消失，也不能直接沿用原吸附态。使用 `endpoint_identity.retain_original_label` 判断原吸附态是否仍可沿用，false 或 null 时另存新标签和原始路径、摘要、能量及力表，不以原吸附态进入能量差。失去接触需复核是否脱附。预检只读，`geometry_ready_paths` 可独立进入下一步，仍需另验收敛及能量参考。
 
 单个末态用 `structure_adsorption_preflight` 或 `structure_scientific_preflight_by_task_family` 的 `adsorption` 族，将 `structure_paths` 换为 `structure_path`。已有清单或参考映射时按原始坐标核对固定轴，不进行平移居中。若确需居中请保留原件，在新文件同步转换参考和目标，重新绑定清单。没有原始结构也没有父任务记录的空批次不能通过。
 

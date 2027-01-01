@@ -213,3 +213,29 @@ def test_fitted_endpoints_require_real_candidate_ids(tmp_path):
             assert r["status"] == "invalid" and r["results"][0]["status"] == "ok"
             assert r["problems"] == ["fit_coordinates_must_match_ordered_adsorbate_indices"]
             assert "fit_recheck" not in r
+
+
+def test_initial_clash_outside_required_bridge_cannot_qualify_relaxed_pose(tmp_path):
+    args, atoms = _args(tmp_path, "O")
+    # Third surface Cu starts too close to O. Moving it away changes neither
+    # required bridge edge nor the substrate graph.
+    atoms.append("Cu")
+    atoms.positions[4] = [4.2, 2, 5.8]
+    args["slab_indices"].append(4)
+    args["reference"].update(
+        path=_save(tmp_path, "POSCAR.clash", atoms), target_indices=list(range(5))
+    )
+    atoms.positions[4] = [4.2, 0.5, 4]
+    args["structure_path"] = _save(tmp_path, "CONTCAR.relaxed", atoms)
+    with _router(tmp_path) as run:
+        row = run(PREFLIGHT, args)
+    comparison = row["reference_comparison"]
+    assert [e["atoms"] for e in comparison["initial"]["short"]] == [[3, 4]]
+    assert comparison["initial"]["contacts"] == comparison["final"]["contacts"] == [[3, 0], [3, 1]]
+    assert comparison["initial"]["substrate_edges"] == comparison["final"]["substrate_edges"]
+    assert not row["adsorption"]["short"]
+    assert row["status"] == "review"
+    assert row["endpoint_identity"]["events"] == ["initial_short"]
+    assert row["endpoint_identity"]["retain_original_label"] is False
+    assert row["endpoint_identity"]["original_species_status"] == "declared_checks_passed"
+    assert comparison["retain_original_label"] is False

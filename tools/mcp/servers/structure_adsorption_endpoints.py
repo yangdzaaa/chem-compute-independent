@@ -382,7 +382,9 @@ def classify_endpoint(
         write(stream, read(StringIO(original), format="vasp")[np.argsort(mapping)], format="vasp")
         original = stream.getvalue()
     motion = compare_geometry_text(original, geometry.decode(), {})
-    events = []
+    # Trajectory events check short pairs after each step, not in the reference.
+    # A resolved initial clash need not change the observed contact graph.
+    events = ["initial_short"] if comparison["initial"]["short"] else []
     for event in comparison["events"]:
         events.extend(event["changes"])
         for i, j in (*event["broken"], *event["formed"]):
