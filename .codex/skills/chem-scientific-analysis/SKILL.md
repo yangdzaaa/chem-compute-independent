@@ -224,7 +224,9 @@ Use `field_cache` to inspect a project's rebuildable field cache. Supply `parame
 
 已有 [ir_from_dipoles.py](../chem-real-compute-orchestration/scripts/ir_from_dipoles.py) 的单模式结果时，在同一次调用传 `computed_ir_files`（1–16 个项目相对 JSON 路径）代替 `computed_peaks`，无需抄波数。仅支持原样的 `selected_mode_only` 输出或含 `replay` 与 `xy` 的存档；只取原始离散线，不从曲线极值反推，不接受另加缩放字段。用 `computed_positions` 的路径、摘要和 `mode_1based` 追溯，模式编号仅在各文件内部有效。按需只设置一次 `frequency_scale`。若 `overlapping_indices` 非空，指缩放后中心按各自原图半高全宽画出的区间相交，不代表仪器分辨率或实验指认。回执内的原始计算摘要未在此重验，仍应复核物种、方法和来源。
 
-**不同时间或电位下，峰顶变了还是重叠带在变？** 用同一组 `computed_ir_files` 分别对照两张表。已有完整回执 A、B 就直接复用。先核实条件标签、参比和波数校准、分辨率、采样及基线可比，保留各自 `trace`（来源、摘要、信号种类和 CSV 行号）；按条件顺序排列，不按波数排序。
+**不同时间或电位下，峰顶变了还是重叠带在变？** 有原表时只调一次 `spectroscopy_compare_experiment`：传 `project_root`、同一组 `computed_ir_files`、统一的缩放与容差，用 `experimental_pair=[{"condition":"t0","path":"before.csv"},{"condition":"t1","path":"after.csv"}]` 代替单表，不叠图。按实际条件替换标签和路径。两表要求同信号、同波数网格（方向可反）、各一个严格内部极值。按 `traces` 核实来源与行号；`pair_review.apparent_shift_cm1` 为后减前。查看共享候选、最近候选是否切换（无匹配或并列为 null）和展宽重叠警示。条件标签不是校准证明；不能把最近者变化当作模式切换。多峰或网格不同先分别查原表，不自动重采样。
+
+仅有旧回执或需分开核对时，用同一组 `computed_ir_files` 分别对照两张表。已有完整回执 A、B 就直接复用。先核实条件标签、参比和波数校准、分辨率、采样及基线可比，保留各自 `trace`（来源、摘要、信号种类和 CSV 行号）；按条件顺序排列，不按波数排序。
 
 1. 只在两份回执覆盖同一关注窗口且各自 `matches` 仅一行、极值明确、`computed_positions`（含顺序、摘要、模式、原始与缩放波数、线宽）、`frequency_scale` 和 `tolerance` 两边一致时合看。多峰、平顶或饱和时不取首行硬配。
 2. 再调一次 `spectroscopy_compare_experiment`，保留同一项目、同序理论文件、缩放和容差，不传 CSV 或叠图参数；直接取 `experimental_peaks=[A.matches[0].experimental, B.matches[0].experimental]`。核对返回的 `computed_positions` 未变，把 A、B 的条件与来源按序附回两行。两行实验值之差（B−A）才是表观移动，单行 `delta` 是理论减实验。

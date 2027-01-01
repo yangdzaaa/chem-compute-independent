@@ -70,8 +70,9 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             "spectroscopy_compare_experiment",
-            "红外测量表与理论计算峰按波数对照。实测光谱与构象峰重叠可用 overlay=true, "
+            "红外测量表与理论计算峰按波数对照。两条件峰位移动用 experimental_pair。实测光谱与构象峰重叠用 overlay=true, "
             "experimental_csv (吸光度或明确换算的透过率) + 1-4 个 computed_ir_files 生成叠图文档,交 visualization_scientific_plot 导出。"
+            "For apparent peak shifts, use experimental_pair and computed_ir_files instead of one CSV or overlay. "
             "Compare peak positions. Optional overlay returns selected modes only (separate relative scales, "
             "not populations). Supply experimental_peaks or project_root + experimental_csv "
             "(UTF-8 wavenumber_cm1,absorbance or wavenumber_cm1,transmittance; strict interior extrema). "
@@ -90,6 +91,14 @@ def tools() -> list[ToolSpec]:
                     "computed_peaks": {"type": "array", "items": {"type": "object"}},
                     "project_root": {"type": "string", "minLength": 1},
                     "experimental_csv": {"type": "string", "minLength": 1},
+                    "experimental_pair": {
+                        "type": "array", "minItems": 2, "maxItems": 2,
+                        "description": "Ordered CSV conditions A,B. Same signal and grid; isolate one extremum per "
+                                       "table. B-A is apparent displacement only, not a mode assignment.",
+                        "items": object_schema({"path": {"type": "string", "minLength": 1},
+                                                "condition": {"type": "string", "minLength": 1, "maxLength": 120}},
+                                               required=["path", "condition"]),
+                    },
                     "frequency_scale": {"type": "number", "exclusiveMinimum": 0},
                     "experimental_peaks": {"type": "array", "items": {"type": "number"}},
                     "tolerance": {"type": "number", "minimum": 0, "default": 25.0},
@@ -414,6 +423,45 @@ def _ir_overlay(trace, samples, positions, scale, conversion):
     return plot.model_dump(mode="json", exclude_unset=True)
 
 
+def _ir_pair(root, pair):
+    """Keep the CSV evidence in condition order, independent of the scan direction."""
+    if len(pair) != 2 or len({row["condition"].strip() for row in pair if row["condition"].strip()}) != 2:
+        raise ValueError("two_distinct_condition_labels_required")
+    traces, grids, peaks = [], [], []
+    for row in pair:
+        values, trace, samples = _ir_csv(root, row["path"])
+        if len(values) != 1:
+            raise ValueError("isolate_one_strict_extremum_per_condition")
+        if trace["signal"] == "transmittance" and any(not 0 < y <= 100 for _, y in samples):
+            raise ValueError("check_transmittance_scale_saturation_and_baseline")
+        axis = [x for x, _ in samples]
+        grids.append(axis if axis[0] < axis[-1] else axis[::-1])
+        traces.append(dict(trace, condition=row["condition"], ascending=axis[0] < axis[-1]))
+        peaks.extend(values)
+    if traces[0]["sha256"] == traces[1]["sha256"]:
+        raise ValueError("duplicate_ir_trace_check_condition_sources")
+    if grids[0] != grids[1] or traces[0]["signal"] != traces[1]["signal"]:
+        raise ValueError("check_common_ir_grid_and_signal")
+    return peaks, traces
+
+
+def _ir_shift(matches, computed):
+    candidates = [m["candidate_indices"] for m in matches]
+    nearest = []
+    for row in matches:
+        distance = abs(row["delta"])
+        ties = [i for i in row["candidate_indices"]
+                if math.isclose(abs(computed[i] - row["experimental"]), distance, abs_tol=1e-9)]
+        nearest.append(ties[0] if len(ties) == 1 else None)
+    return dict(apparent_shift_cm1=matches[1]["experimental"] - matches[0]["experimental"],
+                direction="second_minus_first", nearest_indices=nearest,
+                nearest_candidate_switched=None if None in nearest else nearest[0] != nearest[1],
+                shared_candidate_indices=sorted(set(candidates[0]).intersection(candidates[1])),
+                unique_assignment=False, normalized=False, calibration_verified=False,
+                limitation="Changing relative strengths of overlapping bands can move a maximum at fixed centers. "
+                           "Check calibration, resolution and baseline before attributing any shift.")
+
+
 def spectroscopy_compare_experiment(arguments: JsonDict) -> JsonDict:
     raw = [_number(row.get("frequency")) for row in arguments.get("computed_peaks") or []]
     experimental = [_number(value) for value in arguments.get("experimental_peaks") or []]
@@ -455,6 +503,19 @@ def spectroscopy_compare_experiment(arguments: JsonDict) -> JsonDict:
         if overlaps:
             warnings.append("display_fwhm_windows_overlap")
             result["overlapping_indices"] = overlaps
+    if "experimental_pair" in arguments:
+        if (not positions or "experimental_csv" in arguments or "experimental_peaks" in arguments
+                or arguments.get("overlay") or "transmittance_to_absorbance" in arguments):
+            return block("pair_requires_only_two_csv_sources_and_computed_ir_files")
+        if "different_electronic_models_or_states" in warnings or "different_display_widths" in warnings:
+            return block("review_model_state_and_width_before_pairing")
+        try:
+            experimental, result["traces"] = _ir_pair(arguments.get("project_root"), arguments["experimental_pair"])
+        except (ValueError, OSError) as exc:
+            reason = str(exc)
+            return block(reason if re.fullmatch(r"[a-z0-9_]+", reason) else "ir_csv_unreadable")
+        if result["traces"][0]["signal"] == "transmittance":
+            warnings.append("transmittance_scale_unspecified_positions_only")
     if "experimental_csv" in arguments:
         if not computed or min(computed) <= 0:
             return block("positive_ir_positions_required")
@@ -495,6 +556,8 @@ def spectroscopy_compare_experiment(arguments: JsonDict) -> JsonDict:
         nearest = min(computed, key=lambda value: abs(value - exp)) if computed else None
         matches.append(dict(experimental=exp, computed=nearest, delta=None if nearest is None else nearest-exp,
                             matched=bool(candidates), candidate_indices=candidates))
+    if "traces" in result:
+        result["pair_review"] = _ir_shift(matches, computed)
     if any(len(r["candidate_indices"]) > 1 for r in matches):
         warnings.append("multiple_computed_candidates_within_tolerance")
     if sum(len(r["candidate_indices"]) for r in matches) > len({i for r in matches for i in r["candidate_indices"]}):

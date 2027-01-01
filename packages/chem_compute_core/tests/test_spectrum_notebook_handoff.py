@@ -290,6 +290,8 @@ def test_experimental_ir_csv_retains_overlapping_candidates_and_raw_positions(tm
 
         def compare(**overrides):
             args = dict(project_root=str(root), experimental_csv=source.name, tolerance=2)
+            if "experimental_pair" in overrides:
+                del args["experimental_csv"]
             if "computed_ir_files" not in overrides:
                 args["computed_peaks"] = [dict(frequency=121), dict(frequency=123)]
             response = call_mcp_tool(proc, "chem_compute_call_tool", dict(
@@ -338,6 +340,34 @@ def test_experimental_ir_csv_retains_overlapping_candidates_and_raw_positions(tm
             assert dataset["source"]["spectrum_parameters"]["raw"] == position["raw"]
             assert dataset["points"][80]["x"] == position["scaled"]
             assert dataset["points"][90]["y"] == pytest.approx(.5)
+        # Same grid in opposite orders. Only the sampled maximum changes.
+        assert "experimental_pair" in discover("两张红外测量表和两支计算峰,峰位移动还有其他解释吗?")[0]["description"]
+        a, b = root/"a.csv", root/"b.csv"
+        pair = [dict(path=a.name, condition="t0"), dict(path=b.name, condition="t1")]
+        header = "wavenumber_cm1,absorbance\n"
+        a.write_text(header + "108,0\n109,2\n109.8,1\n110,0\n111,0\n")
+        b.write_text(header + "111,0\n110,2\n109.8,1\n109,0\n108,0\n")
+        joined = compare(**files, experimental_pair=pair)
+        assert joined["computed_positions"] == result["computed_positions"]
+        assert joined["overlapping_indices"] == [[0, 1]]
+        assert [r["condition"] for r in joined["traces"]] == ["t0", "t1"]
+        assert [r["sha256"] for r in joined["traces"]] == [hashlib.sha256(p.read_bytes()).hexdigest() for p in (a,b)]
+        shift = joined["pair_review"]
+        assert shift["apparent_shift_cm1"] == 1 and shift["shared_candidate_indices"] == [0, 1]
+        assert shift["nearest_candidate_switched"] and not shift["unique_assignment"]
+        assert not shift["normalized"] and not joined["population_inferred"]
+        assert compare(**files, experimental_pair=pair[::-1])["pair_review"]["apparent_shift_cm1"] == -1
+        assert compare(**files, experimental_pair=pair, overlay=True)["status"] == "BLOCK"
+        b.write_text(header + "111,0\n110,1\n109.8,2\n109,0\n108,0\n")
+        tied = compare(**files, experimental_pair=pair)["pair_review"]
+        assert tied["nearest_indices"] == [0, None] and tied["nearest_candidate_switched"] is None
+        for content, error in (
+            (a.read_text(), "duplicate_ir_trace_check_condition_sources"),
+            (source.read_text(), "isolate_one_strict_extremum_per_condition"),
+            (header + "108,0\n110,2\n111,0\n", "check_common_ir_grid_and_signal"),
+        ):
+            b.write_text(content)
+            assert compare(**files, experimental_pair=pair)["blockers"] == [error]
         # No second scale, area weighting by file count, or silent conversion from transmission.
         source.write_text("wavenumber_cm1,transmittance\n120,80\n110,20\n100,80\n")
         trans = compare(**files, overlay=True)
