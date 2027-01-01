@@ -150,6 +150,8 @@ Use `configuration_statistics` for distinct configurations of the same cell with
 {"server":"vasp","tool":"vasp_parse_vasprun","arguments":{"path":"/path/to/vasprun.xml","ionic_steps":[1],"compare_local_outputs":true,"force_groups":{"active_region":[1]}}}
 ```
 
+仅有完整 OUTCAR 和 vasprun.xml 也可以按上例回读。`last_complete_ionic_frame` 给出 XML 最后闭合计算步的晶胞、分数坐标和原始力（eV/Å），按 `ordered_species` 排列。查看 `output_crosscheck.frame_alignment` 的步号、力表行号、周期最小像位置偏差和 OUTCAR 电子及离子停止标记。`matched` 只说明两份输出的该步相符，不是任务验收。缺少 OSZICAR 或约束文件时，不必为了查看原始力补造文件；完整交叉核验仍有缺口，不能把原始力当作可动区受力。XML 被截断时仅将已闭合的前一步作为历史观测，不当作末态或重启文件。
+
 核对 `output_crosscheck.method_check`。若同目录有原 INCAR，查看 `source_sha256.INCAR` 与实际提交是否一致。出现 `method_setting_mismatch` 时先核对来源、位点顺序和参数，再用同次回收的完整文件重评。只读到 XML 帧、未核实输入时保留观测，暂缓阶段继承。
 
 ## 缺陷与收敛序列

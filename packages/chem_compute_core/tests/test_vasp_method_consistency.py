@@ -77,3 +77,54 @@ def test_fortran_exponent_cannot_bypass_the_force_threshold():
         assert result["thresholds"] == {"EDIFFG": -.05, "EDIFF": 1e-6}
         assert result["status"] == "not_converged"
         assert "active_force_not_converged" in result["evidence"]["blockers"]
+
+
+def test_pair_only_last_evaluated_frame_is_not_a_restart_or_an_active_force_claim(tmp_path):
+    parse = load_mcp_module("servers.vasp_convergence").vasp_parse_vasprun
+    xml = tmp_path / "vasprun.xml"
+    content = (
+        '<modeling><parameters><i name="IBRION">2</i><i name="EDIFFG">-.02</i></parameters>'
+        '<atominfo><array name="atoms"><set><rc><c>Si</c><c>1</c></rc></set></array></atominfo>'
+        '<calculation><scstep/><energy><i name="e_fr_energy">-1</i></energy>'
+        '<structure><crystal><varray name="basis"><v>2 0 0</v><v>0 2 0</v><v>0 0 2</v></varray>'
+        '</crystal><varray name="positions"><v>1.25 0 0</v></varray></structure>'
+        '<varray name="forces"><v>.01 .5 0</v></varray></calculation></modeling>'
+    )
+    outcar = tmp_path / "OUTCAR"
+    log = (
+        "vasp.6.4\nVRHFIN =Si: s2p2\nions per type = 1\nNIONS=1\nIteration 1( 1)\nEDIFF is reached\n"
+        "direct lattice vectors reciprocal lattice vectors\n2 0 0 .5 0 0\n0 2 0 0 .5 0\n0 0 2 0 0 .5\n"
+        "POSITION TOTAL-FORCE\n---\n.5 0 0 .01 .5 0\n---\n"
+        "FREE ENERGIE OF THE ION-ELECTRON SYSTEM\nfree energy TOTEN = -1 eV\n"
+        "reached required accuracy\nGeneral timing and accounting informations\n"
+    )
+    outcar.write_text(log)
+
+    def read(text):
+        xml.write_text(text)
+        return parse({"path": str(xml), "compare_local_outputs": True, "max_bytes": 128})
+
+    result = read(content)
+    checked = result["output_crosscheck"]
+    aligned = checked["frame_alignment"]
+    assert aligned["status"] == "matched" and aligned["max_position_delta_ang"] == 0
+    assert aligned["outcar_step"] == aligned["xml_step"] == 1
+    assert aligned["outcar_last_cycle_ediff_reached"] and aligned["outcar_ionic_accuracy_marker"]
+    assert result["last_complete_ionic_frame"]["forces_ev_per_angstrom"] == [[.01, .5, 0]]
+    assert checked["status"] == "attention" and checked["active_max_force_ev_per_ang"] is None
+    assert checked["final_electronic_review"]["status"] == "unverified"
+    assert "active_force_unverified" in checked["ionic_stop_review"]["blockers"]
+    for edit, replacement, issue in (
+        ("1.25", "1.35", "xml_outcar_final_positions_mismatch"),
+        ("2 0 0", "3 0 0", "xml_outcar_final_cell_mismatch"),
+        ("Si", "H", "xml_outcar_atom_order_mismatch"),
+        (".01 .5", ".01 -.5", "xml_outcar_final_force_vectors_mismatch"),
+    ):
+        changed = read(content.replace(edit, replacement))["output_crosscheck"]
+        assert issue in changed["issues"]
+        assert changed["frame_alignment"]["status"] == "unverified"
+    outcar.write_text(log.replace("VRHFIN", "unreported"))
+    assert "xml_outcar_atom_order_unverified" in read(content)["output_crosscheck"]["frame_alignment"]["issues"]
+    partial = read(content.replace("</modeling>", "<calculation><scstep>"))
+    assert partial["last_complete_ionic_frame"]["step"] == 1
+    assert partial["output_crosscheck"]["status"] == "incomplete"

@@ -190,6 +190,69 @@ def _xml_source_stamp(path: Path) -> tuple[int, ...] | None:
     return stamp.st_dev, stamp.st_ino, stamp.st_size, stamp.st_mtime_ns, stamp.st_ctime_ns
 
 
+def _xml_outcar_frame_alignment(xml: JsonDict, source: JsonDict, issues: list[str]) -> JsonDict:
+    """Compare evaluated frames directly. A later CONTCAR may instead be a proposed step."""
+    import numpy as np
+    from ase.geometry import find_mic
+
+    frame = xml["last_complete_ionic_frame"]
+    step = source.get("final_ionic_step") or {}
+    species = xml.get("ordered_species") or []
+    blocks = (source.get("initial_geometry") or {}).get("species_blocks") or []
+    gaps = []
+    if not species or not blocks:
+        gaps.append("xml_outcar_atom_order_unverified")
+    elif (sum(n for _, n in blocks) != len(species)
+          or [symbol for symbol, n in blocks for _ in range(n)] != species):
+        issues.append("xml_outcar_atom_order_mismatch")
+
+    delta = None
+    cell = np.asarray(frame.get("cell_angstrom"), dtype=float)
+    lattice = np.asarray(step.get("cell_ang"), dtype=float)
+    xyz = np.asarray(step.get("positions_ang"), dtype=float)
+    fractional = np.asarray(frame.get("fractional_positions"), dtype=float)
+    variable = xml["executed_ionic_settings"].get("ISIF") in {3, 4, 5, 6, 7, 8}
+    if (cell.shape != (3, 3) or lattice.shape != cell.shape or not np.isfinite(cell).all()
+            or not np.isfinite(lattice).all() or np.linalg.matrix_rank(cell) != 3
+            or (variable and not step.get("cell_from_force_iteration"))):
+        gaps.append("xml_outcar_final_cell_unverified")
+    elif not np.allclose(cell, lattice, atol=2e-5, rtol=0):
+        issues.append("xml_outcar_final_cell_mismatch")
+    elif (not species or fractional.shape != (len(species), 3) or xyz.shape != fractional.shape
+          or len(frame["forces_ev_per_angstrom"]) != len(species)
+          or not np.isfinite(fractional).all() or not np.isfinite(xyz).all()):
+        gaps.append("xml_outcar_final_positions_unverified")
+    else:
+        try:
+            delta = float(np.max(find_mic(fractional @ cell - xyz, cell)[1]))
+            if not np.isfinite(delta):
+                raise ValueError
+            if delta > 2e-5:
+                issues.append("xml_outcar_final_positions_mismatch")
+        except (ValueError, ArithmeticError, np.linalg.LinAlgError):
+            delta = None
+            gaps.append("xml_outcar_final_positions_unverified")
+
+    markers = source.get("electronic_cycles") or {}
+    if (not frame["electronic_steps"] or markers.get("cycles") != frame["step"]
+            or source.get("last_ionic_iteration") != frame["step"]):
+        gaps.append("xml_outcar_cycle_sequence_unverified")
+    if step.get("energy_footer_count") != 1:
+        gaps.append("outcar_unique_ionic_footer_unverified")
+    issues.extend(outcar_footer_conflicts(source))
+    return {
+        "scope": "last_complete_ionic_frame vs OUTCAR force table; not restart or convergence qualification",
+        "status": "unverified" if issues or gaps else "matched",
+        "issues": [*issues, *gaps],
+        "xml_step": frame["step"], "outcar_step": step.get("ionic_iteration"),
+        "outcar_force_table_line": step.get("force_table_line"),
+        "outcar_energy_footer_line": step.get("energy_footer_line"),
+        "max_position_delta_ang": delta,
+        "outcar_last_cycle_ediff_reached": markers.get("last_cycle_converged"),
+        "outcar_ionic_accuracy_marker": step.get("ionic_accuracy_reached"),
+    }
+
+
 def _compare_xml_outputs(directory: Path, xml: JsonDict, groups: JsonDict) -> JsonDict:
     import math
 
@@ -221,7 +284,7 @@ def _compare_xml_outputs(directory: Path, xml: JsonDict, groups: JsonDict) -> Js
     try:
         log = OutcarSettings()
         source = stream_outcar_summary(directory / "OUTCAR", capture_relaxation_step=True, history_limit=1,
-                                       project_lattice_forces=True, include_final_force_vectors=True,
+                                       project_lattice_forces=True, include_final_force_vectors=True, capture_initial_geometry=True,
                                        observe=log.consume, grid_observer=grid)
         xml_mesh = xml.get("kpoints_generation", {}).get("observed_mesh")
         if xml_mesh and grid.mesh and xml_mesh != grid.mesh:
@@ -277,6 +340,8 @@ def _compare_xml_outputs(directory: Path, xml: JsonDict, groups: JsonDict) -> Js
     except (OSError, ValueError, KeyError):
         source, step = {}, {}
         issues.append("outcar_unavailable")
+    # Keep direct observations separate from the stricter whole-directory checks.
+    alignment = _xml_outcar_frame_alignment(xml, source, issues)
     try:
         history = OszicarSteps(live=True)
 
@@ -391,6 +456,9 @@ def _compare_xml_outputs(directory: Path, xml: JsonDict, groups: JsonDict) -> Js
         ionic = ionic_stop_check(
             ediffg, source.get("ionic_stop", {}), {**source, "active_max_force_ev_per_ang": active_force},
         )
+        if active_force is None and "active_force_not_converged" in ionic["blockers"]:
+            ionic["blockers"].remove("active_force_not_converged")
+            ionic["blockers"].append("active_force_unverified")
     markers = source.get("electronic_cycles") or {}
     nelm = settings.get("NELM")
     electronic = {
@@ -404,7 +472,7 @@ def _compare_xml_outputs(directory: Path, xml: JsonDict, groups: JsonDict) -> Js
     if electronic["status"] != "converged" and ionic and "blockers" in ionic:
         ionic["blockers"].append("final_electronic_or_artifact_alignment_unverified")
     return {"status": "attention" if issues else "consistent", "issues": issues, "source_sha256": digests,
-            "method_check": method_check, "outcar_grid": grid.compare(None, None),
+            "frame_alignment": alignment, "method_check": method_check, "outcar_grid": grid.compare(None, None),
             "electronic_cycles": source.get("electronic_cycles"), "ionic_stop": source.get("ionic_stop"),
             "ionic_stop_review": ionic, "final_electronic_review": electronic, "force_groups": force_groups,
             "outcar_last_reported_total_moment_mu_b": None if issues else source.get("last_reported_total_moment_mu_b"),
