@@ -407,6 +407,8 @@ OpenMM 8.6 的 [DCDReporter](https://github.com/openmm/openmm/blob/master/wrappe
 
 示例每 0.125 ps 存帧，原始保存间隔先处理跨胞，隔帧取原点与终点。小盒和短拟合窗只做工程对照。默认 `msd_comparison` 为 nonaffine、total（三维）；需要 lab 或平行/法向时显式指定，平行/法向只相对起点晶胞 a×b。只读分析去掉 project_root、profile_report、execute，直接读取 msd_comparison；写报告时读取 profile_report.conditions 中的同名字段，保留独立 MSD 图表，无浓度输出。可用 saved_profiles 从带哈希的 profile-0.json 切换分量，不可事后改选原子。采样时钟、续段重叠、流式回执及拟合交接沿用下文规则。
 
+**用已有 GROMACS 轨迹取水做量化。** 不重建工作区。给 `md_analysis_interface` 原 XTC/TRR、原时钟、`topology`（如同序 GRO）、已核对的分子划分和 `extract`；可带原 `resume_state`。只有裸轨迹时先索取同序拓扑，不能用元素表替代。依据配套 TPR 或处理后 TOP 复核两颗水各自的全局 ID、约束、质量及元素来源，不凭名称猜。按 `whole_molecules` 的粒子顺序将位置、盒（nm）、步、时间（ps）和来源散列交给 `md_interface`；孤立簇明确指定电荷、自旋和非周期性，避免提前换算为 Å。
+
 **GRO 名称不等于元素。** 比如名为 `NA` 的粒子可能被坐标解析器标为 N，不要据此认定为氮，也不要统一改成 Na。XTC/TRR 的 `detail="rdf"` 或 `"msd"` 可用顶层 `topology_symbols` 声明全体系按拓扑顺序的元素，例 `["Na","N","C","O"]`；先核对来源 TOP/TPR。抽取最近水的 `shell.nearest_water.symbols` 或同次导出的 `profile_report.snapshot_elements` 也用于位点选择及摘要。多份声明须一致，不能覆盖已绑定 OpenMM TOP 的原子序数摘要。查看 `rdf.element_source` 或 `block_msd.element_source`：`caller_declared` 表示用户映射，`verified_openmm` 表示与绑定摘要一致；`parsed_unverified` 只表示解析标签，`unresolved_openmm_elements` 表示无法根据现有标签还原绑定的元素序列。未确认仍可按索引分析几何，但不向量化自动传入推测元素。质心始终按显式 `masses_da` 或已绑定的质量模板计算，不根据元素改质量。
 
 **用拓扑组做位移分析。** `msd_directional.mobile_atoms` 和可选 `drift_atoms` 支持与上文 RDF 相同的精确位点选择，或继续给零基索引。例如 `"msd_directional":{"mobile_atoms":{"residue_name":"HOH","element":"O","expected_count":200}}`。指定漂移参考时，逐滞后减去与示踪组不相交的参考原子平均位移，不是自动扣除全体系质心运动。核对 `block_msd.mobile_site_summary`、`drift_site_summary` 和标签解析后的 `resolved_groups`。`response_detail="compact"` 仅精简标签组的回复索引，完整索引仍保存在报告，重开 `saved_profiles` 可加 `response_detail="full"`。原子选择不能替代分子质心或自动识别溶剂；AIMD 按元素选择会同时纳入其他组分中的同元素原子。原有每块 16384 个原子位置或质心的限制不变。

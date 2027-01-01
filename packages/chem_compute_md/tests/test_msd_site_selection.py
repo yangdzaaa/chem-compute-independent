@@ -102,3 +102,28 @@ def test_router_motion_selector_roundtrip(tmp_path, monkeypatch):
     assert motion["mobile_atom_indices"] == [1, 2]
     assert motion["replicas"][0]["drift_reference_atom_indices"] == [0]
     assert motion["msd_nm2"] == pytest.approx(member["msd_nm2"])
+
+
+def test_missing_xdr_topology_is_actionable_without_requiring_one_for_embedded_data(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools" / "mcp"))
+    from mcp_schemas import validate_mcp_arguments
+    from servers.md_analysis import tools
+
+    schema = next(tool.input_schema for tool in tools() if tool.name == TOOL)
+    args = dict(
+        detail="msd", paths=["production.xtc"], discard_ps=0, stride=1, block_frames=5,
+        msd_block_max_lag_frames=3, msd_directional=dict(mobile_atoms=[0, 3]),
+    )
+    assert validate_mcp_arguments(schema, args) == ["arguments.topology is required"]
+    assert validate_mcp_arguments(schema, args | dict(topology_symbols=["O", "H", "H"] * 2)) == [
+        "arguments.topology is required"
+    ]
+    assert not validate_mcp_arguments(schema, args | dict(topology="input.gro"))
+    assert not validate_mcp_arguments(schema, args | dict(
+        paths=["sample.xyz"], aimd=dict(first_step=0, step_interval=1, frame_interval_fs=1),
+    ))
+    assert not validate_mcp_arguments(schema, args | dict(
+        paths=["sample.dump"], native=dict(
+            engine="lammps_real", order_from_dump=True, dt=1, step_interval=1, first_step=0,
+        ),
+    ))

@@ -417,7 +417,7 @@ def tools() -> list[ToolSpec]:
                     },
                     "residence_lag_frames":{"type":"integer","minimum":1,"maximum":1024,"description":"Density only, uniform XTC/TRR. C and N within outer edges at retained origins. Continuous checks every recorded frame including between retained endpoints. Intermittent allows returns. No MSD. Up to 500000 lag-site pairs and 100 million site and lag operations per read."},
                     "max_lag_frames":{"type":"integer","minimum":1,"description":"Full only; use residence_lag_frames in density for survival without MSD. Retained origins and lags after stride. Within outer edges require all recorded frames for continuous survival or endpoints only for intermittent_all_origins. Lateral MSD uses all selected atoms."},
-                    "topology": {"type": "string", "description": "Required except for AIMD or LAMMPS native.order_from_dump. Replicas must preserve element order and declared LAMMPS atom types."},
+                    "topology": {"type": "string", "minLength": 1, "description": "XTC/TRR needs a matching ordered topology (e.g. GRO); trajectory coordinates and topology_symbols alone do not establish atom identity. Required for trajectory reads except AIMD or LAMMPS native.order_from_dump. Replicas must preserve element order and declared LAMMPS atom types."},
                     "discard_ps": {"type": "number", "description": "Inclusive lower time bound in ps. XTC/TRR compare at the decoded timestamp precision before applying stride."},
                     "stride": {"type": "integer", "minimum": 1},
                     "isolate_failures":{"type":"boolean","description":"Retain valid per-seed results after input errors. Keep earlier retry state separately marked for failed replicas; incomplete ensembles have no aggregate."},
@@ -626,7 +626,11 @@ def tools() -> list[ToolSpec]:
                         )
                     },
                 },
-            ) | {"anyOf": [
+            ) | {
+                # Keep the common missing field visible instead of losing it inside anyOf.
+                "if": {"required": ["paths"], "not": {"anyOf": [{"required": ["aimd"]}, embedded_dump]}},
+                "then": {"required": ["topology"]},
+            } | {"anyOf": [
                 {"required": ["saved_profiles", "project_root"]},
                 {"required":["detail","paths","topology","discard_ps","stride","alignment"],
                  "properties":{"detail":{"const":"alignment"}}},
@@ -636,18 +640,15 @@ def tools() -> list[ToolSpec]:
                  "properties":{"detail":{"const":"hydrogen"},"stride":{"const":1}},
                  "anyOf":[{"required":["topology","native"]},{"required":["aimd"]},embedded_dump]},
                 {"required":["detail","paths","discard_ps","stride","rdf_sites","rdf_edges_nm"],
-                 "properties":{"detail":{"const":"rdf"}},
-                 "anyOf":[{"required":["topology"]},{"required":["aimd"]},embedded_dump]},
+                 "properties":{"detail":{"const":"rdf"}}},
                 {"required":["detail","paths","discard_ps","stride","block_frames","msd_block_max_lag_frames"],
                  "properties":{"detail":{"const":"msd"}},
-                 "anyOf":[{"required":["topology"]},{"required":["aimd"]},embedded_dump],
                  "oneOf":[
                      {"required":["molecule_blocks"]},
                      {"required":["molecules"],"properties":{"molecules":{"minItems":1}}},
                      {"required":["msd_directional"],"properties":{"msd_directional":{"required":["mobile_atoms"]}}},
                  ]},
-                {"required": ["paths","discard_ps","stride","block_frames","surface","carbon","nitrogen","edges_nm"],
-                 "anyOf": [{"required": ["topology"]}, {"required": ["aimd"]}, embedded_dump]},
+                {"required": ["paths","discard_ps","stride","block_frames","surface","carbon","nitrogen","edges_nm"]},
             ]},
             handler=md_analysis_interface,
         ),
