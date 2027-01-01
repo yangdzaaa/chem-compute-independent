@@ -46,7 +46,7 @@ def local_vasp_output_names(output_dir: Path, *, neb: bool, parser: str | None =
 def _parser_version():
     from mcp_identity import runtime_server_version
 
-    versions = [runtime_server_version(), "vasp.output-alignment.v5"]
+    versions = [runtime_server_version(), "vasp.output-alignment.v6"]
     for lib in ("ase", "pymatgen", "pymatgen-core", "numpy"):
         try:
             versions.append(version(lib))
@@ -125,12 +125,42 @@ def _snapshot_observation(summary):
     return {key: value for key, value in summary.items() if key not in transient}
 
 
-def _diagnose_snapshot(delegate, options, identity, project_root, task_id):
+def _xml_frame_observation(delegate, directory, identity):
+    """Keep only source-bound observations; never persist the parser's transient snapshot paths."""
+    parsed = delegate(server="vasp", tool="vasp_parse_vasprun", arguments={
+        "path": str(directory / "vasprun.xml"), "compare_local_outputs": True,
+    })
+    xml = _project_facade_result_payload(parsed)
+    check = xml.get("output_crosscheck") or {}
+    # A truncated XML can be BLOCK and still contain historical closed steps.
+    if (xml.get("source_unchanged") is not True
+            or xml.get("source_sha256") != identity["vasprun.xml"]["sha256"]
+            or "changed_files" in check):
+        return {"frame_alignment": {"status": "unverified", "issues": ["xml_snapshot_unverified"]}}
+    alignment = check.get("frame_alignment")
+    if alignment is None:
+        alignment = {"status": "incomplete", "issues": check.get("issues") or ["xml_final_frame_unverified"]}
+    elif any(check.get("source_sha256", {}).get(name) != identity[name]["sha256"]
+             for name in ("OUTCAR", "vasprun.xml")):
+        return {"frame_alignment": {"status": "unverified", "issues": ["xml_outcar_snapshot_unverified"]}}
+    return {
+        "frame_alignment": alignment, "ordered_species": xml.get("ordered_species"),
+        "source_sha256": xml["source_sha256"],
+        "last_complete_ionic_frame": xml.get("last_complete_ionic_frame"),
+    }
+
+
+def _diagnose_snapshot(delegate, options, identity, project_root, task_id, *, pair=None):
     """Serialize identical reads. Never replay an authorization, job or collection receipt."""
     from chem_compute_ops._file_lock import project_file_lock
 
     def diagnose():
-        return delegate(server="vasp", tool="vasp_diagnose_convergence", arguments=options)
+        diagnosis = delegate(server="vasp", tool="vasp_diagnose_convergence", arguments=options)
+        if pair and not _project_facade_delegated_blocked(diagnosis):
+            result = _project_facade_result_payload(diagnosis)
+            observation = _xml_frame_observation(delegate, Path(options["workdir"]), pair)
+            return {**diagnosis, "result": {**result, "xml_observation": observation}}
+        return diagnosis
 
     root = os.environ.get("CHEM_COMPUTE_EVIDENCE_ROOT")
     if not identity or not root or not Path(root).is_absolute():
@@ -161,11 +191,12 @@ def _diagnose_snapshot(delegate, options, identity, project_root, task_id):
                 and result.get("status", "ok") == "ok" and result.get("outcar_summary")
                 and result["outcar_summary"].get("source_unchanged") is not False
                 and not result["outcar_summary"].get("truncated")
+                and (not pair or result.get("xml_observation", {}).get("source_sha256"))
                 and ("OSZICAR" not in identity or result.get("oszicar_summary"))):
             data = {k: _snapshot_observation(result[k]) if k.endswith("_summary") else result[k] for k in (
                 "status", "outcar_summary", "oszicar_summary", "contcar_summary", "convergence",
                 "failure_class", "trajectory_health", "output_trends", "iteration_limits",
-                "suggested_next_action", "structure_issues",
+                "suggested_next_action", "structure_issues", "xml_observation",
             ) if k in result}
             # Retain classified runtime evidence without caching user stderr text.
             if result.get("stderr_summary"):
@@ -269,6 +300,9 @@ def _project_facade_vasp_parse_local_outputs(arguments: JsonDict, *, project_roo
             )
             kind = optional_string(arguments.get("analysis_kind")) or "output"
             analysis = result.get("analysis_result") or {}
+            if analysis.get("xml_observation"):
+                # Distinguish pre-crosscheck receipts for identical files and options.
+                result["parser_parameters"]["xml_frame_alignment"] = "v1"
             parsed = (
                 kind in {"output", "convergence"}
                 and snapshot.identity.get("OUTCAR", {}).get("bytes", 0) > 0
@@ -602,6 +636,8 @@ def _project_facade_vasp_parse_snapshot(arguments: JsonDict, *, project_root: Pa
                 else {}
             ),
         }, {**(identity or {}), **prepared} if reusable else None, project_root, task_id,
+        pair=identity if (arguments.get("analysis_kind", "output") in {"output", "convergence"}
+                          and {"OUTCAR", "vasprun.xml"}.issubset(identity or {})) else None,
     )
     if _project_facade_delegated_blocked(diagnosis):
         return _project_facade_projection(
@@ -633,6 +669,8 @@ def _project_facade_vasp_parse_snapshot(arguments: JsonDict, *, project_root: Pa
         output_dir=output_dir,
         collected=collection is not None,
     )
+    if result.get("xml_observation") and analysis_result.get("scalar_scope") != "finite_difference_series":
+        _include_xml_frame(analysis_result, scientific_warnings, result["xml_observation"])
     if arguments.get("analysis_kind") == "dos":
         analysis_result["analysis_kind"] = "dos"
         xml = output_dir / "vasprun.xml"
@@ -730,7 +768,51 @@ def _project_facade_vasp_parse_snapshot(arguments: JsonDict, *, project_root: Pa
     projected["scientific_warnings"] = sorted(
         set(projected["scientific_warnings"]).union(scientific_warnings)
     )
+    if analysis_result.get("xml_observation") and analysis_result.get("suggested_next_action"):
+        projected["next_step"] = analysis_result["suggested_next_action"]
     return projected
+
+
+def _include_xml_frame(analysis, warnings, observation):
+    alignment = observation["frame_alignment"]
+    frame = observation.get("last_complete_ionic_frame") or {}
+    summary = analysis["diagnostic_summary"]
+    summary.update(frame_alignment=alignment["status"], xml_last_complete_step=frame.get("step"),
+                   xml_max_force_ev_per_ang=frame.get("max_force_ev_per_ang"))
+    for key in ("outcar_step", "outcar_last_cycle_ediff_reached", "outcar_ionic_accuracy_marker",
+                "max_position_delta_ang"):
+        if key in alignment:
+            summary[key] = alignment[key]
+    analysis["xml_observation"] = observation
+    if alignment["status"] == "matched":
+        analysis["observations"].append("vasp_xml_outcar_frame_matched")
+        if analysis["failure_class"] in {"convergence_unknown", "converged_missing_contcar"}:
+            analysis["suggested_next_action"] = (
+                "在任务详情 xml_observation 查看对齐的结构和原始力。"
+                "继承前另核约束及停止依据。"
+            )
+        return
+    # Keep OUTCAR-only trajectory health, but do not offer a joint terminal frame.
+    summary["outcar_latest_frame_confirmed"] = summary["latest_frame_confirmed"]
+    summary["latest_frame_confirmed"] = False
+    issues = alignment["issues"]
+    warnings[:] = sorted(set(warnings).union(issues, {"vasp_output_alignment_unverified"}))
+    analysis["scientific_warnings"] = warnings
+    if analysis["convergence"].get("status") == "converged":
+        analysis["observations"] = [
+            "vasp_convergence:unknown" if value == "vasp_convergence:converged" else value
+            for value in analysis["observations"]
+        ]
+        analysis["convergence"] = {
+            "status": "unknown", "mode": "output_alignment", "evidence": {"blockers": issues},
+            "before_xml_check": analysis["convergence"],
+        }
+    if analysis["failure_class"] in {"convergence_unknown", "converged", "converged_missing_contcar",
+                                    "converged_invalid_contcar"}:
+        analysis["failure_class"] = "output_alignment_unverified"
+        analysis["suggested_next_action"] = (
+            "分开查看 OUTCAR 与 XML 的步号和原始数据。核对同次输出后再使用共同末态。"
+        )
 
 
 def _diagnostic_summary(diagnosis, outcar, health, files):

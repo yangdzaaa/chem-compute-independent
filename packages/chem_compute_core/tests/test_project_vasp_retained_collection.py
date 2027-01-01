@@ -848,7 +848,7 @@ def test_collect_resumes_xml_with_actual_transfer_receipts(retained_case, monkey
         return result
 
     def delegate(**kw):
-        assert kw["tool"] == "vasp_diagnose_convergence"
+        assert kw["tool"] in {"vasp_diagnose_convergence", "vasp_parse_vasprun"}
         parsed.append(kw["tool"])
         return case.real_delegate(**kw)
 
@@ -875,7 +875,9 @@ def test_collect_resumes_xml_with_actual_transfer_receipts(retained_case, monkey
     assert done["status"] == "ok", done.get("blockers")
     assert sent == [(name, 0) for name in names] + [(xml.name, 0 if changed else 6)]
     assert (case.project / args["local_dir"] / xml.name).read_bytes() == xml.read_bytes()
-    assert len(parsed) == 1 and isinstance(done["analysis_result"]["energy_ev"], float)
+    assert parsed == ["vasp_diagnose_convergence", "vasp_parse_vasprun"]
+    assert isinstance(done["analysis_result"]["energy_ev"], float)
+    assert done["analysis_result"]["diagnostic_summary"]["frame_alignment"] == "incomplete"
     interrupted = partial["vasp_collection"]
     final = done["vasp_collection"]
     verified = sum((remote / name).stat().st_size for name in names[:3])
@@ -896,7 +898,7 @@ def test_collect_resumes_xml_with_actual_transfer_receipts(retained_case, monkey
         "fields": ["operation_results.analyze.vasp_collection.transfers"],
     })
     assert replay["payload"]["task"]["operation_results"]["analyze"]["vasp_collection"]["transfers"] == interrupted["transfers"]
-    assert len(parsed) == 1 and len(sent) == 5
+    assert parsed == ["vasp_diagnose_convergence", "vasp_parse_vasprun"] and len(sent) == 5
 
 
 def test_historical_job_separates_unread_from_missing_outputs(retained_case, tmp_path, monkeypatch):

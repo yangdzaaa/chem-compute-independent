@@ -519,6 +519,8 @@ Inspect current schemas for operation-specific resource and write limits.
 {"project_root":"/path/to/project","engine":"vasp","analysis_kind":"output","local_outputs":{"probe":"/path/to/project/run"},"execute":true}
 ```
 
+同一快照有 OUTCAR 和 vasprun.xml 时，项目输出分析直接核对最后闭合的计算步。单项看 `analysis_result.diagnostic_summary.frame_alignment`，批量看 `metrics.diagnostic_summary.frame_alignment`。用 `chem_compute_project_tasks(view="full")` 打开 `task.operation_results.analyze.analysis_result.xml_observation` 查看元素、晶胞、坐标、原始力和核对依据。`matched` 只表示该步对齐；缺 CONTCAR 或 OSZICAR 不妨碍查看，不代表通过验收。`unverified` 或 `incomplete` 时分开看 OUTCAR 轨迹与 XML 的 `xml_last_complete_step`，不要将两者合成末态。回执反映读取当时的文件，文件改变后重调分析。
+
 多构型复盘使用 `trajectory_checks`，每个键对应 `local_outputs` 中的一个任务，不能和全批统一的分组或距离判据混用。原子序号从 1 开始，须按本任务的 POSCAR 顺序核实。距离区间（Å）由具体模型确定，以下数字仅演示参数格式。仅在晶胞有效时按周期最短距离统计越界、返回和持续帧数。未指定区间时不推断断键。
 
 ```json mcp=chem_compute_project_analyze case=trajectory_review

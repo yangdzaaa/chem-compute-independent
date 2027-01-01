@@ -79,9 +79,7 @@ def test_fortran_exponent_cannot_bypass_the_force_threshold():
         assert "active_force_not_converged" in result["evidence"]["blockers"]
 
 
-def test_pair_only_last_evaluated_frame_is_not_a_restart_or_an_active_force_claim(tmp_path):
-    parse = load_mcp_module("servers.vasp_convergence").vasp_parse_vasprun
-    xml = tmp_path / "vasprun.xml"
+def _frame_pair(tmp_path):
     content = (
         '<modeling><parameters><i name="IBRION">2</i><i name="EDIFFG">-.02</i></parameters>'
         '<atominfo><array name="atoms"><set><rc><c>Si</c><c>1</c></rc></set></array></atominfo>'
@@ -99,6 +97,13 @@ def test_pair_only_last_evaluated_frame_is_not_a_restart_or_an_active_force_clai
         "reached required accuracy\nGeneral timing and accounting informations\n"
     )
     outcar.write_text(log)
+    return content, log
+
+
+def test_pair_only_last_evaluated_frame_is_not_a_restart_or_an_active_force_claim(tmp_path):
+    parse = load_mcp_module("servers.vasp_convergence").vasp_parse_vasprun
+    xml, outcar = tmp_path / "vasprun.xml", tmp_path / "OUTCAR"
+    content, log = _frame_pair(tmp_path)
 
     def read(text):
         xml.write_text(text)
@@ -128,3 +133,44 @@ def test_pair_only_last_evaluated_frame_is_not_a_restart_or_an_active_force_clai
     partial = read(content.replace("</modeling>", "<calculation><scstep>"))
     assert partial["last_complete_ionic_frame"]["step"] == 1
     assert partial["output_crosscheck"]["status"] == "incomplete"
+
+
+def test_project_pair_alignment_survives_cache_but_not_changed_xml(tmp_path):
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    root = tmp_path / "project"
+    run = root / "run"
+    run.mkdir(parents=True)
+    xml = run / "vasprun.xml"
+    content, _ = _frame_pair(run)
+    tool = "chem_compute_project_analyze"
+    req = skill_example("chem-vasp-real-compute-runbook", tool, case="output_alignment")
+    req.update(project_root=str(root), local_outputs={"probe": str(run)}, backend="local", task_family="relax")
+    env = {"CHEM_COMPUTE_PROJECT_ROOT": str(root), "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path / "evidence")}
+    with start_mcp_server("compute", env_overrides=env) as proc:
+        initialize_mcp(proc)
+
+        def read(body, ident):
+            xml.write_text(body)
+            return call_mcp_tool(proc, tool, req, ident)["results"][0]
+
+        good = read(content, 2)
+        repeat = read(content, 3)
+        assert repeat["parse_reused"] and good["analysis_id"] == repeat["analysis_id"]
+        assert repeat["metrics"]["diagnostic_summary"]["frame_alignment"] == "matched"
+        bad = read(content.replace("1.25", "1.35"), 4)
+        assert not bad["parse_reused"] and bad["analysis_id"] != good["analysis_id"]
+        assert "xml_outcar_final_positions_mismatch" in bad["scientific_warnings"]
+        assert bad["next_step"] != good["next_step"]
+        task = call_mcp_tool(proc, "chem_compute_project_tasks", {
+            "project_root": str(root), "task_id": "probe", "view": "full",
+        }, 5)["task"]
+        assert task["parser_parameters"]["xml_frame_alignment"] == "v1"
+        data = task["operation_results"]["analyze"]["analysis_result"]
+        assert data["diagnostic_summary"]["latest_frame_confirmed"] is False
+        assert data["xml_observation"]["frame_alignment"]["status"] == "unverified"
+        assert data["xml_observation"]["last_complete_ionic_frame"]["fractional_positions"] == [[1.35, 0, 0]]
+        assert data["convergence"]["status"] != "converged"
+        partial = read(content.replace("</modeling>", "<calculation><scstep>"), 6)
+        metrics = partial["metrics"]["diagnostic_summary"]
+        assert metrics["frame_alignment"] == "incomplete" and metrics["xml_last_complete_step"] == 1
