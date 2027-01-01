@@ -48,18 +48,30 @@ class FlowTable(Input):
     sha256: str | None = Field(default=None, pattern="^[a-f0-9]{64}$")
 
 
-class FaradaicReview(Input):
+class FaradaicBasis(Input):
+    amount_basis: Literal["net_amounts_mol", "constant_flow", "window_mean_flow"]
+    amount_source: Name = Field(description="Evidence for signed net amounts or representative flows without accumulation.")
+    electron_equivalents: dict[Name, Annotated[int, Field(gt=0)]]
+    electron_source: Name = Field(description="Overall electron counts per product from the declared feed.")
+
+
+class TableCharge(FaradaicBasis):
+    """Repeat potential_v, potential_scale, collection_start_s, collection_end_s, charge_start_s,
+    charge_end_s, absolute_charge_c and charge_source for the selected condition in flow_table.
+    Only for net_amounts_mol add net_amount_mol per product row.
+    """
+
+    charge_from: Literal["flow_table"]
+
+
+class FaradaicReview(FaradaicBasis):
     """Single electrode, direction and boundary. Both windows are [start, end] in s from the same origin."""
 
     collection_window_s: list[float] = Field(min_length=2, max_length=2)
     charge_window_s: list[float] = Field(min_length=2, max_length=2)
     absolute_charge_c: float = Field(ge=0, description="Magnitude of integrated charge in coulombs, not current.")
     charge_source: Name
-    amount_basis: Literal["net_amounts_mol", "constant_flow", "window_mean_flow"]
     net_amounts_mol: dict[Name, float] | None = None
-    amount_source: Name = Field(description="Evidence for signed net amounts or representative flows without accumulation.")
-    electron_equivalents: dict[Name, Annotated[int, Field(gt=0)]]
-    electron_source: Name = Field(description="Overall electron counts per product from the declared feed.")
     condition_id: Name | None = Field(default=None, description="Repeat the selected condition for a flow_table.")
 
     @field_validator("net_amounts_mol", mode="before")
@@ -79,7 +91,7 @@ class FlowReview(Input):
     products: list[Name] = Field(min_length=1, description="Listed products for normalization")
     species: dict[Name, Flow | FractionFlow] | None = Field(default=None, min_length=2)
     outlet_reconstruction: OutletReconstruction | None = None
-    faradaic: FaradaicReview | None = None
+    faradaic: FaradaicReview | TableCharge | None = None
     flow_table: FlowTable | None = Field(default=None, description="Instead of species; pin SHA256 across conditions.")
 
 
@@ -96,6 +108,14 @@ def _from_table(request, read):
         required = (required - {"outlet"}) | {"outlet_mole_fraction", "internal_standard"}
     elif "internal_standard" in headers:
         required.add("internal_standard")
+    cfg = request.faradaic
+    from_sheet = isinstance(cfg, TableCharge)
+    readings, amounts = set(), {}
+    if from_sheet:
+        required.update({"potential_v", "potential_scale", "collection_start_s", "collection_end_s",
+                         "charge_start_s", "charge_end_s", "absolute_charge_c", "charge_source"})
+        if cfg.amount_basis == "net_amounts_mol":
+            required.add("net_amount_mol")
     if len(set(headers)) != len(headers) or set(headers) != required:
         raise ValueError("expected_flow_table_headers")
     flows, records, conditions = {}, [], set()
@@ -118,6 +138,13 @@ def _from_table(request, read):
                                        outlet_mole_fraction=float(row["outlet_mole_fraction"]))
         else:
             flows[name] = Flow(formula=row["formula"], inlet=float(row["inlet"]), outlet=float(row["outlet"]))
+        if from_sheet:
+            readings.add((float(row["potential_v"]), row["potential_scale"].strip(),
+                          float(row["collection_start_s"]), float(row["collection_end_s"]),
+                          float(row["charge_start_s"]), float(row["charge_end_s"]),
+                          float(row["absolute_charge_c"]), row["charge_source"].strip()))
+            if "net_amount_mol" in row and name in request.products:
+                amounts[name] = float(row["net_amount_mol"])
         records.append(i)
     if len(conditions) != 1:
         raise ValueError("missing_flow_condition_or_mixed_temperature_or_standard")
@@ -133,8 +160,20 @@ def _from_table(request, read):
             check = "missing_standard_flow_or_zero_inlet"
         else:
             check = "equal_reported_flows" if tracer.inlet == tracer.outlet else "standard_flow_mismatch_check_basis"
-    return flows, dict(path=table.path, sha256=sheet["hash"], condition_id=table.condition_id, records=records,
-                       temperature_k=temperature, internal_standard=standard or None, standard_check=check)
+    source = dict(path=table.path, sha256=sheet["hash"], condition_id=table.condition_id, records=records,
+                  temperature_k=temperature, internal_standard=standard or None, standard_check=check)
+    if from_sheet:
+        # Charge is one integral per condition, not a separate charge for every product.
+        if len(readings) != 1:
+            raise ValueError("mixed_potential_window_or_charge_in_flow_condition")
+        potential, scale, start, end, q_start, q_end, charge, ref = readings.pop()
+        if not math.isfinite(potential) or not scale:
+            raise ValueError("flow_condition_potential_and_scale_required")
+        source.update(potential_v=potential, potential_scale=scale, charge_from="flow_table")
+        cfg = FaradaicReview(**cfg.model_dump(exclude={"charge_from"}), condition_id=table.condition_id,
+                             collection_window_s=[start, end], charge_window_s=[q_start, q_end],
+                             absolute_charge_c=charge, charge_source=ref, net_amounts_mol=amounts or None)
+    return flows, source, cfg
 
 
 def _recover_outlet(request, flows):
@@ -168,8 +207,7 @@ def _recover_outlet(request, flows):
                            basis="inlet_standard_over_outlet_fraction_not_independent_standard_check")
 
 
-def _faradaic(request, rows, table):
-    cfg = request.faradaic
+def _faradaic(request, rows, table, cfg):
     source = cfg.model_dump(exclude_none=True)
 
     def unavailable(reason):
@@ -238,11 +276,14 @@ def review_flows(data, *, read=None):
         raise ValueError("choose_species_or_flow_table")
     extra = {}
     flows = request.species
+    cfg = request.faradaic
+    if isinstance(cfg, TableCharge) and not request.flow_table:
+        raise ValueError("charge_from_flow_table_requires_flow_table")
     if request.flow_table:
         if read is None:
             raise ValueError("project_flow_table_reader_required")
         try:
-            flows, extra["flow_table"] = _from_table(request, read)
+            flows, extra["flow_table"], cfg = _from_table(request, read)
         except csv.Error as exc:
             raise ValueError("invalid_flow_table_csv") from exc
     ref, products = request.reactant, request.products
@@ -266,8 +307,8 @@ def review_flows(data, *, read=None):
     if not rows[ref]["carbon_atoms"]:
         raise ValueError("carbon_reference_reactant_required")
 
-    if request.faradaic:
-        extra["faradaic"] = _faradaic(request, rows, extra.get("flow_table"))
+    if cfg:
+        extra["faradaic"] = _faradaic(request, rows, extra.get("flow_table"), cfg)
 
     # Single-pass disappearance is independent of the listed products and carbon closure.
     inlet = rows[ref]["inlet"]

@@ -2625,7 +2625,7 @@ Keep the parent prediction when handing off `temperature_comparison`: its `prove
  "electron_equivalents":{"CH4":8,"C2H4":12},"electron_source":"overall CO2 reduction half-reactions"}}
 ```
 
-`constant_flow` 或 `window_mean_flow` 用出口减入口的恒定或时段平均流率乘时长，并按原单位换算 mol；不可代入单个瞬时值。内标重建仅用恒定流率。CSV 还须在 `faradaic` 内重复同一 `condition_id`。若已有独立净量，把 `amount_basis` 改为 `net_amounts_mol` 并给 `net_amounts_mol:{"CH4":0.012,"C2H4":0.01}`，不再积分。无同窗依据时省略 `faradaic`，不要虚构流量或做机理判定。
+`constant_flow` 或 `window_mean_flow` 用出口减入口的恒定或时段平均流率乘时长，并按原单位换算 mol；不可代入单个瞬时值。内标重建仅用恒定流率。手填电荷配合 CSV 时，还须在 `faradaic` 内重复同一 `condition_id`。若已有独立净量，把 `amount_basis` 改为 `net_amounts_mol` 并给 `net_amounts_mol:{"CH4":0.012,"C2H4":0.01}`，不再积分。无同窗依据时省略 `faradaic`，不要虚构流量或做机理判定。
 
 读 `faradaic.efficiency_fractions`（小数）：各项为 zFΔn/|Q|，按实际进料计总电子数，不按末步计。本例合计 60%，不是将已列产物电子当量归一成 100%。`charge_minus_signed_products_c` 是有符号差额；漏测、超额和净消耗查 `warnings`、`signed_fractions`，不截断、不把缺口分给某产物。负净量不报正 FE；不匹配或零电荷时保留原流量核算。
 
@@ -2640,6 +2640,16 @@ Keep the parent prediction when handing off `temperature_comparison`: its `prove
 ```
 
 `outlet_reconstruction.outlet_total` = 内标入口流量 / 内标出口摩尔分数，按所声明的全干气或全湿气口径。允许只列部分物种，但分数必须相对全流（0–1），不可按检测到的子集重新归一化。内标进出相等是计算前提，不是独立验证。质量分数、峰面积、基准不一致、内标守恒不明均不能直接使用；先补齐校准和基准证据。
+
+**多电位流量表已带同次电荷。** 在上述流量 CSV 增加 `potential_v,potential_scale,collection_start_s,collection_end_s,charge_start_s,charge_end_s,absolute_charge_c,charge_source`。同一 `condition_id` 各行重复同一电位、参比、窗口、绝对电量及来源，只计一次电荷。用下列片段替代手填的 `faradaic`，按 ID 逐次读取同一 SHA256，不按行号或电位排序配对。独立净量模式另增 `net_amount_mol` 列（所列产物逐行填写有符号 mol），把 `amount_basis` 换为 `net_amounts_mol`；此时流量指标仍只使用进出口列。
+
+```json
+{"faradaic":{"charge_from":"flow_table","amount_basis":"window_mean_flow",
+ "amount_source":"synthetic interval mean","electron_equivalents":{"CH4":8,"C2H4":12},
+ "electron_source":"overall CO2 reduction half-reactions"}}
+```
+
+回看 `flow_table` 的电位、标度和记录号，以及 `faradaic.source` 中的电荷与时窗。少列一种产物不改变其他产物的 FE；不同电荷下按 FE 与按产物内份额比较可能顺序相反。不要把未报产物填零。
 
 `listed_carbon_per_inlet_reference.values` 按物种保留带符号比值；负数为净消耗，不作正收率。`carbon_cofeeds` 列出可能的其他碳源。若按入口反应物碳定义碳收率，用所求产物的净增碳流量除以入口反应物碳流量；两项均有定义时也等于转化率乘 `listed_carbon_per_consumed_reference.values` 对应项，本例 CH₄ 为 12%。不要乘以所列产物内份额。
 

@@ -1161,6 +1161,39 @@ def test_flow_review_same_window_charge_is_not_listed_electron_share(run):
     assert "net_consumption_not_product_efficiency" in negative["warnings"]
 
 
+def test_flow_review_charge_and_amounts_from_same_potential_record(run):
+    data = example("flow-review")
+    del data["species"]
+    path = run.project_root / "charge.csv"
+    data.update(boundary="bed", flow_table=dict(path=path.name, condition_id="a"),
+                faradaic=dict(charge_from="flow_table", amount_basis="net_amounts_mol",
+                              amount_source="synthetic assay", electron_source="overall CO2 reduction",
+                              electron_equivalents={"CH4": 8, "C2H4": 12}))
+    rows = ["condition_id,temperature_k,boundary,species,formula,inlet,outlet,unit,potential_v,potential_scale,"
+            "collection_start_s,collection_end_s,charge_start_s,charge_end_s,absolute_charge_c,charge_source,net_amount_mol"]
+    for key, voltage, charge in (("b", -.4, 30), ("a", -.2, 20)):
+        for name, amount in (("CO2", ""), ("CH4", "1e-5"), ("C2H4", "5e-6")):
+            rows.append(f"{key},300,bed,{name},{name},2,2,mmol/min,{voltage},SHE,5,65,5,65,{charge},q-{key},{amount}")
+    path.write_text("\n".join(rows))
+    first = run(data)
+    fe = first["faradaic"]
+    assert first["flow_table"]["records"] == [4, 5, 6] and first["flow_table"]["potential_v"] == -.2
+    assert fe["source"]["charge_source"] == "q-a" and fe["source"]["charge_window_s"] == [5, 65]
+    methane = fe["efficiency_fractions"]["CH4"]
+    assert methane == pytest.approx(8e-5 * physical_constants["Faraday constant"][0] / 20)
+    data["flow_table"]["sha256"] = first["flow_table"]["sha256"]
+    data["products"] = ["CH4"]
+    del data["faradaic"]["electron_equivalents"]["C2H4"]
+    assert run(data)["faradaic"]["efficiency_fractions"]["CH4"] == methane
+    data["flow_table"]["condition_id"] = "b"
+    assert run(data)["faradaic"]["efficiency_fractions"]["CH4"] == pytest.approx(methane * 2 / 3)
+    del data["flow_table"]["sha256"]
+    path.write_text("\n".join(rows).replace("q-b", "q-a", 1))
+    run(data, "mixed_potential_window_or_charge")
+    path.write_text("\n".join(rows).replace("5,65,5,65", "5,65,6,66"))
+    assert run(data)["faradaic"]["status"] == "unavailable"
+
+
 def test_flow_review_project_table_conditions_and_internal_standard(run):
     data = example("flow-review")
     del data["species"]
