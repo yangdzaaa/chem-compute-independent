@@ -726,7 +726,7 @@ def _water_order_review(goal: str) -> bool:
     # Gas thermal data plus aqueous single points warrant an inventory, not populations.
     population_check = (
         re.search(r"单点|\bsingle[- ]points?\b", goal)
-        and re.search(r"构象(?:的)?(?:比例|占比|丰度|布居)|\bconformer populations?\b", goal)
+        and re.search(r"构象(?:在(?:水|溶液|水溶液)中)?(?:的)?(?:比例|占比|丰度|布居)|\bconformer populations?\b", goal)
     )
     return bool(
         re.search(r"构象|\bconformers?\b", goal)

@@ -365,8 +365,10 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                 }
             return _gas_workload_handoff(scope, requested)
         allowed.add("source_path")
-    compare_media = reuse and "source_path" in scope and len(sources) == 4 and _water_order_review(question)
-    solvent_inventory = reuse and "source_path" in scope and (len(sources) <= 2 or compare_media)
+    media_review = reuse and _water_order_review(question)
+    compare_media = media_review and "source_path" in scope and len(sources) == 4
+    solvent_inventory = reuse and "source_path" in scope and (
+        len(sources) <= 2 or compare_media or (media_review and len(sources) == 3))
     allowed_engines = ("gaussian", "orca", "pyscf") if log_pair or solvent_inventory else ("gaussian", "orca")
     if (set(scope) - allowed
             or (conflicts and (not batch or "engine" in scope))
@@ -425,12 +427,17 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                         if re.search(rb"(?m)^method = ddCOSMORHF\r?$", header):
                             solvent_logs.append(label)
                         stream.seek(0)
-                        if population:
+                        if population or (media_review and len(sources) <= 3):
                             raw = stream.read(16 * 1024 * 1024 + 1)
-                            if len(raw) > 16 * 1024 * 1024:
+                            if len(raw) <= 16 * 1024 * 1024:
+                                digest = hashlib.sha256(raw).hexdigest()
+                                conditions[label] = _pyscf_reported_conditions(raw)
+                            elif population:
                                 return None
-                            digest = hashlib.sha256(raw).hexdigest()
-                            conditions[label] = _pyscf_reported_conditions(raw)
+                            else:
+                                stream.seek(0)
+                                digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                                conditions[label] = {"reason": "condition_preview_size_limit"}
                         else:
                             digest = hashlib.file_digest(stream, "sha256").hexdigest()
                         routes[label] = dict(engine="pyscf", path=path, expected_sha256=digest)
@@ -597,7 +604,22 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
             if not all(r["engine"] == "pyscf" for r in routes.values()):
                 return None
             if solvent_logs and not population:
-                if not solvent_inventory or len(solvent_logs) != (2 if compare_media else len(routes)):
+                partial = media_review and len(solvent_logs) < len(routes) < 4
+                if partial:
+                    # Keep every source visible, but do not treat an unmatched gas
+                    # calculation as the second solvent point or as a correction.
+                    guidance = (
+                        "ddCOSMO 标记仅供定位,先确认介质与介电常数。一份溶剂单点不足以排序两个构象。"
+                        "仅核对同一模型的两个溶剂单点才可比较固定几何电子能;其余记录单列。"
+                        "不能直接拼接气相热校正算溶液比例。即使明确允许近似订正,也需逐构象匹配几何和"
+                        "能量基准,注明假设,不可当作已验证的溶液布居。" + guidance
+                    )
+                    if not solvent_inventory:
+                        return dict(independent_sources=routes, reported_conditions=conditions,
+                                    comparison_performed=False, population_inferred=False,
+                                    next_action="先取两构象原始几何 source_path 和运行回执,不按文件名配对。" + guidance)
+                elif (not solvent_inventory or len(solvent_logs) > 2
+                      or len(solvent_logs) != (2 if compare_media else len(routes))):
                     return None
                 try:
                     with files.open_binary(scope["source_path"]) as stream:
@@ -607,11 +629,13 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                 return {
                     "server": "visualization", "tool": "visualization_molecular_analysis",
                     "independent_sources": routes, "comparison_performed": False,
+                    **({"reported_conditions": conditions, "population_inferred": False} if partial else {}),
                     "geometry_template": {"operation": "conformer_inputs", "engine": "pyscf",
                         "source_path": scope["source_path"], "parameters": {
                             "expected_sha256": digest, "review_only": True,
                             "single_point_review": {"unassigned_outputs": [
-                                dict(path=r["path"], expected_sha256=r["expected_sha256"]) for r in routes.values()
+                                dict(path=r["path"], expected_sha256=r["expected_sha256"]) for label, r in routes.items()
+                                if not partial or label in solvent_logs
                             ]},
                         }},
                     "next_action": (

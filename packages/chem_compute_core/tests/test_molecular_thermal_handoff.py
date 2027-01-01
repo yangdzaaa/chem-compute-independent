@@ -10949,6 +10949,49 @@ def test_research_formic_gas_and_ddcosmo_gaps_share_frames_and_sign(analysis):
                 if " AA " in line and " Bohr " in line:
                     print(*line.split()[2:6], file=stream)
     logs = dict(a="cis-ddcosmo.log", b="trans.log", c="cis.log", d="trans-ddcosmo.log")
+    question = "我有一份水中单点和一份气相频率,能否直接比较不同构象在溶液中的比例?"
+    pair = dict(a=logs["a"], b=logs["b"])
+
+    def mixed(sources, **extra):
+        plan = call(tool="chem_compute_research_orchestrate", research_question=question, execute=True,
+                    available_resources=dict(local_outputs=sources, **extra))
+        assert not plan["side_effects_executed"] and not plan["plan"]["steps"]
+        route = plan["analysis_handoff"]
+        assert not route["comparison_performed"] and not route["population_inferred"]
+        assert route["reported_conditions"]["a"]["method"] == "ddCOSMORHF"
+        assert route["reported_conditions"]["b"]["temperature_k"] == 298.15
+        assert "gas_template" not in route
+        return route
+
+    assert "geometry_template" not in mixed(pair)
+    for sources in (pair, dict(pair, d=logs["d"])):
+        request = mixed(sources, source_path=xyz.name)["geometry_template"]
+        settings = request["parameters"]
+        settings.update(smiles="C(O)=O", charge=0, multiplicity=1, rmsd_angstrom=.1, symmetry_aware=True)
+        pinned = settings["single_point_review"]["unassigned_outputs"]
+        assert {p["path"] for p in pinned} == set(sources.values()) - {"trans.log"}
+        policy = call(**request)["single_point_review"]["review_template"]
+        assert "gas_sources" not in policy
+        for receipt in policy["sources"].values():
+            receipt["exit_code"] = 0
+        settings["single_point_review"] = policy
+        report = call(**request)["single_point_review"]
+        assert report["quantity"] == "fixed_geometry_electronic_energy_only"
+        assert not report["population_inferred"] and not report["thermal_corrections_applied"]
+        if len(sources) == 2:
+            assert report["status"] == "awaiting_outputs" and "second_minus_first_kj_mol" not in report
+            assert ["run_template" in item for item in report["observations"]] == [True, False]
+        else:
+            assert report["second_minus_first_kj_mol"] == pytest.approx(9.811042)
+            assert "gas_comparison" not in report
+    # Deliberately damage one basis tag. Neither the remaining gas record nor
+    # the common atom order can rescue the solvent comparison.
+    different = root / "wrong-basis.log"
+    different.write_text((root / logs["d"]).read_text().replace("basis = 6-31g*", "basis = sto-3g"))
+    bad = mixed(dict(pair, d=different.name), source_path=xyz.name)["geometry_template"]
+    bad["parameters"].update(smiles="C(O)=O", charge=0, multiplicity=1, rmsd_angstrom=.1, symmetry_aware=True)
+    refused = call(**bad)["single_point_review"]
+    assert refused["status"] == "unresolved" and "review_template" not in refused
     for question in ("气相还是水里哪个构象更稳定?", "气相频率和水中单点能能否用于构象布居?",
                      "只有气相优化和频率,水相有几个单点,能不能直接算水中构象比例?"):
         plan = call(tool="chem_compute_research_orchestrate", research_question=question,

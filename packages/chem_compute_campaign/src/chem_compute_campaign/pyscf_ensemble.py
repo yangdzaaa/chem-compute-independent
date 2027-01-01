@@ -387,7 +387,8 @@ def solvent_pair(preview, policy, read):
                 result["gas_point"] = point
         observations.append(result)
     report = dict(status="awaiting_outputs", electronic_model=model, observations=observations,
-                  quantity="fixed_geometry_electronic_energy_only", scientifically_qualified=False)
+                  quantity="fixed_geometry_electronic_energy_only", scientifically_qualified=False,
+                  population_inferred=False, thermal_corrections_applied=False)
     if len(receipts) == 2:
         a, b = observations
         if a["version"] != b["version"] or a["sha256"] == b["sha256"]:
