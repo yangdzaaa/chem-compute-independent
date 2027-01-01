@@ -225,13 +225,23 @@ def _checks(base, checks, *, replay=False):
         # exiting early must report its own status, not a pipefail from printf.
         yield f"gmx energy -f {base}.edr -xvg none -o {output} <<< $'{term}\\n0'"
         yield (
-            f"tail -n {count} {output} | awk -v n={count} -v lo={low} -v hi={high} -v tol={drift} "
+            f"assessment=$(tail -n {count} {output} | awk -v n={count} -v lo={low} -v hi={high} -v tol={drift} "
+            f"-v metric={base}_{term} "
             r"""'function number(v) {return v ~ /^[-+]?[0-9]+([.][0-9]*)?([Ee][-+]?[0-9]+)?$/}
             NF!=2 || !number($1) || !number($2) || (NR>1 && $1+0<=previous) {bad=1}
             {previous=$1+0; if (NR<=n/2) a+=$2; else b+=$2}
-            END {m=(a+b)/n; d=2*(a-b)/n; print "mean",m,"half drift",-d;
-            exit (bad || NR!=n || m<lo || m>hi || d>tol || d< -tol)}' """
-            + f"|| {{ echo {base}_{term}_UNSTABLE >&2; exit 70; }}"
+            END {
+                if (bad) {print metric "_INVALID_SAMPLES"; exit 1}
+                if (NR!=n) {
+                    print metric "_INSUFFICIENT_SAMPLES",NR,"of",n
+                    exit 1
+                }
+                m=(a+b)/n; d=2*(b-a)/n; print "mean",m,"half drift",d;
+                if (m<lo || m>hi || d>tol || d< -tol) {
+                    print metric "_UNSTABLE"; exit 1
+                }
+            }') || { echo "$assessment" >&2; exit 70; }
+            echo "$assessment" """
         )
     if replay and checks:
         yield ")"

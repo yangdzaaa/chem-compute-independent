@@ -83,9 +83,28 @@ def test_equilibration_recheck_cannot_count_duplicate_or_invalid_times(stages, t
         "pipeline"
     ]["replicas"][0]["bash"]
     result = _run(stages, script, time, expect=70)
-    assert "npt_Density_UNSTABLE" in result.stderr
+    assert "npt_Density_INVALID_SAMPLES" in result.stderr
+    assert "mean" not in result.stdout and "half drift" not in result.stdout
     assert "| gmx energy" not in script
     _run(stages, script)
+    assert not list(stages.glob(".md-check.*"))
+
+
+def test_short_equilibration_tail_has_no_fabricated_mean(stages):
+    def check(low, count):
+        options = {"npt": {"Density": [low, 1100, 5, count]}}
+        script = plan(resume={"7": "after_npt"}, equilibration=options)["pipeline"]["replicas"][0][
+            "bash"
+        ]
+        return _run(stages, script, expect=70)
+
+    short = check(900, 8)
+    assert "npt_Density_INSUFFICIENT_SAMPLES 4 of 8" in short.stderr
+    assert "mean" not in short.stdout and "half drift" not in short.stdout
+    assert "UNSTABLE" not in short.stderr
+    measured = check(1001, 4)
+    assert "npt_Density_UNSTABLE" in measured.stderr
+    assert "mean 1000 half drift 0" in measured.stderr
     assert not list(stages.glob(".md-check.*"))
 
 
