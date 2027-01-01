@@ -11,6 +11,20 @@
 `tables` 返回已有的原子属性、偶极、NMR/耦合张量、激发态、收敛与热化学。
 缺失字段保持缺失，模式不从 Hessian 重算，HESS 不证明作业收敛。
 
+同位素替换前后的两份 Gaussian 频率日志分别用 `import` 保存为分析文档（`output_path`）。
+例如左侧双原子的 0、1 号原子在右侧次序颠倒，可用以下参数复核该键，不用复制位移数组：
+
+```json
+{"operation":"ir","path":"left.json","parameters":{"fwhm":20,
+ "stretch_comparison":{"path":"right.json","bond":[0,1],"atom_map":[1,0]}}}
+```
+
+`bond` 是左侧零基下标；`atom_map` 按左侧顺序列出右侧的全部对应下标。
+`stretch_review` 在几何一致、频率段明确打印各原子质量、完整振动方向支持
+孤立伸缩时才给出候选，位移为右减左的未缩放波数差。资料不足时分别看主谱和
+`right_spectrum`；旧文档缺质量表可从原日志重新导入，无须重算。核对模型和两谱
+的原始强度，零强度模式不代表有可见红外峰。
+
 在 `visualization_molecular_analysis` 选择 `operation="tables"`，传入导入所得的
 `document`。返回的 `electronic_energies_ev` 保留 SCF、MP 和 CC 各自的序列，扫描
 数组在 `scan`。下列选项放在 `parameters` 内。

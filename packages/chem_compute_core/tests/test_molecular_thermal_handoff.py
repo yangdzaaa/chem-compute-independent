@@ -10077,3 +10077,38 @@ def test_proton_transfer_cannot_hide_inside_composite_rmsd(analysis):
     assert review()["status"] == "complete"
     (root / "b.log").write_text(sample(moved=True, rotated=True, kind="Freq"))
     reject("frequency_candidate_connectivity_changed")
+
+
+def test_gaussian_archived_stretch_uses_printed_isotope_masses_and_raw_modes(analysis):
+    """Real archived H2 vs a synthetic isotope substitution, not a second calculation."""
+    from pathlib import Path
+
+    root, call = analysis
+    h2 = (Path(__file__).parent / "fixtures/reference_state_calibration/h2_thermo_41472.log").read_text()
+    # Keep AtmWgt unchanged: the mass override is in the frequency section.
+    mass = "Atom     2 has atomic number  1 and mass   1.00783"
+    hd = h2.replace(mass, mass.replace("1.00783", "2.01410")).replace(
+        "5481.1263", "4750.0000").replace("0.00   0.00   0.71\n", "0.00   0.00   0.89\n").replace(
+        "0.00   0.00  -0.71\n", "0.00   0.00  -0.45\n")
+    missing = hd.replace(mass.replace("1.00783", "2.01410"), "")
+    for name, content in (("h2", h2), ("hd", hd), ("incomplete", missing)):
+        (root / f"{name}.log").write_text(content)
+        call(operation="import", engine="gaussian", source_path=f"{name}.log", output_path=f"{name}.json")
+
+    def compare(name, **options):
+        return call(operation="ir", path="h2.json", parameters=dict(
+            fwhm=20, samples=31, scale_factor=.97,
+            stretch_comparison=dict(path=f"{name}.json", bond=[0, 1], **options)))
+
+    result = compare("hd", atom_map=[0, 1])
+    review = result["stretch_review"]
+    assert review["status"] == "candidate", review
+    assert review["delta_frequency_cm1"] == pytest.approx(4750 - 5481.1263)
+    assert review["mass_changes"] == [dict(left_index=1, right_index=1, element="H",
+                                           left_u=1.00783, right_u=2.0141)]
+    assert result["sticks"][0]["weight"] == result["right_spectrum"]["sticks"][0]["weight"] == 0
+    assert review["analysis_ids"] == [result["analysis_id"], result["right_spectrum"]["analysis_id"]]
+    for row in (compare("incomplete", atom_map=[0, 1]), compare("hd")):
+        assert row["stretch_review"]["status"] == "unassigned"
+        assert row["points"] and row["right_spectrum"]["points"]
+        assert "delta_frequency_cm1" not in row["stretch_review"]

@@ -28,7 +28,7 @@ from chem_compute_gaussian.toolkit import (
 if TYPE_CHECKING:
     from chem_compute_core.molecular_log_evidence import LogObservations
 
-VERSION = "gaussian.scientific-reader.v55"
+VERSION = "gaussian.scientific-reader.v56"
 
 _NORMAL_END = re.compile(r"(?im)^[ \t]*Normal termination of Gaussian\b[^\r\n]*")
 _LOG_LINE = re.compile(r"[^\r\n]*(?:\r\n|\n|\r)|[^\r\n]+\Z")
@@ -621,6 +621,16 @@ def read_scientific(
         if issue := _mode_displacement_issue(segment, values):
             values["mode_displacement_issue"] = issue
             values.pop("vibdisps", None)
+        elif values.get("vibdisps") and values.get("atomnos"):
+            # cclib atommasses may reflect AtmWgt from before Freq=ReadIsotopes.
+            # Only a single mode section with its own explicit mass table is bound.
+            from .irc import _printed_masses
+
+            sections = re.split(r"(?im)^[ \t]*Harmonic frequencies\b", segment)
+            if len(sections) == 2 and re.search(r"(?im)^[ \t]*Atom\s+\d+\s+has atomic number\b", sections[1]):
+                masses = _printed_masses(sections[1], values["atomnos"])
+                if masses and min(masses) > 0:
+                    values["vibration_masses_u"] = masses
         values["printed_electronic"] = parsed["printed_electronic"]
         thermal = _summary_thermochemistry(parsed)
         if thermal["status"] != "unavailable":

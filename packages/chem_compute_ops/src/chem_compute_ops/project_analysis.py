@@ -964,7 +964,22 @@ class ProjectAnalysisService:
             result = MolecularScene(scene_id=document["analysis_id"] + ".mode." + str(parameters["mode_index"]),
                 atomnos=animation["atomnos"], frames=animation["frames"], source={**animation, "frames": None}).model_dump(mode="json")
         elif operation in {"uv_vis", "raman","ir"}:
+            parameters = dict(parameters)
+            comparison = parameters.pop("stretch_comparison", None) if operation == "ir" else None
             result = molecular.spectrum(document, kind=operation, **parameters)
+            if comparison is not None:
+                from chem_compute_core.molecular_stretch import archived_stretch_review
+
+                if not isinstance(comparison, dict) or not isinstance(comparison.get("path"), str):
+                    raise ValueError("saved_right_mode_document_required")
+                other = self._load(comparison["path"])
+                for doc in (document, other):
+                    if (doc.get("schema_version") != molecular.VERSION or
+                            doc.get("analysis_id") != "analysis." + molecular.identity(
+                                {k: v for k, v in doc.items() if k != "analysis_id"})):
+                        raise ValueError("invalid_stretch_analysis_document")
+                result["right_spectrum"] = molecular.spectrum(other, kind="ir", **parameters)
+                result["stretch_review"] = archived_stretch_review(document, other, comparison)
             if request.get("plot_path") and result["status"] == "available":
                 from chem_compute_ops.molecular_plots import spectrum_plot
 
