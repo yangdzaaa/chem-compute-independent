@@ -253,7 +253,13 @@ def _mass_record(raw: bytes, atoms: Atoms) -> dict[str, Any] | None:
 def candidates(
     raw: bytes, parameters: dict[str, Any], *, single_frame: bool = False, sd: bool = False,
 ) -> Iterator[dict[str, Any]]:
-    from rdkit import Chem
+    try:
+        from rdkit import Chem
+    except ModuleNotFoundError as exc:
+        if exc.name != "rdkit":
+            raise
+        # Retain per-conformer provenance, but never skip the graph check.
+        raise ValueError("rdkit_required_for_conformer_geometry") from exc
 
     from .project_structure_io import (
         particle_columns,

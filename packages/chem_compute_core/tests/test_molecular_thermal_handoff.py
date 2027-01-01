@@ -72,7 +72,7 @@ def analysis(tmp_path_factory):
         schemas = {TOOL: catalog["tools"][0]["inputSchema"]}
 
         def call(*, tool=TOOL, **kw):
-            if tool in {"chem_compute_project_analyze", "chem_compute_project_tasks"}:
+            if tool in {"chem_compute_project_analyze", "chem_compute_project_tasks", "chem_compute_research_orchestrate"}:
                 from _mcp_test_helpers import mcp_request
 
                 response = mcp_request(process, dict(jsonrpc="2.0", id=next(ids), method="tools/list", params={}))
@@ -8592,3 +8592,110 @@ def test_cross_engine_oh_candidate_respects_spin_multiplicity_alias(analysis, so
     params["spin_multiplicity"] = 2
     (again,) = call(**plan)["candidates"]
     assert again["artifact"]["sha256"] == job["artifact"]["sha256"]
+
+
+def test_gas_conformer_research_task_pins_reject_changed_temperature(analysis):
+    """Read two synthetic Opt/Freq files, compare pinned revisions, then invalidate one."""
+    from importlib.util import find_spec
+
+    root, call = analysis
+    tasks = ["peroxide-a", "peroxide-b"]
+    steps = []
+    for name, hydrogen, gibbs in zip(
+        tasks, ["1.76 -0.90 0.00", "1.76 0.30 0.85"], [-151.0, -151.001], strict=True
+    ):
+        path = root / f"{name}.log"
+        path.write_text(
+            "#p HF/def2-SVP Opt Freq\nCharge = 0 Multiplicity = 1\n"
+            " Standard orientation:\n -----\n Center Atomic Atomic Coordinates (Angstroms)\n"
+            " Number Number Type X Y Z\n -----\n"
+            " 1 8 0 0.00 0.00 0.00\n 2 8 0 1.46 0.00 0.00\n"
+            f" 3 1 0 -0.30 0.90 0.00\n 4 1 0 {hydrogen}\n -----\n"
+            " SCF Done: E(RHF) = -151.1\nOptimization completed.\nStationary point found.\n"
+            " Frequencies -- 300.00 850.00 1250.00\n Frequencies -- 1380.00 3600.00 3660.00\n"
+            "Temperature 320.00 Kelvin. Pressure 1.00 Atm.\n"
+            f"Sum of electronic and thermal Free Energies= {gibbs}\n Normal termination of Gaussian 16\n"
+        )
+        steps.append(dict(
+            step_id=name, stage_kind="analyze", tool_name="chem_compute_project_analyze",
+            arguments=dict(task_id=name, engine="gaussian", backend="local", execute=True,
+                           log_path=path.name, analyze_arguments={"checks": ["thermochemistry"]}),
+        ))
+
+    def observe():
+        reply = call(tool="chem_compute_research_orchestrate",
+                     research_question="从已有日志比较同一分子两种构象在 320 K 的气相相对稳定性",
+                     available_resources={"backend": "local"}, steps=steps, execute=True)
+        assert reply["status"] == "completed", reply
+        listing = call(tool="chem_compute_project_tasks", view="results", task_ids=tasks)
+        pins = {item["task_id"]: item["analysis_id"] for item in listing["tasks"]}
+        return reply, [dict(task_id=name, analysis_id=pins[name], degeneracy=1) for name in tasks]
+
+    def compare(members):
+        return call(
+            operation="reaction_free_energies", engine="gaussian",
+            parameters=dict(
+                ensemble_only=True, method="HF", basis="def2-SVP", temperature_k=320,
+                reference="1atm", target="1atm", environment="gas",
+                species={"peroxide": dict(role="minimum", charge=0, multiplicity=1,
+                                           smiles="OO", atomnos=[8, 8, 1, 1], rmsd_angstrom=0.1,
+                                           conformers=members)},
+            ),
+        )
+
+    def signed_delta(reply):
+        # Independently verify the sign from the two pinned files. This is not
+        # a duplicate-geometry check or an ensemble population calculation.
+        species = {}
+        for step in reply["completed_steps"]:
+            result = step["result"]
+            name = result["task_id"]
+            path = name + ".log"
+            species[name] = dict(
+                role="minimum", charge=0, multiplicity=1, atomnos=[8, 8, 1, 1],
+                conformers=[dict(path=path, degeneracy=1, expected_sha256=result["output_identity"][path]["sha256"])],
+            )
+        report = call(
+            operation="reaction_free_energies", engine="gaussian",
+            parameters=dict(
+                method="HF", basis="def2-SVP", temperature_k=320,
+                reference="1atm", target="1atm", environment="gas", species=species,
+                reactions=[dict(label="B minus A", reactants={tasks[0]: 1}, products={tasks[1]: 1})],
+            ),
+        )
+        return report["reactions"][0]
+
+    original, members = observe()
+    delta = signed_delta(original)
+    assert delta["status"] == "complete", delta
+    assert delta["delta_g_kj_mol"] == pytest.approx(-2.6255, abs=0.0001)
+    report = compare(members)
+    changed = root / "peroxide-b.log"
+    changed.write_text(changed.read_text().replace("320.00", "298.15"))
+    refreshed, updated = observe()
+    assert refreshed["plan_id"] != original["plan_id"]
+    assert refreshed["reused_analysis_steps"] == ["peroxide-a"]
+    assert updated[1] != members[1]
+    invalid = signed_delta(refreshed)
+    assert invalid["status"] == "blocked" and "delta_g_kj_mol" not in invalid
+    stale = compare(members)
+    assert stale["conformers"][1]["reason"] == "task_analysis_identity_mismatch"
+    if find_spec("rdkit") is None:
+        assert report["status"] == "blocked" and not report["ensembles"]["peroxide"]["used"]
+        for row in report["conformers"]:
+            assert row["reason"] == "rdkit_required_for_conformer_geometry"
+            assert row["sha256"] and "weight" not in row and "relative_g_kj_mol" not in row
+        return
+    assert report["status"] == "complete", str(report["conformers"])
+    first, second = report["conformers"]
+    assert report["ensembles"]["peroxide"]["minimum_conformer_index"] == 1
+    assert first["relative_g_kj_mol"] == pytest.approx(2.6255, abs=0.0001)
+    assert second["relative_g_kj_mol"] == 0
+    assert second["weight"] == pytest.approx(0.728455, abs=1e-6)
+    assert report["scientifically_qualified"] is False
+    partial = compare(updated)
+    assert partial["status"] == "partial"
+    assert partial["ensembles"]["peroxide"]["weight_scope"] == "accepted_only"
+    wrong_temperature = partial["conformers"][1]
+    assert wrong_temperature["reason"] == "temperature_or_reference_pressure_mismatch"
+    assert "relative_g_kj_mol" not in wrong_temperature and "weight" not in wrong_temperature

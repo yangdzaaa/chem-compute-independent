@@ -87,3 +87,13 @@ def test_cycles(kind, h, q, e, p, key, value):
     args["final"] = doc(h, q + 1)
     with pytest.raises(ValueError, match="imbalance"):
         tables(doc(2, 0), exchange=args)
+
+
+def test_conformer_graph_check_requires_optional_rdkit(monkeypatch):
+    import sys
+
+    from chem_compute_core.molecular_candidates import candidates
+
+    monkeypatch.setitem(sys.modules, "rdkit", None)
+    with pytest.raises(ValueError, match="rdkit_required_for_conformer_geometry"):
+        next(candidates(b"2\n\nH 0 0 0\nH 0.74 0 0\n", {"smiles": "[H][H]"}))
