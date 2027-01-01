@@ -89,6 +89,23 @@ def test_current_plan_script_manifest_to_conductivity(tmp_path, monkeypatch):
     work = tmp_path / "project" / "replicas"
     work.mkdir(parents=True)
     _fixture(tmp_path)
+    # Add a neutral stationary reference plane. It does not contribute to
+    # the ion current, but resolves the two ions into distinct charge slabs.
+    gro, topfile = tmp_path / "ions.gro", tmp_path / "ions.top"
+    gro.write_text(
+        gro.read_text()
+        .replace("Ions\n2", "Ions\n3")
+        .replace(" 2 2 2\n", "    3AU      AU    3   0.000   0.000   0.000\n 2 2 2\n")
+    )
+    topfile.write_text(
+        topfile.read_text()
+        .replace("[ atomtypes ]", "[ atomtypes ]\nAU 79 197 0.0 A 0.3 0.1")
+        .replace(
+            "[ system ]", "[ moleculetype ]\nAU 1\n[ atoms ]\n1 AU 1 AU AU 1 0 197\n[ system ]"
+        )
+        + "AU 1\n"
+    )
+    xyz = np.pad(XYZ.astype("f"), ((0, 0), (0, 1), (0, 0)))
     plan, blockers = _gromacs_run_plan(args, run_id="synthetic")
     assert not blockers
     for name in plan["artifact_names"]:
@@ -108,18 +125,18 @@ def test_current_plan_script_manifest_to_conductivity(tmp_path, monkeypatch):
         with xdr.TRRFile(str(work / f"{base}.trr"), "w") as writer:
             for i, v in enumerate(SPEED):
                 writer.write(
-                    XYZ[i].astype("f"),
-                    v * (1 if row["seed"] == 7 else 2),
+                    xyz[i],
+                    np.pad(v, ((0, 1), (0, 0))) * (1 if row["seed"] == 7 else 2),
                     None,
                     CELL,
                     5 * i,
                     TIMES[i],
                     0,
-                    2,
+                    3,
                 )
         with xdr.XTCFile(str(work / f"{base}.xtc"), "w") as writer:
             for i in range(0, len(SPEED), 2):
-                writer.write(XYZ[i].astype("f"), CELL, 5 * i, TIMES[i], 1000)
+                writer.write(xyz[i], CELL, 5 * i, TIMES[i], 1000)
         # No scheduler or engine: execute just the generated production binding.
         # The actual check binds the processed TOP to its pre-mdrun receipt.
         script = row["bash"].splitlines()
@@ -156,7 +173,11 @@ def test_current_plan_script_manifest_to_conductivity(tmp_path, monkeypatch):
         return dict(status="completed", stdout=done.stdout, stderr=done.stderr, exit_code=0)
 
     monkeypatch.setattr(gromacs_runtime, "run_remote_process", isolated)
-    result = gromacs_runtime.md_engine_gromacs_run(args)
+    collected = chem_compute_call_tool(
+        dict(server="md-engine", tool="md_engine_gromacs_run", arguments=args)
+    )
+    assert collected.get("result"), str(collected.get("error"))[:700]
+    result = collected["result"]
     assert result["collection_performed"], result.get("blockers")
     project = _project_collect(args, work)
     assert project["status"] == "collected"
@@ -171,6 +192,48 @@ def test_current_plan_script_manifest_to_conductivity(tmp_path, monkeypatch):
     assert first["expected_sha256"]["paths"] == [
         hashlib.sha256((work / "r7_production.trr").read_bytes()).hexdigest()
     ]
+    profiles = project["charge_profile_inputs"]
+    assert profiles == result["charge_profile_inputs"]
+    assert [p["seed"] for p in profiles] == [7, 9]
+
+    def profile(options):
+        return chem_compute_call_tool(
+            dict(
+                server="md-analysis",
+                tool="md_analysis_interface",
+                arguments=options
+                | dict(
+                    project_root=str(work),
+                    surface=[2],
+                    carbon=[0],
+                    nitrogen=[1],
+                    edges_nm=[-0.9, 0, 0.9],
+                    block_frames=4,
+                    detail="density",
+                    discard_ps=0,
+                    stride=1,
+                ),
+            )
+        )
+
+    for item, row in zip(profiles, rows, strict=True):
+        ref = item["charge_profile"]["processed_top"]
+        current = row["trr_current"]
+        assert ref["path"] == current["topology"]
+        assert ref["coordinate_sha256"] != current["expected_sha256"]["coordinate"]
+        assert item["paths"] == [f"r{row['seed']}_production.xtc"]
+        observed = profile(item)
+        assert observed["status"] == "ok", str(observed.get("error"))[:500]
+        data = observed["result"]
+        assert data["gromacs_binding"]["status"] == "verified"
+        assert data["frames"] == 32
+        assert data["charge_profile"]["cumulative_e_nm2"] == pytest.approx([0, -0.2, 0])
+        wrong = dict(ref, coordinate_sha256=current["expected_sha256"]["coordinate"])
+        assert "SHA-256 mismatch" in str(
+            profile(item | dict(charge_profile=dict(processed_top=wrong)))
+        )
+    crossed_profile = profiles[0] | dict(charge_profile=profiles[1]["charge_profile"])
+    assert "seed binding" in str(profile(crossed_profile))
     estimates = []
     for row in rows:
         payload = chem_compute_call_tool(
@@ -279,9 +342,11 @@ def test_current_plan_script_manifest_to_conductivity(tmp_path, monkeypatch):
     subprocess.run(["bash", "-ec", manifest], cwd=work, check=True)
     mixed = _project_collect(args, work)
     assert mixed["replica_results"] == rows[1:]
+    assert mixed["charge_profile_inputs"] == profiles[1:]
     assert mixed["current_exclusions"] == [dict(seed=7, reason="unverified_production_inputs")]
     engine_mixed = gromacs_runtime.md_engine_gromacs_run(args)
     assert engine_mixed["current_exclusions"] == mixed["current_exclusions"]
+    assert engine_mixed["charge_profile_inputs"] == profiles[1:]
     assert "trr_current" not in engine_mixed["replica_results"][0]
     assert engine_mixed["replica_results"][1] == rows[1]
     top.write_bytes(original_top)

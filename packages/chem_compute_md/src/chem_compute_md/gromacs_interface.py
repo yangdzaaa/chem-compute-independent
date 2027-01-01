@@ -137,6 +137,44 @@ def current_fragment(current: JsonDict, collected: dict[str, str]) -> JsonDict:
     )
 
 
+def charge_profile_handoff(
+    interface: JsonDict, current_rows: list[JsonDict], collected: dict[str, str]
+) -> None:
+    """Pair each verified seed's coordinate trajectory with its own production TOP."""
+    if not current_rows:
+        return
+    inputs = interface["interface_inputs"]
+    fields = ("topology", "step_clock", "step_interval", "expected_last_step")
+    common = {key: inputs[key] for key in fields}
+    by_seed = {row["seed"]: row["trr_current"] for row in current_rows}
+    profiles = []
+    for group in [inputs, *inputs.get("replicas", [])]:
+        seed = group["seed"]
+        current = by_seed.get(seed)
+        if not current:
+            continue
+        # The current uses the final GRO. The interface binding instead
+        # covers the staged initial GRO and the complete coordinate output.
+        digest = current["expected_sha256"]["topology"]
+        ref = dict(
+            path=current["topology"],
+            coordinate_sha256=collected[common["topology"]],
+            topology_sha256=digest,
+            same_atom_order=True,
+        )
+        profiles.append(
+            dict(
+                **common,
+                paths=group["paths"],
+                seed=seed,
+                gromacs_binding=dict(group["gromacs_binding"], processed_top_sha256=digest),
+                charge_profile=dict(processed_top=ref),
+            )
+        )
+    if profiles:
+        interface["charge_profile_inputs"] = profiles
+
+
 def project_handoff(
     root: Path,
     pipeline: JsonDict,
@@ -224,6 +262,7 @@ def project_handoff(
             workflow, observed, collected, bound, result["interface_exclusions"]
         )
         result.update(replica_results=current_rows, current_exclusions=skipped)
+        charge_profile_handoff(result, current_rows, collected)
     if pipeline.get("collect_thermo"):
         from .gromacs_thermo import collected_inputs
 

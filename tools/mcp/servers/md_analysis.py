@@ -67,6 +67,7 @@ def tools() -> list[ToolSpec]:
         "description": "Copy from this seed's OpenMM interface_inputs. Verify seed, topology bytes, clock and ordered TRR files. Only growing density without expected_last_step accepts a committed prefix. Keep the ensemble binding on resume and update each seed from its own manifest.",
     }
     gromacs_binding = object_schema({
+        "processed_top_sha256": {**digest, "description":"Keep the production TOP digest when using a single seed's collected charge_profile_inputs."},
         "ensemble_sha256": digest, "trajectory_sha256": digest,
         "last_step":{"type":"integer","minimum":0},
         "segments_sha256":{"type":"array","minItems":1,"maxItems":1,"items":digest},

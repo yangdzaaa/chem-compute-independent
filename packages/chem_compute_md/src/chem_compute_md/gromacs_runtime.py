@@ -1391,7 +1391,7 @@ def _gromacs_collect(arguments: JsonDict, *, plan: JsonDict, run_id: str) -> Jso
                     status = "BLOCK"
                     break
         if status == "ok" and arguments["pipeline"].get("collect_current"):
-            from .gromacs_interface import current_handoff
+            from .gromacs_interface import charge_profile_handoff, current_handoff
 
             rows, skipped = current_handoff(
                 plan["pipeline"],
@@ -1401,6 +1401,7 @@ def _gromacs_collect(arguments: JsonDict, *, plan: JsonDict, run_id: str) -> Jso
                 interface["interface_exclusions"],
             )
             interface["current_exclusions"] = skipped
+            charge_profile_handoff(interface, rows, collected)
             by_seed = {item["seed"]: item for item in rows}
             for row in replica_results:
                 row.update(by_seed.get(row["seed"], {}))

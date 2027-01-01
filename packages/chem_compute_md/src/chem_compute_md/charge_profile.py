@@ -38,6 +38,10 @@ def processed_topology(options: JsonDict, top: Path) -> Callable[[], None]:
         raise ValueError(
             "processed_top requires GRO and complete XTC/TRR atom order for interface analysis"
         )
+    for group in [options, *options.get("replicas", [])]:
+        digest = group.get("gromacs_binding", {}).get("processed_top_sha256")
+        if digest is not None and digest != ref["topology_sha256"]:
+            raise ValueError("processed_top differs from the collected GROMACS seed binding")
     gro = Path(options["topology"])
     stamps = _identity(gro), _identity(top)
     q, info = _charges(gro, top, positions_only=True)
