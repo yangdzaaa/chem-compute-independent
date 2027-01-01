@@ -10535,3 +10535,51 @@ def test_research_small_imaginary_mode_preserves_motion_not_a_cutoff(analysis):
     assert span(inspect()) < 1e-8
     log.write_text(header + " Frequencies -- -4.21 200 300\n" + END)
     assert "vibration_request" not in inspect()
+
+
+def test_research_pyscf_water_missing_single_point_reuses_one_receipt(analysis):
+    """Replay PySCF 2.15.1 ddCOSMO excerpts (input/model and last SCF result), no new SCF."""
+    from pathlib import Path
+
+    root, call = analysis
+    xyz, receipts = root / "water-review-formic.xyz", []
+    with xyz.open("w") as stream:
+        for name in ("trans", "cis"):
+            log = root / (name + "-ddcosmo.log")
+            raw = (Path(__file__).parent / "fixtures" / "pyscf" / (name + "-ddcosmo.txt")).read_bytes()
+            log.write_bytes(raw)
+            receipts.append(dict(path=log.name, expected_sha256=hashlib.sha256(raw).hexdigest(), exit_code=0))
+            print(5, name, sep="\n", file=stream)
+            for line in raw.decode().splitlines():
+                if " AA " in line and " Bohr " in line:
+                    print(*line.split()[2:6], file=stream)
+    settings = dict(smiles="C(O)=O", charge=0, multiplicity=1, rmsd_angstrom=.1, review_only=True,
+                    symmetry_aware=True, expected_sha256=hashlib.sha256(xyz.read_bytes()).hexdigest())
+    scope = dict(engine="pyscf", source_path=xyz.name, parameters=settings)
+    preview = call(operation="conformer_inputs", **scope)
+    a, b = [row["candidate_id"] for row in preview["candidates"]]
+    model = dict(method="RHF", basis="6-31g*", solvation_model="ddCOSMO", epsilon=78.4)
+    settings["single_point_review"] = dict(selection=preview["selection"], electronic_model=model,
+                                             sources={a: receipts[0]})
+    plan = call(tool="chem_compute_research_orchestrate", execute=True, available_resources=scope,
+                research_question="原来甲酸的两种构象,现在只差一个水相单点,哪些能复用?")
+    assert not plan["side_effects_executed"] and not plan["plan"]["steps"] and "水相自由能" in plan["next_action"]
+    request = plan["analysis_handoff"]["workload_request"]
+    partial = call(**request)["single_point_review"]
+    assert partial["status"] == "awaiting_outputs" and "second_minus_first_kj_mol" not in partial
+    ready, missing = partial["observations"]
+    assert ready["candidate_id"] == a and ready["sha256"] == receipts[0]["expected_sha256"]
+    assert "run_template" not in ready and missing["candidate_id"] == b and "run_template" in missing
+    policy = request["parameters"]["single_point_review"]
+    policy["sources"][b] = receipts[1]
+    complete = call(**request)["single_point_review"]
+    assert complete["second_minus_first_kj_mol"] == pytest.approx(9.81104, abs=.001)
+    assert not any("run_template" in row for row in complete["observations"])
+    policy["electronic_model"]["epsilon"] = 40
+    assert call(**request)["blockers"] == ["pyscf_ddcosmo_settings_unconfirmed"]
+    policy["electronic_model"]["epsilon"] = 78.4
+    policy["sources"] = {a: receipts[1], b: receipts[0]}
+    assert call(**request)["blockers"] == ["pyscf_input_geometry_mismatch"]
+    policy["sources"] = {a: receipts[0]}
+    request["parameters"].update(charge=1, multiplicity=2)
+    assert call(**request)["blockers"] == ["smiles_charge_or_multiplicity_mismatch"]

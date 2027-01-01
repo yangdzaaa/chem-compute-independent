@@ -221,6 +221,28 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                 or conflicts or scope.get("backend", "local") != "local"):
             return None
         if "parameters" in scope:
+            if requested == "pyscf":
+                params = scope["parameters"]
+                if (not isinstance(params, dict) or params.get("review_only") is not True
+                        or set(scope) - {"project_root", "workspace_root", "source_path", "backend", "engine", "parameters"}
+                        or not isinstance(params.get("single_point_review"), dict)):
+                    return None
+                policy = params["single_point_review"]
+                if (not isinstance(policy.get("selection"), dict)
+                        or not isinstance(policy.get("electronic_model"), dict)
+                        or not isinstance(policy.get("sources", {}), dict)):
+                    return None
+                return {
+                    "server": "visualization", "tool": "visualization_molecular_analysis",
+                    "workload_request": {"operation": "conformer_inputs", "engine": "pyscf",
+                                         "source_path": source, "parameters": params},
+                    "next_action": (
+                        "执行只读 workload_request,按 single_point_review.observations 的 candidate_id "
+                        "复用已核实的水相单点。run_template 表示缺回执,不代表未运行;先找已有日志、在途任务,"
+                        "确认缺项且已获授权才补算。仅比较固定几何电子能。水相自由能还缺水中优化、"
+                        "极小值频率与同温度、标准态的热修正,不沿用气相热修正。"
+                    ),
+                }
             return _gas_workload_handoff(scope, requested)
         allowed.add("source_path")
     allowed_engines = ("gaussian", "orca", "pyscf") if water_pair else ("gaussian", "orca")

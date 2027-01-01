@@ -174,7 +174,7 @@ def visualization_molecular_analysis(arguments: JsonDict) -> JsonDict:
                 params = dict(arguments["parameters"])
                 review = params.pop("single_point_review", None)
                 response = service.conformer_inputs(dict(arguments, parameters=params), {})
-                if review is not None:
+                if review is not None and response["status"] == "ok" and response["result"]["status"] != "blocked":
                     result = response["result"]
                     result["single_point_review"] = solvent_pair(result, review, service._source)
                 return response

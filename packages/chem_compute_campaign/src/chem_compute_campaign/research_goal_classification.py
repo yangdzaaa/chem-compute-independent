@@ -524,7 +524,16 @@ def _classify_goal(user_goal_text: str) -> _GoalClassification:
     ]
     if not matches and _imaginary_mode_review(goal):
         matches.append(("spectroscopy", "molecular_system", ("imaginary_mode_review",)))
-    if _water_order_review(goal) or (
+    water_sp_reuse = (
+        re.search(r"构象|\bconformers?\b", goal)
+        and re.search(r"水溶液|水相|水中|水里|\b(?:water|aqueous)\b", goal)
+        and re.search(r"单点|\bsingle[- ]point\b", goal)
+        and re.search(r"复用|沿用|缺少?|还差|只差|\b(?:reuse|missing|remaining)\b", goal)
+        and not _new_quantum_run_requested(goal)
+    )
+    if water_sp_reuse:
+        matches = [item for item in matches if item[0] != "single_point_energy"]
+    if water_sp_reuse or _water_order_review(goal) or (
         re.search(r"构象|\bconformers?\b", goal)
         and re.search(r"气相|\bgas[- ]phase\b", goal)
         and re.search(r"水溶液|水相|水中|\b(?:water|aqueous)\b", goal)

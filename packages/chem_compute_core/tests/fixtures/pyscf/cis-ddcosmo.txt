@@ -1,0 +1,28 @@
+PySCF version 2.15.1
+[INPUT] verbose = 4
+[INPUT] num. atoms = 5
+[INPUT] num. electrons = 24
+[INPUT] charge = 0
+[INPUT] spin (= nelec alpha-beta = 2S) = 0
+[INPUT] symmetry False subgroup None
+[INPUT] Mole.unit = Angstrom
+[INPUT] Symbol           X                Y                Z      unit          X                Y                Z       unit  Magmom
+[INPUT]  1 C     -0.009921945800   0.042533564200   0.000000000000 AA   -0.018749760185   0.080376787440   0.000000000000 Bohr   0.0
+[INPUT]  2 O      1.316820098300  -0.020388654600   0.000000000000 AA    2.488429341110  -0.038528973242   0.000000000000 Bohr   0.0
+[INPUT]  3 O     -0.602601966400   1.058020583900   0.000000000000 AA   -1.138752678620   1.999369137723   0.000000000000 Bohr   0.0
+[INPUT]  4 H     -0.497434662200  -0.932054157000   0.000000000000 AA   -0.940015276424  -1.761327089992   0.000000000000 Bohr   0.0
+[INPUT]  5 H      1.623138476000  -0.918111336500   0.000000000000 AA    3.067287181884  -1.734978977843   0.000000000000 Bohr   0.0
+basis = 6-31g*
+ecp = {}
+method = ddCOSMORHF
+SCF conv_tol = 1e-10
+lebedev_order = 17 (110 grids per sphere)
+lmax = 6
+eta = 0.1
+eps = 78.4
+eps_optical = None
+frozen = False
+equilibrium_solvation = False
+grids dens level: 3
+ddCOSMO E_diel = -0.0167569118861014
+converged SCF energy = -188.76554978908
