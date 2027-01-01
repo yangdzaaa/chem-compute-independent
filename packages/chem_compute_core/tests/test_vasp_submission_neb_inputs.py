@@ -706,6 +706,29 @@ def test_large_band(neb_inputs, monkeypatch):
     assert module.inspect_neb_input_tree(args, local)["blockers"] == ["neb_input_tree_truncated"]
 
 
+def test_neb_input_tree_distinguishes_endpoint_access_size_and_transport(neb_inputs, monkeypatch):
+    module, _, args, local, _, execute, _ = neb_inputs
+    args["local_bundle_dir"] = str(local)
+    endpoint = local / "02" / "POSCAR"
+    endpoint.unlink()
+    missing = module.inspect_neb_input_tree(args, local)
+    assert missing["blockers"] == ["neb_input_missing_or_inaccessible:02/POSCAR"]
+    assert not missing["input_identity"]
+
+    with endpoint.open("wb") as stream:
+        stream.truncate(8_000_001)
+    oversized = module.inspect_neb_input_tree(args, local)
+    assert oversized["blockers"] == ["neb_input_file_too_large:02/POSCAR"]
+    assert oversized["file_limit"] == {"name": "02/POSCAR", "bytes": 8_000_001, "limit_bytes": 8_000_000}
+    assert not oversized["input_identity"]
+
+    # A failed transport must not be interpreted as a verified file issue.
+    monkeypatch.setattr(module, "run_remote_snapshot_process", lambda **kw: {**execute(**kw), "exit_code": 7})
+    failed = module.inspect_neb_input_tree(args, local)
+    assert failed["blockers"] == ["neb_input_tree_read_failed"]
+    assert "file_limit" not in failed and not failed["input_identity"]
+
+
 def test_neb_prepare_inspection_uses_existing_shared_remote_transport(neb_inputs, monkeypatch):
     submission_case, _, arguments, local, _, _, calls = neb_inputs
     import chem_mcp_shared

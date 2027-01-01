@@ -123,12 +123,17 @@ def inspect_neb_input_tree(arguments: JsonDict, snapshot: Path) -> JsonDict:
         '  printf "DIR %s\\n" "$image"',
         "done",
     ]
+    file_limit = 8_000_000
     for name in names:
         quoted = quote_linux(name)
         command.extend(
             [
-                f"test ! -L {quoted}; test -s {quoted}",
-                f"bytes=$(wc -c < {quoted} | tr -d '[:space:]'); test \"$bytes\" -le 8000000",
+                f"test ! -L {quoted}",
+                f"if ! test -e {quoted}; then printf 'UNAVAILABLE %s\\n' {quoted}; exit 0; fi",
+                f"test -f {quoted}; test -s {quoted}",
+                f"bytes=$(wc -c < {quoted} | tr -d '[:space:]')",
+                f'if test "$bytes" -gt {file_limit}; then '
+                f"printf 'OVERSIZE %s %s\\n' {quoted} \"$bytes\"; exit 0; fi",
                 f"before=$(sha256sum -- {quoted} | cut -d ' ' -f 1)",
                 f"printf 'FILE %s %s %s ' {quoted} \"$before\" \"$bytes\"",
                 f"base64 < {quoted} | tr -d '\\n'; printf '\\n'",
@@ -158,6 +163,17 @@ def inspect_neb_input_tree(arguments: JsonDict, snapshot: Path) -> JsonDict:
             if line.startswith("DIR "):
                 observed_dirs.append(line[4:])
                 continue
+            # Only a complete transport can identify a specific file. Failed
+            # stat alone cannot distinguish a missing endpoint from denied access.
+            unavailable = re.fullmatch(r"UNAVAILABLE (\S+)", line)
+            if unavailable and unavailable[1] in names:
+                raise ValueError("neb_input_missing_or_inaccessible:" + unavailable[1])
+            oversize = re.fullmatch(r"OVERSIZE (\S+) ([0-9]+)", line)
+            if oversize and oversize[1] in names and int(oversize[2]) > file_limit:
+                result["file_limit"] = {
+                    "name": oversize[1], "bytes": int(oversize[2]), "limit_bytes": file_limit,
+                }
+                raise ValueError("neb_input_file_too_large:" + oversize[1])
             match = re.fullmatch(r"FILE ([A-Za-z0-9_./-]+) ([a-f0-9]{64}) ([0-9]+) (\S+)", line)
             if match is None or match[1] not in names or match[1] in files:
                 raise ValueError("neb_input_tree_observation_invalid")
