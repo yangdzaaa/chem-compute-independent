@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 from ase.io.espresso import units
-from chem_compute_md.aimd_local_input import QeSampling
+from chem_compute_md.aimd_local_input import Protocol, QeSampling
 from chem_compute_md.aimd_local_run import Continuation
 from chem_compute_md.aimd_qe_mesh import NATIVE_XML, compare_meshes, mesh_evidence
 
@@ -24,16 +24,48 @@ _XML = f"""<q:espresso xmlns:q="urn:qes" Units="Hartree atomic units">
 </band_structure></output><exit_status>0</exit_status></q:espresso>""".encode()
 
 
-def point(raw, method=None):
+def point(raw, method=None, *, width=None):
     protocol = SimpleNamespace(
         method=method or QeSampling(kpoints=[2, 1, 1], kpoints_strategy="monkhorst-pack"),
         geometry=SimpleNamespace(periodic_boundary_flags=[True, False, False]),
     )
+    if width is not None:
+        protocol.method = SimpleNamespace(sampling=protocol.method.sampling, gaussian_smearing_ry=width)
     frame = SimpleNamespace(
         symbols=("He",), positions=np.zeros((1, 3)), cell=np.diag([8, 8, 16]) * units["Bohr"],
-        scf_status="converged", thermo={"potential_ev": -4 * units["Ry"]},
+        scf_status="converged", thermo={"potential_ev" if width is None else "electronic_free_energy_ev": -4 * units["Ry"]},
     )
     return mesh_evidence(protocol, frame, raw, "series")
+
+
+@pytest.mark.parametrize("task", ["md", "optimization"])
+def test_smearing_is_limited_to_explicit_single_points(task):
+    with pytest.raises(ValueError, match="Gaussian smearing requires a QE single point"):
+        Protocol(
+            task=task, steps=2, method_ref="cu", expected_version="6.7",
+            geometry=dict(symbols=["Cu"], positions_angstrom=[[0, 0, 0]], cell_angstrom=np.eye(3) * 5),
+            method=dict(
+                engine="qe", cutoff_ry=48, density_cutoff_ry=200, gaussian_smearing_ry=.02,
+                kinds={"Cu": dict(mass_amu=63.546, potential=dict(path="Cu.upf", sha256="a" * 64))},
+            ),
+        )
+
+
+def test_gaussian_width_verified_in_both_hartree_xml_records_not_as_fixed_total():
+    smear = b'<smearing degauss="0.01">gaussian</smearing>'
+    xml = _XML.replace(b"fixed", b"smearing").replace(
+        b"<input>", b"<input><bands><occupations>smearing</occupations>" + smear + b"</bands>"
+    ).replace(b"<band_structure>", b"<band_structure>" + smear)
+    result = point(xml, width=.02)
+    assert result["verification"] == "xml_and_stdout"
+    assert result["electronic_free_energy_ev"] == -4 * units["Ry"]
+    assert result["energy_basis"] == "gaussian_smearing_free_energy_per_cell"
+    assert point(xml)["verification"] == "unverified"
+    for other in (_XML, xml.replace(smear, b"", 1), xml.replace(b"gaussian", b"cold", 1),
+                  xml.replace(b"0.01", b"0.02", 1), xml.replace(b"<band_structure>" + smear, b"<band_structure>")):
+        bad = point(other, width=.02)
+        assert bad["verification"] == "unverified"
+        assert bad["electronic_free_energy_ev"] == result["electronic_free_energy_ev"]
 
 
 def test_transferred_grid_requires_physical_coverage_even_for_normalized_weights():
@@ -72,6 +104,8 @@ def test_missing_xml_or_different_series_never_yields_a_delta():
     for other, reason in (
         (point(None), "reference_missing_verified_xml"),
         (valid, "same_grid_and_offsets"),
+        (dict(valid, gaussian_smearing_ry=.01), "occupation_settings_changed"),
+        (dict(valid, energy_basis="gaussian_smearing_free_energy_per_cell"), "occupation_settings_changed"),
         (dict(valid, series_sha256="other"), "structure_boundary_method_or_executable_changed"),
     ):
         result = compare_meshes(record(valid), record(other), pin)

@@ -1,4 +1,4 @@
-"""Compare sealed, fixed-occupation PWscf single points, not MD frame energies."""
+"""Compare sealed, like-occupation PWscf single points, not MD frame energies."""
 
 import hashlib
 import json
@@ -12,17 +12,27 @@ from ase.io.espresso import read_espresso_in, read_fortran_namelist, units
 from .aimd_qe_checkpoint import NATIVE_XML, POSITION_TOLERANCE, parse_qe_xml, structure
 
 
-def _verified(raw, sample, frame, energy):
+def _verified(raw, sample, frame, energy, width):
     root, status = parse_qe_xml(raw, single_point=True)
     output = root.find("output")
     if (
         status != 0 or output is None or root.get("Units") != "Hartree atomic units"
         or root.findtext("input/control_variables/calculation") != "scf"
-        or output.findtext("band_structure/occupations_kind") != "fixed"
+        or output.findtext("band_structure/occupations_kind") != ("fixed" if width is None else "smearing")
         or output.findtext("convergence_info/scf_conv/convergence_achieved") != "true"
         or frame.scf_status != "converged" or energy is None
     ):
-        raise ValueError("QE single point lacks matched converged fixed-occupation evidence")
+        raise ValueError("QE single point lacks matched converged occupation evidence")
+    if width is not None:
+        if root.findtext("input/bands/occupations") != "smearing":
+            raise ValueError("QE XML did not confirm smearing")
+        # QEXSD writes both widths in Hartree, unlike the PWscf input card (Ry).
+        for node in (root.find("input/bands/smearing"), output.find("band_structure/smearing")):
+            if (
+                node is None or node.text != "gaussian"
+                or not math.isclose(2 * float(node.get("degauss", "nan")), width)
+            ):
+                raise ValueError("QE XML did not confirm Gaussian occupation width")
     atoms, alat = structure(output)
     if (
         tuple(atoms.symbols) != frame.symbols
@@ -58,7 +68,7 @@ def _verified(raw, sample, frame, energy):
     indices = xyz @ atoms.cell.array.T / (alat * units["Bohr"]) * mesh - np.array(offsets) / 2
     if not np.isfinite(indices).all() or not np.allclose(indices, np.rint(indices), rtol=0, atol=1e-7):
         raise ValueError("QE XML contains an off-grid k point")
-    # For these closed-shell decks weights include a factor of two for spin.
+    # For these spin-unpolarized decks weights include a factor of two for spin.
     weights = np.array([float(p.get("weight", "")) for p in points])
     if (
         len(np.unique(np.rint(indices) % mesh, axis=0)) != len(points)
@@ -85,17 +95,20 @@ def _verified(raw, sample, frame, energy):
 
 def mesh_evidence(protocol, frame, raw, series):
     sampling = protocol.method.sampling(protocol.geometry.periodic_boundary_flags)
-    energy = frame.thermo.get("potential_ev")
+    width = getattr(protocol.method, "gaussian_smearing_ry", None)
+    energy = frame.thermo.get("potential_ev" if width is None else "electronic_free_energy_ev")
     report = dict(
         declared_sampling=sampling,
         periodic_boundary_flags=protocol.geometry.periodic_boundary_flags or [True] * 3,
         atom_count=len(frame.symbols), scf=frame.scf_status, total_energy_ev=energy,
-        energy_basis="fixed_occupation_total_per_cell",
+        energy_basis="fixed_occupation_total_per_cell" if width is None else "gaussian_smearing_free_energy_per_cell",
         series_sha256=series, verification="stdout_only",
     )
+    if width is not None:
+        report.update(gaussian_smearing_ry=width, electronic_free_energy_ev=energy)
     if raw is not None:
         try:
-            report.update(_verified(raw, sampling, frame, energy), verification="xml_and_stdout")
+            report.update(_verified(raw, sampling, frame, energy, width), verification="xml_and_stdout")
         except ValueError as exc:
             report.update(verification="unverified", diagnostic=str(exc))
     return report
@@ -127,6 +140,8 @@ def compare_meshes(current, prior, reference):
     if "reason" in result:
         return result
     a, b = result["current_point"], result["reference_point"]
+    if any(a.get(key) != b.get(key) for key in ("energy_basis", "gaussian_smearing_ry")):
+        return result | dict(reason="occupation_settings_changed")
     if a["series_sha256"] != b["series_sha256"] or current["executable"]["sha256"] != prior["executable"]["sha256"]:
         return result | dict(reason="structure_boundary_method_or_executable_changed")
     if all(a["declared_sampling"][key] == b["declared_sampling"][key] for key in ("mesh", "offsets")):
@@ -190,7 +205,7 @@ def force_validation_frame(record, review, raw):
     settings = {key: config[key] for key in (
         "non_position_input_sha256", "potential_sha256", "version", "executable_sha256",
     )}
-    # The local SCF writer uses fixed occupations, default neutral nspin=1,
+    # This validation export requires fixed occupations, default neutral nspin=1,
     # and 3D periodic electrostatics even when sampling a slab with vacuum.
     return dict(
         geometry=dict(

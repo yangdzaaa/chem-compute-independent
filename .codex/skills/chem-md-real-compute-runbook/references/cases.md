@@ -36,7 +36,7 @@ CP2K 恒温示例沿用下方 `local-aimd-prepare` 的 H₂，按本机版本填
 
 用 `md_analysis_aimd` 的 `inspect_engine_run` 复核 `input.sampling_declarations.thermostat`。`kind_source` 区分显式 `TYPE` 与 `cp2k_default`。`inactive_parameter_sections` 列出的时间常数不参与所选控温。出现 `cp2k_input_output_thermostat_conflict` 时先核对文件配对。旧缓存提示 `parser_refresh_from_segment` 时，用同一组原始文件执行 `ingest`，设置 `replace_changed_suffix=true`，核对重读段的 `thermostat.kind`。
 
-在 `md-engine` 发现 `md_engine_aimd_run` 和完整 schema。用 `prepare` 检查结构及计算协议。素材须位于项目目录内，以 SHA-256 指定基组、CP2K 势文件或每元素的 QE UPF 文件。准备结果中的 `input_text` 可核对固定的 PBE、Γ 点、周期、闭壳层方法和打印设置。单点用 `task="single_point"`，MD 用 `"md"` 并传 `steps`、`timestep_fs` 和 `temperature_k`，固定晶胞优化用 `"optimization"` 和 `steps`。这里的温度用于 NVE 的初始速度。小体系、单线程和最多 20 步用于验收与故障诊断。基组、赝势、截断、电子态及采样适用性须按科研目标核对。
+在 `md-engine` 发现 `md_engine_aimd_run` 和完整 schema。用 `prepare` 检查结构及计算协议。素材须位于项目目录内，以 SHA-256 指定基组、CP2K 势文件或每元素的 QE UPF 文件。准备结果中的 `input_text` 可核对 PBE、采样、周期、自旋和打印设置。QE 单点默认固定占据，只有明确选择高斯展宽时才填正数 `protocol.method.gaussian_smearing_ry`（Ry）。对应能量是每胞展宽电子自由能，不能与固定占据或不同展宽混比。单点用 `task="single_point"`，MD 用 `"md"` 并传 `steps`、`timestep_fs` 和 `temperature_k`，固定晶胞优化用 `"optimization"` 和 `steps`。这里的温度用于 NVE 的初始速度。小体系、单线程和最多 20 步用于验收与故障诊断。基组、赝势、截断、电子态及采样适用性须按科研目标核对。
 
 ```json mcp=md_engine_aimd_run case=local-aimd-prepare
 {

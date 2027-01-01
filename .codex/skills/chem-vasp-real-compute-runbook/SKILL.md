@@ -597,7 +597,11 @@ ISIF 3–8 允许晶胞形状或体积变化，监控按末态晶胞核对冻结
 
 如果选用 `vasp_recovery_advice` 的中间帧，不用先落盘。删除上例中的 `vasp_path`，把同一份 `geometry_candidate.preview.arguments` 的 `poscar_content`、`expected_structure_sha256`、`recovery_frame` 三项放入 `protocol.geometry`，另行明确三个物理周期方向均为真。只用于已选定的小体系单点（最多 32 个原子），不重读原工作目录，不代表离子收敛。保存并重开时原样沿用 `geometry_source.geometry`，目标程序仍需独立的版本、方法和本地资源。
 
-继续准备时按 `prepare_review.required_protocol_fields_to_supply` 核对待补的字段（相对于 `protocol`，按元素列出；截断能用 Ry），把 `geometry_source.geometry` 原样传给 `protocol.geometry`，保留文件摘要，按 MD 运行案例补齐版本、方法引用和带摘要的真实基组、赝势等。确认闭壳层 PBE 和 Γ 点适用性。不要沿用 VASP 的电荷、自旋或势参数，不跨引擎直接比较绝对总能。
+继续准备时按 `prepare_review.required_protocol_fields_to_supply` 核对待补的字段（相对于 `protocol`，按元素列出；截断能用 Ry），把 `geometry_source.geometry` 原样传给 `protocol.geometry`，保留文件摘要，按 MD 运行案例补齐版本、方法引用和带摘要的真实基组、赝势等。确认自旋非极化 PBE 及采样适用性。不要沿用 VASP 的电荷、自旋或势参数，不跨引擎直接比较绝对总能。
+
+QE 表面单点可将核对后的规则网格（例如输入预览的 `kpoints_plan.verification.actual`）原样传给 `protocol.method.vasp_kpoints`，再核对 `K_POINTS automatic` 的分割和偏移。物理周期标记只限制采样，静电仍三维周期。
+
+金属单点默认仍为固定占据。仅在明确选择高斯展宽后，在补齐赝势等信息的第二次准备中填写正数 `protocol.method.gaussian_smearing_ry`（[PWscf degauss](https://www.quantum-espresso.org/Doc/INPUT_PW.html)，单位 Ry）。核对 `parsed_trajectory.qe_single_point` 的 `verification`、展宽及 `energy_basis`。展宽后的 `electronic_free_energy_ev` 是每胞电子自由能，不是零展宽总能或吸附自由能。核验展宽和网格收敛，不混用不同占据设置。
 
 ## AIMD 轨迹交接
 

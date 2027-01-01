@@ -113,7 +113,8 @@ def _prepare_review(engine: str, symbols: list[str], sampling: Json | None) -> J
         "units": {"cell_and_positions": "angstrom", "cutoffs": "Ry", **({"mass": "amu"} if engine == "qe" else {})},
         **({"qe_sampling": sampling} if sampling else {}),
         "confirm_applicability": [
-            "3D_periodic_supercell", "fixed_cell", "closed_shell", "PBE",
+            "3D_periodic_supercell", "fixed_cell", "spin_unpolarized" if engine == "qe" else "closed_shell", "PBE",
+            *(["fixed_occupations_or_explicit_gaussian_smearing_ry"] if engine == "qe" else []),
             "mesh_convergence" if sampling and sampling["card"] == "automatic" else "Gamma_only",
         ],
     }
@@ -188,7 +189,7 @@ def resolve_single_point(
         "scope": (
             "Single point only. No ionic constraints or velocities transferred; forces are not "
             "projected. No VASP convergence, spin, charge, sampling or potential is automatically inherited. "
-            "Review closed-shell PBE and sampling convergence. Physical axes restrict sampling only; "
+            "Review spin, occupations, PBE and sampling convergence. Physical axes restrict sampling only; "
             "electrostatics remain 3D periodic. Check image interactions. Do not compare absolute "
             "total energies between engines."
         ),

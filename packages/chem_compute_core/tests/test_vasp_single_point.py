@@ -396,6 +396,19 @@ def test_regular_vasp_mesh_readback_to_qe_half_grid_offsets(tmp_path, monkeypatc
         assert "K_POINTS automatic\n" + expected in prepared["input_text"]
         assert "nosym=.true." in prepared["input_text"].replace(" ", "")
         assert prepared["geometry_source"]["qe_source_mobility"]["selective_free_direct"][1] == [False, True, True]
+    assert "occupations='fixed'" in prepared["input_text"].replace(" ", "")
+    assert "degauss" not in prepared["input_text"]
+    method["gaussian_smearing_ry"] = .02
+    schema.validate(args)
+    smeared = _call(args)
+    deck = smeared["input_text"].replace(" ", "")
+    assert "occupations='smearing'" in deck and "smearing='gaussian'" in deck and "degauss=0.02" in deck
+    assert prepared["input_sha256"] != smeared["input_sha256"]
+    assert prepared["geometry_source"] == smeared["geometry_source"]
+    for invalid in (True, 0, -.02):
+        method["gaussian_smearing_ry"] = invalid
+        assert not schema.is_valid(args)
+    method.pop("gaussian_smearing_ry")
     for shift, reason in (([0, 0, 1/3], "not representable"), ([0, .5, 0], "vacuum_axis_b")):
         method["vasp_kpoints"] = dict(grid, shift=shift)
         assert reason in _call(args)["diagnostic"]

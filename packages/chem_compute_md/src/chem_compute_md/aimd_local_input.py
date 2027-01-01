@@ -158,6 +158,11 @@ class Qe(QeSampling):
     kinds: dict[Species, QeSpecies] = Field(min_length=1, max_length=16)
     cutoff_ry: float = Field(ge=10, le=100)
     density_cutoff_ry: float = Field(ge=40, le=400)
+    gaussian_smearing_ry: float | None = Field(
+        default=None, strict=True, gt=0, exclude_if=lambda value: value is None,
+        description="QE single point only: explicit Gaussian occupation width (degauss in Ry). "
+                    "Omit for fixed occupations. The smeared energy is not a zero-width total.",
+    )
 
 
 class Protocol(Parameters):
@@ -188,6 +193,8 @@ class Protocol(Parameters):
 
     @model_validator(mode="after")
     def task_parameters(self):
+        if self.method.engine == "qe" and self.method.gaussian_smearing_ry is not None and self.task != "single_point":
+            raise ValueError("Gaussian smearing requires a QE single point")
         flags = self.geometry.periodic_boundary_flags
         if self.task == "single_point" and self.method.engine == "qe":
             self.method.sampling(flags)
@@ -355,6 +362,9 @@ def _qe(protocol, atoms, *, restart):
     atoms.set_masses([method.kinds[symbol].mass_amu for symbol in atoms.symbols])
     stream = io.StringIO()
     sampling = method.sampling(protocol.geometry.periodic_boundary_flags)
+    width = method.gaussian_smearing_ry
+    occupation = (dict(occupations="fixed") if width is None else
+                  dict(occupations="smearing", smearing="gaussian", degauss=width))
     write_espresso_in(
         stream,
         atoms,
@@ -366,7 +376,7 @@ def _qe(protocol, atoms, *, restart):
             "system": dict(
                 ecutwfc=method.cutoff_ry,
                 ecutrho=method.density_cutoff_ry,
-                occupations="fixed",
+                **occupation,
                 input_dft="PBE",
                 # Preserve the transferred grid, even when a Bravais rotation
                 # would add points outside the selected shift or divisions.
