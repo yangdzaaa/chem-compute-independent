@@ -446,6 +446,15 @@ class _ProjectTaskActions:
         revisions = []
         include_call = any(path.partition(".")[0] == "next_call" for path in arguments.get("fields") or [])
 
+        def project_fields(row: dict[str, Any]) -> dict[str, Any]:
+            if fields := arguments.get("fields"):
+                row, selection = select_result_fields(row, fields, _TASK_FIELD_GUARDS)
+                if selection["missing"]:
+                    row["missing_fields"] = selection["missing"]
+                if "missing_count" in selection:
+                    row["missing_field_count"] = selection["missing_count"]
+            return row
+
         def project_record(record, *, single=False, historical=False):
             revisions.append(record.get("event_id"))
             if view == "results":
@@ -477,13 +486,7 @@ class _ProjectTaskActions:
                         or any(review["labels"].get(k) not in choices
                                for k, choices in criteria.get("labels", {}).items())):
                     return None
-            if fields := arguments.get("fields"):
-                row, selection = select_result_fields(row, fields, _TASK_FIELD_GUARDS)
-                if selection["missing"]:
-                    row["missing_fields"] = selection["missing"]
-                if "missing_count" in selection:
-                    row["missing_field_count"] = selection["missing_count"]
-            return row
+            return project_fields(row)
 
         with project_authorization_scope(
             arguments.get("project_root"), read_only=read_view or view == "history",
@@ -509,9 +512,19 @@ class _ProjectTaskActions:
         if version == arguments.get("if_task_version"):
             if "tasks" in result:
                 result["tasks"] = []
-            for key in ("task", "related_records"):
+            for key in ("task", "related_records", "record"):
                 result.pop(key, None)
             result["not_modified"] = True
+        elif "record" in result and arguments.get("fields"):
+            # A legacy file may change in place without a new event id.
+            # Version its full readback above, then project the same snapshot.
+            document = result["record"]
+            if isinstance(document, dict):
+                result["record"] = project_fields(document)
+            elif isinstance(document, list) and all(isinstance(row, dict) for row in document):
+                result["record"] = [project_fields(row) for row in document]
+            else:
+                return self.blocked("task_fields_require_object_records")
         result["task_version"] = version
         return result
 

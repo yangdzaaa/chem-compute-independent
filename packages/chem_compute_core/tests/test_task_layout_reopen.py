@@ -309,3 +309,46 @@ def test_import_can_restore_predecessor_missing_from_native_deltas(project, monk
     assert _tasks(project, **query, execute=True)["status"] == "organized"
     assert read_task_record(ref, args) == original
     assert latest_task(args) == current
+
+
+def test_saved_file_projection_versions_unselected_content_and_preserves_row_order(project):
+    import json
+
+    root = Path(project[1]["project_root"])
+    directory = root / "01_资料"
+    directory.mkdir()
+    records = [
+        dict(_legacy_task(directory, name, index), logs={"text": "A" * 16000})
+        for index, name in enumerate(("beta", "alpha"), 1)
+    ]
+    query = dict(view="full", fields=["context.engine", "context.remote_workdir"])
+    path = directory / "single.json"
+    path.write_text(json.dumps(records[0]))
+    for ref in (str(path), str(path.relative_to(root))):
+        first = _tasks(project, **query, record_ref=ref)
+        assert first["record"] == {
+            "task_id": "beta", "status": "completed", "job_ids": ["1"],
+            "context": {"engine": "vasp"}, "missing_fields": ["context.remote_workdir"],
+        }
+        previous = dict(query, record_ref=ref, if_task_version=first["task_version"])
+        same = _tasks(project, **previous)
+        assert same["not_modified"] and "record" not in same
+        records[0]["logs"]["text"] = "B" * 16000 if ref == str(path) else "C" * 16000
+        path.write_text(json.dumps(records[0]))
+        changed = _tasks(project, **previous)
+        assert changed["record"] == first["record"]
+        assert changed["task_version"] != first["task_version"]
+        assert _tasks(project, record_ref=ref)["record"] == records[0]
+
+    batch = directory / "batch.jsonl"
+    batch.write_text("".join(json.dumps(row) + "\n" for row in records))
+    receipt = _tasks(project, view="organize", execute=True, legacy_record_paths=["01_资料/batch.jsonl"])
+    ref = receipt["imported_records"][0]["record_ref"]
+    batch.unlink()
+    compact = _tasks(project, **query, record_ref=ref)
+    assert [row["task_id"] for row in compact["record"]] == ["beta", "alpha"]
+    assert all("logs" not in row for row in compact["record"])
+    retained = _tasks(project, **query, record_ref=ref, if_task_version=compact["task_version"])
+    assert retained["not_modified"] and "record" not in retained
+    full = _tasks(project, record_ref=ref, if_task_version=compact["task_version"])
+    assert full["record"] == records
