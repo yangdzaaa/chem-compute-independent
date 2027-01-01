@@ -1119,12 +1119,49 @@ def recorded_result_card(record: JsonDict, *, include_next_call: bool = False) -
     return result
 
 
+def partial_vasp_artifacts(record: JsonDict) -> JsonDict:
+    """Verified individual transfer receipts, never a published output identity."""
+    collection = interrupted_vasp_analysis(record)
+    if not collection or not record.get("scheduler_terminal_confirmed") or scheduler_identity_rejection(record):
+        return {}
+    root = Path(record.get("project_root") or "")
+    local = Path(collection.get("local_dir") or "")
+    if not root.is_absolute() or not local.is_relative_to(root) or ".." in local.parts:
+        return {}
+    transfers = collection.get("transfers")
+    artifacts = collection.get("artifacts")
+    if (not isinstance(transfers, list) or not isinstance(artifacts, list)
+            or [t.get("name") for t in transfers if isinstance(t, dict)] != collection["expected"]):
+        return {}
+    verified = {}
+    for t in transfers:
+        if not isinstance(t, dict) or t.get("verified") is not True or t.get("status") != "completed":
+            continue
+        name = t["name"]
+        if name not in {"POSCAR", "CONTCAR", "OUTCAR", "OSZICAR", "vasprun.xml", "CHGCAR", "WAVECAR"}:
+            continue
+        matches = [a for a in artifacts if isinstance(a, dict) and a.get("name") == name]
+        if len(matches) != 1 or any(name in collection.get(k, []) for k in ("missing", "unverified", "empty")):
+            continue
+        artifact = matches[0]
+        digest = t.get("source_sha256")
+        if (isinstance(digest, str) and re.fullmatch("[a-f0-9]{64}", digest)
+                and artifact.get("local_sha256") == artifact.get("remote_sha256") == digest
+                and artifact.get("local_path") == str(local / name)
+                and artifact.get("remote_path") == str(PurePosixPath(collection["remote_workdir"]) / name)
+                and type(artifact.get("size")) is int and artifact["size"] > 0
+                and artifact["size"] == t.get("expected_bytes") == t.get("bytes_present")):
+            verified[name] = artifact
+    return verified
+
+
 def vasp_evidence_files(record: JsonDict, card: JsonDict) -> JsonDict:
     """Diagnostic leads from this snapshot, not a terminal result or a retry manifest."""
     review = card["review"]
     observations = review.get("observations") or {}
     collection = review.get("collection") or {}
     files = safe_file_identity(record.get("output_identity"))
+    partial = partial_vasp_artifacts(record) if card["next_action"] != "reconcile" else {}
     static = review.get("task_family") == "static"
     if static and "POSCAR" not in files:
         files.update({k: v for k, v in _safe_input_identity(record).items() if k == "POSCAR"})
@@ -1135,6 +1172,8 @@ def vasp_evidence_files(record: JsonDict, card: JsonDict) -> JsonDict:
         for name in (primary, *alternatives):
             if name in files and files[name]["bytes"] != 0 and name not in collection.get("unverified", []):
                 return {"status": "inspect_recorded_file", "file": name}
+            if name in partial:
+                return {"status": "inspect_partial_file", "file": name}
         if primary in collection.get("empty", []) or files.get(primary, {}).get("bytes") == 0:
             return {"status": "empty", "file": primary}
         for status in ("missing", "unverified"):
@@ -1145,8 +1184,13 @@ def vasp_evidence_files(record: JsonDict, card: JsonDict) -> JsonDict:
             return {"status": "check_source", "file": primary}
         return {"status": "not_recorded", "file": primary}
 
+    checkpoints: JsonDict = {name: evidence(name) for name in ("WAVECAR", "CHGCAR")}
+    if any(check["status"] == "check_source" for check in checkpoints.values()):
+        # Check metadata at the source; never add large checkpoints to a collection.
+        checkpoints["next_tool"] = "vasp_restart_plan"
     return {
         "source_rechecked": False,
+        "electronic_checkpoints": checkpoints,
         "structure": evidence("POSCAR" if static else "CONTCAR", alternatives=("vasprun.xml",)),
         "max_force": evidence("OUTCAR", "max_force_ev_per_ang", ("vasprun.xml",)),
         "energy": evidence("OUTCAR", "energy_ev", ("OSZICAR", "vasprun.xml")),

@@ -56,7 +56,7 @@ def project_task_tools(executor: Any, *, facade: Any=None) -> Any:
         ToolSpec(
             "chem_compute_project_tasks",
             "VASP 没收敛是否值得续算: results 查 recovery_children。"
-            "计算中断后补哪些文件用 vasp_evidence 分查结构、力和能量。"
+            "计算中断后补哪些文件用 vasp_evidence 分查结构、力、能量和电子检查点。"
             "项目计算进度与待处理任务: 只读翻完各页, 区分补收、诊断和待核结果。"
             "恢复中断作业、接着做上次的批次时先核对已有结果。"
             "区分新增结果与上次已查看的输出: seen_result_refs 对照结果内容, 缺文件看 review.collection。"
@@ -87,7 +87,7 @@ def project_task_tools(executor: Any, *, facade: Any=None) -> Any:
                                        "not live state. Check existing children before an intentional fork; "
                                        "none_recorded is not permission to submit. "
                                        "For current VASP results request vasp_evidence or its structure, max_force, energy "
-                                       "fields for diagnostic file hints only. Inspect recorded files first. Deduplicate "
+                                       "or electronic_checkpoints fields. Partial files are diagnostic leads, not validated restarts. Deduplicate "
                                        "check_source candidates; do not change the original retry or assessment scope. "
                                        "Retains status and identity. Check missing_fields. Skips related documents.",
                     },

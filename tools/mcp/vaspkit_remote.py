@@ -432,12 +432,12 @@ def _recovery_math(module: Any) -> Any:
     return SimpleNamespace(**vars(module), sumprod=sumprod)
 
 
-def _collected_geometry_check(source, record, config):
+def _collected_geometry_check(source, record, config, *, partial=None):
     """Check the exact parent bytes locally when the job already has a collected endpoint."""
     from servers.authorization import assert_no_reparse_path
 
     directory = (record.get("context") or {}).get("workdir")
-    if not directory or not source.get("project_root") or record.get("output_origin") != "collected":
+    if not directory or not source.get("project_root") or (not partial and record.get("output_origin") != "collected"):
         return None
     expected = {"POSCAR": config["parent_hashes"].get("POSCAR"), "CONTCAR": config["contcar_hash"]}
     if not all(isinstance(d, str) and re.fullmatch(r"[a-f0-9]{64}", d) for d in expected.values()):
@@ -448,11 +448,11 @@ def _collected_geometry_check(source, record, config):
         raise ValueError("recovery_local_geometry_outside_project")
     texts = {}
     for name, digest in expected.items():
-        path = folder / name
+        path = Path(partial["local_path"]) if partial and name == "CONTCAR" else folder / name
         assert_no_reparse_path(root, path)
         if not path.exists():
             return None
-        data = _read_source(folder, name)
+        data = _read_source(path.parent, name)
         if hashlib.sha256(data).hexdigest() != digest:
             raise ValueError("recovery_local_geometry_changed:" + name)
         texts[name] = data.decode("utf-8")
@@ -460,7 +460,8 @@ def _collected_geometry_check(source, record, config):
         check = compare_geometry_text(texts["POSCAR"], texts["CONTCAR"], config["spec"])
     except ImportError:
         return None  # Retain the remote reader on clients without the science dependencies.
-    return dict(check, verification_source="hash_bound_local_pair", source_sha256=expected)
+    kind = "hash_bound_partial_pair" if partial else "hash_bound_local_pair"
+    return dict(check, verification_source=kind, source_sha256=expected)
 
 
 def _recovery_config(source, arguments, record, *, old, new):
@@ -511,7 +512,7 @@ def _recovery_config(source, arguments, record, *, old, new):
 
 def recovery_preview(source, arguments, record, *, old, new):
     """Inspect only local evidence; never imply a remote directory or job is ready."""
-    from chem_compute_ops.project_task_store import task_recovery_card
+    from chem_compute_ops.project_task_store import partial_vasp_artifacts, task_recovery_card
 
     config = _recovery_config(source, arguments, record, old=old, new=new)
     review = {
@@ -523,7 +524,11 @@ def recovery_preview(source, arguments, record, *, old, new):
         return dict(review, status="identity_unresolved", next_tool="chem_compute_project_reconcile")
     if not review["scheduler_terminal_confirmed"]:
         return dict(review, status="terminal_unconfirmed", next_tool="chem_compute_project_status")
-    check = _collected_geometry_check(source, record, config)
+    partial = partial_vasp_artifacts(record).get("CONTCAR")
+    if partial:
+        # Preview only: this digest does not replace the original collection identity.
+        config["contcar_hash"] = partial["local_sha256"]
+    check = _collected_geometry_check(source, record, config, partial=partial)
     if check is None:
         missing = [name for name, value in (("POSCAR", config["parent_hashes"].get("POSCAR")),
                                            ("CONTCAR", config["contcar_hash"])) if not value]

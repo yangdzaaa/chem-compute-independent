@@ -828,7 +828,7 @@ def test_result_window_reopens_prior_day_across_sites_after_later_edits(retained
     assert case.calls == before
 
 
-@pytest.mark.parametrize("scenario", ["unchanged", "changed", "requeue"])
+@pytest.mark.parametrize("scenario", ["unchanged", "changed", "requeue", "cancelled", "timeout"])
 def test_collect_resumes_xml_with_actual_transfer_receipts(
     retained_case, monkeypatch, tmp_path, scenario, local_commands,  # noqa: F811 - imported pytest fixture
 ):
@@ -852,14 +852,29 @@ def test_collect_resumes_xml_with_actual_transfer_receipts(
     xml.write_bytes(b"<old>calculation</old>" + padding)
     args = dict(case.arguments, task_id="xml-resume", remote_root=str(tmp_path), remote_workdir=str(remote),
                 local_dir="03_计算/restart", artifact_names=names, parse=True)
+    interrupted = scenario in {"cancelled", "timeout"}
+    inputs = {}
+    if interrupted:
+        from chem_compute_ops.project_execution import file_identity
+
+        args.update(workdir="03_计算/parent", task_family="relax")
+        parent = case.project / args["workdir"] / "POSCAR"
+        parent.parent.mkdir(parents=True)
+        parent.write_text("Cu\n1\n4 0 0\n0 4 0\n0 0 4\nCu\n1\nDirect\n0 0 0\n")
+        inputs["POSCAR"] = file_identity(parent)
+        names[2] = "CONTCAR"
+        (remote / "POSCAR").write_bytes(parent.read_bytes())
+        (remote / "CHGCAR").touch()
+        (remote / "CONTCAR").write_text(parent.read_text().replace("Direct\n0 ", "Direct\n0.1 "))
     case.tasks.save_task_event(args, action="submit", result=dict(
+        **({"input_identity": inputs} if interrupted else {}),
         status="submitted", job_id="431", scheduler_identity=dict(
             owner="fixture", job_id="431", submit_time="2026-01-02T10:00:00", cluster="site",
             sluid="one", original_sluid="one", restarts="0",
         ),
     ))
     case.tasks.save_task_event(args, action="status", result={
-        "status": "completed", "job_id": "431", "scheduler_terminal_confirmed": True,
+        "status": scenario if interrupted else "completed", "job_id": "431", "scheduler_terminal_confirmed": True,
     })
     sent, parsed, receipts = [], [], []
 
@@ -915,6 +930,37 @@ def test_collect_resumes_xml_with_actual_transfer_receipts(
     tools = case.server.build_tools("compute")
     query = dict(project_root=str(case.project), job_ids=["431", "123"], view="results",
                  fields=["next_action", "next_call", "review.collection"])
+    if interrupted:
+        query.update(job_ids=["431"], fields=["vasp_evidence", "recovery_children"])
+        card, = case.server.invoke_mcp_tool("compute", "chem_compute_project_tasks", tools, query)["payload"]["tasks"]
+        assert card["scheduler_failure_stage"] == scenario and card["assessment_status"] == "not_evaluated"
+        assert card["recovery_children"]["status"] == "none_recorded"
+        evidence = card["vasp_evidence"]
+        assert evidence["structure"] == {"status": "inspect_partial_file", "file": "CONTCAR"}
+        assert evidence["energy"] == {"status": "inspect_partial_file", "file": "OUTCAR"}
+        assert evidence["electronic_checkpoints"]["WAVECAR"]["status"] == "check_source"
+        assert evidence["electronic_checkpoints"]["CHGCAR"]["status"] == "check_source"
+        check = evidence["electronic_checkpoints"]["next_tool"]
+        restart = case.server.invoke_mcp_tool("vasp", check, case.server.build_tools("vasp"), dict(
+            workdir=str(remote), backend="remote", target="fixture", remote_fixture_mode="local_snapshot",
+            task_family="relax",
+        ))["payload"]
+        assert "WAVECAR" in restart["missing_restart_artifacts"]
+        assert restart["recovery_evidence"]["electronic_checkpoints"]["CHGCAR"]["reason"] == "checkpoint_empty"
+        preview = dict(project_root=str(case.project), task_id=args["task_id"], new_task_id="geometry-review",
+                       recovery_mode="final_geometry", execute=False)
+
+        def review():
+            return case.server.invoke_mcp_tool("compute", "chem_compute_project_recover", tools, preview)["payload"]
+
+        result = review()
+        assert result["source_review"]["geometry"]["verification_source"] == "hash_bound_partial_pair"
+        assert not result["submission_performed"] and not result["source_review"]["remote_verified"]
+        (case.project / args["local_dir"] / "CONTCAR").write_text("changed")
+        assert "recovery_local_geometry_changed:CONTCAR" in review()["blockers"]
+        assert not case.tasks.latest_task(args).get("output_identity")
+        assert len(sent) == 4 and not parsed
+        return
     lookup = case.server.invoke_mcp_tool("compute", "chem_compute_project_tasks", tools, query)["payload"]
     retry, = [row for row in lookup["tasks"] if row["next_action"] == "collect"]
     assert retry["job_ids"] == ["431"] and retry["review"]["collection"]["unverified"] == [xml.name]
