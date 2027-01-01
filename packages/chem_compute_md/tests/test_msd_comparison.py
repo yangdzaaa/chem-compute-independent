@@ -408,7 +408,7 @@ def test_saved_conditions_keep_distinct_clocks_and_compare_only_physical_lags(tm
     report = compare_profiles(
         [first, second],
         [dict(label="A"), dict(label="B")],
-        None,
+        tmp_path / "aligned",
         msd_comparison=dict(basis="lab", component="total", shared_lags_only=True),
     )
     a, b = report["conditions"]
@@ -425,6 +425,15 @@ def test_saved_conditions_keep_distinct_clocks_and_compare_only_physical_lags(tm
     assert b["runs"][0]["msd_sampling"]["selected_interval_ps"] == 0.5
     common = report["msd_common_lags"]
     assert common["lag_ps"] == [1.5]
+    with (tmp_path / "aligned/msd.csv").open() as stream:
+        table = list(csv.DictReader(stream))
+    for path in (tmp_path / "aligned").glob("msd-*.plot.json"):
+        assert "cross-condition lags: 1" in json.loads(path.read_text())["title"]
+    assert len(table) == 8
+    assert all(row["shared_lag"] == "True" for row in table)
+    assert all(row["cross_condition_status"] == "common_lags" for row in table)
+    assert [(row["condition"], float(row["lag_ps"])) for row in table
+            if row["shared_across_conditions"] == "True"] == [("A", 1.5), ("B", 1.5)]
     for row, original, index in zip(common["conditions"], (a, b), (1, 2), strict=True):
         assert row["label"] == original["label"] and row["matches_reference_selection"]
         assert row["msd_nm2"] == [original["msd_comparison"]["msd_nm2"][index]]

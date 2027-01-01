@@ -901,7 +901,7 @@ def compare_profiles(
         if msd_comparison:
             from .msd_report import msd_files
 
-            files.extend(msd_files(rows))
+            files.extend(msd_files(rows, summary.get("msd_common_lags")))
         if hydrogen:
             from .hydrogen_profile import hydrogen_files
 

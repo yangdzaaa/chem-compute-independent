@@ -12,7 +12,11 @@ from .bias_report import _style
 from .msd_comparison import Record, _mean_fit
 
 
-def msd_files(conditions: list[Record]) -> list[tuple[str, bytes]]:
+def msd_files(
+    conditions: list[Record], common: Record | None = None
+) -> list[tuple[str, bytes]]:
+    # shared_lag is local to replicas of one condition, even for a single run.
+    across = set(common["lag_ps"]) if common and "lag_ps" in common else None
     files = []
     occupancy: dict[str, list[Record]] = {
         "retained_origin_fraction": [],
@@ -65,6 +69,7 @@ def msd_files(conditions: list[Record]) -> list[tuple[str, bytes]]:
             "log_log_point",
             "shared_lag",
             "comparison_status",
+            *(["shared_across_conditions", "cross_condition_status"] if common else []),
             *(["drift_reference_count", "drift_reference_first_indices"] if has_reference else []),
             *counts,
         ]
@@ -137,6 +142,7 @@ def msd_files(conditions: list[Record]) -> list[tuple[str, bytes]]:
                         else None,
                         t in motion["shared_lag_ps"] if motion.get("shared_lags_only") else None,
                         motion["status"],
+                        *([t in across if across is not None else None, common["status"]] if common else []),
                         *([len(refs), ",".join(map(str, refs[:8]))] if has_reference else []),
                         *(curve[key][k] if key in curve else None for key in counts),
                     ]
@@ -210,7 +216,7 @@ def msd_files(conditions: list[Record]) -> list[tuple[str, bytes]]:
             title += " (different drift references)"
         if motion["status"] == "shared_replica_samples":
             title += " (shared samples; runs only)"
-        elif motion.get("shared_lags_only"):
+        elif motion.get("shared_lags_only") and len(series) > 1 and common is None:
             title += " (shared lags only for mean)"
         if motion.get("mobile_selection") == "explicit":
             title += f" ({len(motion['mobile_atom_indices'])} tracer atoms)"
@@ -221,6 +227,8 @@ def msd_files(conditions: list[Record]) -> list[tuple[str, bytes]]:
         if "marker" in motion:
             lo, hi = motion["layer_nm"]
             title = f"{motion['marker']} {lo:g} to {hi:g} nm, {motion['cohort']} lateral MSD"
+        if across is not None:
+            title += f" (cross-condition lags: {len(across)})"
         plot = lag_plot(f"msd-{i}", f"{condition['label']}: {title}", datasets, support)
         files.extend(
             [
