@@ -2147,6 +2147,7 @@ def test_saved_grouped_explanation_after_migration(tmp_path):
             expected_regression_receipt_sha256=digest(model), scope="independent_test", show_cache_status=True,
             expected_artifact_sha256=model["artifact_sha256"], replay_model=True, source_kind="synthetic",
             permutation_repeats=3, bootstrap_repeats=0, ablate=False, local_sample_ids=["p20"],
+            joint_features=[["density", "porosity"]],
         )
         expected = ml(inline)["receipt"]
     path = new / "saved.json"
@@ -2171,7 +2172,12 @@ def test_saved_grouped_explanation_after_migration(tmp_path):
             expected_page_sha256=report["page_sha256"],
         )
         assert {r["unit"] for r in table} == {"GPa"}
+        assert {r["target"] for r in table} == {"modulus"}
+        assert {r["regression_request_sha256"] for r in table} == {model["request_sha256"]}
+        assert any(len(effect["features"]) == 2 for effect in report["effects"])
+        units = {"density": "g/cm3", "porosity": "1"}
         for effect, row in zip(report["effects"], table, strict=True):
+            assert json.loads(row["feature_units_json"]) == [units[name] for name in effect["features"]]
             assert json.loads(row["features_json"]) == effect["features"]
             assert float(row["delta_group_mae"]) == effect["delta_group_mae"]
         assert "conflicting_regression_receipt" in ml(dict(query, regression_receipt=model))["message"]

@@ -242,8 +242,17 @@ def _export(report, format_):
                 "descriptive_fold_sd",
                 "analysis_sha256",
                 "page_sha256",
+                "target",
+                "feature_units_json",
+                "regression_request_sha256",
             ]
         )
+        # Effects are expressed in target units, not the units of the
+        # perturbed descriptors. Joint contrasts carry their own name order.
+        units = {column["name"]: column["unit"] for column in report["feature_columns"]}
+        target = report["target"]["name"]
+        if target.lstrip().startswith(("=", "+", "-", "@", "'")):
+            target = "'" + target
         effect_count = 0
         for holdout, section in [("primary", report), *report["holdout_comparisons"].items()]:
             for effect in section.get("effects", []):
@@ -270,6 +279,9 @@ def _export(report, format_):
                         effect["cross_fold_consistency"]["descriptive_fold_sd"],
                         report["analysis_sha256"],
                         report["page_sha256"],
+                        target,
+                        json.dumps([units[name] for name in effect["features"]], ensure_ascii=True),
+                        report["regression_request_sha256"],
                     ]
                 )
         if not effect_count:
@@ -282,6 +294,9 @@ def _export(report, format_):
                     *([""] * 10),
                     report["analysis_sha256"],
                     report["page_sha256"],
+                    target,
+                    "[]",
+                    report["regression_request_sha256"],
                 ]
             )
         content = buffer.getvalue()
