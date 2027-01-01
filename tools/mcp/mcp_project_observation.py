@@ -47,7 +47,7 @@ def chem_compute_project_status(arguments: JsonDict) -> JsonDict:
         "expected_jobs", "task_ids", "monitor_id", "status_scope", "page_cursor", "since_cursor",
     ))
     filtered = any(arguments.get(k) for k in (
-        "anomalies_only", "anomaly_reasons", "changes_only", "since_token", "page_token",
+        "anomalies_only", "anomaly_reasons", "node_filter", "changes_only", "since_token", "page_token",
     ))
     if overview or filtered:
         from project_status_overview import project_status_overview

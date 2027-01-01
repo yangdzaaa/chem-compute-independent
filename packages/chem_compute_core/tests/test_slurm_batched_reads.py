@@ -373,7 +373,7 @@ def test_project_allocation_overview_is_bound_across_pages(local_commands, tmp_p
     ])
     env["HISTORY"] = (
         "JobID|JobName|State|ExitCode|NodeList|WorkDir|Start|Submit|End|User\n"
-        "33|a|COMPLETED|0:0|n5|/calc/33|2025-01-01T00:10:00|2025-01-01T00:00:00|2025-01-01T00:40:00|lab\n"
+        "33|a|COMPLETED|0:0|n03|/calc/33|2025-01-01T00:10:00|2025-01-01T00:00:00|2025-01-01T00:40:00|lab\n"
         "33.batch|a|COMPLETED|0:0|n5||2025-01-01T00:10:00|2025-01-01T00:00:00|2025-01-05T00:40:00|lab\n"
         "34|a|CANCELLED by 875|0:15|n6|/calc/34|2025-01-01T00:11:00|2025-01-01T00:00:00|2025-01-01T09:05:00+08:00|lab\n"
         "35|a|COMPLETED|0:0|n7|/calc/35|2025-01-01T00:12:00|2025-01-01T00:00:00|2025-01-02T00:00:00|lab\n"
@@ -416,7 +416,33 @@ def test_project_allocation_overview_is_bound_across_pages(local_commands, tmp_p
     assert second["freshness"] == "cached_observation"
     assert second["observed_at"] == first["observed_at"]
     assert second["allocation_summary"] == summary and second["reads"] == 0
+    def node(name):
+        return invoke(page_token=first["page_token"], node_filter=name)
+
+    shared = node("n03")
+    assert shared["reads"] == 0 and shared["freshness"] == "cached_observation"
+    assert shared["observed_at"] == first["observed_at"]
+    assert shared["counts"] == first["counts"]
+    assert {r["job_id"] for r in shared["jobs"]} == {"1", "33"}
+    detail = shared["node_observation"]
+    assert detail["active_count"] == detail["exited_count"] == detail["unresolved_count"] == 1
+    assert detail["coverage"] == "partial"
+    assert detail["latest_observed_exit"]["exit_utc"] == "2025-01-01T00:40:00.000000+00:00"
+    exited = node("n6")
+    assert exited["node_observation"]["active_count"] == 0
+    assert exited["node_observation"]["latest_observed_exit"] == latest
+    assert exited["allocation_summary"]["active_count"] == 2
+    assert [row["job_id"] for row in exited["jobs"]] == ["34"]
+    assert not node("n3")["jobs"] and not node("n8")["jobs"]
     assert len(transport) == 1 and "JobIDRaw,End" in transport[0]
+    assert not exited["node_observation"]["cluster_availability_verified"]
+    assert "next_observation" not in exited  # original unfiltered cursor must not lose the node
+    filtered = invoke(node_filter="n03", limit=1)
+    page = server.invoke_mcp_tool("compute", "chem_compute_project_status", tools, {
+        "project_root": str(tmp_path), "page_cursor": filtered["next_page_cursor"],
+    })["payload"]
+    assert page["reads"] == 0 and page["node_observation"] == filtered["node_observation"]
+    assert {r["job_id"] for r in filtered["jobs"] + page["jobs"]} == {"1", "33"}
 
 
 def test_observed_node_union_scopes_shared_hosts_and_bounds_expansion():

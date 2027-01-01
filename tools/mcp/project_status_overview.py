@@ -53,6 +53,7 @@ from project_status_overview_evidence import (
     allocation_summary,
     enrich_native_evidence,
     local_vasp_status,
+    node_observation,
     status_row,
 )
 from project_status_overview_logs import LOG_ENGINES, read_engine_logs
@@ -1514,6 +1515,7 @@ _PAGE_FIELDS = (
     "include_progress",
     "include_intermediate",
     "anomalies_only",
+    "node_filter",
     "anomaly_reasons",
     "changes_only",
     "limit",
@@ -2206,6 +2208,11 @@ def project_status_overview(args):
                 raise ValueError("overview_cursor_requires_project_and_original_mode")
             result, args, slot = _cursor_page(args)
             base["engine"] = args["engine"]
+        node = args.get("node_filter")
+        if node and base["backend"] == "local":
+            raise ValueError("node_filter_requires_remote_overview")
+        if node and not cursor_page and base["engine"] == "all" and not args.get("target"):
+            raise ValueError("node_filter_requires_one_target")
         reason_filter = set(args.get("anomaly_reasons", ()))
         anomaly_view = bool(args.get("anomalies_only") or reason_filter)
         if reason_filter.difference(ANOMALY_REASONS):
@@ -2359,7 +2366,13 @@ def project_status_overview(args):
 
         changed = args.get("changes_only") and result.get("previous_observed_at")
 
+        if node:
+            matches, result["node_observation"] = node_observation(rows, result.get("target"), node, skipped)
+            node_keys = {_allocation_key(row) for row in matches}
+
         def selected(row):
+            if node and (row["status"] == "removed" or _allocation_key(row) not in node_keys):
+                return False
             if changed and not (
                 row.get("previous_status") or row.get("updated") or row.get("binding_change")
             ):
@@ -2399,6 +2412,7 @@ def project_status_overview(args):
         next_cursor = {}
         if (
             slot and context and context.get("selection") and result.get("page_token")
+            and context["view"].get("node_filter") == node
             and result["source"] in {"live", "resumed", "cached"}
         ):
             next_cursor["next_observation"] = {

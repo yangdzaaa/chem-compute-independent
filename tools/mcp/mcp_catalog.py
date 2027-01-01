@@ -644,6 +644,7 @@ def project_action_tools(_handlers, native_output_definitions, native_output_sch
                 "status_scope=project (recorded jobs or TSV manifest_path), or monitor_id "
                 "for a saved observation and worker health. Use execute=false for preview. "
                 "Use next_observation for a fresh delta and next_page_cursor to page the same snapshot. "
+                "指定节点占用和退出时间: node_filter 精确匹配节点名, 看 node_observation, 不代表集群空闲。"
                 "Use anomalies_only or anomaly_reasons to filter an overview. "
                 "VASP live rows use the real-run inspection levels. Read classification_counts separately from scheduler counts. "
                 "For NEB, neb_progress reports synchronized complete optimizer forces (eV/Å), peak images and the ratio to negative EDIFFG when available. Compact previews retain image_forces_ev_per_ang. "
@@ -692,6 +693,8 @@ def project_action_tools(_handlers, native_output_definitions, native_output_sch
                         "description":"On failure or busy refresh, permit a prior complete batch up to this age. Stale results are partial historical evidence."},
                     "changes_only": {"type":"boolean",
                         "description":"Only show changed jobs since the last matching batch read, always return counts."},
+                    "node_filter": {"type":"string","pattern":"^[a-zA-Z0-9_.-]{1,128}$",
+                        "description":"Exact Slurm node in an overview, expanded from observed allocations. Set target for engine=all. Filters jobs, not cohort counts. Check node_observation, freshness and observed_at."},
                     "anomalies_only": {"type":"boolean",
                         "description":"Show only anomalous jobs in the overview. Counts and total still cover the full cohort. A change query also returns newly cleared anomalies."},
                     "anomaly_reasons": {"type":"array","minItems":1,"uniqueItems":True,

@@ -53,29 +53,48 @@ def _host_count(part):
     return size
 
 
-def _observed_nodes(active, target, unresolved):
-    """Union of observed host names per site, not simultaneous or exclusive usage."""
+def _node_groups(locations):
+    """Bound expansion across the entire observation, once per site/expression."""
     from servers.remote_cluster import expand_sinfo_nodelist, split_slurm_nodelist
 
-    hosts = set()
-    partial = bool(unresolved)
     remaining = 65536
-    for site, expression in dict.fromkeys(
-        (row.get("site", target), row.get("allocated_nodes")) for row in active
-    ):
+    for site, expression in locations:
+        nodes = set()
+        complete = True
         parts = split_slurm_nodelist(expression or "")
         if not site or not parts or ",".join(parts) != expression:
-            partial = True
+            yield site, expression, nodes, False
             continue
         for part in parts:
             size = _host_count(part)
             if not 0 < size <= remaining:
-                partial = True
+                complete = False
                 continue
             remaining -= size
-            hosts.update((site, node) for node in expand_sinfo_nodelist(part))
+            nodes.update(expand_sinfo_nodelist(part))
+        yield site, expression, nodes, complete
+
+
+def _observed_nodes(active, target, unresolved):
+    """Union of observed host names per site, not simultaneous or exclusive usage."""
+    hosts = set()
+    partial = bool(unresolved)
+    locations = dict.fromkeys((row.get("site", target), row.get("allocated_nodes")) for row in active)
+    for site, _, nodes, complete in _node_groups(locations):
+        hosts.update((site, node) for node in nodes)
+        partial |= not complete
     return dict(observed_distinct_nodes=len(hosts) if hosts or not partial else None,
                 observed_node_coverage="partial" if partial else "complete")
+
+
+def _allocation_phase(row):
+    if row.get("identity") != "matched" or row.get("status") in {"unknown", "waiting"}:
+        return "unknown"
+    if row.get("status") == "pending" or row.get("allocation_status") == "cancelled_before_start":
+        return "not_started"
+    if row.get("status") == "running":
+        return "active"
+    return "exited" if row.get("scheduler_terminal_confirmed") else "unknown"
 
 
 def allocation_summary(rows, target):
@@ -84,16 +103,14 @@ def allocation_summary(rows, target):
     unresolved = missing_nodes = unclocked = 0
     latest = None
     for row in rows:
-        if row.get("identity") != "matched" or row.get("status") in {"unknown", "waiting"}:
-            unresolved += 1
+        phase = _allocation_phase(row)
+        if phase == "not_started":
             continue
-        if row.get("status") == "pending" or row.get("allocation_status") == "cancelled_before_start":
-            continue
-        if row.get("status") == "running":
+        if phase == "active":
             if not row.get("allocated_nodes"):
                 missing_nodes += 1
             active.append(row)
-        elif row.get("scheduler_terminal_confirmed"):
+        elif phase == "exited":
             if not row.get("exit_utc"):
                 unclocked += 1
             elif latest is None or row["exit_utc"] > latest["exit_utc"]:
@@ -112,6 +129,35 @@ def allocation_summary(rows, target):
                 active_sample=[brief(row) for row in active[:8]], active_without_nodes=missing_nodes,
                 unresolved_count=unresolved, terminal_without_exit_time=unclocked,
                 latest_observed_exit=brief(latest) if latest else None, release_prediction_available=False)
+
+
+def node_observation(rows, target, node, skipped):
+    """Select only bound allocations. Missing placement cannot imply an idle node."""
+    located = defaultdict(list)
+    unresolved = 0
+    for row in rows:
+        phase = _allocation_phase(row)
+        if phase == "unknown":
+            unresolved += 1
+        elif phase != "not_started":
+            located[row.get("site", target), row.get("allocated_nodes")].append(row)
+    matches = []
+    for site, expression, nodes, complete in _node_groups(located):
+        group = located[site, expression]
+        if node in nodes:
+            matches.extend(group)
+        elif not complete:
+            unresolved += len(group)
+    summary = allocation_summary(matches, target)
+    return matches, dict(
+        node=node, scope="selected_project_allocations_all_pages",
+        active_count=summary["active_count"], exited_count=len(matches) - summary["active_count"],
+        latest_observed_exit=summary["latest_observed_exit"],
+        terminal_without_exit_time=summary["terminal_without_exit_time"],
+        unresolved_count=unresolved, skipped_task_count=len(skipped),
+        coverage="partial" if unresolved or skipped else "complete",
+        cluster_availability_verified=False,
+    )
 
 
 def _index(rows, key):
