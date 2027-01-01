@@ -886,6 +886,7 @@ def _live(args, target, root, paths, *, resume=None, deadline=None, previous_job
     active = []
     absent = []
     pending_queue = []
+    queue_stamp = None
     if resume and not resume["pending_batches"].get("queue"):
         rows = {row["job_id"]: dict(row) for row in resume["jobs"]}
         active, absent = [list(resume["pending_batches"][key]) for key in ("active", "absent")]
@@ -1052,6 +1053,19 @@ def _live(args, target, root, paths, *, resume=None, deadline=None, previous_job
             )
             if item["identity"] != "matched":
                 item["status"] = "unknown"
+            # The wide queue is a separate observation, not an allocation receipt.
+            # Only a fresh read in this call can supplement the detailed snapshot.
+            initial = rows.get(job) or {}
+            if (
+                queue_stamp is not None
+                and initial.get("identity") == item["identity"] == "matched"
+                and initial.get("status") == item["status"] == "running"
+                and initial.get("scheduler_state") == item.get("scheduler_state")
+                and initial.get("workdir") == item.get("workdir")
+                and not _slurm_value((item.get("resources") or {}).get("partition"))
+                and isinstance(partition := _slurm_value(initial.get("partition")), str)
+            ):
+                item.update(partition=partition, partition_source="slurm_queue")
             if (
                 item["identity"] == "matched"
                 and item.get("dependency_status") in {None, "unknown"}

@@ -433,6 +433,65 @@ def _pending(count=33):
     )
 
 
+def test_live_partition_change_survives_matching_progress_probe(overview, monkeypatch):
+    mod, args = overview
+    args.update(expected_jobs={str(i): str(i) for i in range(36)})
+    queue = _pending(36)
+    first = queue["jobs"][9]
+    first.update(state="RUNNING", partition="cpu")
+    detail = dict(JobId="9", JobState="RUNNING", WorkDir="/calc/9")
+    current = dict(first, partition=None)
+
+    def delegate(*, server, tool, arguments):
+        if tool == "remote_slurm_queue":
+            return {"result": queue}
+        assert tool == "remote_vasp_monitor_snapshot" and arguments["job_ids"] == ["9"]
+        return {
+            "result": dict(
+                status="ok",
+                transport_receipt={"status": "fixture"},
+                jobs={"lookup_by_job": {"9": detail}},
+                queue=dict(completeness="complete", jobs=[current]),
+            )
+        }
+
+    monkeypatch.setattr(mod, "lifecycle_delegate_tool", delegate)
+    read = mod.project_status_overview
+    read(args)
+    assert read(dict(args, changes_only=True))["changes"] == {}
+    first["partition"] = "long"
+    delta = read(dict(args, changes_only=True))
+    assert delta["changes"] == {"updated": 1}
+    (row,) = delta["jobs"]
+    assert row["job_id"] == "9" and row["partition"] == "long"
+    assert row["partition_source"] == "slurm_queue" and row["scheduler_source"] == "slurm_snapshot"
+    assert "partition" not in row.get("resources", {})
+    # A detail-only retry must not copy the previous observation's queue partition.
+    resumed = read(dict(args, since_token=delta["resume_token"], max_age_seconds=60))
+    assert resumed["reads"] == 1 and resumed["source"] == "resumed"
+    assert not resumed["jobs"][0].get("partition")
+    detail["Partition"] = "exact"
+    row = read(args)["jobs"][0]
+    assert row["resources"]["partition"] == "exact" and not row.get("partition_source")
+    detail.pop("Partition")
+
+    def check_no_fallback():
+        result = read(dict(args, receipt_detail="full"))
+        row = next(job for job in result["jobs"] if job["job_id"] == "9")
+        assert not row.get("partition") and not row.get("partition_source")
+
+    first["partition"] = None
+    check_no_fallback()
+    first["partition"] = "cpu"
+    detail["JobState"] = current["state"] = "PENDING"
+    check_no_fallback()
+    detail["JobState"] = current["state"] = "RUNNING"
+    detail["WorkDir"] = "/calc/other"
+    check_no_fallback()
+    detail.update(WorkDir="/calc/9", JobId="99")
+    check_no_fallback()
+
+
 def test_short_observation_cursor_checks_scope_and_reuses_only_the_selector(overview, monkeypatch):
     import json
 
