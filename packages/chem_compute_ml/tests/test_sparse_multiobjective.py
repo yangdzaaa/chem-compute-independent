@@ -526,6 +526,18 @@ def test_sparse_static_preview_skips_claimed_work_and_matches_pinned_slab(panel,
     assert first["anchor_species"] == "O" and first["fixed_indices_zero_based"] == [0, 1, 2, 3]
     args = first["preview_call"]["arguments"]
     assert not args["write"] and args["task_family"] == "static" and not Path(args["workdir"]).exists()
+    # The same missing target can have several *alternative* seeds. Keep the
+    # common budget key but never collide in a downstream screening manifest.
+    tilted = snapshot_from_ase(
+        Atoms("OH", positions=[[0, 0, 0], [.6, 0, .76]], cell=[10] * 3), structure_id="Eads-OH",
+    )
+    panel["completion_preview"]["adsorbates"] = [tilted.model_dump(mode="json")]
+    other = call(panel)["receipt"]["items"][0]
+    assert first["completion_key"] == other["completion_key"]
+    assert first["candidate"]["candidate_id"] != other["candidate"]["candidate_id"]
+    assert first["anchor_site"] == other["anchor_site"]
+    assert first["anchor_site"]["kind"] == "ontop"
+    assert [first["anchor_site"]["site_id"]] == first["candidate"]["metadata"]["site_ids"]
     panel["completion_preview"]["existing"] = {first["completion_key"]: "in_flight", second["completion_key"]: "receipt"}
     skipped = call(panel)["receipt"]["items"]
     assert [r["status"] for r in skipped] == ["in_flight", "receipt"]

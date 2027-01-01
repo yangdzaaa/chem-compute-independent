@@ -4,6 +4,7 @@ from pathlib import Path
 from typing import Literal
 
 from chem_compute_core.runtime_support import JsonDict
+from chem_compute_ml.matrix_regression import digest
 from chem_compute_ml.mlp_relaxation_seed import SeedPreview, _ordered_poscar, _preview
 from chem_compute_ml.sparse_multiobjective import preview_completion
 from pydantic import BaseModel, ConfigDict, Field
@@ -82,15 +83,19 @@ def sparse_preview(project: Path, raw: JsonDict, previous: JsonDict | None) -> J
                     or site not in ("atop", "ontop", "bridge", "hollow")):
                 item.update(status="review_site_or_coverage")
                 continue
+            # A completion key identifies one missing label, not a particular
+            # starting pose. Alternative seeds must coexist in a screening manifest.
+            seed_id = digest([token, guest.content_sha256, options.distance_angstrom])
             model = AdsorbateModelingRequest.model_validate(dict(
-                request_id=token, slab=slab, adsorbate=guest, orientation_anchor_index=0,
+                request_id=seed_id, slab=slab, adsorbate=guest, orientation_anchor_index=0,
                 site_kinds=["ontop" if site == "atop" else site],
                 distance_angstrom=options.distance_angstrom, max_configurations=1,
             ))
             # The builder's default full coverage would otherwise put a molecule
             # on *every* inequivalent site. Never choose between those implicitly.
-            if len(enumerate_adsorption_sites(model).sites) != 1:
-                item.update(status="review_site_or_coverage")
+            sites = enumerate_adsorption_sites(model).sites
+            if len(sites) != 1:
+                item.update(status="review_site_or_coverage", site_count=len(sites))
                 continue
             try:
                 candidates = enumerate_adsorbate_candidates(model)
@@ -108,6 +113,7 @@ def sparse_preview(project: Path, raw: JsonDict, previous: JsonDict | None) -> J
             assert_no_reparse_path(project, stem)
             item.update(
                 status="preview", adsorbate_sha256=guest.content_sha256, candidate=candidate.model_dump(mode="json"),
+                modeling_request_id=seed_id, anchor_site=sites[0].model_dump(mode="json"),
                 anchor_species=guest.species[0], anchor_index_zero_based=0, distance_angstrom=model.distance_angstrom,
                 atom_mapping=mapping, fixed_indices_zero_based=frozen,
                 preview_call=dict(server="vasp", tool="vasp_input_bundle_compile", arguments=dict(args, workdir=str(stem))),
@@ -115,5 +121,7 @@ def sparse_preview(project: Path, raw: JsonDict, previous: JsonDict | None) -> J
     return dict(
         previous_receipt_sha256=previous["receipt_sha256"], completion=plan, items=items,
         scope="Static geometry previews only. Existing states, facets and layer contexts are declarations, "
-              "not queue checks, validated labels or method settings. No charge, substitution or dispatch.",
+              "not queue checks, validated labels or method settings. No charge, substitution or dispatch. "
+              "Poses sharing a completion_key are alternatives, not extra slots or a stability ranking. "
+              "Use vasp_modeling_adsorption_sites to review ambiguous sites; compare like coverage separately.",
     )
