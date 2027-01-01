@@ -806,6 +806,17 @@ def project_task_call(handler: Any, *, action_name: str | None = None) -> Any:
         if hydrated.get("backend") == "local" and action in {"analyze", "collect"}:
             hydrated.pop("remote_workdir", None)
         try:
+            # A batch may still hold a collect call issued before a restart
+            # mismatch was recorded. Never attach another allocation's files.
+            # collect(parse=True) is tracked as analyze; local reads are not.
+            collecting = action == "collect" or (action == "analyze" and arguments.get("parse") is True)
+            if (execute and collecting and record and hydrated.get("backend") == "remote"
+                    and (rejection := tasks.scheduler_identity_rejection(record))):
+                return _blocked_projection(action, hydrated, {
+                    "blockers": [rejection], "next_action": "reconcile", "retry_permitted": False,
+                    "job_ids": record["job_ids"],
+                    "next_step": "调度记录与已登记的作业轮次冲突。请先用 chem_compute_project_reconcile 对账。",
+                }, execution_mode=mode)
             if action == "submit" and "expected_check_id" in arguments:
                 # A resource-only recheck keeps the input hashes and calculation
                 # ID. Pin the complete plan before reuse or dispatch. The locked

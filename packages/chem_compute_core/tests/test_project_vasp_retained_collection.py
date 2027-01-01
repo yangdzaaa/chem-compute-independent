@@ -1048,3 +1048,62 @@ def test_historical_job_separates_unread_from_missing_outputs(retained_case, tmp
     assert final["assessment_status"] == "not_evaluated"
     assert not invoke("chem_compute_project_tasks", scan)["tasks"]
     assert sent == ["OUTCAR", "vasprun.xml"]
+
+
+def test_mixed_job_collection_rechecks_restart_before_transfer(retained_case):
+    case = retained_case
+    tools = case.server.build_tools("compute")
+    keys = {}
+    for job, state in (("401", "completed"), ("402", "running"), ("403", "completed"),
+                       ("404", "failed"), ("405", "completed")):
+        directory = "03_计算/job-" + job
+        (case.project / directory).mkdir(parents=True)
+        key = keys[job] = dict(case.arguments, task_id="job-" + job, task_family="frequency",
+                               workdir=directory, local_dir=directory, remote_workdir="/validation/" + job)
+        case.tasks.save_task_event(key, action="submit", result=dict(status="submitted", job_id=job))
+        case.tasks.save_task_event(key, action="status", result=dict(
+            status=state, job_ids=[job], scheduler_identity_verified=True, scheduler_terminal_confirmed=state != "running"
+        ))
+
+    def invoke(tool, arguments):
+        reply = case.server.invoke_mcp_tool("compute", tool, tools, arguments)
+        assert reply["call_status"] == "ok", reply.get("error")
+        return reply["payload"]
+
+    def lookup():
+        result = invoke("chem_compute_project_tasks", dict(
+            project_root=str(case.project), target=case.arguments["target"], job_ids=[*keys, "999"],
+            view="results", fields=["next_action", "next_call"],
+        ))
+        assert result["missing_job_ids"] == ["999"]
+        return {r["job_ids"][0]: r for r in result["tasks"]}
+
+    pending = lookup()
+    # The scheduler can report a restart after the agent has read its batch.
+    case.tasks.save_task_event(keys["403"], action="status", result=dict(
+        status="unknown", job_ids=["403"], blockers=["scheduler_restart_identity_mismatch"],
+    ))
+    # A transient outage alone does not invalidate another confirmed exit.
+    case.tasks.save_task_event(keys["405"], action="status", result=dict(
+        status="unknown", job_ids=["405"], blockers=["remote_unreachable"],
+    ))
+    conflict = case.tasks.latest_task(keys["403"])
+    calls = []
+    for job, row in pending.items():
+        if row["next_action"] != "collect":
+            continue
+        call = row["next_call"]
+        result = invoke(**call)
+        if job == "403":
+            assert result["status"] == "blocked" and result["next_action"] == "reconcile"
+            parsed = invoke(call["tool"], dict(call["arguments"], parse=True))
+            assert parsed["blockers"] == result["blockers"] == ["scheduler_restart_identity_mismatch"]
+            continue
+        assert result["status"] == "collected", result.get("blockers")
+        calls.append(job)
+    assert calls == ["401", "405"]
+    assert case.calls.count("transfer") == 2 and "parser" not in case.calls
+    assert case.tasks.latest_task(keys["403"]) == conflict
+    assert {job: row["next_action"] for job, row in lookup().items()} == {
+        "401": "analyze", "402": "monitor", "403": "reconcile", "404": "review", "405": "analyze",
+    }
