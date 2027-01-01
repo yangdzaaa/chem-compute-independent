@@ -2661,6 +2661,27 @@ run1,cathode,600,-15,mA,q1
 
 同一批次总电流单位固定（A、mA、uA 或 µA），时间为同源秒数、严格递增，采集两端必须实测。按实际间隔做有符号梯形积分，正向用 `positive`，负向用 `negative`。只对声明方向一致的单向窗口使用电荷幅值；换向、缺端点或仅有电流密度时不要猜测。检查 `flow_table.current_trace` 的 `signed_charge_c`、`max_sample_gap_s` 和 `sha256`，再次查询时锁定两表摘要。采样间的变化及积分误差未知。
 
+**多次取样、补液后怎样从浓度得到净量？** `batch_net_amounts` 读净量，不直接读浓度。按 [电催化 EC12](../../chem-electrocatalysis/references/decisions.md) 在同一液相边界、同一时间窗先核算：
+
+`净量 = 终浓度 × 终体积 − 初浓度 × 初体积 + Σ(取样浓度 × 取样体积) − Σ(补液浓度 × 补液体积)`。校正稀释后用 mM × mL 得 µmol。各次先取样再补液，终态按最后一次取样前的实测库存记，勿再加该次样品。
+
+合成对照：0 s 均为 10 mL、1 mM 甲酸根；200 s 在混匀后取样，样品为 2 mM；600 s 读终态。假设无其他跨界交换。
+
+| 情形 | 取出 | 补入 | 终体积 × 终浓度 | 净量 (µmol) |
+|---|---|---|---|---|
+| 仅有初始背景 | 无 | 无 | 10 × 3 | 30 − 10 = 20 |
+| 取样 | 2 mL | 无 | 8 × 3.25 | 26 − 10 + 4 = 20 |
+| 取样后补液 | 2 mL | 1 mL、1 mM | 9 × 3 | 27 − 10 + 4 − 1 = 20 |
+
+第三行单独沿用上面 `run1` 的电流表示例，净量表为：
+
+```csv
+condition_id,boundary,species,net_amount,unit,potential_v,potential_scale,collection_start_s,collection_end_s
+run1,cathode,HCOO-,20,umol,-0.4,RHE,0,600
+```
+
+把批次示例的 `products` 换为 `["HCOO-"]`、`electron_equivalents` 换为 `{"HCOO-":2}`，在 `electron_source` 声明 CO₂ 还原为甲酸根，在 `amount_source` 保留浓度、体积和取补液记录。梯形积分得 −10 C，对应净量 FE 约 38.59%。这三行是核算对照，不是三次独立电解。必要体积或浓度缺失时留空，不假定恒容或补液不含产物；跨膜、逸散或副反应未核实时，不能据液相净量推断总生成量。
+
 **同一电位重复电解，取平均还是合并电荷？** 若另有独立电解 `run2`、`run3`，在上述批次 `handoff` 加 `"batch_replicates":{"additional_condition_ids":["run2","run3"],"evidence":"独立电解，温度、pH、进料、电极与采集协议一致的记录依据"}`。主批次已计入；同文件、同边界、相同电位和标度、相同相对采集窗口才比较。每批 `charge_source` 用单次积分记录的唯一来源标识，不用共用仪器名或同一电解的多次进样。不同标识本身不能证明独立。
 
 读 `batch_replicates.products`：每次实验等权用 `arithmetic_mean`，全部所采电荷的总体效率用 `pooled_efficiency`（产物对应电荷之和除以实测电荷之和）。按产物核对 `included`、`excluded` 及 `runs` 的警告，缺测不填零且不计该次电荷。负净量或不足两次有效读数不报该产物的合并效率。未指定不自动分组。
