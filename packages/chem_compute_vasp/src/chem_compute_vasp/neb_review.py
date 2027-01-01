@@ -46,7 +46,7 @@ class BandTrace:
     def _complete_frame(self):
         pair = self._pair()
         if None not in pair:
-            self.history.append(pair)
+            self.history.append((self._step, pair))
             self._pairs += 1
         self._begin_frame()
 
@@ -92,11 +92,12 @@ class BandTrace:
     def summary(self):
         latest = self._pair()
         complete = None not in latest
-        history = list(self.history) + ([latest] if complete else [])
+        history = (list(self.history) + ([(self._step, latest)] if complete else []))[-10:]
         return dict(lclimb_reported=self.climbing, force_samples=self._pairs + int(complete),
                     latest_ionic_step=self._step,
                     latest_perpendicular_and_optimizer_ev_per_ang=latest,
-                    recent_perpendicular_and_optimizer_ev_per_ang=history[-10:],
+                    recent_force_ionic_steps=[step for step, _ in history],
+                    recent_perpendicular_and_optimizer_ev_per_ang=[pair for _, pair in history],
                     mean_loop_seconds=self.elapsed / self.samples if self.samples else None)
 
 

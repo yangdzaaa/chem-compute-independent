@@ -64,6 +64,26 @@ def test_local_terminal_images(tmp_path):
         assert read(original) == row
         reached = original.replace(END, " reached required accuracy\n" + END)
         assert read(reached)["parser_blockers"] == []
+        # A native band table can push the last electronic iteration header
+        # outside the retained 256 KiB even when its entire force footer fits.
+        dense = HEADER + FRAME.replace(" POSITION", " EDIFF is reached\n" + PADDING + " POSITION") + END
+        outside = read(dense)
+        assert outside["outcar_ionic_step"] == 15 and outside["electronic_stop"] == "ediff_reported"
+        assert outside["required_accuracy"] == "not_reached"
+        assert outside["contcar_force_frame"]["status"] == "matching_positions"
+        failed = read(dense.replace("EDIFF is reached", "EDIFF was not reached"))
+        assert "outcar_final_electronic_failure" in failed["parser_blockers"]
+        mismatch = read(dense.replace("15(", "16("))
+        assert "oszicar_outcar_step_mismatch" in mismatch["parser_blockers"]
+        assert mismatch.get("neb_optimizer_max_force_ev_per_ang") is None
+        osz.unlink()
+        independent = read(dense)
+        assert independent["parser_blockers"] == ["oszicar_has_no_ionic_step", "internal_image_accuracy_not_reached"]
+        assert independent["ionic_step"] is None and independent["outcar_ionic_step"] == 15
+        assert independent["neb_optimizer_max_force_ev_per_ang"] == .03
+        assert independent["tangent_force_ev_per_ang"] == .2
+        assert read(dense + HEADER).get("outcar_ionic_step") is None
+        osz.write_text("15 F= -2 E0= -2\n")
         conflict = read(reached.replace(" Iteration 15( 1)", FRAME + " Iteration 15( 2)"))
         assert "duplicate_ionic_force_table" in conflict["parser_blockers"]
         assert conflict.get("neb_optimizer_max_force_ev_per_ang") is None

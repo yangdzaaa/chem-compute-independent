@@ -108,6 +108,8 @@ class LocalOutcarScan(NamedTuple):
     multiple_runs: bool
     fatal_markers: tuple[str, ...]
     duplicate_force_table: bool = False
+    last_ionic_step: int | None = None
+    last_electronic_stop: ElectronicStop = "unconfirmed"
 
 
 def scan_local_outcar(
@@ -133,9 +135,10 @@ def _scan_outcar(path: Path, size: int, limit: int, contents: bytes | None) -> t
     tail = ""
     carry = ""
     clean = True
+    stop: ElectronicStop = "unconfirmed"
 
     def consume(block: str) -> None:
-        nonlocal headers, previous, electronic, reset, tail, consumed, clean, carry, tables
+        nonlocal headers, previous, electronic, reset, tail, consumed, clean, carry, tables, stop
         consumed += len(block)
         if consumed > size:
             raise ValueError("neb_outcar_changed_during_scan")
@@ -145,6 +148,7 @@ def _scan_outcar(path: Path, size: int, limit: int, contents: bytes | None) -> t
             clean = False
             block = block.replace("\ufffd", "?").replace("\0", "?")
         headers += len(re.findall(r"(?im)^[ \t]*vasp\.\d", block))
+        cycle_start = 0
         for match in _FRAME_MARKERS.finditer(block):
             if match[1] is None:
                 tables += 1
@@ -155,6 +159,12 @@ def _scan_outcar(path: Path, size: int, limit: int, contents: bytes | None) -> t
             if step < previous or (step == previous and (scf == 1 or scf < electronic)):
                 reset = True
             previous, electronic = step, scf
+            cycle_start, stop = match.start(), "unconfirmed"
+        # A failure in the last electronic cycle may also precede the tail.
+        if stop != "failure_reported" and any(key in block for key in ("EDIFF", "NELM", "self-consistency")):
+            observed = electronic_stop(block[cycle_start:].splitlines())
+            if observed != "unconfirmed":
+                stop = observed
         # Some fatal patterns allow whitespace across a line boundary.
         markers.update(_fatal_markers(carry + block))
         if stripped := block.rstrip():
@@ -170,7 +180,11 @@ def _scan_outcar(path: Path, size: int, limit: int, contents: bytes | None) -> t
     iteration = None
     for match in _ITER.finditer(text):
         iteration = match
-    last = text[iteration.end():] if iteration else ""
+    # Dense band tables can put the final electronic iteration marker far
+    # before the retained tail. Only a stable single-run scan proves the
+    # entire tail then belongs to that iteration, not an earlier ionic step.
+    last_step = previous if clean and headers == 1 and not reset and previous > 0 else None
+    last = text[iteration.end():] if iteration else text if last_step and size > limit else ""
     if size > limit and iteration:
         # Already truncated: the immutable image cache only needs the final
         # cycle, not 256 KiB of earlier cycles per image. Keep the marker
@@ -184,7 +198,7 @@ def _scan_outcar(path: Path, size: int, limit: int, contents: bytes | None) -> t
     )
     return text, LocalOutcarScan(
         identity["source_sha256"], complete, headers > 1 or reset,
-        tuple(name for name, _, _ in _OUTCAR_FATAL_PATTERNS if name in markers), tables > 1,
+        tuple(name for name, _, _ in _OUTCAR_FATAL_PATTERNS if name in markers), tables > 1, last_step, stop,
     )
 
 
@@ -351,6 +365,7 @@ class VaspNebImageObservation(BaseModel):
     requested_workdir: str = Field(min_length=1)
     resolved_workdir: str | None = None
     ionic_step: int | float | None = None
+    outcar_ionic_step: int | None = Field(default=None, ge=1, exclude_if=lambda value: value is None)
     final_energy_ev: float | None = None
     energy_sigma0_ev: float | None = Field(
         default=None, allow_inf_nan=False, exclude_if=lambda value: value is None,
@@ -479,7 +494,8 @@ def parse_vasp_neb_observation(
         f"image:{image.image_id}:{blocker}" for image in images for blocker in image.parser_blockers
     )
     steps = {image.ionic_step for image in images if image.role == "internal" and image.ionic_step}
-    if len(steps) > 1:
+    outcar_steps = {image.outcar_ionic_step for image in images if image.role == "internal" and image.outcar_ionic_step}
+    if len(steps) > 1 or len(outcar_steps) > 1:
         blockers = (*blockers, "internal_ionic_step_mismatch")
     if request.snapshot_runtime_fatal_markers:
         blockers = (*blockers, "snapshot_runtime_fatal_markers_observed")
@@ -530,6 +546,9 @@ def _parse_image(image: VaspNebImageInput, scan: LocalOutcarScan | None = None) 
     # footer. It cannot repair a damaged or missing final ionic record.
     _, force_heading, tail = final_cycle.rpartition("TOTAL-FORCE")
     iterations = re.findall(r"\bIteration\s+(\d+)\s*\(\s*\d+\s*\)", final_cycle)
+    outcar_step = scan.last_ionic_step if scan else None
+    if outcar_step and not boundaries:
+        iterations = [str(outcar_step)]
     ionic_output = tail if force_heading or not iterations else ""
     outcar_energy, sigma, sigma0 = frame_energy(ionic_output)
     final_energy = outcar_energy
@@ -590,7 +609,7 @@ def _parse_image(image: VaspNebImageInput, scan: LocalOutcarScan | None = None) 
     scf_scope = final_cycle
     if not iterations and final_cycle.count("TOTAL-FORCE") > 1:
         scf_scope = "TOTAL-FORCE".join(final_cycle.rsplit("TOTAL-FORCE", 2)[1:])
-    stop = electronic_stop(scf_scope.splitlines())
+    stop = scan.last_electronic_stop if scan and outcar_step else electronic_stop(scf_scope.splitlines())
     if stop == "failure_reported":
         blockers.append("outcar_final_electronic_failure")
     if final_energy is None:
@@ -638,8 +657,12 @@ def _parse_image(image: VaspNebImageInput, scan: LocalOutcarScan | None = None) 
             blockers.append("neb_tangent_projection_invalid")
         elif scan and scan.complete:
             blockers.append("neb_tangent_projection_missing")
+        # A missing file is not a contradictory footer. Preserve independent
+        # printed OUTCAR forces only for a numbered single-run observation;
+        # the missing-OSZICAR blocker and its null ionic_step remain intact.
+        standalone = outcar_step is not None and not (oszicar and oszicar.exists)
         if any(b.startswith("oszicar_") or b in {"duplicate_ionic_force_table", "latest_cycle_energy_missing"}
-               for b in blockers):
+               for b in blockers if not (standalone and b == "oszicar_has_no_ionic_step")):
             optimizer_max = tangent = None
     return VaspNebImageObservation(
         image_id=image.image_id,
@@ -647,6 +670,7 @@ def _parse_image(image: VaspNebImageInput, scan: LocalOutcarScan | None = None) 
         requested_workdir=image.requested_workdir,
         resolved_workdir=image.resolved_workdir,
         ionic_step=ionic_step,
+        outcar_ionic_step=outcar_step,
         final_energy_ev=final_energy,
         energy_sigma0_ev=sigma0,
         max_force_ev_per_ang=max_force,

@@ -319,6 +319,7 @@ def test_force_trace_does_not_promote_the_last_good_pair(tail):
     assert report["recent_perpendicular_and_optimizer_ev_per_ang"] == [[.22, .07]] * (
         2 if "Iteration" in tail else 1
     )
+    assert report["recent_force_ionic_steps"] == ([1, 2] if "Iteration" in tail else [1])
     for line in (" vasp.6.2.1\n" + frame(1, -1, "")).splitlines(keepends=True):
         trace.consume(line)
     restart = trace.summary()

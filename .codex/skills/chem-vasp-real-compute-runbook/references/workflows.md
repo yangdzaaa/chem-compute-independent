@@ -666,6 +666,8 @@ An unreadable PROCAR header leaves the independent DOS and band edges available.
 
 本地 OUTCAR 超过 256 KiB 尾窗时，按整条带额外最多 128,000,000 字节流式核对完整日志。单段、正常结尾但未达精度的内图会报告 `internal_image_accuracy_not_reached`，可读同一步的能量和力。截断、拼接、扫描期间有变化或超出预算时，缺失证据保持未知。远端尾窗不能替代本地全日志。发现致命标记先核实作业与输出来源。缺证、异常或未收敛的路径不报告势垒或过渡态。
 
+本地单段全日志扫描另报 `outcar_ionic_step`，即使电子步表头早于尾窗也能核对。`ionic_step` 仍来自 OSZICAR。仅缺 OSZICAR 时，可查看同一步 OUTCAR 的 `neb_optimizer_max_force_ev_per_ang` 和有符号切向投影 `tangent_force_ev_per_ang`，不以原始笛卡尔最大力替代。核对端点 `poscar_force_frame` 和内图 `contcar_force_frame`，如有 `different_positions`，先复核原子排序与结构来源，不将这些能量直接归到当前结构，也不据此确认势垒。
+
 逐像进展只在同一作业、同一分配周期、编号连续且唯一的前后快照间比较。电子步推进不代表完成离子步。垂直力与优化器最大力分别核对同一步，缺项不从旧步补。若 OUTCAR 已有更新的离子能量表而 OSZICAR 滞后，等文件同步后重读。切向投影缺失或不一致时保留独立可核对的优化器摘要，暂停逐原子归因和势垒判定。
 
 续算预览核对所有内图的步号。有原生终态 OUTCAR 时，还会将最后力表的坐标与 CONTCAR 作周期最小镜像比较。没有离子日志的独立几何暂存无法证明步号。核对 `checkpoint_step`、端点和各图结构哈希后再决定是否继续。几何重启可用不代表路径达标。
@@ -772,7 +774,7 @@ moment_atoms_1based 选取 1–32 个 POSCAR 序号，省略时每图取绝对�
 
 用 output_activity 筛查长时间无输出。仅对同一运行中的作业比较连续快照。静默超过 900 秒且超过已知最近电子步耗时的十倍时，按全部或部分图像提示。同步等待、缓冲和慢步都可能引起静默。不得据此自动取消。
 
-VTST 回执的 `recent_perpendicular_and_optimizer_ev_per_ang` 是最近十对完整记录，每对依次为垂直力和优化器最大力。核对当前帧时看 `latest_ionic_step` 和 `latest_perpendicular_and_optimizer_ev_per_ang`。Excel 的 F、G 列只采用当前帧，缺值留空，I 列列出可读的 OUTCAR 步号。逐像步号不一致或无法与 neb.dat 对齐时，不用这些力判断整带收敛。`lclimb_reported` 仅表示 VASP 打印的设置。
+VTST 回执的 `recent_perpendicular_and_optimizer_ev_per_ang` 是最近十对完整记录，每对依次为垂直力和优化器最大力。对应步号见同序的 `recent_force_ionic_steps`；缺号不按列表位置推算。末步截断时历史仍可读，但不能把上一完整步当成本步。核对当前帧时看 `latest_ionic_step` 和 `latest_perpendicular_and_optimizer_ev_per_ang`。Excel 的 F、G 列只采用当前帧，缺值留空，I 列列出可读的 OUTCAR 步号。逐像步号不一致或无法与 neb.dat 对齐时，不用这些力判断整带收敛。`lclimb_reported` 仅表示 VASP 打印的设置。
 
 ## 路径导出与鞍点候选
 
