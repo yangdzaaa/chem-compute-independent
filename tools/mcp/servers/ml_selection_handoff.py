@@ -63,11 +63,25 @@ class EmtResume(BaseModel):
     partial_round: EmtRound
 
 
-class SelectionStructures(BaseModel):
-    """Reuse original DOS samples or the pinned mixed CSV. Preview only."""
-
+class _PreviewSettings(BaseModel):
     model_config = SelectionSource.model_config
     workdir: str
+    task_family: Literal["static", "relax"]
+    periodic_boundary_flags: list[bool] = Field(min_length=3, max_length=3)
+    kpoints: list[Annotated[int, Field(ge=1)]] = Field(min_length=3, max_length=3)
+    incar_overrides: dict[str, str | int | float | bool] = Field(default_factory=dict)
+    parameter_reasons: dict[str, str] = Field(default_factory=dict)
+
+
+class StreamSelection(_PreviewSettings):
+    """Preview only the current stream page's pinned family selection."""
+
+    expected_plan_sha256: str = Field(pattern="^[0-9a-f]{64}$")
+
+
+class SelectionStructures(_PreviewSettings):
+    """Reuse original DOS samples or the pinned mixed CSV. Preview only."""
+
     samples: Annotated[list[JsonDict], Field(min_length=1)] | DosRequestRef | Literal["mixed_csv"] = Field(
         description="Original DOS samples/request or mixed_csv for follow_up with a pinned plan and POSCARs.",
     )
@@ -79,11 +93,6 @@ class SelectionStructures(BaseModel):
     emt_feedback: Literal["prepare"] | SavedRegression | EmtReuse | EmtPartial | EmtResume | None = Field(
         default=None, description="Mixed CSV only. Prepare local EMT calls or check pinned results by sample ID, or reuse an accepted round.",
     )
-    task_family: Literal["static", "relax"]
-    periodic_boundary_flags: list[bool] = Field(min_length=3, max_length=3)
-    kpoints: list[Annotated[int, Field(ge=1)]] = Field(min_length=3, max_length=3)
-    incar_overrides: dict[str, str | int | float | bool] = Field(default_factory=dict)
-    parameter_reasons: dict[str, str] = Field(default_factory=dict)
     expected_plan_sha256: str | None = Field(default=None, pattern="^[0-9a-f]{64}$")
 
 
@@ -242,20 +251,38 @@ def _mixed_preview(
     project: Path, plan: JsonDict, options: SelectionStructures, settings: JsonDict,
 ) -> JsonDict:
     """Only the freshly recomputed, hash-pinned shortlist may supply file references."""
-    from servers.ml_reopen import _structure_reader
-
     if not options.expected_plan_sha256 or options.additional_sources:
         raise ValueError("mixed_csv_requires_expected_plan_sha256_and_single_workdir")
     if plan["status"] != "review_only" or not plan["selected"]:
         raise ValueError("mixed_csv_requires_nonempty_follow_up")
-    root = _workdir(project, options.workdir)
+    return _poscar_preview(project, plan, options.workdir, settings, "mixed_csv")
+
+
+def stream_selected_structures(project: Path, page: JsonDict, options: StreamSelection) -> JsonDict:
+    """Use only the selection replayed from the same pinned pool and ranking."""
+    plan = page.get("follow_up")
+    if not plan or plan["status"] != "review_only" or not plan["selected"]:
+        raise ValueError("stream_requires_nonempty_follow_up")
+    if options.expected_plan_sha256 != plan["plan_sha256"]:
+        raise ValueError("selected_structure_plan_mismatch")
+    settings = options.model_dump(exclude={"workdir", "expected_plan_sha256"}, exclude_unset=True)
+    bound = dict(plan, pool_sha256=page["pool_sha256"], model_sha256=page["model_sha256"])
+    return _poscar_preview(project, bound, options.workdir, settings, "stream")
+
+
+def _poscar_preview(
+    project: Path, plan: JsonDict, workdir: str, settings: JsonDict, origin: Literal["mixed_csv", "stream"],
+) -> JsonDict:
+    from servers.ml_reopen import _structure_reader
+
+    root = _workdir(project, workdir)
     read = _structure_reader(project)
     items, blocked = {}, {}
     for choice in plan["selected"]:
         key = choice["sample_id"]
         try:
-            if not choice["poscar_path"] or not choice["structure_sha256"]:
-                raise _SelectionIssue("mixed_csv_poscar_path_and_structure_sha256_required")
+            if not choice.get("poscar_path") or not choice.get("structure_sha256"):
+                raise _SelectionIssue(f"{origin}_poscar_path_and_structure_sha256_required")
             relative = Path(choice["poscar_path"])
             if relative.is_absolute() or ".." in relative.parts or relative.name.upper().startswith("POTCAR"):
                 raise _SelectionIssue("invalid_local_attachment")
@@ -278,9 +305,10 @@ def _mixed_preview(
             blocked[key] = "structure_path_unavailable"
         except (KeyError, TypeError, ValueError, ArithmeticError) as exc:
             blocked[key] = ("structure_digest_mismatch" if str(exc) == "candidate_poscar_digest_mismatch"
-                            else "invalid_mixed_csv_structure")
+                            else f"invalid_{origin}_structure")
     result = dict(
-        plan_sha256=plan["plan_sha256"], pool_sha256=plan["pool_sha256"], artifact_sha256=plan["artifact_sha256"],
+        plan_sha256=plan["plan_sha256"], pool_sha256=plan["pool_sha256"],
+        **({"model_sha256": plan["model_sha256"]} if origin == "stream" else {"artifact_sha256": plan["artifact_sha256"]}),
         items=items, blocked=blocked, submission_requested=False, preview_only=True, source_xml_reread=False,
         scope="Pinned POSCAR bytes only; correspondence to descriptors and label method not independently verified.",
     )

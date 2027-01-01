@@ -42,6 +42,11 @@ MAIN_PYTHON = str(B_DRIVE_MAIN_PYTHON)
 def tools() -> list[ToolSpec]:
     from servers.ml_collected_label_update import tools as collected_label_update_tools
     from servers.ml_label_update import tools as label_update_tools
+    from servers.ml_selection_handoff import StreamSelection
+
+    stream = _dataset_schema("request", StreamingRequest)
+    handoff = _dataset_schema("selection_structures", StreamSelection)
+    stream["properties"]["selection_structures"] = handoff["properties"]["selection_structures"]
 
     return [
         *label_update_tools(),
@@ -57,10 +62,12 @@ def tools() -> list[ToolSpec]:
                 "Use next_rank_offset as rank_offset for the next page, holding other filters fixed. "
                 "Optional follow_up reviews one candidate per family on a pinned page. "
                 "Replay next_call unchanged for more families within the remaining review budget. "
+                "With row poscar_path and structure_sha256, replay the same review with top-level "
+                "selection_structures.expected_plan_sha256 for selected-only input previews. "
                 "No training or dispatch. Repeat a partial request to continue. "
                 "Use absolute paths and the artifact_sha256 from grouped_regression_v1."
             ),
-            input_schema=_dataset_schema("request", StreamingRequest),
+            input_schema=stream,
             handler=ml_data_stream_candidates,
             annotations={"readOnlyHint": False, "destructiveHint": False,
                          "idempotentHint": False, "openWorldHint": False},
@@ -214,6 +221,8 @@ def ml_data_stream_candidates(arguments: JsonDict) -> JsonDict:
         configured_execution_mode,
     )
 
+    from servers.ml_selection_handoff import StreamSelection, stream_selected_structures
+
     mode = active_execution_mode() or configured_execution_mode()
     result: JsonDict = dict(
         operation="stream_candidates", status="BLOCK", execution_mode=mode.value,
@@ -226,6 +235,11 @@ def ml_data_stream_candidates(arguments: JsonDict) -> JsonDict:
     try:
         project = resolve_project_root(arguments["project_root"])
         request = StreamingRequest.model_validate(arguments["request"])
+        selection = None
+        if "selection_structures" in arguments:
+            if not (request.follow_up or request.resume_review):
+                raise ValueError("stream_requires_nonempty_follow_up")
+            selection = StreamSelection.model_validate(arguments["selection_structures"])
         directory = Path(request.checkpoint_dir)
         sources = [Path(request.source_path), *(Path(m.path) for m in request.models)]
         for path in [*sources, directory]:
@@ -239,6 +253,8 @@ def ml_data_stream_candidates(arguments: JsonDict) -> JsonDict:
             raise ValueError("invalid_stream_project_path")
         result.update(side_effects_executed=None, side_effect_level="P1_local_write")
         page: JsonDict = screen_file(request)
+        if selection:
+            page["selection_structures"] = stream_selected_structures(project, page, selection)
         review = page.get("follow_up")
         if review and (
             review["status"] in ("review_only", "no_eligible_family")

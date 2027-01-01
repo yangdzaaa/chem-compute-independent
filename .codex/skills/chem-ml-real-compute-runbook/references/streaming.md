@@ -80,3 +80,13 @@
 - 仅从本页按全局名次选取；复用评分，但要扫描完整源文件的关联键，避免漏掉通过页外样本或同一结构相连的家族。这里的多样性指关联家族，不保证不同元素、材料类别或描述符距离。若名额有余且仍有下一页，原样传递结果中的 `next_call` 给 `chem_compute_call_tool`。即使本页没有新家族也可接续。每次只前进一页；恢复时复查前页排名、复核摘要及全库关联，自动扣除已选名额并排除这些家族。用 `follow_up.selected` 汇总各页，不要重复累计重试同一页的结果。没有 `next_call` 时停止本轮；单独的 `next_rank_offset` 仅供看排名。不要把 `resume_review` 与 `follow_up` 混传。游标用于复核一致性，不是授权、持久账本或防篡改签名。
 - `follow_up.selected` 给出原名次、预测、行号（SQLite 为 position）、材料/母体/任务以及来源摘要。核对源快照、任务及实际结构，不将身份声明当成已验证的结构。复核结果随调用返回，`plan_sha256` 覆盖复核内容，不改写原排名文件。
 - 沿用混合表复核规则。预算为零、基线未改善或模型评估未知时不自动列名，仍可人工查阅 `top`。仅限独立复核，不是联合贝叶斯采集、资源预留或提交授权。
+
+### 只为入选的结构准备预览
+
+给原候选行附上 `poscar_path`（相对同一工作目录）和 `structure_sha256`（该 POSCAR 原始字节的 SHA-256，不是几何指纹）。先按上节复核，取当前非空页的 `follow_up.plan_sha256`。保持该页的 `request` 不变（含原 `follow_up` 或 `resume_review`），在 `arguments` 内与 `request` 同级增加：
+
+```json
+{"selection_structures":{"workdir":"/project","expected_plan_sha256":"替换为本页计划摘要","task_family":"static","periodic_boundary_flags":[true,true,true],"kpoints":[8,8,8]}}
+```
+
+按体系指定周期性、任务和采样参数，不照搬示例。只读本页入选项的结构；按 `selection_structures.items[sample_id]` 核对 `selection`、`structure_sha256`、`canonical_call` 与 `preview_call`，不根据行号猜文件。检查 `blocked`，缺件、元素或摘要不符的项没有调用，不会自动递补。换序或更换源文件后须重新筛选并固定新计划；换页用该页自己的摘要。只返回预览参数，不写计算输入或提交，不证明描述符和结构对应，也不把筛选模型的能量当作 DFT 标签。

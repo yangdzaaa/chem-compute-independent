@@ -1050,3 +1050,46 @@ def test_review_next_call_replays_pinned_plan_and_skips_empty_family_page(tmp_pa
         third = run(second["next_call"]["arguments"])
         assert third["follow_up"]["review_sample_ids"] == ["c"]
         assert "next_call" not in third and third["next_rank_offset"] is not None
+
+
+def test_preview_only_pinned_selected_poscars_across_pages(tmp_path, fitted, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools/mcp"))
+    from chem_compute_core.execution_mode import execution_mode_scope
+    from servers.ml_data import ml_data_stream_candidates as run
+
+    rows = [candidate("z")]
+    for key, scale in [("b", 4), ("a", 3)]:
+        path = tmp_path / f"{key}.poscar"
+        path.write_text(f"Fe\n{scale}\n1 0 0\n0 1 0\n0 0 1\nFe\n1\nDirect\n0 0 0\n")
+        rows.append(candidate(key) | dict(
+            poscar_path=path.name, structure_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+        ))
+    args = dict(project_root=str(tmp_path), request=write_pool(tmp_path, rows, fitted) | dict(top_k=1))
+    with execution_mode_scope("assist"):
+        first = run(args)
+        args["request"]["follow_up"] = dict(budget=3, expected_ranking_file_sha256=first["ranking_file_sha256"])
+        plan = run(args)["follow_up"]
+        options = dict(
+            task_family="static", periodic_boundary_flags=[True]*3, kpoints=[4]*3,
+            workdir=str(tmp_path), expected_plan_sha256=plan["plan_sha256"],
+        )
+        checked = run(dict(args, selection_structures=options))
+        batch = checked["selection_structures"]
+        assert set(batch["items"]) == {"a"} and not batch["submission_requested"]
+        item = batch["items"]["a"]
+        assert item["selection"]["line"] == 3
+        preview = item["preview_call"]["arguments"]
+        assert not preview["write"] and preview["expected_structure_sha256"] == rows[2]["structure_sha256"]
+        assert not Path(preview["workdir"]).exists()
+        second = checked["next_call"]["arguments"]
+        assert "selection_structures" not in second
+        assert run(dict(second, selection_structures=options))["blockers"] == ["selected_structure_plan_mismatch"]
+        options["expected_plan_sha256"] = run(second)["follow_up"]["plan_sha256"]
+        (tmp_path / "b.poscar").write_bytes((tmp_path / "a.poscar").read_bytes())
+        swapped = run(dict(second, selection_structures=options))
+        assert swapped["selection_structures"]["blocked"] == {"b": "structure_digest_mismatch"}
+        assert not swapped["selection_structures"]["items"]
+        third = swapped["next_call"]["arguments"]
+        options["expected_plan_sha256"] = run(third)["follow_up"]["plan_sha256"]
+        missing = run(dict(third, selection_structures=options))["selection_structures"]
+        assert not missing["items"] and "z" in missing["blocked"]

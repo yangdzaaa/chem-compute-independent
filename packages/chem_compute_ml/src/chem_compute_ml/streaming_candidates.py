@@ -20,7 +20,7 @@ from chem_compute_core.file_output import PinnedOutputDirectory, publish_new_byt
 from chem_compute_core.runtime_support import JsonDict
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator
 
-from chem_compute_ml.candidate_eligibility import family_review
+from chem_compute_ml.candidate_eligibility import ExactIdentifier, family_review
 from chem_compute_ml.feature_domain import feature_support
 from chem_compute_ml.grouped_regression import (
     GROUP_KEYS,
@@ -113,6 +113,9 @@ class _Row(Candidate):
     # Optional group, not a unique task/source. Omit when absent to retain
     # byte-identical row and ranking digests for previous JSONL files.
     structure_sha256: _SHA | None = Field(default=None, exclude_if=lambda v: v is None)
+    # A locator only. Bind to this exact normalized row; do not open attachments
+    # at score time, infer filenames from sample IDs, or change legacy digests.
+    poscar_path: ExactIdentifier | None = Field(default=None, max_length=4096, exclude_if=lambda v: v is None)
     material_id: _ID
     parent_id: _ID
     rotation_group: _ID
