@@ -2672,3 +2672,64 @@ def test_source_mcp_overview_large_cohort_resume_and_two_readers(tmp_path, size)
         for process in (first, second):
             process.kill()
             process.communicate(timeout=10)
+
+
+def test_saved_status_recovers_only_the_exact_committed_event_snapshot(overview, tmp_path, monkeypatch):
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+
+    mod, _ = overview
+    config = load_mcp_module("project_monitor_config")
+    storage = load_mcp_module("monitor_storage")
+    values = load_mcp_module("project_monitor_values")
+    tool = "chem_compute_project_status"
+    args = skill_example("chem-real-compute-orchestration", tool, case="saved_status_overview")
+    args.update(project_root=str(tmp_path))
+    monkeypatch.delenv("CHEM_COMPUTE_TASK_AUTHORITY_DSN", raising=False)
+    folder = config._monitor_directory(args, args["monitor_id"])
+    folder.mkdir(parents=True, exist_ok=True)
+    snapshot = dict(
+        status="partial", target="fixture", observed_at=values._utc_now(),
+        queue={"completeness": "complete", "jobs": []},
+        jobs={
+            "lookup_by_job": {
+                "101": dict(JobId="101", WorkDir="/calc/a", JobState="FAILED", ExitCode="1:0",
+                            StartTime="2025-10-10T12:00:00", detail_source="scontrol"),
+                "102": None,
+            },
+            "errors_by_job": {"102": {"failure_class": "scheduler_job_not_found"}},
+        },
+        transport_receipt={"status": "fixture", "execution_location": "fixture"},
+    )
+    digest = mod._hash(snapshot)
+    state = dict(
+        schema_version=values.MONITOR_SCHEMA, monitor_id=args["monitor_id"],
+        project_root=str(tmp_path.resolve()), status="interrupted", last_snapshot_sha256=digest,
+        settings=dict(target="fixture", remote_root="/calc", job_ids=["101", "102"],
+                      workdirs=["/calc/a", "/calc/b"], poll_seconds=30),
+    )
+    env = {"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path), "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path / "evidence"),
+           "CHEM_COMPUTE_TASK_AUTHORITY_DSN": ""}
+    with start_mcp_server("compute", env_overrides=env) as server:
+        initialize_mcp(server)
+        storage.write(folder, "process.json", {"pid": server.pid})
+        storage.write(folder, "state.json", state)
+        old = dict(snapshot, observed_at="2025-10-11T00:00:00Z")
+        storage.write(folder, f"snapshot-{mod._hash(old)}.json", old, immutable=True)
+        missing = call_mcp_tool(server, tool, args, 2)
+        assert missing["blockers"] == ["monitor_snapshot_missing"]
+        storage.write(folder, f"snapshot-{digest}.json", snapshot, immutable=True)
+        recovered = call_mcp_tool(server, tool, args, 3)
+        assert recovered["status"] == "partial", recovered.get("blockers")
+        assert recovered["snapshot_sha256"] == digest and recovered["snapshot_ref"].endswith("/" + digest)
+        assert "monitor_latest_missing_event_snapshot_verified" in recovered["issues"]
+        assert recovered["freshness"] == "historical" and not recovered["execution_performed"]
+        assert recovered["counts"] == {"failed": 1, "unknown": 1}
+        by_job = {row["job_id"]: row for row in recovered["jobs"]}
+        assert by_job["101"]["scheduler_terminal_confirmed"]
+        assert "scheduler_job_not_found" in by_job["102"]["warnings"]
+        assert missing["calculation_status"] == "unknown" and not missing["retry_submission_permitted"]
+        assert missing["next_action"] == "verify_monitor_binding_and_recheck_existing_jobs"
+        assert storage.read(folder, "latest_snapshot.json") is None
+        storage.write(folder, "latest_snapshot.json", old)
+        refused = call_mcp_tool(server, tool, args, 4)
+        assert refused["blockers"] == ["monitor_snapshot_hash_mismatch"]

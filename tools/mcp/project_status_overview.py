@@ -616,11 +616,17 @@ def _monitor(args):
                 row["identity_scope"] = "scheduler_allocation_only"
             rows.append(row)
         else:
-            rows.append(
-                dict(_unknown(job, None, "monitor_job_directory_unconfirmed"), observed_at=stamp)
-            )
+            row = _unknown(job, None, "monitor_job_directory_unconfirmed")
+            errors = (snapshot.get("jobs") or {}).get("errors_by_job") or {}
+            error = errors.get(job) if isinstance(errors, dict) else None
+            if isinstance(error, dict) and isinstance(error.get("failure_class"), str):
+                row["warnings"].append(error["failure_class"])
+            rows.append(dict(row, observed_at=stamp))
     heartbeat = state.get("worker_heartbeat") or {"status": "unknown"}
     issues = []
+    if receipt.get("recovered_from_event_snapshot"):
+        ref = receipt["snapshot_ref"]
+        issues.append("monitor_latest_missing_event_snapshot_verified")
     monitor_status = state["monitor"].get("status")
     age = _age(stamp)
     expected_window = heartbeat.get("expected_within_seconds")

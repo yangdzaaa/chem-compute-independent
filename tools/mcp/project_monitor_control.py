@@ -403,6 +403,17 @@ def background_monitor_control(arguments: JsonDict, *, read_only: bool = False) 
             else:
                 raise ValueError("monitor_snapshot_ref_invalid")
             snapshot = _stored_json(snapshot_path)
+            recovered = False
+            # An event can retain the exact committed sample independently
+            # of the mutable latest pointer. Never search for an older event
+            # or mask a corrupt, conflicting or linked latest file.
+            if (reference_value == "latest" and snapshot is None
+                    and not snapshot_path.exists() and not snapshot_path.is_symlink()
+                    and re.fullmatch(r"[0-9a-f]{64}", expected_hash)):
+                snapshot_path = directory / f"snapshot-{expected_hash}.json"
+                snapshot = _stored_json(snapshot_path)
+                snapshot_ref = prefix + expected_hash
+                recovered = True
             if snapshot is None or snapshot_path.is_symlink():
                 raise ValueError("monitor_snapshot_missing")
             digest = hashlib.sha256(_json_bytes(snapshot)).hexdigest()
@@ -411,6 +422,7 @@ def background_monitor_control(arguments: JsonDict, *, read_only: bool = False) 
             return {
                 "status": "ok",
                 "snapshot_ref": snapshot_ref,
+                **({"recovered_from_event_snapshot": True} if recovered else {}),
                 "snapshot_sha256": digest,
                 "snapshot": snapshot,
                 "can_promote_to_success": False,

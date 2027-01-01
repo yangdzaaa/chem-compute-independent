@@ -24,7 +24,11 @@ def authority_backend() -> str:
     return "postgresql" if (os.environ.get("CHEM_COMPUTE_TASK_AUTHORITY_DSN") or "").strip() else "sqlite"
 
 
-def lookup_hint(reason: str) -> dict[str, str]:
+def lookup_hint(reason: str) -> dict[str, str | bool]:
+    if reason in {"monitor_snapshot_missing", "monitor_snapshot_hash_mismatch",
+                  "monitor_snapshot_changed_during_read"}:
+        return {"calculation_status": "unknown", "retry_submission_permitted": False,
+                "next_action": "verify_monitor_binding_and_recheck_existing_jobs"}
     if reason != "monitor_not_found":
         return {}
     return {"monitor_authority": authority_backend(), "next_action": "check_project_evidence_and_authority"}
