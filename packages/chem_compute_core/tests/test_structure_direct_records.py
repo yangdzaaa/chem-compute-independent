@@ -401,3 +401,38 @@ def test_missing_coordinates_and_ambiguous_extxyz_fields(columns, row, error):
 
     with pytest.raises(ValueError, match=error):
         read_xyz_record(f"1\nProperties={columns}\n{row}\n".encode(), None)
+
+
+@pytest.mark.parametrize("assemble", [True, False])
+def test_wide_ctab_labels_survive_ring_and_conformer_export(tmp_path, assemble):
+    source = tmp_path / "mapped.sdf"
+    product = tmp_path / "product.sdf"
+    mol = Chem.MolFromSmiles("[O-:1274]CCCBr" if assemble else "[NH2:1274]CCO")
+    with Chem.SDWriter(str(source)) as writer:
+        writer.SetForceV3000(True)
+        writer.write(mol)
+    with _router(tmp_path) as run:
+        if assemble:
+            result = run(
+                "structure_build_reaction_complex",
+                dict(
+                    fragment_paths=[str(source)],
+                    output_path=str(product),
+                    assembly=dict(
+                        reaction_smarts="[O-:1][C:2][C:3][C:4][Br:5]>>[O+0:1]1[C:2][C:3][C:4]1.[Br-:5]"
+                    ),
+                ),
+            )
+            [candidate] = result["candidates"]
+            assert candidate["canonical_smiles"] == "C1COC1.[Br-]"
+            index = candidate["output_to_source"].index([0, 0])
+        else:
+            result = run(
+                "structure_conformer_search",
+                dict(input_path=str(source), output_path=str(product), num_conformers=2),
+            )
+            index = result["output_to_source"].index(0)
+        identity = run("structure_check_connectivity", dict(structure_path=str(product)))[
+            "identity_record"
+        ]
+        assert identity["source_atom_mapping"][index]["atom_map_number"] == 1274

@@ -259,10 +259,13 @@ def prepare_molecule(action: str, args: dict[str, Any]) -> dict[str, Any]:
         math.isfinite(v) for point in mol.GetConformer(selected).GetPositions() for v in point
     ):
         raise PreparationError("nonfinite_coordinates")
+    # A V2000 CTAB would silently truncate wide atom map labels on readback.
+    labels = [atom.GetAtomMapNum() for atom in mol.GetAtoms()]
+    wide_labels = any(label > 999 for label in labels)
     text = (
         Chem.MolToXYZBlock(mol, confId=selected)
         if fmt == "xyz"
-        else Chem.MolToMolBlock(mol, confId=selected)
+        else Chem.MolToMolBlock(mol, confId=selected, forceV3000=wide_labels)
     )
     identity["canonical_smiles"] = Chem.MolToSmiles(Chem.RemoveHs(mol), isomericSmiles=True)
     if fmt == "sdf":
@@ -291,6 +294,7 @@ def prepare_molecule(action: str, args: dict[str, Any]) -> dict[str, Any]:
         with Chem.SDWriter(buf) as writer:
             if ensemble:
                 fields.append("cc_rdkit_screening")
+            writer.SetForceV3000(wide_labels)
             writer.SetProps(fields)
             if not ensemble:
                 writer.write(mol, confId=selected)
@@ -316,6 +320,7 @@ def prepare_molecule(action: str, args: dict[str, Any]) -> dict[str, Any]:
             if (
                 check.GetNumAtoms() != mol.GetNumAtoms()
                 or check.GetNumBonds() != mol.GetNumBonds()
+                or [atom.GetAtomMapNum() for atom in check.GetAtoms()] != labels
                 or not check.HasSubstructMatch(mol, useChirality=True)
             ):
                 raise PreparationError("conformer_graph_round_trip_mismatch")

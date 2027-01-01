@@ -254,7 +254,10 @@ def assemble_sd_records(contents: list[bytes], options: _Assembly) -> tuple[str,
     representatives: dict[str, Mol] = {}
     buffer = io.StringIO()
     with Chem.SDWriter(buffer) as writer:
-        writer.SetForceV3000(coordination)
+        # V2000 has only three columns for each CTAB atom map number.
+        writer.SetForceV3000(
+            coordination or any(a.GetAtomMapNum() > 999 for m in parents for a in m.GetAtoms())
+        )
         for mol, origins in matches:
             smiles = _graph_smiles(mol)
             graph_id = identity(["isomeric_graph_v1", smiles])
@@ -306,6 +309,8 @@ def assemble_sd_records(contents: list[bytes], options: _Assembly) -> tuple[str,
             )
             or [a.GetAtomicNum() for a in check.GetAtoms()]
             != [a.GetAtomicNum() for a in expected.GetAtoms()]
+            or [a.GetAtomMapNum() for a in check.GetAtoms()]
+            != [a.GetAtomMapNum() for a in expected.GetAtoms()]
             or check.GetNumAtoms() != row["atom_count"]
             or check.GetNumBonds() != row["bond_count"]
         ):
