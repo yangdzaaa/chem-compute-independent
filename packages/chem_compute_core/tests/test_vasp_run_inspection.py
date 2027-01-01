@@ -486,6 +486,40 @@ def test_project_anomaly_filter_includes_force_and_scf(probe):
     assert result["anomaly_reason_counts"]["scf_unhealthy"] == 1
 
 
+def test_project_progress_question_keeps_unavailable_terminal_output_across_pages(probe, tmp_path):
+    inspect, calls = probe
+    question = "看下这批计算进度\uff0c哪些真的需要我管\uff1f"
+    catalog = load_chem_mcp_server().chem_compute_list_tools(
+        dict(server="compute", query=question, detail="index")
+    )
+    assert {"chem_compute_project_tasks", "chem_compute_project_status"} <= {
+        row["name"] for row in catalog["tools"]
+    }
+    outcar = tmp_path / "4" / "OUTCAR"
+    original = outcar.read_bytes()
+    outcar.unlink()
+    ids = list(range(1, 9))
+    args = dict(project=True, anomalies_only=True, limit=2)
+    first = inspect(ids, **args)
+    assert first["counts"] == {"running": 4, "completed": 3, "pending": 1}
+    assert first["anomaly_jobs"] == 5
+    rows = list(first["jobs"])
+    page = first
+    while page["next_offset"] is not None:
+        page = inspect(ids, **args, page_token=first["page_token"], offset=page["next_offset"])
+        assert page["reads"] == 0 and not calls
+        rows.extend(page["jobs"])
+    assert [row["job_id"] for row in rows] == ["2", "3", "4", "5", "8"]
+    missing = rows[2]
+    assert missing["anomaly_reasons"] == ["terminal_output_unavailable"]
+    assert "OUTCAR" in missing["next_step"] and "chem_compute_project_tasks" in missing["next_step"]
+    assert missing["progress_status"] == "observed" and not outcar.exists()
+
+    outcar.write_bytes(original)
+    updated = inspect(ids, project=True, anomaly_reasons=["terminal_output_unavailable"])
+    assert not updated["jobs"] and updated["anomaly_jobs"] == 4
+
+
 def test_bounded_delivery_keeps_anomalies_and_detail_reference(probe, monkeypatch):
     inspect, _ = probe
     monitor = load_mcp_module("servers.remote_monitor_snapshot")

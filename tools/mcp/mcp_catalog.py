@@ -638,6 +638,7 @@ def project_action_tools(_handlers, native_output_definitions, native_output_sch
         ToolSpec(
             name="chem_compute_project_status",
             description=(
+                "项目任务计算进度与异常诊断: 只预览用 execute=false, 实查时按 anomalies_only 筛选, 跟随 next_page_cursor。"
                 "Check a task by task_id with bounded live progress, or use include_progress=false "
                 "for scheduler only. One overview call accepts task_ids, expected_jobs, "
                 "status_scope=project (recorded jobs or TSV manifest_path), or monitor_id "

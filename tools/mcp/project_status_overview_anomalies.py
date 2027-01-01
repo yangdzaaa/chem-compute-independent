@@ -4,6 +4,7 @@ ANOMALY_REASONS = (
     "scheduler_failure",
     "scheduler_unknown",
     "terminal_unconfirmed",
+    "terminal_output_unavailable",
     "dependency_unsatisfied",
     "binding_conflict",
     "engine_error",
@@ -41,6 +42,12 @@ def anomaly_reasons(row):
         reasons.append("scheduler_failure")
     if status == "unknown":
         reasons.append("scheduler_unknown")
+    # OSZICAR can show progress even when the final OUTCAR is unavailable.
+    # Do not infer a missing file from a scheduler-only read or a running job.
+    if (status == "completed" and row.get("scheduler_terminal_confirmed")
+            and row.get("identity") == "matched" and not row.get("neb_progress")
+            and "outcar_unavailable" in (row.get("inspection_blockers") or ())):
+        reasons.append("terminal_output_unavailable")
     if row.get("terminal_unconfirmed"):
         reasons.append("terminal_unconfirmed")
     if row.get("reason") == "DependencyNeverSatisfied":
@@ -91,6 +98,8 @@ def reason_unconfirmed(reason, row):
             reason == "structure_review" and
             ((row.get("inspection") or {}).get("structure") or {}).get("status") != "intact"
         )
+    if reason == "terminal_output_unavailable":
+        return row.get("inspection_status") != "observed" or status != "completed"
     if reason == "engine_error":
         if row.get("engine_evidence"):
             return (row.get("progress") or {}).get("termination_observed") is not True
