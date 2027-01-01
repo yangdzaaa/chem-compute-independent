@@ -56,6 +56,7 @@ def tools() -> list[ToolSpec]:
                 "Exact global top K after duplicate, conflict and known-group isolation. "
                 "Use next_rank_offset as rank_offset for the next page, holding other filters fixed. "
                 "Optional follow_up reviews one candidate per family on a pinned page. "
+                "Replay next_call unchanged for more families within the remaining review budget. "
                 "No training or dispatch. Repeat a partial request to continue. "
                 "Use absolute paths and the artifact_sha256 from grouped_regression_v1."
             ),
@@ -237,7 +238,26 @@ def ml_data_stream_candidates(arguments: JsonDict) -> JsonDict:
                 or any(p.is_relative_to(directory) or not p.is_file() for p in sources)):
             raise ValueError("invalid_stream_project_path")
         result.update(side_effects_executed=None, side_effect_level="P1_local_write")
-        return {**result, **screen_file(request)}
+        page: JsonDict = screen_file(request)
+        review = page.get("follow_up")
+        if review and (
+            review["status"] in ("review_only", "no_eligible_family")
+            and page["next_rank_offset"] is not None
+            and len(review["review_sample_ids"]) < review["budget"]
+        ):
+            following = request.model_dump(mode="json", exclude_none=True, exclude={"follow_up", "resume_review"})
+            following.update(
+                rank_offset=page["next_rank_offset"],
+                resume_review=dict(
+                    previous={k: review[k] for k in ("expected_ranking_file_sha256", "budget", "exclude_sample_ids")},
+                    plan_sha256=review["plan_sha256"],
+                ),
+            )
+            page["next_call"] = dict(
+                server="ml-data", tool="ml_data_stream_candidates", execution_mode=mode.value,
+                arguments=dict(project_root=str(project), request=following),
+            )
+        return {**result, **page}
     except AuthorizationTicketRootPolicyError as exc:
         return dict(result, blockers=[exc.code])
     except (ValidationError, KeyError, TypeError, AttributeError, IndexError, OverflowError,

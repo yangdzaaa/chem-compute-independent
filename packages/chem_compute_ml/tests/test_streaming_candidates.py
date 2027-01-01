@@ -1011,3 +1011,42 @@ def test_review_pinned_page_with_off_page_family_bridge(tmp_path, fitted):
         screen(raw, top_k=4, follow_up=pin)
     with pytest.raises(ValueError, match="unknown_exclusion"):
         screen(raw, follow_up=dict(pin, exclude_sample_ids=["absent"]))
+
+
+def test_review_next_call_replays_pinned_plan_and_skips_empty_family_page(tmp_path, fitted, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools/mcp"))
+    from chem_compute_core.execution_mode import execution_mode_scope
+    from servers.ml_data import ml_data_stream_candidates
+
+    # The last page connects the first two. The second page adds no new family.
+    rows = [candidate(key) for key in "abcd"]
+    rows.append(candidate("z") | dict(parent_id="pa", rotation_group="rb"))
+    raw = write_pool(tmp_path, rows, fitted) | dict(top_k=1)
+    args = dict(project_root=str(tmp_path), request=raw)
+    run = ml_data_stream_candidates
+    with execution_mode_scope("reproducible"):
+        first = run(args)
+        raw["follow_up"] = dict(budget=2, expected_ranking_file_sha256=first["ranking_file_sha256"])
+        review = run(args)
+        assert review["follow_up"]["review_sample_ids"] == ["a"]
+        call = review["next_call"]
+        assert call["execution_mode"] == "reproducible"
+        for change in ("budget", "rank_offset", "exclude_sample_ids"):
+            edited = json.loads(json.dumps(call["arguments"]))
+            previous = edited["request"]["resume_review"]["previous"]
+            if change == "rank_offset":
+                edited["request"]["rank_offset"] += 1
+            elif change == "budget":
+                previous["budget"] += 1
+            else:
+                previous["exclude_sample_ids"] = ["d"]
+            assert run(edited)["blockers"] == ["stream_review_cursor_mismatch"]
+        second = run(call["arguments"])
+        assert second["new_batches"] == 0
+        assert second["follow_up"]["status"] == "no_eligible_family"
+        assert second["follow_up"]["budget"] == 1
+        assert second["follow_up"]["exclude_sample_ids"] == ["a"]
+        assert run(call["arguments"])["next_call"] == second["next_call"]
+        third = run(second["next_call"]["arguments"])
+        assert third["follow_up"]["review_sample_ids"] == ["c"]
+        assert "next_call" not in third and third["next_rank_offset"] is not None

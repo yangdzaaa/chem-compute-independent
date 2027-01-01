@@ -76,6 +76,13 @@ class PageReview(_Record):
     )
 
 
+class ReviewCursor(_Record):
+    """Replay the immediately preceding pinned review. Not an authorization."""
+
+    previous: PageReview
+    plan_sha256: _SHA
+
+
 class StreamingRequest(_Record):
     source_path: str
     source_format: Literal["jsonl", "sqlite"] = Field(
@@ -92,6 +99,7 @@ class StreamingRequest(_Record):
     outside: Literal["explore", "exclude"]
     top_k: int = Field(ge=1, le=_MAX_PAGE)
     follow_up: PageReview | None = None
+    resume_review: ReviewCursor | None = None
     rank_offset: int = Field(default=0, ge=0, le=2**63 - 1)
     batch_size: int = Field(default=1024, ge=1, le=_MAX_ROWS)
     max_batches: int | None = Field(default=None, ge=1)
@@ -836,9 +844,11 @@ def _build_index(
 
 def _review_page(
     request: StreamingRequest, options: PageReview, handle: _Input, report: JsonDict,
+    previous: JsonDict | None = None,
 ) -> JsonDict:
-    """Reproject full-pool links, not just siblings visible on the page. Keep scores cached."""
-    top = {point["sample_id"]: point for point in report["top"]}
+    """Check both pages against one full-source family scan. Keep scores cached."""
+    pages = [report] if previous is None else [previous, report]
+    top = {point["sample_id"]: point for page in pages for point in page["top"]}
     sources = {}
     families: dict[str, str] = {}
     excluded = set(options.exclude_sample_ids)
@@ -882,6 +892,29 @@ def _review_page(
             visited.update(members)
             if not blocked:
                 families.update(dict.fromkeys(members, key))
+    if previous is not None and request.resume_review:
+        reviewed = _plan_review(previous, request.resume_review.previous, sources, families)
+        chosen = reviewed["review_sample_ids"]
+        remaining = options.budget - len(chosen)
+        if (
+            reviewed["plan_sha256"] != request.resume_review.plan_sha256 or remaining <= 0
+            or reviewed["status"] not in ("review_only", "no_eligible_family")
+        ):
+            raise ValueError("stream_review_cursor_mismatch")
+        blocked_groups = {families[key] for key in chosen}
+        families = {k: group for k, group in families.items() if group not in blocked_groups}
+        options = PageReview(
+            expected_ranking_file_sha256=hashlib.sha256(_ranking_bytes(report)).hexdigest(),
+            budget=remaining, exclude_sample_ids=[*options.exclude_sample_ids, *chosen],
+        )
+    return _plan_review(report, options, sources, families)
+
+
+def _plan_review(
+    report: JsonDict, options: PageReview, sources: JsonDict, families: dict[str, str],
+) -> JsonDict:
+    top = {point["sample_id"]: point for point in report["top"]}
+    families = {k: families[k] for k in top if k in families}
     status, ids = family_review(report["model_driven_expansion"], options.budget, top, families)
     review = dict(
         **options.model_dump(), status=status, eligible_families=len(set(families.values())),
@@ -892,9 +925,40 @@ def _review_page(
     return dict(review, plan_sha256=_digest(review))
 
 
+def _ranking_name(request: StreamingRequest, result: JsonDict) -> str:
+    suffix = "-lineage" if "training_label_provenance" in result else ""
+    return (
+        f"ranking-{_RANK_VERSION}{suffix}-{request.direction}-{request.outside}"
+        f"-{request.rank_offset}-{request.top_k}.json"
+    )
+
+
+def _previous_page(
+    request: StreamingRequest, cursor: ReviewCursor, directory: PinnedOutputDirectory,
+    index: _Index, handle: _Input, report: JsonDict,
+) -> JsonDict:
+    # Recompute on the same verified source and score index. Never accept an
+    # independently edited remaining budget or an incomplete exclusion list.
+    previous = request.model_copy(update={"rank_offset": request.rank_offset - request.top_k})
+    if previous.rank_offset < 0:
+        raise ValueError("stream_review_cursor_mismatch")
+    page = {**report, **_page(previous, directory, index, handle, _Progress())}
+    raw = _ranking_bytes(page)
+    if (
+        page["next_rank_offset"] != request.rank_offset
+        or hashlib.sha256(raw).hexdigest() != cursor.previous.expected_ranking_file_sha256
+        or _cached(directory, _ranking_name(previous, page), len(raw)) != raw
+    ):
+        raise ValueError("stream_review_cursor_mismatch")
+    return page
+
+
 def _screen(
     request: StreamingRequest, directory: PinnedOutputDirectory
 ) -> tuple[dict[str, object], _Progress]:
+    if request.follow_up and request.resume_review:
+        raise ValueError("stream_review_cursor_conflict")
+    reviewing = request.follow_up or request.resume_review
     models, seen, identities = _models(request)
     model = models[0]
     binding = dict(
@@ -943,7 +1007,7 @@ def _screen(
     ):
         marker = "stream-v1.sha256"
         existing = _cached(directory, marker, 64)
-        if existing is None and request.follow_up:
+        if existing is None and reviewing:
             raise ValueError("stream_review_requires_pinned_ranking")
         if existing is None:
             with os.scandir(directory.fd) as files:
@@ -953,7 +1017,7 @@ def _screen(
         elif existing != token.encode():
             raise ValueError("stream_checkpoint_binding_mismatch")
         index = _restore_index(directory, request, token)
-        if request.follow_up and index is None and request.expected_rows > _MAX_PAGE:
+        if reviewing and index is None and request.expected_rows > _MAX_PAGE:
             raise ValueError("stream_index_incomplete")
         build = index is None
         if index is None:
@@ -961,11 +1025,17 @@ def _screen(
         complete = index is not None
         if index is not None:
             result.update(_page(request, directory, index, handle, progress))
-            if request.follow_up:
+            if reviewing:
                 snapshot = dict(result, status="ok", complete=True)
-                if hashlib.sha256(_ranking_bytes(snapshot)).hexdigest() != request.follow_up.expected_ranking_file_sha256:
-                    raise ValueError("stream_review_requires_pinned_ranking")
-                result["follow_up"] = _review_page(request, request.follow_up, handle, result)
+                previous = None
+                if isinstance(reviewing, ReviewCursor):
+                    previous = _previous_page(request, reviewing, directory, index, handle, snapshot)
+                    options = reviewing.previous
+                else:
+                    options = reviewing
+                    if hashlib.sha256(_ranking_bytes(snapshot)).hexdigest() != options.expected_ranking_file_sha256:
+                        raise ValueError("stream_review_requires_pinned_ranking")
+                result["follow_up"] = _review_page(request, options, handle, snapshot, previous)
         for path, identity in identities.items():
             if _fingerprint(path.lstat()) != identity[:2] + identity[3:]:
                 raise ValueError("stream_model_changed")
@@ -1015,11 +1085,7 @@ def screen_file(request: StreamingRequest) -> dict[str, object]:
             # Keep transient progress and machine-specific paths out of it.
             # Older receipts omitted label evidence. Reuse their scores and
             # order, but never replace a previously published ranking.
-            suffix = "-lineage" if "training_label_provenance" in result else ""
-            name = (
-                f"ranking-{_RANK_VERSION}{suffix}-{request.direction}-{request.outside}"
-                f"-{request.rank_offset}-{request.top_k}.json"
-            )
+            name = _ranking_name(request, result)
             data = _ranking_bytes(result)
             existing = _cached(directory, name, len(data))
             if request.follow_up and existing is None:
