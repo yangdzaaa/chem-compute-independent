@@ -4,60 +4,13 @@ import json
 import subprocess
 import sys
 from collections.abc import Mapping
+from functools import cache
 from pathlib import Path
-from typing import Annotated, NoReturn, cast
+from typing import TYPE_CHECKING, Annotated, NoReturn, cast
 
 import typer
-from chem_compute_core.artifact_provenance import (
-    EvidencePackageAssemblyRequest,
-    assemble_evidence_package,
-    query_evidence_lineage,
-)
-from chem_compute_core.authorization import (
-    AuthorizationTicketModel,
-    build_compute_authorization_from_ticket,
-    validate_authorization_ticket_for_side_effect,
-)
-from chem_compute_core.contracts import (
-    ArtifactRole,
-    CalculationEngine,
-    CollectionPackage,
-    ComputeAuthorization,
-    DomainRef,
-    ExecutionPackage,
-    GateStatus,
-    MaterializedInputBundle,
-    ProbeResult,
-    RunHandle,
-    RunnerArtifactCollectionRequest,
-    RunnerCancelRequest,
-    RunnerLogStreamKind,
-    RunnerLogStreamRequest,
-    RunnerPollRequest,
-    RunnerSubmitRequest,
-    RuntimeContext,
-)
-from chem_compute_core.repair_contracts import (
-    ReentryDecisionRequest,
-    RepairAdmissionRequest,
-    RepairAttemptRecordRequest,
-)
-from chem_compute_core.stage_response import build_stage_response
 from pydantic import ValidationError
 
-from chem_compute_campaign import (
-    MissionSeedRequest,
-    ResearchDecisionPackageModel,
-    build_builtin_plugin_registry,
-    build_campaign_dry_run_cli_payload,
-    build_campaign_dry_run_cli_payload_from_spec,
-    build_campaign_plan_cli_payload,
-    build_campaign_spec_validation_cli_payload,
-    build_claim_review_cli_payload,
-    build_mission_seed,
-    compile_campaign_spec_from_research_decision,
-    compile_research_decision_task_graph,
-)
 from chem_compute_cli.services import app as services_app
 from chem_compute_cli.workbench import app as workbench_app
 from chem_compute_cli.worker import (
@@ -75,16 +28,18 @@ from chem_compute_cli.worker import (
 from chem_compute_cli.worker import (
     worker_inspect as worker_inspect,
 )
-from chem_compute_ops import (
-    LocalFakeRunner,
-    admit_repair_branch,
-    build_projection_surface_from_dry_run_payload,
-    record_reentry_decision,
-    record_repair_attempt,
-)
+
+if TYPE_CHECKING:
+    from chem_compute_core.contracts import (
+        CalculationEngine,
+        ComputeAuthorization,
+        ExecutionPackage,
+        RunHandle,
+    )
+
+    from chem_compute_ops import LocalFakeRunner
 
 _DEFAULT_WORKDIR = Path(".")
-_LOCAL_FAKE_RUNNER = LocalFakeRunner()
 
 _PLUGIN_INVENTORY_LIMITATIONS = [
     "Built-in registry discovery does not prove an external executable is installed.",
@@ -139,6 +94,8 @@ def dev_verify() -> None:
 
 
 def _plugin_inventory_item(engine: CalculationEngine) -> dict[str, object]:
+    from chem_compute_core.contracts import ProbeResult, RuntimeContext
+
     plugin_id = engine.engine_id
     family = engine.engine_family.value
     probe: ProbeResult = engine.probe(
@@ -159,6 +116,8 @@ def _plugin_inventory_item(engine: CalculationEngine) -> dict[str, object]:
 
 
 def _plugin_inventory_payload() -> dict[str, object]:
+    from chem_compute_campaign import build_builtin_plugin_registry
+
     registry = build_builtin_plugin_registry()
     registered_ids = set(registry.list_ids())
     items = [
@@ -254,6 +213,8 @@ def mission_create(
     ] = None,
 ) -> None:
     """Create a local Mission seed without execution side effects."""
+    from chem_compute_campaign import MissionSeedRequest, build_mission_seed
+
     try:
         receipt = build_mission_seed(
             MissionSeedRequest(
@@ -301,6 +262,12 @@ def decision_review(
     campaign_id: Annotated[str | None, typer.Option("--campaign-id")] = None,
 ) -> None:
     """Review a research decision package and preview TaskGraph compilation."""
+    from chem_compute_campaign import (
+        ResearchDecisionPackageModel,
+        compile_campaign_spec_from_research_decision,
+        compile_research_decision_task_graph,
+    )
+
     if (package_text is None) == (package_file is None):
         raise typer.BadParameter("provide exactly one of --package or --package-file")
     if package_file is not None:
@@ -394,6 +361,14 @@ def project_action(
         raise typer.Exit(1)
 
 
+@cache
+def _local_fake_runner() -> LocalFakeRunner:
+    """Share the in-memory runner across invocations without loading ops for other commands."""
+    from chem_compute_ops import LocalFakeRunner
+
+    return LocalFakeRunner()
+
+
 @run_app.command("submit")
 def run_submit(
     task_id: Annotated[str, typer.Option("--task-id")],
@@ -404,6 +379,8 @@ def run_submit(
     command: Annotated[str, typer.Option("--command")] = "fake-run",
 ) -> None:
     """Submit a local fake-runner request only when authorization is present."""
+    from chem_compute_core.contracts import MaterializedInputBundle, RunnerSubmitRequest
+
     authorization = _authorization_from_cli(
         schema_version="chem_compute.cli.run_submit.v1",
         authorization_id=authorization_id,
@@ -426,7 +403,7 @@ def run_submit(
         runner_profile=runner_profile,
         side_effect_field="runner_submit_performed",
     )
-    submit_result = _LOCAL_FAKE_RUNNER.submit(
+    submit_result = _local_fake_runner().submit(
         RunnerSubmitRequest(
             request_id=f"cli.submit.{task_id}",
             execution_package=_execution_package(
@@ -480,6 +457,8 @@ def run_observe(
     authorization_file: Annotated[Path | None, typer.Option("--authorization-file")] = None,
 ) -> None:
     """Poll a local fake-runner handle."""
+    from chem_compute_core.contracts import RunnerPollRequest
+
     authorization = _require_cli_authorization(
         schema_version="chem_compute.cli.run_observe.v1",
         action="run.observe",
@@ -494,7 +473,7 @@ def run_observe(
         runner_profile=runner_profile,
         side_effect_field="runner_action_performed",
     )
-    status = _LOCAL_FAKE_RUNNER.poll(
+    status = _local_fake_runner().poll(
         RunnerPollRequest(
             run_handle=_run_handle(run_id, task_id, runner_profile),
             authorization=authorization,
@@ -522,6 +501,8 @@ def run_logs(
     cursor: Annotated[str | None, typer.Option("--cursor")] = None,
 ) -> None:
     """Read local fake-runner logs."""
+    from chem_compute_core.contracts import RunnerLogStreamKind, RunnerLogStreamRequest
+
     authorization = _require_cli_authorization(
         schema_version="chem_compute.cli.run_logs.v1",
         action="run.logs",
@@ -536,7 +517,7 @@ def run_logs(
         runner_profile=runner_profile,
         side_effect_field="runner_action_performed",
     )
-    chunks = _LOCAL_FAKE_RUNNER.stream_logs(
+    chunks = _local_fake_runner().stream_logs(
         RunnerLogStreamRequest(
             run_handle=_run_handle(run_id, task_id, runner_profile),
             authorization=authorization,
@@ -566,6 +547,13 @@ def run_collect(
     authorization_file: Annotated[Path | None, typer.Option("--authorization-file")] = None,
 ) -> None:
     """Collect local fake-runner memory artifacts."""
+    from chem_compute_core.contracts import (
+        ArtifactRole,
+        CollectionPackage,
+        DomainRef,
+        RunnerArtifactCollectionRequest,
+    )
+
     authorization = _require_cli_authorization(
         schema_version="chem_compute.cli.run_collect.v1",
         action="run.collect",
@@ -581,7 +569,7 @@ def run_collect(
         side_effect_field="runner_action_performed",
     )
     handle = _run_handle(run_id, task_id, runner_profile)
-    collection = _LOCAL_FAKE_RUNNER.collect_artifacts(
+    collection = _local_fake_runner().collect_artifacts(
         RunnerArtifactCollectionRequest(
             request_id=f"cli.collect.{run_id}",
             run_handle=handle,
@@ -631,6 +619,8 @@ def run_cancel(
     authorization_file: Annotated[Path | None, typer.Option("--authorization-file")] = None,
 ) -> None:
     """Cancel a local fake-runner handle."""
+    from chem_compute_core.contracts import RunnerCancelRequest
+
     authorization = _require_cli_authorization(
         schema_version="chem_compute.cli.run_cancel.v1",
         action="run.cancel",
@@ -645,7 +635,7 @@ def run_cancel(
         runner_profile=runner_profile,
         side_effect_field="runner_action_performed",
     )
-    cancellation = _LOCAL_FAKE_RUNNER.cancel(
+    cancellation = _local_fake_runner().cancel(
         RunnerCancelRequest(
             request_id=f"cli.cancel.{run_id}",
             run_handle=_run_handle(run_id, task_id, runner_profile),
@@ -674,6 +664,12 @@ def artifact_inspect(
     assembly_file: Annotated[Path | None, typer.Option("--assembly-file")] = None,
 ) -> None:
     """Inspect an evidence package assembly without writing stores."""
+    from chem_compute_core.artifact_provenance import (
+        EvidencePackageAssemblyRequest,
+        assemble_evidence_package,
+        query_evidence_lineage,
+    )
+
     request = _load_model_json_option(
         text=assembly,
         path=assembly_file,
@@ -706,6 +702,12 @@ def provenance_trace(
     assembly_file: Annotated[Path | None, typer.Option("--assembly-file")] = None,
 ) -> None:
     """Trace evidence package lineage without writing provenance state."""
+    from chem_compute_core.artifact_provenance import (
+        EvidencePackageAssemblyRequest,
+        assemble_evidence_package,
+        query_evidence_lineage,
+    )
+
     request = _load_model_json_option(
         text=assembly,
         path=assembly_file,
@@ -736,6 +738,8 @@ def claim_review(
     binding_file: Annotated[Path | None, typer.Option("--binding-file")] = None,
 ) -> None:
     """Review claim evidence binding without releasing claims."""
+    from chem_compute_campaign import build_claim_review_cli_payload
+
     if (binding is None) == (binding_file is None):
         raise typer.BadParameter("provide exactly one of --binding or --binding-file")
     raw_binding = (
@@ -756,6 +760,10 @@ def ops_repair_admit(
     request_file: Annotated[Path | None, typer.Option("--request-file")] = None,
 ) -> None:
     """Create a local repair admission receipt without executing repair work."""
+    from chem_compute_core.repair_contracts import RepairAdmissionRequest
+
+    from chem_compute_ops import admit_repair_branch
+
     admission_request = _load_model_json_option(
         text=request,
         path=request_file,
@@ -782,6 +790,10 @@ def ops_repair_verify(
     request_file: Annotated[Path | None, typer.Option("--request-file")] = None,
 ) -> None:
     """Record a repair verification receipt without running validation commands."""
+    from chem_compute_core.repair_contracts import RepairAttemptRecordRequest
+
+    from chem_compute_ops import record_repair_attempt
+
     attempt_request = _load_model_json_option(
         text=request,
         path=request_file,
@@ -810,6 +822,10 @@ def ops_repair_reenter(
     request_file: Annotated[Path | None, typer.Option("--request-file")] = None,
 ) -> None:
     """Record a repair reentry decision without mutating mainline state."""
+    from chem_compute_core.repair_contracts import ReentryDecisionRequest
+
+    from chem_compute_ops import record_reentry_decision
+
     reentry_request = _load_model_json_option(
         text=request,
         path=request_file,
@@ -845,6 +861,11 @@ def campaign_dry_run(
     workdir: Annotated[Path, typer.Option()] = _DEFAULT_WORKDIR,
 ) -> None:
     """Emit a campaign dry-run receipt without external compute."""
+    from chem_compute_campaign import (
+        build_campaign_dry_run_cli_payload,
+        build_campaign_dry_run_cli_payload_from_spec,
+    )
+
     if spec is not None and spec_file is not None:
         raise typer.BadParameter("provide exactly one of --spec or --spec-file")
     if spec is not None:
@@ -876,6 +897,8 @@ def campaign_plan(
     spec_file: Annotated[Path | None, typer.Option()] = None,
 ) -> None:
     """Emit a campaign plan from a JSON spec without side effects."""
+    from chem_compute_campaign import build_campaign_plan_cli_payload
+
     if (spec is None) == (spec_file is None):
         raise typer.BadParameter("provide exactly one of --spec or --spec-file")
     spec_source = "--spec"
@@ -904,6 +927,8 @@ def ops_projection(
     receipt_file: Annotated[Path | None, typer.Option()] = None,
 ) -> None:
     """Emit read-only projection and report DTOs from a dry-run receipt."""
+    from chem_compute_ops import build_projection_surface_from_dry_run_payload
+
     if (receipt is None) == (receipt_file is None):
         raise typer.BadParameter("provide exactly one of --receipt or --receipt-file")
     try:
@@ -943,6 +968,8 @@ def validate_campaign_spec(
     spec_file: Annotated[Path | None, typer.Option()] = None,
 ) -> None:
     """Validate a campaign spec without side effects."""
+    from chem_compute_campaign import build_campaign_spec_validation_cli_payload
+
     if (spec is None) == (spec_file is None):
         raise typer.BadParameter("provide exactly one of --spec or --spec-file")
     if spec_file is not None:
@@ -1020,6 +1047,13 @@ def _authorization_from_cli(
     command: str | None,
     side_effect_field: str,
 ) -> ComputeAuthorization | None:
+    from chem_compute_core.authorization import (
+        AuthorizationTicketModel,
+        build_compute_authorization_from_ticket,
+        validate_authorization_ticket_for_side_effect,
+    )
+    from chem_compute_core.contracts import GateStatus
+
     if authorization_id is not None and authorization_file is not None:
         raise typer.BadParameter("provide only one of --authorization-id or --authorization-file")
     if authorization_id is not None:
@@ -1160,6 +1194,8 @@ def _local_fake_stage_response(
 ) -> dict[str, object]:
     """Build the shared stage envelope while retaining fake output separately."""
 
+    from chem_compute_core.stage_response import build_stage_response
+
     return build_stage_response(
         source_mode="local.fake",
         backend="local.fake",
@@ -1278,6 +1314,8 @@ def _execution_package(
     authorization: ComputeAuthorization,
     command: str,
 ) -> ExecutionPackage:
+    from chem_compute_core.contracts import ArtifactRole, DomainRef, ExecutionPackage
+
     return ExecutionPackage(
         execution_package_id=f"execution-package.{task_id}",
         mission_ref=DomainRef(ref_id=f"mission.{task_id}", ref_type="mission"),
@@ -1298,6 +1336,8 @@ def _execution_package(
 
 
 def _run_handle(run_id: str, task_id: str, runner_profile: str) -> RunHandle:
+    from chem_compute_core.contracts import RunHandle
+
     return RunHandle(
         run_id=run_id,
         task_id=task_id,

@@ -8,7 +8,6 @@ from pathlib import Path
 from typing import Annotated, Any
 
 import typer
-from chem_compute_ops.service_backends import service_action
 
 from chem_compute_cli.workbench_profile import resolve_runtime_environment
 
@@ -48,6 +47,8 @@ def _command(action: Any) -> Any:
             bool, typer.Option(help="For status: check authentication, without writes.")
         ] = False,
     ) -> Any:
+        from chem_compute_ops.service_backends import service_action
+
         # Reuse the existing host profile loader so CLI and Codex select the same
         # external project records. Explicit shell environment still wins.
         inherited = resolve_runtime_environment({})

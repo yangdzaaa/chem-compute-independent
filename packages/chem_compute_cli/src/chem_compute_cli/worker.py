@@ -9,9 +9,6 @@ from pathlib import Path
 from typing import Annotated
 
 import typer
-from chem_compute_core.authorization import AuthorizationTicketModel
-
-from chem_compute_campaign import build_builtin_plugin_registry
 
 worker_app = typer.Typer(
     help="Explicit in-process engine workloads; declared resource limits are not enforced."
@@ -179,6 +176,7 @@ def worker_execute(
     authorization_file: Annotated[Path, typer.Option("--authorization-file")],
 ) -> None:
     """Execute one explicitly authorized workload; never retry an existing attempt."""
+    from chem_compute_core.authorization import AuthorizationTicketModel
     from chem_compute_core.engine_worker import (
         EngineWorkerServices,
         WorkerExecutionRequest,
@@ -186,6 +184,8 @@ def worker_execute(
         worker_requested_resources,
     )
     from chem_compute_ops.worker_artifact_reader import LocalWorkerArtifactReader
+
+    from chem_compute_campaign import build_builtin_plugin_registry
 
     request = None
     try:
