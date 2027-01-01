@@ -2,6 +2,7 @@
 
 import asyncio
 import csv
+import json
 from pathlib import Path
 
 import numpy as np
@@ -108,11 +109,48 @@ def test_openmm_msd_stdio(tmp_path, monkeypatch):
             assert partial["status"] == "partial" and "analysis_inputs" not in partial, str(
                 partial
             )[:600]
-            done = await engine()
-            assert done["status"] == "ok", str(done)[:600]
 
             def snapshot():
                 return {p: p.stat().st_mtime_ns for p in output.rglob("*")}
+
+            async def analyze(options):
+                reply = await session.call_tool(
+                    "chem_compute_call_tool",
+                    dict(server="md-analysis", tool="md_analysis_interface", arguments=options),
+                )
+                data = reply.structuredContent
+                assert data["status"] == "ok", str(data)[:600]
+                return data["result"]
+
+            frozen = snapshot()
+            assert "progress_msd_inputs" not in await engine(max_segments=0)
+            larger = await engine(max_segments=0, msd_handoff=plan | dict(block_frames=5))
+            assert larger["status"] == "partial" and "progress_msd_inputs" not in larger
+            checked = await engine(max_segments=0, msd_handoff=plan)
+            assert "4 of 8" in checked["progress_msd_note"]
+            assert checked["progress_msd_inputs"] == partial["progress_msd_inputs"]
+            early = await analyze(checked["progress_msd_inputs"])
+            assert snapshot() == frozen
+            assert early["msd_comparison"]["candidate_diffusion_cm2_s"] is None
+            assert all(run["frames"] == 4 for run in early["replicas"])
+            record = Path(checked["replicas"][1]["segments"][0]["path"]).with_name("record.json")
+            raw = record.read_bytes()
+            legacy = json.loads(raw)
+            del legacy["parent_checkpoint_sha256"]
+            try:
+                record.write_text(json.dumps(legacy))
+                unverified = await engine(max_segments=0, msd_handoff=plan)
+                assert (
+                    unverified["replicas"][1]["checkpoint_chain"]["status"] == "unrecorded_parents"
+                )
+                assert "progress_msd_inputs" not in unverified
+            finally:
+                record.write_bytes(raw)
+            staggered = await engine(advance_seeds=[11], msd_handoff=plan)
+            assert [r["last_step"] for r in staggered["replicas"]] == [24, 16]
+            assert "progress_msd_inputs" not in staggered and "analysis_inputs" not in staggered
+            done = await engine()
+            assert done["status"] == "ok" and "progress_msd_inputs" not in done, str(done)[:600]
 
             before = snapshot()
             replay = await engine(max_segments=0, msd_handoff=plan)
@@ -131,13 +169,13 @@ def test_openmm_msd_stdio(tmp_path, monkeypatch):
                 inputs["replicas"][0]["openmm_binding"]
                 == done["replicas"][1]["interface_inputs"]["openmm_binding"]
             )
-            reply = await session.call_tool(
-                "chem_compute_call_tool",
-                dict(server="md-analysis", tool="md_analysis_interface", arguments=inputs),
-            )
-            content = reply.structuredContent
-            assert content["status"] == "ok", str(content)[:600]
-            result = content["result"]
+            result = await analyze(inputs)
+            resumed = await analyze(inputs | dict(resume_state=early["resume_state"]))
+            assert resumed["msd_comparison"] == result["msd_comparison"]
+            for run in resumed["replicas"]:
+                assert run["recovery"]["reused_selected_frames"] == 4
+                assert run["recovery"]["processed_segments"] == [1]
+                assert run["recovery"]["replayed_time_ps"] == pytest.approx([0.018, 0.024])
             # Reuse the same clock, ensemble, trajectory and compact constraint graph.
             fit_inputs = {
                 k: v

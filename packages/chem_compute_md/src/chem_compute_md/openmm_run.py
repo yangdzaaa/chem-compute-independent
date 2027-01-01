@@ -1088,10 +1088,30 @@ def run_openmm(arguments):
                 property="conductivity",
                 openmm_current=result["thermo_inputs"]["openmm_production"],
             )
-    if msd_plan and complete:
+    if msd_plan:
         from chem_compute_md.openmm_msd import analysis_inputs
 
-        result["analysis_inputs"] = analysis_inputs(msd_plan, runs)
+        if complete:
+            result["analysis_inputs"] = analysis_inputs(msd_plan, runs)
+        elif (
+            all(
+                not row["complete"]
+                and row.get("checkpoint_chain", {}).get("status") == "verified_parents"
+                for row in runs
+            )
+            and len({row["last_step"] for row in runs}) == 1
+        ):
+            # Use a common closed prefix of the *declared* ensemble. Never
+            # manufacture a smaller, apparently complete set of replicas.
+            saved = len(runs[0]["segments"]) * protocol.segment_steps // protocol.output_stride
+            if saved >= msd_plan["block_frames"]:
+                result["progress_msd_inputs"] = analysis_inputs(msd_plan, runs)
+                result["progress_msd_note"] = (
+                    f"Interim molecular COM MSD only: {saved} of "
+                    f"{protocol.production_steps // protocol.output_stride} frames per seed. "
+                    "Not a diffusion coefficient. Pass the returned md_analysis_interface "
+                    "resume_state with the next handoff for the same selection."
+                )
     if "charge_audit" in topology_info:
         result["charge_audit"] = topology_info["charge_audit"]
     return result

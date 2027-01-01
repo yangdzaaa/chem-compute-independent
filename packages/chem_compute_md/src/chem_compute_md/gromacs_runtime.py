@@ -178,7 +178,7 @@ def tools() -> list[ToolSpec]:
                     "seeds": {"type": "array", "minItems": 1, "maxItems": 8, "items": {"type": "integer"}},
                     "protocol": OpenMMProtocol.model_json_schema(),
                     "msd_handoff": MolecularMSD.model_json_schema() | {
-                        "description": "Unbiased GRO/TOP only. Resolve one molecule type to compact mass and bond blocks. Once all seeds finish, pass analysis_inputs to md_analysis_interface for molecular COM self MSD. max_segments=0 recovers existing runs without propagation."
+                        "description": "Unbiased GRO/TOP only. Resolve one molecule type to compact mass and bond blocks. Pass analysis_inputs to md_analysis_interface for molecular COM self MSD after completion. During production, progress_msd_inputs is available once all verified seeds have the same frame count and at least one full block. Pass the returned resume_state with the next inputs. max_segments=0 recovers existing runs without propagation."
                     },
                     "distance_umbrella": DistanceUmbrella.model_json_schema(),
                     "distance_umbrella_grid": object_schema({
