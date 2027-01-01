@@ -86,26 +86,44 @@ class MolecularMSD(BaseModel):
             size = group["atoms_per_molecule"]
             first = group["start_index"]
             for index in range(first, group["stop_exclusive"], size):
-                masses = [
-                    system.getParticleMass(i).value_in_unit(unit.dalton)
-                    for i in range(index, index + size)
+                masses = []
+                virtual = []
+                for i in range(index, index + size):
+                    mass = system.getParticleMass(i).value_in_unit(unit.dalton)
+                    if mass == 0 and system.isVirtualSite(i):
+                        site = system.getVirtualSite(i)
+                        if any(
+                            owner.get(site.getParticle(k)) != index
+                            for k in range(site.getNumParticles())
+                        ):
+                            raise ValueError("virtual site uses atoms outside its TOP molecule")
+                        virtual.append(i - index)
+                    else:
+                        masses.append(mass)
+                # Keep the original TOP offsets. A massless site contributes
+                # neither a COM weight nor a bridge between real fragments.
+                bonds = [
+                    [a, b] for a, b in sorted(pairs[index]) if a not in virtual and b not in virtual
                 ]
-                bonds = [list(pair) for pair in sorted(pairs[index])]
+                template = dict(
+                    name=self.molecule_type,
+                    start_index=first,
+                    count=group["count"],
+                    masses_da=masses,
+                    bonds=bonds,
+                )
+                if virtual:
+                    template["virtual_sites_local"] = virtual
                 if index == first:
-                    templates.append(
-                        dict(
-                            name=self.molecule_type,
-                            start_index=first,
-                            count=group["count"],
-                            masses_da=masses,
-                            bonds=bonds,
-                        )
-                    )
-                if masses != templates[0]["masses_da"] or bonds != templates[0]["bonds"]:
+                    templates.append(template)
+                if any(
+                    template.get(key) != templates[0].get(key)
+                    for key in ("masses_da", "bonds", "virtual_sites_local")
+                ):
                     raise ValueError("inconsistent molecular masses or bonds for same TOP type")
         # Validate connectivity, including constraint-only waters, once per type.
         example = dict(templates[0], count=1, start_index=0)
-        atoms = len(example["masses_da"])
+        atoms = len(example["masses_da"]) + len(example.get("virtual_sites_local", []))
         next(_molecule_graphs(expand_blocks([example], atoms), atoms))
         return dict(
             detail="msd",

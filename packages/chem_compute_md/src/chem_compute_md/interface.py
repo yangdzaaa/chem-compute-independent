@@ -942,6 +942,10 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
                 "molecules or molecule_blocks, not both atom and molecular selections"
             )
         if "molecule_blocks" in options:
+            if "molecule_blocks_sha256" not in options and any(
+                "virtual_sites_local" in b for b in options["molecule_blocks"]
+            ):
+                raise ValueError("virtual_sites_local requires a bound OpenMM molecule_blocks handoff")
             count = sum(b["count"] for b in options["molecule_blocks"])
             if count * options["block_frames"] > 16384:
                 raise ValueError("block MSD accepts at most 16384 mass centers per block")

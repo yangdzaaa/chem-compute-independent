@@ -317,3 +317,100 @@ def test_disjoint_repeated_templates():
     ]:
         with pytest.raises(ValueError):
             list(expand_blocks([ion, water | changes], 7))
+
+
+def test_water_with_virtual_site_msd(tmp_path, monkeypatch):
+    pytest.importorskip("openmm")
+    md = pytest.importorskip("mdtraj")
+    monkeypatch.setenv("OPENMM_CPU_THREADS", "1")
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(tmp_path))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools" / "mcp"))
+    from mcp_router_call import chem_compute_call_tool
+
+    args = _inputs(tmp_path)
+    args.update(max_segments=2, seeds=[11])
+    args["protocol"].update(production_ensemble="nvt")
+    args["msd_handoff"] = dict(molecule_type="WATBOX", block_frames=4, msd_block_max_lag_frames=3)
+    gro, top = Path(args["coordinate"]), Path(args["topology"])
+    rows = gro.read_text().splitlines()
+    rows[1] = "8"
+    for i in (5, 2):
+        rows.insert(i + 3, rows[i][:10] + "   MW" + rows[i][15:])
+    for i in range(2, 10):
+        rows[i] = rows[i][:15] + f"{i - 1:5d}" + rows[i][20:]
+    gro.write_text("\n".join(rows) + "\n")
+    source = (
+        top.read_text()
+        .replace("[ moleculetype ]", "MW 0.00 0.00 A 0.00 0.00\n[ moleculetype ]")
+        .replace("O 1 -0.8476", "O 1 0")
+        .replace(
+            "[ constraints ]",
+            "4 MW 1 HOH MW 1 -0.8476 0\n[ exclusions ]\n"
+            "1 2 3 4\n2 1 3 4\n3 1 2 4\n4 1 2 3\n[ constraints ]",
+        )
+    )
+
+    def engine(**updates):
+        return chem_compute_call_tool(
+            dict(server="md-engine", tool=ENGINE, arguments=args | updates)
+        )["result"]
+
+    top.write_text(source)
+    assert "invalid particle mass" in engine(execute=False)["diagnostic"]
+    top.write_text(
+        source.replace("[ exclusions ]", "[ virtual_sites3 ]\n4 1 2 3 1 0.1 0.1\n[ exclusions ]")
+    )
+    run = engine()
+    assert run["status"] == "ok", str(run)[:500]
+    inputs = run["analysis_inputs"]
+    assert inputs == engine(max_segments=0)["analysis_inputs"]
+    (template,) = inputs["molecule_blocks"]
+    assert template["virtual_sites_local"] == [3]
+    assert template["masses_da"] == [16, 2, 2]
+
+    def analyze(options):
+        return chem_compute_call_tool(
+            dict(server="md-analysis", tool="md_analysis_interface", arguments=options)
+        )
+
+    assert "bound OpenMM" in str(
+        analyze({k: v for k, v in inputs.items() if k != "molecule_blocks_sha256"})
+    )
+    assert "template" in str(
+        analyze(
+            inputs
+            | dict(
+                molecule_blocks=[
+                    template | dict(virtual_sites_local=[2], bonds=[[0, 1], [0, 3], [1, 3]])
+                ]
+            )
+        )
+    )
+    result = analyze(inputs)["result"]
+    block = result["block_msd"]
+    assert block["directional"]["origin_molecule_pairs_per_block"] == [6, 4, 2]
+    # The OpenMM writer stores whole molecules in original images. Use direct
+    # Cartesian weighted COMs for the fixed NVT box, not the analysis graph.
+    expected = []
+    for path in inputs["paths"]:
+        with md.open(path) as reader:
+            xyz, _, _, cell = reader.read()[:4]
+        assert np.any((xyz[:, 0, 0] < cell[:, 0, 0]) & (xyz[:, 1, 0] > cell[:, 0, 0]))
+        centers = np.average(xyz.astype(float).reshape(-1, 2, 4, 3), axis=2, weights=[16, 2, 2, 0])
+        expected.append(
+            [((centers[i:] - centers[:-i]) ** 2).sum(axis=-1).mean() for i in (1, 2, 3)]
+        )
+    np.testing.assert_allclose(block["nonaffine_msd_nm2"], np.mean(expected, axis=0), atol=1e-14)
+
+
+def test_virtual_site_offsets_do_not_compact_particle_indices():
+    from chem_compute_md.msd_sites import expand_blocks
+
+    block = dict(start_index=1, count=2, masses_da=[1, 2], bonds=[[0, 2]], virtual_sites_local=[1])
+    assert list(expand_blocks([block], 7, anchor=6)) == [dict(masses_da=[1, 2], bonds=[[4, 6]])]
+    one = block | dict(masses_da=[3], bonds=[], virtual_sites_local=[0])
+    assert [r["atom_index"] for r in expand_blocks([one], 5)] == [2, 4]
+    for offsets in ([0, 0], [-1], [3]):
+        with pytest.raises(ValueError, match="virtual site offsets"):
+            list(expand_blocks([block | dict(virtual_sites_local=offsets)], 9))

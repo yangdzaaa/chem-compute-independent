@@ -77,7 +77,15 @@ def expand_blocks(
     for block in blocks:
         count, start = block["count"], block["start_index"]
         masses = block["masses_da"]
-        size = len(masses)
+        virtual = block.get("virtual_sites_local", [])
+        size = len(masses) + len(virtual)
+        if (
+            not masses
+            or virtual != sorted(set(virtual))
+            or any(type(i) is not int or not 0 <= i < size for i in virtual)
+        ):
+            raise ValueError("require ordered virtual site offsets and at least one massive atom")
+        massive = set(range(size)).difference(virtual)
         stop = start + size * count
         if count < 1 or size < 1 or not previous_stop <= start < stop <= atoms:
             raise ValueError("require ordered nonoverlapping molecular blocks within topology")
@@ -88,10 +96,11 @@ def expand_blocks(
             # At most one complete graph for a single fit, even in a solvent box.
             offset = start + ((anchor - start) // size) * size
             instances = range(offset, offset + 1) if start <= anchor < stop else range(0)
-        if size == 1 and not bonds:
+        if len(massive) == 1 and not bonds:
+            local = next(iter(massive))
             for i in instances:
-                yield dict(atom_index=i, masses_da=masses)
-        elif {a for edge in bonds for a in edge} == set(range(size)):
+                yield dict(atom_index=i + local, masses_da=masses)
+        elif {a for edge in bonds for a in edge} == massive:
             for i in instances:
                 yield dict(bonds=[[i + a, i + b] for a, b in bonds], masses_da=masses)
         else:

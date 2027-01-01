@@ -546,11 +546,12 @@ def tools() -> list[ToolSpec]:
                     "molecule_blocks_sha256":{**digest, "description":"Keep the compact OpenMM template binding unchanged on all replicas. Required with molecule_blocks for alignment."},
                     "molecule_blocks": {
                         "type":"array","minItems":1,
-                        "description":"For detail=msd or alignment of one molecule. Repeated centers from ordered TOP molecule blocks. Zero-based global start_index, local zero-based bonds; one mass per local atom. Preserve the OpenMM handoff unchanged.",
+                        "description":"For detail=msd or alignment of one molecule. Repeated centers from ordered TOP molecule blocks. Zero-based global start_index, local zero-based bonds; one positive mass per non-virtual atom in local order. Preserve the OpenMM handoff unchanged.",
                         "items": object_schema({
                             "name":{"type":"string","minLength":1},
                             "start_index":{"type":"integer","minimum":0},
                             "count":{"type":"integer","minimum":1},
+                            "virtual_sites_local":{**indices,"description":"Only from the bound OpenMM handoff: zero-based, sorted zero-mass virtual sites. Included in TOP stride but excluded from COM masses and bonds."},
                             "bonds":{"type":"array","items":{**indices,"minItems":2,"maxItems":2}},
                             "masses_da":{"type":"array","minItems":1,"items":{"type":"number","exclusiveMinimum":0}},
                         }, required=["name","start_index","count","bonds","masses_da"]),
