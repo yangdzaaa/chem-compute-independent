@@ -371,7 +371,73 @@ def _geometry_review(
     }
 
 
-def _conformer_identity(service, rows):
+def _qst2_pair(review, frames, graphs, policy):
+    """Review the declared edits in reactant order; never pick a symmetry-related H silently."""
+    from itertools import islice
+
+    import networkx as nx
+    import numpy as np
+    from ase.build.rotate import rotation_matrix_from_points
+    from ase.data import chemical_symbols
+
+    (z, left), (other, right) = frames
+    if set(policy) - {"broken_bonds", "formed_bonds", "product_atom_mapping"}:
+        raise ValueError("unexpected_qst2_option")
+    expected = graphs[0].copy()
+    changes = {}
+    for key in ("broken_bonds", "formed_bonds"):
+        edges = policy.get(key)
+        if (not isinstance(edges, list) or any(
+            not isinstance(edge, list) or len(edge) != 2 or edge[0] == edge[1]
+            or any(type(i) is not int or not 0 <= i < len(z) for i in edge) for edge in edges
+        )):
+            raise ValueError("declare_broken_and_formed_bonds_in_zero_based_reactant_order")
+        changes[key] = [sorted(edge) for edge in edges]
+        for i, j in edges:
+            if key == "broken_bonds" and expected.has_edge(i, j):
+                expected.remove_edge(i, j)
+            elif key == "formed_bonds" and not graphs[0].has_edge(i, j) and not expected.has_edge(i, j):
+                expected.add_edge(i, j)
+            else:
+                raise ValueError("qst2_edits_conflict_with_reactant")
+    if not any(changes.values()):
+        raise ValueError("explicit_connectivity_change_required")
+    order = policy.get("product_atom_mapping")
+    if order is None:
+        maps = nx.vf2pp_all_isomorphisms(expected, graphs[1], node_label="element")
+        choices = [[m[i] for i in range(len(z))] for m in islice(maps, 5)]
+        if not choices:
+            raise ValueError("no_mapping_consistent_with_declared_bond_changes")
+        return dict(review, status="review_mapping", possible_product_atom_mappings=choices[:4],
+                    truncated=len(choices) > 4, next_action="verify_atom_identities_then_supply_product_atom_mapping")
+    if (not isinstance(order, list) or any(type(i) is not int for i in order)
+            or sorted(order) != list(range(len(z))) or [other[i] for i in order] != z):
+        raise ValueError("qst_atom_map_mismatch")
+    if (expected.number_of_edges() != graphs[1].number_of_edges()
+            or any(not graphs[1].has_edge(order[i], order[j]) for i, j in expected.edges)):
+        raise ValueError("qst2_mapping_conflicts_with_declared_bond_changes")
+
+    heavy = [i for i, num in enumerate(z) if num != 1]
+    a, b = np.asarray(left)[heavy], np.asarray(right)[order][heavy]
+    if len(heavy) < 3 or any(np.linalg.matrix_rank(x - x.mean(axis=0), tol=1e-6) < 2 for x in (a, b)):
+        raise ValueError("qst2_noncollinear_heavy_anchors_required")
+    rot = rotation_matrix_from_points((b-b.mean(axis=0)).T, (a-a.mean(axis=0)).T)
+    aligned = (np.asarray(right) - b.mean(axis=0)) @ rot.T + a.mean(axis=0)
+
+    def block(numbers, xyz):
+        return "\n".join(f"{chemical_symbols[num]} {x:.10f} {y:.10f} {z:.10f}"
+                         for num, (x, y, z) in zip(numbers, xyz, strict=True))
+
+    charge, mult = review["frames"][0]["state"]
+    return dict(review, status="candidate", **changes, alignment_atoms=heavy,
+                heavy_rmsd_angstrom=float(np.sqrt(np.mean(np.sum((a-aligned[order][heavy])**2, axis=1)))),
+                render_template=dict(server="gaussian", tool="gaussian_render_qst2", arguments=dict(
+                    charge=charge, multiplicity=mult, coordinates=block(z, left),
+                    sections=[block(other, aligned)], atom_maps=[order])),
+                next_action="review_angstrom_endpoints_and_qst2_route_not_path_or_ts_evidence")
+
+
+def _conformer_identity(service, rows, qst2=None):
     """Screen two final Opt frames; never promote graph isomorphism to an energy comparison."""
     from ase.data import chemical_symbols
     from chem_compute_core.molecular_irc import _rmsd, molecular_bonds, verify_thermal_source
@@ -389,6 +455,11 @@ def _conformer_identity(service, rows):
             _, reader = service.readers[row["engine"]]
             record = reader(pin["path"], raw, segment_index=pin["segment_index"], irc_role="optimization")
             verify_thermal_source(pin, {**record, "sha256": digest}, "optimization")
+            if qst2 is not None and (
+                record.get("custom_isotopes") or record.get("geometry_constraints")
+                or record.get("energy_scope", "molecular") != "molecular" or "atom_map" in pin
+            ):
+                raise ValueError("qst2_requires_unconstrained_nonisotopic_native_frames")
             z, xyz = record["frames"][-1]
             if not 2 <= len(z) <= 256:
                 raise ValueError("small_molecular_geometry_required")
@@ -407,6 +478,8 @@ def _conformer_identity(service, rows):
                 j = next(iter(graph[i]))
                 sites.append(dict(hydrogen=i, attached_to=j, element=chemical_symbols[z[j]]))
             review["frames"].append(dict(state=record["state"], hydrogen_sites=sites))
+            if qst2 is not None:
+                review["frames"][-1].update(atomnos=z, bonds=bonds, coordinates_angstrom=xyz, source=pin)
             graphs.append(graph)
             frames.append((z, xyz))
         a, b = review["frames"]
@@ -414,6 +487,8 @@ def _conformer_identity(service, rows):
             raise ValueError("charge_or_multiplicity_changed")
         if sorted(frames[0][0]) != sorted(frames[1][0]):
             raise ValueError("composition_changed")
+        if qst2 is not None:
+            return _qst2_pair(review, frames, graphs, qst2)
         mapping = nx.vf2pp_isomorphism(*graphs, node_label="element")
         if mapping is not None:
             order = [mapping[i] for i in range(len(mapping))]
@@ -1326,7 +1401,9 @@ def summaries(service, request, *, workload_route: str | None = None):
             raise ValueError("frequency_summary_requires_new_output_path")
         sources = [*pinned, *sources]
     workers = p.get("workers", 1)
-    identity_review = p.get("conformer_identity_review", False)
+    if "qst2_review" in p and (not isinstance(p["qst2_review"], dict) or "conformer_identity_review" in p):
+        raise ValueError("choose_conformer_identity_or_qst2_review")
+    identity_review = p.get("conformer_identity_review", "qst2_review" in p)
     if type(identity_review) is not bool or (identity_review and (
         len(sources) != 2 or any(k in p for k in ("page", "previous_revisions", "optimization_review", "followup_review"))
         or any(not isinstance(s, dict) or "read_budget_bytes" in s for s in sources)
@@ -1524,8 +1601,9 @@ def summaries(service, request, *, workload_route: str | None = None):
         "scientifically_qualified": False,
     }
     if identity_review:
-        result["conformer_identity_review"] = _conformer_identity(service, rows)
-        result["analysis_id"] = identity([analysis_id, result["conformer_identity_review"]])
+        key = "qst2_review" if "qst2_review" in p else "conformer_identity_review"
+        result[key] = _conformer_identity(service, rows, p.get("qst2_review"))
+        result["analysis_id"] = identity([analysis_id, result[key]])
     if imaginary:
         result["imaginary_review_counts"] = mode_counts
     if reviewing:

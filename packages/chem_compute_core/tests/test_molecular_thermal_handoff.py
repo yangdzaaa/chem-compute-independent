@@ -80,6 +80,8 @@ def analysis(tmp_path_factory):
                 arguments = dict(kw, project_root=str(root))
                 validate(arguments, schema)
                 return call_mcp_tool(process, tool, arguments, next(ids))
+            if tool == "gaussian_render_qst2":
+                return invoke("chem_compute_call_tool", server="gaussian", tool=tool, arguments=kw)
             if tool not in schemas:
                 other = invoke("chem_compute_list_tools", server="visualization", tool=tool, detail="input")
                 schemas[tool] = other["tools"][0]["inputSchema"]
@@ -10257,22 +10259,24 @@ def test_orca_hess_reweight_mapped_stretch_against_ase(analysis):
         assert row["stretch_review"]["status"] == "unassigned", row
 
 
+def _formamide_endpoint(last, *, reorder=False):
+    xyz = [(6, 0, 0), (8, 1.25, 0), (7, -.68, 1.17), (1, -.54, -.93), (1, -1.69, 1.17), (1, *last)]
+    if reorder:
+        xyz = [(z, -y + 2, x + 3) for z, x, y in reversed(xyz)]
+    lines = "".join(f" {i} {z} 0 {x} {y} 0.0\n" for i, (z, x, y) in enumerate(xyz, 1))
+    return (
+        "#p HF/def2-SVP Opt\nCharge = 0 Multiplicity = 1\n"
+        " Standard orientation:\n -----\n Center Atomic Atomic Coordinates (Angstroms)\n"
+        " Number Number Type X Y Z\n -----\n" + lines + " -----\n SCF Done: E(RHF) = -168.1\n"
+        "Optimization completed.\nStationary point found.\n Normal termination of Gaussian 16\n"
+    )
+
+
 def test_research_optimization_pair_checks_hydrogen_sites_before_comparison(analysis):
     """Synthetic formimidic acid OH rotations vs H transfer to formamide."""
     root, call = analysis
 
-    def log(last, *, reorder=False):
-        xyz = [(6, 0, 0), (8, 1.25, 0), (7, -.68, 1.17), (1, -.54, -.93), (1, -1.69, 1.17), (1, *last)]
-        if reorder:
-            xyz = [(z, -y + 2, x + 3) for z, x, y in reversed(xyz)]
-        lines = "".join(f" {i} {z} 0 {x} {y} 0.0\n" for i, (z, x, y) in enumerate(xyz, 1))
-        return (
-            "#p HF/def2-SVP Opt\nCharge = 0 Multiplicity = 1\n"
-            " Standard orientation:\n -----\n Center Atomic Atomic Coordinates (Angstroms)\n"
-            " Number Number Type X Y Z\n -----\n" + lines + " -----\n SCF Done: E(RHF) = -168.1\n"
-            "Optimization completed.\nStationary point found.\n Normal termination of Gaussian 16\n"
-        )
-
+    log = _formamide_endpoint
     a, b = root / "imidic.log", root / "other.log"
     a.write_text(log((1.68, .85)))
     b.write_text(log((-.17, 2.04)))
@@ -10301,3 +10305,50 @@ def test_research_optimization_pair_checks_hydrogen_sites_before_comparison(anal
     assert turn["status"] == "same_connectivity_candidate" and turn["possible_map_rmsd_angstrom"] > .1
     b.write_text(b.read_text().replace("Optimization completed.", ""))
     assert inspect_pair()["status"] == "unresolved"
+
+
+def test_qst2_from_rotated_reordered_optimization_outputs(analysis):
+    import numpy as np
+
+    root, call = analysis
+    a, b = root / "left-opt.log", root / "right-opt.log"
+    a.write_text(_formamide_endpoint((1.68, .85)))
+    b.write_text(_formamide_endpoint((-.17, 2.04), reorder=True))
+    sources = [dict(path=p.name, engine="gaussian", level="SCF") for p in (a, b)]
+    changes = dict(broken_bonds=[[1, 5]], formed_bonds=[[2, 5]])
+
+    def inspect(**policy):
+        report = call(operation="output_summaries", parameters=dict(sources=sources, qst2_review=policy))
+        assert "optimization_comparisons" not in report
+        return report
+
+    sites = inspect()["qst2_review"]
+    assert "render_template" not in sites and sites["frames"][0]["hydrogen_sites"][-1]["attached_to"] == 1
+    initial = inspect(**changes)
+    review = initial["qst2_review"]
+    assert review["status"] == "review_mapping" and "render_template" not in review, review
+    assert len(review["possible_product_atom_mappings"]) == 2
+    order = [5, 4, 3, 2, 1, 0]
+    assert order in review["possible_product_atom_mappings"]
+    for source, row in zip(sources, initial["rows"], strict=True):
+        source.update(row["thermal_source"])
+    # Element order alone cannot catch exchanging the carbon-bound H with an N-bound H.
+    bad = inspect(**changes, product_atom_mapping=[5, 4, 3, 0, 1, 2])["qst2_review"]
+    assert bad["reason"] == "qst2_mapping_conflicts_with_declared_bond_changes"
+    assert "render_template" not in bad
+    confirmed = inspect(**changes, product_atom_mapping=order)["qst2_review"]
+    assert confirmed["heavy_rmsd_angstrom"] < 1e-8, confirmed
+    route = confirmed["render_template"]
+    assert route["server"] == "gaussian"
+    target = root / "03_计算" / "transfer.gjf"
+    target.parent.mkdir(exist_ok=True)
+    response = call(tool=route["tool"], **route["arguments"], output_path=str(target),
+                    route="# HF/def2-SVP Opt=(QST2,CalcFC)")
+    assert response["result_status"] == "ok" and target.exists(), str(response)[:1400]
+    reactant, product = target.read_text().split("\n0 1\n")[1:]
+    xyz = [np.array([line.split()[1:] for line in block.splitlines()[:6]], dtype=float)
+           for block in (reactant, product)]
+    assert np.allclose(xyz[0][:-1], xyz[1][:-1])
+    assert np.allclose(xyz[0][-1], [1.68, .85, 0]) and np.allclose(xyz[1][-1], [-.17, 2.04, 0])
+    b.write_text(b.read_text().replace("-168.1", "-168.2"))
+    assert "render_template" not in inspect(**changes, product_atom_mapping=order)["qst2_review"]

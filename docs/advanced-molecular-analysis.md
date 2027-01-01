@@ -79,6 +79,19 @@ NMR 和 TDDFT 分别检查屏蔽张量和激发能数量，缺失时查看 cclib
 `format="xyz"` 和 `parameters={"frame_index":1}`（从 0 编号），可供 ORCA
 `xyzfile` 读取。省略帧号时导出所有帧。
 
+两份已优化日志可用 `output_summaries` 准备 Gaussian QST2 端点。按反应物、产物
+顺序传 `parameters.sources`，先设 `parameters.qst2_review={}`，查看 `frames` 里的末帧、
+原子号、氢归属和成键初筛。后续将各自 `source` 合并回对应来源以固定文件和段。
+例如零基反应物原子 5 从 1 转移到 2，可设
+`qst2_review={"broken_bonds":[[1,5]],"formed_bonds":[[2,5]]}`，核对返回的候选对应。
+这些编号始终按反应物顺序；重排、旋转、等价氢或采样坐标不能单独证明原子身份。
+缺少唯一依据时保留多种假设，不自动取第一项。
+
+核实后将按反应物顺序列出的产物原始零基行号填入同一对象的 `product_atom_mapping`。
+工具以至少三个非共线重原子作刚体对齐，按声明断成键校验全图，不判断键级。
+使用 `render_template.arguments`，补充核实过的 Å 单位 QST2 路线、资源和新输出路径，
+再交 `gaussian_render_qst2`。不要再次重排产物行。只得到输入候选，未证明存在该路径或过渡态。
+
 `irc_endpoints` 用同一引擎的两份单向路径输出与两份独立的优化频率输出核对端点。
 传入 `engine`，并在 `parameters` 内提供以下字段。
 
