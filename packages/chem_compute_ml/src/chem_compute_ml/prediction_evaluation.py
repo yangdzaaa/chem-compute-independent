@@ -10,7 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Literal, cast
 
@@ -211,6 +211,13 @@ def evaluate_ml_prediction_artifact(
     separators and ensure_ascii=True, as in electrochemical label provenance.
     All metrics are single-target and unweighted. No serialized model is loaded.
     """
+    return _evaluate_artifact(request, None)
+
+
+def _evaluate_artifact(
+    request: MlPredictionEvaluationRequest,
+    training_target: tuple[Mapping[str, object], str | None] | None,
+) -> MlPredictionEvaluationReceipt:
     _validate_native_interval_spec(request)
     request = MlPredictionEvaluationRequest.model_validate_json(request.model_dump_json())
     interval_spec = request.interval_spec
@@ -229,11 +236,21 @@ def evaluate_ml_prediction_artifact(
     rows, headers = _read_csv_rows(raw)
     if len(rows) > request.max_rows:
         raise ValueError("evaluation dataset row budget exceeded")
-    scale = None
+    # A v1 point-prediction artifact has no scale of its own. Check the
+    # training contract when replaying it, not a unit guessed from a CSV row.
+    spec, unit = training_target if training_target is not None else ({}, None)
+    if snapshot.feature_recipe.target_column == TARGET_COLUMN:
+        unit = target_unit("eV", unit)
     if interval_spec is not None:
-        expected = "eV" if snapshot.feature_recipe.target_column == TARGET_COLUMN else None
-        unit = target_unit(interval_spec.target_unit, expected)
-        scale = target_scale(snapshot, headers, interval_spec.model_dump(), unit)
+        unit = target_unit(interval_spec.target_unit, unit)
+        interval_scale = target_scale(snapshot, headers, interval_spec.model_dump(), unit)
+        if training_target is not None:
+            bound = target_scale(snapshot, headers, spec, unit)
+            if bound is not None and bound != interval_scale:
+                raise ValueError("interval_spec.unit_column must match target_spec.unit_column")
+        scale = interval_scale
+    else:
+        scale = target_scale(snapshot, headers, spec, unit)
     truth = {}
     for record, row in enumerate(rows, start=2):
         if row[snapshot.split_strategy.split_column].strip() != request.split_name:
@@ -414,13 +431,15 @@ def _regression_metrics(errors: Sequence[float], metric_names: Iterable[str]) ->
 
 def validate_ml_prediction_evaluation_receipt(
     receipt: MlPredictionEvaluationReceipt,
+    *,
+    training_target: tuple[Mapping[str, object], str | None] | None = None,
 ) -> MlPredictionEvaluationReceipt:
     """Reread dataset/model/predictions and compare the entire derived receipt."""
     _validate_native_interval_spec(receipt.request)
     if receipt.interval_coverage is not None:
         MlPredictionIntervalCoverage.model_validate(receipt.interval_coverage)
     receipt = MlPredictionEvaluationReceipt.model_validate_json(receipt.model_dump_json())
-    current = evaluate_ml_prediction_artifact(receipt.request)
+    current = _evaluate_artifact(receipt.request, training_target)
     if current != receipt:
         raise ValueError("prediction evaluation receipt derived content drift")
     return current

@@ -259,6 +259,8 @@ class MlTrainingEvaluationPreviewRequest(BaseModel):
         if self.prediction_evaluation is not None:
             _validate_prediction_evaluation(
                 self.prediction_evaluation,
+                target_spec=self.input_preview.target_spec,
+                model_unit=_training_unit(self),
                 dataset_sha256=_stable_hash(
                     self.input_preview.dataset_snapshot.model_dump(mode="json")
                 ),
@@ -460,6 +462,8 @@ class MlTrainingEvaluationPreview(BaseModel):
         if self.prediction_evaluation is not None:
             _validate_prediction_evaluation(
                 self.prediction_evaluation,
+                target_spec=self.metric_evidence_record.metadata,
+                model_unit=self.model_output_contract.target_unit,
                 dataset_sha256=self.dataset_validation_sha256,
                 training_profile_ref=self.training_profile_ref,
                 model_artifact_ref=self.model_output_contract.model_artifact_ref,
@@ -499,13 +503,6 @@ def _training_unit(
         intervals = request.prediction_evaluation.request.interval_spec
         if intervals:
             unit = target_unit(intervals.target_unit, unit)
-            spec = request.input_preview.target_spec
-            if "unit_column" in spec:
-                column = intervals.unit_column
-                if column is None and request.model_output_contract.target_column == "target":
-                    column = "target_unit"
-                if spec["unit_column"] != column:
-                    raise ValueError("interval_spec.unit_column must match target_spec.unit_column")
     unit = prediction_unit(request.input_preview.target_spec, unit)
     # The input or validation interval may be the only source of the scale.
     return prediction_unit(request.model_output_contract.prediction_schema, unit)
@@ -602,6 +599,10 @@ def compile_ml_training_evaluation_preview(
                 {
                     "prediction_evaluation_sha256": request.prediction_evaluation.receipt_sha256,
                     "metric_origin": "recomputed_supplied_predictions",
+                    **(
+                        {"unit_column": request.input_preview.target_spec["unit_column"]}
+                        if "unit_column" in request.input_preview.target_spec else {}
+                    ),
                     "model_execution_verified": False,
                 }
                 if request.prediction_evaluation is not None
@@ -683,11 +684,13 @@ def _validate_prediction_evaluation(
     receipt: MlPredictionEvaluationReceipt,
     *,
     dataset_sha256: str,
+    target_spec: dict[str, Any],
+    model_unit: str | None,
     training_profile_ref: str,
     model_artifact_ref: str,
     metric_results: dict[str, float],
 ) -> None:
-    receipt = validate_ml_prediction_evaluation_receipt(receipt)
+    receipt = validate_ml_prediction_evaluation_receipt(receipt, training_target=(target_spec, model_unit))
     request = receipt.request
     if (
         request.split_name != "validation"
