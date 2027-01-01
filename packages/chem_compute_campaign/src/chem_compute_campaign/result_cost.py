@@ -1109,10 +1109,16 @@ def observed_attempt(task):
             state in OPEN_STATES and accepted is not None
         ):
             raise ValueError("receipt_outcome_conflict")
-        if not row.get("state") or str(row["state"]).strip().upper() in {
+        # The matching receipt supersedes stale controller phases, not
+        # scientific review states or a different requeued allocation.
+        if not row.get("state") or _state_label(row["state"]) in {
             "UNKNOWN",
             "PENDING",
             "RUNNING",
+            "SUSPENDED",
+            "COMPLETING",
+            "STAGE_OUT",
+            "SIGNALING",
             "CONFIGURING",
             "SUBMITTED",
             "QUEUED",

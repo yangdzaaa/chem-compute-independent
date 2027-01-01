@@ -201,3 +201,25 @@ def test_queue_to_allocated_cost_through_stdio(tmp_path):
         assert partial["pending_costs"]["gpu_hours"]["sum"] == 0.5
         assert partial["observations"]["open_wait_s"]["sum"] == summary["open_wait_s"]
         assert partial["dft_core_hours_per_valid"] is None
+
+        # A repaired launch succeeds on a second allocation. Neither the
+        # retry nor a pre-existing result belongs in the first-dispatch rate.
+        failed = dict(rows[1], failure_domain="cluster_environment",
+                      failure_codes=["vasp_dynamic_library_missing"])
+        queued = attempt(14, "PENDING", None, 16, 0, 0)
+        prior = dict(system_id="previous", attempt=1, submitted=False, state="COMPLETED",
+                     accepted=True, result_id="previous-result")
+        mixed = [failed, running, queued, prior, dict(prior)]
+        retry = dict(attempt(15, "COMPLETED", None, 8, 1, 900), system_id=failed["system_id"], attempt=2)
+        unreviewed = report([*mixed, retry], 7)
+        assert unreviewed["unique_valid"] == 1 and unreviewed["pending_outcomes"] == 3
+        for seq, phase in enumerate(("COMPLETING", "SUSPENDED", "STAGE_OUT", "SIGNALING"), 8):
+            reviewed = dict(retry, state=phase, accepted=True, result_id="repaired")
+            result = report([*mixed, reviewed], seq)
+            received = result["first_scheduler_acceptance"]
+            scientific = result["first_scientific_acceptance"]
+            assert received["yes"] == received["n"] == 3
+            assert (scientific["n"], scientific["yes"], scientific["pending"]) == (3, 0, 2)
+            assert scientific["final_rate"] is None
+            assert result["unique_valid"] == 2 and result["pending_outcomes"] == 2
+            assert result["states"] == {"FAILED": 1, "RUNNING": 1, "PENDING": 1, "COMPLETED": 2}
