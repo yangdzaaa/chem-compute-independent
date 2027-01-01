@@ -1286,6 +1286,101 @@ def test_historical_job_separates_unread_from_missing_outputs(retained_case, tmp
     assert sent == ["OUTCAR", "vasprun.xml"]
 
 
+def test_reopen_jobs_after_source_resolution_timeout(retained_case, monkeypatch):
+    from chem_compute_ops.project_task_store import task_recovery_card
+
+    case = retained_case
+    root = str(case.project)
+    module = load_mcp_module("mcp_project_results")
+    sent = []
+    data = {
+        "OUTCAR": (Path(__file__).resolve().parents[2]
+                   / "chem_compute_vasp/tests/fixtures/outcar_minimal_converged.txt").read_bytes(),
+        "CONTCAR": b"Cu\n1\n4 0 0\n0 4 0\n0 0 4\nCu\n1\nDirect\n0 0 0\n",
+    }
+
+    disconnected = True
+
+    def resolve(target, path, **kw):
+        if path.endswith("/CONTCAR") and disconnected:
+            raise TimeoutError
+        return dict(status="completed", path=path)
+
+    def download(request):
+        name = Path(request["remote_path"]).name
+        sent.append(name)
+        path = Path(request["local_path"])
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data[name])
+        return dict(status="completed", local_path=str(path), resolved_remote_path=request["remote_path"])
+
+    def checksum(request):
+        return dict(status="completed", stdout=hashlib.sha256(data[Path(request["path"]).name]).hexdigest())
+
+    monkeypatch.setattr(module, "resolve_remote_transfer_source", resolve)
+    monkeypatch.setattr(module, "remote_transfer_get", download)
+    monkeypatch.setattr(module, "remote_checksum", checksum)
+    monkeypatch.setattr(module, "lifecycle_delegate_tool", case.real_delegate)
+    tools = case.server.build_tools("compute")
+
+    def invoke(tool, arguments):
+        result = case.server.invoke_mcp_tool("compute", tool, tools, arguments)
+        assert result["call_status"] == "ok", result.get("error")
+        return result["payload"]
+
+    keys = {}
+    for job, state in (("401", "completed"), ("402", "unknown"), ("403", "completed"),
+                       ("404", "cancelled"), ("405", "completed"), ("501", "running")):
+        folder = "03_计算/job-" + job
+        (case.project / folder).mkdir(parents=True)
+        key = keys[job] = dict(case.arguments, task_id="job-" + job, workdir=folder, local_dir=folder,
+                               task_family="relax", remote_workdir="/validation/" + job)
+        if job == "501":
+            parent = case.tasks.latest_task(keys["404"])
+            lineage = dict(parent_task_id=parent["task_id"], parent_calculation_id=parent["calculation_id"],
+                           recovery_mode="final_geometry")
+            case.tasks.save_task_event(key, action="recover_inputs", result=dict(status="prepared", lineage=lineage))
+        case.tasks.save_task_event(key, action="submit", result=dict(status="submitted", job_id=job))
+        case.tasks.save_task_event(key, action="status", result=dict(
+            status=state, job_ids=[job], scheduler_terminal_confirmed=state in {"completed", "cancelled"},
+            blockers=["remote_unreachable"] if state == "unknown" else [],
+        ))
+
+    collect = "chem_compute_project_collect"
+    prior = invoke(collect, dict(keys["401"], parse=True))
+    stopped = invoke(collect, dict(keys["405"], parse=True, artifact_names=list(data)))
+    assert "remote_artifact_resolution_timeout:CONTCAR" in stopped["blockers"]
+    snapshot = case.tasks.latest_task(keys["405"])
+    for field, value in (("retryable", False), ("status", "missing"), ("name", "OUTCAR")):
+        invalid = deepcopy(snapshot)
+        invalid["operation_results"]["analyze"]["vasp_collection"]["transfers"][-1][field] = value
+        assert not task_recovery_card(invalid).get("next_call")
+    question = "哪几个可以用原结果\uff0c哪几个要收回文件\uff0c哪几个还不能动\uff1f"
+    card, = invoke("chem_compute_list_tools", dict(server="compute", query=question, detail="index"))["tools"]
+    assert card["name"] == "chem_compute_project_tasks"
+    query = dict(project_root=root, job_ids=["401", "402", "403", "404", "405", "999"], view="results",
+                 fields=["metrics", "next_call", "review.collection", "recovery_children"])
+    result = invoke(card["name"], query)
+    assert result["missing_job_ids"] == ["999"]
+    rows = {row["job_ids"][0]: row for row in result["tasks"]}
+    assert rows["401"]["metrics"]["energy_ev"] == prior["analysis_result"]["energy_ev"]
+    assert rows["402"]["next_call"]["tool"] == "chem_compute_project_status"
+    assert rows["403"]["next_call"]["tool"] == collect
+    assert rows["404"]["scheduler_failure_stage"] == "cancelled"
+    child, = rows["404"]["recovery_children"]["children"]
+    assert child["job_ids"] == ["501"] and child["recorded_stage"] == "running"
+    assert rows["405"]["review"]["collection"]["unverified"] == ["CONTCAR"]
+    assert case.tasks.latest_task(keys["405"]) == snapshot and sent == ["OUTCAR", "OUTCAR"]
+    call = rows["405"]["next_call"]
+    assert call["arguments"]["artifact_names"] == list(data) and call["arguments"]["parse"]
+    assert call["arguments"]["expected_allocation_sha256"]
+    # The earlier OUTCAR must be revalidated and reused, not downloaded again.
+    disconnected = False
+    done = invoke(**call)
+    assert done["status"] == "ok" and sent == ["OUTCAR", "OUTCAR", "CONTCAR"]
+    assert done["vasp_collection"]["transfer_summary"]["reused_files"] == 1
+
+
 def test_mixed_job_collection_rechecks_restart_before_transfer(retained_case):
     case = retained_case
     tools = case.server.build_tools("compute")

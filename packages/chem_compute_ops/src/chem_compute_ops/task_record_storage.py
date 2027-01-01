@@ -92,13 +92,26 @@ def _incomplete_download(receipt: JsonDict, collection: JsonDict) -> bool:
     Do not retry generic transport, permission or integrity failures.
     """
     transfers = collection.get("transfers")
-    return isinstance(transfers, list) and any(
-        isinstance(item, dict) and item.get("name") in collection["expected"]
-        and item.get("status") == "interrupted" and item.get("retryable") is True
-        and item.get("failure_class") == "incomplete_download" and item.get("verified") is False
-        and f"vasp_artifact_transfer_failed:{item['name']}" in (receipt.get("blockers") or [])
-        for item in transfers
-    )
+    blockers = receipt.get("blockers") or []
+    if not isinstance(transfers, list):
+        return False
+    for item in transfers:
+        if (not isinstance(item, dict) or item.get("name") not in collection["expected"]
+                or item.get("retryable") is not True or item.get("verified") is not False):
+            continue
+        name = item["name"]
+        if (item.get("status") == "interrupted" and item.get("failure_class") == "incomplete_download"
+                and f"vasp_artifact_transfer_failed:{name}" in blockers):
+            return True
+        # Source resolution can time out after other artifacts were verified
+        # but before the next download starts. Keep its original parse scope.
+        if (item.get("status") == "timeout" and item.get("next_action") == "retry_collection"
+                and name in (collection.get("unverified") or []) and not collection.get("missing")
+                and f"remote_artifact_resolution_timeout:{name}" in blockers
+                and all(isinstance(t, dict) and (t.get("verified") is True or t.get("status") == "deferred"
+                        or t.get("retryable") is True) for t in transfers)):
+            return True
+    return False
 
 
 def interrupted_vasp_analysis(record: JsonDict) -> JsonDict:
