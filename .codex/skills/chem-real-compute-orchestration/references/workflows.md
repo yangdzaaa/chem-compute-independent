@@ -94,6 +94,8 @@ prepare an explicit revision. Do not substitute a sibling POSCAR.
 
 先说明温度和介质的假设。气相中性单重态甲酸的低成本复核例：用 PySCF RHF/6-31G*，按 Å 输入 C(0,0,0)、羟基 O(1.34,0,0)、羰基 O(−0.59,1.05,0)、碳上 H(−0.58,−0.92,0)、羟基 H(1.66,±0.90,0)。两种起点分别做上述无约束优化，逐步 SCF 收敛阈值 1e−11 Ha，最终最大绝对梯度分量小于 1e−5 Ha/Bohr。此模型是探索示例，不覆盖用户指定条件。
 
+只有结构时，先用 `structure_conformer_search(write_converged_sdf=true)` 筛选。将返回的 `output_receipt.project_relative_path` 作 `source_path`，把 `candidate_preview_parameters` 补上已核对的多重度、`rmsd_angstrom` 和适用的 `symmetry_aware`，交给 `visualization_molecular_analysis(operation="conformer_inputs", engine="pyscf")` 只读预览。按 `selection.frame_indices` 取 `pyscf_start` 作为优化的起点数据，不是热化学证据。检查关键扭转是否覆盖：例如上述顺序的甲酸用 `preview_scene={"coordinate":[3,0,1,4]}`。若多次起点都聚在 180°，不能据此排除 0° 的构象；先找已有另一构象的计算，没有再补不同扭转的起点。力场能不是量化自由能。
+
 1. 比较**终态**。按相同原子顺序保留显式氢，核对连接关系、对称等价原子配准后的全原子 RMSD 和 H–C–O–H 二面角（0° 与 360° 等价）。本例只看重原子会漏掉羟基翻转。以下 PySCF 布居入口会直接核对终态构象，已有日志无需预览其他程序的输入。收敛到同一构象的重复起点不增加简并度。
 2. 对每个不同终态检查 9 个正振动模式。用 `from pyscf.hessian import thermo`，将上一步谐频结果的 **`freq_au` 而非 cm⁻¹** 交给 `thermo.thermo(mf, modes["freq_au"], temperature=298.15, pressure=101325)`（K、Pa）。读取 `G_tot[0]`（Eh，已含电子能），复核 G = H − TS。只在质量、物种、电子态、模型、介质、温压和热修正一致时对唯一构象做差，分开报 ΔE 和 ΔG。
 3. 有虚频先看方向，必要时沿模式扰动并重新优化；有合格几何但无频率时先补该点 Hessian。缺温度但已有完整同态模式、质量、几何和电子能时可重算热项，不必重新优化。近简并或有软模式时检查模型和转子处理的敏感性。两点气相 RRHO 比较不代表溶液或实验丰度。
@@ -101,6 +103,8 @@ prepare an explicit revision. Do not substitute a sibling POSCAR.
 **从原生日志交给已有布居入口**：目前仅支持一个物种的气相 RHF 闭壳层 RRHO。每个已优化构象单独保留一份终态 `verbose=4` 日志，包含原子表、唯一一次收敛的 SCF、`mf.nuc_grad_method().kernel()`、`thermo.dump_normal_mode(mol, modes)`、`thermo.dump_thermo(mol, results)`。不要把整个优化循环、独立单点或手填 G 值拼成频率日志。只缺模式时优先寻找已有 Hessian 或原始频率文件。日志含机器信息，应留在授权项目内。
 
 用 `visualization_molecular_analysis(operation="reaction_free_energies", engine="pyscf")`；参数沿用 `ensemble_only=true`，本例为 `method="RHF", basis="6-31g*", environment="gas", temperature_k=298.15, reference="1atm", target="1atm"`。在 `species` 下给一个物种，设 `role="minimum", smiles="C(O)=O", atomnos=[6,8,8,1,1], charge=0, multiplicity=1, rmsd_angstrom=0.1`。其 `conformers` 每项从原计算记录带入项目内 `path`、`expected_sha256`、`exit_code`、`degeneracy`（本例为 1）和 `pyscf_fragment`（传给终态计算的 `atom, unit="Angstrom", charge, spin`，不是起始几何）。核对每项的 `segment`、`reason` 和有效项数，`partial` 只代表已接受子集。原生 G 表仅印至 0.00001 Eh，两项相减的舍入误差可达约 0.0263 kJ/mol。不要将小于该尺度的差异解读成可靠排序。
+
+**只改温度，例如 298.15 → 320 K**：在上述布居请求中保留全部已核对的日志、终态和简并度，设置 `temperature_k=320, recompute_rrho_at_temperature=true`。仅适用于同一气相 1 atm 参考与目标、天然丰度质量、相同电子态与模型。每个构象先用 ASE 刚性转子谐振子模型从正频率、几何、电子能及转动对称数回算原温度 H、G，核对打印精度，再用目标温度计算热项。检查 `observed_temperature_k` 和 `printed_g_hartree`（来源）与 `recomputed_rrho` 和 `g_hartree`（重算）的区别。无需重新优化、SCF 或 Hessian。源条件无法复核时查质量、频率、对称数与标准态；不要把原表改标签或拿筛选帧出现次数当简并度。结果是模型估计，不是实测。
 
 ### 从振动模式到红外强度
 

@@ -746,6 +746,7 @@ def reviewed_candidates(
     *,
     sd: bool = False,
     source_path: str | None = None,
+    pyscf_starts: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Pin selection to the physical frames and the exact reviewed candidate inventory."""
     from .project_structure_io import sd_frame_offsets, xyz_frame_offsets
@@ -802,6 +803,16 @@ def reviewed_candidates(
             )
             metadata["scene"] = scene
             selection["frame_indices"] = shown
+        if pyscf_starts:
+            for index in selection["frame_indices"]:
+                row = unique[index]
+                if row.get("mass_record", {}).get("nondefault_source_indices"):
+                    continue
+                symbols = [line.split()[0] for line in row["coordinates"].splitlines()]
+                row["pyscf_start"] = dict(
+                    atom=[[s, xyz] for s, xyz in zip(symbols, deck_positions(row), strict=True)],
+                    unit="Angstrom", charge=row["charge"], spin=row["multiplicity"] - 1,
+                )
         for row in rows:
             row.pop("coordinates", None)
         return rows, metadata

@@ -104,13 +104,56 @@ def _thermal(text, symbols, electronic):
     )
 
 
+def _recompute_rrho(data, symbols, xyz, electronic, temperature):
+    """Cross-check source thermochemistry before changing only the temperature."""
+    import numpy as np
+    from ase import Atoms, units
+    from ase.thermochemistry import IdealGasThermo
+
+    source = data["temperature"]
+    pressure = data["pressure"] * atm
+    if not (math.isfinite(source) and source > 0 and pressure == atm):
+        raise ValueError("pyscf_rrho_requires_positive_source_temperature_and_one_atm")
+    atoms = Atoms(symbols, positions=xyz)
+    linear = np.linalg.matrix_rank(atoms.positions - atoms.positions.mean(axis=0), tol=1e-5) == 1
+    modes = data["frequencies_cm1"]
+    if len(atoms) < 2 or len(modes) != 3 * len(atoms) - (5 if linear else 6) or min(modes) <= 0:
+        raise ValueError("stationary_point_modes_invalid")
+    model = IdealGasThermo(
+        vib_energies=[v * units.invcm for v in modes], vib_selection="exact",
+        geometry="linear" if linear else "nonlinear", atoms=atoms,
+        symmetrynumber=data["rotational_symmetry_number"], spin=0,
+        potentialenergy=electronic * units.Hartree,
+    )
+
+    def at(t):
+        h = float(model.get_enthalpy(t, verbose=False)) / units.Hartree
+        g = float(model.get_gibbs_energy(t, pressure, verbose=False)) / units.Hartree
+        if not math.isfinite(g) or not math.isfinite(h):
+            raise ValueError("pyscf_nonfinite_rrho")
+        return g, h
+
+    g0, h0 = at(source)
+    # dump_thermo prints totals rounded to five decimals in Eh. Do not
+    # propagate a mismatched mass, symmetry, geometry or mode convention.
+    if max(abs(g0 - data["freeenergy"]), abs(h0 - data["enthalpy"])) > 5.1e-6:
+        raise ValueError("pyscf_rrho_cannot_reproduce_source_totals")
+    g, h = at(temperature)
+    return dict(method="ASE.IdealGasThermo", source_temperature_k=source, temperature_k=temperature,
+                pressure_atm=data["pressure"], masses_amu=atoms.get_masses().tolist(),
+                source_g_hartree=g0, source_h_hartree=h0, g_hartree=g, h_hartree=h)
+
+
 def ensemble_reader(params):
     """Scope the reader to this request and its explicit, independent final geometries."""
     if (params.get("ensemble_only") is not True or params.get("environment") != "gas"
             or params.get("method") != "RHF" or len(params["species"]) != 1
             or set(params) - {"ensemble_only", "species", "temperature_k", "method", "basis", "environment",
-                              "reference", "target", "reactions", "plot_ensemble"}):
+                              "reference", "target", "reactions", "plot_ensemble", "recompute_rrho_at_temperature"}):
         raise ValueError("pyscf_gas_rhf_rrho_ensemble_only")
+    recalculate = params.get("recompute_rrho_at_temperature", False)
+    if type(recalculate) is not bool or (recalculate and (params["reference"], params["target"]) != ("1atm", "1atm")):
+        raise ValueError("pyscf_temperature_recalculation_requires_same_one_atm_standard")
     species = next(iter(params["species"].values()))
     if (species["multiplicity"] != 1 or type(species["charge"]) is not int
             or set(species) - {"multiplicity", "charge", "atomnos", "role", "smiles", "rmsd_angstrom", "conformers"}):
@@ -148,6 +191,8 @@ def ensemble_reader(params):
             data, evidence = _thermal(text, symbols, obs["source_value"])
         except StopIteration as exc:
             raise ValueError("pyscf_incomplete_gradient_or_modes") from exc
+        if recalculate:
+            data["recomputed_rrho"] = _recompute_rrho(data, symbols, xyz, obs["source_value"], params["temperature_k"])
         return dict(**data, state=[fragment["charge"], 1], electronic=obs["source_value"],
                     frames=[([atomic_numbers[s] for s in symbols], list(xyz))],
                     route="RHF " + model["basis"],

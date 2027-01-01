@@ -55,9 +55,12 @@ def tools() -> list[ToolSpec]:
                 "candidate's review_sources entry plus input_path from artifacts and the returned log path or task_id. "
                 "Inspect child_inventory and unverified_representative_jobs. No scheduler lookup or thermal "
                 "qualification. Missing logs do not authorize resubmission. "
-                "PySCF: only reaction_free_energies with ensemble_only=true, gas RHF, native gradient, "
+                "PySCF: conformer_inputs with review_only=true returns representative pyscf_start data "
+                "(not optimized geometries); reaction_free_energies with ensemble_only=true, gas RHF, native gradient, "
                 "normal mode and RRHO logs. Each conformer needs path, expected_sha256, exit_code, "
                 "degeneracy and pyscf_fragment (final atom, unit=Angstrom, charge, spin). "
+                "For a new temperature at unchanged 1 atm, use temperature_k and recompute_rrho_at_temperature=true "
+                "to verify the source totals and re-evaluate RRHO without a new optimization or Hessian. "
                 "Use capabilities first for supported operations and explicit parameters."),
             input_schema=object_schema({
                 "operation": {"type": "string", "enum": OPERATIONS},
@@ -156,6 +159,8 @@ def visualization_molecular_analysis(arguments: JsonDict) -> JsonDict:
         if arguments.get("engine") == "pyscf":
             from chem_compute_campaign.pyscf_ensemble import ensemble_reader
 
+            if arguments["operation"] == "conformer_inputs":
+                return ProjectAnalysisService(files).conformer_inputs(arguments, {})
             if arguments["operation"] != "reaction_free_energies":
                 raise ValueError("pyscf_gas_rhf_rrho_ensemble_only")
             # The input bindings belong only to this call, never to a cached service.

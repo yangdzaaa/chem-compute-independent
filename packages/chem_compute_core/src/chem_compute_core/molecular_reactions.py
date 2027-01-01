@@ -383,7 +383,14 @@ def _read_energy(row, record, spec, conf, p, shift, engine, summary):
         if not finite(printed) or not math.isclose(printed, correction, rel_tol=0, abs_tol=2e-6):
             raise ValueError("printed_gibbs_correction_mismatch")
         row["printed_gibbs_correction_hartree"] = printed
-    check_thermal_reference(p, record["temperature"], record["pressure"])
+    if engine == "pyscf" and p.get("recompute_rrho_at_temperature") is True:
+        # Keep printed H/G and observed conditions above, separate from the evaluated state.
+        rrho = row["recomputed_rrho"] = record["recomputed_rrho"]
+        check_thermal_reference(p, rrho["temperature_k"], record["pressure"])
+        row["thermal_correction_hartree"] = rrho["g_hartree"] - record["electronic"]
+        record = dict(record, freeenergy=rrho["g_hartree"], enthalpy=rrho["h_hartree"])
+    else:
+        check_thermal_reference(p, record["temperature"], record["pressure"])
     if not np.isfinite(xyz).all():
         raise ValueError("nonfinite_coordinates")
     freqs = record["frequencies_cm1"]

@@ -85,6 +85,12 @@ class ProjectAnalysisService:
 
         params=request["parameters"]
         engine=request["engine"]
+        if engine == "pyscf" and (params.get("review_only") is not True or params.keys() - {
+            "review_only", "smiles", "charge", "multiplicity", "spin_multiplicity", "expected_sha256",
+            "rmsd_angstrom", "symmetry_aware", "atom_maps", "degeneracies", "preview_scene",
+            "skip_invalid_frames", "screening_energy_unit",
+        }):
+            raise ValueError("pyscf_starting_geometry_review_only")
         workload = "workload_review" in params
         if workload:
             # Resolve the pinned selection with coordinates for in-memory deck
@@ -137,12 +143,13 @@ class ProjectAnalysisService:
         if params.get("expected_sha256", digest) != digest:
             raise ValueError("candidate_source_revision_mismatch")
         sd = Path(request["source_path"]).suffix.lower() in {".mol", ".sdf"}
-        suffix={"gaussian":"gjf","orca":"inp"}[engine]
         metadata: dict[str, Any] = {}
         if params.get("review_only", False) is not False or "selection" in params or "screening_energy_unit" in params:
             from chem_compute_core.molecular_candidates import reviewed_candidates
 
-            rows, metadata = reviewed_candidates(raw, digest, params, sd=sd, source_path=request["source_path"])
+            rows, metadata = reviewed_candidates(
+                raw, digest, params, sd=sd, source_path=request["source_path"], pyscf_starts=engine == "pyscf"
+            )
         else:
             rows = list(candidates(raw, params, sd=sd))
         if "geometry_only_mass_sha256" in params and params["geometry_only_mass_sha256"] != digest:
@@ -160,6 +167,14 @@ class ProjectAnalysisService:
                     "source_path": request["source_path"], "candidates": rows, "scientifically_qualified": False,
                     "blockers": ["candidate_explicit_masses_require_geometry_only_mass_sha256"],
                 }}
+        if engine == "pyscf":
+            rejected = sum(row.get("status") == "blocked" for row in rows)
+            status = "blocked" if rejected == len(rows) else "partial" if rejected else "complete"
+            return {"status": "ok", "result": {
+                **metadata, "engine": engine, "source_sha256": digest, "status": status,
+                "source_path": request["source_path"], "candidates": rows, "scientifically_qualified": False,
+            }}
+        suffix={"gaussian":"gjf","orca":"inp"}[engine]
         writer = writers[engine]
         if workload:
             from .molecular_summaries import optimization_workload

@@ -9035,6 +9035,25 @@ def test_pyscf_gas_rrho_uses_native_final_geometry_and_modes(analysis):
     def review(**changes):
         return call(operation="reaction_free_energies", engine="pyscf", parameters={**params, **changes})
 
+    # Reuse real geometries as candidate data. A repeated frame isn't another
+    # independent input or evidence for adding a degeneracy factor.
+    xyz_file = root / "formic-starts.xyz"
+    xyz_file.write_text("".join(
+        "5\nformic\n" + "".join(f"{s} {x} {y} {z}\n" for s, (x, y, z) in m["pyscf_fragment"]["atom"])
+        for m in [*members, members[0]]
+    ))
+    preview = dict(operation="conformer_inputs", engine="pyscf", source_path=xyz_file.name)
+    settings = dict(smiles="C(O)=O", charge=0, multiplicity=1, rmsd_angstrom=0.1, symmetry_aware=True,
+                    review_only=True, expected_sha256=hashlib.sha256(xyz_file.read_bytes()).hexdigest())
+    geometry = call(**preview, parameters=settings)
+    assert geometry["selection"]["frame_indices"] == [0, 1] and geometry["review_only"]
+    start, other, duplicate = geometry["candidates"]
+    assert start["pyscf_start"]["spin"] == 0 and start["pyscf_start"]["unit"] == "Angstrom"
+    assert other["pyscf_start"]["atom"][-1][1][1] == pytest.approx(-0.918111337)
+    assert "pyscf_start" not in duplicate and start["degeneracy"] is None
+    assert call(**preview, parameters=dict(settings, review_only=False))["status"] == "blocked"
+    assert call(**preview, parameters=dict(settings, expected_sha256="f"*64))["status"] == "blocked"
+
     result = review()
     assert result["status"] == "complete" and not result["scientifically_qualified"], result
     first, second = result["conformers"]
@@ -9050,6 +9069,31 @@ def test_pyscf_gas_rrho_uses_native_final_geometry_and_modes(analysis):
     assert duplicate["conformers"][-1]["reason"] == "duplicate_optimized_geometry"
     members.pop()
     assert review(temperature_k=310)["status"] == "blocked"
+    target = dict(temperature_k=320, recompute_rrho_at_temperature=True)
+    warmer = review(**target)
+    a, b = warmer["conformers"]
+    assert warmer["status"] == "complete" and not warmer["scientifically_qualified"]
+    assert b["observed_temperature_k"] == 298.15 and b["printed_g_hartree"] == second["printed_g_hartree"]
+    assert b["recomputed_rrho"]["temperature_k"] == 320
+    assert b["recomputed_rrho"]["source_g_hartree"] == pytest.approx(-188.738529905, abs=1e-8)
+    # Independent PySCF thermo.thermo with the original unrounded freq_au; no new SCF/Hessian.
+    assert a["g_hartree"] == pytest.approx(-188.749943119, abs=1e-8)
+    assert b["h_hartree"] == pytest.approx(-188.709999388, abs=1e-8)
+    assert b["relative_g_kj_mol"] == pytest.approx(24.5126654, abs=2e-5)
+    assert b["sha256"] == second["sha256"] and b["stationary_identity"] == second["stationary_identity"]
+    assert review(**target, target="1M")["status"] == "blocked"
+    assert review(**target, basis="6-31g")["status"] == "blocked"
+    assert review(**target, species=dict(formic=dict(spec, charge=1)))["status"] == "blocked"
+    members[1]["degeneracy"] = 2
+    x, y = review(**target)["conformers"]
+    assert y["weight"] / x["weight"] == pytest.approx(2 * b["weight"] / a["weight"])
+    members[1]["degeneracy"] = 1
+    # A tampered rotational symmetry number no longer reproduces the original RRHO totals.
+    log.write_bytes(raw.replace(b"Symmetry number 1", b"Symmetry number 2"))
+    members[1]["expected_sha256"] = hashlib.sha256(log.read_bytes()).hexdigest()
+    assert review(**target)["conformers"][1]["reason"] == "pyscf_rrho_cannot_reproduce_source_totals"
+    log.write_bytes(raw)
+    members[1]["expected_sha256"] = hashlib.sha256(raw).hexdigest()
     assert review(basis="6-31g")["status"] == "blocked"
     members[1]["pyscf_fragment"] = members[0]["pyscf_fragment"]
     assert review()["conformers"][1]["reason"] == "pyscf_input_geometry_mismatch"
