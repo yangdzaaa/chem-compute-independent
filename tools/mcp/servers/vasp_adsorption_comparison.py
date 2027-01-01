@@ -68,6 +68,7 @@ def comparison(arguments: JsonDict, common: JsonDict) -> JsonDict:
     counts = Counter(item["task_id"] for item in items)
     rows: list[JsonDict] = []
     eligible: list[JsonDict] = []
+    by_directory: dict[str, list[tuple[JsonDict, JsonDict]]] = defaultdict(list)
     for i, item in enumerate(items, 1):
         units, faces = item["isolated_reference_units"], item.get("adsorbed_faces")
         row: JsonDict = dict(
@@ -85,6 +86,8 @@ def comparison(arguments: JsonDict, common: JsonDict) -> JsonDict:
                 VaspRealOutputDirectoryRequest.model_validate(run)
             )
             row.update(_source(covered))
+            if item["output_directory"] != covered.output_directory:
+                row["requested_output_directory"] = item["output_directory"]
             settings = {
                 **common,
                 **{k: item[k] for k in ("structure_package_ref", "coverage_known") if k in item},
@@ -114,10 +117,7 @@ def comparison(arguments: JsonDict, common: JsonDict) -> JsonDict:
             }
         )
         issues = list(row["blockers"])
-        if (
-            counts[covered.task_id] != 1
-            or len({clean.task_id, common["isolated_adsorbate"].task_id, covered.task_id}) != 3
-        ):
+        if len({clean.task_id, common["isolated_adsorbate"].task_id, covered.task_id}) != 3:
             issues.append("ambiguous_task_id")
         if area is None:
             issues.append("shared_surface_basis_unavailable")
@@ -126,19 +126,36 @@ def comparison(arguments: JsonDict, common: JsonDict) -> JsonDict:
         cell = covered.parsed_result.data["contcar_summary"].get("lattice_angstrom")
         if cell and lattice and not np.allclose(cell, lattice, atol=2e-5, rtol=0):
             issues.append("covered_clean_cell_mismatch")
-        row["blockers"] = issues
+        row["blockers"] = list(issues)
+        if counts[covered.task_id] != 1 and "ambiguous_task_id" not in issues:
+            row["blockers"].append("ambiguous_task_id")
         delta = report["adsorption_energy_ev"]
         if issues or area is None or not isinstance(delta, float):
             continue
-        row.update(
-            status="review",
+        normalization = dict(
             adsorption_energy_ev=delta,
             adsorption_energy_ev_per_reference_unit=delta / units,
             adsorbed_area_angstrom2=area * faces,
             reference_units_per_adsorbed_angstrom2=units / (area * faces),
             adsorption_energy_ev_per_adsorbed_angstrom2=delta / (area * faces),
         )
-        eligible.append(row)
+        by_directory[covered.output_directory].append((row, normalization))
+
+    # Only otherwise qualified covered calculations enter the identity check. The
+    # references are intentionally shared. Do not deduplicate by numeric values.
+    for entries in by_directory.values():
+        if len(entries) == 1:
+            row, normalization = entries[0]
+            if row["blockers"]:
+                continue
+            row.update(status="review", **normalization)
+            eligible.append(row)
+            continue
+        tasks = [entry["task_id"] for entry, _ in entries]
+        for row, normalization in entries:
+            row["blockers"].append("ambiguous_covered_output_directory")
+            row["sharing_task_ids"] = tasks
+            row["declared_basis_only"] = normalization
     return {
         "status": "review" if len(rows) == len(eligible) else "partial" if eligible else "blocked",
         "task_id": arguments["task_id"],
@@ -147,6 +164,7 @@ def comparison(arguments: JsonDict, common: JsonDict) -> JsonDict:
         "rows": rows,
         "energy_convention": "electronic_free_energy_TOTEN_or_e_fr_energy",
         "scope": "Declared tasks, not verified final site occupations. Area averages over declared adsorbed faces. "
+        "Repeated covered directories: declared_basis_only is a recalculation, not an independent run. "
         "No cross-coverage ranking, thermochemical correction or activity inference.",
         "publication_ready": False,
         "can_promote_to_success": False,
@@ -186,6 +204,9 @@ def _export(references: JsonDict, rows: list[JsonDict], eligible: list[JsonDict]
         "counts",
         "blockers",
         "method_conflicts",
+        "requested_output_directory",
+        "sharing_task_ids",
+        "declared_basis_only",
     ]
     table = StringIO()
     writer = csv.writer(table, lineterminator="\n")
@@ -207,7 +228,7 @@ def _export(references: JsonDict, rows: list[JsonDict], eligible: list[JsonDict]
     writer.writerow([*fields, *shared])
 
     def safe(value: object) -> object:
-        if isinstance(value, list):
+        if isinstance(value, (list, dict)):
             return json.dumps(value)
         if isinstance(value, str) and value.lstrip().startswith(("=", "-", "+", "@")):
             return "'" + value

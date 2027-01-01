@@ -231,3 +231,50 @@ def test_reordered_blocks_match_effective_u_not_slot_or_gas_spin(tmp_path):
     assert first["method_review"]["runs"]["slab_adsorbate"]["species_order"] == ["C", "Pt"]
     assert last["blockers"] == ["slab_adsorbate:xml_species_blocks_mismatch"]
     assert result["document"]["datasets"][0]["points"][0]["x"] == 1
+
+
+def test_directory_alias_cannot_assign_two_face_counts_to_one_result(tmp_path):
+    import shutil
+
+    args = _series(tmp_path)
+    single, _, double = args["slab_adsorbate"]
+    alias = tmp_path / "archive"
+    alias.symlink_to(tmp_path / "single", target_is_directory=True)
+    moved = dict(single, output_directory=str(alias), task_id="swapped",
+                 execution_evidence_ref="execution.swapped", adsorbed_faces=2)
+    args["slab_adsorbate"] = [single, moved, double]
+    result = _call(args)
+    assert result["status"] == "partial"
+    for row in result["rows"][:2]:
+        assert row["blockers"] == ["ambiguous_covered_output_directory"]
+        assert row["sharing_task_ids"] == ["single", "swapped"]
+        assert row["energy_ev"] == -12.1 and "adsorption_energy_ev" not in row
+    key = "adsorption_energy_ev_per_adsorbed_angstrom2"
+    assert result["rows"][0]["declared_basis_only"][key] == pytest.approx(-.05)
+    assert result["rows"][1]["declared_basis_only"][key] == pytest.approx(-.025)
+    assert result["rows"][1]["requested_output_directory"] == str(alias)
+    assert result["rows"][1]["output_directory"] == single["output_directory"]
+    table = list(csv.DictReader(io.StringIO(result["csv"])))
+    assert json.loads(table[0]["sharing_task_ids"]) == ["single", "swapped"]
+    assert table[1]["requested_output_directory"] == str(alias)
+    assert not table[1]["adsorption_energy_ev_per_adsorbed_angstrom2"]
+    [dataset] = result["document"]["datasets"]
+    assert [pt["x"] for pt in dataset["points"]] == [3]
+
+    # Even two declared face conventions for one task ID are review-only.
+    moved["task_id"] = single["task_id"]
+    repeated = _call(args)["rows"][1]
+    assert "ambiguous_task_id" in repeated["blockers"] and repeated["status"] == "excluded"
+    assert repeated["declared_basis_only"][key] == pytest.approx(-.025)
+    moved["task_id"] = "swapped"
+
+    # The expected POSCAR disqualifies the erroneous association independently.
+    moved["expected_poscar_sha256"] = "0" * 64
+    first, second, _ = _call(args)["rows"]
+    assert first["status"] == "review"
+    assert "slab_adsorbate:poscar_hash_mismatch" in second["blockers"]
+
+    # Identical energies and structures alone do not prove shared output identity.
+    separate = shutil.copytree(tmp_path / "single", tmp_path / "another")
+    moved.update(output_directory=str(separate), expected_poscar_sha256=single["expected_poscar_sha256"])
+    assert _call(args)["status"] == "review"
