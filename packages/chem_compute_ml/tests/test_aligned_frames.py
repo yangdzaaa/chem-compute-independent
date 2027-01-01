@@ -2173,3 +2173,21 @@ def test_initial_screen_preserves_ranking_and_splits_constrained_forces(call):
     del ml["screening_sha256"]
     ml["screening_sha256"] = label_digest(ml)
     assert call(args)["blockers"] == ["initial_screen_batch_or_atom_layout_mismatch"]
+
+
+def test_shared_endpoint_miss_and_reported_break_survive_compact_review(call):
+    rows = batch()["aligned_frames"]
+    for row in rows:
+        key = row["candidate_id"]
+        row.update(endpoint=True, stable_substrate=[0])
+        row["dft"].update(independent_label=True, site="bridge", dissociated=key == "1")
+        row["ml"].update(site="top" if key == "0" else "bridge", dissociated=key == "1")
+    aligned = call(dict(result_rows=[], aligned_frames=rows, compact=True))["aligned"]
+    assert aligned["summary"]["retain_candidates"] == [
+        dict(comparison_group="CuNO", candidate_id=key) for key in ("0", "1")
+    ]
+    for frame in aligned["frames"]:
+        assert frame["status"] == "endpoint_only" and "groups" not in frame
+        assert frame.get("endpoint_review_reasons") == {
+            "0": ["site_mismatch"], "1": ["dissociation_reported"],
+        }.get(frame["candidate_id"])

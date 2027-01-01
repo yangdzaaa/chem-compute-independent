@@ -705,6 +705,16 @@ def align(rows, *, allow_pending_references=False):
                 failed.add(name)
                 continue
             if row.get("endpoint"):
+                # Endpoint rows do not enter force panels. Preserve explicit changes
+                # here so compact triage cannot silently omit a shared model miss.
+                reasons = [
+                    field + "_mismatch" for field in ("site", "dissociated", "coordination", "identity")
+                    if metrics[field + "_correct"] is False
+                ]
+                if ml.get("dissociated") is True or dft.get("dissociated") is True:
+                    reasons.append("dissociation_reported")
+                if reasons:
+                    report["endpoint_review_reasons"] = reasons
                 report.update(metrics, status="endpoint_only")
                 continue
             issue = prediction_energy_issue(conventions, name, model, ml)
@@ -1072,7 +1082,7 @@ def summarize(aligned, rows, compact):
                 | {
                     (r["comparison_group"], r["candidate_id"])
                     for r in reports
-                    if r.get("height_review")
+                    if r.get("endpoint_review_reasons") or r.get("height_review")
                     in ("state_unverified", "retain_alternatives", "near_zero_or_constrained",
                         "raw_forces_unavailable")
                 }

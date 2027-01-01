@@ -350,7 +350,9 @@ def tools() -> list[ToolSpec]:
             description=(
                 "Compare relative energies and tie-aware ranks within each model and equal-composition "
                 "comparison_group, including polymorphs. Review dft_review.candidate_ids and "
-                "physical_agreement[].review_branches before pruning. Check dft_check.missed_by_all_models "
+                "physical_agreement[].review_branches before pruning. For aligned endpoints also review "
+                "aligned.summary.retain_candidates and frames[].endpoint_review_reasons for reported "
+                "dissociation or identity conflicts. Check dft_check.missed_by_all_models "
                 "for shared top-k misses. Optional result_rows supported_elements checks "
                 "declared coverage. For DFT supply model_ref (including head), geometry.species, ordered "
                 "geometry_sha256 and constraints_sha256 on model rows. Optional forces_ev_per_angstrom "
