@@ -2618,6 +2618,16 @@ Keep the parent prediction when handing off `temperature_comparison`: its `prove
 
 多温项目 CSV：把上例 `species` 整项替换为 `"flow_table":{"path":"flows.csv","condition_id":"cold"}`。UTF-8 表头 `condition_id,temperature_k,boundary,species,formula,inlet,outlet,unit`，可加 `internal_standard` 列（每行重复内标物种名，内标流量也占一行）。同一条件每物种一行，流量须为已换算的绝对摩尔流量，不接受峰面积或组成代替。查另一条件时复用返回的 `flow_table.sha256` 填入请求的 `flow_table` 并换 ID；逐组核实温度、边界、单位、进料、干湿基准、所测物种及内标。内标流量不等或缺失时 `standard_check` 提醒复核，数值仅按原表试算，不自动缩放或断言温度效应；相等也不证明已校准。
 
+只有入口**绝对摩尔流量**和出口摩尔分数时，须有独立依据确认稳态、同边界惰性内标守恒（无补加、损失或积累）。在同一 `flow_review` 增加如下字段；所有物种把 `outlet` 改为 `outlet_mole_fraction`，CSV 还必须带相同的 `internal_standard` 列。示例证据仅适用于合成数据，实际需提供自身依据。
+
+```json
+{"outlet_reconstruction":{"internal_standard":"Ar","inlet_basis":"wet","outlet_basis":"wet",
+ "composition_basis":"full_stream_mole_fraction","conservation":"inert_no_addition_loss_or_accumulation",
+ "evidence":"合成稳态对照：Ar 无反应、无旁路、无库存变化"}}
+```
+
+`outlet_reconstruction.outlet_total` = 内标入口流量 / 内标出口摩尔分数，按所声明的全干气或全湿气口径。允许只列部分物种，但分数必须相对全流（0–1），不可按检测到的子集重新归一化。内标进出相等是计算前提，不是独立验证。质量分数、峰面积、基准不一致、内标守恒不明均不能直接使用；先补齐校准和基准证据。
+
 `listed_carbon_per_inlet_reference.values` 按物种保留带符号比值；负数为净消耗，不作正收率。`carbon_cofeeds` 列出可能的其他碳源。若按入口反应物碳定义碳收率，用所求产物的净增碳流量除以入口反应物碳流量；两项均有定义时也等于转化率乘 `listed_carbon_per_consumed_reference.values` 对应项，本例 CH₄ 为 12%。不要乘以所列产物内份额。
 
 前两行按定义合计 100%，不证明碳闭合。第三行只解释了 32/40，尚差 8 mmol C/min。核查漏测副产物、积碳、其他物流和测量误差，不将差额指定给某个物种。共进料 CH₄ 也可能参与反应，不能凭净差确定碳来源。列入的产物若净消耗，单列带符号的差值，不取绝对值或静默剔除；分母为零或未分辨时不报比例。

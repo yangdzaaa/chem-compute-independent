@@ -1150,6 +1150,41 @@ def test_flow_review_project_table_conditions_and_internal_standard(run):
     run(dict(data, unit="mol/s"), "flow_unit_or_boundary_mismatch")
 
 
+def test_flow_review_conserved_standard_recovery(run):
+    data = example("flow-review")
+    recon = dict(internal_standard="Ar", inlet_basis="wet", outlet_basis="wet",
+                 composition_basis="full_stream_mole_fraction", conservation="inert_no_addition_loss_or_accumulation",
+                 evidence="synthetic fixed Ar flux, no other source or sink")
+    data["species"]["Ar"] = dict(formula="Ar", inlet=10, outlet=10)
+    absolute = run(data)
+    for row in data["species"].values():
+        row["outlet_mole_fraction"] = row.pop("outlet") / 200
+    run(data, "explicit_outlet_reconstruction_required")
+    recovered = run(dict(data, outlet_reconstruction=recon))
+    assert recovered["outlet_reconstruction"]["outlet_total"] == 200
+    for key in ("species", "reactant_conversion", "listed_carbon_per_inlet_reference", "tracked_carbon_in_minus_out"):
+        assert recovered[key] == absolute[key]
+    for key, value in (("outlet_basis", "dry"), ("composition_basis", "mass_fraction"),
+                       ("conservation", "added_after_reactor"), ("evidence", "")):
+        run(dict(data, outlet_reconstruction=dict(recon, **{key: value})),
+            "matching_dry_or_wet" if key == "outlet_basis" else key)
+    data["outlet_reconstruction"] = recon
+    data["species"]["Ar"]["outlet_mole_fraction"] = 0
+    run(data, "positive_standard")
+    data["species"]["Ar"]["outlet_mole_fraction"] = .9
+    run(data, "fraction_sum_above_one")
+    sheet = run.project_root / "standard.csv"
+    sheet.write_text("condition_id,temperature_k,boundary,species,formula,inlet,outlet_mole_fraction,unit,internal_standard\n"
+                     "A,600,bed,CO2,CO2,100,.3,mmol/min,Ar\nA,600,bed,CH4,CH4,10,.11,mmol/min,Ar\n"
+                     "A,600,bed,C2H4,C2H4,0,.05,mmol/min,Ar\nA,600,bed,Ar,Ar,10,.05,mmol/min,Ar\n")
+    del data["species"]
+    data.update(boundary="bed", flow_table=dict(path=sheet.name, condition_id="A"))
+    result = run(data)
+    assert result["flow_table"]["standard_check"] == "conservation_supplied_not_measured"
+    assert result["species"] == absolute["species"]
+    run(dict(data, outlet_reconstruction=dict(recon, internal_standard="He")), "flow_table_standard_mismatch")
+
+
 def test_saved_cantera_prefactor_sensitivity(run):
     pytest.importorskip("cantera")
     assert "minus" in run({"cantera_schema": "rate_sensitivity"})["required"]

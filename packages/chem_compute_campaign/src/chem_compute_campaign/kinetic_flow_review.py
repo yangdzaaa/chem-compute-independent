@@ -12,15 +12,34 @@ from .kinetic_handoff import Input, Name
 from .open_kinetics import net_product_selectivity
 
 
-class Flow(Input):
+class Inlet(Input):
     formula: Name = Field(pattern=r"^[A-Z][a-zA-Z0-9()]*$")
     inlet: float = Field(ge=0)
+
+
+class Flow(Inlet):
     outlet: float = Field(ge=0)
+
+
+class FractionFlow(Inlet):
+    outlet_mole_fraction: float = Field(ge=0, le=1)
+
+
+class OutletReconstruction(Input):
+    """Only for independently established steady tracer conservation at the reported boundary."""
+
+    internal_standard: Name
+    inlet_basis: Literal["dry", "wet"]
+    outlet_basis: Literal["dry", "wet"]
+    composition_basis: Literal["full_stream_mole_fraction"]
+    conservation: Literal["inert_no_addition_loss_or_accumulation"]
+    evidence: Name = Field(description="Source of the conservation premise, not inferred from the tracer name.")
 
 
 class FlowTable(Input):
     """One condition in project CSV: condition_id,temperature_k,boundary,species,formula,inlet,outlet,unit
-    and optional internal_standard (species name repeated across the condition). Absolute molar flows only.
+    and optional internal_standard (species name repeated across the condition). With outlet_reconstruction use
+    outlet_mole_fraction in place of outlet and include internal_standard.
     """
 
     path: Name = Field(pattern=r"\.[cC][sS][vV]$")
@@ -37,7 +56,8 @@ class FlowReview(Input):
     unit: Name = Field(pattern=r"^(kmol|mol|mmol|umol|µmol|μmol|nmol)/(s|min|h)$")
     reactant: Name = Field(description="Carbon-containing reference reactant")
     products: list[Name] = Field(min_length=1, description="Listed products for normalization")
-    species: dict[Name, Flow] | None = Field(default=None, min_length=2, description="All tracked flows, including cofeeds")
+    species: dict[Name, Flow | FractionFlow] | None = Field(default=None, min_length=2)
+    outlet_reconstruction: OutletReconstruction | None = None
     flow_table: FlowTable | None = Field(default=None, description="Instead of species; pin SHA256 across conditions.")
 
 
@@ -49,7 +69,12 @@ def _from_table(request, read):
     reader = csv.DictReader(io.StringIO(sheet["content"].removeprefix("\ufeff"), newline=""), strict=True)
     headers = reader.fieldnames or []
     required = {"condition_id", "temperature_k", "boundary", "species", "formula", "inlet", "outlet", "unit"}
-    if len(set(headers)) != len(headers) or set(headers) - {"internal_standard"} != required:
+    recon = request.outlet_reconstruction
+    if recon:
+        required = (required - {"outlet"}) | {"outlet_mole_fraction", "internal_standard"}
+    elif "internal_standard" in headers:
+        required.add("internal_standard")
+    if len(set(headers)) != len(headers) or set(headers) != required:
         raise ValueError("expected_flow_table_headers")
     flows, records, conditions = {}, [], set()
     for i, row in enumerate(reader, 1):
@@ -66,13 +91,21 @@ def _from_table(request, read):
         if not math.isfinite(temperature) or temperature <= 0:
             raise ValueError(f"invalid_flow_temperature:{i}")
         conditions.add((temperature, row.get("internal_standard", "").strip()))
-        flows[name] = Flow(formula=row["formula"], inlet=float(row["inlet"]), outlet=float(row["outlet"]))
+        if recon:
+            flows[name] = FractionFlow(formula=row["formula"], inlet=float(row["inlet"]),
+                                       outlet_mole_fraction=float(row["outlet_mole_fraction"]))
+        else:
+            flows[name] = Flow(formula=row["formula"], inlet=float(row["inlet"]), outlet=float(row["outlet"]))
         records.append(i)
     if len(conditions) != 1:
         raise ValueError("missing_flow_condition_or_mixed_temperature_or_standard")
     temperature, standard = conditions.pop()
     check = "not_declared"
-    if standard:
+    if recon:
+        if standard != recon.internal_standard:
+            raise ValueError("flow_table_standard_mismatch")
+        check = "conservation_supplied_not_measured"
+    elif standard:
         tracer = flows.get(standard)
         if not tracer or not tracer.inlet:
             check = "missing_standard_flow_or_zero_inlet"
@@ -80,6 +113,37 @@ def _from_table(request, read):
             check = "equal_reported_flows" if tracer.inlet == tracer.outlet else "standard_flow_mismatch_check_basis"
     return flows, dict(path=table.path, sha256=sheet["hash"], condition_id=table.condition_id, records=records,
                        temperature_k=temperature, internal_standard=standard or None, standard_check=check)
+
+
+def _recover_outlet(request, flows):
+    recon = request.outlet_reconstruction
+    if recon.inlet_basis != recon.outlet_basis:
+        raise ValueError("matching_dry_or_wet_basis_required")
+    if not all(isinstance(row, FractionFlow) for row in flows.values()):
+        raise ValueError("outlet_mole_fraction_required_for_each_flow")
+    name = recon.internal_standard
+    if name in [request.reactant, *request.products]:
+        raise ValueError("distinct_inert_standard_required")
+    tracer = flows.get(name)
+    if not tracer or not tracer.inlet or not tracer.outlet_mole_fraction:
+        raise ValueError("positive_standard_inlet_and_outlet_fraction_required")
+    fractions = {k: row.outlet_mole_fraction for k, row in flows.items()}
+    reported = math.fsum(fractions.values())
+    if reported > 1 + 1e-12:
+        raise ValueError("outlet_mole_fraction_sum_above_one")
+    total = tracer.inlet / tracer.outlet_mole_fraction
+    if not math.isfinite(total):
+        raise ValueError("outlet_total_out_of_range")
+    recovered = {}
+    for k, row in flows.items():
+        if (recon.outlet_basis == "dry" and (row.inlet or fractions[k])
+                and formula_counts(row.formula, "invalid_species_flow_formula") == {"H": 2, "O": 1}):
+            raise ValueError("water_in_dry_flow_basis")
+        recovered[k] = Flow(formula=row.formula, inlet=row.inlet,
+                            outlet=row.inlet if k == name else total * fractions[k])
+    return recovered, dict(**recon.model_dump(), outlet_total=total, unit=request.unit,
+                           outlet_mole_fractions=fractions, reported_fraction_sum=reported,
+                           basis="inlet_standard_over_outlet_fraction_not_independent_standard_check")
 
 
 def review_flows(data, *, read=None):
@@ -100,6 +164,11 @@ def review_flows(data, *, read=None):
         raise ValueError("distinct_flow_reactant_and_products_required")
     if not {ref, *products} <= flows.keys():
         raise ValueError("missing_species_flow")
+
+    if request.outlet_reconstruction:
+        flows, extra["outlet_reconstruction"] = _recover_outlet(request, flows)
+    elif not all(isinstance(row, Flow) for row in flows.values()):
+        raise ValueError("explicit_outlet_reconstruction_required")
 
     rows = {}
     for name, flow in flows.items():
