@@ -556,6 +556,16 @@ def _quantum_output_analysis_steps(
     target = _scope_string(scope, "target", "cluster")
     if target:
         arguments["target"] = target
+    if "local_outputs" in scope:
+        return [
+            AutonomousToolStep(
+                step_id=task_id, tool_name="chem_compute_project_analyze", stage_kind="analyze",
+                arguments=dict(deepcopy(arguments), task_id=task_id, log_path=path,
+                               run_id=f"{arguments['run_id']}-{index}"),
+                result_requirements=["parsed_result_or_scientific_review"],
+            )
+            for index, (task_id, path) in enumerate(sorted(scope["local_outputs"].items()))
+        ]
     return [
         AutonomousToolStep(
             step_id="analyze",

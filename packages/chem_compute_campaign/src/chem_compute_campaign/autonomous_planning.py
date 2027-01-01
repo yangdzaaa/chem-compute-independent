@@ -149,6 +149,8 @@ def build_autonomous_research_plan(
         elif engine != ("gaussian" if research_task_kind == "thermochemistry" else "vasp"):
             preconditions.append("requested_engine_route_unavailable")
     quantum_output_analysis = research_task_kind == "quantum_output_analysis"
+    if automatic and "local_outputs" in request.available_resources and not quantum_output_analysis:
+        preconditions.append("quantum_output_source_scope_conflict")
     output_scope, output_missing = (
         _quantum_existing_analysis_scope(request, question)
         if quantum_output_analysis and not request.steps and recipe is None

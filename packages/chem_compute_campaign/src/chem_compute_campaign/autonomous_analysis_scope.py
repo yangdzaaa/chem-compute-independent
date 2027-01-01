@@ -145,6 +145,29 @@ def _quantum_existing_analysis_scope(
     other_field = "log_path" if engine == "vasp" else "vasp_output_dir"
     if scope.get(other_field) or (scope.get(local_field) and scope.get("remote_workdir")):
         missing.append("quantum_output_source_scope_conflict")
+    if "local_outputs" in scope:
+        outputs = scope["local_outputs"]
+        if (
+            not _gas_conformer_stability(goal) or backend != "local"
+            or engine not in {"gaussian", "orca"} or kind != "log"
+            or any(key in scope for key in (
+                "log_path", "task_id", "logical_task_id", "remote_workdir", "workdir",
+                "run_id", "local_dir", "gaussian_log_name", "artifact_names",
+            ))
+        ):
+            missing.append("quantum_output_source_scope_conflict")
+        if (
+            not isinstance(outputs, dict) or len(outputs) != 2
+            or not all(
+                isinstance(key, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", key)
+                and isinstance(path, str) and path.strip() and not Path(path).is_absolute()
+                and ".." not in Path(path).parts
+                for key, path in outputs.items()
+            )
+            or len(set(map(Path, outputs.values()))) != 2
+        ):
+            missing.append("two_distinct_local_conformer_logs_required")
+        return scope, missing
     if backend == "local":
         if scope.get("remote_workdir"):
             missing.append("quantum_output_source_scope_conflict")

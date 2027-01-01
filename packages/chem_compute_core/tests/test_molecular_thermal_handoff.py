@@ -8600,7 +8600,7 @@ def test_gas_conformer_research_task_pins_reject_changed_temperature(analysis):
 
     root, call = analysis
     tasks = ["peroxide-a", "peroxide-b"]
-    steps = []
+    outputs = {}
     for name, hydrogen, gibbs in zip(
         tasks, ["1.76 -0.90 0.00", "1.76 0.30 0.85"], [-151.0, -151.001], strict=True
     ):
@@ -8616,17 +8616,24 @@ def test_gas_conformer_research_task_pins_reject_changed_temperature(analysis):
             "Temperature 320.00 Kelvin. Pressure 1.00 Atm.\n"
             f"Sum of electronic and thermal Free Energies= {gibbs}\n Normal termination of Gaussian 16\n"
         )
-        steps.append(dict(
-            step_id=name, stage_kind="analyze", tool_name="chem_compute_project_analyze",
-            arguments=dict(task_id=name, engine="gaussian", backend="local", execute=True,
-                           log_path=path.name, analyze_arguments={"checks": ["thermochemistry"]}),
-        ))
+        outputs[name] = path.name
+
+    params = dict(
+        method="HF", basis="def2-SVP", temperature_k=320, reference="1atm", target="1atm",
+        environment="gas", species={"peroxide": dict(role="minimum", charge=0, multiplicity=1,
+                                                      smiles="OO", atomnos=[8, 8, 1, 1], rmsd_angstrom=0.1)},
+    )
+    request = dict(tool="chem_compute_research_orchestrate",
+                   research_question="比较这两个已有气相构象的 Gaussian 日志在 320 K 的相对稳定性",
+                   available_resources={"local_outputs": outputs, "parameters": params})
+    preview = call(**request, execute=False)
+    assert preview["status"] == "planned" and not preview["side_effects_executed"]
+    assert len(preview["plan"]["steps"]) == 2, preview
+    assert all(step["tool_name"] == "chem_compute_project_analyze" for step in preview["plan"]["steps"])
 
     def observe():
-        reply = call(tool="chem_compute_research_orchestrate",
-                     research_question="从已有日志比较同一分子两种构象在 320 K 的气相相对稳定性",
-                     available_resources={"backend": "local"}, steps=steps, execute=True)
-        assert reply["status"] == "completed", reply
+        reply = call(**request, execute=True)
+        assert reply.get("analysis_status", reply["status"]) == "completed", reply
         listing = call(tool="chem_compute_project_tasks", view="results", task_ids=tasks)
         pins = {item["task_id"]: item["analysis_id"] for item in listing["tasks"]}
         return reply, [dict(task_id=name, analysis_id=pins[name], degeneracy=1) for name in tasks]
@@ -8666,6 +8673,9 @@ def test_gas_conformer_research_task_pins_reject_changed_temperature(analysis):
         return report["reactions"][0]
 
     original, members = observe()
+    replay = call(**request, execute=True)
+    assert replay["reused_analysis_steps"] == tasks
+    assert replay["conformer_comparison"] == original["conformer_comparison"]
     delta = signed_delta(original)
     assert delta["status"] == "complete", delta
     assert delta["delta_g_kj_mol"] == pytest.approx(-2.6255, abs=0.0001)
@@ -8674,6 +8684,7 @@ def test_gas_conformer_research_task_pins_reject_changed_temperature(analysis):
     changed.write_text(changed.read_text().replace("320.00", "298.15"))
     refreshed, updated = observe()
     assert refreshed["plan_id"] != original["plan_id"]
+    assert refreshed["status"] == "blocked"
     assert refreshed["reused_analysis_steps"] == ["peroxide-a"]
     assert updated[1] != members[1]
     invalid = signed_delta(refreshed)
@@ -8686,6 +8697,15 @@ def test_gas_conformer_research_task_pins_reject_changed_temperature(analysis):
             assert row["reason"] == "rdkit_required_for_conformer_geometry"
             assert row["sha256"] and "weight" not in row and "relative_g_kj_mol" not in row
         return
+    comparison = original["conformer_comparison"]
+    assert comparison["status"] == "complete", comparison
+    lower, higher = comparison["ranking"]
+    assert [lower["task_id"], higher["task_id"]] == tasks[::-1]
+    assert lower["task_analysis_id"] == members[1]["analysis_id"]
+    assert higher["relative_g_kj_mol"] == pytest.approx(2.6255, abs=0.0001)
+    failed = refreshed["conformer_comparison"]
+    assert failed["status"] == "blocked" and "ranking" not in failed
+    assert failed["rejected"] == {"peroxide-b": "temperature_or_reference_pressure_mismatch"}
     assert report["status"] == "complete", str(report["conformers"])
     first, second = report["conformers"]
     assert report["ensembles"]["peroxide"]["minimum_conformer_index"] == 1
@@ -8699,3 +8719,9 @@ def test_gas_conformer_research_task_pins_reject_changed_temperature(analysis):
     wrong_temperature = partial["conformers"][1]
     assert wrong_temperature["reason"] == "temperature_or_reference_pressure_mismatch"
     assert "relative_g_kj_mol" not in wrong_temperature and "weight" not in wrong_temperature
+
+    changed.write_text(changed.read_text().replace("298.15", "320.00"))
+    restored = call(**request, execute=True)
+    assert restored["reused_analysis_steps"] == ["peroxide-a"]
+    assert restored["conformer_comparison"]["status"] == "complete"
+    assert restored["conformer_comparison"]["ranking"][0]["sha256"] == lower["sha256"]

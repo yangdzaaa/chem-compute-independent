@@ -293,3 +293,80 @@ def _run_persisted_research(
         }
     payload["plan_persistence"] = {"status": "saved", "recoverable": True}
     return payload
+
+
+def compare_local_conformers(root: str, arguments: JsonDict, receipt: JsonDict) -> JsonDict:
+    """Derive a paired Gibbs comparison from two verified local parser receipts."""
+    from chem_compute_campaign.autonomous_analysis_scope import conformer_conditions_match
+    from chem_compute_campaign.research_goal_classification import (
+        _conformer_thermal_excluded,
+        _positive_goal,
+    )
+
+    scope = arguments["available_resources"]
+    sources = scope["local_outputs"]
+    base = {"status": "blocked", "scientifically_qualified": False}
+    if receipt["status"] != "completed" or len(receipt["completed_steps"]) != 2:
+        return {**base, "blockers": ["both_conformer_logs_required"]}
+    if _conformer_thermal_excluded(_positive_goal(arguments["research_question"])):
+        return {**base, "blockers": ["thermal_comparison_excluded"]}
+    params = scope.get("parameters")
+    if (not isinstance(params, dict) or not isinstance(params.get("species"), dict)
+            or len(params["species"]) != 1
+            or set(params) - {"method", "basis", "temperature_k", "environment", "reference",
+                              "target", "species", "spin_tolerance", "ensemble_only"}):
+        return {**base, "blockers": ["single_species_ensemble_parameters_required"]}
+    name, species = next(iter(params["species"].items()))
+    if (not isinstance(species, dict) or set(species) - {
+            "smiles", "charge", "multiplicity", "atomnos", "role", "rmsd_angstrom", "isotope_masses_amu"
+    } or params.get("ensemble_only", True) is not True):
+        return {**base, "blockers": ["unbound_minimum_species_required"]}
+    temperature = params.get("temperature_k")
+    if (params.get("environment") != "gas" or params.get("reference") != "1atm"
+            or params.get("target") != "1atm" or type(temperature) not in (int, float)
+            or scope.get("temperature_k", temperature) != temperature
+            or scope.get("pressure_atm", 1) != 1
+            or not conformer_conditions_match(arguments["research_question"], temperature, 1.0)):
+        return {**base, "blockers": ["conformer_settings_conflict"]}
+
+    members = []
+    engine = receipt["completed_steps"][0]["result"].get("engine")
+    for step in receipt["completed_steps"]:
+        result = step["result"]
+        identities = result.get("output_identity") or {}
+        task = step["step_id"]
+        if (task not in sources or result.get("task_id") != task or not result.get("output_parsed")
+                or not result.get("integrity_passed") or len(identities) != 1
+                or not result.get("analysis_id") or result.get("engine") != engine
+                or result.get("recording_error") or result.get("persistence_status") == "failed"):
+            return {**base, "blockers": ["conformer_log_identity_required"]}
+        # Unit degeneracy counts each individual structure once. Do not
+        # report populations or infer any physical degeneracies from files.
+        members.append(dict(task_id=task, analysis_id=result["analysis_id"], path=sources[task], degeneracy=1,
+                            expected_sha256=next(iter(identities.values()))["sha256"]))
+    invocation = invoke_mcp_tool(
+        "visualization", "visualization_molecular_analysis", build_tools("visualization"),
+        {"project_root": str(root), "operation": "reaction_free_energies", "engine": engine,
+         "parameters": {**params, "ensemble_only": True,
+                        "species": {name: {**species, "conformers": members}}}},
+        execution_mode=active_execution_mode() or configured_execution_mode(),
+    )
+    payload = invocation.get("payload") or {}
+    report = payload.get("result") or {}
+    rows = report.get("conformers") or []
+    if report.get("status") != "complete" or len(rows) != 2:
+        failures = {
+            member["task_id"]: row["reason"] for member, row in zip(members, rows, strict=False)
+            if row.get("reason")
+        }
+        return {**base, "rejected": failures, "blockers": list(failures.values()) or payload.get("blockers")
+                or [(invocation.get("error") or {}).get("code", "conformer_comparison_incomplete")]}
+    ranking = sorted(rows, key=lambda row: row["relative_g_kj_mol"])
+    return {
+        **base, "status": "complete", "analysis_id": report["analysis_id"],
+        "conditions": report["conditions"], "species": name, "engine": engine,
+        "tied": ranking[0]["relative_g_kj_mol"] == ranking[1]["relative_g_kj_mol"],
+        "ranking": [{k: row[k] for k in ("task_id", "task_analysis_id", "path", "sha256",
+                                        "segment_index", "g_hartree", "relative_g_kj_mol")}
+                    for row in ranking],
+    }

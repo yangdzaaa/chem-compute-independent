@@ -477,3 +477,16 @@ def test_pressure_si_prefixes_remain_distinct(monkeypatch):
     assert conformer_conditions_match("0.101325 MPa", 320, 1)
     assert not conformer_conditions_match("0.101325 mPa", 320, 1)
     assert conformer_conditions_match("101325000 mPa", 320, 1)
+
+
+@pytest.mark.parametrize("changes", [
+    {"local_outputs": {"a": "a.log"}},
+    {"local_outputs": {"a": "a.log", "b": "./a.log"}},
+    {"local_outputs": {"a": "../a.log", "b": "b.log"}},
+    {"local_outputs": {"a": "a.log", "b": ["b.log"]}},
+    {"log_path": "unexpected.log"}, {"backend": "remote"}, {"engine": "orca"},
+])
+def test_paired_conformer_logs_reject_ambiguous_or_conflicting_sources(changes):
+    scope = {"local_outputs": {"a": "a.log", "b": "b.log"}, **changes}
+    result = plan("Compare relative stability of gas-phase conformers from Gaussian logs", **scope)
+    assert result.needs_information and not result.steps

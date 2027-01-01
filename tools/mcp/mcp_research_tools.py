@@ -56,6 +56,21 @@ def chem_compute_research_orchestrate(arguments: JsonDict) -> JsonDict:
             result: JsonDict = {"status": "saved", "objective": objective, "side_effects_executed": False}
         else:
             result = _orchestrate_captured_research({**arguments, "_objective": objective})
+            if (not arguments.get("steps") and not arguments.get("recipe_id")
+                    and "local_outputs" in (arguments.get("available_resources") or {})
+                    and result.get("status") in {"completed", "partial_failed", "failed"}):
+                from mcp_research_execution import compare_local_conformers
+
+                # Re-bind every read, even when the plan reuses both parser receipts.
+                comparison = compare_local_conformers(root, arguments, result)
+                result["conformer_comparison"] = comparison
+                if comparison["status"] != "complete":
+                    if result["status"] == "completed":
+                        result.update(status="blocked", analysis_status="completed", blockers=comparison["blockers"])
+                    result["next_action"] = (
+                        "仅保留已解析的单项结果。核对 conformer_comparison.blockers 和原始输出后"
+                        "再比较,不要重投计算。"
+                    )
         # A refresh failure after dispatch cannot turn a real receipt into a
         # no-execution block or discard the token needed for reconciliation.
         result["objective_ref"] = objective["objective_ref"]
@@ -251,11 +266,12 @@ def _orchestrate_captured_research(arguments: JsonDict) -> JsonDict:
                 reuse_screening = False
                 execution_request = request.model_copy(update={"steps": plan.steps})
                 reused_analyses: tuple[AutonomousStepResult, ...] = ()
-                if (request.steps and not recipe_id and execution_backend != "queue"
+                if ((request.steps or "local_outputs" in resources) and not recipe_id and execution_backend != "queue"
                         and len(plan.steps) > 1 and all(_local_analysis(step) for step in plan.steps)
                         and (not latest or latest.get("status") in {"completed", "partial_failed", "blocked", "failed"})):
                     plan_payload, saved, reused_analyses = _reopen_local_batch(
-                        store, plan_payload, saved, plan.steps, objective.get("active_plan_id")
+                        store, plan_payload, saved, plan.steps, objective.get("active_plan_id"),
+                        require_task_pins=not request.steps,
                     )
                     latest = saved.get("latest_receipt")
                 if latest and not recipe_id and len(plan.steps) == 1:
@@ -403,7 +419,7 @@ def _local_analysis(step: AutonomousToolStep) -> bool:
 
 def _reopen_local_batch(
     store: ResearchPlanStore, plan: JsonDict, saved: JsonDict,
-    steps: list[AutonomousToolStep], active_id: str | None,
+    steps: list[AutonomousToolStep], active_id: str | None, *, require_task_pins: bool = False,
 ) -> tuple[JsonDict, JsonDict, tuple[AutonomousStepResult, ...]]:
     """Revalidate parser inputs under the original plan lock, never replay job tools."""
     from chem_compute_campaign.autonomous_orchestration import (
@@ -447,6 +463,18 @@ def _reopen_local_batch(
             # Leave this branch to the scoped parser; unrelated outputs remain usable.
             identities[step.step_id] = None
 
+    # Restoring old bytes can match a historical parser receipt while its
+    # task still points at a later revision. Refresh only the stale binding.
+    current = {}
+    if require_task_pins:
+        from chem_compute_ops.project_application import ProjectApplication
+
+        project = ProjectApplication(store.project_root)
+        current = {
+            step.step_id: (project.task(step.arguments["task_id"]) or {}).get("analysis_id")
+            for step in ordered
+        }
+
     def reusable(source: JsonDict) -> tuple[AutonomousStepResult, ...]:
         receipt = source.get("latest_receipt") or {}
         records = {r["step_id"]: r for r in receipt.get("completed_steps", [])}
@@ -458,6 +486,8 @@ def _reopen_local_batch(
                     and all(parent in valid for parent in step.depends_on + step.after_terminal)
                     and _matches_source(record, identities[key], step.arguments["engine"])):
                 parsed = AutonomousStepResult.model_validate(record)
+                if require_task_pins and (not current[key] or current[key] != parsed.result.get("analysis_id")):
+                    continue
                 if _step_succeeded(step, parsed):
                     valid[key] = parsed
         return tuple(valid.values())
