@@ -564,7 +564,7 @@ def _barostat_schedule(segments, protocol):
     )
 
 
-def _explicit_elements(topology, amber):
+def _explicit_elements(topology, amber) -> list[int] | None:
     # Both OpenMM loaders can guess elements from atom names if atomic
     # numbers are absent. Never turn a guessed force-field type into a label.
     if amber:
@@ -578,7 +578,7 @@ def _explicit_elements(topology, amber):
         )
     elements = [a.element for a in topology.topology.atoms()]
     if not declared or None in elements:
-        raise ValueError("export_final_frame requires explicit atomic numbers for all particles")
+        return None
     return [element.atomic_number for element in elements]
 
 
@@ -735,6 +735,7 @@ def _advance(
     seed,
     max_segments,
     numbers,
+    export,
     export_gro,
     umbrella,
     activity,
@@ -890,7 +891,7 @@ def _advance(
     _bind_interface(run, topology_info, analysis_topology, numbers)
     if umbrella is not None:
         _umbrella_evidence(sim, run, umbrella, protocol, topology_info)
-    for key, enabled in (("final_frame", numbers is not None), ("final_gro", export_gro)):
+    for key, enabled in (("final_frame", export), ("final_gro", export_gro)):
         if not enabled or not run["complete"]:
             continue
         try:
@@ -981,7 +982,11 @@ def run_openmm(arguments):
         raise ValueError(
             "checkpoint verification requires export_final_frame=false and export_final_gro=false"
         )
-    numbers = _explicit_elements(prepared[1], amber) if export else None
+    # A verified GRO/TOP handoff can identify atoms without writing a final
+    # structure. Keep the same binding for execution and read-only recovery.
+    numbers = _explicit_elements(prepared[1], amber) if export or not amber else None
+    if export and numbers is None:
+        raise ValueError("export_final_frame requires explicit atomic numbers for all particles")
     grid = arguments.get("distance_umbrella_grid")
     umbrellas = []
     if grid is not None:
@@ -1086,6 +1091,7 @@ def run_openmm(arguments):
                     seed,
                     budget,
                     numbers,
+                    export,
                     export_gro,
                     umbrella,
                     activity,

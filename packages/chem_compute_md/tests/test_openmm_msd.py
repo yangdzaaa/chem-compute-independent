@@ -380,7 +380,8 @@ def test_openmm_msd_stdio(tmp_path, monkeypatch):
     asyncio.run(invoke())
 
 
-def test_molecular_snapshot_symbols(tmp_path, monkeypatch):
+@pytest.mark.parametrize("export", [True, False])
+def test_molecular_snapshot_symbols(tmp_path, monkeypatch, export):
     pytest.importorskip("openmm")
     pytest.importorskip("mdtraj")
     monkeypatch.setenv("OPENMM_CPU_THREADS", "1")
@@ -393,18 +394,32 @@ def test_molecular_snapshot_symbols(tmp_path, monkeypatch):
     args.update(
         max_segments=2,
         seeds=[7],
-        export_final_frame=True,
+        export_final_frame=export,
         msd_handoff=dict(molecule_type="WATBOX", block_frames=4, msd_block_max_lag_frames=3),
     )
     run = chem_compute_call_tool(dict(server="md-engine", tool=ENGINE, arguments=args))["result"]
+    assert ("final_frame" in run["replicas"][0]) is export
+    replay = chem_compute_call_tool(
+        dict(
+            server="md-engine",
+            tool=ENGINE,
+            arguments=args | dict(max_segments=0, export_final_frame=False),
+        )
+    )["result"]
+    assert replay["verification_only"] and not replay["files_written"]
+    assert replay["analysis_inputs"] == run["analysis_inputs"]
     result = chem_compute_call_tool(
         dict(
             server="md-analysis",
             tool="md_analysis_interface",
-            arguments=run["analysis_inputs"] | dict(extract=[0, 4]),
+            arguments=replay["analysis_inputs"] | dict(discard_ps=0.014, extract=[2, 1]),
         )
     )["result"]
     assert result["openmm_binding"]["status"] == "verified"
+    assert [
+        (s["source_segment"], s["source_frame"], s["joined_frame"], s["step"], s["time_ps"])
+        for s in result["indexed_snapshots"]
+    ] == [(1, 0, 4, 18, 0.018), (0, 3, 3, 16, 0.016)]
     for frame in result["indexed_snapshots"]:
         a, b = frame["whole_molecules"]
         assert a["particle_ids"] == [0, 1, 2] and b["particle_ids"] == [3, 4, 5]
@@ -494,6 +509,7 @@ def test_water_with_virtual_site_msd(tmp_path, monkeypatch):
     assert Path(exported["path"]).read_bytes() == original
     inputs = run["analysis_inputs"]
     assert inputs == engine(max_segments=0)["analysis_inputs"]
+    assert "atomic_numbers_sha256" not in inputs["openmm_binding"]
     (template,) = inputs["molecule_blocks"]
     assert template["virtual_sites_local"] == [3]
     assert template["masses_da"] == [16, 2, 2]

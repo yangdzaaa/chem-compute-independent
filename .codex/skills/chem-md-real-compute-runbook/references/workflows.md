@@ -379,7 +379,9 @@ OpenMM 8.6 的 [DCDReporter](https://github.com/openmm/openmm/blob/master/wrappe
 
 要计算分子自扩散，删掉上例的 `mobile_atoms`，改在顶层传 `"molecules":[{"bonds":[[0,1],[0,2]],"masses_da":[16,1,1]}]`，另选新输出目录。示例采用合成质量；实际按拓扑中每个目标分子列出完整连通键图、按升序原子索引填写真实质量（Da），不能共享原子。每个保存帧先沿键按最短镜像重构完整分子，再求质量加权质心、跟踪跨胞路径，最后等权平均各分子的平方位移。此方法假定各键与相邻帧质心移动都可按最短镜像确定，无法恢复漏存的绕盒次数。检查 `observable="molecular_com_self_msd"` 和 `origin_molecule_pairs_per_block`，分子-时间原点对数不是独立样本数。
 
-**从轨迹取孤立分子做 PySCF 单点。** 对带分子图的 TRR/XTC `detail="msd"` 输入（如 OpenMM 的 `analysis_inputs`），在 `md_analysis_interface` 加 `extract:[0,4]`（按实有帧选择）。每个 `indexed_snapshots` 保留原始 `xyz_nm`；另在 `whole_molecules` 按连接图逐帧还原跨盒键。以零基全局 `particle_ids` 锁定同一完整分子，不要混入相邻分子或虚拟位点。各图独立取像，不是连续解缠路径或溶剂簇。仅当 GRO 解析出的整列原子序数与 OpenMM 绑定的显式 TOP 摘要吻合才带 `symbols`（运行时可设 `export_final_frame=true`）；缺失时仍可看坐标，转单点前另核元素顺序。
+**从轨迹取孤立分子做 PySCF 单点。** 对带分子图的 TRR/XTC `detail="msd"` 输入（如 OpenMM 的 `analysis_inputs`），在 `md_analysis_interface` 加 `extract:[0,4]`（按实有帧选择）。每个 `indexed_snapshots` 保留原始 `xyz_nm`；另在 `whole_molecules` 按连接图逐帧还原跨盒键。以零基全局 `particle_ids` 锁定同一完整分子，不要混入相邻分子或虚拟位点。各图独立取像，不是连续解缠路径或溶剂簇。仅当 GRO 解析出的整列原子序数与 OpenMM 绑定的显式 TOP 摘要吻合才带 `symbols`。已完成的 GRO/TOP 作业即使没导出末帧，也可用原协议、`msd_handoff`、`execute=true,max_segments=0,export_final_frame=false` 只读核验。取新 `analysis_inputs` 整体使用；补入元素摘要后 `trajectory_sha256` 可与旧回执不同，应另核种子、拓扑、时钟和逐段摘要，勿混拼。缺失时仍可看坐标，转单点前另核元素顺序。
+
+`extract` 是去重、丢弃起始段和抽帧后从零开始的索引；按原请求顺序返回，交接前按时间排序。以每个种子的 `source_segment` 和 `source_frame` 定位原文件及其中的零基帧号；若续段开头重复上一段末帧，保留前段那一帧，续段首个新帧在文件内的编号不一定为 0。可在 `source` 中写明轨迹摘要、种子、段号、对应的 `segments_sha256` 条目和文件内帧号，另保留 `joined_frame`、`step` 与 `time_ps`。
 
 例如中性单重态水 O,H,H（ID 0,1,2），在 `chem_compute_campaign_plan_followups` 的 `md_interface` handoff 中记录来源轨迹摘要及拓扑，按时间升序传 `frames`：各帧取 `time_ps`、`joined_frame`、`step`、`cell=cell_nm` 和同一水的 `particle_ids`、`symbols`、`positions=positions_nm`。设 `length_unit="nm"`、`center=0`、`neighbors=[1,2]`、`cutoff_angstrom=1.25`，据实指定 `equilibrated_after_ps`；只对抽出的孤立分子设 `pbc=[false,false,false]`、`charge=0`、`spin=0`（2S）、`target="dft"`、`exports=["pyscf"]`。不要由力场分数电荷猜总电荷或自旋。将返回的 `fragments.pyscf` 传给 `local_run_python_env`，已换算为 Å，勿重复乘十。短轨迹选帧不证明平衡；气相定构型单点不含溶剂环境。
 
