@@ -38,6 +38,8 @@ CP2K 恒温示例沿用下方 `local-aimd-prepare` 的 H₂，按本机版本填
 
 在 `md-engine` 发现 `md_engine_aimd_run` 和完整 schema。用 `prepare` 检查结构及计算协议。素材须位于项目目录内，以 SHA-256 指定基组、CP2K 势文件或每元素的 QE UPF 文件。准备结果中的 `input_text` 可核对 PBE、采样、周期、自旋和打印设置。QE 单点默认固定占据，只有明确选择高斯展宽时才填正数 `protocol.method.gaussian_smearing_ry`（Ry）。对应能量是每胞展宽电子自由能，不能与固定占据或不同展宽混比。单点用 `task="single_point"`，MD 用 `"md"` 并传 `steps`、`timestep_fs` 和 `temperature_k`，固定晶胞优化用 `"optimization"` 和 `steps`。这里的温度用于 NVE 的初始速度。小体系、单线程和最多 20 步用于验收与故障诊断。基组、赝势、截断、电子态及采样适用性须按科研目标核对。
 
+回读 QE 展宽单点，先在 `md_analysis_aimd` 的 `inspect_engine_run` 查看 `log.qe_smearing`；归档后 `frame` 和 `label` 中的 `qe_smearing` 区分输入 `input_degauss_ry` 与输出原文 `stdout.width_ry`。例如 `0.02004` 和 `0.0200` 只在打印精度内相容，不等于两个输入的展宽相同。未核实（`unverified`）时查原始输入或 XML；冲突（`conflict`）时保留诊断帧，核对文件配对后再导出 `electronic_free_energy_ev` 标签。旧缓存提示 `parser_refresh_from_segment` 时按原始文件用 `replace_changed_suffix=true` 刷新。
+
 ```json mcp=md_engine_aimd_run case=local-aimd-prepare
 {
   "project_root": "/absolute/project",

@@ -82,6 +82,9 @@ def _current_parser(source, audit):
         and (source.get("log_path") or source.get("format") in {"vasprun_xml", "qe_pw_output"})
     ):
         return False
+    pwscf = audit.get("companions", {}).get("pwscf", {})
+    if pwscf.get("input_occupations") == "smearing" and "qe_smearing" not in pwscf:
+        return False
     # Older CP2K audits inferred the active thermostat from a parameter
     # subsection. Refresh only stores containing that ambiguous declaration.
     cp2k = audit.get("companions", {}).get("cp2k_input", {})
@@ -337,6 +340,9 @@ def read_aimd_frame(connection: sqlite3.Connection, step: int) -> dict:
     forces = frame.pop("forces")
     source = json.loads(segment["spec"])
     audit = json.loads(segment["audit"])
+    smearing = audit.get("companions", {}).get("pwscf", {}).get("qe_smearing")
+    if smearing:
+        frame["qe_smearing"] = smearing
     if not _current_parser(source, audit):
         frame["parser_refresh_from_segment"] = frame["segment"]
     return dict(

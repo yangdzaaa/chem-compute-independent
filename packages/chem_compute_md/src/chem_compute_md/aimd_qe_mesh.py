@@ -132,6 +132,9 @@ def _paired(current, prior, reference, *, allow_stdout=False):
         ):
             return result | dict(reason=f"{name}_missing_verified_xml")
         result[name + "_point"] = point
+    a, b = result["current_point"], result["reference_point"]
+    if any(a.get(key) != b.get(key) for key in ("energy_basis", "gaussian_smearing_ry")):
+        return result | dict(reason="occupation_settings_changed")
     return result
 
 
@@ -140,8 +143,6 @@ def compare_meshes(current, prior, reference):
     if "reason" in result:
         return result
     a, b = result["current_point"], result["reference_point"]
-    if any(a.get(key) != b.get(key) for key in ("energy_basis", "gaussian_smearing_ry")):
-        return result | dict(reason="occupation_settings_changed")
     if a["series_sha256"] != b["series_sha256"] or current["executable"]["sha256"] != prior["executable"]["sha256"]:
         return result | dict(reason="structure_boundary_method_or_executable_changed")
     if all(a["declared_sampling"][key] == b["declared_sampling"][key] for key in ("mesh", "offsets")):
@@ -232,6 +233,8 @@ def compare_configurations(current, prior, reference, read_deck):
     if "reason" in result:
         return result
     a, b = result["current_point"], result["reference_point"]
+    if a.get("energy_basis") == "gaussian_smearing_free_energy_per_cell":
+        return result | dict(reason="configuration_comparison_requires_fixed_occupations")
     for label, record, point in (("current", current, a), ("reference", prior, b)):
         if (
             point.get("scf") != "converged" or point.get("energy_basis") != "fixed_occupation_total_per_cell"

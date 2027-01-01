@@ -169,7 +169,11 @@ C 0 0 4
     for change in (dict(symbol="He"), dict(height=10), dict(cutoff=45), dict(potential="b"), dict(offset=1)):
         mismatch = compare(**change)
         assert mismatch["status"] == "incomparable" and "delta_ev_per_cell" not in mismatch
-    ref["parsed_trajectory"]["qe_single_point"]["scf"] = "failed"
+    ref_point = ref["parsed_trajectory"]["qe_single_point"]
+    ref_point.update(energy_basis="gaussian_smearing_free_energy_per_cell", gaussian_smearing_ry=.02)
+    assert compare()["reason"] == "occupation_settings_changed"
+    ref_point.pop("gaussian_smearing_ry")
+    ref_point.update(energy_basis="fixed_occupation_total_per_cell", scf="failed")
     assert compare()["reason"] == "reference_energy_or_scf_unconfirmed"
 
 

@@ -6,7 +6,7 @@ from pathlib import PurePosixPath
 
 from .aimd_cp2k_input import input_evidence as cp2k_input
 from .aimd_cp2k_input import thermostat_matches
-from .aimd_pwscf import _DYNAMICS, _START, _VERSION
+from .aimd_pwscf import _DYNAMICS, _START, _VERSION, record_smearing, smearing_review
 from .aimd_pwscf import input_evidence as qe_input
 from .aimd_trajectory import _fingerprint, _receipt
 from .aimd_trajectory_logs import _CP_RUN_TYPE, _CP_STEP
@@ -50,6 +50,7 @@ def _log_evidence(engine, head, tail=None):
     error_seen = terminated = False
     optimization = "unverified"
     pseudos = {}
+    printed = {}
     conflicts = set()
     for lines in (head,) if tail is None else (head, tail):
         pending_pseudo = None
@@ -73,6 +74,7 @@ def _log_evidence(engine, head, tail=None):
                 if "MAXIMUM NUMBER OF OPTIMIZATION STEPS REACHED" in signal and signal.startswith("*"):
                     optimization = "step_limit"
                 continue
+            record_smearing(line, printed)
             if _START.match(line):
                 match = _VERSION.search(line)
                 version, version_count = (match[1] if match else None), version_count + 1
@@ -103,6 +105,7 @@ def _log_evidence(engine, head, tail=None):
         mode=mode,
         thermostat_type=thermostat_type,
         last_reported_tail_step=last_step,
+        **({"reported_smearing": printed} if printed else {}),
         reported_pseudopotential_filenames=pseudos,
         conflicting_pseudopotential_labels=sorted(conflicts),
         optimization_termination=optimization,
@@ -185,6 +188,10 @@ def inspect_engine_run(engine, input_path, output_path, dependencies, expected_v
             thermostat = metadata.get("sampling_declarations", {}).get("thermostat", {})
             if thermostat_matches(thermostat.get("kind"), log["thermostat_type"]) is False:
                 blockers.append("cp2k_input_output_thermostat_conflict")
+        if engine == "qe":
+            log.update(smearing_review(metadata, log.pop("reported_smearing", {})))
+            if log.get("qe_smearing", {}).get("check") == "conflict":
+                blockers.append("qe_input_output_smearing_conflict")
         if engine == "qe" and (
             log["conflicting_pseudopotential_labels"]
             or any(

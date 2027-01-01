@@ -940,3 +940,45 @@ def test_force_validation_uses_exact_input_and_source_mask_not_qe_constraints(tm
         force_validation_frame(record, single_point_forces(segment, None), raw)
     with pytest.raises(ValueError, match="unconfirmed_single_point"):
         force_validation_frame(record, dict(review, status="review"), raw)
+
+
+def test_qe_gaussian_archive_keeps_declared_and_printed_width_on_label(tmp_path):
+    header = (
+        "     number of k points=     1  Gaussian smearing, width (Ry)=  0.0200\n"
+        "                       cart. coord. in units 2pi/alat\n"
+        "        k(    1) = (   0.0000000   0.0000000   0.0000000), wk =   2.0000000\n"
+    )
+    output = _HEADER + header + _RESULTS + "\n     smearing contrib. (-TS)   = -0.02 Ry\n JOB DONE.\n"
+    (tmp_path / "scf.pwo").write_text(output)
+    source = dict(format="qe_pw_output", path="scf.pwo", source_kind="synthetic",
+                  method_ref="qe-pbe", task_ref="test-scf")
+    energy = "electronic_free_energy_ev"
+
+    async def run():
+        async with _router(tmp_path) as client:
+            for name, width, expected in (
+                ("compatible", .02004, "compatible_at_printed_precision"),
+                ("unknown", None, "unverified"),
+                ("wrong", .04, "conflict"),
+            ):
+                path = tmp_path / f"{name}.pwi"
+                settings = "occupations='smearing', smearing='gaussian'"
+                if width is not None:
+                    settings += f", degauss={width}"
+                path.write_text(_INPUT.replace("MODE", "scf").replace("&SYSTEM", "&SYSTEM\n  " + settings))
+                db = name + ".db"
+                _ok(await _call(client, tmp_path, "ingest", execute=True, store_path=db,
+                                segments=[dict(source, input_path=path.name)]))
+                frame = _ok(await _call(client, tmp_path, "frame", step=0, store_path=db))
+                review = frame["qe_smearing"]
+                assert review["input_degauss_ry"] == width and review["stdout"]["width_ry"] == "0.0200"
+                assert review["check"] == expected
+                assert "potential_ev" not in frame["thermo"] and energy in frame["thermo"]
+                label = await _call(client, tmp_path, "label", frame_id="a" * 64, label_step=0,
+                                    store_path=db, source_to_label_atom_index=[0, 1], energy_kind=energy)
+                if name == "wrong":
+                    assert "smearing conflict" in label["result"]["message"]
+                else:
+                    assert _ok(label)["qe_smearing"] == review
+
+    asyncio.run(run())

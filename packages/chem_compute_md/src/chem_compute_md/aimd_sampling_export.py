@@ -1300,6 +1300,7 @@ class DFTLabel(BaseModel):
     forces_ev_per_angstrom: list[list[float]]
     energy_ev: float
     energy_kind: str = Field(min_length=1)
+    qe_smearing: dict | None = Field(default=None, exclude_if=lambda value: value is None)
     source_to_label_atom_index: list[StrictInt]
     stress_ev_per_angstrom3: list[float] | None = Field(default=None, min_length=6, max_length=6)
     force_source: str | None = None
@@ -1347,6 +1348,8 @@ def aimd_dft_label_from_frame(frame, frame_id, energy_kind, source_to_label_atom
         mode == "unknown" and source["source_kind"] == "native_output"
     ):
         raise ValueError("DFT label requires verified single-point output")
+    if frame.get("qe_smearing", {}).get("check") == "conflict":
+        raise ValueError("PWscf input/output smearing conflict; inspect the frame and verify the paired files")
     energy = frame["thermo"].get(energy_kind)
     if energy is None or frame["forces_ev_per_angstrom"] is None:
         raise ValueError("the label step requires the chosen energy convention and native forces")
@@ -1370,6 +1373,7 @@ def aimd_dft_label_from_frame(frame, frame_id, energy_kind, source_to_label_atom
         forces_ev_per_angstrom=frame["forces_ev_per_angstrom"],
         energy_ev=energy,
         energy_kind=energy_kind,
+        qe_smearing=frame.get("qe_smearing"),
         source_to_label_atom_index=source_to_label_atom_index,
         stress_ev_per_angstrom3=frame.get("stress_ev_per_angstrom3"),
         force_source=frame.get("force_source"),

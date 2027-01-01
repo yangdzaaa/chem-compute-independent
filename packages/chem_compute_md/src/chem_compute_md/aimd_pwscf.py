@@ -2,6 +2,7 @@
 
 import math
 import re
+from decimal import Decimal
 from io import StringIO
 from itertools import pairwise
 from typing import Any
@@ -42,6 +43,43 @@ _FORCE = re.compile(r"^\s*atom\s+(\d+)\s+type\s+(\d+)\s+force\s*=")
 _SMEARING = re.compile(r"^\s*smearing contrib\.", flags=re.I)
 _TEMPERATURE = re.compile(r"^\s*temperature\s*=\s*(\S+)\s*K\s*$", flags=re.I)
 _RESULT_BLOCKS = ("Forces acting on atoms", "total   stress")
+_SMEARING_HEADER = re.compile(
+    r"^\s*number of k points\s*=\s*\d+\s+(.{1,48}?)\s+smearing,\s*width\s*\(Ry\)\s*=\s*(\d{1,12}\.\d{1,15})\s*$",
+    re.I,
+)
+
+
+def record_smearing(line, printed):
+    """Keep the literal precision, not an invented exact output width."""
+    if match := _SMEARING_HEADER.match(line):
+        item = dict(kind=match[1].lower(), width_ry=match[2])
+        if printed and any(printed.get(k) != v for k, v in item.items()):
+            printed["multiple"] = True
+        else:
+            printed.update(item)
+
+
+def smearing_review(metadata, printed):
+    if metadata.get("occupations") != "smearing" and not printed:
+        return {}
+    kind, width = metadata.get("smearing"), metadata.get("degauss_ry")
+    status = "unverified"
+    single = printed and not printed.get("multiple")
+    non_gaussian = {"mp", "methfessel-paxton", "mv", "marzari-vanderbilt", "cold", "fd", "fermi-dirac"}
+    if (printed and metadata.get("occupations") == "fixed") or (
+        single and printed["kind"] == "gaussian" and kind in non_gaussian
+    ):
+        status = "conflict"
+    elif single and width is not None:
+        value = Decimal(printed["width_ry"])
+        half_unit = Decimal("0.5").scaleb(value.as_tuple().exponent)
+        if abs(Decimal(str(width)) - value) > half_unit:
+            status = "conflict"
+        elif kind in {"gauss", "gaussian"}:
+            status = "compatible_at_printed_precision" if printed["kind"] == "gaussian" else "conflict"
+    return dict(qe_smearing=dict(
+        input_kind=kind, input_degauss_ry=width, stdout=printed or None, check=status,
+    ))
 
 
 def _read_text(path, limit):
@@ -98,7 +136,15 @@ def input_evidence(path):
         raise ValueError(
             "PWscf input has incomplete or unsupported geometry or species cards"
         ) from exc
+    smearing = {}
+    if occupations == "smearing":
+        width = system.get("degauss")
+        smearing = dict(
+            smearing=str(system.get("smearing", "")).strip().lower() or None,
+            degauss_ry=width if type(width) in (int, float) and math.isfinite(width) else None,
+        )
     return dict(
+        **smearing,
         calculation=mode,
         sites=sites,
         occupations=occupations,
@@ -267,7 +313,11 @@ def normalized_images(segment, evidence, *, capture_scf_forces=False):
         end = bounds[last_observed][1]
         images = read_espresso_out(StringIO("".join(lines[:end])), results_required=False)
         version_match = _VERSION.search(lines[starts[0]])
+        printed = {}
+        for line in lines:
+            record_smearing(line, printed)
         evidence["pwscf"] = dict(
+            **smearing_review(input_metadata, printed),
             version=version_match[1] if version_match else None,
             input_calculation=declared,
             input_occupations=occupations,
@@ -475,6 +525,7 @@ def _single_point_forces(segment, raw_xml):
     context = dict(
         scf=scf, energy_basis=basis, total_energy_ev=atoms.calc.results.get("energy"),
         source="stdout.log",
+        **({"qe_smearing": report["qe_smearing"]} if "qe_smearing" in report else {}),
     )
     if native is None:
         return dict(
