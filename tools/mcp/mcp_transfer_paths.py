@@ -448,7 +448,14 @@ def guarded_transfer_source_script(
             '  "$resolved_root"|"$resolved_root"/*) ;;',
             "  *) transfer_read_block source_outside_configured_root 66 ;;",
             "esac",
-            '[ -e "$resolved_source" ] || transfer_read_block source_missing 65',
+            # A failed existence test can also mean EACCES or stale storage.
+            # Emit the definite absence marker only on a fresh ENOENT diagnosis.
+            'if [ ! -e "$resolved_source" ]; then',
+            '  if ! diagnostic=$(LC_ALL=C stat -- "$resolved_source" 2>&1); then',
+            '    case "$diagnostic" in *": No such file or directory") transfer_read_block source_missing 65;; esac',
+            '  fi',
+            '  transfer_read_block source_unverified 65',
+            'fi',
             *(
                 ['[ -d "$resolved_source" ] || transfer_read_block remote_directory_required 67']
                 if require_directory

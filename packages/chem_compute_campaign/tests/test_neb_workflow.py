@@ -237,7 +237,7 @@ def test_neb_lifecycle_preserves_images_and_scheduler_attempt_to_honest_qualific
                     "status": "blocked", "collect_executed": True,
                     "blockers": [f"vasp_artifact_transfer_timeout:{missing}", "vasp_output_collection_failed"],
                     "vasp_collection": {
-                        "collection_status": "failed", "missing": [missing],
+                        "collection_status": "failed", "missing": [], "unverified": [missing],
                         "artifacts": [
                             {**item, "remote_sha256": item["local_sha256"]} for item in artifacts
                             if item["name"] != missing

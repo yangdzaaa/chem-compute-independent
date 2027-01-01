@@ -897,3 +897,109 @@ def test_collect_resumes_xml_with_actual_transfer_receipts(retained_case, monkey
     })
     assert replay["payload"]["task"]["operation_results"]["analyze"]["vasp_collection"]["transfers"] == interrupted["transfers"]
     assert len(parsed) == 1 and len(sent) == 5
+
+
+def test_historical_job_separates_unread_from_missing_outputs(retained_case, tmp_path, monkeypatch):
+    import shlex
+
+    case = retained_case
+    remote = tmp_path / "cluster" / "static"
+    remote.mkdir(parents=True)
+    source = Path(__file__).resolve().parents[2] / "chem_compute_vasp/tests/fixtures/outcar_minimal_converged.txt"
+    (remote / "OUTCAR").write_bytes(source.read_bytes())
+    args = dict(case.arguments, task_id="cu-static", task_family="static", remote_root=str(remote.parent),
+                remote_workdir=str(remote), workdir="03_计算/cu", local_dir="03_计算/cu")
+    (case.project / args["workdir"]).mkdir(parents=True)
+    case.tasks.save_task_event(args, action="submit", result={"status": "submitted", "job_id": "431"})
+
+    def scheduler(**kw):
+        assert kw["tool_id"] == "squeue"
+        return {"status": "completed", "stdout": (
+            f"WORKDIR={remote}\nACCOUNT_USER=fixture\nACCOUNT|431|COMPLETED|0:0|fixture|{remote}\n"
+        )}
+
+    disconnected = True
+
+    def probe(**kw):
+        assert kw["tool_id"] == "remote-transfer-source-guard"
+        if disconnected and "OUTCAR" in kw["remote_command"]:
+            raise TimeoutError
+        result = subprocess.run(shlex.split(kw["remote_command"]), capture_output=True, text=True)
+        return dict(status="completed" if not result.returncode else "failed", exit_code=result.returncode,
+                    stdout=result.stdout, stderr=result.stderr)
+
+    ports = load_mcp_module("mcp_transfer_ports")
+    module = load_mcp_module("mcp_project_results")
+    monkeypatch.setattr(ports, "run_remote_process", probe)
+    monkeypatch.setattr(module, "resolve_remote_transfer_source", ports.resolve_remote_transfer_source)
+    monkeypatch.setattr(load_mcp_module("mcp_router_catalog"), "run_remote_process", scheduler)
+    tools = case.server.build_tools("compute")
+
+    def invoke(tool, arguments):
+        response = case.server.invoke_mcp_tool("compute", tool, tools, arguments)
+        assert response["call_status"] == "ok", response.get("error")
+        return response["payload"]
+
+    query = dict(project_root=str(case.project), job_ids=["431"], view="results",
+                 fields=["next_call", "analysis_status", "assessment_status"])
+
+    def lookup():
+        row, = invoke("chem_compute_project_tasks", query)["tasks"]
+        return row
+
+    row = lookup()
+    key = dict(project_root=str(case.project), task_id=row["task_id"], execute=True)
+    receipt = invoke("chem_compute_project_reconcile", key)
+    assert receipt["scheduler_terminal_confirmed"]
+    call = lookup()["next_call"]
+    assert call["tool"] == "chem_compute_project_collect"
+    result = invoke(**call)
+    assert result["status"] == "blocked" and not case.calls
+    failed = result["vasp_collection"]
+    assert failed["missing"] == ["vasprun.xml"] and failed["unverified"] == ["OUTCAR"], failed
+    assert [r["status"] for r in failed["transfers"]] == ["timeout", "missing"]
+    assert [r["next_action"] for r in failed["transfers"]] == ["retry_collection", "check_remote_output"]
+    assert not result.get("output_identity") and not result.get("scientific_qualification_passed")
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+
+    with start_mcp_server("compute", env_overrides={
+        "CHEM_COMPUTE_PROJECT_ROOT": str(case.project), "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path / "evidence"),
+        "CHEM_COMPUTE_EXECUTION_MODE": args["execution_mode"],
+    }) as process:
+        initialize_mcp(process)
+        restored, = call_mcp_tool(process, "chem_compute_project_tasks", query, 2)["tasks"]
+        assert "remote_artifact_resolution_timeout:OUTCAR" in restored["blockers"], restored
+        assert "remote_artifact_missing:vasprun.xml" in restored["blockers"]
+        assert restored["stage"] == "completed" and restored["assessment_status"] == "not_evaluated"
+
+    assert invoke("chem_compute_project_reconcile", key)["scheduler_terminal_confirmed"]
+    resumed = lookup()
+    assert resumed["next_call"] == call
+    disconnected = False
+    (remote / "vasprun.xml").write_bytes(source.with_name("vasprun_minimal_converged.xml").read_bytes())
+    sent = []
+
+    def download(request):
+        data = Path(request["remote_path"]).read_bytes()
+        sent.append(Path(request["remote_path"]).name)
+        Path(request["local_path"]).write_bytes(data)
+        return dict(status="completed", local_path=request["local_path"], resolved_remote_path=request["remote_path"])
+
+    def checksum(request):
+        return dict(status="completed", stdout=hashlib.sha256(Path(request["path"]).read_bytes()).hexdigest())
+
+    monkeypatch.setattr(module, "remote_transfer_get", download)
+    monkeypatch.setattr(module, "remote_checksum", checksum)
+    monkeypatch.setattr(module, "lifecycle_delegate_tool", case.real_delegate)
+    recovered = invoke(**resumed["next_call"])
+    assert recovered["status"] == "collected", recovered.get("blockers")
+    next_call = lookup()["next_call"]
+    assert next_call["tool"] == "chem_compute_project_analyze"
+    analysis = invoke(**next_call)
+    assert analysis["status"] == "ok", analysis.get("blockers")
+    assert analysis["output_identity"] == recovered["output_identity"]
+    assert invoke("chem_compute_project_reconcile", key)["scheduler_terminal_confirmed"]
+    final = lookup()
+    assert final.get("next_action") not in {"collect", "monitor", "submit"}, final
+    assert final["assessment_status"] == "not_evaluated"
+    assert sent == ["OUTCAR", "vasprun.xml"]

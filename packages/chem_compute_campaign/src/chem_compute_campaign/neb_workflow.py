@@ -307,7 +307,11 @@ def _collect_neb_outputs(invocation: Any, invoke_tool: Any) -> Any:
     try:
         names = arguments["artifact_names"]
         missing = collection.get("missing") or []
-        if (not isinstance(missing, list) or len(set(missing)) != len(missing)
+        unverified = collection.get("unverified", [])
+        if not isinstance(missing, list) or not isinstance(unverified, list):
+            raise ValueError("workflow_neb_collection_missing_set_invalid")
+        missing = missing + unverified
+        if (len(set(missing)) != len(missing)
                 or set(missing) - set(names)):
             raise ValueError("workflow_neb_collection_missing_set_invalid")
         retryable = bool(missing) and _retryable_collection(result, missing)
@@ -382,7 +386,8 @@ def _retryable_collection(result: Any, missing: list[str]) -> bool:
     recoverable = {"vasp_output_collection_failed", "vasp_outputs_missing_after_collection"}
     recoverable.update(
         f"{reason}:{name}" for name in missing for reason in (
-            "remote_artifact_resolution_failed", "vasp_artifact_transfer_in_progress",
+            "remote_artifact_resolution_failed", "remote_artifact_resolution_timeout",
+            "remote_artifact_missing", "vasp_artifact_transfer_in_progress",
             "vasp_artifact_transfer_timeout",
         )
     )

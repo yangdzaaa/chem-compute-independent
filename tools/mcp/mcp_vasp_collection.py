@@ -187,7 +187,7 @@ def _project_facade_collect_vasp_outputs(
                 "size": byte_size,
             }
         )
-    if not collected:
+    if not collected and not blockers:
         blockers.append("vasp_outputs_missing_after_collection")
     observation: JsonDict | None = None
     collected_names = [item["name"] for item in collected]
@@ -243,6 +243,12 @@ def _project_facade_collect_vasp_outputs(
         "remote_workdir": remote_workdir,
         "hash_verification": "sha256",
     }
+    if create_observation:
+        # Failure to collect is not an observation of remote absence. Keep
+        # incomplete readback and even unattempted files out of "missing".
+        unseen = expected.difference(collected_names)
+        missing = unseen.intersection(result.get("confirmed_missing") or [])
+        collection.update(missing=sorted(missing), unverified=sorted(unseen - missing))
     if create_observation and result.get("collection_strategy") == "per_file_remote_transfer":
         # The combined collect+parse path drops delegated command details.
         # Keep transfer progress separately from the verified artifact set.
@@ -264,6 +270,10 @@ def _project_facade_collect_vasp_outputs(
                        "source_sha256": item["remote_sha256"]}
             else:
                 row = {"status": "deferred" if name in result["deferred"] else "blocked", "bytes_received": 0}
+            if name in missing:
+                row.update(status="missing", next_action="check_remote_output")
+            elif f"remote_artifact_resolution_timeout:{name}" in blockers:
+                row.update(status="timeout", retryable=True, next_action="retry_collection")
             progress.append({"name": name, "verified": name in verified, **row})
         collection.update(transfers=progress, transfer_summary={
             **summary, "verified_bytes": sum(item["size"] for item in collected),
@@ -344,6 +354,7 @@ def _project_facade_collect_vasp_read_only_outputs(
     blockers: list[str] = []
     transfer_results: list[JsonDict] = []
     deferred = []
+    confirmed_missing = []
 
     for index, name in enumerate(expected_artifacts):
         if time.monotonic() >= deadline:
@@ -364,7 +375,18 @@ def _project_facade_collect_vasp_read_only_outputs(
             deferred = expected_artifacts[index:]
             break
         if resolved_result.get("status") != "completed" or not resolved_result.get("path"):
-            blockers.append(f"remote_artifact_resolution_failed:{name}")
+            if (resolved_result.get("status") == "timeout" or resolved_result.get("timed_out")
+                    or resolved_result.get("failure_class") == "timeout"):
+                blockers.append(f"remote_artifact_resolution_timeout:{name}")
+            elif (resolved_result.get("status") == "failed"
+                  and resolved_result.get("failure_class") in (None, "source_missing")
+                  and type(resolved_result.get("exit_code")) is int and resolved_result["exit_code"] == 65
+                  and not resolved_result.get("stderr_truncated") and not resolved_result.get("stdout_truncated")
+                  and str(resolved_result.get("stderr") or "").strip() == "remote_transfer_read_block|source_missing"):
+                confirmed_missing.append(name)
+                blockers.append(f"remote_artifact_missing:{name}")
+            else:
+                blockers.append(f"remote_artifact_resolution_failed:{name}")
             continue
         resolved_remote_path = str(resolved_result["path"])
         if not remote_path_under(resolved_remote_path, resolved_workdir):
@@ -581,6 +603,7 @@ def _project_facade_collect_vasp_read_only_outputs(
             "blockers": sorted(set(blockers)),
             "transfers": transfer_results,
             "deferred": deferred,
+            "confirmed_missing": confirmed_missing,
             "collection_strategy": "per_file_remote_transfer",
             "remote_archive_strategy": None,
             "transfer_summary": {
