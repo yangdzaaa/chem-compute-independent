@@ -455,8 +455,29 @@ def _resume_output(
         if max_bytes is not None and offset > max_bytes:
             raise ValueError("download_file_too_large")
 
+        reconnecting = False
+
         def fetch(seconds):
+            nonlocal reconnecting
             position = staged.stat().st_size if staged.is_file() else 0
+            if reconnecting and position and require_current and recheck is not None:
+                # The source may have changed during retry backoff. Never append
+                # a new revision to a project's previous snapshot checkpoint.
+                current = recheck(snapshot["snapshot_size"])
+                if current.get("status") != "completed":
+                    return current
+                if (
+                    current.get("path") != remote_path
+                    or current.get("snapshot_size") != snapshot["snapshot_size"]
+                    or current.get("prefix_sha256") != digest
+                ):
+                    return {
+                        "status": "blocked",
+                        "failure_class": "source_changed",
+                        "blockers": ["snapshot_digest_changed"],
+                    }
+                seconds = remaining()
+            reconnecting = True
             command = [local_command_path("scp"), "-C", f"{target}:{remote_path}", str(staged)]
             stdin = None
             if method == "sftp" or position:

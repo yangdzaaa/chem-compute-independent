@@ -606,3 +606,74 @@ print(json.dumps(server.chem_compute_project_analyze({
     assert recovered["output_identity"] == first["output_identity"]
     assert recovered["calculation_id"] == first["calculation_id"]
     assert recovered["context_restored"]
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_collect_parse_rechecks_xml_before_reconnecting(retained_case, monkeypatch, changed):
+    case = retained_case
+    module = load_mcp_module("mcp_project_results")
+    transfer = load_mcp_module("mcp_transfer")
+    data = {
+        "OUTCAR": (
+            Path(__file__).resolve().parents[2]
+            / "chem_compute_vasp/tests/fixtures/outcar_minimal_converged.txt"
+        ).read_bytes(),
+        "OSZICAR": b" 1 F= -22.0 E0= -22.0\n",
+        "CONTCAR": b"H\n1\n8 0 0\n0 8 0\n0 0 8\nH\n1\nDirect\n0 0 0\n",
+        "vasprun.xml": b"<modeling>first</modeling>",
+    }
+    attempts = []
+
+    def checksum(arguments):
+        digest = hashlib.sha256(data[Path(arguments["path"]).name]).hexdigest()
+        return dict(status="completed", stdout=digest)
+
+    def resolve(target, path, **kwargs):
+        content = data[Path(path).name]
+        digest = hashlib.sha256(content).hexdigest()
+        return dict(status="completed", path=path, snapshot_size=len(content),
+                    snapshot_sha256=digest, prefix_sha256=digest)
+
+    def fetch(**kwargs):
+        path = Path(kwargs["expected_outputs"][0])
+        offset = path.stat().st_size if path.exists() else 0
+        attempts.append((path.name, offset))
+        content = data[path.name]
+        if len(attempts) == 4:
+            path.write_bytes(content[:12])
+            if changed:
+                data[path.name] = b"<modeling>other</modeling>"
+            raise ConnectionError("fixture disconnected")
+        with path.open("ab") as stream:
+            stream.write(content[offset:])
+        return dict(status="completed")
+
+    def download(arguments):
+        return transfer.remote_transfer_get(arguments, process_executor=fetch, remote_executor=None)
+
+    def parse(**kwargs):
+        case.calls.append(kwargs["tool"])
+        return case.real_delegate(**kwargs)
+
+    monkeypatch.setattr(module, "lifecycle_delegate_tool", parse)
+    monkeypatch.setattr(transfer, "resolve_remote_transfer_source", resolve)
+    monkeypatch.setattr(transfer, "local_command_path", lambda tool: tool)
+    monkeypatch.setattr(module, "remote_checksum", checksum)
+    monkeypatch.setattr(module, "remote_transfer_get", download)
+    arguments = case.arguments | {"artifact_names": list(data), "parse": True}
+    collect = case.server.chem_compute_project_collect
+    result = collect(arguments)
+    xml = case.file.with_name("vasprun.xml")
+    if changed:
+        assert result["status"] == "blocked" and not xml.exists()
+        assert "snapshot_digest_changed" in result["blockers"]
+        assert "vasp_diagnose_convergence" not in case.calls
+        assert attempts == [(name, 0) for name in data]
+        result = collect(arguments)
+    assert result["status"] == "ok", result.get("blockers")
+    assert result["analysis_result"]["energy_ev"] == -12.3456
+    assert xml.read_bytes() == data["vasprun.xml"]
+    assert result["output_identity"]["vasprun.xml"]["sha256"] == hashlib.sha256(xml.read_bytes()).hexdigest()
+    assert collect(arguments)["parse_reused"]
+    assert case.calls.count("vasp_diagnose_convergence") == 1
+    assert attempts == [(name, 0) for name in data] + [("vasprun.xml", 0 if changed else 12)]
