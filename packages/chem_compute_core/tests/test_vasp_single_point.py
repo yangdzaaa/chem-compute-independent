@@ -222,3 +222,70 @@ def test_recovered_frame_preview_reopens_as_the_same_native_single_point(tmp_pat
     else:
         assert "B 1 5 0" in deck and "H 0.2 0 1" in deck and "FIXED_ATOMS" not in deck
     assert list(tmp_path.iterdir()) == [tmp_path / "archive"]
+
+
+def test_qe_surface_sampling_reaches_pwscf(tmp_path, monkeypatch):
+    import os
+    from pathlib import Path
+
+    project = tmp_path / "project"
+    project.mkdir()
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(evidence))
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(project))
+    pw = os.environ.get("CHEM_COMPUTE_TEST_PW_X")
+    pseudo = os.environ.get("CHEM_COMPUTE_TEST_H_UPF")
+    if pw and pseudo:
+        monkeypatch.setenv("PATH", str(Path(pw).parent) + os.pathsep + os.defpath)
+        data = Path(pseudo).read_bytes()
+    else:
+        # Header for the preparation checks only; never launch an engine with it.
+        data = b'<PP_HEADER element="H" functional="PBE"/>'
+    (project / "H.upf").write_bytes(data)
+    (project / "POSCAR").write_text("H2 layer\n1\n0 4 0\n0 0 12\n4 0 0\nH\n2\nDirect\n.5 .5 .4\n.5 .5 .6\n")
+    args = _request(project)
+    protocol = args["protocol"]
+    protocol["geometry"] = dict(vasp_path="POSCAR", periodic_boundary_flags=[True, False, True])
+    method = protocol["method"] = dict(engine="qe", kpoints_strategy="gamma", kpoints=[3, 1, 3])
+    [tool] = load_chem_mcp_server().chem_compute_list_tools({**REQUEST, "detail": "input"})["tools"]
+    schema = Draft202012Validator(tool["inputSchema"])
+    schema.validate(args)
+    preview = _call(args)
+    assert preview["state"] == "geometry_preview"
+    assert preview["prepare_review"]["qe_sampling"]["mesh"] == [3, 1, 3]
+    protocol.update(geometry=preview["geometry_source"]["geometry"], method_ref="qe-h2-layer",
+                    expected_version=os.environ.get("CHEM_COMPUTE_TEST_QE_VERSION", "7.6"))
+    method.update(cutoff_ry=46, density_cutoff_ry=240, kinds={"H": dict(
+        mass_amu=1.008, potential=dict(path="H.upf", sha256=hashlib.sha256(data).hexdigest()))})
+    schema.validate(args)
+    plan = _call(args)
+    assert plan["state"] == "prepared", plan
+    assert plan["geometry_source"]["qe_sampling"] == preview["prepare_review"]["qe_sampling"]
+    assert plan["input_text"].split("K_POINTS automatic")[1].split()[:6] == ["3", "1", "3", "0", "0", "0"]
+    assert not list(evidence.glob("aimd-*"))
+    for strategy, mesh, reason in (
+        ("gamma-only", [3, 1, 3], "gamma_only"),
+        ("gamma", [3, 3, 1], "vacuum_axis_b"),
+        ("gamma", [9, 1, 9], "at most 64"),
+    ):
+        method.update(kpoints_strategy=strategy, kpoints=mesh)
+        assert reason in _call(args)["diagnostic"]
+    method.update(kpoints_strategy="monkhorst-pack", kpoints=[2, 1, 3])
+    changed = _call(args)
+    assert changed["input_text"].split("K_POINTS automatic")[1].split()[:6] == ["2", "1", "3", "1", "0", "0"]
+    assert changed["input_sha256"] != plan["input_sha256"]
+    if pw and pseudo:
+        run = dict(args, operation="run", run_id="layer", execute=True, expected_input_sha256=plan["input_sha256"])
+        assert "input changed" in _call(run)["diagnostic"]
+        assert not list(evidence.glob("aimd-*"))
+        method.update(kpoints_strategy="gamma", kpoints=[3, 1, 3])
+        result = _call(run)
+        assert result["state"] == "finished", result
+        attempt = Path(result["attempt_path"])
+        assert (attempt / "aimd.in").read_text() == plan["input_text"]
+        atoms = read(attempt / "stdout.log", format="espresso-out", index=0)
+        points = atoms.calc.get_ibz_k_points()
+        assert len(points) > 1 and np.any(np.all(np.isclose(points, 0), axis=1))
+        np.testing.assert_allclose(points[:, 1], 0, atol=1e-6)
+        np.testing.assert_allclose(points * 3, np.round(points * 3), atol=1e-5)

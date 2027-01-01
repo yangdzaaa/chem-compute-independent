@@ -10,7 +10,7 @@ from ase import Atoms, units
 from ase.data import atomic_numbers
 from ase.geometry import find_mic
 from ase.io.espresso import write_espresso_in
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, model_validator
 
 from .aimd_qe_checkpoint import RY_TIME_FS
 
@@ -35,6 +35,11 @@ class Geometry(Parameters):
     symbols: list[Species] = Field(min_length=1, max_length=32)
     positions_angstrom: list[Vector] = Field(min_length=1, max_length=32)
     cell_angstrom: tuple[Vector, Vector, Vector]
+
+    periodic_boundary_flags: list[StrictBool] | None = Field(
+        default=None, min_length=3, max_length=3, exclude_if=lambda value: value is None,
+        description="Physical sampling axes a,b,c for QE single points. Supercell remains 3D periodic.",
+    )
 
     def atoms(self):
         cell = np.asarray(self.cell_angstrom)
@@ -76,7 +81,41 @@ class QeSpecies(Parameters):
     mass_amu: float = Field(gt=0, le=300)
 
 
-class Qe(Parameters):
+class QeSampling(Parameters):
+    """PWscf INPUT_PW K_POINTS automatic: offsets are in half grid steps."""
+
+    kpoints: list[Annotated[int, Field(strict=True, ge=1, le=64)]] | None = Field(
+        default=None, min_length=3, max_length=3, exclude_if=lambda value: value is None,
+        description="QE single point only: a*, b*, c* divisions (at most 64 points before symmetry).",
+    )
+    kpoints_strategy: Literal["gamma", "gamma-only", "monkhorst-pack"] | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+        description="An explicit mesh defaults to Gamma-centered. Omit both fields for Gamma only.",
+    )
+
+    def sampling(self, flags: list[bool] | None) -> dict:
+        mesh = self.kpoints
+        strategy = self.kpoints_strategy
+        if mesh is None:
+            if strategy in ("gamma", "monkhorst-pack") or (flags and not all(flags)):
+                raise ValueError("supply explicit kpoints for a mesh or reduced periodicity")
+            mesh = [1, 1, 1]
+            strategy = "gamma-only"
+        if strategy == "gamma-only" and mesh != [1, 1, 1]:
+            raise ValueError("gamma_only_requires_1x1x1_zero_shift_use_gamma_for_mesh")
+        if flags:
+            for axis, active, count in zip("abc", flags, mesh, strict=True):
+                if not active and count != 1:
+                    raise ValueError(f"vacuum_axis_{axis}_requires_one_point_zero_shift")
+        if mesh[0] * mesh[1] * mesh[2] > 64:
+            raise ValueError("QE local single points support at most 64 full-grid k points")
+        # Conventional MP is shifted relative to Gamma on even divisions only.
+        offsets = [int(strategy == "monkhorst-pack" and n % 2 == 0) for n in mesh]
+        return dict(strategy=strategy or "gamma", mesh=mesh, offsets=offsets,
+                    card="gamma" if strategy == "gamma-only" else "automatic")
+
+
+class Qe(QeSampling):
     engine: Literal["qe"]
     kinds: dict[Species, QeSpecies] = Field(min_length=1, max_length=16)
     cutoff_ry: float = Field(ge=10, le=100)
@@ -111,6 +150,13 @@ class Protocol(Parameters):
 
     @model_validator(mode="after")
     def task_parameters(self):
+        flags = self.geometry.periodic_boundary_flags
+        if self.task == "single_point" and self.method.engine == "qe":
+            self.method.sampling(flags)
+        elif flags is not None or (self.method.engine == "qe" and (
+            self.method.kpoints is not None or self.method.kpoints_strategy is not None
+        )):
+            raise ValueError("explicit sampling requires a QE single point")
         if (self.task == "single_point") != (self.steps is None):
             raise ValueError("supply steps for MD or optimization only")
         if (self.timestep_fs is None) != (self.task != "md"):
@@ -269,9 +315,12 @@ def _qe(protocol, atoms, *, restart):
         ions = dict(ion_dynamics="bfgs")
     atoms.set_masses([method.kinds[symbol].mass_amu for symbol in atoms.symbols])
     stream = io.StringIO()
+    sampling = method.sampling(protocol.geometry.periodic_boundary_flags)
     write_espresso_in(
         stream,
         atoms,
+        kpts=sampling["mesh"] if sampling["card"] == "automatic" else None,
+        koffset=sampling["offsets"],
         pseudopotentials={symbol: f"{symbol}.upf" for symbol in method.kinds},
         input_data={
             "control": control,

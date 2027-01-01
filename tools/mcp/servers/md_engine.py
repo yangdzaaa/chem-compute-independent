@@ -32,7 +32,9 @@ def tools() -> list[ToolSpec]:
                 "geometry.vasp_path, periodic_boundary_flags=[true,true,true] and only method.engine "
                 "for a geometry preview. Pin geometry.sha256 before full prepare/run. "
                 "Or replace vasp_path with poscar_content, expected_structure_sha256 and recovery_frame "
-                "from one VASP geometry_candidate.preview.arguments snapshot. Keep all three axes periodic."
+                "from one VASP geometry_candidate.preview.arguments snapshot. For QE surfaces, set false on "
+                "vacuum axes and supply method.kpoints (1 on those axes), optionally kpoints_strategy. "
+                "Electrostatics remain 3D periodic."
             ),
             input_schema={"type": "object", **with_vasp_geometry(REQUEST.json_schema())},
             handler=md_engine_aimd_run,

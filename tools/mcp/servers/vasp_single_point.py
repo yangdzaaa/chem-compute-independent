@@ -15,7 +15,7 @@ Json = dict[str, Any]
 
 
 class VaspGeometry(BaseModel):
-    """Explicit confirmation of three periodic axes, not inferred from a vacuum gap."""
+    """Physical periodicity by lattice axis, not inferred from a vacuum gap."""
 
     model_config = ConfigDict(extra="forbid", strict=True)
     vasp_path: str = Field(min_length=1, max_length=4096, description="Project POSCAR or CONTCAR.")
@@ -38,17 +38,24 @@ def with_vasp_geometry(schema: Json) -> Json:
     from servers.vasp_force_identity import recovery_frame_schema
 
     defs = schema["$defs"]
-    reference = VaspGeometry.model_json_schema()
-    reference["properties"]["periodic_boundary_flags"]["items"] = {"const": True}
-    defs["VaspGeometry"] = reference
+    defs["VaspGeometry"] = VaspGeometry.model_json_schema()
     snapshot = VaspSnapshotGeometry.model_json_schema()
-    snapshot["properties"]["periodic_boundary_flags"]["items"] = {"const": True}
     snapshot["properties"]["recovery_frame"] = recovery_frame_schema()
     defs["VaspSnapshotGeometry"] = snapshot
     inline = {"$ref": "#/$defs/VaspSnapshotGeometry"}
     protocol = defs["Protocol"]
     single = {"type": "string", "const": "single_point"}
+    require_mesh = {
+        "if": {"properties": {"geometry": {"properties": {
+            "periodic_boundary_flags": {"contains": {"const": False}},
+        }}}},
+        "then": {"properties": {"method": {
+            "required": ["kpoints"],
+            "properties": {"engine": {"const": "qe"}, "kpoints": {"type": "array"}},
+        }}},
+    }
     defs["VaspSinglePoint"] = {
+        **require_mesh,
         **protocol, "title": "VaspSinglePoint",
         "properties": {
             **protocol["properties"], "task": single,
@@ -60,12 +67,18 @@ def with_vasp_geometry(schema: Json) -> Json:
         },
     }
     defs["VaspGeometryPreview"] = {
+        **require_mesh,
         "type": "object", "additionalProperties": False, "required": ["task", "geometry", "method"],
-        "description": "Geometry-only preview. Supply just the engine. No input hash or run.",
+        "description": "Geometry-only preview. Supply the engine and optional QE sampling. No input hash or run.",
         "properties": {
             "task": single, "geometry": {"anyOf": [{"$ref": "#/$defs/VaspGeometry"}, inline]},
             "method": {"type": "object", "additionalProperties": False, "required": ["engine"],
-                       "properties": {"engine": {"enum": ["qe", "cp2k"]}}},
+                       "properties": {
+                           "engine": {"enum": ["qe", "cp2k"]},
+                           **{k: defs["Qe"]["properties"][k] for k in ("kpoints", "kpoints_strategy")},
+                       },
+                       "if": {"properties": {"engine": {"const": "cp2k"}}},
+                       "then": {"maxProperties": 1}},
         },
     }
     for name in ("Prepare", "Run"):
@@ -77,7 +90,7 @@ def with_vasp_geometry(schema: Json) -> Json:
     return schema
 
 
-def _prepare_review(engine: str, symbols: list[str]) -> Json:
+def _prepare_review(engine: str, symbols: list[str], sampling: Json | None) -> Json:
     """Fields relative to protocol, not a runnable request or a guessed method."""
     fields = ["expected_version", "method_ref", "method.cutoff_ry"]
     if engine == "qe":
@@ -95,7 +108,11 @@ def _prepare_review(engine: str, symbols: list[str]) -> Json:
         "geometry_from": "geometry_source.geometry",
         "required_protocol_fields_to_supply": fields,
         "units": {"cell_and_positions": "angstrom", "cutoffs": "Ry", **({"mass": "amu"} if engine == "qe" else {})},
-        "confirm_applicability": ["three_periodic_axes", "fixed_cell", "closed_shell", "PBE", "Gamma_only"],
+        **({"qe_sampling": sampling} if sampling else {}),
+        "confirm_applicability": [
+            "3D_periodic_supercell", "fixed_cell", "closed_shell", "PBE",
+            "mesh_convergence" if sampling and sampling["card"] == "automatic" else "Gamma_only",
+        ],
     }
 
 
@@ -103,7 +120,7 @@ def resolve_single_point(
     arguments: Json, root: Path, check_path: Callable[[Path], None],
 ) -> tuple[Json | None, Json]:
     from ase import Atoms
-    from chem_compute_md.aimd_local_input import Geometry
+    from chem_compute_md.aimd_local_input import Geometry, QeSampling
     from chem_compute_md.aimd_local_run import _read
 
     from servers.structure_poscar import _parse_poscar_bytes
@@ -117,14 +134,20 @@ def resolve_single_point(
     raw = protocol["geometry"]
     snapshot = "recovery_frame" in raw
     ref = VaspSnapshotGeometry.model_validate(raw) if snapshot else VaspGeometry.model_validate(raw)
-    if not all(ref.periodic_boundary_flags):
-        raise ValueError("local single points require three explicitly confirmed periodic axes")
-    preview = arguments["operation"] == "prepare" and set(method) == {"engine"}
+    sampling = None
+    preview_fields = {"engine"}
+    if method["engine"] == "qe":
+        options = {k: method[k] for k in QeSampling.model_fields if k in method}
+        preview_fields.update(options)
+        sampling = QeSampling.model_validate(options).sampling(ref.periodic_boundary_flags)
+    elif not all(ref.periodic_boundary_flags):
+        raise ValueError("local CP2K single points require three explicitly confirmed periodic axes")
+    preview = arguments["operation"] == "prepare" and set(method) == preview_fields
     if preview and (
         set(arguments) - {"project_root", "operation", "protocol", "continuation"}
         or set(protocol) != {"geometry", "task", "method"}
     ):
-        raise ValueError("geometry-only preview expects only task, geometry and method.engine")
+        raise ValueError("geometry-only preview expects only task, geometry, engine and optional QE sampling")
     if isinstance(ref, VaspSnapshotGeometry):
         from servers.vasp_force_identity import matches_recovery_frame
 
@@ -144,12 +167,16 @@ def resolve_single_point(
         if ref.sha256 and ref.sha256 != digest:
             raise ValueError("VASP source SHA-256 changed; review the geometry again")
         selection = {**ref.model_dump(), "sha256": digest}
-    geometry = Geometry(symbols=parsed["atom_symbols"], cell_angstrom=parsed["lattice"],
-                        positions_angstrom=parsed["cartesian"])
+    geometry = Geometry(
+        periodic_boundary_flags=ref.periodic_boundary_flags if not all(ref.periodic_boundary_flags) else None,
+        symbols=parsed["atom_symbols"], cell_angstrom=parsed["lattice"],
+        positions_angstrom=parsed["cartesian"],
+    )
     build_atoms: Callable[[], Atoms] = geometry.atoms
     atoms = build_atoms()
     receipt = {
         "geometry": selection,
+        **({"qe_sampling": sampling} if sampling and len(preview_fields) > 1 else {}),
         **({"source_files_rechecked": False, "selected_ionic_convergence": "not_assessed"} if snapshot else {}),
         "source_coordinate_mode": parsed["coordinate_mode"],
         "symbols": geometry.symbols, "atom_order": "same_as_source",
@@ -158,7 +185,8 @@ def resolve_single_point(
         "scope": (
             "Single point only. No ionic constraints or velocities transferred; forces are not "
             "projected. No VASP convergence, spin, charge, sampling or potential is inherited. "
-            "Review periodic Gamma-only closed-shell PBE applicability. Do not compare absolute "
+            "Review closed-shell PBE and sampling convergence. Physical axes restrict sampling only; "
+            "electrostatics remain 3D periodic. Check image interactions. Do not compare absolute "
             "total energies between engines."
         ),
     }
@@ -182,7 +210,10 @@ def resolve_single_point(
         "status": "ok", "state": "geometry_preview", "execution_performed": False,
         "geometry_source": receipt, "geometry_text": text,
         "format": "qe-cards" if method["engine"] == "qe" else "xyz",
-        "next": "Repeat prepare with geometry_source.geometry, expected_version, method_ref and full method.",
+        "next": (
+            "Repeat prepare with geometry_source.geometry, expected_version, method_ref and full method. "
+            "Retain any supplied method.kpoints and method.kpoints_strategy."
+        ),
         "missing_method_inputs": required,
-        "prepare_review": _prepare_review(method["engine"], geometry.symbols),
+        "prepare_review": _prepare_review(method["engine"], geometry.symbols, sampling),
     }
