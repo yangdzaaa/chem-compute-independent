@@ -472,10 +472,17 @@ def _derive_bridge(request: MlActiveLearningBridgeRequest) -> MlActiveLearningBr
                 *criterion.evidence_refs,
             )
             if preview.prediction_evaluation:
-                ranking_evidence += (preview.prediction_evaluation.receipt_sha256,)
+                evaluation = preview.prediction_evaluation.request
+                ranking_evidence += (
+                    preview.prediction_evaluation.receipt_sha256,
+                    evaluation.model_artifact.sha256,
+                    evaluation.prediction_artifact.artifact_id,
+                    evaluation.prediction_artifact.sha256,
+                )
             if request.candidate_predictions:
                 ranking_evidence += (
                     request.candidate_predictions.request.prediction_artifact.artifact_id,
+                    request.candidate_predictions.request.prediction_artifact.sha256,
                     request.candidate_predictions.receipt_sha256,
                 )
             if stability.evidence_ref in ranking_evidence:

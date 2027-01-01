@@ -117,3 +117,43 @@ def test_stability_cannot_reuse_the_rankings_own_evidence(tmp_path: Path, budget
         })["result"]
         assert replay["status"] == "BLOCK" and "snapshot" not in replay
         assert any("independent" in error["msg"] for error in replay["validation_errors"])
+
+
+def test_imported_stability_rejects_file_ids_and_digests(tmp_path: Path) -> None:
+    from runpy import run_path
+
+    fixtures = run_path(str(
+        Path(__file__).resolve().parents[2] / "chem_compute_ml/tests/test_candidate_predictions.py"
+    ))
+    source, _, submit = fixtures["candidate_case"](tmp_path)
+    request, evaluation = fixtures["ranking_request"](source, submit)
+    request.pop("training_preview")
+    args = {"request": request, "evaluation_request": evaluation}
+    rows = request["benchmark_payload"]["candidate_scores"]
+    budget = request["round_budget"] = dict(
+        unit="label", total=2, spent=0, reserved=0, max_new_parents=2,
+        candidates={r["candidate_ref"]: dict(parent_ref=str(i), cost=1) for i, r in enumerate(rows)},
+    )
+    bridge = _call(tmp_path, RANK, args)["result"]["snapshot"]["bridge"]
+    leader = bridge["ranked_candidate_refs"][:1]
+    budget["stability"] = dict(
+        previous_top=[leader, leader], independent_top=leader, evidence_ref="independent.dft",
+    )
+    snapshot = _call(tmp_path, RANK, args)["result"]["snapshot"]
+    assert snapshot["bridge"]["round_decision"]["stop_reason"] == "ranking_confirmed"
+    original = source["evaluation_receipt"]["request"]
+    for ref in (
+        source["prediction_artifact"]["sha256"], original["prediction_artifact"]["artifact_id"],
+        original["prediction_artifact"]["sha256"], original["model_artifact"]["sha256"],
+    ):
+        budget["stability"]["evidence_ref"] = ref
+        rejected = _call(tmp_path, RANK, args)["result"]
+        assert rejected["status"] == "BLOCK" and "independent" in rejected["message"]
+        saved = snapshot["request"]["round_budget"]
+        saved["stability"]["evidence_ref"] = ref
+        snapshot["bridge"]["round_decision"]["budget_sha256"] = durable_state_payload_sha256(saved)
+        replay = _call(tmp_path, RESTORE, {
+            "snapshot": snapshot, "snapshot_sha256": durable_state_payload_sha256(snapshot),
+        })["result"]
+        assert replay["status"] == "BLOCK" and "snapshot" not in replay
+        assert any("independent" in error["msg"] for error in replay["validation_errors"])
