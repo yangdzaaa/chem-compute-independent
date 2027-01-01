@@ -102,6 +102,12 @@ def test_collect_native_windows_and_read_schedule(tmp_path, monkeypatch):
         assert "dhdl_inputs" not in gromacs_runtime.md_engine_gromacs_run(args)
         assert "dhdl_inputs" not in _project_collect(args, work)
         mdp["production"] = original
+        nvt = work / "r7_nvt.sha256"
+        original_nvt = nvt.read_bytes()
+        nvt.write_bytes(original_nvt.replace(b"r7_nvt", b"r9_nvt"))
+        assert "dhdl_inputs" not in _project_collect(args, work)
+        assert "dhdl_inputs" not in gromacs_runtime.md_engine_gromacs_run(args)
+        nvt.write_bytes(original_nvt)
         original_xvg = xvg.read_bytes()
         xvg.write_bytes(original_xvg + b"\n")
         assert "dhdl_inputs" not in _project_collect(args, work)

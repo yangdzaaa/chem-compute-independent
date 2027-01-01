@@ -280,8 +280,22 @@ def test_current_plan_script_manifest_to_conductivity(tmp_path, monkeypatch):
     mixed = _project_collect(args, work)
     assert mixed["replica_results"] == rows[1:]
     assert mixed["current_exclusions"] == [dict(seed=7, reason="unverified_production_inputs")]
+    engine_mixed = gromacs_runtime.md_engine_gromacs_run(args)
+    assert engine_mixed["current_exclusions"] == mixed["current_exclusions"]
+    assert "trr_current" not in engine_mixed["replica_results"][0]
+    assert engine_mixed["replica_results"][1] == rows[1]
     top.write_bytes(original_top)
     subprocess.run(["bash", "-ec", manifest], cwd=work, check=True)
+    nvt = work / "r7_nvt.sha256"
+    original = nvt.read_bytes()
+    nvt.write_bytes((work / "r9_nvt.sha256").read_bytes())
+    crossed = gromacs_runtime.md_engine_gromacs_run(args)
+    assert crossed["current_exclusions"] == [
+        dict(seed=7, reason="unverified_seed_or_production_mdp")
+    ]
+    assert "trr_current" not in crossed["replica_results"][0]
+    assert crossed["replica_results"][1] == rows[1]
+    nvt.write_bytes(original)
     (work / "r7_production.processed.top").write_bytes(b"different")
     failed = gromacs_runtime.md_engine_gromacs_run(args)
     assert "gromacs_production_artifact_mismatch" in failed["blockers"]

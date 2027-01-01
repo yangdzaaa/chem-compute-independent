@@ -610,7 +610,7 @@ GROMACS `dhdl.xvg` 可用 `gromacs_dhdl_windows` 直接接入。对只有数值�
 
 **直接复用多份固定态回执。** 在 `md_analysis_free_energy` 传共同的 `project_root`、`method`（ti、bar 或 mbar）、`temperature_k` 和 `gromacs_dhdl_collections`。数组每个元素只取一份回收结果的 `workdir` 和 `dhdl_inputs`，无需手改逐文件路径，也不要另传 `gromacs_lambda_states` 或 `gromacs_dhdl_windows`。每个目录只能对应一个状态，多种子时在该元素显式指定 `seed`。以各回执中完全相同的原生状态顺序计算，不按目录或 λ 值排序。旧的显式窗口入口仍适用于截窗和声明独立的重复 MBAR 采样。可出 `dhdl_report`，在 `windows.csv` 核对生产种子和绑定摘要。
 
-**由固定态流水线回收。** 每个 λ 状态在独立工作目录用原生产参数调用 `md_engine_gromacs_run` 的 `collect`。普通项目的 `chem_compute_project_collect` 也可直接使用已验的输入与生产回执，XVG 相对本次返回的 `workdir`，无需再下载。如果输出有 `dhdl_inputs`，它是**单个状态**的一组窗口。输入清单中的 MDP 摘要须匹配本次生产参数，TPR 须匹配回收摘要，XVG 须匹配该副本的输出清单。缺清单、启用 PLUMED、退火等情形不自动交接。回收摘要不等于本地已下载或已核对拓扑与哈密顿量。
+**由固定态流水线回收。** 每个 λ 状态在独立工作目录用原生产参数调用 `md_engine_gromacs_run` 的 `collect`。普通项目的 `chem_compute_project_collect` 也可直接使用已验的输入与生产回执，XVG 相对本次返回的 `workdir`，无需再下载。如果输出有 `dhdl_inputs`，它是**单个状态**的一组窗口。两种入口均要核对最初 GRO 和 NVT 种子，先查 `interface_exclusions`；输入清单中的 MDP 摘要须匹配本次生产参数，TPR 须匹配回收摘要，XVG 须匹配该副本的输出清单。缺清单、启用 PLUMED、退火等情形不自动交接。回收摘要不等于本地已下载或已核对拓扑与哈密顿量。
 
 把各目录原始 XVG 转到同一项目不同子目录后，用一份相同的 `gromacs_lambda_states`，合并各状态的 `gromacs_dhdl_windows` 列表，只在各 `path` 前加本地子目录，保留 `expected_sha256`、`production` 和 `production_binding_sha256`。给 `md_analysis_free_energy` 加 `project_root`、`method` 和实测文件声明的 `temperature_k`。工具逐份核对 XVG、状态编号、分量名及完整路径顺序；不拼接带此绑定的文件。TI/BAR 每态选一条，MBAR 只有在确认同态窗口确为独立重复后才分别补 `replica_id`，种子号本身不能证明独立性。
 
@@ -834,7 +834,7 @@ shear_xvg 可给 expected_sha256。省略 window_ps 使用全部；显式区间�
 
 **从 GROMACS 计划保留速度和对应拓扑。** 在 `md_system_preflight` 的 `parameters.gromacs_pipeline`、项目准备与 `md_engine_gromacs_run` 的 `pipeline` 中从一开始明确设置 `collect_current=true`。默认关闭，不改变 MDP 和既有脚本的回收量。只用于无偏、定胞生产段；NPT 平衡后生产应设 `pcoupl=no`，显式给出 `nstvout`。例如 `dt=0.002`、`nstxout-compressed=10`、`nstxout=5`、`nstvout=5`、`nstfout=0` 时，XTC 每 0.02 ps 记录位置，另从 TRR 每 0.01 ps 读取速度。`nstxout` 和 `nstfout` 必须是 0 或速度间隔的正整数倍，确保每个 TRR 记录有速度；速度样本 16–250000 条。采样间隔应按体系验证，不能把 XTC 当速度或以位置差分替代实测速度。
 
-核对每个种子的 `current_plan`，收集和恢复沿用同一设置。完整回收清单通过校验后，`replica_results[].trr_current` 指向同一生产段的最终 GRO、`grompp -pp` 预处理 TOP 与速度 TRR，含实际应保存的末步、时钟和三类文件的 SHA-256。收集清单本身不等于文件已下载；将这些文件置于允许的项目路径，在下例中用对应种子的整个 `trr_current` 替换示例对象，仅按落盘位置更新相对路径，不改哈希。`expected_files_verified` 只说明本地字节匹配该清单。TRR 没有原子标签，需核对同一全体系顺序、力场、电荷、时间交错和固定盒，解析失败时不要改用初始 TOP 或其他种子的 GRO 来绕过检查。
+核对每个种子的 `current_plan`，收集和恢复沿用同一设置。先查 `current_exclusions`，种子不符、生产前记录的 processed TOP 与回收版本不符时即使退出码为零也不能接入。完整回收清单通过校验后，`replica_results[].trr_current` 指向同一生产段的最终 GRO、`grompp -pp` 预处理 TOP 与速度 TRR，含实际应保存的末步、时钟和三类文件的 SHA-256。收集清单本身不等于文件已下载；将这些文件置于允许的项目路径，在下例中用对应种子的整个 `trr_current` 替换示例对象，仅按落盘位置更新相对路径，不改哈希。`expected_files_verified` 只说明本地字节匹配该清单。TRR 没有原子标签，需核对同一全体系顺序、力场、电荷、时间交错和固定盒，解析失败时不要改用初始 TOP 或其他种子的 GRO 来绕过检查。
 
 普通项目启用 `collect_current` 后，`chem_compute_project_collect` 也按生成时的输入记录核对生产 TPR、MDP、processed TOP 和各自输出。先检查 `current_exclusions`，再使用 `replica_results` 中已核对的项；`project_root` 用回收结果的 `workdir`。仅一项有效时用其中的 `trr_current` 单独计算，不把缺失的种子算作副本。
 

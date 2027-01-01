@@ -1357,8 +1357,9 @@ def _gromacs_collect(arguments: JsonDict, *, plan: JsonDict, run_id: str) -> Jso
             from .gromacs_interface import input_stamps
 
             template = plan["pipeline"]["interface_inputs"]
+            observed_stamps = input_stamps(str(execution.get("stdout") or ""))
             interface = interface_handoff(
-                template, arguments["pipeline"], input_stamps(str(execution.get("stdout") or "")),
+                template, arguments["pipeline"], observed_stamps,
                 collected, outputs, bound, plan["input_digests"][template["topology"]],
             )
         if any("thermo_plan" in replica for replica in plan["pipeline"]["replicas"]):
@@ -1380,15 +1381,24 @@ def _gromacs_collect(arguments: JsonDict, *, plan: JsonDict, run_id: str) -> Jso
                     status = "BLOCK"
                     break
         if status == "ok":
-            if plan["pipeline"].get("alchemical_output"):
+            if plan["pipeline"].get("alchemical_output") and not interface["interface_exclusions"]:
                 from .gromacs_dhdl_handoff import handoff
 
                 dhdl = handoff(plan["pipeline"], collected, str(execution.get("stdout") or ""))
-            for row, replica in zip(replica_results, plan["pipeline"]["replicas"], strict=True):
-                if current := replica.get("current_plan"):
-                    from .gromacs_interface import current_fragment
+            if arguments["pipeline"].get("collect_current"):
+                from .gromacs_interface import current_handoff
 
-                    row.update(current_fragment(current, collected))
+                rows, skipped = current_handoff(
+                    plan["pipeline"],
+                    observed_stamps,
+                    collected,
+                    bound,
+                    interface["interface_exclusions"],
+                )
+                interface["current_exclusions"] = skipped
+                by_seed = {item["seed"]: item for item in rows}
+                for row in replica_results:
+                    row.update(by_seed.get(row["seed"], {}))
     if project_record is not None:
         _record_gromacs_project_event(
             arguments,
