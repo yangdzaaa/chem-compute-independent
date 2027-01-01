@@ -478,7 +478,7 @@ def tools() -> list[ToolSpec]:
                         **indices,
                         "description": "Full or alignment analysis: equal-weight fit to the first retained frame. Supply a connected molecules bond graph containing all fit atoms for whole-molecule RMSD and RMSF. Otherwise use nearest images of the first fit atom.",
                     },
-                    "extract": {**indices, "description": "Zero-based selected frame indices. Density returns indexed raw frames without reconstructing continuous coordinates."},
+                    "extract": {**indices, "description": "Zero-based selected frame indices. Density returns indexed raw frames without reconstructing continuous coordinates. Molecular MSD on TRR/XTC also returns whole_molecules (global particle_ids, bonded positions_nm, symbols only if verified against OpenMM atomic numbers)."},
                     "site_tracking": {
                         **site_tracking,
                         "description": "Full extract only, up to 4096 frame-site observations. Zero-based topology indices. Ordered names and optional LAMMPS IDs or atom serials. Use three ordered surface atoms and an outward hint for local coordinates in nm. No kinetic inference.",

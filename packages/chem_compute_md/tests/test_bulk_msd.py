@@ -102,7 +102,15 @@ def test_molecular_centers_across_boundary(tmp_path, stride):
         chunk_frames=11,
     )
     first = analyze_segments(**(args | dict(paths=args["paths"][:1])), molecules=[WATER])
-    run = analyze_segments(**args, molecules=[WATER], resume_state=first["resume_state"])
+    run = analyze_segments(
+        **args, molecules=[WATER], resume_state=first["resume_state"], extract=[0]
+    )
+    frame = run["indexed_snapshots"][0]
+    (molecule,) = frame["whole_molecules"]
+    assert molecule["particle_ids"] == [0, 1, 2] and "symbols" not in molecule
+    assert frame["xyz_nm"][1][0] < 0.2
+    o, h, _ = np.asarray(molecule["positions_nm"])
+    assert h[0] > 2 and np.linalg.norm(h - o) == pytest.approx(0.09375)
     block = run["block_msd"]
     assert block == analyze_segments(**args, molecules=[WATER])["block_msd"]
     assert block["mobile_atom_indices"] == [0, 1, 2]

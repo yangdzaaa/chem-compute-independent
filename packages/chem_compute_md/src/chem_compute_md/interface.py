@@ -1587,6 +1587,8 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
 
             summarize_sites(result["block_msd"], top)
         verify_binding(result)
+        if centers is not None:
+            centers.annotate_snapshots(result, top, _vectors)
         verify_sources()
         return result
     if options.pop("growing", False):

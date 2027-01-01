@@ -373,6 +373,10 @@ OpenMM 8.6 的 [DCDReporter](https://github.com/openmm/openmm/blob/master/wrappe
 
 要计算分子自扩散，删掉上例的 `mobile_atoms`，改在顶层传 `"molecules":[{"bonds":[[0,1],[0,2]],"masses_da":[16,1,1]}]`，另选新输出目录。示例采用合成质量；实际按拓扑中每个目标分子列出完整连通键图、按升序原子索引填写真实质量（Da），不能共享原子。每个保存帧先沿键按最短镜像重构完整分子，再求质量加权质心、跟踪跨胞路径，最后等权平均各分子的平方位移。此方法假定各键与相邻帧质心移动都可按最短镜像确定，无法恢复漏存的绕盒次数。检查 `observable="molecular_com_self_msd"` 和 `origin_molecule_pairs_per_block`，分子-时间原点对数不是独立样本数。
 
+**从轨迹取孤立分子做 PySCF 单点。** 对带分子图的 TRR/XTC `detail="msd"` 输入（如 OpenMM 的 `analysis_inputs`），在 `md_analysis_interface` 加 `extract:[0,4]`（按实有帧选择）。每个 `indexed_snapshots` 保留原始 `xyz_nm`；另在 `whole_molecules` 按连接图逐帧还原跨盒键。以零基全局 `particle_ids` 锁定同一完整分子，不要混入相邻分子或虚拟位点。各图独立取像，不是连续解缠路径或溶剂簇。仅当 GRO 解析出的整列原子序数与 OpenMM 绑定的显式 TOP 摘要吻合才带 `symbols`（运行时可设 `export_final_frame=true`）；缺失时仍可看坐标，转单点前另核元素顺序。
+
+例如中性单重态水 O,H,H（ID 0,1,2），在 `chem_compute_campaign_plan_followups` 的 `md_interface` handoff 中记录来源轨迹摘要及拓扑，按时间升序传至少两帧：各帧取 `time_ps`、`cell=cell_nm` 和同一水的 `particle_ids`、`symbols`、`positions=positions_nm`。设 `length_unit="nm"`、`center=0`、`neighbors=[1,2]`、`cutoff_angstrom=1.25`，据实指定 `equilibrated_after_ps`；只对抽出的孤立分子设 `pbc=[false,false,false]`、`charge=0`、`spin=0`（2S）、`target="dft"`、`exports=["pyscf"]`。不要由力场分数电荷猜总电荷或自旋。将返回的 `fragments.pyscf` 传给 `local_run_python_env`，已换算为 Å，勿重复乘十。短轨迹选帧不证明平衡；气相定构型单点不含溶剂环境。
+
 示例每 0.125 ps 存帧，原始保存间隔先处理跨胞，隔帧取原点与终点。小盒和短拟合窗只做工程对照。默认 `msd_comparison` 为 nonaffine、total（三维）；需要 lab 或平行/法向时显式指定，平行/法向只相对起点晶胞 a×b。只读分析去掉 project_root、profile_report、execute，直接读取 msd_comparison；写报告时读取 profile_report.conditions 中的同名字段，保留独立 MSD 图表，无浓度输出。可用 saved_profiles 从带哈希的 profile-0.json 切换分量，不可事后改选原子。采样时钟、续段重叠、流式回执及拟合交接沿用下文规则。
 
 **用拓扑组做位移分析。** `msd_directional.mobile_atoms` 和可选 `drift_atoms` 支持与上文 RDF 相同的精确位点选择，或继续给零基索引。例如 `"msd_directional":{"mobile_atoms":{"residue_name":"HOH","element":"O","expected_count":200}}`。指定漂移参考时，逐滞后减去与示踪组不相交的参考原子平均位移，不是自动扣除全体系质心运动。核对 `block_msd.mobile_site_summary`、`drift_site_summary` 和标签解析后的 `resolved_groups`。`response_detail="compact"` 仅精简标签组的回复索引，完整索引仍保存在报告，重开 `saved_profiles` 可加 `response_detail="full"`。原子选择不能替代分子质心或自动识别溶剂；AIMD 按元素选择会同时纳入其他组分中的同元素原子。原有每块 16384 个原子位置或质心的限制不变。

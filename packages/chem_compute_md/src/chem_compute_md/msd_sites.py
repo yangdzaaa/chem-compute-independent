@@ -60,6 +60,39 @@ class MolecularCenters:
                 raise ValueError("inconsistent periodic bond cycle")
         return whole
 
+    def annotate_snapshots(
+        self, run: dict[str, Any], top: Any, vectors: Callable[[Array, Array], Array]
+    ) -> None:
+        """Expose the same per-frame bonded images used for COM, not a continuous path."""
+        import hashlib
+
+        from ase.data import chemical_symbols
+
+        frames = run.get("indexed_snapshots")
+        if not frames:
+            return
+        # GRO names alone are ambiguous. Only label atoms when the entire ordered
+        # sequence agrees with explicit TOP elements bound to this trajectory.
+        digest = run.get("openmm_binding", {}).get("atomic_numbers_sha256")
+        numbers = [a.element.atomic_number if a.element else 0 for a in top.atoms]
+        verified = (
+            digest
+            and all(0 < z < len(chemical_symbols) for z in numbers)
+            and (hashlib.sha256(bytes(numbers)).hexdigest() == digest)
+        )
+        ends = [*self.offsets[1:], len(self.indices)]
+        for frame in frames:
+            xyz = np.asarray(frame["xyz_nm"], dtype=float)[None, self.indices]
+            whole = self.whole(xyz, np.asarray(frame["cell_nm"])[None], vectors)[0]
+            molecules = []
+            for start, stop in zip(self.offsets, ends, strict=True):
+                ids = self.indices[start:stop]
+                item = dict(particle_ids=ids, positions_nm=whole[start:stop].tolist())
+                if verified:
+                    item["symbols"] = [chemical_symbols[numbers[i]] for i in ids]
+                molecules.append(item)
+            frame["whole_molecules"] = molecules
+
     def sample(
         self, selected: Array, cell: Array, vectors: Callable[[Array, Array], Array]
     ) -> Array:

@@ -330,6 +330,40 @@ def test_openmm_msd_stdio(tmp_path, monkeypatch):
     asyncio.run(invoke())
 
 
+def test_molecular_snapshot_symbols(tmp_path, monkeypatch):
+    pytest.importorskip("openmm")
+    pytest.importorskip("mdtraj")
+    monkeypatch.setenv("OPENMM_CPU_THREADS", "1")
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(tmp_path))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools" / "mcp"))
+    from mcp_router_call import chem_compute_call_tool
+
+    args = _inputs(tmp_path)
+    args.update(
+        max_segments=2,
+        seeds=[7],
+        export_final_frame=True,
+        msd_handoff=dict(molecule_type="WATBOX", block_frames=4, msd_block_max_lag_frames=3),
+    )
+    run = chem_compute_call_tool(dict(server="md-engine", tool=ENGINE, arguments=args))["result"]
+    result = chem_compute_call_tool(
+        dict(
+            server="md-analysis",
+            tool="md_analysis_interface",
+            arguments=run["analysis_inputs"] | dict(extract=[0, 4]),
+        )
+    )["result"]
+    assert result["openmm_binding"]["status"] == "verified"
+    for frame in result["indexed_snapshots"]:
+        a, b = frame["whole_molecules"]
+        assert a["particle_ids"] == [0, 1, 2] and b["particle_ids"] == [3, 4, 5]
+        assert a["symbols"] == b["symbols"] == ["O", "H", "H"]
+        o, h, _ = np.asarray(a["positions_nm"])
+        assert o[0] < frame["cell_nm"][0][0] < h[0]
+        assert np.linalg.norm(o - h) * frame["nm_to_angstrom"] == pytest.approx(1, abs=1e-3)
+
+
 def test_disjoint_repeated_templates():
     from chem_compute_md.msd_sites import expand_blocks
 
@@ -432,7 +466,10 @@ def test_water_with_virtual_site_msd(tmp_path, monkeypatch):
             )
         )
     )
-    result = analyze(inputs)["result"]
+    result = analyze(inputs | dict(extract=[0]))["result"]
+    a, b = result["indexed_snapshots"][0]["whole_molecules"]
+    assert a["particle_ids"] == [0, 1, 2] and b["particle_ids"] == [4, 5, 6]
+    assert "symbols" not in a and "symbols" not in b
     block = result["block_msd"]
     assert block["directional"]["origin_molecule_pairs_per_block"] == [6, 4, 2]
     # The OpenMM writer stores whole molecules in original images. Use direct
