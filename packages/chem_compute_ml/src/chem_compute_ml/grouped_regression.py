@@ -164,6 +164,10 @@ class GroupedRegression(_Record):
         default=False, exclude_if=lambda value: not value,
         description="Compare median, Ridge and 1NN on identical grouped folds before CSV follow-up.",
     )
+    compare_training_mean: bool = Field(
+        default=False, exclude_if=lambda value: not value,
+        description="With compare_baselines, also compare the arithmetic mean of each fold's training labels.",
+    )
     verify_reload: bool = False
     export_model: bool = False
     prospective_holdout: bool = False
@@ -325,7 +329,7 @@ def _group_error(rows: list[JsonDict]) -> JsonDict:
     )
 
 
-def _fit_baselines(x, y, held, results, keys):
+def _fit_baselines(x, y, held, results, keys, *, include_mean=False):
     """Use the same selected columns; neither scaling nor selection sees the held rows."""
     import numpy as np
     from scipy.spatial.distance import cdist
@@ -337,11 +341,14 @@ def _fit_baselines(x, y, held, results, keys):
     reference = scaler.transform(x[order])
     query = scaler.transform(held)
     ridge = Ridge(alpha=1.0).fit(reference, y[order]).predict(query)
+    mean = float(np.mean(y[order])) if include_mean else None
     # One distance vector at a time. Resolve exact ties by training ID.
     for row, vector, estimate in zip(results, query, ridge, strict=True):
         distances = cdist(vector[None, :], reference)[0]
         if not np.isfinite(distances).all() or not np.isfinite(estimate):
             raise ValueError("invalid_baseline_prediction")
+        if mean is not None:
+            row["training_mean_prediction"] = mean
         nearest = order[distances.argmin()]
         row.update(ridge_prediction=float(estimate), nearest_prediction=float(y[nearest]),
                    nearest_sample_id=keys[nearest])
@@ -369,7 +376,10 @@ def _train_neighbors(reference, query, results, sample_ids=None):
 
 def _compare_baselines(comparison: JsonDict, predictions: list[JsonDict]) -> None:
     scores = {"training_median": comparison["baseline_group_mae"]}
-    for method in ("ridge", "nearest"):
+    methods = ["ridge", "nearest"]
+    if predictions and "training_mean_prediction" in predictions[0]:
+        methods.append("training_mean")
+    for method in methods:
         scores[method] = _group_error([
             dict(row, prediction=row[method + "_prediction"]) for row in predictions
         ])["group_mae"]
@@ -970,6 +980,8 @@ def grouped_regression(
     from numpy.typing import NDArray
 
     batch = GroupedRegression.model_validate(raw)
+    if batch.compare_training_mean and not batch.compare_baselines:
+        raise ValueError("compare_training_mean_requires_compare_baselines")
     forest = batch.model_family == "random_forest"
     pysr = batch.model_family == "pysr" and batch.symbolic is not None
     sissopp = batch.model_family == "sissopp"
@@ -1158,7 +1170,8 @@ def grouped_regression(
         # Same range scaling as feature_domain, fitted only on this fold.
         reference = x[train][:, selected]
         if batch.compare_baselines:
-            _fit_baselines(reference, y[train], x[test][:, selected], results, [rows[i].sample_id for i in train])
+            _fit_baselines(reference, y[train], x[test][:, selected], results,
+                           [rows[i].sample_id for i in train], include_mean=batch.compare_training_mean)
         _train_neighbors(reference, x[test][:, selected], results)
         if len(batch.candidates) > 1:
             estimates = predict(train, batch.candidates)
@@ -1339,7 +1352,7 @@ def grouped_regression(
                   "parent aliases; descriptor similarity alone cannot establish identity or independence.",
         )
         if batch.compare_baselines:
-            _fit_baselines(x[:, selected], y, test_x, tests, train_ids)
+            _fit_baselines(x[:, selected], y, test_x, tests, train_ids, include_mean=batch.compare_training_mean)
         result["test_transfer"] = _test_transfer(tests, rows, result["selected_features"])
         # A missing interval is not a missing point prediction. Keep the rows
         # available to independent explanations even without an exported model.

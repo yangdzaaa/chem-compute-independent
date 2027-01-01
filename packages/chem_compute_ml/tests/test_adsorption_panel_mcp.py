@@ -4,6 +4,7 @@ import json
 from hashlib import sha256
 from importlib import import_module
 from pathlib import Path
+from statistics import fmean
 
 import pytest
 from packages.chem_compute_ml.tests.test_acquisition_continuation import workflow as workflow
@@ -59,10 +60,13 @@ def test_adsorption_panel_by_surface(workflow: tuple[Path, Invoke, Invoke, Invok
     folder = root / "higher"
     folder.mkdir()
 
+    offsets = {"Fe": .25, "Ni": -.13, "Co": .004, "Cu": -.35}
+
     def higher_xml(symbols, energy, density):
-        return xml(symbols, energy + 0.25, density) if "C" in symbols else xml(symbols, energy, density)
+        return xml(symbols, energy + (offsets[symbols[0]] if "C" in symbols else 0), density)
 
     higher = _replicated_metal_inputs(folder, "C", fixture.inputs, higher_xml)
+    higher["dos_batch"]["samples"].reverse()
     for sample in higher["dos_batch"]["samples"]:
         for name in (sample["path"], sample["evidence"]["structure"]["path"]):
             file = folder / name
@@ -81,7 +85,25 @@ def test_adsorption_panel_by_surface(workflow: tuple[Path, Invoke, Invoke, Invok
     assert response["receipt"]["sparse_request"] is None
     delta = response["receipt"]["covered_cell_contrast"]
     assert delta["shared_isolated_reference"] and len(delta["rows"]) == 8
-    assert all(row["delta_ev"] == pytest.approx(-.25) and row["lower"] == "C:a" for row in delta["rows"].values())
+    assert delta["rows"]["Fe"]["lower"] == "C:a" and delta["rows"]["Ni"]["lower"] == "C:b"
+    # O lacks Co-b. Only the seven complete triples are eligible. Co has
+    # one unresolved sign, which is retained as a real (nonzero) numeric target.
+    paired = ml(dict(pair, descriptors=["O"], studies=dict(pair["studies"], O=pins["O"]),
+                     covered_cell_contrast=dict(pair["covered_cell_contrast"], degeneracy_ev=.01)))
+    comparison = paired["receipt"]["covered_cell_contrast"]
+    assert comparison["rows"]["Co"]["lower"] is None
+    assert comparison["missing_descriptors"] == ["Co-b"]
+    fitted = ml(comparison["regression_request"])["receipt"]
+    assert fitted["label_context"]["reference"] == "synthetic:covered_cell:C:a-C:b"
+    assert fitted["group_validation"]["groups"] == 4
+    predictions = fitted["predictions"]
+    assert len(predictions) == 7
+    for row in predictions:
+        assert row["label"] == pytest.approx(-offsets[row["element"]])
+        train = [p for p in predictions if p["element"] != row["element"]]
+        assert all(p["fold"] != row["fold"] for p in train)
+        assert row["nearest_sample_id"] in {p["sample_id"] for p in train}
+        assert row["training_mean_prediction"] == pytest.approx(fmean(p["label"] for p in train))
     # Swap references between two facets of the same metal. Each study
     # separately still has a one-to-one clean reference and balanced atoms.
     files = data["dataset"]["files"]

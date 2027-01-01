@@ -8,6 +8,7 @@ from typing import Literal
 
 from chem_compute_core.runtime_support import JsonDict
 from chem_compute_ml.candidate_eligibility import ExactIdentifier
+from chem_compute_ml.grouped_regression import GroupedRegression
 from chem_compute_ml.matrix_regression import convert, digest
 from chem_compute_ml.sparse_multiobjective import SparseCompletion, SparseMultiobjective
 from pydantic import BaseModel, ConfigDict, Field
@@ -21,6 +22,10 @@ class CoveredCellContrast(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     left: ExactIdentifier
     right: ExactIdentifier
+    degeneracy_ev: float | None = Field(
+        default=None, ge=0, allow_inf_nan=False,
+        description="Mark |delta| <= this eV/cell tolerance unresolved without censoring training labels.",
+    )
 
 
 class AdsorptionPanel(BaseModel):
@@ -93,7 +98,8 @@ def _covered_cells(
             excluded[sid] = issues
             continue
         delta = Decimal(str(a["total_ev"])) - Decimal(str(b["total_ev"]))
-        rows[sid] = dict(delta_ev=float(delta), lower=left if delta < 0 else right if delta > 0 else None,
+        unresolved = abs(delta) <= Decimal(str(pair.degeneracy_ev or 0))
+        rows[sid] = dict(delta_ev=float(delta), lower=None if unresolved else left if delta < 0 else right,
                          total_ev={left: a["total_ev"], right: b["total_ev"]})
     return dict(
         **pair.model_dump(), operation="left_minus_right", unit="eV/cell", rows=rows, excluded=excluded,
@@ -101,6 +107,48 @@ def _covered_cells(
         scope="Vasprun.final_energy of the two covered cells only. Both studies require verified isolated "
               "references; different references preclude direct adsorption-label subtraction. No predictions, "
               "free energies, significance test, bond assignment or confirmation of relaxed minima.",
+    )
+
+
+def _contrast_regression(result: JsonDict) -> None:
+    """Keep the raw observed contrast separate from both original adsorption layers."""
+    comparison = result["covered_cell_contrast"]
+    panel = result["sparse_request"]
+    left, right = comparison["left"], comparison["right"]
+    paired = comparison["rows"]
+    rows = []
+    kind = result["evidence_kind"]
+    settings = digest([left, right, result["conditions"], kind])
+    subjects = {s["sample_id"]: s for s in panel["subjects"]} if panel else {}
+    for sid, data in paired.items():
+        if sid not in subjects:
+            continue
+        subject = subjects[sid]
+        terms = {k: result["observations"][sid][k] for k in (left, right)}
+        evidence = digest([terms, data["total_ev"], result["surfaces"][sid]["clean_sha256"]])
+        rows.append(dict(
+            **{key: subject[key] for key in ("sample_id", "material_id", "element", "parent_id",
+                                             "rotation_group", "task_id", "source_sha256", "values")},
+            label=data["delta_ev"], reference=f"{kind}:covered_cell:{left}-{right}", settings_hash=settings,
+            label_evidence=dict(kind="dft", method="vasp.final_energy.v1", unit="eV/cell",
+                                artifact_sha256=evidence, observation_id=sid),
+        ))
+    request = None
+    metals = sorted({row["element"] for row in rows})
+    if len(metals) >= 3:
+        request = dict(
+            operation="grouped_regression_v1", features=panel["features"], rows=rows, seed=panel["seed"],
+            target=dict(name=f"covered_cell_delta:{left}-{right}", source="vasp.final_energy.v1", unit="eV/cell"),
+            leave_out_by="material_id", compare_baselines=True, compare_training_mean=True,
+        )
+        GroupedRegression.model_validate(request)
+    comparison.update(
+        regression_request=request, training_metals=metals, missing_descriptors=sorted(paired.keys() - subjects.keys()),
+        unresolved=[sid for sid, data in paired.items() if data["lower"] is None],
+        distinct_training_labels=len({row["label"] for row in rows}),
+        regression_scope="Leave one material_id (= metal, including all facets) out. Requires three metals "
+                         "with descriptors and paired totals. Unresolved signs retain numeric labels. "
+                         "Retrospective cross-validation only, not a prospective blind test.",
     )
 
 
@@ -261,4 +309,6 @@ def adsorption_panel(project: Path, raw: JsonDict) -> JsonDict:
     )
     if contrast:
         result["covered_cell_contrast"] = _covered_cells(contrast, records, studies, covered)
+        if features:
+            _contrast_regression(result)
     return result

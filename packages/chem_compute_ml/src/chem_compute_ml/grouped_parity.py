@@ -471,6 +471,12 @@ def budget_guidance(receipt: JsonDict, weights: dict[str, float] | None = None) 
                            "prediction", "baseline_prediction", "ridge_prediction", "nearest_prediction",
                        )) for r in records)):
             raise ValueError("unverified_test_rows")
+        if batch.compare_training_mean:
+            import numpy as np
+
+            mean = float(np.mean([train[k] for k in sorted(train)]))
+            if any(r.get("training_mean_prediction") != mean for r in records):
+                raise ValueError("unverified_training_mean")
         check = _group_error(records)
         _compare_baselines(check, records)
         if check != receipt["test_group_validation"]:
@@ -493,6 +499,8 @@ def budget_guidance(receipt: JsonDict, weights: dict[str, float] | None = None) 
 
         scores = dict(training_median=weighted("baseline_prediction"), ridge=weighted("ridge_prediction"),
                       nearest=weighted("nearest_prediction"))
+        if batch.compare_training_mean:
+            scores["training_mean"] = weighted("training_mean_prediction")
         model_mae = weighted("prediction")
     best = min(scores, key=scores.__getitem__)
     if check["groups"] < 2:

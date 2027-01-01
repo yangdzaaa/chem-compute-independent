@@ -372,6 +372,8 @@ def tools() -> list[ToolSpec]:
                 "check using periodic distances; compare the isolated references separately. "
                 "Use covered_cell_contrast={left,right} to compare same-stoichiometry objectives "
                 "(optionally keyed formula:variant) by measured covered-cell totals, left minus right in eV/cell. "
+                "With descriptors, replay covered_cell_contrast.regression_request unchanged for leave-one-metal-out "
+                "evaluation vs fold training mean and 1NN. Optional degeneracy_ev marks unresolved signs only. "
                 "Set descriptors=[] for the pair alone without fitting or completion. "
                 "Do not subtract adsorption labels with different isolated references. "
                 "Review missing and pass sparse_request unchanged for grouped evaluation and optional completion."
