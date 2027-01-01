@@ -141,7 +141,7 @@ def _fixed_density_dos(directory: Path, files: dict[str, JsonDict]) -> JsonDict:
     }
 
 
-def _electronic_handoff(audit: JsonDict) -> JsonDict | None:
+def _electronic_handoff(audit: JsonDict, *, periodic_boundary_flags: object = None) -> JsonDict | None:
     """Translate the existing local inventory, never assert that co-located files share a run."""
     from chem_compute_vasp.input_validation import int_or_none
 
@@ -153,7 +153,7 @@ def _electronic_handoff(audit: JsonDict) -> JsonDict | None:
     files = audit["artifact_inventory"]
     references: dict[str, JsonDict] = {}
     for name, limit in (("vasprun.xml", 512), ("POSCAR", 8), ("POTCAR", 32), ("CHGCAR", 512),
-                        ("DOSCAR", 128), ("EIGENVAL", 128)):
+                        ("DOSCAR", 128), ("EIGENVAL", 128), ("KPOINTS", 1)):
         item = files.get(name) or {}
         digest = item.get("sha256")
         if item.get("fetched") is not True or not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest):
@@ -184,6 +184,27 @@ def _electronic_handoff(audit: JsonDict) -> JsonDict | None:
             "server": "electronic-post", "tool": "sumo_band_dos_render",
             "arguments": {"workdir": str(directory), "parse_only": True, "analysis_batch": {"samples": [sample]}},
         }
+        # Only offer a normalized path as an option. The XML reader checks
+        # actual coordinates and point count; a directory is not a run ID.
+        points = audit["parsed"].get("kpoints") or {}
+        if points.get("line_mode"):
+            from chem_compute_vasp.band_path import line_path_problems, render_line_path
+            from chem_compute_vasp.periodic_sampling import periodic_flags
+
+            flags = periodic_flags(periodic_boundary_flags)
+            if not points.get("parseable") or points.get("coordinate_system") != "reciprocal":
+                result["kpath_issues"] = points.get("problems") or ["reciprocal_line_mode_required"]
+            elif "KPOINTS" not in references or references["KPOINTS"]["source_sha256"] != points.get("source_sha256"):
+                result["kpath_issues"] = ["kpoints_source_unverified"]
+            else:
+                rows, count = points["line_path"], points["points_per_segment"]
+                if problems := line_path_problems(rows, count, flags):
+                    result["kpath_issues"] = problems
+                else:
+                    result["kpath_candidate"] = {
+                        **references["KPOINTS"], "periodic_boundary_flags": flags,
+                        "kpath": render_line_path(rows, count), "path_verified": False,
+                    }
         if "POTCAR" in references:
             result["potcar_candidate"] = {"id": "local-potentials", **references["POTCAR"]}
         if (audit["task_family"] == "static" and int_or_none(settings.get("NSW")) == 0
@@ -224,7 +245,7 @@ def vasp_task_readiness_audit(arguments: JsonDict) -> JsonDict:
     backend = resolve_vasp_backend(arguments)
     if not is_remote_backend(backend):
         audit = load_vasp_audit_module().build_task_readiness_audit(arguments)
-        if handoff := _electronic_handoff(audit):
+        if handoff := _electronic_handoff(audit, periodic_boundary_flags=arguments.get("periodic_boundary_flags")):
             audit["electronic_handoff"] = handoff
         return audit
     target = normalize_remote_target(optional_string(arguments.get("target")))

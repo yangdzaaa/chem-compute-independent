@@ -367,6 +367,11 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                 {
                     "workdir": {"type": "string"},
                     "task_family": {"type": "string"},
+                    "periodic_boundary_flags": {
+                        **_periodic_boundary_schema(),
+                        "description": "For local band readback: check candidate KPOINTS reciprocal pairs "
+                        "against declared periodic axes a, b, c. Not inferred from POSCAR.",
+                    },
                     "stage": {"type": "string"},
                     "runbook": {"type": "string"},
                     "metadata_path": {"type": "string"},

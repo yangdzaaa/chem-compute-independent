@@ -442,3 +442,86 @@ def test_dos_option_distinguishes_xml_echo_effective_values_and_conflicts(tmp_pa
     assert "method_option" not in spin_conflict["fixed_density_dos_after_review"]
     incar.write_text("ENCUT=540; " + incar.read_text().replace("ISPIN=2; ", ""))
     assert "method_option" not in review(run)["fixed_density_dos_after_review"]
+
+
+def test_review_collected_band_path_without_retyping_native_rows(tmp_path, monkeypatch):
+    import math
+
+    import pytest
+    from _mcp_router_helpers import load_chem_mcp_server
+
+    root = tmp_path / "project"
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(root))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "evidence"))
+    scf, band = root / "scf", root / "band"
+    for folder, icharg in ((scf, 2), (band, 11)):
+        folder.mkdir(parents=True)
+        (folder / "INCAR").write_text(f"NSW=0\nICHARG={icharg}\n")
+        (folder / "POSCAR").write_text("H\n1\n4 0 0\n0 4 0\n0 0 4\nH\n2\nDirect\n0 0 0\n.5 .5 .5\n")
+    base = xml(["H", "H"], -2, 1)
+    (scf / "vasprun.xml").write_text(base.replace('name="efermi">0', 'name="efermi">2'))
+    # Disconnected G-Y and Z-M segments, 2 endpoints each. Do not add the
+    # jump Y-Z to the arc length, or use the line calculation's 7 eV zero.
+    kpoints = band / "KPOINTS"
+    native = "line\n2\nLine-mode\nReciprocal\n0 0 0 ! G\n0 .5 0 ! Y\n\n0 0 .5 ! Z\n0 .5 .5 ! M\n"
+    kpoints.write_text(native)
+    eig = "".join(f'<set comment="kpoint {i}"><r>1 1</r><r>3 0</r></set>' for i in range(1, 5))
+    (band / "vasprun.xml").write_text(
+        base.replace('name="efermi">0', 'name="efermi">7')
+        .replace('name="ICHARG">2', 'name="ICHARG">11')
+        .replace("</parameters>", '<i type="int" name="NBANDS">2</i></parameters>')
+        .replace('name="kpointlist"><v>0 0 0</v>',
+                 'name="kpointlist"><v>0 0 0</v><v>0 .5 0</v><v>0 0 .5</v><v>0 .5 .5</v>')
+        .replace('name="weights"><v>1</v>', 'name="weights">' + "<v>.25</v>" * 4)
+        .replace("</calculation>", '<eigenvalues><array><set><set comment="spin 1">' + eig
+                 + "</set></set></array></eigenvalues></calculation>")
+    )
+    server = load_chem_mcp_server()
+
+    def audit(folder, flags):
+        response = server.chem_compute_call_tool({
+            "server": "vasp", "tool": "vasp_task_readiness_audit", "execution_mode": "assist",
+            "arguments": dict(workdir=str(folder), stage="postprocess", periodic_boundary_flags=flags,
+                              task_family="band" if folder == band else "static"),
+        })
+        assert response["call_status"] == "ok", response.get("error")
+        return response["result"]
+
+    flags = [False, True, True]
+    report = audit(band, flags)
+    handoff = report["electronic_handoff"]
+    candidate = handoff["kpath_candidate"]
+    assert candidate["source_sha256"] == hashlib.sha256(kpoints.read_bytes()).hexdigest()
+    assert candidate["periodic_boundary_flags"] == flags
+    assert not candidate["path_verified"] and "kpath" not in handoff["xml_sample"]
+    scf_sample = audit(scf, flags)["electronic_handoff"]["xml_sample"]
+    row = dict(handoff["xml_sample"], kpath=candidate["kpath"], scf=scf_sample)
+    different = root / "other-cell.xml"
+    different.write_text(base.replace("<v>4 0 0</v>", "<v>5 0 0</v>"))
+    other = dict(id="other", path=different.name, source_sha256=hashlib.sha256(different.read_bytes()).hexdigest())
+    samples = [
+        dict(row, id="other-cell", scf=other),
+        row, dict(row, id="wrong-points", kpath=native.replace("\n2\n", "\n3\n")),
+        dict(row, id="wrong-axis", kpath=native.replace("0 .5 0 ! Y", ".5 0 0 ! X")),
+        dict(handoff["xml_sample"], id="no-parent", kpath=candidate["kpath"]),
+    ]
+    request = handoff["xml_readback"]
+    request["arguments"].update(workdir=str(root), analysis_batch=dict(detail=True, samples=samples))
+    result = server.chem_compute_call_tool(request)["result"]
+    checked, unbound = result["records"]
+    assert checked["path_verified"] and checked["segment_starts_1based"] == [1, 3]
+    assert checked["path_distance_inverse_angstrom"] == pytest.approx([0, math.pi/4, math.pi/4, math.pi/2])
+    assert checked["fermi_ev"] == 2 and checked["edges"]["gap_ev"] == 2
+    assert unbound["edges"]["type"] == "unknown"
+    assert {r["id"]: r["reason"] for r in result["errors"]} == {
+        "wrong-points": "path_length_mismatch", "wrong-axis": "path_coordinates_mismatch",
+        "other-cell": "scf_geometry_mismatch",
+    }
+    check = load_mcp_module("servers.vasp_compute_audit")._electronic_handoff
+    report["artifact_inventory"]["KPOINTS"]["sha256"] = "0" * 64
+    assert check(report)["kpath_issues"] == ["kpoints_source_unverified"]
+    wrong = audit(band, [True, False, True])["electronic_handoff"]
+    assert "kpath_candidate" not in wrong
+    assert wrong["kpath_issues"] == ["low_dimensional_line_path_requires_periodic_axis_review"]
+    kpoints.write_text(native.replace("Reciprocal", "Cartesian"))
+    assert audit(band, flags)["electronic_handoff"]["kpath_issues"] == ["reciprocal_line_mode_required"]

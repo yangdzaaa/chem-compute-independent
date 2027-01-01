@@ -144,7 +144,8 @@ def parse_kpoints(path: Path) -> JsonDict:
 
     if not path.exists():
         return {"exists": False, "parseable": False, "mesh": None, "line_mode": False}
-    text = path.read_text(encoding="utf-8", errors="replace")
+    raw = path.read_bytes()
+    text = raw.decode("utf-8", errors="replace")
     lines = text.splitlines()
     mode = lines[2].strip() if len(lines) > 2 else ""
     try:
@@ -154,7 +155,7 @@ def parse_kpoints(path: Path) -> JsonDict:
     line_mode = mode.lower().startswith("l")
     if line_mode:
         path_info, problems = read_line_path(text, None)
-        grid.update(path_info, problems=problems)
+        grid.update(path_info, problems=problems, source_sha256=hashlib.sha256(raw).hexdigest())
     return {
         "exists": True,
         "parseable": bool(mode) and not grid.get("problems"),
