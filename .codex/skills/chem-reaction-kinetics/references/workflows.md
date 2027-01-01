@@ -2070,7 +2070,7 @@ For a discrete NEB maximum, check both electronic barriers before applying therm
 }
 ```
 
-### Draft surface hops · 用已存自由能和正逆势垒准备动力学模型
+### 用已存反应自由能和过渡态势垒准备动力学模型 · 判断各步对产物速率的影响
 
 Inspect a saved `periodic_review` NEB task with `kinetic_channel:{}` for the
 thermal barriers **in the source direction** and missing mapping fields.
@@ -2082,7 +2082,7 @@ receipt in the same snapshot. Identify the source endpoints yourself: equal ener
 a similar name is not evidence of connectivity. Direction reverses the
 network channel, not the source labels. Use a justified tolerance in eV.
 
-**Recorded:** 用同一快照的 NEB 与双端点自由能表。替换批次、令牌、任务、方向、基准态和容差；不会运行求解。
+**Recorded:** 同一快照的 NEB 与双端点自由能表。替换批次、令牌、任务、方向、基准态和容差；只读生成通道片段，不会求解。将 item_patch 合入完整的开放网络后，通过 handoff.steady_review 指定产物、不同初态和扰动步长，读 degree_of_rate_control。只有数值时直接准备开放网络，勿虚构快照；见 KIN11。
 
 ```json mcp=chem_compute_campaign_plan_followups case=recorded-neb-channel
 {"task":{"task_family":"bridge_batch","project_id":"fixture","source_ref":"synthetic",
@@ -2102,6 +2102,10 @@ use `changes` only after completing `required` and reviewing the Eyring
 assumptions. For a compact historic spectrum independently confirm the
 imaginary mode count. Never infer initial coverages, site capacities,
 the other steps, or experimental prefactors from this fragment.
+
+**从通道到速率控制度。** 保留 `item_patch` 的父任务绑定，把片段的 `periodic_state` 和相应 `steps` 合入完整的 `model="open"` 网络。补齐进出料、活度、位点池、初态和积分时间；不要重复填写已绑定的自由能和势垒。在 `handoff.steady_review` 中指定目标储库 `product`、不同起点 `initials`、`coverage_tolerance` 和对称扰动 `step_ev`。沿用批次与令牌，用新任务 ID 和实际门控提交 `changes`，在 `detail_ids` 指定该 ID。已有完整扫描时先检查已存结果，缺控制度再查 `stored-local-control`。
+
+读 `details[任务ID].required_followups[0].steady_review`。核对多初态及扰动前后的稳态与正净通量，再按过渡态比较 `degree_of_rate_control`，将步长减半复核。若有 `control_unavailable`，保留原因，不把未分辨结果当成零。最高正向势垒不一定最影响速率；控制度也不证明唯一机理。见[判断与复算 KIN11](decisions.md)和[完整合成网络](product-control.md)。
 
 For a **neutral**, fixed-pressure ideal-gas model with explicit site
 density, standard pressures and an isothermal reservoir scan, a
