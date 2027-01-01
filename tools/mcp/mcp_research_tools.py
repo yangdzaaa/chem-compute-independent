@@ -159,6 +159,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         _imaginary_mode_review,
         _optimized_conformer_review,
         _vibration_stability_review,
+        _water_order_review,
     )
 
     question = request.research_question.casefold()
@@ -210,7 +211,10 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                  r"(?:不要|禁止|不许|do not|don't|never)\s*(?:看|打开|分析|读取?|read|open|analy[sz]e)", question):
         return None
     allowed = {"project_root", "workspace_root", "engine", "backend", "log_path", "local_outputs"}
-    if reuse:
+    water_pair = reuse and _water_order_review(question) and len(sources) == 2
+    if water_pair and len({Path(v) for v in sources.values() if isinstance(v, str)}) != 2:
+        return None
+    if reuse and (not water_pair or "source_path" in scope):
         source = scope.get("source_path")
         if (not isinstance(source, str) or Path(source).is_absolute() or ".." in Path(source).parts
                 or Path(source).suffix.lower() not in {".xyz", ".extxyz", ".sdf", ".mol"}
@@ -219,10 +223,11 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         if "parameters" in scope:
             return _gas_workload_handoff(scope, requested)
         allowed.add("source_path")
+    allowed_engines = ("gaussian", "orca", "pyscf") if water_pair else ("gaussian", "orca")
     if (set(scope) - allowed
             or (conflicts and (not batch or "engine" in scope))
-            or requested not in {None, "gaussian", "orca"}
-            or ("engine" in scope and scope["engine"] not in ("gaussian", "orca"))
+            or (requested is not None and requested not in allowed_engines)
+            or ("engine" in scope and scope["engine"] not in allowed_engines)
             or scope.get("backend", "local") != "local"
             or ("log_path" in scope) == ("local_outputs" in scope)):
         return None
@@ -250,6 +255,13 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         try:
             with files.open_binary(path) as stream:
                 engine = _quantum_stream_engine(stream)
+                if water_pair and not conflicts and engine is None and requested in (None, "pyscf"):
+                    stream.seek(0)
+                    if re.search(rb"(?m)^PySCF version [0-9]", stream.read(16384)):
+                        stream.seek(0)
+                        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                        routes[label] = dict(engine="pyscf", path=path, expected_sha256=digest)
+                        continue
         except (ValueError, OSError):
             if stability or reuse or irc:
                 return None
@@ -338,9 +350,32 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
             ),
         }
     if reuse:
+        guidance = (
+            "按介质分别核对同一物种、电荷、自旋、简并度、去重、方法和溶剂模型,只比较同一种能量的排序。"
+            "气相几何只作水中优化初猜;水中自由能还需对应极小值、频率热修正、统一温度与标准态。"
+            "1 atm 转 1 M 不是溶剂化。明确接受近似时才比较固定气相几何的水中单点电子能,不能当水中自由能。"
+        )
+        if any(r["engine"] == "pyscf" for r in routes.values()):
+            if not all(r["engine"] == "pyscf" for r in routes.values()):
+                return None
+            handoff = {
+                "server": "visualization", "tool": "visualization_molecular_analysis",
+                "independent_sources": routes, "comparison_performed": False,
+                "gas_template": {"operation": "reaction_free_energies", "engine": "pyscf",
+                                 "parameters": {"ensemble_only": True, "environment": "gas"}},
+                "next_action": (
+                    "先核实两份 PySCF 记录是否为气相闭壳层 RHF 极小值。仅此时用 gas_template,"
+                    "按独立来源的 path 与 expected_sha256 绑定原始 pyscf_fragment、exit_code、简并度,"
+                    "补齐 species、方法基组和热化学条件。该入口不读取水相 RRHO。" + guidance
+                ),
+            }
+            if "source_path" in scope:
+                handoff["geometry_template"] = {"operation": "conformer_inputs", "engine": "pyscf",
+                    "source_path": scope["source_path"], "parameters": {"review_only": True}}
+            return handoff
         return {
             "server": "visualization", "tool": "visualization_molecular_analysis",
-            "independent_sources": routes, "source_path": scope["source_path"],
+            "independent_sources": routes, **({"source_path": scope["source_path"]} if "source_path" in scope else {}),
             "summary_request": {"operation": "output_summaries", "parameters": {
                 "sources": list(routes.values()), "include_thermal_sources": True, "detail": "compact",
             }},
@@ -348,7 +383,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                 "先执行 summary_request 分清优化、频率与单点,核对标题、模型和来源。"
                 "取回原气相构象的 engine、output_stem、parameters(含 selection)、sources、"
                 "optimization_review 和已有 child_review 后再核对工作量。"
-                "气相几何只能作水中优化初猜;不要默认用水中单点替代溶液优化和热化学。"
+                + guidance
             ),
         }
     if stability:

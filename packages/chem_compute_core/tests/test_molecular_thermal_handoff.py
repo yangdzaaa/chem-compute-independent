@@ -8686,6 +8686,11 @@ def test_review_optimization_workload_rechecks_decks_and_outputs_without_dispatc
     first = sparse["analysis_handoff"]
     assert "workload_request" not in first
     assert call(**first["summary_request"])["source_counts"]["available"] == 3
+    pair = dict(list(logs.items())[:2])
+    water = call(tool=request["tool"], research_question="这两种构象放到水里,稳定顺序还一样吗?",
+                 available_resources=dict(local_outputs=pair))
+    assert not water["plan"]["steps"] and "水中自由能" in water["next_action"]
+    assert call(**water["analysis_handoff"]["summary_request"])["source_counts"]["available"] == 2
     previous = {k: v for k, v in policy.items() if k not in {"sources", "child_review"}}
     previous.update(smiles=options["smiles"], charge=0, multiplicity=2)
     resources = dict(source_path=source.name, output_stem=stem, engine=engine, parameters=options,
@@ -9177,7 +9182,18 @@ def test_pyscf_gas_rrho_uses_native_final_geometry_and_modes(analysis):
         "5\nformic\n" + "".join(f"{s} {x} {y} {z}\n" for s, (x, y, z) in m["pyscf_fragment"]["atom"])
         for m in [*members, members[0]]
     ))
-    preview = dict(operation="conformer_inputs", engine="pyscf", source_path=xyz_file.name)
+    question = dict(tool="chem_compute_research_orchestrate", execute=True,
+                    research_question="这两种构象放到水里,稳定顺序还一样吗?")
+    logs = {m["path"].split(".")[0]: m["path"] for m in members}
+    plan = call(**question, available_resources=dict(source_path=xyz_file.name, local_outputs=logs))
+    handoff = plan["analysis_handoff"]
+    assert not plan["side_effects_executed"] and not handoff["comparison_performed"]
+    assert "1 atm 转 1 M 不是溶剂化" in handoff["next_action"]
+    for member in members:
+        pin = handoff["independent_sources"][member["path"].split(".")[0]]
+        assert pin["expected_sha256"] == member["expected_sha256"] and pin["path"] == member["path"]
+    preview = handoff["geometry_template"]
+    assert preview.pop("parameters") == {"review_only": True}
     settings = dict(smiles="C(O)=O", charge=0, multiplicity=1, rmsd_angstrom=0.1, symmetry_aware=True,
                     review_only=True, expected_sha256=hashlib.sha256(xyz_file.read_bytes()).hexdigest())
     geometry = call(**preview, parameters=settings)
@@ -9194,6 +9210,10 @@ def test_pyscf_gas_rrho_uses_native_final_geometry_and_modes(analysis):
     first, second = result["conformers"]
     assert first["weight"] + second["weight"] == pytest.approx(1)
     assert first["relative_g_kj_mol"] == 0
+    gas = handoff["gas_template"]
+    gas["parameters"].update(params, target="1M")
+    assert call(**gas)["conformers"][1]["relative_g_kj_mol"] == pytest.approx(second["relative_g_kj_mol"])
+    assert review(environment="Water")["status"] == "blocked"
     # Native dump_thermo rounds each total to 1e-5 Eh. Compare with full precision.
     assert second["relative_g_kj_mol"] == pytest.approx(24.53408246, abs=0.027)
     assert second["segment"]["printed_input_check"] == "matched"
