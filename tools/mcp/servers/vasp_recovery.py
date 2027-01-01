@@ -657,25 +657,25 @@ def choose_restart_action(
     ):
         if not valid_contcar(workdir):
             return "blocked_for_manual_review", ["invalid_contcar_or_changed_constraints"]
-        if classification.get("outcar_completed") and classification.get("reached_required_accuracy"):
-            from chem_compute_vasp.calculation_analysis import (
-                incar_values,
-                terminal_geometry_review,
-            )
-            from chem_compute_vasp.text_output import stream_outcar_summary
+        if conflict := (classification.get("metrics") or {}).get("force_constraint_conflict"):
+            return "blocked_for_manual_review", [conflict]
+        # The campaign suffix can omit the lattice or the complete force table.
+        # Check the full local run before proposing to overwrite a constrained input.
+        from chem_compute_vasp.force_metrics import poscar_mask_text
 
-            try:
-                log = stream_outcar_summary(workdir / "OUTCAR", capture_relaxation_step=True)
-                incar = workdir / "INCAR"
-                review = terminal_geometry_review(
-                    log, log.get("final_ionic_step") or {},
-                    incar_values(incar.read_text()) if incar.is_file() else {},
-                    (workdir / "POSCAR").read_text(), (workdir / "CONTCAR").read_text(),
-                )
-            except (OSError, ValueError):
-                return "blocked_for_manual_review", ["terminal_geometry_review_unavailable"]
-            if review and review["blockers"]:
-                return "blocked_for_manual_review", review["blockers"]
+        from servers.vasp_convergence import vasp_diagnose_convergence
+
+        try:
+            terminal = classification.get("outcar_completed") and classification.get("reached_required_accuracy")
+            mask = poscar_mask_text((workdir / "POSCAR").read_text(), project_lattice=True)
+            if terminal or (not all(map(all, mask)) and (workdir / "OUTCAR").is_file()):
+                diagnosis = vasp_diagnose_convergence({"workdir": str(workdir)})
+                if diagnosis.get("structure_issues"):
+                    return "blocked_for_manual_review", diagnosis["structure_issues"]
+                if terminal and not diagnosis.get("outcar_summary"):
+                    return "blocked_for_manual_review", ["terminal_geometry_review_unavailable"]
+        except (OSError, ValueError):
+            return "blocked_for_manual_review", ["terminal_geometry_review_unavailable"]
         return "continue_from_contcar", []
     if (
         mode in {"clean_failed_start", "auto"}
@@ -940,6 +940,8 @@ def _step_review(diagnosis: JsonDict, steps: list[int] | None, workdir: Path) ->
     }
     if size:
         result["outcar_window"] = _window_source(health, size)
+    if health.get("active_force_scope"):
+        result["active_force_limitation"] = health["active_force_scope"]
     if size and not (workdir / "POSCAR").is_file():
         result["active_force_limitation"] = "original_poscar_missing"
         result["follow_up"] = {
@@ -966,6 +968,7 @@ def _compact_diagnosis(diagnosis: JsonDict) -> JsonDict:
         )},
         "outcar_summary": {key: outcar.get(key) for key in (
             "completed", "source_sha256", "source_unchanged", "run_header_count", "truncated",
+            "fixed_coordinate_conflict_atom_1based", "force_constraint_conflicts",
         )},
         "oszicar_summary": {
             "source_sha256": (oszicar.get("electronic_history") or {}).get("source_sha256"),
@@ -976,7 +979,7 @@ def _compact_diagnosis(diagnosis: JsonDict) -> JsonDict:
                 "current_segment_has_frames", "latest_frame_confirmed", "endpoint_scf_converged",
                 "remaining_steps", "complete_steps", "last_scf_converged_step",
                 "last_scf_converged_iteration", "warning_counts", "outcar_iteration_without_force_frame",
-                "substrate_motion_scope", "adsorbate_indices_1based",
+                "substrate_motion_scope", "adsorbate_indices_1based", "active_force_scope",
             )},
             "parameters": segment.get("parameters"),
             "progress": segment.get("progress"),

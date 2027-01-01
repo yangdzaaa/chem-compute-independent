@@ -571,3 +571,49 @@ def test_window_locates_gap_and_changed_optimizer_without_pooling_wall_time(tmp_
         assert health["progress"]["wall_seconds"]["observed_sum"] == 4.
         assert health["complete_steps"] == 4
         assert "restart_source_conflict" not in result["recovery_evidence"]
+
+
+def test_fixed_atom_contradiction_survives_campaign_restart_and_candidate_selection(tmp_path):
+    folder = tmp_path / "sample_relax"
+    _run(folder, [0., .2], [.5, .01])
+    log = folder / "OUTCAR"
+    good = log.read_text()
+    original = (folder / "POSCAR").read_bytes()
+
+    def stage():
+        campaign = _call("classify_vasp_campaign_dag", backend="local", include_scheduler_state=False,
+                         task_dirs=[str(folder)])
+        return campaign["tasks"][0]["stages"][0]
+
+    assert stage()["state"] == "finished"
+    left, last = good.rsplit(" 0 0 0 9 0 0", 1)
+    moved = left + " .1 0 0 9 0 0" + last
+    log.write_text(moved)
+    check = stage()
+    assert check["state"] == "blocked" and check["next_action"] == "manual_or_recovery_review"
+    assert check["metrics"]["fixed_coordinate_conflict_atom_1based"] == 1
+    assert check["metrics"]["max_force_ev_per_ang"] == 9
+    assert check["metrics"]["active_max_force_ev_per_ang"] is None
+    assert check["metrics"]["poscar_projected_max_force_ev_per_ang"] == .01
+
+    # A valid trial CONTCAR may coexist with an interrupted, incompatible force frame.
+    incomplete = moved.partition("reached required accuracy")[0]
+    log.write_text(incomplete)
+    args = dict(workdir=str(folder))
+    current = _call(**args, compact=True, candidate_iteration="last_scf_converged")
+    assert not current["restart_eligible"]
+    assert current["step_review"]["active_force_limitation"] == "conditional_on_conflicting_poscar_mask"
+    candidate = current["geometry_candidate"]
+    assert candidate["status"] == "unavailable" and candidate["active_max_force_ev_per_ang"] is None
+    assert candidate["poscar_projected_max_force_ev_per_ang"] == .01
+    earlier = _call(**args, compact=True, candidate_iteration=1)["geometry_candidate"]
+    assert earlier["status"] == "candidate" and earlier["scf_converged"]
+    assert earlier["preview"]["arguments"]["recovery_frame"]["parent_convergence"] == "unknown"
+    for mode, padding in (("auto", ""), ("continue", "extra log line\n" * 20000)):
+        log.write_text(incomplete + padding)
+        preview = _call("prepare_vasp_restart", **args, dry_run=True, mode=mode)
+        assert "fixed_coordinate_moved_in_force_frame" in preview["blockers"]
+        assert preview["planned_file_ops"] == []
+    log.write_text(good.partition("reached required accuracy")[0])
+    assert _call("prepare_vasp_restart", **args, dry_run=True)["restart_action"] == "continue_from_contcar"
+    assert (folder / "POSCAR").read_bytes() == original

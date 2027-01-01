@@ -714,7 +714,9 @@ def classify_vasp_task_dir(workdir: Path, finish_policy: JsonDict) -> JsonDict:
     metrics = {
         "energy_toten_ev": parse_toten_energy(outcar_tail),
         **_campaign_oszicar_metrics(files["OSZICAR"]),
-        **read_campaign_force_metrics(workdir, outcar_tail, family_inputs["incar_text"]),
+        **read_campaign_force_metrics(
+            workdir, outcar_tail, family_inputs["incar_text"], review=_review_local_constraints,
+        ),
     }
     state = classify_vasp_task_state(files, outcar_summary, stderr, metrics, family, finish_policy)
     return {
@@ -749,7 +751,7 @@ def classify_vasp_task_state(
     _ = finish_policy
     if stderr.get("markers") or outcar_summary.get("error_markers"):
         return "blocked"
-    if campaign_ionic_stop_conflict(outcar_summary, metrics, task_family):
+    if metrics.get("force_constraint_conflict") or campaign_ionic_stop_conflict(outcar_summary, metrics, task_family):
         return "blocked"
     if completed_vasp_task_is_finished(outcar_summary, metrics, task_family):
         return "finished"
@@ -826,13 +828,53 @@ def read_campaign_input_text(path: Path) -> str | None:
     return raw.decode("utf-8", errors="replace")
 
 
-def read_campaign_force_metrics(workdir: Path, tail: str, incar: str) -> JsonDict:
+def _review_local_constraints(tail: str, poscar: str, incar: str, metrics: JsonDict) -> None:
+    """Check only the bounded local snapshot. Never compare a trial CONTCAR with an unfinished step."""
+    from chem_compute_vasp.calculation_analysis import incar_values, variable_cell
+    from chem_compute_vasp.force_metrics import ForceMetrics
+    from chem_compute_vasp.text_output import RelaxationStep, _fixed_coordinate_conflict
+
+    if not metrics.get("latest_force_block_complete"):
+        return
+    try:
+        forces = ForceMetrics.from_poscar(poscar)
+    except (ValueError, IndexError, OverflowError):
+        return
+    if not forces.mask or all(map(all, forces.mask)):
+        return
+    forces.track_positions = True
+    frame = RelaxationStep()
+    start = 0
+    for header in re.finditer(r"(?im)^[ \t]*vasp\.\d", tail):
+        start = header.start()
+    for line in tail[start:].splitlines():
+        forces.consume_line(line)
+        frame.consume_line(line, forces)
+    step = frame.result(forces)
+    settings = {**incar_values(incar), **forces.segment_parameters}
+    if (settings.get("IBRION") not in {"1", "2", "3"} or not step.get("force_table_is_final")
+            or forces.mask_warning or (variable_cell(settings) and not step["cell_from_force_iteration"])):
+        return
+    atom = _fixed_coordinate_conflict(step, poscar, forces.mask)
+    if atom:
+        metrics.update(force_constraint_conflict="fixed_coordinate_moved_in_force_frame",
+                       fixed_coordinate_conflict_atom_1based=atom, force_ionic_iteration=step["ionic_iteration"])
+        for field in ("active_max_force_ev_per_ang", "active_max_force_atom_1based", "recent_force_cycles"):
+            if field in metrics:
+                metrics["poscar_projected_" + field.removeprefix("active_")] = metrics.pop(field)
+        metrics.update(active_max_force_ev_per_ang=None, active_max_force_atom_1based=None)
+
+
+def read_campaign_force_metrics(workdir: Path, tail: str, incar: str, *, review=None) -> JsonDict:
     try:
         poscar = read_campaign_input_text(workdir / "POSCAR") if "TOTAL-FORCE" in tail.upper() else None
     except ValueError:
         # Keep independently observed values, without inferring free axes.
         poscar = None
-    return campaign_force_summary(tail, poscar or "", incar)
+    metrics = campaign_force_summary(tail, poscar or "", incar)
+    if review and poscar:
+        review(tail, poscar, incar, metrics)
+    return metrics
 
 
 def read_campaign_family_inputs(workdir: Path) -> JsonDict:
