@@ -909,9 +909,16 @@ def _task_review(record: JsonDict, bound: JsonDict | None, *, replay: bool = Fal
         }
     if collection := matching_vasp_collection(record):
         details = review.setdefault("collection", {})
-        for field in ("transfer_summary", "missing", "unverified"):
+        for field in ("transfer_summary", "missing", "unverified", "empty"):
             if field in collection:
                 details[field] = collection[field]
+    if context.get("engine") == "vasp" and record.get("output_origin") == "collected":
+        # Combined analysis and older receipts may carry only output identity.
+        identity = safe_file_identity(record.get("output_identity"))
+        if empty := sorted(name for name, item in identity.items() if item["bytes"] == 0):
+            review.setdefault("collection", {})["empty"] = empty
+    if (review.get("collection") or {}).get("empty"):
+        flags.append("empty_output")
     evidence = (record.get("operation_results") or {}).get("assess") or {}
     if (_assessment_matches_record(record, record.get("species_change"))
             or (record.get("action") == "assess" and evidence.get("original_species_status") == "changed")):

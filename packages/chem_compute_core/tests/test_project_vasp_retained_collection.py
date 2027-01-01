@@ -974,6 +974,55 @@ def test_collect_resumes_xml_with_actual_transfer_receipts(
     assert parsed == ["vasp_diagnose_convergence", "vasp_parse_vasprun"] and len(sent) == 5
 
 
+@pytest.mark.parametrize("has_outcar", [False, True])
+def test_empty_energy_files_are_verified_not_missing_or_retryable(retained_case, monkeypatch, has_outcar):
+    case = retained_case
+    module = load_mcp_module("mcp_project_results")
+    names = ["OUTCAR", "vasprun.xml"]
+    source = Path(__file__).resolve().parents[2] / "chem_compute_vasp/tests/fixtures/outcar_minimal_converged.txt"
+    data = {"OUTCAR": source.read_bytes() if has_outcar else b"", "vasprun.xml": b""}
+    empty = [name for name in names if not data[name]]
+    args = dict(case.arguments, artifact_names=names)
+    case.tasks.save_task_event(args, action="status", result=dict(
+        status="completed", job_ids=["123"], scheduler_terminal_confirmed=True,
+    ))
+    sent = []
+
+    def download(request):
+        path = Path(request["local_path"])
+        path.write_bytes(data[path.name])
+        sent.append(path.name)
+        return dict(status="completed", bytes_received=len(data[path.name]), local_path=str(path),
+                    resolved_remote_path=request["remote_path"])
+
+    def checksum(request):
+        return dict(status="completed", stdout=hashlib.sha256(data[Path(request["path"]).name]).hexdigest())
+
+    monkeypatch.setattr(module, "remote_transfer_get", download)
+    monkeypatch.setattr(module, "remote_checksum", checksum)
+    monkeypatch.setattr(module, "lifecycle_delegate_tool", case.real_delegate)
+    tools = case.server.build_tools("compute")
+
+    def invoke(action, values):
+        result = case.server.invoke_mcp_tool("compute", "chem_compute_project_" + action, tools, values)
+        assert result["call_status"] == "ok", result.get("error")
+        return result["payload"]
+
+    receipt = invoke("collect", args)["vasp_collection"]
+    assert receipt["empty"] == empty and not receipt["missing"] and not receipt["unverified"]
+    assert all(t["verified"] for t in receipt["transfers"])
+    assert [t["name"] for t in receipt["transfers"] if t.get("empty")
+            and t["next_action"] == "check_remote_output"] == empty
+    analysis = invoke("analyze", dict(project_root=str(case.project), task_id=args["task_id"], execute=True))
+    assert analysis["status"] == "ok"
+    assert (analysis["analysis_result"].get("energy_ev") is not None) is has_outcar
+    assert ("vasp_energy_missing" in analysis["scientific_warnings"]) is not has_outcar
+    row, = invoke("tasks", dict(project_root=str(case.project), view="results",
+                               review_filter={"findings": ["empty_output"]}, fields=["review.collection"]))["tasks"]
+    assert row["review"]["collection"]["empty"] == empty
+    assert row["next_action"] not in {"collect", "submit"} and sent == names
+
+
 def test_historical_job_separates_unread_from_missing_outputs(retained_case, tmp_path, monkeypatch):
     import shlex
 
@@ -1112,6 +1161,7 @@ def test_historical_job_separates_unread_from_missing_outputs(retained_case, tmp
     recovered = invoke(**pending["next_call"])
     assert recovered["status"] == "collected", recovered.get("blockers")
     assert recovered["vasp_collection"]["transfer_summary"]["reused_files"] == 1
+    assert not recovered["vasp_collection"].get("empty")
     next_call = lookup()["next_call"]
     assert next_call["tool"] == "chem_compute_project_analyze"
     analysis = invoke(**next_call)

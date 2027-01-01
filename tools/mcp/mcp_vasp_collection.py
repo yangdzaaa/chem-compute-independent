@@ -249,6 +249,11 @@ def _project_facade_collect_vasp_outputs(
         unseen = expected.difference(collected_names)
         missing = unseen.intersection(result.get("confirmed_missing") or [])
         collection.update(missing=sorted(missing), unverified=sorted(unseen - missing))
+        # A reused non-empty file also receives zero bytes. Only verified
+        # readback size distinguishes an empty source from a transfer issue.
+        empty = sorted(item["name"] for item in collected if item["size"] == 0)
+        if empty:
+            collection["empty"] = empty
     if create_observation and result.get("collection_strategy") == "per_file_remote_transfer":
         # The combined collect+parse path drops delegated command details.
         # Keep transfer progress separately from the verified artifact set.
@@ -270,7 +275,9 @@ def _project_facade_collect_vasp_outputs(
                        "source_sha256": item["remote_sha256"]}
             else:
                 row = {"status": "deferred" if name in result["deferred"] else "blocked", "bytes_received": 0}
-            if name in missing:
+            if name in empty:
+                row.update(empty=True, next_action="check_remote_output")
+            elif name in missing:
                 row.update(status="missing", next_action="check_remote_output")
             elif f"remote_artifact_resolution_timeout:{name}" in blockers:
                 row.update(status="timeout", retryable=True, next_action="retry_collection")
