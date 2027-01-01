@@ -342,3 +342,61 @@ def test_lammps_3d_cell_recovery(tmp_path, monkeypatch):
     restart = _project(tmp_path / "restart", restart=True, shear=True)
     with pytest.raises(ValueError, match="periodic 3D"):
         _read(restart | dict(column="Volume"))
+
+
+def test_reader_rejects_log_replaced_and_restored_around_native_parse(tmp_path, monkeypatch):
+    import os
+
+    import pymatgen.io.lammps.outputs as outputs
+
+    from chem_compute_md import thermo_log
+
+    source = _project(tmp_path / "project")
+    path = tmp_path / "project" / "log.lammps"
+    original = path.read_bytes()
+    altered = original.replace(str(_pressure(100)).encode(), b"999")
+    assert altered != original
+    native = outputs.parse_lammps_log
+
+    checked = []
+    newer = path.stat().st_mtime + 15
+
+    def stale_parser(filename):
+        snapshot = Path(filename)
+        checked.append(snapshot)
+        assert snapshot != path and snapshot.read_bytes() == original
+        if os.name == "posix":
+            assert not snapshot.stat().st_mode & 0o077
+            assert not snapshot.parent.stat().st_mode & 0o077
+        path.write_bytes(altered)
+        try:
+            return native(filename)
+        finally:
+            path.write_bytes(original)
+            os.utime(path, (newer, newer))
+
+    monkeypatch.setattr(outputs, "parse_lammps_log", stale_parser)
+    with pytest.raises(ValueError, match="log changed"):
+        _read(source, destination=tmp_path / "stale")
+    assert path.read_bytes() == original
+    assert not (tmp_path / "stale").exists()
+    assert not checked[-1].parent.exists()
+
+    # On a filesystem with insufficient change detection a restored source
+    # must still yield the original checked values, never the replacement.
+    monkeypatch.setattr(thermo_log, "_same_log", lambda *_: True)
+    measured = _read(source)
+    assert measured["mean"] == pytest.approx(_pressure(np.arange(20, 201, 10)).mean() * 1.01325)
+    assert not checked[-1].parent.exists()
+
+    def broken(filename):
+        checked.append(Path(filename))
+        raise ValueError("parser interrupted")
+
+    monkeypatch.setattr(outputs, "parse_lammps_log", broken)
+    with pytest.raises(ValueError, match="parser interrupted"):
+        _read(source)
+    assert not checked[-1].parent.exists()
+    path.write_bytes(original.split(b"Loop time of", 1)[0])
+    with pytest.raises(ValueError, match="log changed"):
+        _read(source)

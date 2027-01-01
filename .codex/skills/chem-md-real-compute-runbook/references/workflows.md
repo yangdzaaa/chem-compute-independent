@@ -1157,7 +1157,7 @@ OpenMM 本地双种子调用共用解析后的输入，每个种子独立构造�
 
 #### 从 LAMMPS 项目回收生产时序
 
-已准备并回收日志的线性 LAMMPS 项目，可把分析结果里的 `thermo_inputs` 整体传给 `md_analysis_energy_table`。只读各运行目录的 `log.lammps`，核对文件摘要与准备时记录的时间步、单位、阶段范围；不重读 dump 或重启二进制。旧版没有分阶段归一方式记录的准备计划不会生成交接参数。没有交接记录时仍可用 `lammps_final_step`、`lammps_units` 单独检查日志分段均值；不能由 dump 输出间隔反推积分步长。另核对 stdout 和 stderr 中有无引擎错误。
+已准备并回收日志的线性 LAMMPS 项目，可把分析结果里的 `thermo_inputs` 整体传给 `md_analysis_energy_table`。不修改运行目录。逐份核对 `log.lammps`，解析器读取同次校验生成的私有临时快照（最多 32 MiB，解析后清理），不依赖文件时间戳判定内容。核对文件摘要与准备时记录的时间步、单位、阶段范围；不重读 dump 或重启二进制。旧版没有分阶段归一方式记录的准备计划不会生成交接参数。没有交接记录时仍可用 `lammps_final_step`、`lammps_units` 单独检查日志分段均值；不能由 dump 输出间隔反推积分步长。另核对 stdout 和 stderr 中有无引擎错误。
 
 - 只拼接声明 dump 后的各个 run，排除此前的最小化、预热。若后续项目明确从 restart 续算，把各自的 `thermo_inputs` 按顺序放进首份请求的 `lammps_restarts`（最多再接 15 份，所有日志共不超过 32 MiB）。各段选同一列 `column`，例如 `Press`、`Temp` 或 `TotEng`。要求同一单位制、固定积分步长、阶段端点吻合且相邻边界实测值一致，公共端点只计一次。无法核对时分开分析；边界一致不证明重启链真实连续，也不构成独立副本。
 - 三维全周期 `read_data` 项目，可在 `thermo_style custom step time temp vol density` 记录整盒体积和密度。使用含 `periodic_3d=true` 的交接参数，取 `column=Volume`（Å³ 转 nm³）或 `Density`（g/cm³ 转 kg/m³）。仅用实际日志中的测量值，不从平均体积倒算。二进制 restart 可恢复不同维度，裸日志、未核定维度或非周期边界不提供此换算。

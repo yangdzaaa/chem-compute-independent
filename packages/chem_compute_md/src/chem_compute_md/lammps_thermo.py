@@ -29,15 +29,15 @@ def _sha(path: Path) -> str:
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
-def thermo_inputs(workdir: Path, plan: JsonDict, column: str) -> JsonDict | None:
-    """Bind the collected log to the checked production steps; omit legacy plans."""
+def production_contract(plan: JsonDict, column: str) -> JsonDict | None:
+    """Describe the prepared dynamics stages before reading any measured data."""
     if not plan.get("dynamics_stages") or column == "Time":
         return None
     native = plan["native"]
     stages = [r for r in plan["dynamics_stages"] if r["start_step"] >= native["first_step"]]
     if not stages or any("thermo_per_atom" not in r for r in stages):
         return None
-    contract = dict(
+    return dict(
         units=native["engine"].removeprefix("lammps_"),
         dt=float(native["dt"]),
         stage_steps=[native["first_step"], *(r["end_step"] for r in stages)],
@@ -50,8 +50,15 @@ def thermo_inputs(workdir: Path, plan: JsonDict, column: str) -> JsonDict | None
             fix["style"] not in ("npt", "nph") for stage in stages for fix in stage["integrators"]
         ),
         deck_sha256=plan["deck_sha256"],
-        log_sha256=_sha(workdir / "log.lammps"),
     )
+
+
+def thermo_inputs(workdir: Path, plan: JsonDict, column: str) -> JsonDict | None:
+    """Bind the collected log to the checked production steps; omit legacy plans."""
+    contract = production_contract(plan, column)
+    if contract is None:
+        return None
+    contract["log_sha256"] = _sha(workdir / "log.lammps")
     return dict(
         path=str(workdir),
         column=column,
@@ -84,7 +91,7 @@ def _observations(
         contract = dict(receipt)
         manifest = contract.pop("manifest_sha256")
         contract["dt"] = float(contract["dt"])
-        if _digest(contract) != manifest or _sha(path) != contract["log_sha256"]:
+        if _digest(contract) != manifest:
             raise ValueError("LAMMPS project clock or log changed")
         if (
             dt != contract["dt"]
@@ -99,16 +106,24 @@ def _observations(
         ):
             raise ValueError("inconsistent LAMMPS normalization across production stages")
         tables: list[Any] = []
-        thermo_runs(
-            path,
-            column,
-            grid[-1],
-            units,
-            periodic_3d=periodic_3d,
-            tables=tables,
-            dt=dt,
-            production_blocks=count,
-        )
+        try:
+            thermo_runs(
+                path,
+                column,
+                grid[-1],
+                units,
+                periodic_3d=periodic_3d,
+                tables=tables,
+                dt=dt,
+                production_blocks=count,
+                expected_sha256=contract["log_sha256"],
+            )
+        except ValueError as exc:
+            # Keep stale-receipt diagnostics even if the substituted file
+            # is itself malformed or its last thermo block is unfinished.
+            if _sha(path) != contract["log_sha256"]:
+                raise ValueError("LAMMPS project clock or log changed") from exc
+            raise
         if _sha(path) != contract["log_sha256"] or len(tables) < count:
             raise ValueError("LAMMPS production runs missing or changed")
         receipts.append(dict(**receipt, excluded_initial_blocks=len(tables) - count))

@@ -508,18 +508,21 @@ class LammpsProjectEngine(NativeProjectEngine):
             with path.open(errors="replace") as stream:
                 if any(ENGINE_ERROR.search(line) for line in stream):
                     raise ValueError(f"engine error or lost atoms in {name}")
-        from chem_compute_md.lammps_thermo import thermo_inputs
+        from chem_compute_md.lammps_thermo import production_contract, thermo_inputs
 
-        handoff = thermo_inputs(workdir, observation, column)
+        contract = production_contract(observation, column)
+        receipt: dict[str, str] = {}
         runs = thermo_runs(
             workdir / "log.lammps",
             column,
             observation["last_step"],
             style,
-            periodic_3d=bool(handoff and handoff["lammps_production"]["periodic_3d"]),
-            production_blocks=len(handoff["lammps_production"]["per_atom"]) if handoff else None,
+            periodic_3d=bool(contract and contract["periodic_3d"]),
+            production_blocks=len(contract["per_atom"]) if contract else None,
+            receipt=receipt,
         )
-        if handoff and handoff != thermo_inputs(workdir, observation, column):
+        handoff = thermo_inputs(workdir, observation, column)
+        if handoff and handoff["lammps_production"]["log_sha256"] != receipt["sha256"]:
             raise ValueError("LAMMPS log changed during analysis")
         trajectory = workdir / observation["trajectory"]
         trace = dict(
