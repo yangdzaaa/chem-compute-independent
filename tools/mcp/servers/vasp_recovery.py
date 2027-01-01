@@ -808,12 +808,17 @@ def inspect_checkpoints(
 
 
 def _brief_frame(row: JsonDict) -> JsonDict:
-    return {key: row.get(key) for key in (
+    brief = {key: row.get(key) for key in (
         "ionic_iteration", "force_table_line", "scf_iterations", "scf_converged",
         "active_max_force_ev_per_ang", "active_max_force_atom_1based",
         "max_force_ev_per_ang", "max_force_atom_1based", "max_displacement_ang",
         "max_displacement_atom_1based", "move_cosine", "energy_change_ev", "wall_seconds", "bond_distances_ang",
     )}
+    brief.update({key: row[key] for key in (
+        "active_max_force_region", "substrate_active_max_ev_per_ang", "adsorbate_active_max_ev_per_ang",
+        "substrate_motion",
+    ) if key in row})
+    return brief
 
 
 def _iteration_ranges(rows: list[JsonDict]) -> JsonDict:
@@ -921,7 +926,8 @@ def _compact_diagnosis(diagnosis: JsonDict) -> JsonDict:
             **{key: health.get(key) for key in (
                 "current_segment_has_frames", "latest_frame_confirmed", "endpoint_scf_converged",
                 "remaining_steps", "complete_steps", "last_scf_converged_step",
-                "last_scf_converged_iteration", "warning_counts",
+                "last_scf_converged_iteration", "warning_counts", "outcar_iteration_without_force_frame",
+                "substrate_motion_scope", "adsorbate_indices_1based",
             )},
             "parameters": segment.get("parameters"),
             "progress": segment.get("progress"),
@@ -1152,6 +1158,10 @@ def vasp_recovery_advice(
     if failure_class in {"partial_progress", "unknown"} and not markers and not diagnosis.get("structure_issues"):
         if limits["force_frame_explicit_scf_failures"]:
             recommendations.insert(0, "Review failed SCF frames before interpreting force trends or changing the optimizer.")
+        elif not diagnosis.get("oszicar_summary") and (
+            failure_class == "partial_progress" or health.get("outcar_iteration_without_force_frame")
+        ):
+            recommendations.insert(0, diagnosis["suggested_next_action"])
         elif limits["pending_electronic_steps"] or limits["outcar_contiguous_force_frames"]:
             recommendations.insert(
                 0, "Check job activity and compare the next ionic footer and force table. "

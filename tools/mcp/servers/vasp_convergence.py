@@ -406,6 +406,25 @@ def _compare_xml_outputs(directory: Path, xml: JsonDict, groups: JsonDict) -> Js
             "active_max_force_ev_per_ang": active_force}
 
 
+def _outcar_progress_action(health: JsonDict) -> str:
+    """Explain an incomplete local observation without assuming the job is still running."""
+    pending = health.get("outcar_iteration_without_force_frame")
+    if pending:
+        if pending["scf_converged"] is False:
+            return "Inspect the explicit SCF failure before interpreting ionic motion or changing the optimizer."
+        if pending["scf_converged"] is True:
+            return "SCF reached EDIFF but its complete force table is missing. Check output growth or recollect OUTCAR."
+        return "Check job activity and the next SCF marker. An unfinished electronic cycle does not establish a stall."
+    reason = health["trajectory_advice"]["reason"]
+    return {
+        "fewer_than_five_contiguous_steps": "Too few steps for a five-step force trend. Check activity and collect more complete frames.",
+        "declining_recent_active_force": "Recent active force is declining. Verify the job is active and compare the next complete force window.",
+        "review_electronic_cycles_first": "Check electronic convergence in this segment before interpreting ionic motion.",
+        "check_terminal_evidence_before_acceptance": "Check the ionic stop marker and matching final geometry before accepting the run.",
+        "configured_step_limit_reached": "Check the NSW limit and the final force criterion before considering further relaxation.",
+    }.get(reason, "Check job activity, SCF and displacement alongside recent forces before changing the optimizer.")
+
+
 def vasp_diagnose_convergence(arguments: JsonDict, *, observe_outcar: Callable[[str], None] | None = None) -> JsonDict:
     from chem_compute_vasp.calculation_analysis import variable_cell
 
@@ -597,6 +616,15 @@ def vasp_diagnose_convergence(arguments: JsonDict, *, observe_outcar: Callable[[
         failure_class = "missing_outputs"
         action = "verify run directory and scheduler stdout/stderr"
     health = (outcar or {}).pop("trajectory_health", None)
+    if (
+        failure_class == "unknown" and not oszicar and health and not outcar["completed"]
+        and outcar.get("source_unchanged") and not outcar.get("truncated")
+        and (health["current_segment_has_frames"] or health["outcar_iteration_without_force_frame"])
+        and health["trajectory_advice"]["action"] != "not_applicable" and not frequency_task
+    ):
+        if health["current_segment_has_frames"]:
+            failure_class = "partial_progress"
+        action = _outcar_progress_action(health)
     if health and health["kpoints"]["status"] == "mismatch" and failure_class != "disk_full":
         failure_class = "outcar_kpoints_mismatch"
         action = "compare KPOINTS and submitted input hashes to the OUTCAR grid before accepting"

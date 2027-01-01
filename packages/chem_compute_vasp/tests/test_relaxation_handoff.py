@@ -584,3 +584,44 @@ def test_unnumbered_force_table_cannot_reuse_previous_scf_evidence(tmp_path, com
     assert segment["nelm_contact_steps"] is None
     assert segment["steps_below_negative_ediffg"]["active_max_force_ev_per_ang"] == 1
     assert segment["scf_converged_steps_below_negative_ediffg"]["active_max_force_ev_per_ang"] == 0
+
+
+def test_outcar_only_prefix_keeps_unfinished_scf_separate_from_mobile_force_window(tmp_path, compute):
+    run_files(tmp_path, [.6, .4, .3, .2, .15], stop="")
+    (tmp_path / "OSZICAR").unlink()
+    (tmp_path / "CONTCAR").unlink()
+    out = tmp_path / "OUTCAR"
+    prefix = out.read_text()
+    brief = compute(tmp_path, compact=True, adsorbate_indices_1based=[2])
+    assert brief["failure_class"] == "partial_progress"
+    assert brief["trajectory_advice"]["action"] == "continue_monitoring"
+    assert "declining" in brief["recommendations"][0]
+    observed = brief["diagnosis"]["trajectory_health"]
+    assert observed["outcar_iteration_without_force_frame"] is None
+    frame = observed["recent_force_frames"][-1]
+    assert frame["adsorbate_active_max_ev_per_ang"] == .15
+    assert frame["substrate_motion"]["fixed_max_displacement_ang"] == 0
+    assert frame["active_max_force_region"] == "adsorbate"
+
+    tail = "Iteration 6( 1)\nIteration 6( 2)\n"
+    for suffix, state in (
+        ("", None),
+        ("aborting loop because EDIFF is reached\nPOSITION TOTAL-FORCE\n----\n0 0 0 0 0 0\n", True),
+        ("aborting loop because EDIFF was not reached\n", False),
+    ):
+        out.write_text(prefix + tail + suffix)
+        pending = compute(tmp_path, compact=True, adsorbate_indices_1based=[2])
+        diagnosis = pending["diagnosis"]
+        health = diagnosis["trajectory_health"]
+        assert health["outcar_iteration_without_force_frame"] == {
+            "ionic_iteration": 6, "electronic_iteration": 2, "scf_converged": state,
+        }
+        assert health["endpoint_scf_converged"] is None and not health["latest_frame_confirmed"]
+        assert health["complete_steps"] == 5 and health["progress"] == observed["progress"]
+        assert diagnosis["iteration_limits"]["force_frame_explicit_scf_failures"] == 0
+        assert pending["trajectory_advice"]["action"] == "observe"
+        assert pending["trajectory_advice"]["advisory_only"] and not pending["restart_eligible"]
+        if state is None:
+            assert "stall" in pending["recommendations"][0]
+        if state:
+            assert "force table" in pending["recommendations"][0]

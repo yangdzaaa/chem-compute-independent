@@ -627,6 +627,14 @@ class IonicHealth:
             (r for r in reversed(contiguous_force_window(self.frames))
              if r["scf_converged"] is True), None
         )
+        # A new electronic iteration invalidates the prior endpoint, not the
+        # completed prefix. Never infer SCF failure from a missing EDIFF line.
+        pending = None
+        if self.bound is None and self.ionic and self.iterations:
+            pending = {
+                "ionic_iteration": self.ionic, "electronic_iteration": self.iterations,
+                "scf_converged": self.converged,
+            }
         self._finish()
         remaining, advice = prefix_assessment(self.segments[-1] if current else None, latest)
         grid = self.verify_grid(directory / "KPOINTS")
@@ -660,6 +668,7 @@ class IonicHealth:
             "complete_steps": forces.steps,
             "current_segment_has_frames": current,
             "latest_frame_confirmed": latest,
+            "outcar_iteration_without_force_frame": pending,
             "endpoint_scf_converged": last.get("scf_converged") if last else None,
             "endpoint_force_below_negative_ediffg": force < -threshold
             if force is not None and threshold is not None and threshold < 0
