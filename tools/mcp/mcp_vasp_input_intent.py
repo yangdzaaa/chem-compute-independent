@@ -96,6 +96,27 @@ def _read_preparation_intent(arguments, *, project_root, workdir, backend):
                     {"execution_order": []}, None,
                 )
             input_bundle_arguments[key] = nested_preflight[key]
+        if "parameter_reasons" in nested_preflight:
+            from chem_compute_vasp.incar_annotations import normalize_incar_tags
+
+            # Match the compiler's tag identity before comparing the two sources.
+            try:
+                bundle = normalize_incar_tags(input_bundle_arguments.get("parameter_reasons", {}), reasons=True)
+                preflight = normalize_incar_tags(nested_preflight["parameter_reasons"], reasons=True)
+            except ValueError as exc:
+                return None, (
+                    {"status": "blocked", "blockers": [str(exc)]}, {"execution_order": []}, None,
+                )
+            conflicts = sorted(tag for tag in bundle.keys() & preflight.keys() if bundle[tag] != preflight[tag])
+            if conflicts:
+                return None, (
+                    {"status": "blocked", "blockers": [
+                        "vasp_compiler_preflight_conflict",
+                        *(f"incar_parameter_reason_conflict:{tag}" for tag in conflicts),
+                    ], "conflicting_field": "parameter_reasons"},
+                    {"execution_order": []}, None,
+                )
+            input_bundle_arguments["parameter_reasons"] = bundle | preflight
     if input_bundle_arguments.get("selective_dynamics_policy") is not None:
         nested_preflight["selective_dynamics_policy"] = input_bundle_arguments[
             "selective_dynamics_policy"

@@ -162,7 +162,11 @@ def test_split_project_preparation_preserves_sampling_and_blocks_mismatches(tmp_
     monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "evidence"))
     dest = root / "03_计算" / "grid_01"
     bundle = dict(poscar_path=str(source / "POSCAR"), potcar_path=str(source / "POTCAR"))
-    sampling = dict(kpoints=[3, 3, 1], kpoints_strategy="gamma", incar_overrides={"KSPACING": "0.17"})
+    sampling = dict(
+        kpoints=[3, 3, 1], kpoints_strategy="gamma",
+        incar_overrides={"KSPACING": "0.17", "ENCUT": 510},
+        parameter_reasons={"encut": "沿用本体系截断能测试的选值。"},
+    )
     prepare = load_chem_mcp_server().chem_compute_project_prepare
     args = dict(
         engine="vasp", task_family="static", backend="local", task_id="grid_01",
@@ -174,9 +178,22 @@ def test_split_project_preparation_preserves_sampling_and_blocks_mismatches(tmp_
     generation = result["prepare_stages"]["local_generation"]
     assert generation["kpoints_plan"]["mesh"] == [3, 3, 1]
     assert generation["sampling_review"]["ignored_incar"] == {"KSPACING": "0.17"}
+    bad = prepare(dict(args, preflight_arguments=dict(sampling, parameter_reasons={"ENCUT": "why"})))
+    assert "ENCUT" not in generation["missing_incar_parameter_reasons"]
+    assert "incar_parameter_reason_requires_chinese:ENCUT" in bad["blockers"]
+    reasons = {"KSPACING": "保留模板间距以检查网格优先级。"}
+    for defined in (reasons, dict(reasons, ENCUT=sampling["parameter_reasons"]["encut"])):
+        both = prepare(dict(args, input_bundle_arguments=dict(bundle, parameter_reasons=defined)))
+        merged = both["prepare_stages"]["local_generation"]
+        assert {"ENCUT", "KSPACING"}.isdisjoint(merged["missing_incar_parameter_reasons"])
+    conflict = prepare(dict(args, execute=True, input_bundle_arguments=dict(
+        bundle, parameter_reasons={"ENCUT": "这是一个不同的说明。"},
+    )))
+    assert "vasp_compiler_preflight_conflict" in conflict["blockers"]
+    assert "incar_parameter_reason_conflict:ENCUT" in conflict["blockers"]
     for change in ({"kpoints": [1, 1, 1]}, {"incar_overrides": {"KSPACING": "0.19"}}):
         blocked = prepare(dict(args, input_bundle_arguments=bundle | change))
         assert "vasp_compiler_preflight_conflict" in blocked["blockers"]
     invalid = prepare(dict(args, preflight_arguments=dict(sampling, kpoints_strategy="gamma-only")))
     assert "invalid_kpoints" in invalid["blockers"]
-    assert not (dest / "KPOINTS").exists()
+    assert not (dest / "KPOINTS").exists() and not (dest / "INCAR").exists()
