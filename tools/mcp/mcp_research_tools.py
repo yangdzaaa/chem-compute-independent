@@ -642,6 +642,8 @@ def chem_compute_research_list_plans(arguments: JsonDict) -> JsonDict:
         if waiting
         else "observe_existing_jobs: 先观察已有任务和不确定提交; 没有可直接继续的 waiting 计划时读取完整目标与计划。"
     )
+    if objective_ref and result["objectives"][0].get("revised_pending_branches"):
+        next_action = result["objectives"][0]["next_action"] + (" " + next_action if waiting else "")
     return {
         "status": "ok",
         **result,

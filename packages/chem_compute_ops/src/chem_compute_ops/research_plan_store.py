@@ -186,6 +186,8 @@ class ResearchPlanStore:
             if user_goal_summary is not None:
                 _bounded_text(user_goal_summary, MAX_SUMMARY_BYTES, "research_goal_summary")
                 payload["user_goal_summary"] = user_goal_summary
+            previous_scope = payload["scope_manifest"]
+            previous_revision = payload["goal_revision"]
             if user_goal_text is not None and user_goal_text != payload["user_goal_text"]:
                 _bounded_text(user_goal_text, MAX_GOAL_BYTES, "research_goal")
                 _bounded_text(source, MAX_SUMMARY_BYTES, "research_goal_revision_source")
@@ -203,9 +205,9 @@ class ResearchPlanStore:
                     }
                 )
                 # Revised user scope needs fresh interpretation, not old completion.
-                payload["scope_manifest"]["uncovered_scope"] = [
-                    "user_goal_revision_requires_scope_review"
-                ]
+                payload["scope_manifest"] = {
+                    **previous_scope, "uncovered_scope": ["user_goal_revision_requires_scope_review"]
+                }
             if scope_manifest is not None:
                 manifest = _scope_manifest(scope_manifest)
                 branches = _initial_branches(manifest)
@@ -221,25 +223,34 @@ class ResearchPlanStore:
                     raise ResearchPlanStoreError(
                         "research_scope_branch_removal_requires_explicit_deferral"
                     )
-                if manifest != payload["scope_manifest"]:
+                # References identify a line of enquiry, not an answer that
+                # remains valid when e.g. the geometry or temperature changes.
+                prior = {item["branch_ref"]: item for item in previous_scope["branches"]}
+                archived = {}
+                for item in manifest["branches"]:
+                    ref = item["branch_ref"]
+                    old = payload["branch_states"].get(ref)
+                    if old is None:
+                        payload["branch_states"][ref] = branches[ref]
+                    elif old["research_question_ref"] != item["research_question_ref"]:
+                        raise ResearchPlanStoreError("research_question_ref_conflict")
+                    elif prior[ref] != item:
+                        archived[ref] = old
+                        payload["branch_states"][ref] = {
+                            **branches[ref], "previous_scope_index": len(payload["scope_history"])
+                        }
+                if manifest != previous_scope:
                     payload["scope_history"].append(
                         {
-                            "scope_manifest": payload["scope_manifest"],
-                            "goal_revision": payload["goal_revision"],
+                            "scope_manifest": previous_scope,
+                            "goal_revision": previous_revision,
+                            "plan_id": payload["active_plan_id"],
+                            "branch_states": archived,
                             "source": "agent_interpretation",
                             "recorded_at": datetime.now(UTC).isoformat(),
                         }
                     )
                 payload["scope_manifest"] = manifest
-                for ref, state in branches.items():
-                    if ref in payload["branch_states"]:
-                        if (
-                            state["research_question_ref"]
-                            != payload["branch_states"][ref]["research_question_ref"]
-                        ):
-                            raise ResearchPlanStoreError("research_question_ref_conflict")
-                    else:
-                        payload["branch_states"][ref] = state
             for update in branch_updates or []:
                 update_ref = update.get("branch_ref")
                 state = payload["branch_states"].get(update_ref)
@@ -529,6 +540,8 @@ class ResearchPlanStore:
                 if objective_ref is not None and payload.get("objective_ref") != objective_ref:
                     continue
                 summary = _plan_summary(payload, -negative_mtime / 1_000_000_000)
+                if objective:
+                    summary.update(plan_context(payload, objective))
             except (OSError, ResearchPlanStoreError, TypeError, ValueError) as exc:
                 reason = str(exc) if isinstance(exc, ResearchPlanStoreError) else "research_plan_unreadable"
                 skipped_reasons[reason] = skipped_reasons.get(reason, 0) + 1
@@ -818,13 +831,25 @@ def research_binding(record: Mapping[str, Any]) -> dict[str, Any]:
     return {**refs, "objective_binding": "bound" if refs.get("objective_ref") else "legacy_unbound"}
 
 
+def plan_context(plan: Mapping[str, Any], objective: Mapping[str, Any]) -> dict[str, Any]:
+    """Display the recorded context, not permission to run or a judgement on sibling branches."""
+    return {
+        "goal_revision": plan.get("goal_revision"),
+        "scope_manifest_changed": plan.get("scope_manifest") != objective["scope_manifest"],
+        "has_receipt": bool(plan.get("latest_receipt")),
+    }
+
+
 def objective_card(
     objective: Mapping[str, Any], *, project_root: Path | None = None,
 ) -> dict[str, Any]:
     """Direct reads to the opened store without rebinding historical records."""
     states = objective["branch_states"]
     answered = sum(s["status"] == "answered" for s in states.values())
+    revised = [ref for ref, state in states.items()
+               if state["status"] == "pending" and "previous_scope_index" in state]
     return {
+        **({"revised_pending_branches": revised} if revised else {}),
         "objective_ref": objective["objective_ref"],
         "user_goal_summary": objective["user_goal_summary"],
         "goal_revision": objective["goal_revision"],
@@ -841,5 +866,9 @@ def objective_card(
             "project_root": str(project_root if project_root is not None else objective.get("project_root", "")),
             "objective_ref": objective["objective_ref"],
         },
-        "next_action": "observe_existing_jobs; 读取完整目标、分支和证据缺口后继续, 先 reconcile 不确定提交。",
+        "next_action": (
+            "observe_existing_jobs; 先核对原任务。修订分支的旧结论见 scope_history, "
+            "按当前问题核对证据和计划, 需要重拟时使用 chem_compute_research_orchestrate (execute=false)。"
+            if revised else "observe_existing_jobs; 读取完整目标、分支和证据缺口后继续, 先 reconcile 不确定提交。"
+        ),
     }

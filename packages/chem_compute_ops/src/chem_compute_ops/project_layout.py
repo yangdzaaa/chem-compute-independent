@@ -569,18 +569,36 @@ def _update_overview_locked(arguments: dict[str, Any]) -> Any:
     recent_record: dict[str, Any] = max(ended, key=lambda r: r["recorded_at_ns"], default={})
     recent = recent_record.get("task_id")
     begin, end = "<!-- chem-compute:begin -->", "<!-- chem-compute:end -->"
-    from chem_compute_ops.research_plan_store import ResearchPlanStore, objective_card
+    from chem_compute_ops.research_plan_store import ResearchPlanStore, objective_card, plan_context
 
     def cell(value: Any) -> Any:
         return str(value).replace("|", "\\|").replace("\n", " ")
 
     lines = [begin, "## 科研目标", ""]
-    for objective in ResearchPlanStore(root).list_objectives():
+    store = ResearchPlanStore(root)
+    for objective in store.list_objectives():
         card = objective_card(objective)
+        plan_id = objective["active_plan_id"]
+        plan_line = "尚未保存计划"
+        if plan_id:
+            try:
+                plan = store.read(plan_id)
+            except (ValueError, OSError):
+                plan = None
+            plan_line = f"最近计划: `{plan_id}`"
+            if plan and plan.get("objective_ref") == objective["objective_ref"]:
+                context = plan_context(plan, objective)
+                plan_line += f"; 目标修订: {context['goal_revision']}"
+                plan_line += ("; 回执状态: " + cell(plan["latest_receipt"].get("status", "未知"))
+                              if context["has_receipt"] else "; 无执行回执")
+                if context["scope_manifest_changed"]:
+                    plan_line += "; 研究范围已变, 核对对应分支"
+            else:
+                plan_line += "; 无法核对计划记录"
         lines.extend([
             f"### {cell(objective['user_goal_summary'])}", "",
             f"目标引用: `{objective['objective_ref']}`; 修订: {objective['goal_revision']}; 状态: {objective['objective_status']}",
-            f"当前计划: `{objective['active_plan_id']}`", "",
+            plan_line, "",
             "| 分支 | 问题 | 深度 | 状态 | 已有回答与证据 | 剩余缺口 |",
             "|---|---|---|---|---|---|",
         ])
