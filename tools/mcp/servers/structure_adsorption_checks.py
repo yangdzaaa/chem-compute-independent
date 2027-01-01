@@ -42,6 +42,38 @@ from servers.structure_selective import (
 )
 
 
+def _substrate_permutation(initial, target, mapping, slab):
+    """Flag a second, site-preserving bijection, never substitute it for atom identity."""
+    import numpy as np
+    from ase.geometry import find_mic
+
+    # Match trajectory's absolute cell precision. Do not infer correspondence
+    # by proximity on a deformed slab or fit a symmetry/translation to it.
+    tol = 1e-8
+    if not np.allclose(initial.cell, target.cell, rtol=0, atol=tol):
+        return []
+    rows = [i for i, j in enumerate(mapping) if j in slab]
+    sites = np.asarray([mapping[i] for i in rows])
+    _, distances = find_mic(initial.positions[rows] - target.positions[sites], target.cell)
+    changed = np.flatnonzero(distances > tol)
+    if len(changed) < 2:
+        return []
+    alternatives = []
+    for k in changed:
+        i = rows[k]
+        _, d = find_mic(target.positions[sites] - initial.positions[i], target.cell)
+        matches = sites[(d <= tol) & (target.numbers[sites] == initial.numbers[i])]
+        if len(matches) != 1:
+            return []
+        alternatives.append(int(matches[0]))
+    if sorted(alternatives) != sorted(sites[changed]):
+        return []
+    return [
+        dict(reference_index=rows[k], declared_target=mapping[rows[k]], coincident_target=other)
+        for k, other in zip(changed, alternatives, strict=True)
+    ]
+
+
 def _validate_contacts(policy: JsonDict, slab: set[int]) -> None:
     count = policy.get("molecule_count", 1)
     if type(count) is not int or not 1 <= count <= len(policy["adsorbate_indices"]):
@@ -389,10 +421,32 @@ def structure_adsorption_preflight(arguments: JsonDict) -> JsonDict:
                             symbol: count for symbol, count in delta.items() if count
                         }
                 comparison = compare_reference(initial_atoms, atoms, policy, reference)
-                result["reference_comparison"] = comparison
-                detail = comparison["final"]
+                alternate = _substrate_permutation(initial_atoms, atoms, comparison["target_indices"], slab_set)
+                if alternate:
+                    # A real exchange and a mistaken map can have identical endpoints.
+                    # Preserve the declared-map observations as conditional evidence.
+                    result["reference_mapping_review"] = {
+                        "status": "ambiguous", "index_base": 0, "alternate_slab_sites": alternate,
+                        "under_declared_mapping": comparison, "reference_sha256": hashlib.sha256(reference_bytes).hexdigest(),
+                        "next_check": "Check atom IDs or intermediate frames for substrate exchange "
+                                      "versus reordered rows. No remapping was applied.",
+                    }
+                    result["review_reasons"].append("substrate_mapping_or_exchange_unresolved")
+                    comparison["retain_original_label"] = None
+                    if comparison["reference_kind"] == "full":
+                        endpoint = result["endpoint_identity"] = dict(
+                            reference_sha256=result["reference_mapping_review"]["reference_sha256"],
+                            source_poscar_sha256=structure["source_poscar_sha256"],
+                            original_species_status="not_evaluated", retain_original_label=None,
+                            events=[], geometry_blockers=["substrate_mapping_or_exchange_unresolved"],
+                            evidence_ceiling="unverified_mapping",
+                        )
+                    detail = describe(atoms, policy)
+                else:
+                    result["reference_comparison"] = comparison
+                    detail = comparison["final"]
                 _contact_evidence(detail, policy)
-                if comparison["reference_kind"] == "full":
+                if not alternate and comparison["reference_kind"] == "full":
                     _contact_evidence(comparison["initial"], policy)
                     endpoint = classify_endpoint(comparison, reference_bytes, geometry, structure)
                     result["endpoint_identity"] = endpoint
@@ -411,7 +465,7 @@ def structure_adsorption_preflight(arguments: JsonDict) -> JsonDict:
                         result["status"] = "invalid"
                     elif not result["review_reasons"]:
                         result["status"] = "ok"
-                if comparison["events"] or comparison["retain_original_label"] is False:
+                if not alternate and (comparison["events"] or comparison["retain_original_label"] is False):
                     result["review_reasons"].append("reference_identity_review")
             else:
                 detail = describe(atoms, policy)

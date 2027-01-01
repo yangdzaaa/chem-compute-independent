@@ -273,3 +273,36 @@ def test_half_cell_drift_separates_layer_motion_from_reconstruction(tmp_path):
         review = row["reference_comparison"]
         assert review["events"] == [{"changes": ["possible_reconstruction"]}]
         assert review["substrate_rmsd_A"] > 0.2
+
+
+def test_substrate_site_permutation_is_not_unique_reconstruction_evidence(tmp_path):
+    args, atoms = _args(tmp_path, "NCO")
+    args["adsorption"].update(layers=[[2], [0, 1]], stable_indices=[2])
+    clean = dict(path=_save(tmp_path, "clean", atoms[[2, 0, 1]]), clean_slab=True)
+    atoms.positions[0] += atoms.cell[0]
+    args["structure_path"] = _save(tmp_path, "wrapped", atoms)
+    with _router(tmp_path) as run:
+        def check(reference):
+            row = run(PREFLIGHT, dict(args, reference=reference))
+            assert row["status"] == "review" and "reference_comparison" not in row
+            assert "substrate_mapping_or_exchange_unresolved" in row["review_reasons"]
+            assert row["adsorption"]["contacts"] == [[3, 0], [5, 1]]
+            review = row["reference_mapping_review"]
+            assert review["status"] == "ambiguous" and review["index_base"] == 0
+            assert review["under_declared_mapping"]["retain_original_label"] is None
+            return row, review
+
+        _, mismatch = check(dict(clean, target_indices=[0, 1, 2]))
+        assert [s["coincident_target"] for s in mismatch["alternate_slab_sites"]] == [2, 0, 1]
+        assert mismatch["under_declared_mapping"]["events"] == [{"changes": ["possible_reconstruction"]}]
+        proper = run(PREFLIGHT, dict(args, reference=dict(clean, target_indices=[2, 0, 1])))
+        assert proper["reference_comparison"]["layer_rmsd_A"] == pytest.approx([0, 0], abs=1e-10)
+        # The same observations could come from actual exchange. Never silently undo it.
+        atoms.positions[[0, 1]] = atoms.positions[[1, 0]]
+        args["structure_path"] = _save(tmp_path, "exchanged", atoms)
+        args["adsorption"]["required_contacts"] = [[3, 1], [5, 0]]
+        row = run(PREFLIGHT, args)
+        assert row["endpoint_identity"]["retain_original_label"] is None
+        conditional = row["reference_mapping_review"]["under_declared_mapping"]
+        assert conditional["layer_rmsd_A"] == pytest.approx([0, 2.4], abs=1e-10)
+        assert "site_migration" in conditional["events"][0]["changes"]
