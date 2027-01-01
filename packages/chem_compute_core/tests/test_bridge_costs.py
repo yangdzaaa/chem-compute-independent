@@ -1262,6 +1262,28 @@ def test_stratified_pair_estimate_and_rotation_holdout_stdio(tmp_path):
         process.communicate(timeout=10)
 
 
+def test_first_dispatch_skips_only_confirmed_non_submissions():
+    from test_bridge_replay import matrix
+
+    blocked = dict(system_id="a", attempt=1, state="BLOCKED", submitted=False)
+    sent = dict(system_id="a", attempt=2, state="RUNNING", submitted=True, scheduler_accepted=True)
+    tasks = [
+        sent, blocked, dict(sent), dict(blocked, system_id="prepared-only"),
+        dict(sent, system_id="lost", attempt=1, scheduler_accepted=None),
+        dict(sent, system_id="lost"),
+        dict(blocked, system_id="unknown", submitted=None),
+        dict(sent, system_id="unknown"),
+        dict(sent, system_id="gap", attempt=3), dict(blocked, system_id="gap"),
+    ]
+    report = matrix(tasks=tasks, efficiency={"closed": True})["efficiency"]
+    received = report["first_scheduler_acceptance"]
+    assert (received["n"], received["yes"], received["pending"]) == (4, 1, 3)
+    assert received["final_rate"] is None
+    assert report["first_submission_evidence_missing"] == 2
+    assert report["first_scientific_acceptance"]["pending"] == 4
+    assert report["unique_valid"] == 0
+
+
 def test_first_attempt_missing_and_unique_results_are_distinct_from_system_coverage():
     from test_bridge_replay import matrix
 

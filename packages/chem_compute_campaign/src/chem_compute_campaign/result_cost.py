@@ -1157,11 +1157,21 @@ def summarize(rows, closed, attempts, gaps, costs, queue_bounds):
     scientific = [r for r in rows if not r.get("cost_only")]
     candidates = {key: group for key, group in attempts.items() if not group[0].get("cost_only")}
     scientific_gaps = gaps & candidates.keys()
-    first = [r for r in scientific if r["attempt"] == 1 and r.get("submitted") is True]
-    first_systems = {row["system_id"] for row in first}
-    missing_first = {
-        row["system_id"] for row in scientific if row.get("submitted") is True
-    } - first_systems
+    # Per-system attempts are sorted and deduplicated. Only an uninterrupted
+    # prefix of explicit non-submissions can precede a known first dispatch.
+    first = []
+    missing_first = set()
+    for system, group in candidates.items():
+        known_prefix = True
+        for number, row in enumerate(group, 1):
+            if row.get("submitted") is True:
+                if known_prefix and row["attempt"] == number:
+                    first.append(row)
+                else:
+                    missing_first.add(system)
+                break
+            if row.get("submitted") is not False:
+                known_prefix = False
     outcomes = _outcomes(
         [r["_scientific_decision"] for r in first] + [None] * len(missing_first), closed
     )
