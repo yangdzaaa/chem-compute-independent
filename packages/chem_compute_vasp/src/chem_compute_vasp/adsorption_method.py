@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import math
+from collections import Counter, defaultdict
+from hashlib import sha256
 from itertools import combinations
 from typing import Any
 
@@ -140,3 +142,66 @@ def adsorption_method_review(runs: JsonDict) -> JsonDict:
         "scope": "explicit XML XC and shared species DFT+U only; not proof of matching methods",
         "runs": details, "conflicts": conflicts, "blockers": list(dict.fromkeys(blockers)),
     }
+
+
+def constraint_summary(text: str, mask: tuple, structure: JsonDict) -> JsonDict:
+    """Use the same POSCAR bytes as the active-force check. Keep reordered sites together."""
+    lines = text.splitlines()
+    start = 9 if lines[7].strip().lower().startswith("s") else 8
+    direct = lines[start - 1].strip().lower().startswith("d")
+    rows = defaultdict(list)
+    offset = 0
+    for symbol, count in zip(structure["species"], structure["counts"], strict=True):
+        for i in range(offset, offset + count):
+            flags = "".join("T" if free else "F" for free in mask[i])
+            site = tuple(map(float, lines[start + i].split()[:3])) if direct else ()
+            rows[symbol].append((site, flags))
+        offset += count
+    summary = {}
+    for symbol, atoms in rows.items():
+        entry = summary[symbol] = dict(counts=dict(Counter(flags for _, flags in atoms)))
+        sites = sorted(site for site, _ in atoms)
+        if direct and len(set(sites)) == len(sites):
+            entry["direct_sites_sha256"] = sha256(repr(sites).encode()).hexdigest()
+            entry["masked_sites_sha256"] = sha256(repr(sorted(atoms)).encode()).hexdigest()
+    return summary
+
+
+def surface_review(runs: JsonDict) -> JsonDict:
+    """Test the shared slab basis only; the isolated reference has its own boundary conditions."""
+    data = {role: run.parsed_result.data for role, run in runs.items()}
+    slabs = ("clean_slab", "slab_adsorbate")
+    cells = {role: data[role]["contcar_summary"].get("lattice_angstrom") for role in slabs}
+    mismatch = all(cells.values()) and any(
+        abs(x - y) > 2e-5
+        for a, b in zip(*cells.values(), strict=True)
+        for x, y in zip(a, b, strict=True)
+    )
+    masks = {role: d["force_summary"].get("poscar_constraints", {}) for role, d in data.items()}
+    clean, covered = (masks[role] for role in slabs)
+    shared = set(data["isolated_adsorbate"]["contcar_summary"]["species"]) & clean.keys()
+    checks = {}
+    for symbol in sorted((clean.keys() & covered.keys()) - shared):
+        a, b = clean[symbol], covered[symbol]
+        if a["counts"] != b["counts"]:
+            checks[symbol] = "different_direct_mask_counts"
+        elif a.get("direct_sites_sha256") and a["direct_sites_sha256"] == b.get("direct_sites_sha256"):
+            checks[symbol] = ("same_masks_at_same_direct_sites"
+                              if a["masked_sites_sha256"] == b["masked_sites_sha256"]
+                              else "different_masks_at_same_direct_sites")
+        else:
+            checks[symbol] = "same_counts_only"
+    static = [role for role in slabs if data[role]["outcar_summary"].get("static_observation", {}).get("mode_verified")]
+    blockers = ["covered_clean_cell_mismatch"] if mismatch else []
+    if not static and any(result.startswith("different_") for result in checks.values()):
+        blockers.append("covered_clean_constraint_mismatch")
+    return dict(
+        slab_cells_angstrom=cells, static_slabs=static, substrate_mask_check=checks,
+        unresolved_shared_species=sorted(shared), poscar_direct_mask_counts={
+            role: {symbol: m["counts"] for symbol, m in block.items()} for role, block in masks.items()
+        },
+        blockers=blockers,
+        scope="Compare slab CONTCAR cells and substrate-only POSCAR Direct freedoms. "
+              "Counts do not prove atom identity. Static forces do not establish relaxation. "
+              "The isolated reference need not share the slab cell or fixed layers.",
+    )

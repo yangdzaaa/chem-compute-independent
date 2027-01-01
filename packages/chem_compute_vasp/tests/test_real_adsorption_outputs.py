@@ -330,3 +330,41 @@ def test_real_output_analysis_blocks_unconverged_run(tmp_path: Path) -> None:
     assert result.qualification_gate.status.value == "blocked"
     assert "clean_slab:outcar_required_accuracy_missing" in result.qualification_gate.blockers
     assert "clean_slab:ionic_convergence_not_proven" in result.qualification_gate.blockers
+
+
+def test_site_masks_follow_reordered_substrate_not_just_frozen_counts(tmp_path):
+    request = _analysis_request(tmp_path)
+    # Two distinct Pt sites, one C reference. Match the same sites in reverse order.
+    packages = {}
+    for role, atoms, species in (
+        ("clean_slab", (0, 1), "Pt\n2"),
+        ("isolated_adsorbate", (2,), "C\n1"),
+        ("slab_adsorbate", (0, 1, 2), "Pt C\n2 1"),
+    ):
+        path = _write_run(tmp_path, role + "-sites", -5, atoms=atoms)
+        for name in ("POSCAR", "CONTCAR"):
+            file = path / name
+            lines = file.read_text().splitlines()
+            lines[5:7] = species.splitlines()
+            if role == "slab_adsorbate":
+                lines[9], lines[10] = lines[10], lines[9]
+            if role == "isolated_adsorbate":
+                lines[9] = lines[9].replace("F F F", "T T T")
+            file.write_text("\n".join(lines) + "\n")
+        packages[role] = _parse_directory(path, role, atom_count=len(atoms))
+
+    def review():
+        return analyze_vasp_real_adsorption_outputs(request.model_copy(update=packages)).report
+
+    assert review()["qualification_status"] == "pass"
+    path = Path(packages["slab_adsorbate"].output_directory)
+    for name in ("POSCAR", "CONTCAR"):
+        file = path / name
+        lines = file.read_text().splitlines()
+        lines[9] = lines[9].replace("T T T", "T T F")
+        lines[10] = lines[10].replace("T T F", "T T T")
+        file.write_text("\n".join(lines) + "\n")
+    packages["slab_adsorbate"] = _parse_directory(path, "slab_adsorbate")
+    result = review()
+    assert result["surface_review"]["substrate_mask_check"] == {"Pt": "different_masks_at_same_direct_sites"}
+    assert result["blockers"] == ["covered_clean_constraint_mismatch"]

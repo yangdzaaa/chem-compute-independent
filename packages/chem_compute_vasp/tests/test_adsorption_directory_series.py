@@ -401,3 +401,41 @@ def test_detached_svg_names_reference_pair_without_printing_paths(tmp_path, monk
         assert 0 <= title.x0 < title.x1 <= figure.bbox.x1
         assert axis.bbox.y1 <= title.y0 < title.y1 <= figure.bbox.y1
     assert keys[0] == keys[1] and keys[1] != keys[2]
+
+
+def test_single_and_series_use_the_same_slab_basis_not_the_gas_box(tmp_path):
+    args = _series(tmp_path)
+    single = args["slab_adsorbate"][0]
+    args["slab_adsorbate"] = [single]
+
+    def compare():
+        item = {k: v for k, v in single.items() if k not in ("isolated_reference_units", "adsorbed_faces")}
+        report = _call(dict(args, slab_adsorbate=item))["report"]
+        [row] = _call(args)["rows"]
+        assert row["surface_review"] == report["surface_review"]
+        assert row["blockers"] == report["blockers"]
+        assert row.get("adsorption_energy_ev") == report["adsorption_energy_ev"]
+        return report
+
+    baseline = compare()
+    assert baseline["qualification_status"] == "pass"
+    review = baseline["surface_review"]
+    assert review["substrate_mask_check"] == {"Pt": "same_masks_at_same_direct_sites"}
+    assert review["poscar_direct_mask_counts"]["isolated_adsorbate"] == {"C": {"TTT": 1}}
+    for old, new, blocker in (
+        ("3 0 0", "4 0 0", "covered_clean_cell_mismatch"),
+        ("T T F", "F T T", "covered_clean_constraint_mismatch"),
+    ):
+        for name in ("POSCAR", "CONTCAR"):
+            path = Path(single["output_directory"]) / name
+            text = path.read_text()
+            path.write_text(text.replace(old, new))
+            single["expected_" + name.lower() + "_sha256"] = sha256(path.read_bytes()).hexdigest()
+        report = compare()
+        assert blocker in report["blockers"]
+        assert report["energy_terms_ev"] == baseline["energy_terms_ev"]
+        assert report["adsorption_energy_ev"] is None
+        for name in ("POSCAR", "CONTCAR"):
+            path = Path(single["output_directory"]) / name
+            path.write_text(path.read_text().replace(new, old))
+            single["expected_" + name.lower() + "_sha256"] = sha256(path.read_bytes()).hexdigest()

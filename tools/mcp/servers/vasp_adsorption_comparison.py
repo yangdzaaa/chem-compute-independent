@@ -172,6 +172,7 @@ def comparison(arguments: JsonDict, common: JsonDict) -> JsonDict:
                     "structure_package_ref",
                     "compositions",
                     "method_review",
+                    "surface_review",
                     "force_values_ev_per_ang",
                     "force_threshold_ev_per_ang",
                     "qualification_status",
@@ -186,9 +187,6 @@ def comparison(arguments: JsonDict, common: JsonDict) -> JsonDict:
             issues.append("shared_surface_basis_unavailable")
         if type(faces) is not int or faces not in (1, 2):
             issues.append("adsorbed_faces_required")
-        cell = covered.parsed_result.data["contcar_summary"].get("lattice_angstrom")
-        if cell and lattice and not np.allclose(cell, lattice, atol=2e-5, rtol=0):
-            issues.append("covered_clean_cell_mismatch")
         row["blockers"] = list(issues)
         if counts[covered.task_id] != 1 and "ambiguous_task_id" not in issues:
             row["blockers"].append("ambiguous_task_id")

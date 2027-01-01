@@ -446,7 +446,14 @@ def parse_vasp_real_output_directory(
     contcar = _parse_contcar_text(payloads.get("CONTCAR", b"").decode("utf-8", errors="replace"))
     outcar_blockers = _parser_blockers(outcar=outcar, vasprun=vasprun, contcar=contcar)
     blockers.extend(outcar_blockers)
-    blockers.extend(_structure_identity_blockers(poscar_text, contcar))
+    structure_issues = _structure_identity_blockers(poscar_text, contcar)
+    blockers.extend(structure_issues)
+    constraint_info = {}
+    if (adsorption and not structure_issues and contcar["valid"]
+            and len(constraints.mask or ()) == contcar["atom_count"]):
+        from chem_compute_vasp.adsorption_method import constraint_summary
+
+        constraint_info = constraint_summary(poscar_text, constraints.mask, contcar)
     structure_hashes = {
         "poscar_sha256": _artifact_sha256(artifacts_by_filename, "POSCAR"),
         "contcar_sha256": _artifact_sha256(artifacts_by_filename, "CONTCAR"),
@@ -539,6 +546,7 @@ def parse_vasp_real_output_directory(
                 "outcar_max_force_ev_per_ang": outcar["max_force_ev_per_ang"],
                 "vasprun_max_force_ev_per_ang": vasprun["max_force_ev_per_ang"],
                 "outcar_active_max_force_ev_per_ang": _active_outcar_force(forces, constraints),
+                **({"poscar_constraints": constraint_info} if constraint_info else {}),
                 "selected_max_force_ev_per_ang": outcar["max_force_ev_per_ang"]
                 if outcar["max_force_ev_per_ang"] is not None
                 else vasprun["max_force_ev_per_ang"],

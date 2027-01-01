@@ -280,12 +280,14 @@ def analyze_vasp_real_adsorption_outputs(
         inputs_verified = False
         blockers.append("adsorption_reference_composition_mismatch")
 
-    from chem_compute_vasp.adsorption_method import adsorption_method_review
+    from chem_compute_vasp.adsorption_method import adsorption_method_review, surface_review
 
     method_review = adsorption_method_review(runs)
-    if method_review["blockers"]:
-        inputs_verified = False
-        blockers.extend(method_review["blockers"])
+    surface = surface_review(runs)
+    for review in (method_review, surface):
+        if review["blockers"]:
+            inputs_verified = False
+            blockers.extend(review["blockers"])
     adsorption_energy = None
     if any(energy is None for energy in energies.values()):
         blockers.append("adsorption_energy_inputs_incomplete")
@@ -331,6 +333,7 @@ def analyze_vasp_real_adsorption_outputs(
         "task_id": request.task_id,
         "energy_terms_ev": energies,
         "method_review": method_review,
+        "surface_review": surface,
         "isolated_reference_units": units,
         "energy_convention": "electronic_free_energy_TOTEN_or_e_fr_energy",
         "adsorption_energy_ev": adsorption_energy,

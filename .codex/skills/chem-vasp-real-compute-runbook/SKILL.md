@@ -804,6 +804,8 @@ Replace every role's directory, task and execution references, and both hashes f
 
 一份覆盖晶胞若对应多份同一孤立参考，在顶层显式给出 `isolated_reference_units=N`，默认 1。先核对元素计量 `covered = clean + N × isolated`。报告的 `adsorption_energy_ev` 是整胞电子能差 `Ecovered - Eclean - N × Eisolated`，`adsorption_energy_ev_per_reference_unit` 再除以 N。仅当孤立参考恰为一个分子时，后一项才是每分子值；这不是相邻覆盖度的微分吸附能。能量取电子自由能 TOTEN 或 XML 的 e_fr_energy，不含振动及标准态修正。
 
+核对 `surface_review`：裸面与覆盖面的 CONTCAR 晶胞应匹配。比较弛豫时，检查两者 POSCAR 的基底 Direct 自由方向；固定层不一致时先找同约束裸面。仅对孤立参考不含的基底元素核对掩码分布，唯一且相同的 Direct 位点集合还可核对逐位掩码。仅计数相同或基底与吸附物共有元素时需另查原子映射。气相分子使用独立盒子和约束，不照搬基底冻结层。静态单点不移动离子，不能用其选择性标记证明弛豫，也不能仅凭掩码差异否定固定几何能量。
+
 The small example uses atom counts 1, 2 and 3 to exercise composition closure. Replace them with the atom counts from your chosen reference cells.
 
 ```json mcp=vasp_real_adsorption_qualify case=three_runs
