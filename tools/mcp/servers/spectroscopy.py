@@ -70,7 +70,9 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             "spectroscopy_compare_experiment",
-            "Compare peak positions only. Supply experimental_peaks or project_root + experimental_csv "
+            "理论红外与实测光谱叠图、构象峰重叠对照。 Compare peak positions; optional overlay=true "
+            "with 1-4 computed_ir_files and absorbance CSV returns a selected-mode document for "
+            "visualization_scientific_plot save/export (separate relative scales, not populations). Supply experimental_peaks or project_root + experimental_csv "
             "(UTF-8 wavenumber_cm1,absorbance or wavenumber_cm1,transmittance; strict interior extrema). "
             "Use computed_peaks or computed_ir_files (project-relative selected-mode JSON from "
             "ir_from_dipoles.py, raw replay or {replay,xy}; not arbitrary scaled XY curves). "
@@ -78,6 +80,7 @@ def tools() -> list[ToolSpec]:
             "tolerance are zero based; proximity is not a unique assignment. Zero tolerance means exact.",
             object_schema(
                 {
+                    "overlay": {"type": "boolean", "default": False},
                     "computed_ir_files": {"type": "array", "minItems": 1, "maxItems": 16, "uniqueItems": True,
                                           "items": {"type": "string", "minLength": 1}},
                     "computed_peaks": {"type": "array", "items": {"type": "object"}},
@@ -276,7 +279,7 @@ def _ir_bytes(root: str, path: str, extension: str) -> bytes:
     return raw
 
 
-def _ir_csv(root: str, path: str) -> tuple[list[float], JsonDict]:
+def _ir_csv(root: str, path: str) -> tuple[list[float], JsonDict, list[tuple[float, float]]]:
     from itertools import pairwise
 
     raw = _ir_bytes(root, path, "csv")
@@ -301,7 +304,7 @@ def _ir_csv(root: str, path: str) -> tuple[list[float], JsonDict]:
     return [points[i][0] for i in indices], dict(
         path=path, sha256=hashlib.sha256(raw).hexdigest(), signal=signal, unit="cm^-1",
         selection="strict_interior_extrema_no_smoothing", csv_lines=[i+2 for i in indices],
-    )
+    ), points
 
 
 def _ir_mode(root: str, path: str) -> JsonDict:
@@ -340,6 +343,59 @@ def _ir_mode(root: str, path: str) -> JsonDict:
         raise ValueError("inconsistent IR receipt")
     return dict(path=path, sha256=hashlib.sha256(raw).hexdigest(), model=model, mode_1based=mode,
                 total_modes=count, raw=freq, unit="cm^-1", km_mol=area, fwhm_cm1=width, scope=record["scope"])
+
+
+def _ir_overlay(trace, samples, positions, scale):
+    """Shape comparison on separate relative scales, without reusing archived sampled maxima."""
+    from itertools import pairwise
+
+    from chem_compute_core.scientific_plot import ScientificPlot
+
+    if trace["signal"] != "absorbance":
+        raise ValueError("overlay_requires_absorbance_not_transmittance")
+    if len(positions) > 4:
+        raise ValueError("overlay_select_up_to_four_modes")
+    if len(samples) > 10000:
+        raise ValueError("narrow_overlay_window_without_resampling")
+    reference = max(y for _, y in samples)
+    heights = [p["km_mol"] / p["fwhm_cm1"] / math.sqrt(math.pi / (4 * math.log(2))) for p in positions]
+    maximum = max(heights)
+    if not math.isfinite(maximum) or min(reference, maximum) <= 0:
+        raise ValueError("positive_finite_overlay_maxima_required")
+
+    def series(key, label, record, parameters, points, **style):
+        return dict(dataset_id=key, label=label, x_unit="cm^-1", y_unit="relative", points=points,
+                    style=dict(width_pt=2, **style), source=dict(source_sha256=record["sha256"],
+                        source_ref=dict(path=record["path"]), spectrum_parameters=parameters))
+
+    datasets = [series("csv", "CSV absorbance / own maximum", trace,
+                       dict(signal="absorbance", divisor=reference, sampling="original_csv"),
+                       [dict(x=x, y=y/reference) for x, y in samples], color="#222222", dash="dash-dot")]
+    for i, (p, height) in enumerate(zip(positions, heights, strict=True)):
+        width, center = p["fwhm_cm1"], p["scaled"]
+        # Symmetric display window per line; always sample the exact scaled center.
+        curve = spectroscopy_broaden_ir(dict(peaks=[dict(frequency=0, intensity=height/maximum)],
+                                             x_min=-4, x_max=4, step=0.05, fwhm=1))
+        points = [dict(x=center+x*width, y=y) for x, y in curve["xy"]]
+        if any(b["x"] <= a["x"] for a, b in pairwise(points)):
+            raise ValueError("invalid_overlay_grid")
+        label = f"Calc {i+1} · mode {p['mode_1based']}/{p['total_modes']} · {center:.1f} cm⁻¹ · FWHM {width:g} cm⁻¹"
+        datasets.append(series(f"calc-{i+1}", label, p,
+                               dict(**p, frequency_scale=scale, shape="Gaussian", area_unit="km/mol",
+                                    population_weighted=False, common_height_divisor=maximum,
+                                    height_unit="km/mol per cm^-1"), points, dash="dash" if i % 2 else "solid"))
+    low = min(-0.05, min(y for _, y in samples)/reference)
+    high = 1 + (1-low) * (0.12 + 0.10 * len(positions))
+    plot = ScientificPlot(figure_id="ir-selected-mode-overlay", kind="spectrum",
+                          title=f"Selected IR modes · frequency scale {scale:g} · unweighted Gaussians",
+                          x_axis=dict(label="Wavenumber", unit="cm^-1", reverse=True),
+                          y_axis=dict(label="CSV and theory scaled separately", unit="relative", bounds=[low, high]),
+                          style=dict(frame="full", legend_position="upper left",
+                                     legend_font=dict(size_pt=11, family="DejaVu Sans"),
+                                     axis_font=dict(size_pt=15, family="DejaVu Sans"),
+                                     title_font=dict(size_pt=14, family="DejaVu Sans")),
+                          datasets=datasets)
+    return plot.model_dump(mode="json", exclude_unset=True)
 
 
 def spectroscopy_compare_experiment(arguments: JsonDict) -> JsonDict:
@@ -389,7 +445,7 @@ def spectroscopy_compare_experiment(arguments: JsonDict) -> JsonDict:
         if "experimental_peaks" in arguments:
             return block("choose_one_experimental_source")
         try:
-            experimental, result["trace"] = _ir_csv(arguments.get("project_root"), arguments["experimental_csv"])
+            experimental, result["trace"], samples = _ir_csv(arguments.get("project_root"), arguments["experimental_csv"])
         except (ValueError, OSError) as exc:
             reason = str(exc)
             return block(reason if re.fullmatch(r"[a-z0-9_]+", reason) else "ir_csv_unreadable")
@@ -407,6 +463,13 @@ def spectroscopy_compare_experiment(arguments: JsonDict) -> JsonDict:
         warnings.append("multiple_computed_candidates_within_tolerance")
     if sum(len(r["candidate_indices"]) for r in matches) > len({i for r in matches for i in r["candidate_indices"]}):
         warnings.append("computed_candidate_shared_by_experimental_peaks")
+    if arguments.get("overlay"):
+        try:
+            if not positions or "trace" not in result:
+                raise ValueError("overlay_requires_computed_ir_files_and_experimental_csv")
+            result["overlay_document"] = _ir_overlay(result["trace"], samples, positions, scale)
+        except ValueError as exc:
+            warnings.append(str(exc) if re.fullmatch(r"[a-z0-9_]+", str(exc)) else "invalid_overlay_data")
     result.update(matches=matches, warnings=warnings, computed_positions=positions or [
         dict(raw=v, scaled=value) for v, value in zip(raw, computed, strict=True)
     ])

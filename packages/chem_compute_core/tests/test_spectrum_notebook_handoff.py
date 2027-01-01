@@ -298,6 +298,22 @@ def test_experimental_ir_csv_retains_overlapping_candidates_and_raw_positions(tm
         assert [p["mode_1based"] for p in result["computed_positions"]] == [2, 3]
         assert result["computed_positions"][0]["sha256"] == hashlib.sha256((root/names[0]).read_bytes()).hexdigest()
         assert "selected_modes_only_not_full_spectra" in result["warnings"]
+        assert "overlay_document" not in result
+        doc = compare(**files, overlay=True)["overlay_document"]
+        assert doc["style"]["frame"] == "full" and doc["x_axis"]["reverse"]
+        trace, first, second = doc["datasets"]
+        assert [p["y"] for p in trace["points"]] == [0, .5, 0, 1, 0]
+        assert trace["source"]["source_sha256"] == review["trace"]["sha256"]
+        for dataset, position in zip([first, second], result["computed_positions"], strict=True):
+            assert dataset["source"]["source_sha256"] == position["sha256"]
+            assert dataset["source"]["spectrum_parameters"]["raw"] == position["raw"]
+            assert dataset["points"][80]["x"] == position["scaled"]
+            assert dataset["points"][90]["y"] == pytest.approx(.5)
+        # No second scale, area weighting by file count, or silent conversion from transmission.
+        source.write_text("wavenumber_cm1,transmittance\n120,80\n110,20\n100,80\n")
+        trans = compare(**files, overlay=True)
+        assert "overlay_document" not in trans and trans["matches"][0]["matched"]
+        assert "overlay_requires_absorbance_not_transmittance" in trans["warnings"]
         assert compare(**files, computed_peaks=[])["status"] == "BLOCK"
         for invalid in (dict(frequency_scale=.9), dict(area_unit="arb."), dict(normalized=True)):
             (root/names[1]).write_text(json.dumps({**entry, **invalid}))

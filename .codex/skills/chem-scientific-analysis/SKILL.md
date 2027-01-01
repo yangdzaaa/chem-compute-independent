@@ -224,6 +224,8 @@ Use `field_cache` to inspect a project's rebuildable field cache. Supply `parame
 
 已有 [ir_from_dipoles.py](../chem-real-compute-orchestration/scripts/ir_from_dipoles.py) 的单模式结果时，在同一次调用传 `computed_ir_files`（1–16 个项目相对 JSON 路径）代替 `computed_peaks`，无需抄波数。仅支持原样的 `selected_mode_only` 输出或含 `replay` 与 `xy` 的存档；只取原始离散线，不从曲线极值反推，不接受另加缩放字段。用 `computed_positions` 的路径、摘要和 `mode_1based` 追溯，模式编号仅在各文件内部有效。按需只设置一次 `frequency_scale`。若 `overlapping_indices` 非空，指缩放后中心按各自原图半高全宽画出的区间相交，不代表仪器分辨率或实验指认。回执内的原始计算摘要未在此重验，仍应复核物种、方法和来源。
 
+要将理论红外与实测谱叠图检查重叠，在上述文件对照中加 `overlay=true`（1–4 个单模式回执，吸光度 CSV 最多 10000 行数据）。把返回的 `overlay_document` 原样给 `visualization_scientific_plot` 的 `operation=save, document=…, project_root=…, path=…`，再用同一项目和路径 `operation=export, formats=["png","pdf"]`。模拟数据应先在首条曲线图例标明模拟。无文档时查 warnings；透射率仍可查谷位，不按吸光度画。CSV 保留原采样，除以自身最大值；各理论峰用回执面积（km/mol）与 FWHM（cm⁻¹）重建高斯，显示中心两侧各 4 个 FWHM，除以理论组共同最大峰高。两组纵轴仅为相对显示，非全谱、无布居权重，不再缩放或展宽。
+
 ```json mcp=spectroscopy_compare_experiment case=exact_peaks
 {"server":"spectroscopy","tool":"spectroscopy_compare_experiment","arguments":{"computed_peaks":[{"frequency":100}],"experimental_peaks":[100,101],"tolerance":0}}
 ```
