@@ -625,7 +625,7 @@ def snapshot(files, cache, reader, version, spec, refresh):
                 # distinction, and don't invent an engine exit for an
                 # incomplete scheduler-interrupted log.
                 stopped = normal and row["reason"] in {
-                    "orca_optimization_not_converged", "gaussian_scf_not_converged",
+                    "orca_optimization_not_converged", "gaussian_scf_not_converged", "orca_scf_not_converged",
                 } and symptoms
                 if (failed and not normal) or (stopped and not failed) or (not normal and notices):
                     row["failure_evidence"] = {

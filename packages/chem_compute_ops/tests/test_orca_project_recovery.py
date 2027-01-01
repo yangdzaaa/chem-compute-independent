@@ -128,7 +128,7 @@ def test_orca_project_recovers_a_collected_final_geometry(
     assert replay["input_identity"] == recovered["input_identity"]
 
 
-@pytest.mark.parametrize("outcome", ["scf", "only_failure", "limit", "normal", "cut", "mid_row", "cut_crlf", "mid_row_crlf",
+@pytest.mark.parametrize("outcome", ["scf", "failed_exit_zero", "only_failure", "limit", "normal", "cut", "mid_row", "cut_crlf", "mid_row_crlf",
                                      "wrong_element", "overflow", "damaged_inside", "wrong_charge"])
 def test_interrupted_orca_recovery_reports_only_evaluated_trial(application, outcome):
     from packages.chem_compute_ops.tests.test_project_application import collect_fixture_outputs
@@ -173,6 +173,8 @@ def test_interrupted_orca_recovery_reports_only_evaluated_trial(application, out
         text = prefix + frame(".8") + failed
     elif outcome == "scf":
         text += frame("1.5") + failed
+    elif outcome == "failed_exit_zero":
+        text += frame("1.5") + "SCF DID NOT CONVERGE\nFINAL SINGLE POINT ENERGY -1.12\n" + normal
     elif outcome == "limit":
         text += "*** MAXIMUM NUMBER OF OPTIMIZATION CYCLES REACHED ***\n" + normal
     elif outcome == "normal":
@@ -218,7 +220,7 @@ def test_interrupted_orca_recovery_reports_only_evaluated_trial(application, out
         report = preview["recovery_report"]
         assert report["frame_index"] == 1 and report["energy_hartree"] == -1.08
         assert not report["optimization_converged"] and report["constraints_requested"]
-        assert report["normal_termination"] == (outcome == "limit")
+        assert report["normal_termination"] == (outcome in ("limit", "failed_exit_zero"))
         assert text.splitlines()[report["energy_line"] - 1] == "FINAL SINGLE POINT ENERGY -1.08"
         assert text.splitlines()[report["geometry_line"] - 1].startswith("CARTESIAN")
         assert report["source_sha256"] == fixture["output_identity"]["hydrogen.out"]["sha256"]
@@ -230,7 +232,7 @@ def test_interrupted_orca_recovery_reports_only_evaluated_trial(application, out
             assert report["frame_count"] == 2 and report["discarded_frame_count"] == 0
             if outcome == "mid_row":
                 assert (report["charge"], report["multiplicity"]) == (1, 2)
-        if outcome == "scf":
+        if outcome in ("scf", "failed_exit_zero"):
             assert report["excluded_last_frame"] == dict(frame_index=2, reason="scf_not_converged")
         else:
             assert report["excluded_last_frame"] is None

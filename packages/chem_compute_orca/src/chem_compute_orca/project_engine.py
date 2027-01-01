@@ -414,9 +414,10 @@ class OrcaProjectEngine(NativeProjectEngine):
             else adapter.read_structure(name, inputs[name])
         )
         trial_text, excluded = None, None
-        if (container["optimization_requested"] and not parsed.get("optimization_converged")
-                and (parsed.get("normal_termination") is False or parsed.get("optimization_failed")
-                     or parsed.get("error_markers"))):
+        interrupted = not parsed.get("optimization_converged") and (
+            parsed.get("normal_termination") is False or parsed.get("optimization_failed") or parsed.get("error_markers")
+        )
+        if container["optimization_requested"] and (interrupted or parsed.get("scf_failure")):
             trial_text, parsed, excluded = _trial_source(
                 source_bytes if source_bytes is not None else output.read_bytes(), parsed, output, original["symbols"]
             )

@@ -67,7 +67,7 @@ def _state_conflicts(parsed: dict[str, Any], expected: dict[str, Any]) -> list[s
     return issues
 
 
-PARSER_CONTRACT = "orca.native-output.v22"
+PARSER_CONTRACT = "orca.native-output.v23"
 
 _GAUSSIAN_MARKERS = re.compile(
     r"(?m)^[ \t]*(?:Normal termination of Gaussian\b|SCF Done:[ \t]+E\([^)\r\n]+\)[ \t]*=)"
@@ -399,11 +399,31 @@ def initial_frequencies_only(segment: str) -> bool:
     return 0 <= segment.rfind("VIBRATIONAL FREQUENCIES") < segment.rfind(OPTIMIZATION_CONVERGED)
 
 
+SCF_FAILURE = re.compile(r"(?m:^[ \t*]*(?:WARNING[ \t:!]+)?SCF (?:FAILED TO CONVERGE|DID NOT CONVERGE)\b)", re.I)
+_SCF_RETRY = re.compile(r"(?im)^[ \t*]*SCF CONVERGED AFTER[ \t]+\d+\b")
+
+
+def unresolved_scf_failure(segment: str) -> bool:
+    """A printed total alone cannot overturn an explicit SCF failure."""
+    first = SCF_FAILURE.search(segment)
+    if first is None:
+        return False
+    ending = NORMAL_END.search(segment)
+    stop = ending.start() if ending else len(segment)
+    if first.start() >= stop:
+        return False
+    last = max((m.end() for m in SCF_FAILURE.finditer(segment, first.end(), stop)), default=first.end())
+    retry = _SCF_RETRY.search(segment, last, stop)
+    return retry is None or _FINAL_RECORD.search(segment, retry.end(), stop) is None
+
+
 def single_point_reference(segment: str) -> dict[str, Any]:
     """Independent complex energy only. Never infer a CP sequence from line order."""
     segment = without_credits(segment)
     if OPTIMIZATION_FAILURE.search(segment):
         raise ValueError("orca_optimization_not_converged")
+    if unresolved_scf_failure(segment):
+        raise ValueError("orca_scf_not_converged")
     energies = list(final_energy_records(segment))
     endings = list(NORMAL_END.finditer(segment))
     if (
@@ -788,6 +808,7 @@ def parse_output(path: Path, *, use_cclib: bool = True, raw: bytes | None = None
         "normal_termination": normal,
         "results_after_termination": ambiguous,
         "error_markers": errors,
+        **({"scf_failure": True} if unresolved_scf_failure(segment) else {}),
         "optimization_converged": OPTIMIZATION_CONVERGED in segment and not failed_optimization,
         "optimization_failed": failed_optimization,
         "initial_frequencies_only": initial_only,
@@ -817,6 +838,8 @@ def assess_output(parsed: dict[str, Any], expected: dict[str, Any]) -> dict[str,
         blockers.append("orca_normal_termination_missing")
     if parsed["error_markers"]:
         blockers.append("orca_error_termination")
+    if parsed.get("scf_failure"):
+        blockers.append("orca_scf_not_converged")
     if parsed.get("results_after_termination"):
         blockers.append("ambiguous_restart_after_termination")
     if not parsed["source_unchanged"]:

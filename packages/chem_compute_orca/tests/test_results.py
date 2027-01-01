@@ -645,3 +645,35 @@ def test_crlf_geometry_enrichment_preserves_exact_file_and_segment_identity(tmp_
         summaries.append(doc["source"])
     assert summaries[0]["segment_sha256"] != summaries[1]["segment_sha256"]
     assert summaries[0]["end_line"] == summaries[1]["end_line"] == len(text.splitlines())
+
+
+@pytest.mark.parametrize("message", ["SCF DID NOT CONVERGE", "*** SCF FAILED TO CONVERGE ***"])
+def test_unresolved_orca_scf_preserves_observation_but_not_independent_total(tmp_path, message):
+    prefix = "! HF STO-3G SP\nTotal Charge Charge .... 0\nMultiplicity Mult .... 1\n"
+    prefix += "CARTESIAN COORDINATES (ANGSTROEM)\n---------\n H 0 0 0\n H 0 0 0.74\n\n"
+    success = "*** SCF CONVERGED AFTER 5 CYCLES ***\n"
+    energy, end = "FINAL SINGLE POINT ENERGY -1.12\n", "****ORCA TERMINATED NORMALLY****\n"
+    for steps, unresolved in (
+        (message + "\n" + energy, True),
+        (success + message + "\n" + energy, True),
+        (message + "\n" + energy + success, True),
+        (message + "\n" + success + energy, False),
+        (energy, False),
+    ):
+        text = prefix + steps + end + message + "\n"
+        parsed = parse(tmp_path, text)
+        assert parsed["normal_termination"] and parsed["last_scf_energy_hartree"] == -1.12
+        blockers = assess_output(parsed, {})["blockers"]
+        assert blockers == (["orca_scf_not_converged"] if unresolved else [])
+        raw = text.encode()
+        for options in (
+            {"review_blocks": raw.splitlines(keepends=True)},
+            {},
+            {"irc_role": "single_point"},
+        ):
+            if unresolved:
+                with pytest.raises(ValueError, match="orca_scf_not_converged"):
+                    read_scientific("h2.out", raw, summary_level="FINAL", **options)
+            else:
+                result = read_scientific("h2.out", raw, summary_level="FINAL", **options)
+                assert result["energy_hartree"] == -1.12

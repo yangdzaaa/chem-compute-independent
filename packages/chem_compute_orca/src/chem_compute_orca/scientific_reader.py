@@ -26,6 +26,7 @@ from chem_compute_orca.results import (
     MAYER_ATOMS,
     OPTIMIZATION_CONVERGED,
     OPTIMIZATION_FAILURE,
+    SCF_FAILURE,
     THERMAL_FIELDS,
     _cclib,
     _last_energy,
@@ -43,13 +44,14 @@ from chem_compute_orca.results import (
     termination_evidence,
     thermal_records,
     thermal_reference_issue,
+    unresolved_scf_failure,
     without_credits,
 )
 
 if TYPE_CHECKING:
     from chem_compute_core.molecular_log_evidence import LogObservations
 
-VERSION = "orca.scientific-reader.v52"
+VERSION = "orca.scientific-reader.v53"
 
 
 def _summary_thermochemistry(segment: str) -> dict[str, Any]:
@@ -121,7 +123,7 @@ _STATIONARY = "FINAL ENERGY EVALUATION AT THE STATIONARY POINT"
 _OPTIMIZATION_DONE = "OPTIMIZATION RUN DONE"
 _NUMERIC_ROW = re.compile(r"[0-9.+-][0-9DdEe.+ \t-]*")
 _REVIEW_MARKER = re.compile(
-    OPTIMIZATION_FAILURE.pattern + "|" + RUN_ERROR.pattern + r"|FINAL SINGLE POINT ENERGY|BSSE|COUNTERPOISE|QM/?MM|"
+    SCF_FAILURE.pattern + "|" + OPTIMIZATION_FAILURE.pattern + "|" + RUN_ERROR.pattern + r"|FINAL SINGLE POINT ENERGY|BSSE|COUNTERPOISE|QM/?MM|"
     r"RELAXED SURFACE SCAN|ORCA TERMINATED NORMALLY|Expectation value of <S\*\*2>|Mayer bond orders|"
     r"THERMOCHEMISTRY\s+AT\b|INPUT FILE|SCF CONVERGED AFTER|" + STREAM_MARKER + "|" + "|".join((OPTIMIZATION_CONVERGED, _STATIONARY, _OPTIMIZATION_DONE)),
     re.I,
@@ -153,6 +155,8 @@ def _accepted_energy(
         raise ValueError("orca_optimization_not_converged")
     markers = (OPTIMIZATION_CONVERGED, _STATIONARY, _OPTIMIZATION_DONE)
     if any(marker in segment for marker in markers):
+        if unresolved_scf_failure(segment):
+            raise ValueError("orca_scf_not_converged")
         if (
             any(segment.count(marker) != 1 for marker in markers)
             or not segment.index(OPTIMIZATION_CONVERGED) < segment.index(_STATIONARY) < segment.index(_OPTIMIZATION_DONE)
@@ -307,7 +311,7 @@ class _SummaryStream:
 def _thermal_spin(segment: str) -> float | None:
     ending = NORMAL_END.search(segment)
     body = segment[:ending.start()] if ending else segment
-    if re.search(r"(?im)^[ \t*]*SCF FAILED TO CONVERGE\b", body):
+    if unresolved_scf_failure(body):
         raise ValueError("orca_scf_not_converged")
     return printed_electronic(body.rpartition("SCF CONVERGED AFTER")[2]).get("s2")
 

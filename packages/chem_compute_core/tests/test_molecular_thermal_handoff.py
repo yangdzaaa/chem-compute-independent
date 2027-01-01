@@ -8373,3 +8373,34 @@ def test_gaussian_summary_preserves_explicit_scf_failure_beside_normal_exit(anal
     assert failed[header.index("observed_energy_hartree")] == -75
     assert retry[header.index("energy_hartree")] == -75.01
     book.close()
+
+
+def test_orca_summary_keeps_scf_retry_separate_from_normal_exit(analysis):
+    root, call = analysis
+    sources = []
+    for index, marker in enumerate(
+        (
+            "SCF DID NOT CONVERGE",
+            "*** SCF FAILED TO CONVERGE ***",
+            "SCF DID NOT CONVERGE\n *** SCF CONVERGED AFTER 5 CYCLES ***",
+        )
+    ):
+        path = root / f"orca-scf-{index}.out"
+        path.write_text(
+            f"! HF STO-3G SP\n{marker}\nFINAL SINGLE POINT ENERGY -1.12\n****ORCA TERMINATED NORMALLY****\n"
+        )
+        sources.append(dict(engine="orca", level="FINAL", path=path.name))
+    request = dict(
+        operation="output_summaries",
+        parameters=dict(sources=sources, include_thermal_sources=True, workers=1),
+    )
+    result = call(**request)
+    assert result["source_counts"] == dict(available=1, blocked=2)
+    for row in result["rows"][:2]:
+        assert row["reason"] == "orca_scf_not_converged"
+        assert row["progress"]["energy_trend_hartree"] == [-1.12]
+        assert "thermal_source" not in row and "energy_hartree" not in row
+        assert row["failure_evidence"]["termination"] == "normal"
+        assert row["failure_evidence"]["symptoms"][0]["line"] == 2
+    retried = result["rows"][2]
+    assert retried["energy_hartree"] == -1.12 and retried["thermal_source"]["segment_index"] == 0
