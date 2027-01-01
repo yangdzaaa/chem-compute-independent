@@ -2700,6 +2700,12 @@ run1,cathode,HCOO-,final,600,9,3,-0.4,RHE,0,600
 
 例如 600 s 余液 9 mL × 2.2 mM，900 s 为 9 mL × 3.2 mM，中间无转移，后段净增 9 µmol。误填起始浓度为零会得到 28.8 µmol，单段体积仍闭合。用全程独立核对净量与电荷：若前段 20 µmol、−9 C，后段 600/700/900 s 的电流 −10/−30/−20 mA 积分得 −7 C，则全程应为 29 µmol、−16 C。二电子产物后段 FE 为 24.81%，全程为 34.98%；不用末点电流乘时长，也不平均各段 FE。
 
+**不用抄数复核三个已存窗口。** 在本 Skill 目录，用已获授权的两份原始 CSV 和三个 `flow_review` 成功回执（完整返回、含 `response` 的归档或 `required_followups[0]`）按前段、后段、全程顺序执行：
+```sh
+python3 -B scripts/check_batch_windows.py liquid.csv current.csv early.json late.json whole.json
+```
+只读比对两表摘要、记录号、相邻窗口及共同电极边界、电位、参比、产品电子数、电流方向与电荷来源。各回执须来自同一对文件，所列产物均有净量。看 `same_volume_and_concentration` 和 `carry_gap_umol`（后段初库存减前段末库存）；`same_outer_stocks_and_transfers` 另核全程两端及取补液记录，不含分界库存。净量和带符号电荷差均为两段之和减全程；误把上述带入写成零时分别为 +19.8 µmol、0 C，库存差为 −19.8 µmol。差值需结合测量精度判断。此复核不重积分、不重算 FE，不能证实原始记录真实完整，也不能排除三份记录共同遗漏、跨膜损失或副反应。
+
 **同一电位重复电解，取平均还是合并电荷？** 若另有独立电解 `run2`、`run3`，在上述批次 `handoff` 加 `"batch_replicates":{"additional_condition_ids":["run2","run3"],"evidence":"独立电解，温度、pH、进料、电极与采集协议一致的记录依据"}`。主批次已计入；同文件、同边界、相同电位和标度、相同相对采集窗口才比较。每批 `charge_source` 用单次积分记录的唯一来源标识，不用共用仪器名或同一电解的多次进样。不同标识本身不能证明独立。
 
 读 `batch_replicates.products`：每次实验等权用 `arithmetic_mean`，全部所采电荷的总体效率用 `pooled_efficiency`（产物对应电荷之和除以实测电荷之和）。按产物核对 `included`、`excluded` 及 `runs` 的警告，缺测不填零且不计该次电荷。负净量或不足两次有效读数不报该产物的合并效率。未指定不自动分组。
