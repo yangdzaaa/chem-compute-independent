@@ -4,13 +4,14 @@ from pathlib import Path
 from typing import Literal
 
 from chem_compute_core.runtime_support import JsonDict
+from chem_compute_ml.acquisition_continuation import AcquisitionBalance
 from chem_compute_ml.matrix_regression import digest
 from chem_compute_ml.mlp_relaxation_seed import SeedPreview, _ordered_poscar, _preview
 from chem_compute_ml.sparse_multiobjective import preview_completion
 from pydantic import BaseModel, ConfigDict, Field
 
 from servers.authorization import assert_no_reparse_path
-from servers.ml_emt_feedback import checked_emt_scores
+from servers.ml_emt_feedback import ExpiredEmtReceipt, checked_emt_scores
 from servers.ml_reopen import SavedRegression, _checked_bytes, _parse
 
 
@@ -20,6 +21,10 @@ class SparsePreview(BaseModel):
     adsorbates: list[JsonDict] = Field(max_length=64)
     existing: dict[str, Literal["in_flight", "receipt"]]
     emt_screen: list[SavedRegression] | None = Field(default=None, max_length=128)
+    current_budget: AcquisitionBalance | None = Field(
+        default=None, description="Optional cumulative balance including newly completed or reserved work. "
+        "Narrows the pinned slots without changing completion keys.",
+    )
     distance_angstrom: float = Field(gt=0)
     kpoints: list[int] = Field(min_length=3, max_length=3)
 
@@ -74,6 +79,28 @@ def sparse_preview(project: Path, raw: JsonDict, previous: JsonDict | None) -> J
     keys = {token for row in plan["selected"] for token in row["completion_keys"].values()}
     if options.existing.keys() - keys:
         raise ValueError("unknown_completion_key")
+    holds: dict[str, str] = dict(options.existing)
+    balance = options.current_budget
+    reconciliation: JsonDict = {}
+    if balance is not None:
+        original = panel.completion.budget
+        if (balance.cost_unit != original.cost_unit or balance.total > original.total
+                or balance.spent < original.spent):
+            raise ValueError("current_budget_must_narrow_original_single_points")
+        # Preserve the original bundle order and historical ceiling. Closed
+        # slots are already accounted for in the caller's cumulative ledger.
+        ceiling = min(plan["remaining_before_plan"], max(0, balance.total - balance.spent - balance.reserved))
+        remaining = ceiling
+        for bundle in plan["selected"]:
+            pending = {token: panel.completion.layer_costs[key] for key, token in bundle["completion_keys"].items()
+                       if token not in holds}
+            cost = sum(pending.values())
+            if cost > remaining:
+                holds.update(dict.fromkeys(pending, "budget_deferred"))
+            else:
+                remaining -= cost
+        reconciliation = dict(current_budget=balance.model_dump(), current_ceiling=ceiling,
+                              pending_bundle_cost=ceiling - remaining)
     subjects = {s.sample_id: s for s in panel.subjects}
     layers = {layer.key: layer for layer in panel.layers}
     if options.emt_screen is not None and sum(
@@ -95,8 +122,9 @@ def sparse_preview(project: Path, raw: JsonDict, previous: JsonDict | None) -> J
                 planned_cost=panel.completion.layer_costs[key],
             )
             items.append(item)
-            if token in options.existing:
-                item.update(status=options.existing[token])
+            hold = holds.get(token)
+            if hold and (balance is None or not slab or not poses):
+                item.update(status=hold)
                 continue
             if not slab:
                 item.update(status="missing_substrate")
@@ -163,11 +191,17 @@ def sparse_preview(project: Path, raw: JsonDict, previous: JsonDict | None) -> J
                 item.update(variants[0])
             else:
                 _screen_poses(item, variants, results, ase_version)
+            if hold:
+                # Keep geometry and any checked screening evidence, never a
+                # repeat screening call or a static call for a held slot.
+                item.pop("screening_call", None)
+                item.pop("preview_call", None)
+                item.update(status=hold, prior_review=item["status"])
     if results:
         raise ValueError("unmatched_emt_screening_manifest")
     return dict(
         previous_receipt_sha256=previous["receipt_sha256"], completion=plan, items=items,
-        declared_budget=panel.completion.budget.model_dump(),
+        declared_budget=panel.completion.budget.model_dump(), **reconciliation,
         static_preview_count=sum("preview_call" in item for item in items),
         static_preview_cost=sum(item["planned_cost"] for item in items if "preview_call" in item),
         scope="Static geometry previews only. Existing states, facets and layer contexts are declarations, "
@@ -221,7 +255,13 @@ def _screen_poses(item: JsonDict, variants: list[JsonDict], results: dict[str, J
     if saved is None:
         item.update(status="awaiting_emt", screening_call=call)
         return
-    checked = checked_emt_scores(token, call, saved["data"], version)
+    try:
+        checked = checked_emt_scores(token, call, saved["data"], version)
+    except ExpiredEmtReceipt:
+        # Only the regenerated input geometries survive. Never use an expired
+        # winner or schedule a refresh just because the prior score aged out.
+        item.update(status="expired_emt", expired_file_sha256=saved["file_sha256"])
+        return
     winner = checked["ranking"][0]["candidate_id"]
     for variant in variants:
         variant["ase_emt_coverage"]["screening_executed"] = True

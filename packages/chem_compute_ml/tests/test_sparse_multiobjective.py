@@ -560,6 +560,22 @@ def test_sparse_static_preview_skips_claimed_work_and_matches_pinned_slab(panel,
     assert sorted(p["status"] for p in picked["poses"]) == ["alternative", "selected"]
     expected = next(v for v in (first, other) if v["candidate"]["candidate_id"] == picked["selected_candidate_id"])
     assert picked["preview_call"] == expected["preview_call"]
+    # Keep the pinned plan; the cumulative balance only narrows it. A
+    # previously scored slot can close without discarding the geometry.
+    opts["current_budget"] = dict(panel["completion"]["budget"], reserved=1)
+    opts["existing"] = {first["completion_key"]: "in_flight"}
+    reconciled = call(panel)["receipt"]
+    assert reconciled["current_ceiling"] == reconciled["pending_bundle_cost"] == 1
+    held = reconciled["items"][0]
+    assert held["status"] == "in_flight" and held["screening"] == picked["screening"]
+    assert "preview_call" not in held and "screening_call" not in held
+    opts["existing"] = {}
+    opts["current_budget"]["total"] = 1
+    deferred = call(panel)["receipt"]
+    assert deferred["static_preview_count"] == deferred["current_ceiling"] == 0
+    assert deferred["items"][0]["status"] == "budget_deferred"
+    assert deferred["items"][0]["poses"] == picked["poses"]
+    del opts["current_budget"]
     opts["emt_screen"] = [_save(tmp_path / "misranked.json", dict(scores, ranking=scores["ranking"][::-1]))]
     assert "receipt_mismatch" in call(panel)["message"]
     opts["emt_screen"] = []

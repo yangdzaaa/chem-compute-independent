@@ -75,6 +75,10 @@ def _call(project: Path, key: str, item: JsonDict, plan: str) -> JsonDict:
     ))
 
 
+class ExpiredEmtReceipt(ValueError):
+    """An expired result cannot supply a rank or a label."""
+
+
 def checked_emt_scores(key: str, call: JsonDict, data: JsonDict, version: str) -> JsonDict:
     """Replay a pinned, unoptimized screening handoff against the original manifest, not supplied ranks."""
     from chem_compute_vasp.modeling.screening import (
@@ -91,7 +95,8 @@ def checked_emt_scores(key: str, call: JsonDict, data: JsonDict, version: str) -
         raise ValueError("emt_requires_successful_local_single_point:" + key)
     request = StructureScreeningRequest.model_validate(call["arguments"])
     result = CandidateScreeningReceipt.model_validate(data["prescreen_receipt"])
-    if not result.created_at <= datetime.now(UTC) < result.expires_at:
+    now = datetime.now(UTC)
+    if result.created_at > now:
         raise ValueError("emt_screening_receipt_not_current:" + key)
     scores = {score.candidate_id: score.score for score in result.candidate_scores}
     if scores.keys() != {entry.candidate_id for entry in request.manifest.candidates}:
@@ -100,6 +105,10 @@ def checked_emt_scores(key: str, call: JsonDict, data: JsonDict, version: str) -
         manifest=request.manifest, request=request, score_values=scores,
         backend_version=version, created_at=result.created_at,
     )
+    if result.expires_at <= now:
+        if expected.output_sha256 != result.output_sha256:
+            raise ValueError("emt_screening_receipt_mismatch:" + key)
+        raise ExpiredEmtReceipt("emt_screening_receipt_not_current:" + key)
     output_ref = screening_output_ref(expected)
     preview = build_vasp_candidate_prepare_preview(manifest=request.manifest, receipt=expected, output_ref=output_ref)
     checks = dict(
