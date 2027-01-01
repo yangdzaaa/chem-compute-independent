@@ -37,6 +37,11 @@ class Segment(BaseModel):
             "checksums when printed. No automatic search."
         ),
     )
+    qe_expected_sha256: dict[str, Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="Sealed QE handoff: SHA-256 by segment role, including qe_upf:<literal reference>.",
+    )
     qe_xml_path: Path | None = Field(
         default=None,
         description="Closed PWscf fixed-cell MD data-file-schema.xml with evaluated ionic steps.",
@@ -140,6 +145,10 @@ class Segment(BaseModel):
             raise ValueError("input_path is supported for CP2K and PWscf sources")
         if self.qe_upf_paths and (self.format != "qe_pw_output" or self.input_path is None):
             raise ValueError("PWscf UPF copies require a paired QE input and output")
+        if self.qe_expected_sha256 is not None and (
+            not self.qe_upf_paths or self.qe_expected_sha256.keys() != self.paths().keys()
+        ):
+            raise ValueError("sealed PWscf handoff requires hashes for all files including UPF copies")
         if self.qe_xml_path is not None and (
             self.format != "qe_pw_output"
             or self.input_path is None

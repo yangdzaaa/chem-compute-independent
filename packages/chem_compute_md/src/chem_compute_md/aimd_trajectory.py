@@ -157,6 +157,12 @@ def _segment_receipts(segment, previous, *, check_path=None, verify_resume=False
             receipts[role], stamps[role], prefix_matches = _receipt(path, prefix=prefix)
             can_resume = can_resume and (prefix_matches or receipts[role] == old)
             hashed_bytes += stamps[role][2]
+        if segment.qe_expected_sha256 and receipts[role]["sha256"] != segment.qe_expected_sha256[role]:
+            raise TrajectorySourceError(
+                "qe_handoff_artifact_changed",
+                f"{role} differs from the sealed PWscf handoff; verify this attempt or import separately",
+                path=path,
+            )
     return receipts, stamps, hashed_bytes, can_resume
 
 

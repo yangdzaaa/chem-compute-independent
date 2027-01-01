@@ -566,6 +566,18 @@ def _artifacts_unchanged(path, result):
             or not isinstance(inspection.get("artifacts"), dict)
         ):
             return False
+        if "qe_upf_paths" in segment or "qe_expected_sha256" in segment:
+            if result["engine"] != "qe" or segment.get("qe_upf_paths") != inspection["artifacts"]:
+                return False
+            try:
+                source = Segment.model_validate(segment)
+                if not source.qe_expected_sha256 or any(
+                    source.qe_expected_sha256[role] != artifacts[name.as_posix()]["sha256"]
+                    for role, name in source.paths().items()
+                ):
+                    return False
+            except (KeyError, TypeError, ValidationError):
+                return False
         required = [_LOG, _DECK, *inspection["artifacts"].values()]
         required.extend(v for k, v in segment.items() if k == "path" or k.endswith("_path"))
         if result["engine"] == "cp2k" and result.get("checkpoint"):
@@ -651,6 +663,7 @@ def _handoff(path, protocol, input_artifacts, parent, *, qe_status):
         if protocol.task == "single_point":
             _write(path / "time-origin.csv", b"step,time_fs\n0,0\n")
             segment["time_path"] = "time-origin.csv"
+            segment["qe_upf_paths"] = inspect_request["artifacts"].copy()
         return inspection, inspect_request, segment
     if protocol.task == "single_point":
         xyz = "initial.xyz"
@@ -702,12 +715,7 @@ def _handoff(path, protocol, input_artifacts, parent, *, qe_status):
 
 
 def _readback(path, segment, protocol, parent):
-    source = Segment.model_validate(
-        {
-            key: path / value if key == "path" or key.endswith("_path") else value
-            for key, value in segment.items()
-        }
-    )
+    source = Segment.model_validate(segment).resolved(lambda value: path / value)
     artifacts, stamps = {}, {}
     for artifact in source.paths().values():
         _regular(artifact)
@@ -1215,13 +1223,31 @@ def _execute(
         )
     try:
         summary, output_artifacts, last_frame = _readback(path, segment, protocol, parent)
+        if "qe_upf_paths" in segment:
+            # Seal the exact readback, not a later directory snapshot. PWscf may not print MD5.
+            if (
+                output_artifacts[_DECK]["sha256"] != _digest(deck.encode())
+                or output_artifacts[_DECK] != inspection["input_artifact"]
+                or output_artifacts[_LOG]["sha256"] != inspection["log"]["whole_file_sha256"]
+                or any(
+                    output_artifacts[name] != inspection["mapped_artifacts"][name]
+                    or output_artifacts[name]["sha256"] != _digest(artifacts[name])
+                    for name in mapped
+                )
+            ):
+                raise ValueError("PWscf inputs or output changed before sealing the handoff")
+            segment["qe_expected_sha256"] = {
+                role: output_artifacts[name.as_posix()]["sha256"]
+                for role, name in Segment.model_validate(segment).paths().items()
+            }
     except (OSError, ValueError, TrajectorySourceError) as exc:
         if qe_relax_exit:
             return _publish(path, result | dict(diagnostic=str(exc)))
         return _publish(
             path, result | dict(status="partial", state="output_unverified", diagnostic=str(exc))
         )
-    output_artifacts |= {name: _receipt(artifact)[0] for name, artifact in mapped.items()}
+    if "qe_upf_paths" not in segment:
+        output_artifacts |= {name: _receipt(artifact)[0] for name, artifact in mapped.items()}
     checkpoint = None
     try:
         if qe_status is not None:

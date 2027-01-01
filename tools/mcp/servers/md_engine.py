@@ -105,6 +105,10 @@ def md_engine_aimd_run(arguments):
                 for key, value in result["ingest_segment"].items()
             },
         }
+        if upfs := result["ingest_segment"].get("qe_upf_paths"):
+            result["trajectory_ingest"]["segment"]["qe_upf_paths"] = {
+                name: str(prefix / value) for name, value in upfs.items()
+            }
         if result["state"] == "finished":
             result["trajectory_ingest"]["segment"].setdefault(
                 "expected_last_step", result["parsed_trajectory"]["last_native_step"]

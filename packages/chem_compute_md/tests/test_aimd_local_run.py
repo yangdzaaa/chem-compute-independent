@@ -256,7 +256,11 @@ def test_local_aimd_stdio_prepare_execute_and_import(tmp_path, engine, task):
         assert namespace == attempt.parent.parent
         assert handoff["segment"]["expected_last_step"] == result["parsed_trajectory"]["last_native_step"]
         for key, value in segment.items():
-            if key == "path" or key.endswith("_path"):
+            if key == "qe_upf_paths":
+                assert value == result["inspect_request"]["artifacts"]
+                for name, copy in value.items():
+                    assert namespace / handoff["segment"][key][name] == attempt / copy
+            elif key == "path" or key.endswith("_path"):
                 assert namespace / handoff["segment"][key] == attempt / value
             else:
                 assert handoff["segment"][key] == value
@@ -303,6 +307,28 @@ def test_local_aimd_stdio_prepare_execute_and_import(tmp_path, engine, task):
         )
         assert "not committed" in missing["result"]["message"]
         assert not (attempt / "invalid-static").exists()
+        if engine == "qe" and task == "single_point":
+            pins = segment["qe_expected_sha256"]
+            assert pins.keys() == {"path", "input_path", "time_path", "qe_upf:O.upf", "qe_upf:H.upf"}
+            assert frame["qe_upf_review"]["check"] == "unverified"  # no native MD5 in this stub
+            label = _ok(await _call(
+                client, namespace, "label", store_path="chain.db", label_step=0,
+                frame_id="a" * 64, source_to_label_atom_index=[0, 1], energy_kind="potential_ev",
+            ))
+            assert {role: ref["sha256"] for role, ref in label["artifact_refs"].items()} == pins
+            for role, name in (("qe_upf:O.upf", "O.upf"), ("input_path", "aimd.in"), ("path", "stdout.log")):
+                target = attempt / name
+                original = target.read_bytes()
+                target.write_bytes(original + b"\n")
+                changed = await _call(
+                    client, namespace, "ingest", execute=True, store_path="changed.db",
+                    segments=[handoff["segment"]],
+                )
+                error = changed["result"]["error"]
+                assert error["code"] == "qe_handoff_artifact_changed" and role in error["message"]
+                target.write_bytes(original)
+        else:
+            assert "qe_expected_sha256" not in segment and "qe_upf_paths" not in segment
         stdout = attempt / "stdout.log"
         stdout.write_text(stdout.read_text() + "\nchanged\n")
         stale = (await _engine(client, observe | {"attempt": 2}))["result"]
