@@ -210,6 +210,31 @@ def _segment(frames, parameters, bonds):
     }
 
 
+def _substrate_motion(displacements, ads, normal, mask, start):
+    """Separate the least-squares translation of non-adsorbates from internal motion."""
+    import numpy as np
+
+    selected = np.array([i in ads for i in range(1, len(displacements) + 1)])
+    support = displacements[~selected]
+    drift = support.mean(axis=0)
+    residual = np.linalg.norm(support - drift, axis=1)
+    relative = displacements[selected].mean(axis=0) - drift
+    report = dict(
+        from_step=start,
+        translation_ang=drift.tolist(),
+        residual_rms_ang=float(np.sqrt(np.mean(residual**2))),
+        residual_max_ang=float(residual.max()),
+        adsorbate_relative_translation_ang=relative.tolist(),
+    )
+    if normal:
+        report["adsorbate_relative_normal_ang"] = float(relative @ normal)
+    if mask:
+        fixed = ~np.any(mask, axis=1) & ~selected
+        if np.any(fixed):
+            report["fixed_max_displacement_ang"] = float(np.linalg.norm(displacements[fixed], axis=1).max())
+    return report
+
+
 class IonicHealth:
     def __init__(self, options):
         self.bonds = options.get("bonds", [])
@@ -245,6 +270,7 @@ class IonicHealth:
         self.previous = None
         self.previous_cell = None
         self.previous_move = None
+        self.displacements = None
         self.previous_keys: tuple[bytes, ...] = ()
         self.seen = set()
         self.last_step = 0
@@ -274,7 +300,7 @@ class IonicHealth:
         self.vector_moments = False
 
     def _reset_motion(self) -> None:
-        self.previous = self.previous_cell = self.previous_move = None
+        self.previous = self.previous_cell = self.previous_move = self.displacements = None
         self.previous_keys = ()
         self.seen.clear()
 
@@ -442,7 +468,8 @@ class IonicHealth:
                     "force_basis": "raw",
                     "forces_ev_per_angstrom": forces.last,
                 }
-            if self.capture_geometry and self.converged and cell and forces.mask and not forces.mask_warning:
+            if ((self.capture_geometry or self.reference is not None)
+                    and self.converged and cell and forces.mask and not forces.mask_warning):
                 self.last_converged_geometry = {
                     "step": forces.steps,
                     "ionic_iteration": self.ionic,
@@ -457,6 +484,7 @@ class IonicHealth:
             self.seen.add(key)
             valid_cell = bool(cell)
             move = None
+            step_vectors = None
             if cell and (self.bonds or self.previous):
                 import numpy as np
                 from ase.geometry import find_mic
@@ -473,6 +501,7 @@ class IonicHealth:
                         if row["max_displacement_ang"] > 0:
                             row["max_displacement_atom_1based"] = int(np.argmax(moves)) + 1
                         if self.previous_cell is not None and np.array_equal(self.previous_cell, cell):
+                            step_vectors = vectors
                             length = float(np.linalg.norm(vectors))
                             row["configuration_move_ang"] = length
                             if length:
@@ -488,6 +517,18 @@ class IonicHealth:
                                     (float(d) for i, d in enumerate(moves, 1) if (i in self.ads) == selected),
                                     default=None,
                                 )
+            if step_vectors is None or not self.ads or len(self.ads) >= len(forces.last):
+                self.displacements = None
+            else:
+                if self.displacements is None:
+                    self.motion_start = self.frames[-1]["step"]
+                    self.displacements = step_vectors.copy()
+                else:
+                    self.displacements += step_vectors
+                row["substrate_motion"] = _substrate_motion(
+                    self.displacements, self.ads, self.normal,
+                    forces.mask if not forces.mask_warning else None, self.motion_start,
+                )
             self.previous = forces.last_positions if valid_cell else None
             self.previous_cell = cell if valid_cell else None
             self.previous_move = move
@@ -599,14 +640,14 @@ class IonicHealth:
                 atoms = read(
                     structure or directory / "POSCAR", format="vasp", do_not_split_by_at_sign=True
                 )
-                geometry = self.reference["geometry"]
+                first = self.reference["geometry"]
                 # Bind the input mask to the first printed geometry. A restart
                 # POSCAR often has identical species but different coordinates.
                 if (
-                    atoms.get_chemical_symbols() == geometry["species"]
-                    and np.allclose(atoms.cell, geometry["cell_angstrom"], rtol=0, atol=2e-5)
+                    atoms.get_chemical_symbols() == first["species"]
+                    and np.allclose(atoms.cell, first["cell_angstrom"], rtol=0, atol=2e-5)
                 ):
-                    _, distances = find_mic(atoms.positions - geometry["positions_angstrom"], atoms.cell)
+                    _, distances = find_mic(atoms.positions - first["positions_angstrom"], atoms.cell)
                     if np.all(distances <= 2e-5):
                         reference = self.reference
             except (OSError, ValueError, IndexError, KeyError, RuntimeError, StopIteration, np.linalg.LinAlgError):
@@ -623,7 +664,13 @@ class IonicHealth:
             "endpoint_force_below_negative_ediffg": force < -threshold
             if force is not None and threshold is not None and threshold < 0
             else None,
-            "last_converged_geometry": geometry,
+            "last_converged_geometry": geometry if self.capture_geometry or reference else None,
+            **({"substrate_motion_scope": (
+                "Equal-weight mean over all non-adsorbates, including fixed atoms. Sum of successive "
+                "3D minimum-image moves from the first contiguous, same-cell force step in this "
+                "segment; assumes consistent atom order and short steps. Residuals exclude translation "
+                "only. Not a clean-slab comparison or a reconstruction verdict."
+            )} if self.ads else {}),
             "segments": self.segments,
             "warning_counts": dict(self.warnings),
             "surface_normal": self.normal,

@@ -95,14 +95,18 @@ def test_force_reference_never_substitutes_a_later_step(tmp_path, converged, ele
         "direct lattice vectors     reciprocal lattice vectors\n"
         "5 0 0 .2 0 0\n0 5 0 0 .2 0\n0 0 5 0 0 .2\n"
         + frame(1, -1.25, converged)
-        + frame(2, 0.02)
+        + frame(2, 0.02).replace("0 0 1 0 0", "0 0 1.25 0 0")
     )
     assert "first_force_reference" not in stream_outcar_summary(path, health_options={})["trajectory_health"]
     h = stream_outcar_summary(path, 128, health_options={"include_force_reference": True})["trajectory_health"]
     ref = h["first_force_reference"]
     if not converged or element != "Cu":
+        assert h["last_converged_geometry"] is None
         assert ref is None
         return
+    assert ref["geometry"]["positions_angstrom"][1][2] == 1
+    assert h["last_converged_geometry"]["step"] == 2
+    assert h["last_converged_geometry"]["positions_ang"][1][2] == 1.25
     assert ref["geometry"]["species"] == ["Cu", "H"]
     assert ref["force_basis"] == "raw"
     assert ref["forces_ev_per_angstrom"][1][2] == -1.25
@@ -274,3 +278,34 @@ def test_total_cell_spin_is_not_the_local_x_projection(tmp_path):
     rows = stream_outcar_summary(path, 128, health_options=options)["trajectory_health"]["segments"][0]["frames"]
     assert [row["cell_magnetization_mu_b"] for row in rows] == [5.0, None, None]
     assert all(row["adsorbate_projected_x_mu_b"] == -.2 for row in rows)
+
+
+def test_substrate_translation_and_residual_restart_at_optimizer_cell_and_step_boundary(tmp_path):
+    cell = "direct lattice vectors reciprocal lattice vectors\n5 0 0\n0 5 0\n0 0 5\n"
+    (tmp_path / "POSCAR").write_text(
+        "Cu2H\n1\n5 0 0\n0 5 0\n0 0 5\nCu H\n2 1\nSelective dynamics\nCartesian\n"
+        "0 0 0 F F F\n4.9 2 0 T T T\n0 0 1 T T T\n"
+    )
+
+    def step(n, x, z):
+        return frame(n, .04).replace("0 0 1 0 0", f"{x} 2 0 0 0 .1\n 0 0 {z} 0 0")
+
+    path = tmp_path / "OUTCAR"
+    path.write_text(
+        "IBRION = 2\n" + cell + step(1, 4.9, 1) + step(2, .1, 1.1) + step(3, .3, 1.2)
+        + "IBRION = 1\n" + step(4, .5, 1.3) + step(5, .7, 1.4)
+        + step(7, .9, 1.5) + cell.replace("5 0 0", "6 0 0") + step(8, 1, 1.6)
+    )
+    options = {"adsorbate_indices_1based": [3], "surface_normal": [0, 0, 2]}
+    a, b = stream_outcar_summary(path, 128, health_options=options)["trajectory_health"]["segments"]
+    last = a["frames"][-1]
+    assert last["fixed_raw_max_ev_per_ang"] == 9
+    assert last["substrate_active_max_ev_per_ang"] == .1
+    data = last["substrate_motion"]
+    assert data["from_step"] == 1 and data["fixed_max_displacement_ang"] == 0
+    assert data["translation_ang"] == pytest.approx([.2, 0, 0])
+    assert data["residual_max_ang"] == pytest.approx(.2)
+    assert data["adsorbate_relative_translation_ang"] == pytest.approx([-.2, 0, .2])
+    assert data["adsorbate_relative_normal_ang"] == pytest.approx(.2)
+    assert b["frames"][1]["substrate_motion"]["from_step"] == 4
+    assert all("substrate_motion" not in b["frames"][i] for i in (0, 2, 3))
