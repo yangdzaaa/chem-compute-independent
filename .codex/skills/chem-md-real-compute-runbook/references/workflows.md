@@ -2448,6 +2448,8 @@ For large growing trajectories use `md_analysis_interface` with `detail="density
 
 `basis` 可取 lab（含仿射运动）或 nonaffine，`component` 为 parallel、normal 或 total，对应 2、1、3 维。仅同滞后网格等权汇总，不按块数或重叠原点数加权。拟合支撑不一致时不给合并斜率，检查原始时钟或提供 step_clock。保留非正斜率，检查 nonpositive_slope_seeds。正的均值斜率可用 fit_handoff.arguments 直接调 md_analysis_diffusion_from_msd，核对实际拟合窗、残差和对数斜率；受控模式另补证据引用。比较图 msd-0.png 和可编辑 msd-0.plot.json 按条件编号，竖线表示共同拟合窗端点；单副本误差棒是块 SEM，多副本仅对均值画副本间 SEM，逐行数值在 msd.csv。副本独立性、扩散区间和有限尺寸影响仍须另验。
 
+**先分清参考系。** `block_msd.lab_msd_nm2` 和 `nonaffine_msd_nm2` 未扣除参考组位移。声明 `drift_atoms` 时，只有方向曲线（含 total）和据此生成的 `msd_comparison`、图表与拟合使用相对位移（`atom_relative_msd` 或 `molecular_com_relative_msd`）。图题标出相对参考，CSV 额外给 `drift_reference_count` 及前八个零基索引 `drift_reference_first_indices`；完整组看各副本记录。参考原子自身运动会改变斜率，拿另一颗活动水作参考不能当成消除整体漂移后的绝对自扩散。
+
 **只有图和 msd.csv 时。** 方向 MSD 的原生拟合也会在原窗内导出 `log_log_exponent`；`log_log_point` 标出参与对数拟合的正值点，算不出时查 `log_log_unavailable`。同一曲线各行重复的是同一个指数，不是独立样本。指数近 2 提示弹道运动，即使线性拟合看似良好也不宜报告扩散系数；近 1 仍需核实窗敏感性和采样。旧表没有指数时，按条件、方向和序列分组，优先取 `series=mean`，没有均值则按 seed 分开。将 `fit_point=True` 的 `lag_ps`、`msd_nm2` 按滞后递增交给 `md_analysis_diffusion_from_msd`，声明 ps、nm^2、对应维数和实际首末滞后。不要从 PNG 读数或合并不同曲线。
 
 ### 非均匀采样下的层内斜率对照

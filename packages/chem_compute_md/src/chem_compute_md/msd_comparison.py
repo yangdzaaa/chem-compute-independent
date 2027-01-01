@@ -197,13 +197,20 @@ def compare_msd(
         weighting = "equal replica means; within each run, observed origin pairs per lag"
     elif basis and component and not (marker or layer_nm or cohort):
         members = [_curve(run, basis, component) for run in runs]
+        relative = any(m["drift_reference_atom_indices"] for m in members)
         if any(m["molecules"] or m["molecule_blocks"] for m in members):
             scope = "Molecular COM traces require the same bond graphs and masses to pool."
         elif all(m["mobile_selection"] == "carbon_and_nitrogen" for m in members):
             scope = "All selected C/N atoms, not residence conditioned."
         else:
+            kind = "relative" if relative else "self"
+            scope = f"Atom {kind} MSD for the selected tracers, not molecular COM or layer conditioned."
+        if relative:
             scope = (
-                "Atom self MSD for the selected tracers, not molecular COM or layer conditioned."
+                "Directional MSD with drift references uses displacement relative to the "
+                "equal-weight mean displacement of those atoms. A moving reference can "
+                "change the slope; do not interpret it as absolute self-diffusion. "
+                + scope
             )
         weighting = "equal replica means; within each run, complete disjoint blocks"
     else:
@@ -284,6 +291,12 @@ def compare_msd(
         for m in members
     ):
         return dict(result, status="different_drift_reference")
+    if not region and first["drift_reference_atom_indices"]:
+        result["observable"] = (
+            "molecular_com_relative_msd" if first["molecules"] or first["molecule_blocks"]
+            else "atom_relative_msd"
+        )
+        result["drift_reference_count"] = len(first["drift_reference_atom_indices"])
     if not region and len(runs) > 1:
         evidence = [observation_keys(run) for run in runs]
         overlaps = [

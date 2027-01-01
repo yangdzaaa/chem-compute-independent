@@ -93,6 +93,9 @@ def test_directional_comparison_stdio(tmp_path):
             with (bundle / "msd.csv").open() as stream:
                 rows = list(csv.DictReader(stream))
             assert len(rows) == 9 and rows[-1]["sem_kind"] == "replica"
+            assert all(row["drift_reference_count"] == "1" for row in rows)
+            assert all(row["drift_reference_first_indices"] == "0" for row in rows)
+            assert "relative to atom 0" in plot["title"]
             assert float(rows[-1]["msd_nm2"]) == pytest.approx(expected[-1])
             assert float(rows[-1]["log_log_exponent"]) == diagnostics["log_log_exponent"]
             assert all(row["log_log_point"] == "True" and not row["refit_status"] for row in rows)

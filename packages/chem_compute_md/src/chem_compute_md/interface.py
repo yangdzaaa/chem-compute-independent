@@ -1636,6 +1636,12 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             from chem_compute_md.msd_sites import summarize_sites
 
             summarize_sites(result["block_msd"], top, symbols)
+            if result["block_msd"]["directional"]["drift_reference_atom_indices"]:
+                result["limitations"] = (
+                    "Raw lab_msd_nm2 and nonaffine_msd_nm2 do not subtract drift. "
+                    "Directional fits use relative motion, not absolute self-diffusion. "
+                    + result["limitations"]
+                )
         if rdf_only or msd_only:
             result["rdf" if rdf_only else "block_msd"]["element_source"] = element_source
             if element_source in ("parsed_unverified", "unresolved_openmm_elements"):

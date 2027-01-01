@@ -29,6 +29,10 @@ def msd_files(conditions: list[Record]) -> list[tuple[str, bytes]]:
         else ()
     )
     stream = io.StringIO(newline="")
+    has_reference = any(
+        run.get("drift_reference_atom_indices")
+        for condition in conditions for run in condition["msd_comparison"]["replicas"]
+    )
     writer = csv.writer(stream)
     writer.writerow(
         [
@@ -61,6 +65,7 @@ def msd_files(conditions: list[Record]) -> list[tuple[str, bytes]]:
             "log_log_point",
             "shared_lag",
             "comparison_status",
+            *(["drift_reference_count", "drift_reference_first_indices"] if has_reference else []),
             *counts,
         ]
     )
@@ -72,6 +77,7 @@ def msd_files(conditions: list[Record]) -> list[tuple[str, bytes]]:
         datasets: list[Record] = []
         for j, curve in enumerate(series):
             aggregate = curve is motion
+            refs = (series[0] if aggregate else curve).get("drift_reference_atom_indices") or []
             fit = motion if aggregate else curve.get("fit") or {}
             support = curve.get("fit_lag_ps") or []
             review = (motion.get("mean_fit") if aggregate else fit) or {}
@@ -131,6 +137,7 @@ def msd_files(conditions: list[Record]) -> list[tuple[str, bytes]]:
                         else None,
                         t in motion["shared_lag_ps"] if motion.get("shared_lags_only") else None,
                         motion["status"],
+                        *([len(refs), ",".join(map(str, refs[:8]))] if has_reference else []),
                         *(curve[key][k] if key in curve else None for key in counts),
                     ]
                 )
@@ -150,6 +157,8 @@ def msd_files(conditions: list[Record]) -> list[tuple[str, bytes]]:
                 if curve.get("seed") is not None
                 else "Run"
             )
+            if refs and motion["status"] == "different_drift_reference":
+                label += f" (relative to {len(refs)} atoms)"
             if len(series) == 1 and errors is not None:
                 label += " (block SEM)"
             if len(series) == 1 and other:
@@ -194,6 +203,11 @@ def msd_files(conditions: list[Record]) -> list[tuple[str, bytes]]:
                 )
         support = motion.get("fit_lag_ps")
         title = f"{motion['basis']} {motion['component']} MSD"
+        if motion.get("drift_reference_count"):
+            refs = series[0]["drift_reference_atom_indices"]
+            title += f" relative to atom {refs[0]}" if len(refs) == 1 else f" relative to {len(refs)} atoms"
+        elif motion["status"] == "different_drift_reference":
+            title += " (different drift references)"
         if motion["status"] == "shared_replica_samples":
             title += " (shared samples; runs only)"
         elif motion.get("shared_lags_only"):

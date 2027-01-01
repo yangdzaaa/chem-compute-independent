@@ -1,5 +1,7 @@
 """Use named tracer and drift groups without confusing atom motion and COM."""
 
+import csv
+import json
 from pathlib import Path
 
 import numpy as np
@@ -67,6 +69,14 @@ def test_router_motion_selector_roundtrip(tmp_path, monkeypatch):
     assert block["resolved_groups"]["mobile_atoms"]["first_indices"] == [1, 2]
     assert block["resolved_groups"]["drift_atoms"]["first_indices"] == [0]
     saved = compact["profile_report"]["conditions"][0]
+    assert "do not subtract drift" in compact["limitations"]
+    assert saved["msd_comparison"]["observable"] == "atom_relative_msd"
+    assert saved["msd_comparison"]["drift_reference_count"] == 1
+    title = json.loads((tmp_path / "motion/msd-0.plot.json").read_text())["title"]
+    assert "relative to atom 0" in title
+    with (tmp_path / "motion/msd.csv").open() as stream:
+        rows = list(csv.DictReader(stream))
+    assert rows and all(row["drift_reference_first_indices"] == "0" for row in rows)
     member = saved["msd_comparison"]["replicas"][0]
     assert "mobile_atom_indices" not in member
     # H1 flips in x; H2 flips in both x and y relative to the translating oxygen.
