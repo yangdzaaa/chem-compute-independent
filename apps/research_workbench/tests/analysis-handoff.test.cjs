@@ -479,3 +479,57 @@ test("read-only plot history ignores late replies and leaves current draft and v
   assert.equal(context.saveRequest().base_sha256,"current");
   context.clearResults();
 });
+
+test("multi-part log reads use one-based controls, never replay a save, and remain project scoped", async () => {
+  const {context,get}=await open("file=series.out");
+  const sent=[];
+  context.fetch=async(url,init)=>{
+    const body=JSON.parse(init.body); sent.push(body);
+    const i=body.segment_index??1;
+    const source={segment_count:2,segment_index:i,start_line:1+i*10,end_line:10+i*10};
+    const document={source,engine:"orca",analysis_id:"analysis."+i};
+    return {ok:true,json:async()=>({status:"ok",document,analysis_binding:{project_id:"A",
+      engine:"orca",analysis_id:document.analysis_id,source_path:body.source_path,segment_index:body.segment_index}})};
+  };
+  await context.execute(context.requestBody());
+  assert.match(get("segment-note").textContent,/第 2.*2 段.*11.*20/);
+  get("operation").value="ir";
+  get("output").value="never.json";
+  get("options").value='{"plot_path":"never.plot.json"}';
+  get("segment").value="1";
+  await context.execute(context.segmentRequest());
+  assert.deepEqual(sent[1],{operation:"import",engine:"orca",source_path:"series.out",segment_index:0});
+  assert.equal(context.location.searchParams.get("segment_index"),"0");
+  assert.match(get("segment-note").textContent,/第 1.*2 段.*1.*10/);
+  assert.equal(context.requestBody().analysis_binding.segment_index,0);
+  get("operation").value="import";
+  assert.equal(context.requestBody().operation,"export_data");
+  get("output").value="";
+  get("source").value="different.out";
+  context.updateControls();
+  assert.equal(get("segment-picker").hidden,true);
+  assert.equal(context.requestBody().segment_index,undefined);
+  get("source").value="series.out";
+  get("project").value="B"; context.changeProject();
+  assert.equal(get("segment-picker").hidden,true);
+  get("project").value="A"; context.changeProject();
+  assert.equal(get("segment-picker").hidden,false);
+  assert.equal(context.requestBody().segment_index,0);
+  get("document").value="unsaved";
+  get("segment").value="2";
+  await context.execute(context.segmentRequest());
+  assert.equal(get("document").value,"unsaved");
+  assert.equal(sent.length,2);
+});
+
+test("task-bound records cannot switch log segments even when the document carries source metadata", async () => {
+  const {get,context}=await open("task=first");
+  const result={analysis_id:"old",engine:"gaussian",source:{segment_count:3,segment_index:2}};
+  context.fetch=async()=>({ok:true,json:async()=>({status:"ok",result,analysis_binding:{
+    analysis_id:"old",engine:"gaussian",task_id:"first",project_id:"A"}})});
+  await context.execute({operation:"from_task",task_id:"first"});
+  assert.equal(get("segment-picker").hidden,true);
+  get("segment").value="1";
+  assert.throws(()=>context.segmentRequest(),/段号/);
+  assert.equal(context.location.searchParams.get("task"),"first");
+});

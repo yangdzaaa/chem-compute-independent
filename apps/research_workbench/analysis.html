@@ -7,6 +7,11 @@
 <nav><a id="workbench" href="./">返回项目工作台</a></nav>
 <h1>高级分析与出图</h1><p>读取项目中的计算结果，保存分析、图形与场景。人和 Agent 可接续编辑同一文件。</p>
 <p id="origin" class="hint" role="status"></p>
+<form id="segment-picker" hidden>
+<span id="segment-note"></span>
+<input id="segment" aria-label="读取日志段号（从 1 开始）" type="number" min="1" step="1" required>
+<button id="read-segment" type="submit">只读切换日志段</button>
+</form>
 <form id="analysis-form">
 <div class="fields">
 <label>项目<select id="project" required><option value="">请选择项目</option></select></label>

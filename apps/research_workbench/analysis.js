@@ -25,7 +25,7 @@ const isPlot = doc => doc?.schema_version === "chem.compute.scientific-plot.v1";
 const spectra = new Set(["ir","raman","uv_vis"]);
 const molecularViews = new Set(["scene","vibration","orbitals","tables","trajectory","ir","uv_vis","raman","export_data"]);
 const documentViews = new Set([...molecularViews,"plot_export","slice_export","render","animation","sequence"]);
-let analysisBinding = null, taskOutput = "", generation = 0;
+let analysisBinding = null, taskOutput = "", logSegment = null, generation = 0;
 let active = "", revision = null, savedText = "", pending = false;
 for (const [value,label] of Object.entries(labels)) $("operation").add(new Option(label,value));
 function chooseOperation(){
@@ -192,15 +192,44 @@ function pathValue(id){
   const value = $(id).value;
   return value.trim() ? value : "";
 }
+function segmentScope(source){
+  const {segment_count:count,segment_index:index,start_line:start,end_line:end} = source || {};
+  if (!Number.isSafeInteger(count) || count < 2 || !Number.isSafeInteger(index) || index < 0 || index >= count)
+    return null;
+  const lines = Number.isSafeInteger(start) && start > 0 && Number.isSafeInteger(end) && end >= start
+    ? ` · 第 ${start}–${end} 行` : "";
+  return {count, index, note:`已读取第 ${index+1} 段，共 ${count} 段${lines}`};
+}
+function sameLog(){
+  return analysisBinding?.source_path && !analysisBinding.task_id && !$("task").value.trim() &&
+    analysisBinding.project_id === active &&
+    analysisBinding.source_path === pathValue("source") && analysisBinding.engine === $("engine").value;
+}
+function segmentRequest(){
+  const n = Number($("segment").value);
+  if (!sameLog() || !logSegment || pathValue("path") || !Number.isSafeInteger(n) || n < 1 || n > logSegment.count)
+    throw new Error("请核对日志来源和段号。");
+  // Do not replay output paths, plot options or any other operation on a segment change.
+  return {operation:"import",engine:analysisBinding.engine,source_path:analysisBinding.source_path,segment_index:n-1};
+}
 function updateControls(){
   const path = pathValue("path");
   $("project").disabled = pending;
   for (const id of fields) $(id).disabled = pending || !active;
   $("run").disabled = pending || !active;
   $("save").disabled = pending || !active || !path || !$("document").value.trim();
+  $("segment-picker").hidden = !(logSegment && sameLog() && !path);
+  $("read-segment").disabled = $("segment").disabled = pending;
+  if (!$("segment-picker").hidden) {
+    $("segment-note").textContent = logSegment.note;
+    $("segment").max = String(logSegment.count);
+    $("segment").value = String(logSegment.index + 1);
+  }
   const viewingFile = path && documentViews.has($("operation").value);
   $("origin").textContent = analysisBinding && viewingFile
     ? `使用分析文件 ${path}，不复用上次读取的任务或原始输出。清空文件路径可返回原来源。`
+    : analysisBinding?.source_path && !sameLog()
+    ? `上次读取 ${analysisBinding.engine} · ${analysisBinding.source_path}。来源已更改，请先重新读取。`
     : analysisBinding
     ? `复用 ${analysisBinding.engine} · ${analysisBinding.task_id || analysisBinding.source_path}${taskOutput} · 科学结论待复核。原读取操作填“保存到”可保存本次结果为 JSON，留空可重新读取。分析文件路径留空可继续查看表格、轨道、光谱或生成场景。`
     : "";
@@ -211,12 +240,13 @@ function updateControls(){
 function changeProject(){
   generation++;
   if (active) drafts.set(active, {
-    values: Object.fromEntries(fields.map(id => [id, $(id).value])), revision, savedText, analysisBinding, taskOutput,
+    values: Object.fromEntries(fields.map(id => [id, $(id).value])), revision, savedText, analysisBinding, taskOutput, logSegment,
   });
   active = $("project").value;
   const draft = drafts.get(active);
   drafts.delete(active);
   analysisBinding = draft?.analysisBinding || null;
+  logSegment = draft?.logSegment || null;
   taskOutput = draft?.taskOutput || "";
   revision = draft?.revision || null;
   savedText = draft?.savedText || "";
@@ -260,7 +290,7 @@ function updateReadLink(){
 }
 $("project").addEventListener("change",changeProject);
 $("operation").addEventListener("change",updateControls);
-for (const id of ["path","document"]) $(id).addEventListener("input",updateControls);
+for (const id of ["path","document","source","engine","task"]) $(id).addEventListener("input",updateControls);
 window.addEventListener("beforeunload",event=>{
   if ($("document").value !== savedText || [...drafts.values()].some(d => d.values.document !== d.savedText)) {
     event.preventDefault();
@@ -303,6 +333,9 @@ function requestBody(){
     engine:$("engine").value,parameters:JSON.parse($("parameters").value || "{}")};
   for (const [id,key] of [["source","source_path"],["path","path"],["output","output_path"],["stem","output_stem"]])
     if (pathValue(id)) body[key] = pathValue(id);
+  if (body.operation === "import" && sameLog() && body.source_path === analysisBinding.source_path &&
+      body.segment_index === undefined && analysisBinding.segment_index !== undefined)
+    body.segment_index = analysisBinding.segment_index;
   selectDataWriter(body);
   // The user is saving the result on screen. Importing the same path again
   // could silently save a different calculation after the file was replaced.
@@ -463,6 +496,7 @@ async function execute(body,automaticLog=false){
           throw new Error("来源与当前项目不一致。");
         analysisBinding = binding;
         taskOutput = recordedOutput(loaded.source,binding.task_id);
+        logSegment = binding.source_path ? segmentScope(loaded.source) : null;
         $("task").value = binding.task_id || "";
         $("path").value = "";
         $("source").value = binding.source_path || "";
@@ -538,6 +572,18 @@ function submit(build,automaticLog=false){
   try{void execute(build(),automaticLog);}
   catch(error){clearResults();$("status").textContent="操作未完成";$("result").textContent=String(error);}
 }
+$("segment-picker").addEventListener("submit",async event=>{
+  event.preventDefault();
+  try {
+    const body = segmentRequest(), previous = analysisBinding, epoch = generation;
+    const options = JSON.parse($("options").value || "{}");
+    await execute(body);
+    if (epoch === generation && previous === analysisBinding) updateControls();
+    if (epoch === generation && previous !== analysisBinding && sameLog() && analysisBinding.segment_index === body.segment_index &&
+        options?.segment_index !== undefined && options.segment_index !== body.segment_index)
+      $("options").value = JSON.stringify({...options,segment_index:body.segment_index},null,2);
+  } catch (error) { $("status").textContent=String(error); }
+});
 $("analysis-form").addEventListener("submit",event=>{event.preventDefault();submit(requestBody);});
 $("save").addEventListener("click",()=>submit(saveRequest));
 updateControls();
@@ -568,6 +614,7 @@ void fetch("/api/projects?view=mounts").then(r=>r.json()).then(catalog=>{
   } else if (file) {
     // Single-line inputs strip newlines, potentially selecting a different file.
     if (/[\r\n]/.test(file)) { $("status").textContent = "文件名含换行，无法在此安全读取。"; return; }
+    let segment;
     const engine = entry.get("engine");
     const explicit = engine === "gaussian" || engine === "orca";
     if (/\.json$/i.test(file)) {
@@ -582,10 +629,10 @@ void fetch("/api/projects?view=mounts").then(r=>r.json()).then(catalog=>{
           $("status").textContent = "日志段号无效，请核对来源。";
           return;
         }
-        $("options").value = JSON.stringify({segment_index:Number(index)});
+        segment = Number(index);
       }
       $("engine").value = explicit ? engine : /\.(out|hess)$/i.test(file) ? "orca" : "gaussian";
     } else { $("status").textContent = "请选择已保存的分析文档、计算输出或 CUBE 文件。"; return; }
-    chooseOperation(); submit(requestBody,!explicit && /\.(log|out)$/i.test(file));
+    chooseOperation(); submit(() => segment === undefined ? requestBody() : {...requestBody(),segment_index:segment},!explicit && /\.(log|out)$/i.test(file));
   }
 }).catch(error=>{$("status").textContent="无法读取项目："+String(error);});
