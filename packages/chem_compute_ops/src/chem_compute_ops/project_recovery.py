@@ -216,7 +216,15 @@ def recover_final_geometry(runtime: Any, arguments: dict[str, Any], source: Any,
         with tempfile.TemporaryDirectory(prefix="geometry-", dir=scratch_root) as temporary:
             selected = Path(temporary) / output_name
             write_new_bytes(selected, geometry)
-            contents = engine.final_geometry_inputs(originals, selected, source)
+            orca_report: dict[str, Any] = {}
+            if engine.engine_id == "orca":
+                if "frame_index" in arguments:
+                    raise ValueError("orca_recovery_explicit_frame_not_supported")
+                contents = engine.final_geometry_inputs(
+                    originals, selected, source, recovery_report=orca_report, source_bytes=output,
+                )
+            else:
+                contents = engine.final_geometry_inputs(originals, selected, source)
         if not contents:
             raise ValueError("recovery_original_inputs_missing")
         name = "POSCAR" if engine.engine_id == "vasp" else Path(str(source["input_file"])).name
@@ -270,6 +278,9 @@ def recover_final_geometry(runtime: Any, arguments: dict[str, Any], source: Any,
             "source_artifact": {"name": output_name, "relative_path": str((parent / output_name).relative_to(project)),
                                 **output_identity}, "child_input_identity": identity}
         report = None
+        if orca_report:
+            report = orca_report
+            lineage["recovery_report"] = report
         if engine.engine_id == "vasp":
             report = geometry_recovery_report(
                 arguments, {k: v["sha256"] for k, v in original_identity.items()},

@@ -46,6 +46,55 @@ def _external_geometry(container: dict[str, Any], content: bytes) -> dict[str, A
     return geometry
 
 
+def _evaluated_trial(raw: bytes, parsed: dict[str, Any]) -> dict[str, Any]:
+    """Match each energy to the printed frame in the same SCF interval."""
+    from .irc import ANGSTROM_TABLE, printed_frame
+    from .results import final_energy_records
+
+    if hashlib.sha256(raw).hexdigest() != parsed.get("source_sha256"):
+        raise ValueError("orca_recovery_log_revision_mismatch")
+    text = raw.decode("utf-8", errors="replace")
+    data = parsed["cclib"]["data"]
+    frames = data["atomcoords"]
+    headers = list(ANGSTROM_TABLE.finditer(text))
+    if len(headers) != len(frames):
+        raise ValueError("orca_recovery_frame_sequence_unverified")
+    failed = re.compile(r"(?i)\bSCF (?:(?:HAS )?NOT CONVERGED|DID NOT CONVERGE|FAILED)\b")
+    converged = re.compile(r"(?i)\bSCF CONVERGED AFTER\b")
+    excluded_last: dict[str, Any] | None = None
+    for index in reversed(range(len(headers))):
+        header = headers[index]
+        stop = headers[index + 1].start() if index + 1 < len(headers) else len(text)
+        section = text[header.end():stop]
+        try:
+            numbers, positions = printed_frame(text, "recovery", header.end(), stop)
+        except (ValueError, KeyError) as exc:
+            raise ValueError("orca_recovery_frame_sequence_unverified") from exc
+        if numbers != data["atomnos"] or positions != frames[index]:
+            raise ValueError("orca_recovery_frame_sequence_unverified")
+        records = list(final_energy_records(section))
+        marker = list(converged.finditer(section))
+        if failed.search(section):
+            reason = "scf_not_converged"
+        elif len(records) != 1 or records[0][1] is None:
+            reason = "single_final_energy_unverified"
+        elif len(marker) != 1 or marker[0].start() > section.find("FINAL SINGLE POINT ENERGY"):
+            reason = "scf_convergence_unverified"
+        else:
+            start_line = text.count("\n", 0, header.start()) + 1
+            return dict(
+                selection="last_scf_evaluated_trial_not_stationary", frame_index=index, frame_count=len(frames),
+                segment_index=parsed["current_segment"]["segment_index"], source_sha256=parsed["source_sha256"],
+                geometry_line=start_line, energy_line=start_line + section.count("\n", 0, records[0][0]),
+                energy_hartree=records[0][1], discarded_frame_count=len(headers) - index - 1,
+                excluded_last_frame=excluded_last, optimization_converged=False,
+                normal_termination=parsed["normal_termination"], readback_verified=False,
+            )
+        if excluded_last is None:
+            excluded_last = dict(frame_index=index, reason=reason)
+    raise ValueError("orca_recovery_no_scf_evaluated_geometry")
+
+
 def memory_mb(value: str) -> int | float:
     match = re.fullmatch(r"(\d+)([KMGT])B?", value, re.I)
     if not match or not int(match[1]):
@@ -284,7 +333,8 @@ class OrcaProjectEngine(NativeProjectEngine):
         }
 
     def final_geometry_inputs(
-        self, inputs: dict[str, bytes], output: Path, arguments: dict[str, Any]
+        self, inputs: dict[str, bytes], output: Path, arguments: dict[str, Any], *,
+        recovery_report: dict[str, Any] | None = None, source_bytes: bytes | None = None,
     ) -> dict[str, bytes]:
         name = Path(arguments["input_file"]).name
         parsed = parse_output(output)
@@ -313,7 +363,19 @@ class OrcaProjectEngine(NativeProjectEngine):
             raise ValueError(",".join(binding["blockers"]))
         if binding["status"] != "verified":
             raise ValueError("orca_final_geometry_input_binding_unverified")
-        positions = data["atomcoords"][-1]
+        index = len(data["atomcoords"]) - 1
+        if (container["optimization_requested"] and not parsed.get("optimization_converged")
+                and (parsed.get("normal_termination") is False or parsed.get("optimization_failed")
+                     or parsed.get("error_markers"))):
+            observed = _evaluated_trial(source_bytes if source_bytes is not None else output.read_bytes(), parsed)
+            index = observed["frame_index"]
+            if recovery_report is not None:
+                recovery_report.update(observed, keywords=container["keywords"], charge=container["charge"],
+                                       multiplicity=container["multiplicity"],
+                                       constraints_requested=container["constraints_requested"])
+        if "frame_index" in arguments and (type(arguments["frame_index"]) is not int or arguments["frame_index"] != index):
+            raise ValueError("orca_recovery_requested_frame_not_selected")
+        positions = data["atomcoords"][index]
         if not complete_coordinates(positions, len(original["symbols"])):
             raise ValueError("orca_complete_final_geometry_unavailable")
         if external and container["input_length_unit"] == "bohr":
