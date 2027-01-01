@@ -341,6 +341,13 @@ def test_builder_to_initial_site_ticks_and_reopened_energy_plot(tmp_path, monkey
     relative = _call(config)
     assert relative["configuration_comparison"]["delta_ev_per_cell"] == pytest.approx(-.2)
     assert relative["rows"][1]["substrate_indices_1based"] == [1, 2]
+    assert "Energy only" in relative["configuration_comparison"]["site_interpretation"]
+    config["endpoint_check"] = dict(same_order=True, ranges={"C-Pt": [.6, 1.2], "Pt-Pt": [.5, 1.35]},
+                                    symprec_A=1e-4)
+    distinct = _call(config)["endpoint_summary"]
+    assert distinct["by_final_contacts"] == {"top_like": [1], "bridge_like": [2]}
+    assert distinct["geometry_equivalence"]["groups"] == [[1], [2]]
+    assert distinct["original_label_review_indices"] == []
     one, two, other = result["rows"]
     assert one["initial_site"]["slab_atoms_1based"] == [2]
     assert two["initial_site"]["source_sha256"] == "sha256:" + sha256(slab.read_bytes()).hexdigest()
@@ -434,6 +441,12 @@ def test_builder_to_initial_site_ticks_and_reopened_energy_plot(tmp_path, monkey
     assert geometry["skipped"] == [{"index": 3, "reason": "unverified"}]
     assert [r["energy_ev"] for r in matched["rows"]] == [r["energy_ev"] for r in result["rows"]]
     assert matched["rows"][1]["final_site"]["geometry_group_indices"] == [1, 2]
+    relative = _call(config)
+    assert relative["endpoint_summary"]["geometry_equivalence"]["groups"] == [[1, 2]]
+    assert relative["endpoint_summary"]["original_label_review_indices"] == [1]
+    assert "energy_review_indices" not in relative["endpoint_summary"]
+    assert "same final geometry" in relative["configuration_comparison"]["site_interpretation"]
+    assert relative["configuration_comparison"]["delta_ev_per_cell"] == pytest.approx(-.2)
     # A periodic image still matches, but a height change at the same contact type does not.
     from ase.io import write
 

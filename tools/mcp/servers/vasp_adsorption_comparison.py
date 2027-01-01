@@ -230,7 +230,9 @@ def _geometry_groups(rows: list[JsonDict], frames: dict[int, JsonDict], toleranc
     )
 
 
-def _endpoint_summary(rows: list[JsonDict], frames: dict[int, JsonDict], check: JsonDict) -> JsonDict:
+def _endpoint_summary(
+    rows: list[JsonDict], frames: dict[int, JsonDict], check: JsonDict, *, configuration_only: bool = False,
+) -> JsonDict:
     groups: dict[str, list[int]] = defaultdict(list)
     for row in rows:
         groups[row.get("final_site", {}).get("assessment", "unverified")].append(row["index"])
@@ -240,10 +242,13 @@ def _endpoint_summary(rows: list[JsonDict], frames: dict[int, JsonDict], check: 
            if "symprec_A" in check else {}),
         original_label_review_indices=[r["index"] for r in rows if _label_review(r)],
         raw_energy_indices=[r["index"] for r in rows if r.get("energy_ev") is not None],
-        energy_review_indices=[r["index"] for r in rows if r["status"] == "review"],
-        scope="One-based rows: raw_energy_indices have covered-cell energy_ev; energy_review_indices "
-              "have an adsorption difference for review. Neither establishes the original site label. "
-              "Matching contact types do not establish identical structures.",
+        **({} if configuration_only else {
+            "energy_review_indices": [r["index"] for r in rows if r["status"] == "review"],
+        }),
+        scope="One-based rows: raw_energy_indices have covered-cell energy_ev. "
+              "Energy does not establish the original site label. Matching contact types do not "
+              "establish identical structures." + ("" if configuration_only else
+              " energy_review_indices have an adsorption difference for review."),
         **({"next_check": "Review endpoint_frame and recover the matching CONTCAR and completed force table. "
                           "Without a verified builder map, use structure_adsorption_preflight on CONTCAR "
             "with explicit adsorbate_indices, slab_indices and adsorption.ranges for contacts only. "
@@ -295,6 +300,25 @@ def _increments(rows: list[JsonDict], references: JsonDict, runs: dict[int, Vasp
             step["reason"] = "non_finite_increment"
 
 
+def _site_interpretation(summary: JsonDict) -> str:
+    """Interpret geometry separately from the numeric covered-cell difference."""
+    if not summary:
+        return "Energy only. Initial labels are not final sites. With builder maps, request endpoint_check."
+    contacts = summary["by_final_contacts"]
+    if "no_contact" in contacts or "possible_dissociation" in contacts:
+        return "Not two verified adsorbed endpoints. Check contact loss or fragmentation; not proof of desorption."
+    if set(contacts) - {"top_like", "bridge_like", "coordination_review"}:
+        return "Endpoint identity unresolved. Do not rank sites by the covered-cell difference."
+    geometry = summary.get("geometry_equivalence")
+    if not geometry:
+        return "Contact review only. Supply endpoint_check.symprec_A to check for duplicate final structures."
+    if geometry["groups"] == [[1, 2]]:
+        return "Candidate same final geometry. Audit any energy mismatch, not a difference between two sites."
+    if geometry["groups"] == [[1], [2]]:
+        return "No match under the declared tolerance. Compare final configurations only, not necessarily distinct sites."
+    return "Endpoint equivalence unresolved. Do not infer two independent sites."
+
+
 def compare_configurations(arguments: JsonDict) -> JsonDict:
     """Pair covered cells directly. Neither a missing nor an unused reference is zero."""
     from chem_compute_vasp.adsorption_method import adsorption_method_review
@@ -312,6 +336,7 @@ def compare_configurations(arguments: JsonDict) -> JsonDict:
     issues = []
     runs = {}
     rows = []
+    frames = {}
     for i, item in enumerate(items, 1):
         key = f"covered_{i}"
         root = Path(item["output_directory"]).expanduser()
@@ -340,8 +365,8 @@ def compare_configurations(arguments: JsonDict) -> JsonDict:
             if not mapped or (indices and sorted(indices) != sorted(mapped)):
                 issues.append(f"{key}:unverified_substrate_map")
             indices = mapped
-            if "endpoint_check" in arguments:
-                row["final_site"] = _endpoint(row, item, arguments["endpoint_check"], flags, {})
+        if "endpoint_check" in arguments:
+            row["final_site"] = _endpoint(row, item, arguments["endpoint_check"], flags, frames)
         if row["geometry_evidence"] == "ionic_converged":
             force = data["force_summary"]["outcar_active_max_force_ev_per_ang"]
             if force is None:
@@ -386,7 +411,10 @@ def compare_configurations(arguments: JsonDict) -> JsonDict:
         issues.append("changed_builder_sources")
     method = adsorption_method_review(runs)
     issues.extend(method["blockers"])
+    summary = (_endpoint_summary(rows, frames, arguments["endpoint_check"], configuration_only=True)
+               if "endpoint_check" in arguments else {})
     pair = dict(status="unavailable", blockers=issues, method_review=method,
+                site_interpretation=_site_interpretation(summary),
                 difference="second_minus_first", energy_convention="electronic_free_energy_TOTEN_or_e_fr_energy",
                 declared_common_basis=refs, periodic_boundary_flags=flags)
     if not issues:
@@ -400,6 +428,7 @@ def compare_configurations(arguments: JsonDict) -> JsonDict:
     return dict(
         status="partial" if issues else "review", task_id=arguments["task_id"], tool="vasp_real_adsorption_qualify",
         rows=rows, configuration_comparison=pair, adsorption_energy_ev=None,
+        **({"endpoint_summary": summary} if summary else {}),
         references_not_read=["clean_slab", "isolated_adsorbate"],
         missing_for_absolute=[k for k in ("clean_slab", "isolated_adsorbate") if k not in arguments],
         scope="Covered cell difference under declared common method, sampling and reference unit. "
