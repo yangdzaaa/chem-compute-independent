@@ -761,9 +761,22 @@ def _vibration_stability_review(goal: str) -> bool:
     )
 
 
+def _minimum_population_inventory(goal: str) -> bool:
+    """Separate duplicate-minimum screening from new optimizations and statistical weights."""
+    return bool(
+        re.search(r"优化|极小值|\b(?:optimi[sz]\w*|minima|minimum)\b", goal)
+        and re.search(r"频率|振动|\bfrequenc(?:y|ies)\b", goal)
+        and re.search(r"结果|输出|日志|\b(?:outputs?|results?|logs?)\b", goal)
+        and re.search(r"重复|去重|朝向|旋转|同一个?|\b(?:duplicates?|deduplicat\w*|rotat\w*|same)\b", goal)
+        and re.search(r"布居|丰度|占比|简并度|\b(?:populations?|degenerac\w*)\b", goal)
+        and not re.search(r"分子动力学|晶胞|周期|\b(?:vasp|md|gromacs|phonons?)\b", goal)
+        and not _new_quantum_run_requested(goal)
+    )
+
+
 def _molecular_output_inventory(goal: str) -> bool:
     """Inspect old molecular outputs before deciding on a calculation or comparison."""
-    return bool(
+    return _minimum_population_inventory(goal) or bool(
         re.search(r"分子计算|量化计算|量子化学|分子量化|\b(?:gaussian|orca|molecular calculations?)\b", goal)
         and re.search(r"以前|已有|原来|之前|旧|文件|日志|输出|\b(?:existing|previous|files?|logs?|outputs?)\b", goal)
         and re.search(r"复用|沿用|重用|还能用|\breus(?:e|able)\b", goal)

@@ -2654,6 +2654,8 @@ def test_ensemble_only_equivalent_hydrogen_permutation_is_not_population(analysi
         coords = ["0.96 0 0", f"{x} {y} 0"]
         if reversed_order:
             coords.reverse()
+        if i == 1:
+            coords = [f"{-y} {x} 0", "0 0.96 0"]  # Also rotate the relabeled copy.
         if engine == "gaussian":
             block = geometry.replace(" 2 1 0 0.97 0 0", f" 2 1 0 {coords[0]}\n 3 1 0 {coords[1]}")
             freq = freq.replace("3500.00", "1600.00 3500.00 3600.00")
@@ -2680,7 +2682,34 @@ def test_ensemble_only_equivalent_hydrogen_permutation_is_not_population(analysi
                 optimization=dict(path=f"{name}-opt.out", max_rmsd_angstrom=1e-4),
             )
         )
-    response = call(operation="reaction_free_energies", engine=engine, parameters=params)
+    outputs = {str(i): path for i, path in enumerate(
+        path for m in members for path in (m["optimization"]["path"], m["path"]))}
+    plan = call(tool="chem_compute_research_orchestrate", execute=True, available_resources=dict(local_outputs=outputs),
+                research_question="有一组优化结果和频率输出,哪些结构确实不同,哪些只是同一个极小值换了朝向,能否用于布居?")
+    assert not plan["side_effects_executed"] and not plan["plan"]["steps"]
+    assert "analysis_handoff" in plan, plan["plan"]["research_task_kinds"]
+    handoff = plan["analysis_handoff"]
+    assert not handoff["comparison_performed"] and "degeneracy" in handoff["next_action"]
+    review = handoff["summary_request"]
+    pins = {r["path"]: r["thermal_source"] for r in call(**review)["rows"]}
+    # Before assigning any multiplicity of wells, screen the three Opt sources only.
+    policy = handoff["optimization_settings_template"]
+    options = _example(engine, "optimized_inputs")["parameters"]
+    del options["optimization_source"], options["single_point_model"]
+    policy.update(options, charge=0, multiplicity=1, smiles="O")
+    policy["geometry_review"]["rmsd_angstrom"] = 0.001
+    sources = [dict(r, **pins[r["path"]]) for r in review["parameters"]["sources"]
+               if r["path"] in {m["optimization"]["path"] for m in members}]
+    geometry = call(operation=review["operation"], output_stem="review-only",
+                    parameters=dict(review["parameters"], sources=sources, optimization_review={engine: policy}))
+    assert geometry["geometry_review"][engine]["representative_outputs"] == [1, 3], geometry
+    for member in members:
+        member.update(pins[member["path"]])
+        member["optimization"].update(pins[member["optimization"]["path"]])
+    ensemble = handoff["ensemble_template"]
+    assert ensemble["parameters"] == dict(ensemble_only=True)
+    ensemble["parameters"].update(params)
+    response = call(**ensemble, engine=engine)
     first, duplicate, other = response["conformers"]
     assert first["status"] == other["status"] == "used", response
     assert (

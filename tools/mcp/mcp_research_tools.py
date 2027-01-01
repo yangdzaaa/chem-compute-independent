@@ -253,6 +253,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         _ambient_population_review,
         _bond_mode_inventory,
         _imaginary_mode_review,
+        _minimum_population_inventory,
         _molecular_output_inventory,
         _optimized_conformer_review,
         _peak_shift_inventory,
@@ -274,8 +275,9 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     question = request.research_question.casefold()
     imaginary = _imaginary_mode_review(question) and "spectroscopy" in plan.research_task_kinds
     inventory = _molecular_output_inventory(question) and "quantum_output_analysis" in plan.research_task_kinds
-    identity = _optimized_conformer_review(question)
-    stability = identity or _vibration_stability_review(question)
+    minima = inventory and _minimum_population_inventory(question)
+    identity = not minima and _optimized_conformer_review(question)
+    stability = identity or (not minima and _vibration_stability_review(question))
     scan = next((k for k in ("scan_barrier", "scan_minimum") if k in plan.research_task_kinds), None)
     reuse = "conformer_reuse" in plan.research_task_kinds
     irc = "transition_state_irc" in plan.research_task_kinds and re.search(
@@ -298,7 +300,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     if ((scan or imaginary) and batch) or (stability and len(sources) != 2):
         return None
     # A single-log question with several supplied files remains ambiguous.
-    if batch and not irc and not reuse and not re.search(
+    if batch and not irc and not reuse and not minima and not re.search(
         r"分别|逐个|逐份|逐一|各自|这些|多份|一批|批量|所有|哪些文件|比较|对比|[两二三四五六七八九十0-9][份个]|"
         r"\b(?:each|these|both|compare|separately|logs|outputs|files)\b", question,
     ):
@@ -487,12 +489,33 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         recognized = [r for r in routes.values() if "engine" in r]
         if not recognized:
             return None
-        return {
+        handoff = {
             "server": "visualization", "tool": "visualization_molecular_analysis",
             "independent_sources": routes, "comparison_performed": False, "inventory_only": True,
             "summary_request": {"operation": "output_summaries", "parameters": {
                 "sources": recognized, "include_thermal_sources": True, "detail": "compact",
             }},
+        }
+        if minima:
+            return {
+                **handoff,
+                "optimization_settings_template": {"geometry_review": {"symmetry_aware": True}},
+                "ensemble_template": {"operation": "reaction_free_energies", "parameters": {"ensemble_only": True}},
+                "next_action": (
+                    "逐份核实 summary_request 的段号、收敛及频率,按引擎、物种、电子态与模型分组。"
+                    "先只对优化来源复用 summary_request,补 output_stem 及 parameters.optimization_review[engine]:"
+                    "按原记录给 optimization_settings_template 补 smiles、charge、multiplicity、electronic_model、资源及"
+                    "geometry_review.rmsd_angstrom,检查原子对应、同位素和立体化学。"
+                    "几何近似只提示重复,不是极小值证明。按来源和终态几何配对,不按文件名。"
+                    "确认温压、标准态、介质和无虚频后,按组补齐 ensemble_template 的 engine 与条件。"
+                    "species 各组给 minimum、smiles、atomnos、电荷、多重度及 RMSD 阈值;conformers "
+                    "复制频率 thermal_source,optimization 用配对优化 thermal_source 加 max_rmsd_angstrom。"
+                    "每个极小值需独立依据的正整数 degeneracy,不取文件数。缺依据只报几何分组。"
+                    "检查 duplicate_optimized_geometry、映射与排除项,partial 仅对应已接受子集。"
+                ),
+            }
+        return {
+            **handoff,
             "next_action": (
                 "执行 summary_request,按 path 对回 independent_sources。标有 reason 的文件另查原件。"
                 "默认仅当前段,多段按 segment_index 另查。核对 route、终止和收敛;未结束先查在途任务或完整日志。"
