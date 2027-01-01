@@ -178,7 +178,7 @@ def _pyscf_reported_conditions(raw: bytes) -> JsonDict:
     return result
 
 
-def _conformer_search_preview(question: str, scope: JsonDict, *, minimum: bool) -> JsonDict | None:
+def _conformer_search_preview(question: str, scope: JsonDict, *, minimum: bool, ensemble_ir: bool) -> JsonDict | None:
     """Pass one explicit, case-sensitive SMILES as data to the existing RDKit validator."""
     if (set(scope) - {"project_root", "workspace_root", "backend", "smiles"}
             or scope.get("backend", "local") != "local"
@@ -200,7 +200,20 @@ def _conformer_search_preview(question: str, scope: JsonDict, *, minimum: bool) 
         "仅在同级同态优化末帧求 Hessian,留存初末坐标、质量与日志。投影平移转动后核对模式数与虚频,"
         "只判局部极小值。无强度时只报谐频,spectroscopy_broaden_ir 等高预览不代表可见红外峰。"
     )
+    followup = (validation if minimum else
+                "确认环境、方法与授权后才做单点。力场排序和固定几何电子能都不证明量化极小值、自由能或布居。")
+    if ensemble_ir:
+        followup = (
+            "力场排序与采样次数都不是布居。逐个代表做优化与频率验证。" + validation
+            + "按优化末帧重新去重,核实物理简并度、同一方法、介质、温度和标准态,有可比自由能后才用 "
+            "reaction_free_energies 的 ensemble_only 复核 weight。按同一极小值绑定频率、振动方向和偶极导数或红外强度。"
+            "逐个给 ir_template 补 peaks(每项 frequency 为原始 cm⁻¹,intensity 为同单位峰高),统一展宽,勿逐谱归一。"
+            "对照模式位移与布居加权贡献,不能凭最强峰判定最常见构象。"
+        )
     return {
+        **({"population_inferred": False, "ir_peaks_available": False, "ir_template": {
+            "server": "spectroscopy", "tool": "spectroscopy_broaden_ir", "arguments": {"fwhm": 20},
+        }} if ensemble_ir else {}),
         "search_template": {"server": "structure", "tool": "structure_conformer_search",
                             "arguments": {"smiles": smiles, "num_conformers": 1 if minimum else 20, "write_converged_sdf": True}},
         "candidate_preview": {"server": "visualization", "tool": "visualization_molecular_analysis",
@@ -211,7 +224,7 @@ def _conformer_search_preview(question: str, scope: JsonDict, *, minimum: bool) 
             "成功后以 output_receipt.project_relative_path 为 source_path,复制 candidate_preview_parameters "
             "到 candidate_preview 的 parameters,核实 multiplicity 并选 rmsd_angstrom、symmetry_aware。"
             "指定支持的 engine 后只读复核 selection.frame_indices。可选本地 pyscf 取得代表帧 pyscf_start,"
-            + (validation if minimum else "确认环境、方法与授权后才做单点。力场排序和固定几何电子能都不证明量化极小值、自由能或布居。")
+            + followup
         ),
     }
 
@@ -257,6 +270,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         _molecular_output_inventory,
         _optimized_conformer_review,
         _peak_shift_inventory,
+        _smiles_conformer_ir,
         _vibration_stability_review,
         _water_order_review,
     )
@@ -271,6 +285,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         return _conformer_search_preview(
             request.research_question, request.available_resources,
             minimum=plan.research_task_kinds == ["molecular_minimum_review"],
+            ensemble_ir=_smiles_conformer_ir(request.research_question.casefold()),
         )
     question = request.research_question.casefold()
     imaginary = _imaginary_mode_review(question) and "spectroscopy" in plan.research_task_kinds

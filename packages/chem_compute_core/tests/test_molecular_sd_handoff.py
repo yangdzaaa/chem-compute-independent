@@ -1247,6 +1247,27 @@ def test_smiles_question_to_local_screen_and_quantum_fragments(structured_modeli
     assert "analysis_handoff" not in ask("SMILES: CCO,用机器学习筛选构象")
     aromatic = ask("SMILES 是 Cc1ccccc1,如何筛选构象?")
     assert aromatic["analysis_handoff"]["search_template"]["arguments"]["smiles"] == "Cc1ccccc1"
+    # A SMILES alone is not a vibrational result. Reuse the same search;
+    # do not propose an IR curve or a population from the MMFF order.
+    question_ir = "只给乙醇 SMILES: CCO,哪种构象常见,能不能和红外峰对应?"
+    ir_plan = ask(question_ir)
+    assert not ir_plan["side_effects_executed"] and not ir_plan["plan"]["steps"]
+    ir = ir_plan["analysis_handoff"]
+    assert not ir["population_inferred"] and not ir["ir_peaks_available"]
+    assert "优化末帧" in ir["next_action"] and "自由能" in ir["next_action"]
+    assert ir["search_template"] == search and ir["candidate_preview"] == handoff["candidate_preview"]
+    assert "analysis_handoff" not in ask(question_ir, smiles="COC")
+    assert "analysis_handoff" not in ask("SMILES: CCO,禁止筛选,哪种构象常见,怎么对应红外峰?")
+    alternative = ask("SMILES: CCCO,室温下构象比例,怎么对应 IR 峰?")
+    assert alternative["analysis_handoff"]["search_template"]["arguments"]["smiles"] == "CCCO"
+    # Separate synthetic control: position alone triggers the spectrum tool's
+    # explicit warning; this is NOT a computed peak for any screened molecule.
+    spectrum = ir["ir_template"]
+    assert "peaks" not in spectrum["arguments"]
+    warning = invoke(spectrum["server"], spectrum["tool"], **spectrum["arguments"],
+                     peaks=[dict(frequency=1000)], x_min=990, x_max=1010)
+    assert warning["missing_intensity_unit_height_preview"]["count"] == 1
+    search = ir["search_template"]
     target = root / "03_计算" / "ethanol-screen.sdf"
     result = invoke(search["server"], search["tool"], **search["arguments"], output_path=str(target))
     assert result["energy_scope"] == "converged_force_field_screening_not_gibbs"

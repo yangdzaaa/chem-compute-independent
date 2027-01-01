@@ -533,6 +533,10 @@ def _classify_goal(user_goal_text: str) -> _GoalClassification:
             and re.search(r"优化|\boptimi[sz]\w*", goal)
             and re.search(r"极小值|局部最低|振动峰|振动频率|\b(?:minimum|minima|vibrational frequencies)\b", goal)):
         matches = [("molecular_minimum_review", "molecular_system", ("optimized_geometry", "harmonic_frequencies"))]
+    screen_ir = _smiles_conformer_ir(goal) and all(item[0] == "spectroscopy" for item in matches)
+    if screen_ir:
+        matches = [("conformer_screening", "molecular_system",
+                    ("candidate_geometries", "conformer_population", "infrared_spectrum"))]
     # "Screen conformers" by itself does not request machine learning.
     if (re.search(r"构象|\bconformers?\b", goal)
             and (not matches or ("smiles" in goal and {item[0] for item in matches} == {"ml_screening"}
@@ -556,7 +560,7 @@ def _classify_goal(user_goal_text: str) -> _GoalClassification:
     water_order = _water_order_review(goal)
     if water_sp_reuse or water_order:
         matches = [item for item in matches if item[0] != "single_point_energy"]
-    population = _conformer_population_review(goal)
+    population = not screen_ir and _conformer_population_review(goal)
     # A TS included in an archive is not a request to trace its reaction path.
     if (population and re.search(r"(?:其中|另有|包含|一份|混有).{0,12}过渡态|\bincluding (?:a )?transition[- ]state\b", goal)
             and not re.search(r"内禀反应坐标|路径|连接|验证过渡态|\b(?:irc|pathway|verify)\b", goal)):
@@ -712,6 +716,17 @@ def _peak_shift_inventory(goal: str) -> bool:
         re.search(r"谱图|光谱|\bspectra\b", goal)
         and re.search(r"峰|\bpeaks?\b", goal)
         and re.search(r"位移|偏移|红移|蓝移|\bshift\w*\b", goal)
+        and not _new_quantum_run_requested(goal)
+    )
+
+
+def _smiles_conformer_ir(goal: str) -> bool:
+    """An ensemble spectrum needs multiple starting geometries, not just an IR plot."""
+    return bool(
+        "smiles" in goal and re.search(r"构象|\bconformers?\b", goal)
+        and re.search(r"常见|占比|比例|丰度|布居|主要|\b(?:populations?|abundance|prevalent|dominant|common)\b", goal)
+        and re.search(r"红外|(?<![a-z0-9_])(?:infrared|ir)(?![a-z0-9_])", goal)
+        and not re.search(r"拉曼|日志|已有输出|轨迹|动力学|\b(?:raman|logs?|outputs?|trajectory|md)\b", goal)
         and not _new_quantum_run_requested(goal)
     )
 
