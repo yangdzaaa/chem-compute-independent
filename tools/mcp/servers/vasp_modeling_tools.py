@@ -41,6 +41,7 @@ from chem_compute_vasp.input_compile import (
 from chem_compute_vasp.modeling import (
     AdsorbateModelingRequest,
     CandidateRankingRequest,
+    CandidateScreeningReceipt,
     CrystalSearchRequest,
     DefectFormationEnergyRequest,
     DefectModelingRequest,
@@ -737,6 +738,48 @@ def vasp_modeling_preoptimize_candidates(arguments: JsonDict) -> JsonDict:
     }
 
 
+def _initial_predictions(
+    request: StructureScreeningRequest, receipt: CandidateScreeningReceipt,
+) -> JsonDict:
+    """Export the original snapshot in exactly the order used by the single point."""
+    from chem_compute_vasp.modeling.adapters import snapshot_to_ase
+
+    scores = {score.candidate_id: score for score in receipt.candidate_scores}
+    snapshots = {entry.candidate_id: entry.structure for entry in request.manifest.candidates}
+    predictions: JsonDict = {}
+    for key in request.initial_force_ids:
+        snapshot, score = snapshots[key], scores[key]
+        if (
+            score.optimized_structure is not None or score.structure_sha256 != snapshot.content_sha256
+            or score.forces_ev_per_angstrom is None
+        ):
+            raise ValueError("initial forces require the original single-point snapshot")
+        atoms = snapshot_to_ase(snapshot)
+        fixed = {i for group in snapshot.constraints for i in group}
+        row = dict(
+            weight_ref=receipt.model_id or "ase.EMT",
+            weights_sha256=receipt.weights_sha256 or _emt_identity()["model_weights_sha256"],
+            model_modal=receipt.model_modal,
+            geometry=dict(
+                species=list(snapshot.species), positions_angstrom=atoms.positions.tolist(),
+                cell_angstrom=atoms.cell.array.tolist(), pbc=atoms.pbc.tolist(),
+            ),
+            active_mask=[[i not in fixed] * 3 for i in range(len(atoms))],
+            energy_ev=score.score, energy_unit=receipt.unit,
+            force_basis="raw", force_unit="eV/angstrom",
+            forces_ev_per_angstrom=_dump(score.forces_ev_per_angstrom),
+            applicability=dict(limitations=["magnetic_state_uncontrolled", "periodic_charge_not_conditioned"]),
+            screening_source=dict(
+                candidate_id=key, backend=receipt.backend, backend_version=receipt.backend_version,
+                manifest_sha256=receipt.manifest_sha256, receipt_sha256=receipt.output_sha256,
+                structure_sha256=score.structure_sha256, atom_identity_sha256=score.atom_identity_sha256,
+                forces_sha256=score.forces_sha256,
+            ),
+        )
+        predictions[key] = dict(row, screening_sha256=_hash(row))
+    return predictions
+
+
 def vasp_modeling_structure_screen_preview(arguments: JsonDict) -> JsonDict:
     manifest_payload = arguments.get("manifest")
     if isinstance(manifest_payload, dict) and isinstance(manifest_payload.get("candidates"), list):
@@ -920,6 +963,7 @@ def vasp_modeling_structure_screen_preview(arguments: JsonDict) -> JsonDict:
         "prescreen_output_ref": _dump(output_ref),
         "prescreen_output_sha256": receipt.output_sha256,
         "force_summaries": force_summaries,
+        **({"initial_predictions": _initial_predictions(request, receipt)} if request.initial_force_ids else {}),
         "ranking": [
             {
                 "candidate_id": item.candidate_id,

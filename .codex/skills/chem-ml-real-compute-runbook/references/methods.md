@@ -630,6 +630,18 @@ zero forces. Give the matching charge and magnetic state when known. Use
 own geometry, mask and raw forces, and `atom_map[i]` mapping exported geometry
 index i to ML index. The label's own force permutation is applied separately.
 
+To obtain `ml` without retyping force vectors, set `initial_force_ids` to up
+to 16 distinct manifest IDs on `chem_compute_project_structure_screen` or
+`vasp_modeling_structure_screen_preview` (`mode=execute_local`, ASE EMT or
+local MLIP with no optimization). Use the export's frame ID as the candidate
+ID when constructing the manifest. Pass `initial_predictions[id]` unchanged
+as `ml`; do not infer spin or copy the DFT electronic state. The receipt
+records raw forces, including fixed atoms. Check `screening_source` against
+the original receipt's `output_sha256`, manifest, structure, ordered atom IDs
+and force hashes. Digest checks detect edits, not false provenance. No
+endpoint substitution, DFT calculation or independent state verification
+is implied. Without this option the EMT screen still returns only energies.
+
 Read `groups.all.vector_rmse`, `max_vector_error`, `direction_comparable_n`,
 `mean_cosine` and their `active` counterparts. A small net force error can
 hide opposite atom errors. `model_energy_ev_per_cell` and

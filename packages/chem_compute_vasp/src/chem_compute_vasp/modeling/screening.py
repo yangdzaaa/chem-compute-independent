@@ -150,6 +150,10 @@ class StructureScreeningRequest(BaseModel):
     mode: Literal["preview", "execute_local"]
     backend: Literal["ase_emt", "local_mlip"]
     local_mlip: LocalMLIPScreeningSpec | None = None
+    initial_force_ids: tuple[str, ...] = Field(
+        default=(), max_length=16, exclude_if=lambda ids: not ids,
+        description="Single points only. Emit initial_predictions[id] for mlip_compare_model_agreement aligned_frames[].ml.",
+    )
     metric: Literal["potential_energy"]
     unit: Literal["eV"]
     top_k: int = Field(ge=1, le=128)
@@ -163,6 +167,14 @@ class StructureScreeningRequest(BaseModel):
 
     @model_validator(mode="after")
     def validate_top_k(self) -> StructureScreeningRequest:
+        if self.initial_force_ids:
+            requested = set(self.initial_force_ids)
+            if len(requested) != len(self.initial_force_ids) or not requested <= {
+                entry.candidate_id for entry in self.manifest.candidates
+            }:
+                raise ValueError("initial_force_ids must name distinct manifest candidates")
+            if self.local_mlip and self.local_mlip.optimizer_id != "none":
+                raise ValueError("initial forces require single points, not optimized geometries")
         if self.top_k > len(self.manifest.candidates):
             raise ValueError("top_k cannot exceed candidate count")
         if (self.backend == "local_mlip") != (self.local_mlip is not None):
@@ -181,6 +193,10 @@ class StructureScreeningWorkflowRequest(BaseModel):
     mode: Literal["preview", "execute_local"]
     backend: Literal["ase_emt", "local_mlip"]
     local_mlip: LocalMLIPScreeningSpec | None = None
+    initial_force_ids: tuple[str, ...] = Field(
+        default=(), max_length=16, exclude_if=lambda ids: not ids,
+        description="Single points only. Emit initial_predictions[id] for mlip_compare_model_agreement aligned_frames[].ml.",
+    )
     metric: Literal["potential_energy"]
     unit: Literal["eV"]
     top_k: int = Field(ge=1, le=128)
@@ -662,7 +678,7 @@ def prescreen_candidate_manifest(
             score = float(atoms.get_potential_energy())
             forces = (
                 atoms.get_forces(apply_constraint=False)
-                if request.backend == "local_mlip"
+                if request.backend == "local_mlip" or entry.candidate_id in request.initial_force_ids
                 else None
             )
         except Exception as exc:

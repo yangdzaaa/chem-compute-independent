@@ -344,6 +344,59 @@ def test_structure_screen_tool_publishes_schema_and_runs_fixture_preview() -> No
     assert project_result["local_backend_executed"] is False
 
 
+def test_screen_initial_force_handoff_preserves_reaction_forces() -> None:
+    _vasp_module()
+    import chem_mcp_server
+    from chem_compute_vasp.modeling import (
+        CandidateManifestEntry,
+        CandidateStructureManifest,
+        LocalStructureSnapshot,
+    )
+
+    snapshot = LocalStructureSnapshot.from_payload(
+        structure_id="cu-pair", species=["Cu", "Cu"], constraints=[[0]],
+        lattice_angstrom=[[9, 0, 0], [0, 9, 0], [0, 0, 9]],
+        fractional_coordinates=[[0, 0, 0], [0, 0, 0.28]],
+    )
+    manifest = CandidateStructureManifest.issue(
+        manifest_id="pair", source_kind="fixture", source_ref="fixture:pair",
+        candidates=(CandidateManifestEntry(
+            candidate_id="cu", source_ref="fixture:pair/candidate:cu",
+            structure_sha256=snapshot.content_sha256, structure=snapshot,
+        ),),
+    )
+    screen = chem_mcp_server.build_tools("compute")["chem_compute_project_structure_screen"]
+    arguments = dict(
+        manifest=manifest.model_dump(mode="json"), mode="execute_local", backend="ase_emt",
+        metric="potential_energy", unit="eV", top_k=1, tie_break="score_ascending_candidate_id",
+        failure_policy="fail_all", receipt_ttl_seconds=600,
+    )
+    legacy = screen.handler(arguments)
+    assert "initial_predictions" not in legacy and legacy["force_summaries"] == []
+    result = screen.handler(dict(arguments, initial_force_ids=["cu"]))
+    ml = result["initial_predictions"]["cu"]
+    assert ml["active_mask"] == [[False] * 3, [True] * 3]
+    assert ml["energy_ev"] == legacy["ranking"][0]["score"]
+    assert ml["forces_ev_per_angstrom"][0][2] != 0
+    assert ml["screening_source"]["receipt_sha256"] == result["prescreen_output_sha256"]
+    compare = chem_mcp_server.build_tools("mlip")["mlip_compare_model_agreement"]
+    dft = dict(
+        geometry=ml["geometry"], active_mask=ml["active_mask"], force_basis="raw",
+        forces_ev_per_angstrom=[[0] * 3] * 2, settings_hash="fixture", converged=True,
+    )
+    row = dict(
+        comparison_group="pair", candidate_id="cu", ml=ml, dft=dft, atom_map=[0, 1],
+        geometry_tolerance_angstrom=1e-6, normal=[0, 0, 1], near_zero_ev_per_angstrom=1e-6,
+    )
+    report = compare.handler(dict(result_rows=[], aligned_frames=[row]))["aligned"]["frames"][0]
+    assert report["status"] == "geometry_only"
+    assert report["screening_source"]["screening_sha256"] == ml["screening_sha256"]
+    assert report["groups"]["all"]["vector_rmse"] > report["groups"]["all"]["active"]["vector_rmse"]
+    ml["forces_ev_per_angstrom"].reverse()
+    bad = compare.handler(dict(result_rows=[], aligned_frames=[row]))["aligned"]["frames"][0]
+    assert bad["reason"] == "initial_screening_prediction_mismatch"
+
+
 def test_local_mlip_weight_directory_hash_is_deterministic_and_checked(tmp_path: Path) -> None:
     _vasp_module()
     from chem_compute_vasp.modeling import LocalMLIPScreeningSpec

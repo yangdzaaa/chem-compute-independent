@@ -31,6 +31,24 @@ def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
 
+def _initial_source(row, ml):
+    """Bind a local screening observation to its candidate and ordered raw vectors."""
+    def pin(value):
+        data = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        return hashlib.sha256(data.encode()).hexdigest()
+
+    source = ml["screening_source"]
+    if (
+        row.get("endpoint")
+        or source["candidate_id"] != row["candidate_id"]
+        or ml.get("force_basis") != "raw"
+        or source["forces_sha256"] != pin(ml["forces_ev_per_angstrom"])
+        or ml["screening_sha256"] != pin({k: v for k, v in ml.items() if k != "screening_sha256"})
+    ):
+        raise ValueError("initial_screening_prediction_mismatch")
+    return dict(source, screening_sha256=ml["screening_sha256"], weights_sha256=ml["weights_sha256"])
+
+
 def _scan_receipts(item, start, geo, mask, atoms, conflicts):
     from chem_compute_ml.adsorption_scan import scan_positions
 
@@ -591,6 +609,8 @@ def align(rows, *, allow_pending_references=False):
                 ml, dft = row["ml"], row.get("dft")
             if not isinstance(ml, dict):
                 raise ValueError("missing_ml_prediction")
+            if "screening_source" in ml or "screening_sha256" in ml:
+                report["screening_source"] = _initial_source(row, ml)
             if issue := prediction_element_issue(ml):
                 raise ValueError(issue)
             model = report["weight_ref"] = ml.get("weight_ref")
