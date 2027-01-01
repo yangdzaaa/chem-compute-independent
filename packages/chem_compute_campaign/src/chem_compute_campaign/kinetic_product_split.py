@@ -43,7 +43,7 @@ def project_split(
         split.update(
             denominator_per_site_s=stats["denominator_per_site_s"],
             denominator_resolution_per_site_s=math.fsum(resolution.values()),
-            individually_unresolved=[name for name in products if production[name] <= resolution[name]],
+            individually_unresolved=[name for name in products if abs(production[name]) <= resolution[name]],
         )
         if stats["status"] != "resolved":
             return dict(row, reason=stats["status"], split=split)

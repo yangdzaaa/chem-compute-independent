@@ -732,7 +732,13 @@ def steady_review(data, solve):
         )
 
     if status == "consistent_sampled_endpoints" and not all(map(resolved, results)):
-        review["control_unavailable"] = "net_flux_below_resolution"
+        # Log control requires positive production. Resolved consumption is
+        # a different failure from numerical cancellation at equilibrium.
+        consuming = any(
+            out["reservoir_production_per_site_s"][k] < -out["flux_resolution_per_site_s"][k]
+            for out in results for k in selected
+        )
+        review["control_unavailable"] = "negative_net_product" if consuming else "net_flux_below_resolution"
         return dict(results[0], steady_review=review)
     if status == "consistent_sampled_endpoints" and any(
         row["status"] == "locally_unstable" for row in linearizations

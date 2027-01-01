@@ -140,6 +140,9 @@ def test_analytical_competing_sinks_match_paged_branch_comparison(service, proje
     assert negative["status"] == "unavailable"
     assert negative["table"][0]["reason"] == "negative_net_product"
     assert negative["table"][0]["value"] is None
+    split = negative["table"][0]["split"]
+    assert split["net_per_site_s"]["C2H4"] < -split["denominator_resolution_per_site_s"]
+    assert "C2H4" not in split["individually_unresolved"]
     assert negative["omitted_reasons"]["negative_net_product"] == 6
     assert read() == compact
     comparison = read(compare=dict(from_index=0, to_index=2, barrier_errors="shared_additive_offsets"))["comparison"]

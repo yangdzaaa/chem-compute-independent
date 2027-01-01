@@ -52,6 +52,12 @@ def test_unresolved_flux(competition):
     assert "selectivity" not in review and "degree_of_rate_control" not in review
     assert review["control_unavailable"] == "net_flux_below_resolution"
 
+    data["species"]["P"]["pressure_bar"] = 3.0
+    out = plan(data, "microkinetics")["required_followups"][0]
+    assert out["reservoir_production_per_site_s"]["P"] < -out["flux_resolution_per_site_s"]["P"]
+    assert out["steady_review"]["control_unavailable"] == "negative_net_product"
+    assert "selectivity" not in out["steady_review"]
+
 
 @pytest.mark.parametrize("key", ["formula", "charge", "sites"])
 def test_broken_loop(competition, key):
