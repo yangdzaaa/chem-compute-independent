@@ -808,6 +808,32 @@ def test_cantera_feed_consumption_keeps_product_denominator_and_legacy_gaps(run)
     assert old["source"]["point_sources"]["1"]["reason"] == "feed_rate_not_recorded"
 
 
+def test_cantera_carbon_share_preserves_gaps_and_explains_hidden_consumers(run):
+    pytest.importorskip("cantera")
+    cfg = example("cantera-surface-native")["cantera_surface"]
+    cfg.update(temperature_k=800, additional_temperatures_k=[1000], sample_times_s=[], time_s=1e-4,
+               selectivity_products=["CO", "CO2", "C2H4", "H2O", "O2", "AR"], steady_state=False)
+    for co in (1e-9, 0.01):
+        cfg["gas_mole_fractions"] = dict(CH4=0.1, O2=0.2, AR=0.7-co, CO=co)
+        prediction = run(dict(cantera_surface=cfg))
+        plot = run(dict(cantera_rate_plot=dict(prediction=prediction, metric="carbon_share", species=["CO2", "C2H4"])))
+        assert plot["denominator_species"] == ["C2H4", "CO", "CO2"]
+        dioxide, ethene = plot["document"]["datasets"]
+        for i, row in enumerate(prediction["temperature_comparison"]["conditions"]):
+            rates = row["gas_species_net_production"]
+            assert rates["O2"] < 0 < rates["H2O"]
+            gap = ethene["source"]["point_sources"][str(i)]
+            assert gap["raw_rate"] == 0 and gap["carbon_share"] is None
+            audit = dioxide["source"]["point_sources"][str(i)]
+            assert audit["listed_carbon_rate_sum"] > 0
+            if co == 0.01:
+                assert audit["carbon_share"] is None and audit["consumed_carbon_products"] == ["CO"]
+                assert audit["reason"] == "listed_carbon_product_net_consumption"
+            else:
+                assert gap["reason"] == "unresolved_product_flux"
+                assert audit["carbon_share"] == pytest.approx(rates["CO2"] / (rates["CO2"] + rates["CO"]))
+
+
 def test_bundled_surface_temperature_rates_match_independent_mcp_runs(run):
     pytest.importorskip("cantera")
     fields = run({"cantera_schema": "surface"})["properties"]

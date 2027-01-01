@@ -157,12 +157,13 @@ def _check_shares(row, products):
         raise ValueError("inconsistent_cantera_recorded_selectivity")
 
 
-def _carbon_split(row: _Endpoint, counts: dict[str, float]) -> tuple[dict[str, float] | None, float]:
+def _carbon_split(row: _Endpoint, counts: dict[str, float]) -> tuple[dict[str, float] | None, float, list[str]]:
     from .cantera_kinetics import _selectivity
 
     rates = {k: row.gas_species_net_production[k] * n for k, n in counts.items()}
     floors = {k: row.gas_flux_resolution[k] * n for k, n in counts.items()}
-    return _selectivity(counts, rates, floors), math.fsum(rates.values())
+    consumed = sorted(k for k in rates if rates[k] < -floors[k])
+    return _selectivity(counts, rates, floors), math.fsum(rates.values()), consumed
 
 
 def rate_plot(data):
@@ -269,17 +270,27 @@ def rate_plot(data):
             source["feed_mole_fraction"] = composition.get(name)
             if shares and isinstance(row, _Endpoint):
                 if carbon:
-                    split, total = splits[row.temperature_k]
+                    split, total, consumed = splits[row.temperature_k]
                     fraction = split[name] if split else None
-                    source.update(carbon_share=fraction, listed_carbon_rate_sum=total)
+                    source.update(listed_carbon_rate_sum=total, consumed_carbon_products=consumed)
+                    if consumed:
+                        source["reason"] = "listed_carbon_product_net_consumption"
+                    elif split is None:
+                        source["reason"] = "nonpositive_or_unresolved_carbon_basis"
+                    elif value is None:
+                        source["reason"] = ("unresolved_product_flux" if source["gas_flux_status"] == "unresolved"
+                                            else "requested_steady_state_unresolved")
                 else:
                     fraction = row.selectivity[name] if row.selectivity else None
                     source.update(recorded_share=fraction, listed_net_rate_sum=math.fsum(row.gas_species_net_production.values()))
                 if len(recorded) < 2:
                     source["reason"] = "competing_products_not_recorded"
-                elif fraction is None:
-                    source["reason"] = "nonpositive_or_unresolved_carbon_basis" if carbon else "no_recorded_selectivity"
+                elif fraction is None and not carbon:
+                    source["reason"] = "no_recorded_selectivity"
                 value = fraction if value is not None and "reason" not in source else None
+                if carbon:
+                    # Derived, not an independent recorded observation: keep the same gaps as the plot.
+                    source["carbon_share"] = value
                 source.update(
                     plotted=value is not None,
                     element_balance_error=row.element_balance_error,
@@ -391,7 +402,8 @@ def rate_csv(document: ScientificPlot) -> str:
                 gas_flux_status=raw.get("gas_flux_status"), recorded_share=raw.get("recorded_share"),
                 listed_net_rate_sum=raw.get("listed_net_rate_sum"), status=raw["status"],
                 reason=raw.get("reason"), steady=raw.get("steady"), **common,
-                **(dict(carbon_share=raw.get("carbon_share"), listed_carbon_rate_sum=raw.get("listed_carbon_rate_sum"))
+                **(dict(carbon_share=point.y, listed_carbon_rate_sum=raw.get("listed_carbon_rate_sum"),
+                        consumed_carbon_products=raw.get("consumed_carbon_products"))
                    if carbon else {}),
             ))
     output = io.StringIO(newline="")

@@ -2534,6 +2534,8 @@ Keep the parent prediction when handing off `temperature_comparison`: its `prove
 
 **碳基份额**：若指定产物碳数不同，在同一 `cantera_rate_plot` 内改用 `"metric":"carbon_share"`。用机理气相组成记录的 `product_carbon_atoms` 给净速率和分辨率加权，份额为 `nC_i × r_i / Σ(nC_j × r_j)`；分母包括原列表全部含碳产物，至少两种。`species` 只筛选要显示的含碳物种。例：CH₄、C₂H₄ 等摩尔净生成时，原 `selectivity` 均为 1/2，碳份额分别为 1/3 和 2/3。CSV 的 `listed_carbon_rate_sum` 用 `kmol_C_m^-2_s^-1`，`raw_rate` 仍是分子净速率。这不是进料转化率或碳收率。旧回执若缺机理碳数或逐点来源，仍可回看摩尔份额；需用核对过摘要的原机理补做记录，不按名称猜碳数或手填缺项。
 
+先查 `denominator_species`。若原列表只含 CO₂ 和无可分辨净生成的 C₂H₄，CO₂ 在该列表内可以是 100%，并不排除列表外还有 CO。非含碳气体不进分母。某个列入的含碳物种净消耗时，即使合计为正也不报份额；图稿和 CSV 的 `consumed_carbon_products` 标明净消耗物种，包括被显示筛选隐藏的物种。未分辨点保留 `raw_rate`，不把空白 `carbon_share` 写成零。这些份额不检验完整碳平衡。
+
 例如，只有 CO、CO₂ 两种指定产物时，CO 摩尔份额为 `r_CO/(r_CO+r_CO2)`，两者均为可分辨的正净生成时才比较 `r_CO/r_CO2`。二者各含一个碳，故此例两者之间的碳份额与摩尔份额相同；多碳产物不等价。先核对同一底物、其他含碳来源和遗漏产物。全相守恒不代表瞬态无表面积累。固定气体储库没有反应器进出口流量，不能由此推出甲烷转化率、收率或实验选择性。
 
 若状态为 `ok` 或 `partial`，按[可视化 Skill](../../chem-scientific-visualization/SKILL.md)将 `document` 交给 `visualization_scientific_plot` 的 `save`，以相同的项目和图稿路径 `load` 回读，再 `export` 为 SVG。核对 `figure_identity` 和文件摘要；需保留图稿 JSON 才能回查未绘制的数据。`unavailable` 表示没有可绘制点，先检查数据来源与缺失原因。
