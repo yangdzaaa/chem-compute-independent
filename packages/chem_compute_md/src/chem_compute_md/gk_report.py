@@ -26,9 +26,20 @@ def _run_label(curve: Record, tag: str, result: Record) -> str:
     return f"Run {tag} (seed {seed})" if seed is not None else f"Run {tag}"
 
 
+def _means(result: Record) -> list[tuple[str, int, Record]]:
+    if "replica_summary" in result:
+        return [("", result["replica_count"], result["replica_summary"])]
+    return [
+        (label, group["replica_count"], group["replica_summary"])
+        for label, group in result.get("condition_summaries", {}).items()
+        if "replica_summary" in group
+    ]
+
+
 def _running_files(result: Record, curves: list[Record], digest: str) -> list[tuple[str, bytes]]:
     stream = io.StringIO(newline="")
     writer = csv.writer(stream)
+    grouped = bool(result.get("condition_summaries"))
     writer.writerow(
         [
             "run",
@@ -43,33 +54,50 @@ def _running_files(result: Record, curves: list[Record], digest: str) -> list[tu
             "coefficient_units",
             "replica_sem",
             "in_plateau",
+            *(["condition", "sem_replicas"] if grouped else []),
         ]
     )
     datasets: dict[str, list[Record]] = {}
     bounds = [c.get("plateau", {}).get("lag_bounds_ps") for c in curves]
     common = bounds[0] if all(b == bounds[0] for b in bounds) else None
-    running = result.get("replica_summary", {}).get("running", {})
     rows = list(curves)
-    if running.get("status") == "matched_lags":
-        rows.append(
-            dict(
-                lag_ps=running["lag_ps"],
-                running_estimate=running["mean"],
-                components=curves[0]["components"],
+    for condition, count, summary in _means(result):
+        running = summary["running"]
+        if running.get("status") == "matched_lags":
+            rows.append(
+                dict(
+                    lag_ps=running["lag_ps"],
+                    running_estimate=running["mean"],
+                    components=summary["components"],
+                    sem=running["sem"],
+                    condition=condition,
+                    count=count,
+                    window=summary.get("plateau_lag_bounds_ps"),
+                )
             )
-        )
     units = curves[0]["units"]
     for i, curve in enumerate(rows):
         mean = i >= len(curves)
-        tag = "mean" if mean else str(i + 1)
-        window = common if mean else bounds[i]
-        label = "Mean (replica SEM)" if mean else _run_label(curve, tag, result)
+        if mean:
+            condition = curve["condition"]
+            tag = f"mean-{condition}" if condition else "mean"
+            window = curve["window"] if condition else common
+            label = (
+                f"{condition} mean (replica SEM, n={curve['count']})"
+                if condition
+                else "Mean (replica SEM)"
+            )
+        else:
+            condition = result["replicas"][i]["condition_label"] if grouped else ""
+            tag = str(i + 1)
+            window = bounds[i]
+            label = _run_label(curve, tag, result)
         for j, component in enumerate(curve["components"]):
             column = 0 if mean else curve["correlation_components"].index(component)
             points = []
             for k, t in enumerate(curve["lag_ps"]):
                 y = curve["running_estimate"][k][j]
-                sem = running["sem"][k][j] if mean else None
+                sem = curve["sem"][k][j] if mean else None
                 writer.writerow(
                     [
                         tag,
@@ -84,6 +112,7 @@ def _running_files(result: Record, curves: list[Record], digest: str) -> list[tu
                         units,
                         sem,
                         window[0] <= t <= window[1] if window else None,
+                        *([condition, curve["count"] if mean else None] if grouped else []),
                     ]
                 )
                 points.append(dict(x=t, y=y, error=sem, point_id=f"run-{tag}-{k}"))
@@ -94,7 +123,10 @@ def _running_files(result: Record, curves: list[Record], digest: str) -> list[tu
                     points=points,
                     x_unit="ps",
                     y_unit=units,
-                    style=dict(color="#161616" if mean else None, width_pt=2.2 if mean else 1.3),
+                    style=dict(
+                        color="#161616" if mean and not grouped else None,
+                        width_pt=2.2 if mean else 1.3,
+                    ),
                     source=dict(
                         engine="md_analysis_transport_properties",
                         source_sha256=digest,
@@ -271,9 +303,11 @@ def page_curves(result: Record, page: Record | None) -> None:
                 "lag_pair_counts",
             ):
                 curve[key] = curve[key][section]
-        running = result.get("replica_summary", {}).get("running", {})
-        if running.get("status") == "matched_lags":
-            for key in ("lag_ps", "mean", "sem"):
-                running[key] = running[key][section]
-            if not running["lag_ps"]:
-                result["replica_summary"]["running"] = dict(status="no_display_points")
+        for _, _, summary in _means(result):
+            running = summary["running"]
+            if running.get("status") == "matched_lags":
+                section, _ = curve_bounds(page, len(running["lag_ps"]))
+                for key in ("lag_ps", "mean", "sem"):
+                    running[key] = running[key][section]
+                if not running["lag_ps"]:
+                    summary["running"] = dict(status="no_display_points")

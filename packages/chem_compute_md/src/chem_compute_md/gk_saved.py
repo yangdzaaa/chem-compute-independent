@@ -181,6 +181,14 @@ def _segmented_source(row: Record) -> Record:
     )
 
 
+def _has_replica_mean(parent: Record) -> bool:
+    """A new comparison label is not permission to pool the enclosed runs."""
+    return bool(
+        parent.get("replica_summary_status") == "descriptive_independent_replicas"
+        and parent.get("replica_summary", {}).get("running", {}).get("status") == "matched_lags"
+    )
+
+
 def _archived_runs(
     resolve: Callable[[str], Path], saved: Record, kind: str
 ) -> Iterator[tuple[Record, Record, Record]]:
@@ -225,6 +233,11 @@ def _archived_runs(
             total += len(rows)
             if total > 16:
                 raise ValueError("compare at most 16 saved Green-Kubo curves in total")
+            members = (
+                [row["id"] for row in rows]
+                if _has_replica_mean(parent) and not any("condition_label" in row for row in rows)
+                else []
+            )
             for row in rows:
                 if row["status"] != "ok":
                     raise ValueError("incomplete GK ensemble member")
@@ -236,9 +249,16 @@ def _archived_runs(
                     identity["replica_id"] = f"{spec['label']}:{row['id']}"
                     identity["condition_label"] = spec["label"]
                     identity["member_id"] = row["id"]
+                    identity["approved_members"] = members
                 elif "condition_label" in row:
+                    label = row["condition_label"]
+                    group = parent.get("condition_summaries", {}).get(label, {})
                     identity.update(
-                        condition_label=row["condition_label"], member_id=row["member_id"]
+                        condition_label=label,
+                        member_id=row["member_id"],
+                        approved_members=group.get("member_ids", [])
+                        if _has_replica_mean(group)
+                        else [],
                     )
                 if parent.get("replica_summary_status") in {"reused_signal", "reused_shear_source"}:
                     identity["source_reused"] = True
@@ -304,7 +324,11 @@ def review_archives(
                 status="ok",
                 result=curve,
                 archive_sha256=spec["sha256"],
-                **{key: spec[key] for key in ("condition_label", "member_id") if key in spec},
+                **{
+                    key: spec[key]
+                    for key in ("condition_label", "member_id", "approved_members")
+                    if key in spec
+                },
                 recorded_statistics=recorded,
                 recorded_references={key: refs.get(key) for key in ANALYSIS_REFS},
             )
@@ -325,6 +349,41 @@ def review_archives(
         archived=True,
         source_reused=source_reused,
     )
+
+
+def _condition_summaries(kind: str, rows: list[Record]) -> Record:
+    """Recompute within-condition errors on native grids, never from archived means."""
+    groups: dict[str, list[Record]] = {}
+    for row in rows:
+        groups.setdefault(row["condition_label"], []).append(row)
+    summaries: Record = {}
+    for label, members in groups.items():
+        ids = [row["member_id"] for row in members]
+        approvals = [row.pop("approved_members", []) for row in members]
+        original = [
+            dict(
+                id=row["member_id"],
+                trajectory_ref=row["trajectory_ref"],
+                result=row["result"],
+                recorded_references=row["recorded_references"],
+            )
+            for row in members
+        ]
+        reviewed = summarize_runs(
+            kind, original, all(group == ids for group in approvals), archived=True
+        )
+        entry = dict(
+            member_ids=ids,
+            replica_count=len(ids),
+            replica_summary_status=reviewed["replica_summary_status"],
+        )
+        if summary := reviewed.get("replica_summary"):
+            if summary["running"]["status"] == "matched_lags":
+                entry["replica_summary"] = summary
+            else:
+                entry["replica_summary_status"] = "different_lag_pages"
+        summaries[label] = entry
+    return summaries
 
 
 def summarize_runs(
@@ -405,11 +464,12 @@ def summarize_runs(
     )
     if any("condition_label" in row for row in rows):
         result["limitations"] += (
-            " Labeled collections are overlaid on native lag grids without pooling."
+            " Labeled collections use native lag grids. Only groups with prior replica statistics are rechecked for within-group SEM. Independence is not verified. No pooling across conditions."
         )
         return dict(
             result,
             replica_summary_status="condition_comparison_only",
+            condition_summaries=_condition_summaries(kind, rows),
             repeated_replica_ids=repeated,
         )
     if len(rows) == 1:

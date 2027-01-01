@@ -387,6 +387,9 @@ def test_compare_saved_current_conditions(tmp_path, monkeypatch):
         and "replica_summary" not in result
     )
     assert result["replica_count"] == 4
+    for group in result["condition_summaries"].values():
+        assert group["replica_summary_status"] == "independence_not_declared"
+        assert "replica_summary" not in group
     for i, (row, (dt, current)) in enumerate(zip(result["replicas"], signals, strict=True)):
         assert row["condition_label"] == specs[i // 2]["label"]
         assert row["member_id"] == f"seed-{(11, 19)[i % 2]}"
@@ -412,3 +415,118 @@ def test_compare_saved_current_conditions(tmp_path, monkeypatch):
         (tmp_path / spec["path"]).unlink()
     reopened = call(result["report"]["gk_saved"] | dict(independent_replicas=True))
     assert reopened["result"]["replica_summary_status"] == "condition_comparison_only"
+
+
+def test_saved_condition_native_means_and_sem(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools" / "mcp"))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    from mcp_router_call import chem_compute_call_tool
+
+    def call(name, window, **kw):
+        reply = chem_compute_call_tool(
+            dict(
+                server="md-analysis",
+                tool=TOOL,
+                arguments=dict(
+                    project_root=str(tmp_path),
+                    method="green_kubo",
+                    property="viscosity",
+                    execute=True,
+                    gk_report={"destination": name},
+                    plateau_window_ps=window,
+                    **kw,
+                ),
+            )
+        )
+        assert reply["status"] == "ok", str(reply)[:400]
+        return reply["result"]
+
+    refs = []
+    expected = {}
+    for ix, dt in enumerate([0.125, 0.25]):
+        runs = []
+        label = f"C{ix}"
+        channels = []
+        for j in range(2):
+            t = 10 * j + np.arange(60 - j * 8) * dt
+            y = np.random.default_rng(ix * 3 + j).normal(size=(len(t), 3))
+            seg = []
+            for k, s in enumerate([slice(None, 21), slice(20, None)]):
+                path = tmp_path / f"{ix}-{j}-{k}.xvg"
+                _write(path, t[s] * (1000 if k else 1), y[s], [1, 2, 0], "fs" if k else "ps")
+                seg.append(dict(path=path.name))
+            runs.append(dict(replica_id=f"seed-{j}", trajectory_ref=f"src-{ix}-{j}", segments=seg))
+            centered = y - y.mean(axis=0)
+            acf = np.array(
+                [(centered[: len(t) - k] * centered[k:]).mean(axis=0) for k in range(11)]
+            )
+            cumulative = np.vstack([np.zeros(3), np.cumsum((acf[1:] + acf[:-1]) * dt / 2, axis=0)])
+            channels.append(cumulative * 8e-27 * 1e10 * 1e-12 * 1e3 / (300 * Boltzmann))
+        native = call(
+            label,
+            [0.25, 0.75],
+            shear_xvg=dict(runs=runs),
+            max_lag=10,
+            volume_nm3=8,
+            temperature_k=300,
+        )
+        refs.append(dict(native["report"]["gk_saved"]["ensemble"], label=label))
+        expected[label] = (np.arange(11) * dt, np.asarray(channels))
+        np.testing.assert_allclose(
+            native["replica_summary"]["running"]["mean"], np.mean(channels, axis=0), atol=1e-16
+        )
+    for x in tmp_path.glob("*.xvg"):
+        x.unlink()
+    first = call("combined", [0.5, 1.0], gk_saved=dict(ensembles=refs), curve_page={"limit": 0})
+    for group in first["condition_summaries"].values():
+        assert group["replica_summary"]["running"] == dict(status="no_display_points")
+    for ref in refs:
+        (tmp_path / ref["path"]).unlink()
+    replay = call("reopened", [0.25, 1.0], gk_saved=first["report"]["gk_saved"])
+    for name, window in (("combined", [0.5, 1.0]), ("reopened", [0.25, 1.0])):
+        root = tmp_path / name
+        result = json.loads((root / "analysis.json").read_text())["result"]
+        assert "replica_summary" not in result
+        with (root / "green-kubo.csv").open() as file:
+            data = list(csv.DictReader(file))
+        plot = json.loads((root / "gk-xy.plot.json").read_text())
+        assert plot["y_axis"]["unit"] == "mPa*s" and plot["x_axis"]["unit"] == "ps"
+        assert len(plot["datasets"]) == 6
+        for label, (lag, curves) in expected.items():
+            group = result["condition_summaries"][label]
+            assert group["member_ids"] == ["seed-0", "seed-1"] and group["replica_count"] == 2
+            summary = group["replica_summary"]
+            mask = (lag >= window[0]) & (lag <= window[1])
+            assert summary["plateau_lag_point_count"] == sum(mask)
+            avg = curves[:, mask].mean(axis=1)
+            np.testing.assert_allclose(summary["mean"], avg.mean(axis=0))
+            np.testing.assert_allclose(summary["sem"], abs(avg[0] - avg[1]) / 2)
+            err = abs(curves[0] - curves[1]) / 2
+            np.testing.assert_allclose(summary["running"]["sem"], err)
+            np.testing.assert_allclose(
+                replay["condition_summaries"][label]["replica_summary"]["running"]["sem"], err
+            )
+            pts = next(
+                d["points"] for d in plot["datasets"] if d["dataset_id"] == f"run-mean-{label}"
+            )
+            rows = [
+                row
+                for row in data
+                if row["condition"] == label
+                and row["component"] == "xy"
+                and row["sem_replicas"] == "2"
+            ]
+            assert len(rows) == len(pts) == len(lag)
+            for i, (point, row) in enumerate(zip(pts, rows, strict=True)):
+                assert point["x"] == float(row["lag_ps"]) == lag[i]
+                assert (
+                    point["y"]
+                    == float(row["coefficient"])
+                    == pytest.approx(curves[:, i, 0].mean(), abs=1e-16)
+                )
+                assert (
+                    point["error"]
+                    == float(row["replica_sem"])
+                    == pytest.approx(err[i, 0], abs=1e-16)
+                )
+                assert row["in_plateau"] == str(mask[i])
