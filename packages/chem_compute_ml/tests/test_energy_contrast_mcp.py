@@ -1,5 +1,7 @@
 """Paired branch energies are diagnostics, not an electrochemical activity ranking."""
 
+import hashlib
+import json
 from copy import deepcopy
 from pathlib import Path
 from statistics import fmean
@@ -98,6 +100,37 @@ def test_review_pairs_only_distinct_facets_with_common_context(
     for layer in panel["layers"]:
         next(r for r in layer["observations"] if r["sample_id"] == "s09")["reaction_context"]["site"] = "top"
     assert not ml(panel)["receipt"]["energy_contrast"]["facet_review"]
+
+
+def test_budget_review_only_checks_complete_training_pairs(
+    workflow: tuple[Path, Invoke, Invoke, Invoke],
+) -> None:
+    project, ml, _, _ = workflow
+    panel = _panel()
+    for i in (0, 1, 8, 9):
+        panel["subjects"][i].update(material_id="Pt" if i >= 8 else "Ni")
+        for j, layer in enumerate(panel["layers"]):
+            row = next(r for r in layer["observations"] if r["sample_id"] == f"s{i:02}")
+            row["reaction_context"]["facet"] = "111" if i % 2 else "100"
+            row["label"] = float(j if i % 2 else 1 - j)
+    panel["layers"][0]["observations"].pop(2)
+    path = project / "contrast.json"
+    path.write_text(json.dumps(ml(panel)))
+    request = dict(
+        operation=panel["operation"], review_only=True,
+        previous_panel=dict(receipt_path=str(path), expected_file_sha256=hashlib.sha256(path.read_bytes()).hexdigest()),
+        contrast_review_budget=dict(cost_unit="covered_states", total=7, spent=1, reserved=2),
+    )
+    result = ml(request)["receipt"]
+    assert result["needs_labels"] == [dict(sample_id="s02", missing_layers=["A"])]
+    plan = result["contrast_review"]
+    assert plan["eligible_bundles"] == 1 and plan["planned_cost"] == 4
+    bundle, = plan["selected"]
+    assert bundle["material_id"] == "Ni" and bundle["split"] == "train"
+    assert {s["label_evidence"]["observation_id"] for s in bundle["states"]} == {"As00", "As01", "Bs00", "Bs01"}
+    request["contrast_review_budget"]["reserved"] += 1
+    short = ml(request)["receipt"]["contrast_review"]
+    assert not short["selected"] and short["status"] == "insufficient_budget" and short["planned_cost"] == 0
 
 
 def test_incompatible_reference_and_incomplete_context_cannot_pair(

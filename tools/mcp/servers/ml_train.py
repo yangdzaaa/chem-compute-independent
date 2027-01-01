@@ -18,7 +18,7 @@ from chem_compute_core.execution_mode import (
     configured_execution_mode,
 )
 from chem_compute_core.file_output import write_new_text
-from chem_compute_ml.acquisition_continuation import next_round
+from chem_compute_ml.acquisition_continuation import AcquisitionBalance, next_round
 from chem_compute_ml.active_learning import MlActiveLearningBridgeRequest
 from chem_compute_ml.candidate_predictions import (
     MlCandidatePredictionRequest,
@@ -559,6 +559,9 @@ def tools() -> list[ToolSpec]:
                 " paired observation reaction_context match. Supply degeneracy_ev before evaluation;"
                 " omit objectives to disable ranks. Inspect energy_contrast.facet_review for same-material "
                 "branch switches, sign errors and unresolved facets by sample ID. Not a new budget. "
+                "For a saved contrast without completion, add contrast_review_budget={cost_unit:covered_states,"
+                "total,spent,reserved} to review_only=true. contrast_review.selected audits existing labels "
+                "in four-state training bundles only, not held-out groups or missing labels. "
                 "For a raw-unit linear comparison only set"
                 " energy_contrast.include_ridge_equations=true. Not activity or selectivity."
                 " For predict_multiobjective_v1, bundle also accepts {receipt_path, expected_file_sha256} for a"
@@ -766,7 +769,8 @@ def _evaluation_schema() -> JsonDict:
             variants.append(dict(
                 type="object", title="SparsePanelReview", additionalProperties=False,
                 properties=dict(operation={"const": "sparse_multiobjective_v1"}, review_only={"const": True},
-                                previous_panel=SavedRegression.model_json_schema()),
+                                previous_panel=SavedRegression.model_json_schema(),
+                                contrast_review_budget=AcquisitionBalance.model_json_schema()),
                 required=["operation", "previous_panel", "review_only"],
             ))
             preview = _dataset_schema("completion_preview", SparsePreview)
@@ -1156,9 +1160,13 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                 if operation == "sparse_multiobjective_v1":
                     parent = previous_sparse_panel(project, raw["previous_panel"]) if "previous_panel" in raw else None
                     if "review_only" in raw:
-                        if raw["review_only"] is not True or not parent or set(raw) != {"operation", "previous_panel", "review_only"}:
+                        allowed = {"operation", "previous_panel", "review_only", "contrast_review_budget"}
+                        if raw["review_only"] is not True or not parent or set(raw) - allowed:
                             raise ValueError("sparse_review_requires_only_previous_panel")
-                        return _preview_result(operation, mode, receipt=review_sparse_panel(parent), independent_validation=False)
+                        balance = (AcquisitionBalance.model_validate(raw["contrast_review_budget"])
+                                   if "contrast_review_budget" in raw else None)
+                        return _preview_result(operation, mode, receipt=review_sparse_panel(parent, balance),
+                                               independent_validation=False)
                     if "completion_preview" in raw:
                         return _preview_result(operation, mode, receipt=sparse_preview(project, raw, parent))
                     sparse_receipt = fit_sparse_multiobjective(

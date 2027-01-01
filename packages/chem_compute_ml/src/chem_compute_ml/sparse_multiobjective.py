@@ -874,7 +874,57 @@ def saved_layer(panel: JsonDict, key: str, *, review_only: bool = False) -> tupl
     return layer, obs
 
 
-def review_sparse_panel(panel: JsonDict) -> JsonDict:
+def _review_covered_states(panel: JsonDict, balance: AcquisitionBalance) -> JsonDict:
+    """Budget a read-only evidence audit, never a new completion or label."""
+    contrast = panel.get("energy_contrast", {})
+    if "facet_review" not in contrast or balance.cost_unit != "covered_states":
+        raise ValueError("requires_saved_facet_review_and_covered_states")
+    if panel.get("completion"):
+        raise ValueError("contrast_review_cannot_reallocate_completion_budget")
+    keys = (contrast["left"], contrast["right"])
+    observations = {
+        k: {r["sample_id"]: r for r in panel["layers"][k]["observations"]} for k in keys
+    }
+    candidates = []
+    for item in contrast["facet_review"]:
+        facets = item["facet_sample_ids"]
+        if item["split"] != "train" or len(facets) != 2 or any(len(ids) != 1 for ids in facets.values()):
+            continue
+        states = []
+        for facet, (sid,) in sorted(facets.items()):
+            row = contrast["rows"][sid]
+            if (
+                sid not in panel["folds"] or row.get("fold") != panel["folds"][sid]
+                or row["split"] != "train" or row["material_id"] != item["material_id"]
+                or row["reaction_context"]["facet"] != facet
+            ):
+                break
+            for k in keys:
+                obs = observations[k].get(sid)
+                if not obs or obs["reaction_context"] != row["reaction_context"]:
+                    raise ValueError("contrast_review_label_mismatch")
+                states.append(dict(facet=facet, layer=k, **obs))
+        if len(states) != 4:
+            continue
+        wrong = bool(item["opposite_sample_ids"])
+        priority = 0 if wrong and item["observed"] == "switch" else 1 if wrong else 2
+        candidates.append((priority, item["material_id"], sorted(facets), dict(**item, states=states)))
+
+    available = max(0, balance.total - balance.spent - balance.reserved)
+    selected = [bundle for *_, bundle in sorted(candidates, key=lambda x: x[:3])[:available // 4]]
+    cost = len(selected) * 4
+    return dict(
+        status="review_only" if selected else "insufficient_budget" if candidates else "no_eligible_pairs",
+        budget=balance.model_dump(), eligible_bundles=len(candidates), selected=selected,
+        remaining_before_plan=available, planned_cost=cost, remaining_after_plan=available - cost,
+        scope="Existing observations only. Two unambiguous training facets, both branches per facet. "
+              "Sign errors on observed switches first, then other sign errors, then remaining flags; "
+              "ties by material and facets. Missing labels separate. No reference costs, authorization, "
+              "reservation, retraining or replacement of labels.",
+    )
+
+
+def review_sparse_panel(panel: JsonDict, balance: AcquisitionBalance | None = None) -> JsonDict:
     """Review the retained split and budget, never generate a new fit or acquisition."""
     inventory = {}
     for key in panel["layers"]:
@@ -893,6 +943,7 @@ def review_sparse_panel(panel: JsonDict) -> JsonDict:
     plan = panel.get("completion")
     return dict(
         source_receipt_sha256=panel["receipt_sha256"], label_inventory=inventory,
+        **({"contrast_review": _review_covered_states(panel, balance)} if balance else {}),
         expansion=panel["expansion"], joint_test=panel["joint_test"], needs_labels=panel["needs_labels"],
         retained_plan=({k: plan[k] for k in (
             "status", "remaining_before_plan", "planned_cost", "remaining_after_plan", "cost_unit", "selected",
