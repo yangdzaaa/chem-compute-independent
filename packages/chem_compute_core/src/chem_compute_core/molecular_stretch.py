@@ -71,9 +71,12 @@ def stretch_review(left_peaks, spec):
     changes = [dict(left_index=k, right_index=mapping[k], element=elements[k],
                     left_u=float(masses[0][k]), right_u=float(masses[1][k]))
                for k in range(n) if abs(masses[0][k] - masses[1][k]) > 1e-5]
-    if not any(change["left_index"] in (i, j) for change in changes):
+    kind = spec.get("comparison_kind", "isotope")
+    if kind not in ("mode", "isotope"):
+        raise ValueError("unknown_stretch_comparison_kind")
+    if kind == "isotope" and not any(change["left_index"] in (i, j) for change in changes):
         raise ValueError("no_mass_change_on_mapped_bond")
-    return dict(status="candidate", left=picks[0], right=picks[1], mass_changes=changes,
+    return dict(status="candidate", comparison_kind=kind, left=picks[0], right=picks[1], mass_changes=changes,
                 absolute_cartesian_overlap=overlap,
                 delta_frequency_cm1=picks[1]["frequency_cm1"] - picks[0]["frequency_cm1"],
                 screening="isolated_stretch_v1: projection and overlap >=0.85, runner-up <=0.5",
@@ -150,6 +153,8 @@ def archived_stretch_review(left, right, options):
     from ase.data import chemical_symbols
 
     def frame(doc):
+        if doc.get("engine") == "orca":
+            return _orca_frame(doc)
         data = doc["data"]
         if doc.get("engine") != "gaussian":
             raise ValueError("gaussian_frequency_logs_required")
@@ -174,14 +179,16 @@ def archived_stretch_review(left, right, options):
                 raise ValueError("single_orca_hess_in_native_order_required")
             a, b, evidence = _orca_frame(left, reweight=options)
             binding.update(evidence, atom_map=list(range(len(a["elements"]))))
-        elif left.get("engine") == right.get("engine") == "orca":
-            a, b = _orca_frame(left), _orca_frame(right)
         else:
             a, b = frame(left), frame(right)
-        review = stretch_review(a["peaks"], dict(left=a, right=b, bond=options["bond"], atom_map=binding["atom_map"]))
-        if left.get("engine") == "orca":
-            for side in ("left", "right"):
-                review[side]["index"] += 6  # ORCA preserves the six rigid columns.
+        kind = options.get("comparison_kind", "isotope")
+        if right is None and kind != "isotope":
+            raise ValueError("mode_comparison_requires_two_documents")
+        review = stretch_review(a["peaks"], dict(left=a, right=b, bond=options["bond"],
+                                                 atom_map=binding["atom_map"], comparison_kind=kind))
+        for side, doc in (("left", left), ("right", right if right is not None else left)):
+            if doc.get("engine") == "orca":
+                review[side]["index"] += 6  # Only ORCA preserves the six rigid columns.
     except (ValueError, KeyError, TypeError, IndexError, ArithmeticError) as exc:
         reason = f"missing_field:{exc.args[0]}" if isinstance(exc, KeyError) else str(exc)
         return dict(**binding, status="unassigned", reason=reason)

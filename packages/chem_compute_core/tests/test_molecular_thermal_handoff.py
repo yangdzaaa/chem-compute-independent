@@ -10450,6 +10450,40 @@ def test_orca_hess_reweight_mapped_stretch_against_ase(analysis):
     ):
         assert row["stretch_review"]["status"] == "unassigned", row
 
+    # Synthetic second calculation: order of the two high modes is reversed.
+    # Not an engine benchmark or a second mass reweighting of the ORCA matrix.
+    modes = reference.get_modes()[[-3, -1, -2]].transpose(1, 0, 2)
+    displacements = "".join(
+        f"     {i}   {z}     " + "  ".join(f"{v:.6f}" for v in row.ravel()) + "\n"
+        for i, (z, row) in enumerate(zip(atoms.numbers, modes, strict=True), 1)
+    )
+    (root / "other.log").write_text(
+        "#p HF/def2-SVP Freq\nCharge = 0 Multiplicity = 1\n"
+        " Standard orientation:\n -----\n Center Atomic Atomic Coordinates (Angstroms)\n"
+        " Number Number Type X Y Z\n -----\n 1 8 0 0 0 0\n 2 1 0 1 0 0\n 3 9 0 0 1.4 0\n -----\n"
+        " SCF Done: E(RHF) = -173.1 A.U.\n"
+        " Harmonic frequencies (cm**-1), IR intensities (KM/Mole), Raman scattering\n"
+        " activities (A**4/AMU), depolarization ratios for plane and unpolarized\n"
+        " incident light, reduced masses (AMU), force constants (mDyne/A),\n"
+        " and normal coordinates:\n                      1                      2                      3\n"
+        "                      A                      A                      A\n"
+        " Frequencies --    750.00                 3100.00                3400.00\n"
+        "  Atom  AN      X      Y      Z        X      Y      Z        X      Y      Z\n"
+        + displacements + "\n Atom     1 has atomic number  8 and mass   16.00000\n"
+        " Atom     2 has atomic number  1 and mass   1.00000\n"
+        " Atom     3 has atomic number  9 and mass   19.00000\n Normal termination of Gaussian 16\n"
+    )
+    call(operation="import", engine="gaussian", source_path="other.log", output_path="other.json")
+    pair = dict(path="other.json", atom_map=[0, 1, 2], comparison_kind="mode")
+    result = compare(**pair)
+    review = result["stretch_review"]
+    assert review["status"] == "candidate", review
+    assert not review["mass_changes"] and review["absolute_cartesian_overlap"] > .99
+    assert (review["left"]["index"], review["right"]["index"]) == (8, 1)
+    assert review["delta_frequency_cm1"] == pytest.approx(3100 - reference.get_frequencies().real[-1])
+    assert compare("weighted", **pair)["stretch_review"]["status"] == "unassigned"
+    assert compare(path="other.json", atom_map=[0, 1, 2])["stretch_review"]["status"] == "unassigned"
+
 
 def _formamide_endpoint(last, *, reorder=False):
     xyz = [(6, 0, 0), (8, 1.25, 0), (7, -.68, 1.17), (1, -.54, -.93), (1, -1.69, 1.17), (1, *last)]
