@@ -812,6 +812,7 @@ def tools() -> list[ToolSpec]:
                     "compact":{"type":"boolean","default":False},
                 },required=["destination"]) | {"description":"Write native GROMACS TI, BAR or MBAR analysis JSON, state and window CSV, PNG and editable plot into a new directory. Requires project_root and execute=true. Compact returns estimates and manifest; the archive keeps full matrices and requested sample indices."},
                 "gromacs_dhdl_windows": {
+                    "description": "Native fixed-state XVGs require matching temperature and ordered lambda components, kJ/mol energy axis and no conflicting series units.",
                     "type": "array", "minItems": 2, "maxItems": 128,
                     "items": object_schema({
                         "path": {"type": "string", "minLength": 1},

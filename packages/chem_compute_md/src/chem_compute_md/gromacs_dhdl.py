@@ -23,6 +23,14 @@ _FOREIGN_NATIVE = re.compile(
     r"^(?:\\DeltaH|DeltaH|\\xD\\f\{\}H)\s+"
     r"(?:\\lambda|lambda|\\xl\\f\{\})\s+to\s+(.+)$"
 )
+# A Grace axis describes the whole table. An explicitly different unit on
+# one series cannot safely be repaired by trusting either source alone.
+_PER_MOLE_KJ = re.compile(
+    r"(?<!\w)kJ\s*(?:/\s*mol|mol\s*(?:\^?-1|⁻¹|\\S-1\\N))(?![\w/])"
+)
+_CONFLICT = re.compile(
+    r"(?<!\w)(?:[kmM]?J|[kK]?cal|[mM]?eV|[mM]?[Hh]artree|Ha|Ry|k_?B\s*T|kT|K)(?!\w)"
+)
 _MAX_ROWS = 250_000
 _MAX_MATRIX_CELLS = 2_000_000
 
@@ -103,6 +111,11 @@ def _read_rows(
     return metadata, data, digest.hexdigest(), (before.st_dev, before.st_ino)
 
 
+def _check_energy_unit(text: str, state: int, field: str) -> None:
+    if _CONFLICT.search(_PER_MOLE_KJ.sub("", text)):
+        raise ValueError(f"DHDL state_index={state}, {field}: unit conflicts with kJ/mol: {text}")
+
+
 def _header(
     metadata: list[str],
     states: list[tuple[float, ...]],
@@ -148,13 +161,17 @@ def _header(
         raise ValueError(f"expected the XVG time axis to declare {time_unit}")
     yaxis = [line for line in metadata if re.match(r"@\s+yaxis\s+label\s+", line)]
     if len(yaxis) != 1 or not yaxis[0].endswith('(kJ/mol)"'):
-        raise ValueError("expected the XVG energy axis to declare kJ/mol")
+        raise ValueError(
+            f"DHDL state_index={state}: expected the XVG energy axis to declare kJ/mol"
+        )
+    _check_energy_unit(yaxis[0], state, "energy axis")
     labels = {}
     for line in metadata:
         if match := _LEGEND.fullmatch(line):
             column = int(match[1]) + 1
             if column in labels:
                 raise ValueError("duplicate XVG series legend")
+            _check_energy_unit(match[2], state, f"XVG s{column - 1} (column {column}, time=0)")
             labels[column] = match[2]
     if "Thermodynamic state" in labels.values():
         raise ValueError("expanded-ensemble state changes require a fixed-state export")

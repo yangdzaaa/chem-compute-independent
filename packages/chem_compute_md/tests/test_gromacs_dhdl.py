@@ -90,10 +90,21 @@ def test_native_dhdl_mcp_missing_window_bad_identity_and_recovery(tmp_path):
             assert missing["result"]["identifiability"]["missing_state_indices"] == [1]
             wrong_temperature = await call(args | dict(temperature_k=310))
             assert "subtitle temperature" in wrong_temperature["result"]["diagnostic"]
+            middle = Path(windows[1]["path"])
+            saved = middle.read_text()
+            middle.write_text(saved.replace('fep-lambda"', 'fep-lambda (kcal/mol)"'))
+            conflict = await call(args)
+            assert conflict["status"] == "blocked"
+            diagnostic = conflict["result"]["diagnostic"]
+            for term in (middle.name, "state_index=1", "s1", "column 2", "kcal/mol", "kJ/mol"):
+                assert term in diagnostic
+            middle.write_text(saved)
             bad_state = await call(args | dict(gromacs_lambda_states=[[0], [0.6], [1]]))
             assert "foreign-state lambda" in bad_state["result"]["diagnostic"]
             original = Path(windows[0]["path"]).read_bytes()
-            binding = dict(expected_last_time_ps=7, expected_sha256=hashlib.sha256(original).hexdigest())
+            binding = dict(
+                expected_last_time_ps=7, expected_sha256=hashlib.sha256(original).hexdigest()
+            )
             exact_source = args | dict(gromacs_dhdl_windows=[windows[0] | binding, *windows[1:]])
             Path(windows[0]["path"]).write_bytes(original.rstrip(b"\n"))
             partial_record = await call(exact_source)
@@ -298,3 +309,27 @@ def test_native_gromacs_scalar_compatibility_headers_and_escaped_foreign_labels(
     assert window.derivative_kj_mol.tolist() == [2.0, 4.0]
     assert window.differences_kj_mol[0].tolist() == [0.0, 0.0]
     assert window.differences_kj_mol[1].tolist() == [3.0, 5.0]
+
+
+@pytest.mark.parametrize("unit", ["(kcal/mol)", "[eV]", "J/mol", "kBT", "(kJ/mol/nm)"])
+def test_native_derivative_legends_cannot_override_shared_axis(tmp_path, unit):
+    states = [[0], [0.5], [1]]
+    windows = []
+    for i in range(3):
+        path = tmp_path / f"state-{i}.xvg"
+        _write(path, i, states, np.zeros((3, 8)))
+        windows.append(dict(state_index=i, path=str(path)))
+    spec = dict(
+        method="ti", temperature_k=300, gromacs_lambda_states=states, gromacs_dhdl_windows=windows
+    )
+    middle = Path(windows[1]["path"])
+    text = middle.read_text()
+    for valid in ("(kJ/mol)", "[kJ mol^-1]"):
+        middle.write_text(text.replace('fep-lambda"', f'fep-lambda {valid}"'))
+        assert estimate_gromacs_dhdl(spec)["delta_kj_mol"] == pytest.approx(2)
+    middle.write_text(text.replace('fep-lambda"', f'fep-lambda {unit}"'))
+    with pytest.raises(ValueError, match=r"state-1.xvg.*state_index=1.*s1.*kJ/mol"):
+        estimate_gromacs_dhdl(spec)
+    middle.write_text(text.replace("(kJ/mol)", f"{unit} (kJ/mol)", 1))
+    with pytest.raises(ValueError, match="energy axis"):
+        estimate_gromacs_dhdl(spec)
