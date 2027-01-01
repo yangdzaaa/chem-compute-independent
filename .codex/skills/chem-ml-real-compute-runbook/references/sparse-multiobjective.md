@@ -177,5 +177,10 @@ ridge_residual 画散点。ridge_direction 用同一个简并阈值，不是森�
 `training_bounds` 按两支列出训练折各列的最小、最大值；同时看 training_element_status，数值在范围内也可能是新金属。
 分别比较 oof 和 test 的 macro_ridge_mae、macro_training_mean_mae（各组等权）。training_mean_prediction
 只平均本折训练侧成对实测差值，不是两支各自均值相减；若有折无可用训练对，不报完整均值对照。
-描述符高度相关时不可把单个斜率当因果效应。
+问“系数能否单独解释”时，看每折的 `design_status`，再查各层 `ridge_equations.<分区>.training_design`。
+按该层有标签的训练行复算，fold:N 还要去掉第 N 折。沿用该折 StandardScaler 后再按列居中，不附加截距列或岭惩罚行。
+rank 计数大于 tolerance 的奇异值，tolerance = 最大奇异值 × max(行数,列数) × 双精度机器精度。
+rank_deficient 表示输入列的独立变化不足；正则化能选定一组系数，但不能据此分离各列贡献。
+即使 checked 也仅说明公式复算吻合。full_column_rank 时看 condition_number（最大与最小奇异值之比），
+数值较大时警惕系数敏感性；满秩不证明因果解释或域外可信度。rank_unavailable 或旧回执缺字段不能视作通过。
 原单位复算不稳定时标记 `unstable_raw_basis` 并省略不可靠系数。该对照不是森林预测公式或因果解释。

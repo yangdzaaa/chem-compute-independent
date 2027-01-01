@@ -391,18 +391,42 @@ class _PanelFit(Protocol):
     ) -> JsonDict: ...
 
 
-def _ridge_equation(model: Any, inputs: Any, predicted: Any) -> JsonDict:
+def _ridge_design(scaler: Any, training: Any) -> JsonDict:
+    """Diagnose the fitted design, without intercept or artificial Ridge penalty rows."""
+    import numpy as np
+
+    z = scaler.transform(training)
+    z -= z.mean(axis=0)  # Ridge fits an intercept after scaling.
+    rows, columns = z.shape
+    result = dict(rows=rows, columns=columns)
+    try:
+        singular = np.linalg.svd(z, compute_uv=False)
+    except np.linalg.LinAlgError:
+        return dict(result, status="rank_unavailable")
+    if not np.isfinite(singular).all():
+        return dict(result, status="rank_unavailable")
+    tolerance = float(singular[0] * max(z.shape) * np.finfo(z.dtype).eps)
+    rank = int(np.count_nonzero(singular > tolerance))
+    return dict(
+        result, status="rank_deficient" if rank < columns else "full_column_rank",
+        rank=rank, tolerance=tolerance, singular_values=singular.tolist(),
+        condition_number=float(singular[0] / singular[-1]) if rank == columns else None,
+    )
+
+
+def _ridge_equation(model: Any, training: Any, inputs: Any, predicted: Any) -> JsonDict:
     """Recover native slopes and intercept from this fold's already fitted pipeline."""
     import numpy as np
 
     scaler, ridge = model.steps[0][1], model.steps[1][1]
+    design = _ridge_design(scaler, training)
     with np.errstate(over="ignore", invalid="ignore", divide="ignore"):
         slopes = ridge.coef_ / scaler.scale_
         intercept = float(ridge.intercept_ - np.dot(scaler.mean_, slopes))
         replay = inputs @ slopes + intercept
     if not np.isfinite(replay).all() or not np.allclose(replay, predicted, rtol=1e-10, atol=1e-12):
-        return {"status": "unstable_raw_basis"}
-    return dict(status="checked", intercept=intercept, slopes=slopes.tolist())
+        return {"status": "unstable_raw_basis", "training_design": design}
+    return dict(status="checked", intercept=intercept, slopes=slopes.tolist(), training_design=design)
 
 
 def _context_issues(first: SparseObservation, second: SparseObservation) -> list[str]:
@@ -517,7 +541,7 @@ def _evaluate(
         values = model.predict(x[indices])
         if show:
             partition = f"fold:{predictions[indices[0]]['fold']}"
-            equations[partition] = dict(_ridge_equation(model, x[indices], values), training_count=int(mask.sum()))
+            equations[partition] = dict(_ridge_equation(model, x[mask], x[indices], values), training_count=int(mask.sum()))
         for i, value in zip(indices, values, strict=True):
             predictions[i]["ridge_prediction"] = float(value)
     if held:
@@ -525,7 +549,7 @@ def _evaluate(
         held_x = np.asarray([vectors[s.sample_id] for s in test])
         values = model.predict(held_x)
         if show:
-            equations["test"] = dict(_ridge_equation(model, held_x, values), training_count=len(train))
+            equations["test"] = dict(_ridge_equation(model, x, held_x, values), training_count=len(train))
         for r, value in zip(held, values, strict=True):
             sid = r["sample_id"]
             r.update(
@@ -1276,7 +1300,11 @@ def _contrast_equations(
             states = training_element_states(r["element"] for r in train)
             for point in records:
                 point["training_element_status"][layer["key"]] = states.get(point["element"], "unknown")
-        partitions[partition] = {"status": "unstable_raw_basis", "training_bounds": bounds}
+        partitions[partition] = dict(
+            status="unstable_raw_basis", training_bounds=bounds,
+            design_status={layer["key"]: layer["ridge_equations"][partition]["training_design"]["status"]
+                           for layer in (left, right)},
+        )
         if a["status"] != "checked" or b["status"] != "checked":
             continue
         with np.errstate(over="ignore", invalid="ignore"):
@@ -1292,5 +1320,7 @@ def _contrast_equations(
         columns=[dict(name=f["name"], input_unit=f["unit"], slope_unit=f"eV/({f['unit']})") for f in features],
         scope="Ridge difference: intercept + sum(slopes * ridge_inputs). Per-layer [min,max] in column order; "
               "in range does not imply element support. Training mean uses only paired in-fold differences. "
-              "Not forest attributions or causal effects.",
+              "Check each layer training_design: centered scaled training features only, not penalty rows. "
+              "Rank deficiency means individual slopes cannot be isolated from these data. Checked means "
+              "numerical replay only; even full rank does not establish stability or causal effects.",
     )

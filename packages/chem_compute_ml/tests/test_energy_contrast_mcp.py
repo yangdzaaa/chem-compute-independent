@@ -201,6 +201,29 @@ def test_ridge_contrast_uses_layer_specific_fold_scales_and_physical_units(
     assert contrast["test"]["macro_training_mean_mae"] >= 0
 
 
+def test_ridge_design_is_per_layer_per_fold_not_a_replay_gate(
+    workflow: tuple[Path, Invoke, Invoke, Invoke],
+) -> None:
+    _, ml, _, _ = workflow
+    panel = _panel()
+    panel["energy_contrast"]["include_ridge_equations"] = True
+    panel["features"].append(dict(name="distance_copy", source="synthetic", unit="Å"))
+    for i, row in enumerate(panel["subjects"]):
+        # Independent variation only on s00 (excluded from B) and held rows.
+        row["values"].append(2 * row["values"][0] + (1 if i == 0 or i >= 6 else 0))
+    panel["layers"][1]["observations"].pop()
+    receipt = ml(panel)["receipt"]
+    formula = receipt["energy_contrast"]["ridge_equations"]["partitions"]
+    assert formula["test"]["status"] == "checked"
+    assert formula["test"]["design_status"] == {"A": "full_column_rank", "B": "rank_deficient"}
+    held = f"fold:{receipt['folds']['s00']}"
+    assert formula[held]["design_status"]["A"] == "rank_deficient"
+    design = receipt["layers"]["B"]["ridge_equations"]["test"]["training_design"]
+    assert (design["rows"], design["columns"], design["rank"]) == (5, 2, 1)
+    assert design["singular_values"][1] <= design["tolerance"]
+    assert design["condition_number"] is None
+
+
 def test_fidelity_comparison_does_not_mix_reaction_sites_or_quantities(
     workflow: tuple[Path, Invoke, Invoke, Invoke],
 ) -> None:
