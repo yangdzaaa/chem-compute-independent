@@ -574,14 +574,29 @@ _CP2K_ENERGY_HEADER = re.compile(
 )
 
 
-def _check_cp2k_header(header, cell, path):
+_CP2K_CELL_HEADER = re.compile(
+    r"#Step(?:Nr\.?)?Time\[fs\]((?:[abc][xyz](?:\[angstrom\])?){9})"
+    r"Volume(?:\[angstrom(?:\^|\*\*)?3\])?",
+    re.I,
+)
+_CELL_COMPONENTS = tuple(vector + axis for vector in "abc" for axis in "xyz")
+
+
+def _check_cp2k_header(header: str, cell: bool, path: Path) -> tuple[int, ...]:
+    compact = "".join(header.split())
     if cell:
-        if not header.lstrip().startswith("#") or not all(
-            token in header for token in ("[fs]", "[angstrom]", "Ax", "Cz")
-        ):
-            raise ValueError(f"unrecognized CP2K cell header in {path}")
-    elif not _CP2K_ENERGY_HEADER.fullmatch("".join(header.split())):
+        # Native tables repeat the unit; compact exports may state it only once.
+        # A transpose has the same determinant, so the volume cannot verify order.
+        match = _CP2K_CELL_HEADER.fullmatch(compact)
+        if not match or "[angstrom]" not in match[1].lower():
+            raise ValueError(f"unrecognized CP2K cell header or units in {path}")
+        columns = re.findall(r"[abc][xyz]", match[1].lower())
+        if set(columns) != set(_CELL_COMPONENTS):
+            raise ValueError(f"missing or repeated CP2K cell component in {path}")
+        return tuple(1 + columns.index(key) for key in _CELL_COMPONENTS)
+    if not _CP2K_ENERGY_HEADER.fullmatch(compact):
         raise ValueError(f"unrecognized CP2K energy header or units in {path}")
+    return ()
 
 
 def _cp2k_table(path: Path, *, cell: bool, growing: bool = False, cursor=None):
@@ -591,15 +606,14 @@ def _cp2k_table(path: Path, *, cell: bool, growing: bool = False, cursor=None):
             header = cursor["header"]
         else:
             header = next((line for line in iter(handle.readline, "") if line.strip()), "")
-        _check_cp2k_header(header, cell, path)
-        if cursor is not None:
-            cursor["header"] = header
+        order = _check_cp2k_header(header, cell, path)
         for line in iter(handle.readline, ""):
             if not line.strip() or line.lstrip().startswith("#"):
-                if re.match(r"^\s*#\s*Step\b", line, re.I):
+                if re.match(r"^\s*#\s*Step(?:Nr)?\b", line, re.I):
                     if growing and not line.endswith("\n"):
                         raise EOFError("CP2K companion table header is incomplete")
-                    _check_cp2k_header(line, cell, path)
+                    order = _check_cp2k_header(line, cell, path)
+                    header = line
                 continue
             if growing and not line.endswith("\n"):
                 raise EOFError("CP2K companion table row is incomplete")
@@ -608,9 +622,10 @@ def _cp2k_table(path: Path, *, cell: bool, growing: bool = False, cursor=None):
                 raise ValueError(f"incomplete CP2K table record in {path} at step {step}")
             row = [_number(value) for value in values]
             if cursor is not None:
-                cursor["offset"] = handle.tell()
+                cursor.update(offset=handle.tell(), header=header)
             if cell:
-                yield int(step), (row[0], np.asarray(row[1:10]).reshape(3, 3), row[10])
+                lattice = np.asarray([row[i] for i in order]).reshape(3, 3)
+                yield int(step), (row[0], lattice, row[10])
             else:
                 time, kinetic, temperature, potential, conserved, _elapsed = row
                 yield (
