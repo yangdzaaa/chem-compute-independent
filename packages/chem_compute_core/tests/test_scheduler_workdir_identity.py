@@ -362,3 +362,61 @@ exec /bin/bash -eu -c "${!#}" "$0"
     assert result["status"] == "ok", result
     assert result["expected_job_summary"]["open_wait_s"] == 70
     assert (tmp_path / "calls").read_text().splitlines() == ["query"]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Bash fixture transport")
+def test_stdio_retry_only_pending_jobs_without_a_usable_wait_clock(tmp_path):
+    from _mcp_test_helpers import initialize_mcp, skill_example, start_mcp_server
+    from test_slurm_partition_matching import domain_call
+
+    transport = tmp_path / "fixture"
+    transport.write_text("""#!/bin/bash
+set -eu
+date() {
+    if test -s "${0%/*}/calls"; then t=17:58:00; else t=17:54:00; fi
+    echo "__CHEM_QUEUE_UTC__2026-12-27T$t"
+}
+squeue() {
+    echo "$*" >> "${0%/*}/calls"
+    case "$*" in
+    *--jobs=123_2*) echo "123_2|p|job|lab|PENDING|0|1|Resources|/project/run_c|none|submitted:2026-12-27T17:56:00";;
+    *--jobs=123_1,123_3*)
+        echo "123_1|p|job|lab|PENDING|0|1|Resources|/project/run_b|none|submitted:2026-12-27T17:56:00"
+        echo "123_3|p|job|lab|PENDING|0|1|Resources|/project/other|none|submitted:2026-12-27T17:57:00";;
+    *)  echo "123_0|p|job|lab|PENDING|0|1|Resources|/project/run_a|none|submitted:2026-12-27T17:50:00"
+        echo "123_1|p|job|lab|PENDING|0|1|Resources|/project/run_b|none|submitted:2026-12-27T17:56:00"
+        echo "123_3|p|job|lab|PENDING|0|1|Resources|/project/run_d|none";;
+    esac
+}
+export -f date squeue
+exec /bin/bash -eu -c "${!#}" "$0"
+""")
+    transport.chmod(0o700)
+    query = skill_example("chem-real-compute-orchestration", "remote_slurm_queue", case="verify_directory")
+    args = query["arguments"]
+    expected = {f"123_{i}": f"/project/run_{letter}" for i, letter in enumerate("abcd")}
+    args.update(target="fixture.invalid", expected_jobs=expected)
+    with start_mcp_server("compute", env_overrides={
+        "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path), "CHEM_COMPUTE_TASK_AUTHORITY_DSN": "",
+        "CHEM_COMPUTE_COMMAND_SSH": str(transport), "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path / "evidence"),
+    }) as proc:
+        initialize_mcp(proc)
+        initial = domain_call(proc, query, 2)
+        summary = initial["expected_job_summary"]
+        assert summary["open_wait_s"] == 360 and summary["open_wait_unknown"] == 2
+        missing = summary["open_wait_unknown_job_ids"]
+        assert missing == ["123_1", "123_3"]
+        rows = {j["job_id"]: j for j in initial["jobs"]}
+        # Same SubmitTime, but the original poll predated it and the ID recheck did not.
+        assert rows["123_1"]["submitted_utc"] == rows["123_2"]["submitted_utc"]
+        assert rows["123_1"]["wait_observed_utc"] < rows["123_2"]["wait_observed_utc"]
+        assert rows["123_2"]["open_wait_s"] == 120 and "open_wait_s" not in rows["123_1"]
+        args.update(expected_jobs_only=True, expected_jobs={j: expected[j] for j in missing})
+        retry = domain_call(proc, query, 4)
+        assert retry["workdir_mismatch_job_ids"] == ["123_3"]
+        assert retry["expected_job_summary"]["open_wait_s"] == 120
+        assert retry["expected_job_summary"]["unobserved"] == 1
+        assert "open_wait_s" not in retry["jobs"][1]
+    original, recheck, targeted = (tmp_path / "calls").read_text().splitlines()
+    assert "--jobs" not in original and "--jobs=123_2 " in recheck
+    assert "--jobs=123_1,123_3 " in targeted and "--local --array" in targeted

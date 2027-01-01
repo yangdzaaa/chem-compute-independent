@@ -177,6 +177,7 @@ def _expected_job_summary(
     counts = dict(running=0, pending=0, awaiting_review=0, other=0,
                   unobserved=len(expected) - len(verified))
     waits = []
+    unknown = []
     for job in verified:
         state = job["state"].upper()
         if state in {"RUNNING", "R"}:
@@ -184,16 +185,24 @@ def _expected_job_summary(
         elif state in {"PENDING", "PD"}:
             counts["pending"] += 1
             # %M is elapsed runtime, not pending time. Old snapshots lack %V.
+            observed = observed_at.get(job["job_id"])
+            if observed is not None:
+                job["wait_observed_utc"] = observed.isoformat()
             try:
-                observed = observed_at[job["job_id"]]
                 submitted = datetime.strptime(job["submitted_utc"], "%Y-%m-%dT%H:%M:%S")
             except (KeyError, ValueError):
+                submitted = None
+            if observed is None or submitted is None:
+                unknown.append(job["job_id"])
                 continue
             # Rechecking other missing IDs may consume the rest of the budget.
             # Don't extend this job's wait beyond the read that saw it pending.
             seconds = int((observed - submitted.replace(tzinfo=UTC)).total_seconds())
             if seconds >= 0:
+                job["open_wait_s"] = seconds
                 waits.append(seconds)
+            else:
+                unknown.append(job["job_id"])
         elif state in SLURM_TERMINAL_STATES:
             counts["awaiting_review"] += 1
         else:
@@ -201,7 +210,7 @@ def _expected_job_summary(
     latest = max(observed_at.values(), default=None)
     return dict(**counts, observed_at=latest.isoformat() if latest else None,
                 open_wait_s=sum(waits) if waits else None,
-                open_wait_unknown=counts["pending"] - len(waits))
+                open_wait_unknown=len(unknown), open_wait_unknown_job_ids=sorted(unknown))
 
 
 def remote_slurm_queue(arguments: JsonDict) -> JsonDict:
@@ -242,6 +251,12 @@ def remote_slurm_queue(arguments: JsonDict) -> JsonDict:
                  "TZ=UTC0 SLURM_TIME_FORMAT=standard " + query + "--local --array ")
     command = f"{query}-h -o {fields}"
     account_ids = arguments.get("accounting_job_ids")
+    targeted = arguments.get("expected_jobs_only") is True
+    if targeted:
+        # A follow-up on an incomplete wait clock must not rescan the queue.
+        if not 1 <= len(expected) <= 128 or len(",".join(expected)) > 16000 or account_ids is not None:
+            return {"status": "BLOCK", "blockers": ["invalid_expected_jobs_only_scope"], "jobs": []}
+        command = f"{query}--jobs={','.join(expected)} -h -o {fields}"
     if account_ids is not None:
         if (
             arguments.get("own_jobs_only") is not True or expected
@@ -282,13 +297,15 @@ def remote_slurm_queue(arguments: JsonDict) -> JsonDict:
     stdout, observed = _queue_site_time(stdout) if expected else (stdout, None)
     raw_lines = [line for line in stdout.splitlines() if line.strip()]
     jobs, parse_failures = parse_squeue_rows_with_diagnostics(stdout)
+    if targeted:
+        jobs = [job for job in jobs if job["job_id"] in expected]
     observed_at = {j["job_id"]: observed for j in jobs if observed and j["job_id"] in expected}
     for row in jobs:
         accounting.pop(row["job_id"], None)
     rechecks = []
     unseen = sorted(expected.keys() - {j["job_id"] for j in jobs})
     execution_ok = complete_remote_receipt(execution, allow_fixture=True, require_exit_code=False)
-    if arguments.get("fixture_stdout") is None and execution_ok and execution.get("status") == "completed":
+    if not targeted and arguments.get("fixture_stdout") is None and execution_ok and execution.get("status") == "completed":
         for offset in range(0, len(unseen), 128):
             remaining = deadline - monotonic()
             if remaining <= 0:

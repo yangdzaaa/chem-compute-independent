@@ -211,6 +211,11 @@ def scheduler_observation_tools(_handlers) -> list[ToolSpec]:
                     },
                     "own_jobs_only": {"type": "boolean", "default": False,
                         "description": "Scope squeue to the effective remote user without guessing the account from the target alias."},
+                    "expected_jobs_only": {
+                        "type": "boolean", "default": False,
+                        "description": "Read only 1-128 expected_jobs once, without accounting_job_ids. "
+                            "For open_wait_unknown_job_ids, retry their exact original directory bindings.",
+                    },
                     "accounting_job_ids": {
                         "type": "array", "minItems": 1, "maxItems": 2048, "uniqueItems": True,
                         "items": {"type": "string", "pattern": "^[0-9]+(_[0-9]+)?$"},
