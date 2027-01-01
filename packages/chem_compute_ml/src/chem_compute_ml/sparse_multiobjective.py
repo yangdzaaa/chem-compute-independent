@@ -639,8 +639,9 @@ def _open_completion(
     return plan
 
 
-def joined_completion_delta(raw: JsonDict, previous: JsonDict) -> JsonDict:
-    """Return only pinned new observations from refreshed complete studies, without fitting or charging."""
+def _replay_completion(
+    raw: JsonDict, previous: JsonDict,
+) -> tuple[SparseMultiobjective, JsonDict, dict[str, dict[str, SparseObservation]]]:
     panel = SparseMultiobjective.model_validate(raw)
     if not panel.completion or not panel.features:
         raise ValueError("joined_completion_requires_features_and_budget")
@@ -653,6 +654,22 @@ def joined_completion_delta(raw: JsonDict, previous: JsonDict) -> JsonDict:
     ledger = panel.completion.budget
     ceiling = max(0, ledger.total - ledger.spent - ledger.reserved)
     plan = _open_completion(panel, subjects, groups, previous, binding, ceiling)
+    return panel, plan, current
+
+
+def preview_completion(raw: JsonDict, previous: JsonDict) -> tuple[SparseMultiobjective, JsonDict]:
+    """Reconstruct only the pinned open plan. New observations belong to the return path."""
+    panel, plan, current = _replay_completion(raw, previous)
+    if any(current.values()) and any(
+        current[layer.key] != {o.sample_id: o for o in layer.observations} for layer in panel.layers
+    ):
+        raise ValueError("completion_preview_cannot_change_observations")
+    return panel, plan
+
+
+def joined_completion_delta(raw: JsonDict, previous: JsonDict) -> JsonDict:
+    """Return only pinned new observations from refreshed complete studies, without fitting or charging."""
+    panel, plan, current = _replay_completion(raw, previous)
     expected = {(r["sample_id"], k): token for r in plan["selected"] for k, token in r["completion_keys"].items()}
     returned = []
     for layer in panel.layers:

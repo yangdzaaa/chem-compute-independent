@@ -107,6 +107,7 @@ from servers.ml_round_evaluation import tools as round_evaluation_tools
 from servers.ml_round_preparation import tools as round_preparation_tools
 from servers.ml_selection_handoff import SelectionStructures, selected_structures
 from servers.ml_selection_sheet import continued_selection, expand_responses, review_selection
+from servers.ml_sparse_preview import SparsePreview, sparse_preview
 from servers.ml_state_admission import tools as state_admission_tools
 from servers.ml_state_artifact_archive import tools as state_artifact_archive_tools
 from servers.ml_state_artifact_materialization import tools as state_artifact_materialization_tools
@@ -527,6 +528,11 @@ def tools() -> list[ToolSpec]:
                 "reviews cheapest missing training bundles without model ranking. For a complete return "
                 "set previous_panel={receipt_path,expected_file_sha256}; repeat the same subjects, layer "
                 "definitions and budget with only new observations and their per-layer completion_key."
+                " For read-only single_points previews instead repeat the original inline-feature request with "
+                "previous_panel and completion_preview={slabs,adsorbates,existing,distance_angstrom,kpoints}. "
+                "Use LocalStructureSnapshot arrays: pin slab.content_sha256 as subject.source_sha256 before planning, "
+                "guest.structure_id=Eads-<ordered symbols> matching target.name, guest atom 0 as anchor. "
+                "Map known completion keys to in_flight or receipt in existing ({} if none)."
                 " Optional energy_contrast compares left minus right in eV when both energy_kind and each"
                 " paired observation reaction_context match. Supply degeneracy_ev before evaluation;"
                 " omit objectives to disable ranks. For a raw-unit linear comparison only set"
@@ -733,6 +739,7 @@ def _evaluation_schema() -> JsonDict:
             fields["feature_matrix"] = {"oneOf": [fields["feature_matrix"], SavedElectronic.model_json_schema()]}
         if model is SparseMultiobjective:
             body["properties"]["previous_panel"] = SavedRegression.model_json_schema()
+            body["properties"]["completion_preview"] = SparsePreview.model_json_schema()
         if model is PredictGrouped:
             fields = body["properties"]
             fields["feature_matrices"] = {"oneOf": [
@@ -1116,6 +1123,8 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                     )
                 if operation == "sparse_multiobjective_v1":
                     parent = previous_sparse_panel(project, raw["previous_panel"]) if "previous_panel" in raw else None
+                    if "completion_preview" in raw:
+                        return _preview_result(operation, mode, receipt=sparse_preview(project, raw, parent))
                     sparse_receipt = fit_sparse_multiobjective(
                         {k: v for k, v in raw.items() if k != "previous_panel"}, previous=parent,
                     )

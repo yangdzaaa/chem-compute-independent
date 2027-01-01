@@ -486,3 +486,49 @@ def test_sparse_completion_reopens_only_selected_missing_labels(panel, call, tmp
     assert "mismatched_label" in call(panel)["message"]
     panel["subjects"][0]["values"] = [.51]
     assert "previous_panel_mismatch" in call(panel)["message"]
+
+
+def test_sparse_static_preview_skips_claimed_work_and_matches_pinned_slab(panel, call, tmp_path):
+    pytest.importorskip("pymatgen")
+    from ase import Atoms
+    from ase.build import fcc100
+    from chem_compute_vasp.modeling.adapters import snapshot_from_ase
+    from packages.chem_compute_ml.tests.test_grouped_parity_mcp import _save
+
+    slab = snapshot_from_ase(
+        fcc100("Ag", size=(2, 2, 3), vacuum=9, periodic=True), structure_id="surface",
+        constraints=((0, 1, 2, 3),),
+    )
+    guest = snapshot_from_ase(
+        Atoms("OH", positions=[[0, 0, 0], [0, 0, .97]], cell=[10] * 3), structure_id="Eads-OH",
+    )
+    panel["completion"] = dict(
+        budget=dict(cost_unit="single_points", total=2, spent=0, reserved=0),
+        layer_costs=dict(high=1, saddle=1), max_parents=2,
+    )
+    context = dict(facet="100", site="atop", conditions="fixture", stoichiometric_basis="one adsorbate per cell")
+    panel["subjects"][0].update(source_sha256=slab.content_sha256, element="Ag", reaction_context=context)
+    panel["layers"][2]["target"]["name"] = "Eads-OH"
+    for layer in panel["layers"]:
+        for obs in layer["observations"]:
+            if obs["sample_id"] == "s0":
+                obs["reaction_context"] = context
+    old = call(panel)
+    panel["previous_panel"] = _save(tmp_path / "panel.json", old)
+    panel["completion_preview"] = dict(
+        slabs=[slab.model_dump(mode="json")], adsorbates=[guest.model_dump(mode="json")],
+        existing={}, distance_angstrom=1.8, kpoints=[3, 3, 1],
+    )
+    response = call(panel)
+    assert not response["training_executed"] and not response["side_effects_executed"]
+    first, second = response["receipt"]["items"]
+    assert [first["status"], second["status"]] == ["preview", "missing_substrate"]
+    assert first["anchor_species"] == "O" and first["fixed_indices_zero_based"] == [0, 1, 2, 3]
+    args = first["preview_call"]["arguments"]
+    assert not args["write"] and args["task_family"] == "static" and not Path(args["workdir"]).exists()
+    panel["completion_preview"]["existing"] = {first["completion_key"]: "in_flight", second["completion_key"]: "receipt"}
+    skipped = call(panel)["receipt"]["items"]
+    assert [r["status"] for r in skipped] == ["in_flight", "receipt"]
+    assert not any("preview_call" in r for r in skipped)
+    panel["completion"]["budget"]["total"] += 1
+    assert call(panel)["status"] == "BLOCK"
