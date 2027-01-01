@@ -319,6 +319,8 @@ def test_recovery_preview_and_new_inputs_keep_the_parent_record_without_rereadin
             default = _call(compiler, **params)
             assert incar_values(default["files"]["INCAR"]["content"])["ICHARG"] == "11"
             assert "CHGCAR_not_transferred" in default["recovery_frame"]["charge_density_review"]
+            assert default["charge_density_review"]["required_density_file"] == "CHGCAR"
+            assert "CHGCAR" in default["required_inputs"]
             params["incar_overrides"] = {"ISTART": 0, "ICHARG": 2}
         pre = _call(compiler, **params)
         assert pre["status"] == "preview" and not dest.exists()
@@ -344,6 +346,10 @@ def test_recovery_preview_and_new_inputs_keep_the_parent_record_without_rereadin
         assert active.get("ICHARG") != "11"
         if family == "dos":
             assert "charge_density_review" not in record
+            assert pre["charge_density_review"] == saved["charge_density_review"]
+            assert not saved["charge_density_review"]["fixed_density"]
+            assert saved["charge_density_review"]["required_density_file"] is None
+            assert "CHGCAR" not in saved["required_inputs"]
             assert active["ICHARG"] == "2" and active["ISTART"] == "0"
     assert old == {p.name: p.read_bytes() for p in (tmp_path / "archived").iterdir()}
 
@@ -617,3 +623,18 @@ def test_fixed_atom_contradiction_survives_campaign_restart_and_candidate_select
     log.write_text(good.partition("reached required accuracy")[0])
     assert _call("prepare_vasp_restart", **args, dry_run=True)["restart_action"] == "continue_from_contcar"
     assert (folder / "POSCAR").read_bytes() == original
+
+
+
+@pytest.mark.parametrize("icharg, checkpoint", [(10, "WAVECAR"), (11, "CHGCAR"), (12, None)])
+def test_line_preview_uses_rendered_fixed_density_source(tmp_path, icharg, checkpoint):
+    result = _call(
+        "vasp_input_bundle_compile", workdir=str(tmp_path), task_family="band", kpoints_strategy="line",
+        line_path=["G 0 0 0", "X 0.5 0 0"], defer_potcar=True, incar_overrides={"ICHARG": icharg}, write=False,
+    )
+    assert result["status"] == "preview"
+    review = result["charge_density_review"]
+    assert review["icharg"] == icharg and review["fixed_density"]
+    assert review["required_density_file"] == checkpoint
+    assert {"WAVECAR", "CHGCAR"}.intersection(result["required_inputs"]) == ({checkpoint} if checkpoint else set())
+    assert not list(tmp_path.iterdir())

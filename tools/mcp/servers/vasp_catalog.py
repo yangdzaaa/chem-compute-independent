@@ -2323,6 +2323,8 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
                 "POSCAR, POTCAR, runbook, and checks. Preview reports source and planned "
                 "structure hashes, never a submission handoff. Without explicit method controls, "
                 "phonon uses finite differences and dos uses a regular grid. Inspect displacement_review. "
+                "For DOS or band, check charge_density_review and required_inputs against rendered ICHARG. "
+                "This tool does not transfer or verify CHGCAR or WAVECAR. "
                 "An explicit role-grouped selective_dynamics_policy maps VASPKIT task 402 "
                 "modes for selected atoms, layers, or heights, then verifies POSCAR flags. "
                 "Writes publish complete new files exclusively, reuse identical bytes on retry, and reject conflicts. "

@@ -24,7 +24,7 @@ from chem_compute_vasp.incar_annotations import (
     render_annotated_incar,
 )
 from chem_compute_vasp.incar_catalog import DEFAULT_VASP_VERSION, TAG_CATALOG_SOURCE
-from chem_compute_vasp.input_validation import ldau_species_settings
+from chem_compute_vasp.input_validation import int_or_none, ldau_species_settings
 from chem_compute_vasp.input_validation import normalize_task_family as normalize_task_family
 from chem_compute_vasp.input_validation import (
     parse_potcar_metadata_bytes as parse_potcar_metadata_bytes,
@@ -1162,6 +1162,24 @@ def _compile_input_bundle(arguments: JsonDict, *, batch_child: bool = False) -> 
         planned,
         family,
     )
+    required = [name for name in matrix["required_inputs"] if not native_spacing or name != "KPOINTS"]
+    density = None
+    if family == "dos_band":
+        # Follow the rendered INCAR, not the family's default fixed-density recipe.
+        # This is a prerequisite list, not a check of files already in the destination.
+        icharg = int_or_none(tags.get("ICHARG"))
+        if icharg in {1, 2, 10, 11, 12}:
+            required.remove("CHGCAR")
+            checkpoint = {1: "CHGCAR", 10: "WAVECAR", 11: "CHGCAR"}.get(icharg)
+            if checkpoint:
+                required.append(checkpoint)
+            density = {
+                "icharg": icharg, "fixed_density": icharg >= 10,
+                "density_source": checkpoint or "atomic_superposition",
+                "required_density_file": checkpoint,
+                "scope": "ICHARG only. No checkpoint transferred or verified. Check structure, "
+                         "method and spin compatibility before reuse; review ISTART separately.",
+            }
     return {
         "status": ("partial" if write else "preview")
         if defer_potcar
@@ -1171,7 +1189,8 @@ def _compile_input_bundle(arguments: JsonDict, *, batch_child: bool = False) -> 
         "profile": profile,
         **({"method_defaults": method_defaults} if method_defaults else {}),
         **({"displacement_review": review} if review else {}),
-        "required_inputs": [name for name in matrix["required_inputs"] if not native_spacing or name != "KPOINTS"],
+        "required_inputs": required,
+        **({"charge_density_review": density} if density else {}),
         "expected_outputs": ["OUTCAR", "OSZICAR"] if native_frequency else matrix["expected_outputs"],
         "files": {
             name: {
