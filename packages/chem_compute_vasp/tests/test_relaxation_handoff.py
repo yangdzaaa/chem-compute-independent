@@ -654,3 +654,44 @@ def test_fixed_atom_force_is_not_an_active_peak_or_a_stop_when_mask_conflicts(tm
     assert conflict["trajectory_health"]["trajectory_advice"]["action"] == "review_geometry"
     assert conflict["failure_class"] == "force_constraints_unverified"
     assert conflict["convergence"]["status"] == "unknown"
+
+
+def test_explicit_species_conflict_invalidates_partition_not_indexed_motion(tmp_path, compute):
+    run_files(tmp_path, [.4, .01])
+    out = tmp_path / "OUTCAR"
+    source = out.read_text().replace("0 0 1 0 0 0.4", "0 0 1.1 0 0 0.4")
+    opts = dict(adsorbate_indices_1based=[2], surface_normal=[0, 0, 1])
+
+    def diagnose(elements, **extra):
+        header = "".join(f"VRHFIN ={symbol}:\n" for symbol in elements) + "ions per type = 1 1\n"
+        out.write_text(source.replace("NELM =", header + "NELM ="))
+        return compute(tmp_path, "vasp_diagnose_convergence", **opts, **extra)
+
+    for labels in (["Cu", "H"], ["H"]):
+        result = diagnose(labels)
+        assert not result["structure_issues"]
+        assert result["convergence"]["status"] == "converged"
+        frame = result["trajectory_health"]["segments"][-1]["frames"][-1]
+        assert frame["adsorbate_active_max_ev_per_ang"] == .01
+        assert frame["substrate_motion"]["fixed_max_displacement_ang"] == 0
+
+    for labels in (["Ni", "H"], ["H", "Cu"]):
+        result = diagnose(labels, include_force_reference=True)
+        assert result["structure_issues"] == ["outcar_poscar_species_mismatch"]
+        assert result["convergence"]["status"] == "unknown"
+        raw = result["outcar_summary"]
+        assert raw["species_conflict"] == {"first_atom_1based": 1, "poscar": "Cu", "outcar_vrhfin": labels[0]}
+        assert raw["active_max_force_ev_per_ang"] is None
+        assert raw["force_history"][-1]["active_max_force_atom_1based"] is None
+        health = result["trajectory_health"]
+        assert health["trajectory_advice"]["action"] == "review_geometry"
+        assert health["first_force_reference"] is health["last_converged_geometry"] is None
+        last = health["segments"][-1]["frames"][-1]
+        assert last["partition_unavailable"] == "outcar_poscar_species_mismatch"
+        assert not any(k.startswith(("active_max_force_region", "fixed_", "adsorbate_", "substrate_")) for k in last)
+        assert last["max_force_ev_per_ang"] == 9 and last["scf_converged"] is True
+        assert last["max_displacement_ang"] == pytest.approx(.1)
+        assert last["free_energy_ev"] == -1.5
+        advice = compute(tmp_path, compact=True, adsorbate_indices_1based=[2])
+        assert advice["diagnosis"]["outcar_summary"]["species_conflict"] == raw["species_conflict"]
+        assert not advice["restart_eligible"]

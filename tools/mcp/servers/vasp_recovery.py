@@ -816,7 +816,7 @@ def _brief_frame(row: JsonDict) -> JsonDict:
     )}
     brief.update({key: row[key] for key in (
         "active_max_force_region", "substrate_active_max_ev_per_ang", "adsorbate_active_max_ev_per_ang",
-        "substrate_motion",
+        "substrate_motion", "partition_unavailable",
     ) if key in row})
     return brief
 
@@ -968,7 +968,7 @@ def _compact_diagnosis(diagnosis: JsonDict) -> JsonDict:
         )},
         "outcar_summary": {key: outcar.get(key) for key in (
             "completed", "source_sha256", "source_unchanged", "run_header_count", "truncated",
-            "fixed_coordinate_conflict_atom_1based", "force_constraint_conflicts",
+            "fixed_coordinate_conflict_atom_1based", "force_constraint_conflicts", "species_conflict",
         )},
         "oszicar_summary": {
             "source_sha256": (oszicar.get("electronic_history") or {}).get("source_sha256"),

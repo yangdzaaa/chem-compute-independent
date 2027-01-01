@@ -580,7 +580,7 @@ def vasp_diagnose_convergence(arguments: JsonDict, *, observe_outcar: Callable[[
         return {"status": "blocked", "blockers": [str(exc)]}
     stderr_summary = parse_vasp_stderr(err_path) if err_path.is_file() else None
     contcar_summary = None
-    structure_issues = []
+    structure_issues = ["outcar_poscar_species_mismatch"] if (outcar or {}).get("species_conflict") else []
     geometry_review = None
     terminal_frame = (outcar or {}).pop("_terminal_frame", None) or (outcar or {}).get("final_ionic_step")
     if contcar_path.is_file():
@@ -590,7 +590,7 @@ def vasp_diagnose_convergence(arguments: JsonDict, *, observe_outcar: Callable[[
         raw_contcar = contcar_path.read_bytes()
         text = raw_contcar.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
         original = poscar.read_text(encoding="utf-8", errors="replace") if poscar.is_file() else None
-        structure_issues = collected_structure_issues(text, original)
+        structure_issues.extend(collected_structure_issues(text, original))
         if outcar and terminal_frame and original and not structure_issues:
             geometry_review = terminal_geometry_review(outcar, terminal_frame, incar, original, text)
             if geometry_review:
@@ -600,11 +600,12 @@ def vasp_diagnose_convergence(arguments: JsonDict, *, observe_outcar: Callable[[
         if summary and not structure_issues:
             contcar_summary = {"path": str(contcar_path), **summary}
     ionic_mode = ((outcar or {}).get("ionic_settings") or {}).get("IBRION", incar.get("IBRION"))
-    if outcar and not frequency_task and str(ionic_mode) in {"1", "2", "3"}:
+    if outcar and not frequency_task and (str(ionic_mode) in {"1", "2", "3"} or outcar.get("species_conflict")):
         if outcar.get("fixed_coordinate_conflict_atom_1based"):
             structure_issues.append("fixed_coordinate_moved_in_force_frame")
         mask_issues = [issue for issue in structure_issues if issue in {
             "selective_dynamics_mask_changed", "frozen_parent_coordinates_changed", "fixed_coordinate_moved_in_force_frame",
+            "outcar_poscar_species_mismatch",
         }]
         if mask_issues:
             # Retain the arithmetic projection as a diagnostic, not a verified active force.
@@ -615,7 +616,10 @@ def vasp_diagnose_convergence(arguments: JsonDict, *, observe_outcar: Callable[[
                 outcar["active_" + field] = None
             if health := outcar.get("trajectory_health"):
                 health["endpoint_force_below_negative_ediffg"] = None
-                health["active_force_scope"] = "conditional_on_conflicting_poscar_mask"
+                health["active_force_scope"] = (
+                    "unavailable_species_mismatch" if outcar.get("species_conflict")
+                    else "conditional_on_conflicting_poscar_mask"
+                )
                 health["trajectory_advice"].update(action="review_geometry", reason="force_constraints_unverified")
     elif outcar:
         outcar.pop("fixed_coordinate_conflict_atom_1based", None)
@@ -691,6 +695,8 @@ def vasp_diagnose_convergence(arguments: JsonDict, *, observe_outcar: Callable[[
     elif (outcar or {}).get("force_constraint_conflicts"):
         failure_class = "force_constraints_unverified"
         action = "核对同次 POSCAR 固定方向、OUTCAR 受力步和末态约束。不要按有冲突的活动力判断是否续算。"
+        if outcar.get("species_conflict"):
+            action = "核对同次 OUTCAR 的 VRHFIN、ions per type 和 POSCAR 元素顺序。核实后再使用约束及吸附物分区。"
     elif convergence["status"] == "converged" and outcar and outcar["completed"]:
         failure_class = "converged"
         action = "collect final artifacts and run acceptance check"

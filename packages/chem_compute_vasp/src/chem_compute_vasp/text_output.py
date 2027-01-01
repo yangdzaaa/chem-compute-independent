@@ -457,6 +457,31 @@ def stream_outcar_summary(
     return {**payload, **identity, "run_header_count": headers}
 
 
+def _species_conflict(poscar: JsonDict, elements: list[str], counts: list[int]) -> JsonDict | None:
+    """Compare ordered atoms, not block boundaries. Incomplete labels prove nothing."""
+    if (not counts or len(elements) != len(counts) or min(counts) < 1
+            or sum(counts) != poscar["atom_count"]):
+        return None
+    labels = elements + poscar["symbols"]
+    try:
+        from ase.data import atomic_numbers
+    except ImportError:  # Text-only deployments use the POSCAR symbol syntax.
+        if not all(re.fullmatch(r"[A-Z][a-z]?", s) and s != "X" for s in labels):
+            return None
+    else:
+        if not all(atomic_numbers.get(s) for s in labels):
+            return None
+
+    def expand(labels, sizes):
+        return (label for label, n in zip(labels, sizes, strict=True) for _ in range(n))
+
+    rows = zip(expand(poscar["symbols"], poscar["counts"]), expand(elements, counts), strict=True)
+    for i, (expected, actual) in enumerate(rows, 1):
+        if expected != actual:
+            return {"first_atom_1based": i, "poscar": expected, "outcar_vrhfin": actual}
+    return None
+
+
 def outcar_collector(
     structure: Path,
     *,
@@ -543,6 +568,7 @@ def outcar_collector(
     health = IonicHealth(health_options) if health_options is not None else None
     requested_iteration = (health_options or {}).get("_candidate_iteration")
     selected_geometry: JsonDict = {}
+    poscar_species = parse_poscar_summary_text(structure_text) if structure_text and health else None
     initial_elements: list[str] = []
     initial_counts: list[int] = []
     forces.track_positions = capture_relaxation_step or health is not None
@@ -597,11 +623,19 @@ def outcar_collector(
                 summary["ionic_settings"].clear()
                 initial_elements.clear()
                 initial_counts.clear()
-            if capture_initial_geometry:
+                if forces.mask_warning == "outcar_poscar_species_mismatch":
+                    forces.mask_warning = None
+                summary.pop("species_conflict", None)
+            if capture_initial_geometry or poscar_species:
                 if "VRHFIN" in line and (symbol := re.match(r"\s*VRHFIN\s*=\s*([A-Z][a-z]?)\s*:", line)):
                     initial_elements.append(symbol[1])
                 if "ions per type" in line and (counts := re.match(r"\s*ions per type\s*=([ 0-9\t]+)$", line)):
                     initial_counts[:] = [int(n) for n in counts[1].split()]
+                    if poscar_species and (conflict := _species_conflict(
+                        poscar_species, initial_elements, initial_counts
+                    )):
+                        summary["species_conflict"] = conflict
+                        forces.mask_warning = "outcar_poscar_species_mismatch"
             if "=" in line:
                 collect_ionic_settings(line, summary["ionic_settings"])
             if grid_observer is not None:

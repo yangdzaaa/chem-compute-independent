@@ -251,6 +251,7 @@ class IonicHealth:
         self.ads = set(options.get("adsorbate_indices_1based") or [])
         if any(type(i) is not int or i < 1 for i in self.ads):
             raise ValueError("adsorbate_indices_must_be_one_based")
+        self.requested_ads = self.ads
         self.normal = options.get("surface_normal")
         if self.normal is not None:
             length = math.hypot(*self.normal)
@@ -413,6 +414,11 @@ class IonicHealth:
             # Keep consumers of the same observed force history on this boundary too.
             forces.history[-1]["segment_start"] = True
         row = dict(forces.history[-1])
+        # Preserve raw indexed observables even when POSCAR-based assignments fail.
+        self.ads = self.requested_ads
+        if forces.mask_warning == "outcar_poscar_species_mismatch":
+            self.ads = set()
+            row["partition_unavailable"] = forces.mask_warning
         row.update(
             ionic_iteration=self.ionic,
             scf_iterations=self.iterations,
@@ -668,7 +674,7 @@ class IonicHealth:
             "segments": self.segments,
             "warning_counts": dict(self.warnings),
             "surface_normal": self.normal,
-            "adsorbate_indices_1based": sorted(self.ads),
+            "adsorbate_indices_1based": sorted(self.requested_ads),
             "remaining_steps": remaining,
             "trajectory_advice": advice,
             "last_scf_converged_step": last_scf_frame["step"] if last_scf_frame else None,
