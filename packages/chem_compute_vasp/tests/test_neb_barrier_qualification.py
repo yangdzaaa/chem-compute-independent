@@ -5,6 +5,7 @@ import json
 import shutil
 import sys
 from datetime import UTC, datetime, timedelta
+from itertools import pairwise
 from pathlib import Path
 
 import pytest
@@ -161,29 +162,24 @@ def _observation(
     )
 
 
-def _path_evidence(*, risky: bool = False) -> VaspNebPathEvidence:
+def _path_evidence(*, image_ids: tuple[str, ...] = IMAGE_IDS, risky: bool = False) -> VaspNebPathEvidence:
     return VaspNebPathEvidence.issue(
         profile_ref=_ref("vasp.neb.structure-review@1", "structure_review_profile"),
         profile_version="1",
         sequence_semantic_sha256=SEQUENCE_SHA256,
-        image_ids=IMAGE_IDS,
+        image_ids=image_ids,
         image_metrics=tuple(
             VaspNebImageMetric(image_id=image_id, minimum_distance_angstrom=0.74)
-            for image_id in IMAGE_IDS
+            for image_id in image_ids
         ),
-        adjacent_steps=(
+        adjacent_steps=tuple(
             VaspNebAdjacentStepMetric(
-                from_image_id="00",
-                to_image_id="01",
+                from_image_id=left,
+                to_image_id=right,
                 max_mic_displacement_angstrom=0.2,
                 mean_mic_displacement_angstrom=0.1,
-            ),
-            VaspNebAdjacentStepMetric(
-                from_image_id="01",
-                to_image_id="02",
-                max_mic_displacement_angstrom=0.2,
-                mean_mic_displacement_angstrom=0.1,
-            ),
+            )
+            for left, right in pairwise(image_ids)
         ),
         rule_flags=("vasp.neb.adjacent_displacement",) if risky else (),
         risk_image_ids=("01",) if risky else (),
@@ -209,6 +205,7 @@ def _profile() -> VaspNebBarrierQualificationProfile:
 
 def _input_evidence(
     *,
+    image_ids: tuple[str, ...] = IMAGE_IDS,
     lclimb: bool = True,
     gate_status: GateStatus = GateStatus.PASS,
 ) -> VaspNebInputQualificationEvidence:
@@ -217,8 +214,8 @@ def _input_evidence(
         input_set_sha256="2" * 64,
         incar_sha256="3" * 64,
         method_profile=METHOD_PROFILE,
-        image_ids=IMAGE_IDS,
-        neb_images=1,
+        image_ids=image_ids,
+        neb_images=len(image_ids) - 2,
         isif=2,
         ibrion=3,
         iopt=3,
@@ -239,21 +236,22 @@ def _analysis(
     tangent_force: float = 0.02,
     full_readback: bool = True,
 ) -> VaspNebBackendAnalysisEvidence:
+    image_ids = tuple(image.image_id for image in observation.images)
     parsed_energies = tuple(float(image.final_energy_ev) for image in observation.images)
     return VaspNebBackendAnalysisEvidence.issue(
         backend_id=BACKEND_ID,
         backend_version="2026.5.4",
         source_snapshot_id=observation.source_snapshot_id,
         observation_sha256=canonical_model_sha256(observation),
-        image_ids=IMAGE_IDS,
-        reaction_coordinates_angstrom=(0.0, 0.5, 1.0),
+        image_ids=image_ids,
+        reaction_coordinates_angstrom=tuple(i * 0.5 for i in range(len(image_ids))),
         energies_ev=energies or parsed_energies,
-        tangent_forces_ev_per_ang=(0.0, tangent_force, 0.0),
+        tangent_forces_ev_per_ang=(0.0,) + (tangent_force,) * (len(image_ids) - 2) + (0.0,),
         structure_artifact_refs=tuple(
-            _ref(f"artifact.structure.{image_id}", "artifact") for image_id in IMAGE_IDS
+            _ref(f"artifact.structure.{image_id}", "artifact") for image_id in image_ids
         ),
         outcar_artifact_refs=tuple(
-            _ref(f"artifact.outcar.{image_id}", "artifact") for image_id in IMAGE_IDS
+            _ref(f"artifact.outcar.{image_id}", "artifact") for image_id in image_ids
         ),
         artifact_manifest_sha256="4" * 64,
         full_artifact_readback_verified=full_readback,
@@ -296,7 +294,7 @@ def _request(
     path_quality = evaluate_path_quality_gate(
         VaspPathQualityGateInput(
             method_profile=METHOD_PROFILE,
-            image_count=3,
+            image_count=len(observation.images),
             rmsd_max=0.2,
             rmsd_limit=0.5,
             spacing_cv=0.1,
@@ -1095,9 +1093,9 @@ def test_tied_peak_cannot_select_a_transition_hessian_by_path_direction(tmp_path
             assert not (tmp_path / "fd").exists()
 
 
-def _write_checked_band(tmp_path: Path) -> None:
-    (tmp_path / "INCAR").write_text("IMAGES=1\n")
-    for index, energy in enumerate((-10, -9.2, -9.8)):
+def _write_checked_band(tmp_path: Path, energies: tuple[float, ...] = (-10, -9.2, -9.8)) -> None:
+    (tmp_path / "INCAR").write_text(f"IMAGES={len(energies)-2}\n")
+    for index, energy in enumerate(energies):
         folder = tmp_path / f"{index:02d}"
         folder.mkdir()
         x = 1 + index * 0.5
@@ -1110,7 +1108,7 @@ def _write_checked_band(tmp_path: Path) -> None:
             f" POSITION TOTAL-FORCE\n ---\n {x} 0 0 0.02 0 0\n ---\n total drift: 0 0 0\n"
             f" free energy TOTEN = {energy} eV\n"
         )
-        if index == 1:
+        if 0 < index < len(energies) - 1:
             output += (
                 " NEB: projections on to tangent (spring, REAL)     0.01  0.02\n"
                 " FORCES: max atom, RMS 0.02 0.001\n"

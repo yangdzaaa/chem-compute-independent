@@ -79,3 +79,61 @@ def test_checked_endpoint_must_match_final_evaluated_energy_frame(tmp_path, imag
         else:
             assert result["gate"]["status"] == "pass"
             assert result["forward_barrier_ev"] == pytest.approx(0.8)
+
+
+def test_checked_band_requires_evaluated_geometry_also_between_peak_and_endpoint(tmp_path):
+    from packages.chem_compute_core.tests._mcp_test_helpers import (
+        call_mcp_tool,
+        initialize_mcp,
+        skill_example,
+        start_mcp_server,
+    )
+
+    from .test_neb_barrier_qualification import _path_evidence
+
+    ids = ("00", "01", "02", "03")
+    _write_checked_band(tmp_path, (-10, -9.2, -9.5, -9.8))
+    check = skill_example("chem-vasp-real-compute-runbook", "vasp_neb_check", case="collected_images")
+    check["arguments"]["workdir"] = str(tmp_path)
+    qualify = skill_example(
+        "chem-vasp-real-compute-runbook", "vasp_neb_qualify_barrier",
+        case="transition_hessian", reference="vasp-mcp-workflows.md",
+    )
+    qualify["arguments"]["prepare_ts_frequency"]["neb_workdir"] = str(tmp_path)
+    inp = _input_evidence(image_ids=ids)
+    values = inp.model_dump(exclude={"evidence_id", "content_sha256", "incar_sha256"})
+    evidence = inp.issue(incar_sha256=hashlib.sha256((tmp_path / "INCAR").read_bytes()).hexdigest(), **values)
+    with start_mcp_server("compute") as proc:
+        initialize_mcp(proc)
+
+        def evaluate(n):
+            obs = VaspNebObservation.model_validate(call_mcp_tool(proc, "chem_compute_call_tool", check, n)["result"])
+            qualify["arguments"]["request"] = _request(
+                observation=obs, input_evidence=evidence, path_evidence=_path_evidence(image_ids=ids),
+            ).model_dump(mode="json")
+            return obs, call_mcp_tool(proc, "chem_compute_call_tool", qualify, n + 1)["result"]
+
+        # A stale starting geometry selected when CONTCAR is absent, then a different nonpeak update.
+        for n, image, source, x in ((2, "01", "POSCAR", "1.5"), (6, "02", "CONTCAR", "2.0")):
+            selected = tmp_path / image / source
+            if source == "POSCAR":
+                (tmp_path / image / "CONTCAR").unlink()
+            original = selected.read_text()
+            selected.write_text(original.replace(f"{x} 0 0", "4.5 0 0"))
+            obs, bad = evaluate(n)
+            assert obs.images[int(image)].structure.source_file == source
+            reason = f"image:{image}:{source.lower()}_force_frame_mismatch"
+            frame = getattr(obs.images[int(image)], source.lower() + "_force_frame")
+            assert frame.maximum_position_difference_angstrom == pytest.approx(4.5 - float(x))
+            assert bad["gate"]["blockers"] == [reason]
+            assert bad["relative_energies_ev"] == pytest.approx([0, 0.8, 0.5, 0.2])
+            assert bad["forward_barrier_ev"] is bad["reverse_barrier_ev"] is bad["transition_image_id"] is None
+            assert bad["ts_frequency_input"]["reason"] == reason
+            selected.write_text(original)
+            _, good = evaluate(n + 2)
+            assert good["gate"]["status"] == "pass"
+            assert good["forward_barrier_ev"] == pytest.approx(0.8)
+            assert good["reverse_barrier_ev"] == pytest.approx(0.6)
+            assert good["transition_image_id"] == "01"
+            if source == "POSCAR":
+                (tmp_path / image / "CONTCAR").write_text(original)

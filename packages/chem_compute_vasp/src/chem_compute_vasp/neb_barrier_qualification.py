@@ -626,10 +626,9 @@ def qualify_vasp_neb_barrier(
         transition_index = max(range(len(energy_tuple)), key=energy_tuple.__getitem__)
         transition_image_id = observation_ids[transition_index]
         peak_energy = energy_tuple[transition_index]
-        # Keep sampled energies even where a selected geometry is not the
-        # frame that supplied that reference or transition energy.
-        for index in (0, transition_index, -1):
-            bound = observation.images[index]
+        # Every image contributes to the reviewed path and its spacing.
+        # Preserve sampled energies but do not qualify a different geometry.
+        for bound in observation.images:
             for source, frame in (("contcar", bound.contcar_force_frame), ("poscar", bound.poscar_force_frame)):
                 if frame is not None and frame.status == "different_positions":
                     _append(blockers, f"image:{bound.image_id}:{source}_force_frame_mismatch")

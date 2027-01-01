@@ -543,11 +543,10 @@ def _parse_image(image: VaspNebImageInput, scan: LocalOutcarScan | None = None) 
         positions=positions,
     )
     comparison = None
-    # Endpoints can use a static POSCAR instead of CONTCAR. An internal
-    # POSCAR, however, is only the starting guess, not a relaxed image.
+    # Compare the selected structure, including a fallback internal POSCAR:
+    # the starting guess need not represent the final evaluated image.
     source = structure.source_file if structure else None
-    if (source and (image.role != "internal" or source == "CONTCAR")
-            and max_force is not None and iterations):
+    if source and max_force is not None and iterations:
         try:
             from chem_compute_vasp.calculation_analysis import _read_endpoint
 
