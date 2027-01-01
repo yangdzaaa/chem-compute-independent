@@ -392,7 +392,7 @@ def _inspect_topology(
         raise ValueError(
             f"cutoff_nm exceeds half minimum cell height {limit:g} nm or is nonpositive"
         )
-    if [a.name for a in top.topology.atoms()] != gro.atomNames:
+    if top.topology.getNumAtoms() != len(gro.atomNames):
         if recipe and len(gro.atomNames) < top.topology.getNumAtoms():
             raise ValueError(
                 "coordinate and topology atom count or names differ: GRO has "
@@ -401,11 +401,23 @@ def _inspect_topology(
                 "template boundaries, regenerate with add_amber_ter and preserve TER during conversion."
             )
         raise ValueError("coordinate and topology atom count or names differ")
+    # GromacsTopFile normalizes e.g. SOL/OW/HW1/HW2 to HOH/O/H1/H2,
+    # while GromacsGroFile preserves the source names. Match a complete
+    # ordered column, not an arbitrary mixture of per-atom aliases.
+    source_names = normalized_names = True
     atoms = iter(top.topology.atoms())
     for name, count in top._molecules:
         for _ in range(count):
             for fields in top._moleculeTypes[name].atoms:
                 atom = next(atoms)
+                label = gro.atomNames[atom.index]
+                source_names = source_names and label == fields[4]
+                normalized_names = normalized_names and label == atom.name
+                if not (source_names or normalized_names):
+                    raise ValueError(
+                        f"coordinate and topology atom count or names differ at atom index "
+                        f"{atom.index}; use TOP labels or OpenMM labels in the same order"
+                    )
                 residue = gro.residueNames[atom.index]
                 if residue not in (fields[3], atom.residue.name):
                     raise ValueError(

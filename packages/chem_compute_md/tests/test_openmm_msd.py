@@ -425,3 +425,60 @@ def test_virtual_site_offsets_do_not_compact_particle_indices():
     for offsets in ([0, 0], [-1], [3]):
         with pytest.raises(ValueError, match="virtual site offsets"):
             list(expand_blocks([block | dict(virtual_sites_local=offsets)], 9))
+
+
+def test_native_gromacs_water_names(tmp_path, monkeypatch):
+    pytest.importorskip("openmm")
+    md = pytest.importorskip("mdtraj")
+    monkeypatch.setenv("OPENMM_CPU_THREADS", "1")
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(tmp_path))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools" / "mcp"))
+    from mcp_router_call import chem_compute_call_tool
+
+    args = _inputs(tmp_path)
+    args.update(max_segments=2, seeds=[11], export_final_gro=True)
+    args["msd_handoff"] = dict(molecule_type="WATBOX", block_frames=4, msd_block_max_lag_frames=3)
+    top, gro = Path(args["topology"]), Path(args["coordinate"])
+    top.write_text(top.read_text().replace("HOH O ", "SOL OW ").replace("HOH H", "SOL HW"))
+
+    def engine(**updates):
+        return chem_compute_call_tool(
+            dict(server="md-engine", tool=ENGINE, arguments=args | updates)
+        )["result"]
+
+    # Legacy OpenMM names for the same source TOP remain valid.
+    normalized = engine(execute=False)
+    assert normalized["status"] == "planned"
+    rows = gro.read_text().splitlines()
+    for i in range(6):
+        label = ["OW", "HW1", "HW2"][i % 3]
+        rows[i + 2] = rows[i + 2][:5] + "SOL  " + f"{label:>5}" + rows[i + 2][15:]
+    source = "\n".join(rows) + "\n"
+    for wrong in (
+        source.replace("HW1", "tmp").replace("HW2", "HW1").replace("tmp", "HW2"),
+        source.replace("HW1", " H1", 1),
+        source.replace("SOL", "ION", 1),
+    ):
+        gro.write_text(wrong)
+        assert engine(execute=False)["status"] == "BLOCK"
+    gro.write_text(source)
+    assert (
+        engine(execute=False)["topology"]["system_sha256"]
+        == normalized["topology"]["system_sha256"]
+    )
+    done = engine()
+    assert done["status"] == "ok", str(done)[:500]
+    export = done["replicas"][0]["final_gro"]
+    assert "virtual_site_blocks" not in export
+    assert [r[:20] for r in Path(export["path"]).read_text().splitlines()[2:-1]] == [
+        r[:20] for r in rows[2:-1]
+    ]
+    assert engine(execute=False, **export["structure_inputs"])["status"] == "planned"
+    inputs = done["analysis_inputs"]
+    result = chem_compute_call_tool(
+        dict(server="md-analysis", tool="md_analysis_interface", arguments=inputs)
+    )["result"]
+    np.testing.assert_allclose(
+        result["block_msd"]["nonaffine_msd_nm2"], _reference(md, inputs["paths"]), atol=1e-14
+    )
