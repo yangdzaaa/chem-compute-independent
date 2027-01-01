@@ -67,6 +67,15 @@ prepare an explicit revision. Do not substitute a sibling POSCAR.
 {"engine":"vasp","task_id":"slab-static","backend":"remote","target":"test-cluster","remote_root":"/scratch/project","remote_workdir":"/scratch/project/calculations/slab_static_01","task_family":"static","input_path":"03_计算/slab/CONTCAR","execute":false}
 ```
 
+## Local molecular single point
+
+“用 PBE/def2-SVP 算一下气相中性单重态 H₂ 在 0.74 Å 的单点总能量”指定了模型，没指定程序。先核对已有输入、输出、项目约定和授权。如已指定 Gaussian、ORCA 或要求与旧结果可比，不擅自换引擎。若只需读现成输出，不运行新计算。
+
+- 研究入口预览的 `needs_information` 不是软件清单。复核原问题里的物种、构型、单位、电荷、自旋和目标，不重复询问已明确的条件。PySCF 不是该入口的自动配方。
+- 用 `chem_compute_list_tools(query="分子单点能")` 查候选；通过 `chem_compute_call_tool` 查询 `local-runtime.local_list_python_envs`。工具可见不代表库可用。获准本地运行后，在干净、隔离的绝对工作目录用 `local_run_python_env` 核实所选环境的 PySCF 版本及导入；不自动安装、不绕过受控权限。模型支持、资源和精度合适时才选用，并说明选择理由。
+- 将核实的原子符号和数值坐标、单位、电荷、`spin=2S` 作为 JSON 数据随 `args` 传给固定库调用，绝不拼接用户文本为代码。例中两 H 相距 0.74 Å，电荷和 spin 均为 0，可用 `gto.Mole.build(parse_arg=False, verbose=4, ...)`、`dft.RKS` 和明确的泛函与基组。不要把此闭壳层示例套给开壳层。无需为独立分子伪造轨迹。
+- 独占新建日志，核对退出码、`solver.converged`、打印结构、模型、总能量和单位，保留版本与日志摘要。若已有 `chem_compute_campaign_plan_followups` 的 `fragments.pyscf`，复用它，并把日志路径、SHA-256、片段摘要和退出码放回原 `handoff.output_files.pyscf` 核对 `printed_input_check`。单点不证明极小值，也不是自由能。
+
 ## Preserve Research Intent Before Project Tasks
 
 Match the operation before selecting an engine. Keep explicit exclusions in the

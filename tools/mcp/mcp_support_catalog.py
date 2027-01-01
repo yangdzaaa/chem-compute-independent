@@ -201,8 +201,10 @@ def local_runtime_tools(_handlers: dict[str, Any]) -> list[ToolSpec]:
         ToolSpec(
             name="local_run_python_env",
             description=(
-                "Run exactly one of code, script or module in a registered local Python "
-                "environment. Replace /project with an existing absolute working directory."
+                "Run code, script or module in a registered Python environment. For a molecular single "
+                "point (分子单点能), PySCF is an option if installed. "
+                "Choose exactly one entry point and an existing absolute workdir. Verify model support; "
+                "pass geometry as data, not code. No automatic installation or engine selection."
             ),
             input_schema=object_schema(
                 {

@@ -15,6 +15,7 @@ description: Route Chem Compute research questions by intent, coordinate MCP job
 | --- | --- | --- |
 | 作业为什么还在排队？能接着跑吗？ | [chem-real-compute-orchestration](../chem-real-compute-orchestration/SKILL.md) | 仅查状态不加载引擎指南，不提交或重跑。 |
 | 切出（111）晶面，把 CO 放到桥位 | [chem-scientific-modeling](../chem-scientific-modeling/SKILL.md) | 只建模不启动优化。 |
+| 这个孤立分子在给定几何下的单点能是多少？ | [本地分子单点](references/workflows.md#local-molecular-single-point) | 沿用指定方法和引擎。未指定引擎时可核对已安装的 PySCF，不默认改用它。 |
 | 从 chk 续算，扫二面角再看虚频 | [chem-gaussian-real-compute-runbook](../chem-gaussian-real-compute-runbook/SKILL.md) | 按 chk、gjf 或 Link1 等线索识别。 |
 | 这个 gbw 能复用吗？频率算完了吗？ | [chem-orca](../chem-orca/SKILL.md) | 按 gbw、%pal 或程序输出头识别。 |
 | 磁性氧化物要不要加 U，怎么验证？ | [vasp-calculation-brain](../vasp-calculation-brain/SKILL.md) | 先选方法与对照；项目操作转下项。 |

@@ -95,9 +95,10 @@ def test_pyscf_real_dft_fragment_and_output_through_mcp(interface, tmp_path):
         first = request(2)["required_followups"][0]
         fragment = first["fragments"]["pyscf"]
         assert fragment["atom"][1][1][0] == pytest.approx(0.74)
-        route = dict(server="local-runtime", tool="local_run_python_env")
-        catalog = call_mcp_tool(process, "chem_compute_list_tools", dict(route, detail="input"), 3)
-        assert catalog["tools"][0]["name"] == route["tool"]
+        catalog = call_mcp_tool(process, "chem_compute_list_tools", {"query": "分子单点能"}, 3)
+        candidate = next(tool for tool in catalog["tools"] if "PySCF" in tool["description"])
+        route = dict(server=candidate["server"], tool=candidate["name"])
+        assert route == dict(server="local-runtime", tool="local_run_python_env")
         # Pass the exported molecule and explicit model as data, never interpolated code.
         args = dict(env_id="main-python", workdir=str(tmp_path), timeout_seconds=120,
                     args=[json.dumps(fragment), "pbe", "def2-svp"], expected_outputs=["h2.log"],
