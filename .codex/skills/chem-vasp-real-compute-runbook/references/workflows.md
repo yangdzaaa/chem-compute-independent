@@ -800,6 +800,8 @@ VTST 回执的 `recent_perpendicular_and_optimizer_ev_per_ang` 是最近十对�
 
 对照 `current_output_review`：`behind_highest_step` 仅说明中间像步号落后，不能单凭它认定运行慢；`missing_current_force_pair` 提醒本步缺垂直力或优化器力。端点单独看 `images[].endpoint_force_frame`，按 POSCAR 原序与末步力表比较，先核对原子映射和来源。`energy_comparison` 对整条路径分别比较 TOTEN 和 σ→0，允许统一平移能量零点，按打印精度核对，不逐像混用。数值吻合不证明 neb.dat 属于当前运行，缺完整能量列也不能证明过期。明确冲突时状态为 `partial`，有效的采样能差、曲线和表格仍可查看及导出，不按冲突数据导出候选结构。回收相同离子步的中间像，核实端点后重新生成 neb.dat。
 
+端点位置不符时看 `images[].endpoint_force_frame.row_review`。原序最大差已按 POSCAR 晶胞取周期最小镜像；`first_changed_rows` 仅列前 12 对 OUTCAR 行号与最近 POSCAR 位点（从 1 起）。最近位点即使一一对应、残差很小，也不证明同种原子身份。位点重合、非一一对应或跨 POSCAR 元素时不采纳重排。找回端点原算例的输入和末步结构，核对晶胞、元素、约束及全路径原子索引；不要只改一端的行序消除警告。
+
 查看 `current_output_review.internal_peak_history`，按步号对齐各中间像最近十对力记录中的完整力表和离子能量，分别看 TOTEN 与 σ→0 的最高像（含并列）。只有 `current_for_all=true` 才是各像当前步。不同步时不拼接各像末值核对能量；检测到运行重置次数不一致时不合并历史。相同步号不能证明同批次或电子收敛。内部最高像不含两端，也不替换 neb.dat 的采样峰和端点基准。
 
 Before using `TS-candidate.vasp`, inspect `geometry_review.candidate_review`. The sampled internal peak selects an image, not a proven saddle or a geometry–energy pair. Where available, the report compares that CONTCAR with the same image’s last complete OUTCAR force table and its POSCAR constraints. A coordinate mismatch can mean CONTCAR contains the next update. Review the source, largest displacement and atom index; a conflict suppresses the candidate file, not the sampled profile. Missing evidence is marked unavailable.

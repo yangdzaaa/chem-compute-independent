@@ -125,6 +125,9 @@ class BandTrace:
                     mean_loop_seconds=self.elapsed / self.samples if self.samples else None)
 
 
+_POSITION_TOLERANCE = 9e-6  # Half a unit in each printed five-place Cartesian component.
+
+
 class ContcarForceFrame(BaseModel):
     """Readback of the geometry evaluated in the image OUTCAR, not a saddle test."""
 
@@ -136,7 +139,7 @@ class ContcarForceFrame(BaseModel):
 
     @model_validator(mode="after")
     def check_difference(self) -> Self:
-        if (self.maximum_position_difference_angstrom > 9e-6) != (self.status == "different_positions"):
+        if (self.maximum_position_difference_angstrom > _POSITION_TOLERANCE) != (self.status == "different_positions"):
             raise ValueError("inconsistent_contcar_force_frame")
         return self
 
@@ -146,14 +149,52 @@ def compare_force_positions(atoms: Any, positions: list[tuple[float, ...]]) -> C
 
     from chem_compute_vasp.endpoint_identity import image_distances
 
-    # Half a unit in each printed five-place Cartesian component.
     distances = image_distances(np.asarray(positions) - atoms.positions, atoms.cell)
     index = int(np.argmax(distances))
     distance = float(distances[index])
     return ContcarForceFrame(
-        status="different_positions" if distance > 9e-6 else "matching_positions",
+        status="different_positions" if distance > _POSITION_TOLERANCE else "matching_positions",
         atom_1based=index+1, maximum_position_difference_angstrom=distance,
     )
+
+
+def _endpoint_row_review(atoms: Any, positions: list[tuple[float, ...]]) -> dict:
+    """Screen nearest periodic sites, without reordering the path or inferring atom identity."""
+    import numpy as np
+    from ase import Atoms
+
+    from chem_compute_vasp.endpoint_identity import _distance_rows
+
+    n = len(atoms)
+    combined = Atoms(positions=np.vstack((positions, atoms.positions)), cell=atoms.cell, pbc=True)
+    distances = _distance_rows(combined, list(range(n)), list(range(n, 2*n)), pbc=[True]*3)
+    result = dict(
+        basis="OUTCAR_positions_to_POSCAR_sites_MIC_in_POSCAR_cell", mapping_verified=False,
+        ordered_tolerance_angstrom=_POSITION_TOLERANCE,
+        next_check="Recover the original endpoint inputs and final geometry. Check cell, species, constraints "
+                   "and atom indices across the path. Do not reorder one endpoint to force agreement.",
+    )
+    used = set()
+    changed = []
+    maximum = 0.0
+    for i, row in enumerate(distances):
+        j = int(np.argmin(row))
+        nearest = float(row[j])
+        # Either distance could shift by the force-table print uncertainty.
+        if not math.isfinite(nearest) or np.count_nonzero(row <= nearest + 2*_POSITION_TOLERANCE) != 1:
+            return dict(result, status="ambiguous_nearest_sites")
+        if j in used:
+            return dict(result, status="non_bijective_nearest_sites")
+        if atoms.numbers[i] != atoms.numbers[j]:
+            return dict(result, status="crosses_poscar_species")
+        used.add(j)
+        maximum = max(maximum, nearest)
+        if i != j:
+            changed.append({"outcar_row_1based": i+1, "nearest_poscar_row_1based": j+1})
+    return dict(result, status="nearest_sites_reordered" if changed else "same_order_still_displaced",
+                changed_row_count=len(changed), first_changed_rows=changed[:12],
+                maximum_nearest_distance_angstrom=maximum,
+                residual_exceeds_ordered_tolerance=maximum > _POSITION_TOLERANCE)
 
 
 def endpoint_frame(directory: Path, positions: list[tuple[float, ...]]) -> dict:
@@ -169,6 +210,8 @@ def endpoint_frame(directory: Path, positions: list[tuple[float, ...]]) -> dict:
                 if len(atoms) != len(positions):
                     return dict(result, status="atom_count_mismatch")
                 result.update(compare_force_positions(atoms, positions).model_dump())
+                if result["status"] == "different_positions":
+                    result["row_review"] = _endpoint_row_review(atoms, positions)
     except (ImportError, OSError, ValueError, RuntimeError, ArithmeticError, IndexError):
         pass
     return result

@@ -283,3 +283,43 @@ def test_sampled_peak_is_not_a_mixed_step_or_restart_maximum(tmp_path):
     reset = review()
     assert reset["internal_peak_history"] == [] and reset["energy_comparison"] == {}
     assert "internal_run_reset_mismatch" in reset["conflicts"]
+
+
+def test_endpoint_row_review_keeps_reordered_positions_in_conflict(tmp_path):
+    from _mcp_router_helpers import load_mcp_module
+
+    summarize = load_mcp_module("mcp_vaspkit_tools").vtst_neb_summarize
+    (tmp_path / "neb.dat").write_text("0 0\n1 0.8\n2 0.1\n")
+    structure = STRUCTURE.replace("1\nDirect", "2\nDirect") + "0.4 0 0\n"
+    for i in range(3):
+        image = tmp_path / f"{i:02d}"
+        image.mkdir()
+        (image / ("CONTCAR" if i == 1 else "POSCAR")).write_text(structure)
+    path = tmp_path / "02/OUTCAR"
+    poscar = path.with_name("POSCAR")
+
+    def review(first, second):
+        path.write_text(HEADER + FRAME.replace(" 0 0 0 0.2 0 0", f" {first} 0 0 0.2 0 0\n {second} 0 0 0 0 0"))
+        report = summarize({"workdir": str(tmp_path)})
+        frame = report["images"][-1]["endpoint_force_frame"]
+        if frame["status"] == "different_positions":
+            assert report["current_output_review"]["endpoint_position_conflicts"] == ["02"]
+            assert report["status"] == "partial" and report["barrier"] == .8
+            assert "ts_candidate" not in report["geometry_review"]
+            assert not frame["row_review"]["mapping_verified"]
+        return frame
+
+    assert review(10, -6)["status"] == "matching_positions"
+    swapped = review(-6, 10)
+    assert abs(swapped["maximum_position_difference_angstrom"] - 4) < 1e-12
+    detail = swapped["row_review"]
+    assert detail["status"] == "nearest_sites_reordered"
+    assert detail["first_changed_rows"][0] == {"outcar_row_1based": 1, "nearest_poscar_row_1based": 2}
+    assert detail["maximum_nearest_distance_angstrom"] < 1e-12
+    assert review(4.1, 0)["row_review"]["residual_exceeds_ordered_tolerance"]
+    assert review(.2, 4)["row_review"]["status"] == "same_order_still_displaced"
+    assert review(2, 4)["row_review"]["status"] == "ambiguous_nearest_sites"
+    assert review(.2, .3)["row_review"]["status"] == "non_bijective_nearest_sites"
+    assert poscar.read_text() == structure
+    poscar.write_text(structure.replace("H\n2\n", "H F\n1 1\n"))
+    assert review(4, 0)["row_review"]["status"] == "crosses_poscar_species"
