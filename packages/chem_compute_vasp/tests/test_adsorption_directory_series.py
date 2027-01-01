@@ -573,3 +573,30 @@ def test_site_migration_energy_discovery_does_not_match_unrelated_co_spectra():
     assert finds("adsorption site migration")
     assert not finds("CO 红外振动峰在哪?")
     assert not finds("NEB 势垒有多高?")
+
+
+def test_legacy_folders_keep_raw_energy_separate_from_site_and_energy_gates(tmp_path):
+    args = _series(tmp_path)
+    one = args["slab_adsorbate"][0]
+    args.update(slab_adsorbate=[one], endpoint_check=dict(same_order=True, ranges={"C-Pt": [.6, 1.2]}))
+    single = dict(args, slab_adsorbate={
+        k: v for k, v in one.items() if k not in ("isolated_reference_units", "adsorbed_faces")
+    })
+    passed = _call(single)
+    assert passed["status"] == "PASS" and passed["final_site"]["assessment"] == "unverified"
+    assert passed["report"]["adsorption_energy_ev"] == pytest.approx(-.6)
+
+    bound = _call(args)["endpoint_summary"]
+    assert bound["energy_review_indices"] == bound["original_label_review_indices"] == [1]
+    for role in (one, args["clean_slab"], args["isolated_adsorbate"]):
+        for key in ("expected_poscar_sha256", "expected_contcar_sha256", "expected_atom_count",
+                    "execution_evidence_ref"):
+            role.pop(key, None)
+    legacy = _call(args)
+    summary = legacy["endpoint_summary"]
+    assert summary["raw_energy_indices"] == [1] and summary["energy_review_indices"] == []
+    assert summary["by_final_contacts"] == {"unverified": [1]}
+    assert "structure_adsorption_preflight" in summary["next_check"]
+    [row] = legacy["rows"]
+    assert row["energy_ev"] == -12.1 and "adsorption_energy_ev" not in row
+    assert row["output_sha256"]["OUTCAR"] == sha256((tmp_path / "single" / "OUTCAR").read_bytes()).hexdigest()

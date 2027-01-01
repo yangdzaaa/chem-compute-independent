@@ -149,6 +149,13 @@ def vasp_real_adsorption_qualify(arguments: JsonDict) -> JsonDict:
         "status": package.qualification_gate.status.value.upper(),
         "tool": "vasp_real_adsorption_qualify",
         "report": package.report,
+        **({"final_site": {
+            "assessment": "unverified",
+            "reason": "endpoint_check_requires_series",
+            "next_check": "The gate covers energy inputs, not site identity. Use a one-item slab_adsorbate "
+                          "array with the builder manifest and hashes, or structure_adsorption_preflight "
+                          "with explicit groups and ranges for final contacts only.",
+        }} if "endpoint_check" in arguments else {}),
         "qualification_gate": package.qualification_gate.model_dump(mode="json"),
         "provenance_event": package.provenance_event.model_dump(mode="json"),
         "evidence_record": (

@@ -177,9 +177,14 @@ def _endpoint_summary(rows: list[JsonDict]) -> JsonDict:
     return dict(
         by_final_contacts=dict(groups),
         original_label_review_indices=[r["index"] for r in rows if _label_review(r)],
+        raw_energy_indices=[r["index"] for r in rows if r.get("energy_ev") is not None],
         energy_review_indices=[r["index"] for r in rows if r["status"] == "review"],
-        scope="One-based row indices. Matching contact types do not establish identical structures. "
-              "Electronic differences remain inspectable, not a ranking under the initial site labels.",
+        scope="One-based rows: raw_energy_indices have covered-cell energy_ev; energy_review_indices "
+              "have an adsorption difference for review. Neither establishes the original site label. "
+              "Matching contact types do not establish identical structures.",
+        **({"next_check": "Without a verified builder map, use structure_adsorption_preflight on CONTCAR "
+            "with explicit adsorbate_indices, slab_indices and adsorption.ranges for contacts only. "
+            "Do not infer initial identity from the final geometry."} if "unverified" in groups else {}),
     )
 
 

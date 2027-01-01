@@ -824,6 +824,8 @@ The small example uses atom counts 1, 2 and 3 to exercise composition closure. R
 
 查 `endpoint_summary` 的原表行号：`by_final_contacts` 按末态接触分组，相似接触不代表相同结构；`original_label_review_indices` 列出不能直接沿用原标签的项，`energy_review_indices` 单列能量可查的项，两者可重叠。图上有待复核标签时不连覆盖度曲线，`none` 表示无接触，`split?` 和 `map?` 分别提示疑似解离与映射歧义。
 
+旧目录没有建模清单时，不用补造。数组模式请求 `endpoint_check` 时，`endpoint_summary.raw_energy_indices` 对应可查整胞原始能量的行（`energy_ev`、`energy_source`、`output_sha256`），不一定有吸附能差。单对象的 PASS 也不代表已核位点。无可靠映射但能明确末态原子分组时，用 `structure_adsorption_preflight` 读 CONTCAR，显式给 `adsorbate_indices`、`slab_indices` 和 `adsorption.ranges`；只能报告末态接触，不能判断是否从原位迁移。
+
 ## Native vibration readback
 
 `chem_compute_project_analyze` 读有限差分振动归档时，`analysis_result.scalar_scope=finite_difference_series` 表示不把末次位移的能量和力当作未位移结构的端点值。查看 `diagnostic_summary.force_scope_source`：`OUTCAR` 表示已读到执行的 IBRION；`snapshot.INCAR` 是回显不足时按同一快照或核对过摘要的已备输入限定用途，不证明任务已执行。仅有 OSZICAR 时保留原始读数；需要结构能量时用未位移构型的独立静态结果。
