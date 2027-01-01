@@ -1083,3 +1083,41 @@ def test_readonly_neb_fixture_matches_pymatgen_stdio(tmp_path):
     finally:
         process.kill()
         process.wait()
+
+
+def test_total_moment_matches_incremental_outcar_and_project_tail(tmp_path):
+    from _mcp_router_helpers import load_mcp_module
+
+    overview = load_mcp_module("project_status_overview_evidence")
+    path = tmp_path / "OUTCAR"
+    path.write_text("vasp.6.4\nIteration 1( 1)\n")
+    task = {
+        "path_status": "observed", "resolved_workdir": str(tmp_path),
+        "files": {"OUTCAR": {"path_status": "observed", "resolved_path": str(path)}},
+    }
+    for fields, expected in [
+        ("-1.5", -1.5), ("0.000  3.000  -4.000", 5.0), ("0 3", None),
+        ("2.0", 2.0), ("1 NaN 2", None), ("1 2 3 4", None), ("-3", -3.0), ("", None),
+    ]:
+        with path.open("a") as stream:
+            stream.write(f" number of electron   28.000 magnetization  {fields}\n")
+        current = probe("outcar_summary", path, persistent_cursor=True)
+        task["outcar_tail"] = path.read_text()
+        tail = overview._vasp_tail_iteration(task, str(tmp_path))
+        assert current["last_reported_total_moment_mu_b"] == expected
+        assert tail["last_reported_total_moment_mu_b"] == expected
+
+    # A pending vector must not look like either a scalar or the prior moment.
+    from chem_compute_vasp.text_output import stream_outcar_summary
+
+    for suffix, expected in [
+        ("number of electron 28 magnetization -2\nnumber of electron 28 magnetization 0", None),
+        (" 3 -4\n", 5.0),
+    ]:
+        with path.open("a") as stream:
+            stream.write(suffix)
+        task["outcar_tail"] = path.read_text()
+        assert overview._vasp_tail_iteration(task, str(tmp_path))["last_reported_total_moment_mu_b"] == expected
+        assert stream_outcar_summary(path, history_limit=2)["last_reported_total_moment_mu_b"] == expected
+        for _ in range(2):
+            assert probe("outcar_summary", path, persistent_cursor=True)["last_reported_total_moment_mu_b"] == expected

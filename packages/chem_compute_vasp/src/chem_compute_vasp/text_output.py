@@ -65,7 +65,7 @@ _XML_ENERGIES = {
 }
 _OUTCAR_ENERGY_NUMBER = re.compile(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?")
 _OUTCAR_NIONS_RECORD = re.compile(r"\bNIONS\s*=\s*(\d+)", re.IGNORECASE)
-_OUTCAR_MAGNETIZATION_RECORD = re.compile(r"\bnumber of electron\s+\S+\s+magnetization\s+(\S+)")
+_OUTCAR_MAGNETIZATION_RECORD = re.compile(r"\bnumber of electron\s+\S+\s+magnetization\b(.*)$")
 _OUTCAR_TIMING_RECORD = re.compile(r"(Total CPU time used|Elapsed time) \(sec\):\s*(\S+)")
 _OUTCAR_TIMING_FIELDS = {
     "Total CPU time used": "cpu_seconds",
@@ -92,6 +92,21 @@ def _finite_outcar_energy_number(token: str) -> float | None:
         return None
     value = float(token)
     return value if math.isfinite(value) else None
+
+
+def outcar_cell_moment(record: re.Match[str]) -> float | None:
+    """Keep a signed collinear moment, or the magnitude of the entire spin vector."""
+    fields = record[1].split()
+    if len(fields) not in (1, 3):
+        return None
+    components = []
+    for field in fields:
+        number = _finite_outcar_energy_number(field.upper().replace("D", "E"))
+        if number is None:
+            return None
+        components.append(number)
+    moment = components[0] if len(fields) == 1 else math.hypot(*components)
+    return moment if math.isfinite(moment) else None
 
 
 class ElectronicCycleTracker:
@@ -565,7 +580,7 @@ def outcar_collector(
                               "toten_print_resolution_ev"):
                     summary[field] = None
             if history_limit and (moment := _OUTCAR_MAGNETIZATION_RECORD.search(line)):
-                summary["last_reported_total_moment_mu_b"] = _finite_outcar_energy_number(moment[1])
+                summary["last_reported_total_moment_mu_b"] = outcar_cell_moment(moment)
             forces.consume_line(line)
             ionic_stop.consume_line(line, forces)
             if relaxation is not None:
@@ -702,6 +717,9 @@ def outcar_collector(
                     )
         tail = window[-512:]
         if history_limit:
+            # A partial vector can look like a complete signed scalar.
+            if not text.endswith("\n") and _OUTCAR_MAGNETIZATION_RECORD.search(text.rpartition("\n")[2]):
+                summary["last_reported_total_moment_mu_b"] = None
             del forces.history[:-history_limit]
             del summary["aimd_temperature_history"][:-history_limit]
 

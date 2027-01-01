@@ -13,11 +13,14 @@ from chem_compute_vasp.diagnostic_trends import _force_trend, contiguous_force_w
 from chem_compute_vasp.execution_settings import OutcarSettings, within_print_resolution
 from chem_compute_vasp.force_metrics import ForceMetrics
 from chem_compute_vasp.relaxation_progress import prefix_assessment, segment_progress
-from chem_compute_vasp.text_output import ElectronicCycleTracker
+from chem_compute_vasp.text_output import (
+    _OUTCAR_MAGNETIZATION_RECORD,
+    ElectronicCycleTracker,
+    outcar_cell_moment,
+)
 
 _WARNING = re.compile(r"\b(WARNING|BRMIX|ZBRENT|EDDDAV|ZHEGV|VERY BAD NEWS)\b", re.I)
 _GRID = re.compile(r"generate k-points for:\s*(\d+)\s+(\d+)\s+(\d+)", re.I)
-_MAG = re.compile(r"number of electron\s+\S+\s+magnetization\s+(\S+)\s*$")
 _RMS = re.compile(r"rms\(total\)\s*=\s*(\S+)")
 _RANKS = re.compile(r"running\s+(\d+)\s+mpi-ranks")
 _BAND = re.compile(r"distr:\s+one band on NCORE=\s*(\d+)")
@@ -356,8 +359,8 @@ class IonicHealth:
             self.converged = False
         elif "EDIFF is reached" in line:
             self.converged = True
-        if match := _MAG.search(line):
-            self.mag = _number(match[1])
+        if match := _OUTCAR_MAGNETIZATION_RECORD.search(line):
+            self.mag = outcar_cell_moment(match)
         if match := _RMS.search(line):
             self.rms = _number(match[1])
         if line.strip() == "magnetization (x)":

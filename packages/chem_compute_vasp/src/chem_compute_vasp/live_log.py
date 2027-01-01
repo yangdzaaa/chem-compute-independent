@@ -20,13 +20,13 @@ from time import monotonic, time_ns
 from typing import Any, BinaryIO
 
 from chem_compute_vasp.input_validation import last_finite_record_float
-from chem_compute_vasp.text_output import outcar_collector
+from chem_compute_vasp.text_output import _OUTCAR_MAGNETIZATION_RECORD, outcar_collector
 
 _HISTORY = 12
 _CACHE_LOCK = Lock()
 _CHECKPOINT_LIMIT = 4 * 1024 * 1024
 # A corrected OSZICAR row count should not force replay of unrelated large OUTCARs.
-_CHECKPOINT_VERSION = {"OUTCAR": "vasp-live-log-v15", "OSZICAR": "vasp-live-log-v16"}
+_CHECKPOINT_VERSION = {"OUTCAR": "vasp-live-log-v17", "OSZICAR": "vasp-live-log-v16"}
 _NUMBER = r"([+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[Ee][+-]?\d+)?)"
 OSZICAR_ELECTRONIC_PREFIX = re.compile(r"^[ \t]*(?:DAV|RMM|CGA|CG)[ \t]*:", re.M)
 _ELECTRONIC_ROW = re.compile(
@@ -297,6 +297,7 @@ class _Cursor:
         self.offset = 0
         self.segment = 1
         self.signature = b""
+        self.pending_moment = False
         self.saved_summary: dict[str, Any] = {}
         self.checkpoint_target: Path | None = None
 
@@ -330,6 +331,7 @@ class _Cursor:
             self.offset, self.segment = source["offset"], source["segment"]
             self.header_seen, self.ionic, self.settings = source["header_seen"], source["ionic"], source["settings"]
             self.signature = bytes.fromhex(source["signature"])
+            self.pending_moment = source.get("pending_moment", False)
             self.save_summary(kind)
             self.stamp, self.poscar = stamp, recorded_poscar
             return True
@@ -342,12 +344,15 @@ class _Cursor:
             "stamp": self.stamp, "poscar": self.poscar, "offset": self.offset, "segment": self.segment,
             "header_seen": self.header_seen, "ionic": self.ionic, "settings": self.settings,
             "signature": self.signature.hex(),
+            **({"pending_moment": True} if self.pending_moment else {}),
             "parser": vars(self.steps) if hasattr(self, "steps") else self.parser_state,
         }
 
     def save_summary(self, kind: str) -> None:
         self.saved_summary = deepcopy(self.snapshot())
         if kind == "OUTCAR":
+            if self.pending_moment:
+                self.saved_summary["last_reported_total_moment_mu_b"] = None
             self.saved_summary["executed_optimization_settings"] = self.settings.copy()
 
     def feed(self, chunk: str, structure: Path, kind: str) -> None:
@@ -487,6 +492,7 @@ def observe_log(
                 digest = hashlib.sha256()
         start = cursor.offset
         consumed = 0
+        pending_moment = False
         if strategy != "reuse":
             stream.seek(start)
             block = bytearray()
@@ -497,6 +503,8 @@ def observe_log(
                     raise ValueError("log_line_exceeds_buffer_limit")
                 consumed += len(line)
                 if not line.endswith(b"\n"):
+                    if kind == "OUTCAR":
+                        pending_moment = bool(_OUTCAR_MAGNETIZATION_RECORD.search(line.decode(errors="replace")))
                     break
                 block.extend(line)
                 if len(block) >= buffer_bytes:
@@ -537,6 +545,7 @@ def observe_log(
                         warnings=["source_changed_during_read"])
         cursor.stamp, cursor.poscar = before, poscar
         if strategy != "reuse":
+            cursor.pending_moment = pending_moment
             cursor.save_summary(kind)
         if target and (strategy != "reuse" or cursor.checkpoint_target != target):
             checkpoint_bytes_written = _write_checkpoint(target, cursor.export())

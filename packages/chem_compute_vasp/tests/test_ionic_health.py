@@ -259,3 +259,18 @@ def test_truncated_table_also_consumes_its_electronic_iteration(tmp_path):
     health = stream_outcar_summary(path, 128, health_options={})["trajectory_health"]
     assert health["complete_steps"] == 2 and health["endpoint_scf_converged"] is True
     assert health["last_scf_converged_iteration"] == 3
+
+
+def test_total_cell_spin_is_not_the_local_x_projection(tmp_path):
+    path = tmp_path / "OUTCAR"
+    path.write_text("LSORBIT = T\n" + "".join(
+        frame(i, .04).replace(
+            " POSITION",
+            f" number of electron 28 magnetization {spin}\n magnetization (x)\n 1 0\n 2 -0.2\n POSITION",
+        )
+        for i, spin in enumerate(("0 3 -4", "0 3", "1 0 *****"), 1)
+    ))
+    options = {"adsorbate_indices_1based": [2]}
+    rows = stream_outcar_summary(path, 128, health_options=options)["trajectory_health"]["segments"][0]["frames"]
+    assert [row["cell_magnetization_mu_b"] for row in rows] == [5.0, None, None]
+    assert all(row["adsorbate_projected_x_mu_b"] == -.2 for row in rows)

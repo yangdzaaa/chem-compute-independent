@@ -164,7 +164,7 @@ def _vasp_tail_iteration(task, path):
     from chem_compute_vasp.text_output import (
         _OUTCAR_MAGNETIZATION_RECORD,
         ElectronicCycleTracker,
-        _finite_outcar_energy_number,
+        outcar_cell_moment,
     )
 
     body, lines, header = _verified_outcar_tail(task, path)
@@ -174,7 +174,9 @@ def _vasp_tail_iteration(task, path):
         tracker.consume_line(line)
         match = _OUTCAR_MAGNETIZATION_RECORD.search(line)
         if match:
-            moment = _finite_outcar_energy_number(match[1])
+            moment = outcar_cell_moment(match)
+    if not body.endswith("\n") and _OUTCAR_MAGNETIZATION_RECORD.search(body.rpartition("\n")[2]):
+        moment = None
     if not (header or tracker.last_iteration or moment is not None):
         return None
     ionic, electronic = tracker.last_iteration or (None, None)
