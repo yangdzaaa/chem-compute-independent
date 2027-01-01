@@ -529,7 +529,12 @@ def _classify_goal(user_goal_text: str) -> _GoalClassification:
         and re.search(r"重算|复用|沿用|重新计算|\b(?:reuse|recalculate|rerun|redo)\b", goal)
     ):
         matches.append(("conformer_reuse", "molecular_system", ("existing_calculation_inventory",)))
-    if (
+    if (re.search(r"扫描|\bscans?\b", goal)
+            and re.search(r"旋转|二面角|扭转|\b(?:rotational?|dihedral|torsion(?:al)?)\b", goal)
+            and re.search(r"势垒|能垒|\bbarriers?\b", goal)
+            and not _new_quantum_run_requested(goal)):
+        matches.append(("scan_barrier", "molecular_system", ("sampled_rotation_energy_differences",)))
+    elif (
         re.search(r"二面角|扭转角?|\b(?:dihedral|torsion(?:al)?)\b", goal)
         and re.search(r"扫描|\bscans?\b", goal)
         and re.search(r"最低|最小能|极小值|\b(?:lowest|minimum|minima)\b", goal)

@@ -996,6 +996,12 @@ class ProjectAnalysisService:
             result = molecular.frontier_orbitals(document)
         elif operation in {"tables", "trajectory"}:
             result = getattr(molecular, operation)(document, **parameters)
+            if operation == "trajectory" and request.get("plot_path") and "scan_peak_review" in result:
+                from chem_compute_ops.molecular_plots import torsion_plot
+
+                result["plot"] = (self._save_plot(request, torsion_plot(result))
+                                  if result["scan_peak_review"].get("branches") else
+                                  {"status": "blocked", "reason": "verified_dihedral_traverse_required"})
         elif operation == "export_data":
             exported = self._export_data(request, document)
             if export_source is not None:

@@ -553,7 +553,41 @@ def _internal_coordinate(atoms: Any, coordinate: list[int]) -> float | None:
         return None
 
 
-def _scan_brackets(rows, coordinate):
+def _torsion_profile(rows, review, axis, directions):
+    """Keep acquisition order and separate traverses, even at a shared turning point."""
+    from .molecular_cycles import KJ_PER_HARTREE
+
+    energies = [r["energy_hartree"] for r in rows]
+    reference = min(energies)
+    angles = [axis[0]]
+    for i in range(len(directions)):
+        angles.append(angles[-1] + (axis[i+1] - axis[i] + 180) % 360 - 180)
+    for i, row in enumerate(rows):
+        row.update(unwrapped_degree=angles[i],
+                   above_sampled_minimum_kj_mol=(energies[i] - reference) * KJ_PER_HARTREE)
+    branches = []
+    for i, direction in enumerate(directions):
+        if not direction:
+            continue
+        if not i or direction != directions[i-1]:
+            branches.append(dict(direction="increasing" if direction > 0 else "decreasing",
+                                 frame_indices=[i]))
+        branches[-1]["frame_indices"].append(i+1)
+    for branch in branches:
+        values = [energies[i] for i in branch["frame_indices"]]
+        branch["sampled_span_kj_mol"] = (max(values) - min(values)) * KJ_PER_HARTREE
+    for peak in review["brackets"]:
+        i = peak["peak"]["frame_index"]
+        peak["rise_from_before_kj_mol"] = (energies[i] - peak["before"]["energy_hartree"]) * KJ_PER_HARTREE
+        peak["rise_from_after_kj_mol"] = (energies[i] - peak["after"]["energy_hartree"]) * KJ_PER_HARTREE
+        peak["suggested_midpoints_degree"] = [
+            ((angles[i] + angles[j]) / 2 + 180) % 360 - 180 for j in (i-1, i+1)
+        ]
+    review.update(branches=branches, reference_hartree=reference,
+                  scope="relaxed_scan_sampled_electronic_differences_only_not_ts_or_free_energy")
+
+
+def _scan_brackets(rows, coordinate, scanned_atoms):
     """Walk downhill within one traverse, never across a reversal or a missing coordinate."""
     from itertools import pairwise
 
@@ -568,6 +602,13 @@ def _scan_brackets(rows, coordinate):
         dihedral = label.startswith("D")
     else:
         label = "measured"
+    torsion = dihedral and scanned_atoms and coordinate == scanned_atoms
+    if torsion:
+        if any(len(r["constraints"]) != 1 or r["constraints"][0].get("axis_review") != "within_0.1_degree"
+               or r["constraints"][0].get("atom_indices") != scanned_atoms for r in rows):
+            return dict(status="check_scan_axis_against_geometry", brackets=[])
+        axis = [r["constraints"][0]["value"] for r in rows]
+        label = rows[0]["constraints"][0]["label"]
     directions = []
     for a, b in pairwise(axis):
         delta = b - a if a is not None and b is not None else 0
@@ -594,7 +635,10 @@ def _scan_brackets(rows, coordinate):
             right += 1
         brackets.append(dict(peak=sample(i), before=sample(left), after=sample(right),
                              direction="increasing" if direction > 0 else "decreasing"))
-    return dict(status="sampled_only_not_transition_state_or_minima", axis=label, brackets=brackets)
+    review = dict(status="sampled_only_not_transition_state_or_minima", axis=label, brackets=brackets)
+    if torsion:
+        _torsion_profile(rows, review, axis, directions)
+    return review
 
 
 def trajectory(document: dict[str, Any], *, coordinate: list[int] | None = None,
@@ -660,7 +704,7 @@ def trajectory(document: dict[str, Any], *, coordinate: list[int] | None = None,
             rows[-1]["contacts"] = [{"atoms": [left[i], right[j]], "distance_angstrom": float(distance)}
                                     for (i, j), distance in sorted(pairs.items())]
     return {"frames": rows, "atomnos": data.get("atomnos"), "analysis_id": document["analysis_id"],
-        **({"scan_peak_review": _scan_brackets(rows, coordinate)}
+        **({"scan_peak_review": _scan_brackets(rows, coordinate, document["source"].get("scan_coordinate_atoms"))}
            if scan and document["engine"] == "gaussian" else {}),
         "energy_alignment": "one_to_one" if aligned else "unavailable; SCF/geometry counts differ",
         "reference_energy_ev": reference, "coordinate_atoms": coordinate,

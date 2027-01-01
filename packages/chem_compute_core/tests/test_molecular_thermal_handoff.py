@@ -9873,16 +9873,10 @@ def test_research_local_ir_handoff_overlay_distinguishes_scaled_shifts_from_sour
     assert partial["rows"][0]["status"] == "available" and "sticks" not in partial["rows"][1]
 
 
-def test_gaussian_scan_dihedral_lowest_frame_retains_axis_on_free_opt(analysis):
-    """Synthetic HOOH format witness; neither step energies nor geometry are physical results."""
-    from ase.io import read
-
-    root, call = analysis
-    path = root / "torsion.log"
+def _gaussian_torsion_fixture(values):
     definition = " ! D1    D(1,2,3,4)           150.0          Scan !"
     rows = ["#p HF/STO-3G Opt=ModRedundant", "", "scan fixture", "", "Charge = 0 Multiplicity = 1",
             " D 1 2 3 4 S 4 30.0", definition]
-    values = [(150, -150.1), (180, -150.15), (-150, -150.16), (-120, -150.22), (-90, -150.2)]
     for i, final in enumerate(values, 1):
         for step, (angle, energy) in enumerate([(0, -151), final], 1):
             a = math.radians(angle)
@@ -9892,9 +9886,67 @@ def test_gaussian_scan_dihedral_lowest_frame_retains_axis_on_free_opt(analysis):
                          f" SCF Done: E(RHF) = {energy:.8f} A.U.", f" Step number {step} on scan point {i} out of 5"])
         rows.append(" Optimization completed.")
     rows.extend([" Summary of Optimized Potential Surface Scan", " 1 2 3 4 5",
-                 " Eigenvalues -- -150.10000 -150.15000 -150.16000 -150.22000 -150.20000",
-                 " D1 150.00 180.00 -150.00 -120.00 -90.00", " Normal termination of Gaussian 16", ""])
-    text = "\n".join(rows)
+                 " Eigenvalues -- " + " ".join(f"{energy:.5f}" for _, energy in values),
+                 " D1 " + " ".join(f"{angle:.2f}" for angle, _ in values), " Normal termination of Gaussian 16", ""])
+    return "\n".join(rows), definition
+
+
+def test_research_rotational_scan_barrier_branch_review_and_plot(analysis):
+    from chem_compute_core.molecular_cycles import KJ_PER_HARTREE
+
+    root, call = analysis
+    path = root / "rotation.log"
+    values = [(150, -150.11), (180, -150.10), (-150, -150.115), (180, -150.09), (150, -150.095)]
+    text, _ = _gaussian_torsion_fixture(values)
+    path.write_text(text)
+    request = dict(tool="chem_compute_research_orchestrate",
+                   research_question="我手里有一份扫描日志,这个旋转需要跨过多高的势垒?",
+                   available_resources={"log_path": path.name})
+    plan = call(**request, execute=True)
+    assert plan["status"] == "planned" and not plan["side_effects_executed"]
+    route = plan["analysis_handoff"]
+    assert "candidate_export_template" not in route
+    assert "analysis_handoff" not in call(**dict(request, research_question="我的旋转势垒多高?"))
+    doc = call(**route["import_request"])["document"]
+    plot = "rotation.plot.json"
+    view = call(**route["trajectory_template"], document=doc, plot_path=plot)
+    review = view["scan_peak_review"]
+    assert review["scope"].endswith("not_ts_or_free_energy")
+    assert [b["frame_indices"] for b in review["branches"]] == [[0, 1, 2], [2, 3, 4]]
+    out, back = review["brackets"]
+    assert out["rise_from_before_kj_mol"] == pytest.approx(.010 * KJ_PER_HARTREE)
+    assert out["rise_from_after_kj_mol"] == pytest.approx(.015 * KJ_PER_HARTREE)
+    assert back["rise_from_before_kj_mol"] == pytest.approx(.025 * KJ_PER_HARTREE)
+    assert back["rise_from_after_kj_mol"] == pytest.approx(.005 * KJ_PER_HARTREE)
+    assert out["suggested_midpoints_degree"] == [165, -165]
+    assert back["suggested_midpoints_degree"] == [-165, 165]
+    assert view["plot"]["status"] == "saved"
+    first, second = call(tool="visualization_scientific_plot", operation="load", path=plot)["document"]["datasets"]
+    assert [p["x"] for p in first["points"]] == [150, 180, 210]
+    assert [p["x"] for p in second["points"]] == [210, 180, 150]
+    assert second["points"][1]["y"] == pytest.approx(.025 * KJ_PER_HARTREE)
+    assert first["source"]["source_sha256"] == doc["source"]["sha256"]
+    exported = call(tool="visualization_scientific_plot", operation="export", path=plot,
+                    output_stem="rotation-branches", formats=["svg"])
+    assert exported["status"] == "exported" and "<svg" in (root / "rotation-branches.svg").read_text()
+    path.write_text(text.replace("D1 150.00 180.00", "D1 150.00 170.00"))
+    changed = call(**route["trajectory_template"], document=call(**route["import_request"])["document"],
+                   plot_path="bad-angle.plot.json")
+    assert not changed["scan_peak_review"]["brackets"] and changed["plot"]["status"] == "blocked"
+    rigid = text.replace("Opt=ModRedundant", "Scan").replace(" Optimization completed.", "")
+    path.write_text(rigid.replace("Optimized Potential Surface Scan", "the Potential Surface Scan"))
+    assert call(**route["import_request"])["status"] == "blocked"
+
+
+def test_gaussian_scan_dihedral_lowest_frame_retains_axis_on_free_opt(analysis):
+    """Synthetic HOOH format witness; neither step energies nor geometry are physical results."""
+    from ase.io import read
+
+    root, call = analysis
+    path = root / "torsion.log"
+    text, definition = _gaussian_torsion_fixture([
+        (150, -150.1), (180, -150.15), (-150, -150.16), (-120, -150.22), (-90, -150.2),
+    ])
     path.write_text(text)
     request = dict(tool="chem_compute_research_orchestrate",
                    research_question="这份二面角扫描里最低点的结构在哪\uff0c能直接拿来优化吗",

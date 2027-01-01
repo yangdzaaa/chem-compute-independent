@@ -63,6 +63,15 @@ ORCA 项目解析按输入核对 OptTS 优化收敛，联合频率任务要求�
 IRC 端点仍需复核。单坐标等距松弛扫描逐点检查编号、优化和能量，其他网格保留为未核验。
 NMR 和 TDDFT 分别检查屏蔽张量和激发能数量，缺失时查看 cclib 读取状态。
 
+对 Gaussian 弛豫二面角扫描，用 `import` 加 `parameters={"relaxed_scan":true}`，
+再把文档交给 `trajectory`。当唯一打印的扫描轴与各帧实测二面角一致时，
+`scan_peak_review.branches` 按扫描方向拆分往返段；相邻角走最短圆弧，恰好相差
+180° 或重复的点不跨接。可另给 `plot_path` 保存可编辑分支图，纵轴是相对全部
+采样最低点的电子能（kJ/mol），不同于默认相对首帧的 `relative_energy_ev`。
+`brackets` 中的 `rise_from_before_kj_mol` 和 `rise_from_after_kj_mol` 只从同一段内
+峰两侧的采样低点算起。可按 `suggested_midpoints_degree` 在峰两侧加密。
+分支极差不是过渡态势垒；不要把刚性扫描、中间优化步或未核实的角度混入曲线。
+
 `trajectory` 的 `parameters` 可传 `contact_groups=[[0,1],[2,3]]` 和
 `contact_cutoff_angstrom=3.5`，逐帧输出两组间阈值内的原子对及距离。几何接触
 只能用于筛选。ORCA 原文提供的自旋期望值和带打印阈值的 Mayer 键级见

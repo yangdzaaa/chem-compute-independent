@@ -163,10 +163,10 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     question = request.research_question.casefold()
     identity = _optimized_conformer_review(question)
     stability = identity or _vibration_stability_review(question)
-    scan = "scan_minimum" in plan.research_task_kinds
+    scan = next((k for k in ("scan_barrier", "scan_minimum") if k in plan.research_task_kinds), None)
     reuse = "conformer_reuse" in plan.research_task_kinds
     kind = ("conformer_reuse" if reuse else "quantum_output_analysis" if stability else
-            "scan_minimum" if scan else "spectroscopy")
+            scan or "spectroscopy")
     if (request.steps or request.recipe_id or request.materials or plan.steps or plan.blockers
             or kind not in plan.research_task_kinds
             or set(plan.research_task_kinds) - {kind, "quantum_output_analysis"}):
@@ -255,7 +255,18 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
             routes[label] = {"reason": "ir_engine_conflict" if engine else "ir_engine_unidentified"}
             continue
         if scan:
-            return _scan_minimum_handoff(path) if engine == "gaussian" else None
+            if engine != "gaussian":
+                return None
+            route = _scan_minimum_handoff(path)
+            if scan == "scan_barrier":
+                route.pop("candidate_export_template")
+                route["next_action"] = (
+                    "用 import_request 核验扫描,刚性或未完成优化的点不作弛豫势垒。将 document 传入 "
+                    "trajectory_template,需图时另给新的 plot_path。核对 scan_source 与 scan_peak_review。"
+                    "仅按 branches 分列同向采样范围,用 brackets 的两侧升高量和建议加密角度;"
+                    "未核实扫描轴或未夹住峰时不报越峰高度。不拼接往返支,不认定过渡态或自由能垒。"
+                )
+            return route
         if stability or reuse:
             routes[label] = dict(engine=engine, path=path, include_evidence=True,
                                  level="SCF" if engine == "gaussian" else "FINAL")
@@ -438,7 +449,7 @@ def _orchestrate_captured_research(arguments: JsonDict) -> JsonDict:
     try:
         analysis_preview = _local_molecular_preview(request, plan)
     except (ValueError, OSError):
-        return _research_blocked("local_scan_log_unreadable" if "scan_minimum" in plan.research_task_kinds
+        return _research_blocked("local_scan_log_unreadable" if {"scan_minimum", "scan_barrier"}.intersection(plan.research_task_kinds)
                                  else "local_ir_log_unreadable")
     if analysis_preview:
         from chem_compute_campaign.autonomous_models import AutonomousPlanningStep
@@ -457,6 +468,7 @@ def _orchestrate_captured_research(arguments: JsonDict) -> JsonDict:
             identity = engine
         review = ("conformer-reuse" if "conformer_reuse" in plan.research_task_kinds else
                   "stability" if "summary_request" in analysis_preview else
+                  "scan-barrier" if "scan_barrier" in plan.research_task_kinds else
                   "scan-minimum" if "trajectory_template" in analysis_preview else "ir")
         digest = hashlib.sha256((plan.plan_id + f":{identity}-{review}-preview").encode()).hexdigest()[:24]
         plan = plan.model_copy(update={

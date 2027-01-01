@@ -546,3 +546,36 @@ def save_irc_plot(
         return {"status": "blocked", "reason": str(error)}
     saved: dict[str, Any] = service._save_plot(request, plot)
     return saved
+
+
+def torsion_plot(report: dict[str, Any]) -> ScientificPlot:
+    """Acquisition order per traverse; never draw through a missing or ambiguous step."""
+    from chem_compute_core.scientific_plot import PlotAxis, PlotDataset, PlotPoint, PlotSource
+
+    review, source = report["scan_peak_review"], report["scan_source"]
+    datasets = []
+    for i, branch in enumerate(review["branches"], 1):
+        rows = [report["frames"][j] for j in branch["frame_indices"]]
+        trace = PlotSource(
+            engine="gaussian", analysis_id=report["analysis_id"], segment_index=source["segment_index"],
+            source_sha256=source["sha256"], parser_contract=source["parser_version"],
+            data_note=review["scope"], data_status="sampled",
+            field_parameters=dict(scan=source, reference_hartree=review["reference_hartree"]),
+            point_sources={str(r["scan_point"]): dict(frame_index=r["frame_index"], energy_hartree=r["energy_hartree"])
+                           for r in rows},
+        )
+        series = PlotDataset(
+            dataset_id=f"branch-{i}", label=f"{i} {branch['direction']}", x_unit="degree", y_unit="kJ/mol",
+            points=[PlotPoint(point_id=str(r["scan_point"]), x=r["unwrapped_degree"],
+                              y=r["above_sampled_minimum_kj_mol"]) for r in rows], source=trace,
+        )
+        series.style.marker = "circle" if branch["direction"] == "increasing" else "square"
+        series.style.color = "#0072B2" if branch["direction"] == "increasing" else "#D55E00"
+        datasets.append(series)
+    return ScientificPlot(
+        figure_id=identity(["relaxed-torsion-v1", report["analysis_id"], review]), kind="line",
+        title="Relaxed torsion scan (sampled points, not a TS)",
+        x_axis=PlotAxis(label=f"{review['axis']} (unwrapped)", unit="degree"),
+        y_axis=PlotAxis(label="Electronic energy above sampled minimum", unit="kJ/mol"),
+        datasets=datasets,
+    )
