@@ -412,7 +412,8 @@ def test_molecular_snapshot_symbols(tmp_path, monkeypatch, export):
         dict(
             server="md-analysis",
             tool="md_analysis_interface",
-            arguments=replay["analysis_inputs"] | dict(discard_ps=0.014, extract=[2, 1]),
+            arguments=replay["analysis_inputs"]
+            | dict(discard_ps=0.014, extract=[2, 1], shell=dict(center=0, radius_nm=0.25)),
         )
     )["result"]
     assert result["openmm_binding"]["status"] == "verified"
@@ -424,6 +425,8 @@ def test_molecular_snapshot_symbols(tmp_path, monkeypatch, export):
         a, b = frame["whole_molecules"]
         assert a["particle_ids"] == [0, 1, 2] and b["particle_ids"] == [3, 4, 5]
         assert a["symbols"] == b["symbols"] == ["O", "H", "H"]
+        assert frame["shell"]["symbols"] == a["symbols"]
+        assert frame["shell"]["particle_ids"] == a["particle_ids"]
         o, h, _ = np.asarray(a["positions_nm"])
         assert o[0] < frame["cell_nm"][0][0] < h[0]
         assert np.linalg.norm(o - h) * frame["nm_to_angstrom"] == pytest.approx(1, abs=1e-3)

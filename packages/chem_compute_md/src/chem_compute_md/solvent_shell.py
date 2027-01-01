@@ -139,6 +139,53 @@ def shell_membership(spec, x, cell, groups, surface, vectors):
     )
 
 
+def snapshot_shell(frame, spec, vectors):
+    """Image each complete bonded group by its closest site to the declared center."""
+    center, radius = spec["center"], spec["radius_nm"]
+    cell = np.asarray(frame["cell_nm"])
+    if not 0 < radius <= 0.5 / np.linalg.norm(np.linalg.inv(cell), axis=0).max():
+        raise ValueError("shell radius exceeds half the minimum cell height")
+    groups = frame["whole_molecules"]
+    ids = [i for g in groups for i in g["particle_ids"]]
+    if center not in ids:
+        raise ValueError("shell center must be a physical atom in the molecular partition")
+    whole = np.concatenate([g["positions_nm"] for g in groups])
+    origin = whole[ids.index(center)]
+    offsets = vectors(whole - origin, cell)
+    distances = np.linalg.norm(offsets, axis=1)
+    kept = []
+    members = []
+    start = 0
+    for index, group in enumerate(groups):
+        stop = start + len(group["particle_ids"])
+        near = start + int(distances[start:stop].argmin())
+        if distances[near] <= radius:
+            whole[start:stop] += origin + offsets[near] - whole[near]
+            kept.extend(range(start, stop))
+            members.append(
+                dict(
+                    source_molecule=index,
+                    particle_ids=group["particle_ids"],
+                    nearest_particle_id=ids[near],
+                    distance_nm=float(distances[near]),
+                )
+            )
+        start = stop
+    kept.sort(key=ids.__getitem__)
+    result = dict(
+        center=center,
+        radius_nm=radius,
+        members=members,
+        particle_ids=[ids[i] for i in kept],
+        positions_nm=whole[kept].tolist(),
+        scope="Finite cluster of whole molecules by nearest atom to center; no periodic environment.",
+    )
+    if all("symbols" in group for group in groups):
+        symbols = [symbol for group in groups for symbol in group["symbols"]]
+        result["symbols"] = [symbols[i] for i in kept]
+    return result
+
+
 def shell_summary(
     spec, x, cell, time, whole, groups, surface, carbon, nitrogen, vectors, eligible, block
 ):

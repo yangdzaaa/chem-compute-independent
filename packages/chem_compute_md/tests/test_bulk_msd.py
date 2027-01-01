@@ -339,3 +339,48 @@ def test_bulk_tracer_stdio(tmp_path):
             await call(frozen | dict(profile_edges_nm=[0, 0.5]), error=True)
 
     asyncio.run(run())
+
+
+def test_snapshot_shell_keeps_complete_bonded_images_and_original_ids(tmp_path):
+    md = pytest.importorskip("mdtraj")
+    _water(tmp_path, 0, ["water.trr"], center=True)
+    gro = tmp_path / "water.gro"
+    lines = gro.read_text().splitlines()
+    lines[1] = "4"
+    lines.insert(-1, "    2NA      NA    4   0.250   0.125   0.125")
+    gro.write_text("\n".join(lines) + "\n")
+    with md.open(str(tmp_path / "water.trr")) as reader:
+        xyz, times, steps, cell = reader.read()[:4]
+    path = tmp_path / "cluster.xtc"
+    with md.open(str(path), "w") as writer:
+        ion = np.tile([0.25, 0.125, 0.125], (len(times), 1, 1))
+        writer.write(np.concatenate([xyz, ion], axis=1), time=times, step=steps, box=cell)
+    args = dict(
+        paths=[str(path)],
+        topology=str(gro),
+        detail="msd",
+        discard_ps=0,
+        stride=1,
+        block_frames=5,
+        msd_block_max_lag_frames=3,
+        extract=[0],
+        molecules=[dict(atom_index=3, masses_da=[23]), WATER],
+    )
+    run = analyze_segments(**args, shell=dict(center=3, radius_nm=0.2))
+    frame = run["indexed_snapshots"][0]
+    crop = frame["shell"]
+    assert [m["nearest_particle_id"] for m in crop["members"]] == [3, 1]
+    assert crop["particle_ids"] == [0, 1, 2, 3] and "symbols" not in crop
+    o, h1, h2, ion = np.array(crop["positions_nm"])
+    assert np.linalg.norm(h1 - ion) < 0.2 < np.linalg.norm(h2 - ion)
+    assert np.linalg.norm(h1 - o) == pytest.approx(0.09375)
+    assert o[0] < 0 and frame["xyz_nm"][0][0] > 1.9
+    empty = analyze_segments(
+        **args, shell=dict(center=3, radius_nm=0.1), resume_state=run["resume_state"]
+    )
+    assert empty["indexed_snapshots"][0]["shell"]["particle_ids"] == [3]
+    assert empty["block_msd"] == run["block_msd"]
+    with pytest.raises(ValueError, match="complete molecular partition"):
+        analyze_segments(**(args | dict(molecules=[WATER])), shell=dict(center=0, radius_nm=0.2))
+    with pytest.raises(ValueError, match="half the minimum"):
+        analyze_segments(**args, shell=dict(center=3, radius_nm=1.1))

@@ -871,6 +871,8 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             if not options.get("alignment"):
                 raise ValueError("alignment detail requires fit atom indices")
         elif msd_only:
+            if not native_bulk:
+                allowed.add("shell")
             allowed.update(
                 {
                     "msd_block_max_lag_frames",
@@ -1514,6 +1516,12 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         if state and all(str(k).isdecimal() and isinstance(v, dict) for k, v in state.items()):
             raise ValueError("single trajectory requires the resume_state for its own seed")
         options.update(_vectors=_vectors, _bins=_bins, _unwrap=_unwrap)
+        crop = options.pop("shell", None) if msd_only else None
+        if crop and (
+            options.get("extract") is None
+            or not (options.get("molecules") or options.get("molecule_blocks"))
+        ):
+            raise ValueError("MSD shell requires extract and complete molecular groups")
         bonded_pairs = None
         if detail == "density" and options.get("orientation") and options.get("molecules"):
             from .orientation_profile import BondedPairs
@@ -1589,6 +1597,17 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         verify_binding(result)
         if centers is not None:
             centers.annotate_snapshots(result, top, _vectors)
+            if crop:
+                from .solvent_shell import snapshot_shell
+
+                virtual = sum(
+                    b["count"] * len(b.get("virtual_sites_local", []))
+                    for b in options.get("molecule_blocks", [])
+                )
+                if len(centers.indices) + virtual != top.n_atoms:
+                    raise ValueError("MSD shell requires a complete molecular partition")
+                for frame in result["indexed_snapshots"]:
+                    frame["shell"] = snapshot_shell(frame, crop, _vectors)
         verify_sources()
         return result
     if options.pop("growing", False):

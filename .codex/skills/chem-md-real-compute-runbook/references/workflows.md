@@ -387,6 +387,10 @@ OpenMM 8.6 的 [DCDReporter](https://github.com/openmm/openmm/blob/master/wrappe
 
 例如中性单重态水 O,H,H（ID 0,1,2），在 `chem_compute_campaign_plan_followups` 的 `md_interface` handoff 中记录来源轨迹摘要及拓扑，按时间升序传 `frames`：各帧取 `time_ps`、`joined_frame`、`step`、`cell=cell_nm` 和同一水的 `particle_ids`、`symbols`、`positions=positions_nm`。设 `length_unit="nm"`、`center=0`、`neighbors=[1,2]`、`cutoff_angstrom=1.25`，据实指定 `equilibrated_after_ps`；只对抽出的孤立分子设 `pbc=[false,false,false]`、`charge=0`、`spin=0`（2S）、`target="dft"`、`exports=["pyscf"]`。不要由力场分数电荷猜总电荷或自旋。将返回的 `fragments.pyscf` 传给 `local_run_python_env`，已换算为 Å，勿重复乘十。短轨迹选帧不证明平衡；气相定构型单点不含溶剂环境。
 
+**截取溶质和整分子近邻。** 上述 XTC/TRR 分子抽帧可增设 `"shell":{"center":6,"radius_nm":0.25}`（示意值）。先给全体系分子划分；单原子离子可用 `atom_index`。按中心原子到每个分子最近原子的周期距离选取，半径不超过最小盒高的一半，不是质心距离或自动判定的第一壳。每个 `indexed_snapshots[].shell` 包含中心所在整分子，每个近邻按最近原子平移整个键图、只留一个周期像。`members` 给出分子序号、最近原子和距离；仅含中心分子时没有近邻。取 `shell.particle_ids` 顺序的全部 `positions_nm` 和已核实的元素交接，不要用半径内的原子列表裁断分子。原始 `xyz_nm` 和分子 MSD 不随裁切变化。
+
+例如在双水快照旁**人为添加** Na⁺ 测试位点 6，若选出 `[0,1,2,6]`（O,H,H,Na），以该帧时间和 `center=6,neighbors=[0,1,2]`、`cutoff_angstrom=2.5`、`length_unit="nm"` 交接；即使只接触 0 和 2，也要保留 1。仅对这个明确设为 Na⁺·H₂O 的孤立簇用 `charge=1,spin=0`、非周期边界。未知总电荷或 2S 时先保留几何，不猜测。截断簇不含外部溶剂与周期环境，衍生坐标不能当原始含盐轨迹。
+
 **逐帧比较。** 不指定时间时至少需两个保留帧，默认只导出最常见配位数（指定元素时为组成）首次出现的一帧。要算不同时间的单点，对同一组直接 `frames` 每次传一个 `frame_time_ps`，原样复制目标帧的 `time_ps`，不插值、不就近匹配；可仅传该帧，仍遵守设定的保留时间窗。未命中时不导出结构；`frame_lookup.retained_neighbors` 仅列出本次提交且在保留窗内的前后邻帧（可单侧或为空），不代表原轨迹全部可用帧。先向用户确认时刻，再用该帧原始 `time_ps` 重试，同步核对来源片段和日志归属。核对返回的 `source`、`joined_frame`、`step`、`time_ps` 和 `particle_ids`；`input_frame_index` 只是本次列表零基下标。来源帧号与步数由调用者从 MD 回执带入，不由 campaign 重读轨迹核实。单帧计数只描述该帧，不表示总体分布。每帧保存单独日志并按各自的 `fragment_sha256` 回读；PySCF 用 `verbose=4`，检查 `printed_input_check="matched"`。相同输入摘要不证明独立计算，平移或旋转导致的坐标差异也不等于内部构象变化。
 
 示例每 0.125 ps 存帧，原始保存间隔先处理跨胞，隔帧取原点与终点。小盒和短拟合窗只做工程对照。默认 `msd_comparison` 为 nonaffine、total（三维）；需要 lab 或平行/法向时显式指定，平行/法向只相对起点晶胞 a×b。只读分析去掉 project_root、profile_report、execute，直接读取 msd_comparison；写报告时读取 profile_report.conditions 中的同名字段，保留独立 MSD 图表，无浓度输出。可用 saved_profiles 从带哈希的 profile-0.json 切换分量，不可事后改选原子。采样时钟、续段重叠、流式回执及拟合交接沿用下文规则。
