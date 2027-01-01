@@ -309,3 +309,24 @@ def test_substrate_translation_and_residual_restart_at_optimizer_cell_and_step_b
     assert data["adsorbate_relative_normal_ang"] == pytest.approx(.2)
     assert b["frames"][1]["substrate_motion"]["from_step"] == 4
     assert all("substrate_motion" not in b["frames"][i] for i in (0, 2, 3))
+
+
+def test_nearest_other_is_geometry_not_a_bond_or_scf_filter(tmp_path):
+    path = tmp_path / "OUTCAR"
+    cell = "direct lattice vectors reciprocal lattice vectors\n6 0 0\n0 6 0\n0 0 18\n"
+
+    def step(i, x, z):
+        return frame(i, .1 * i, i != 4).replace("0 0 1 0 0", f"2 0 0 0 0 0\n {x} 0 {z} 0 0")
+
+    path.write_text(cell + step(1, 6, 1) + step(2, 1, 1) + step(3, 2, 1)
+                    + step(4, 2, 6) + step(5, 0, 1) + step(6, 0, 1).split("POSITION")[0] + "POSITION TOTAL-FORCE\n")
+    health = stream_outcar_summary(path, health_options={"adsorbate_indices_1based": [3]})["trajectory_health"]
+    assert not health["latest_frame_confirmed"]
+    rows = health["segments"][0]["frames"]
+    nearest = [row["adsorbate_nearest_other"] for row in rows]
+    assert [item["distance_ang"] for item in nearest] == pytest.approx([1, 2**.5, 1, 6, 1])
+    assert [[p["other_1based"] for p in item["pairs"]] for item in nearest] == [[1], [1, 2], [2], [2], [1]]
+    assert nearest[1]["pair_count"] == 2
+    assert rows[3]["scf_converged"] is False
+    assert nearest[3]["pairs"][0]["adsorbate_raw_force_ev_per_ang"] == pytest.approx([0, 0, .4])
+    assert rows[4]["scf_converged"] is True

@@ -235,6 +235,36 @@ def _substrate_motion(displacements, ads, normal, mask, start):
     return report
 
 
+def _nearest_interface(xyz, cell, ads, forces):
+    """Report the observed 3D minimum, not a surface bond or a unique site assignment."""
+    import numpy as np
+    from ase.geometry import find_mic
+
+    others = np.array([i for i in range(len(xyz)) if i + 1 not in ads])
+    # Reduce each adsorbate separately rather than forming an all-pairs distance matrix.
+    nearest = math.inf
+    pairs = []
+    count = 0
+    for i in sorted(ads):
+        _, distances = find_mic(xyz[i - 1] - xyz[others], cell)
+        minimum = float(distances.min())
+        if np.round(minimum, 9) < np.round(nearest, 9):
+            pairs.clear()
+            count = 0
+        nearest = min(minimum, nearest)
+        tied = others[np.round(distances, 9) == np.round(nearest, 9)]
+        count += len(tied)
+        for j in tied[:8 - len(pairs)]:
+            pairs.append(dict(
+                adsorbate_1based=i, other_1based=int(j) + 1,
+                adsorbate_raw_force_ev_per_ang=forces[i - 1],
+            ))
+    return dict(
+        distance_ang=nearest, minimum_image="3d", pair_count=count, pairs=pairs,
+        scope="All unselected atoms, including possible solvent or coadsorbates. Not a bond or site assignment.",
+    )
+
+
 class IonicHealth:
     def __init__(self, options):
         self.bonds = options.get("bonds", [])
@@ -436,6 +466,9 @@ class IonicHealth:
         if self.frames and not _adjacent(self.frames[-1], row):
             self._reset_motion()
             self.last_converged_geometry = None
+        indices = set(range(1, len(forces.last) + 1))
+        if not self.ads.issubset(indices):
+            raise ValueError("adsorbate_index_out_of_range")
         if self.bonds and any(max(b["i_1based"], b["j_1based"]) > len(forces.last) for b in self.bonds):
             raise ValueError("bond_atom_index_invalid")
         row["force_scf_status"] = (
@@ -479,13 +512,15 @@ class IonicHealth:
             valid_cell = bool(cell)
             move = None
             step_vectors = None
-            if cell and (self.bonds or self.previous):
+            if cell and (self.ads or self.bonds or self.previous):
                 import numpy as np
                 from ase.geometry import find_mic
 
                 valid_cell = np.isfinite(cell).all() and np.linalg.matrix_rank(cell) == 3
                 if valid_cell:
                     xyz = np.asarray(forces.last_positions)
+                    if self.ads and self.ads != indices:
+                        row["adsorbate_nearest_other"] = _nearest_interface(xyz, cell, self.ads, forces.last)
                     if self.bonds:
                         vectors = [xyz[b["i_1based"] - 1] - xyz[b["j_1based"] - 1] for b in self.bonds]
                         row["bond_distances_ang"] = find_mic(np.asarray(vectors), cell)[1].tolist()
@@ -529,9 +564,6 @@ class IonicHealth:
             self.previous_keys = (*self.previous_keys[-1:], key)
         else:
             self._reset_motion()
-        indices = set(range(1, len(forces.last) + 1))
-        if not self.ads.issubset(indices):
-            raise ValueError("adsorbate_index_out_of_range")
         if forces.mask and not forces.mask_warning:
             if forces.last_active:
                 row["active_l2_ev_per_ang"] = math.hypot(*forces.last_active)

@@ -816,7 +816,7 @@ def _brief_frame(row: JsonDict) -> JsonDict:
     )}
     brief.update({key: row[key] for key in (
         "active_max_force_region", "substrate_active_max_ev_per_ang", "adsorbate_active_max_ev_per_ang",
-        "substrate_motion", "partition_unavailable",
+        "substrate_motion", "partition_unavailable", "adsorbate_nearest_other",
     ) if key in row})
     return brief
 

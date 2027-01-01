@@ -600,6 +600,7 @@ def test_outcar_only_prefix_keeps_unfinished_scf_separate_from_mobile_force_wind
     assert observed["outcar_iteration_without_force_frame"] is None
     frame = observed["recent_force_frames"][-1]
     assert frame["adsorbate_active_max_ev_per_ang"] == .15
+    assert frame["adsorbate_nearest_other"]["distance_ang"] == pytest.approx(1)
     assert frame["substrate_motion"]["fixed_max_displacement_ang"] == 0
     assert frame["active_max_force_region"] == "adsorbate"
 

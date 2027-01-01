@@ -574,7 +574,8 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                 "force, energy, and timing trends. The force window restarts at a new run, "
                 "a change of observed optimizer settings or a gap in ionic steps. "
                 "With adsorbate_indices_1based, substrate_motion separates mean substrate translation "
-                "from internal motion and relative adsorbate displacement. Recent oscillation warrants review only."
+                "from internal motion and relative adsorbate displacement. Inspect adsorbate_nearest_other "
+                "per frame (3D minimum image, not a bond). Recent oscillation warrants review only."
             ),
             input_schema=object_schema(
                 {
@@ -2078,6 +2079,7 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
             "分段续跑时按用户顺序核对交接结构。可按离子步提取候选结构。Review relaxation progress, restart artifacts, force windows and declared contacts. "
             "compact=true locates NELM contacts, failed SCF steps and recent active force and atom motion. "
             "Use ionic_iterations to inspect specific completed OUTCAR force tables. "
+            "指定 adsorbate_indices_1based 看吸附物逐步最近的未选原子、距离与受力。复核迁移或脱附。 "
             "Without OUTCAR, step_review.oszicar locates the last segment's printed electronic N "
             "and footer lines; counts do not establish convergence or justify an ALGO change. "
             "Optional step_forecast checks an upper bound against separate local trajectories "

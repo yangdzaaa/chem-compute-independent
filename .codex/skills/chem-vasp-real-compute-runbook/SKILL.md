@@ -533,6 +533,8 @@ ISIF 3–8 允许晶胞形状或体积变化，监控按末态晶胞核对冻结
 
 对 [IBRION=2 的线搜索](https://vasp.at/wiki/Structure_optimization#Conjugate_gradient)，保留同次计算的 `vasp.out`。确认每步 F 与 OUTCAR 对齐后，`trajectory_advice.comparable_windows` 按 `trial:` 标记取相邻两组各最多 6 步，分别给出活动力最大值和活动力向量二范数的中位数。对照原始逐步交替与同类优化步的变化，先查 SCF、POTIM 和结构往复。日志缺失、错步或跨段时不按奇偶推算。窗口不改变收敛判据。
 
+只有目录和吸附物行号时，用 `vasp_recovery_advice` 加 `adsorbate_indices_1based`，不必先猜接触对。按 `diagnosis.trajectory_health.segments[].frames` 查看每个完整力表；紧凑模式可用 `ionic_iterations` 查看 `step_review.frames`。把同一行的 `scf_converged`、`ionic_iteration`（紧凑模式另见 `force_table_line`）与 `adsorbate_nearest_other` 一起读：在输入原子顺序保持不变的前提下，`distance_ang` 是选定组到所有未选原子的三维周期最小像距离，`pairs` 列出最近对的两端行号及吸附原子的原始笛卡尔力（eV/Å）。以距离保留九位小数处理数值并列，最多展示八对，总数见 `pair_count`。未选组可能包含溶剂、共吸附物或对面周期镜像；最近对变化不能直接判定成键、迁移或脱附。检查过程中的换位、远离和回返，不把优化步当作动力学时间，电子未收敛步仅供诊断，截断力表不作末态。
+
 已知锚点时可附上 `vasp_diagnose_convergence` 同格式的 `bonds` 和 `adsorbate_indices_1based`。下例的距离范围仅作示例，按体系替换。末帧跨界面原子对越界时读 `contact_review`，保留构型并复核其他锚点和位点。单对超限不足以判定脱附。
 
 ```json mcp=vasp_recovery_advice case=anchor_review
