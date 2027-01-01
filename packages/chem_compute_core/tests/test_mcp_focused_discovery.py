@@ -1113,7 +1113,7 @@ def test_chinese_question_discovery_stdio(tmp_path):
     env = dict(CHEM_COMPUTE_PROJECT_ROOT=str(tmp_path), CHEM_COMPUTE_EVIDENCE_ROOT=str(tmp_path))
     with start_mcp_server("compute", env_overrides=env) as process:
         initialize_mcp(process)
-        ids = iter(range(2, 40))
+        ids = iter(range(2, 64))
 
         def search(**arguments):
             return call_mcp_tool(process, "chem_compute_list_tools", arguments, next(ids))
@@ -1134,6 +1134,34 @@ def test_chinese_question_discovery_stdio(tmp_path):
         assert names("轨迹 equilibrated_after_ps") == interface
         assert names("MD_ANALYSIS_INTERFACE", server="md-analysis") == interface
         assert names("轨迹 离子 未知字段") == names(question + "unknown_parameter") == []
+
+        # A modal or unrelated context cannot supply a second topic.
+        for unrelated in ("电影取消了能不能退票\uff1f", "室温下怎么修红外遥控器\uff1f",
+                          "这次为什么不能取消电影票\uff1f", "室温下怎样调红外空调"):
+            assert names(unrelated) == []
+        assert names("室温下怎么比较构象占比") == ["chem_compute_research_orchestrate"]
+        assert names("这些作业占了几个节点\uff0c什么时候能还\uff1f") == ["chem_compute_project_status"]
+
+        # Rank across servers before pagination; leave weaker candidates accessible.
+        energy = "金属表面的吸附能缺值要怎么补算\uff1f"
+        water = "选出进入指定水层的分子并导出结构"
+        for text, leading in (
+            (energy, "ml_train_evaluate_predictions"),
+            ("我要补算几项吸附能\uff0c怎么选金属\uff1f", "ml_train_evaluate_predictions"),
+            (water, "md_analysis_interface"),
+            ("导出轨迹里进入薄层的水分子结构", "md_analysis_interface"),
+            ("吸附位点变化后能不能比较吸附能\uff1f", "vasp_real_adsorption_qualify"),
+        ):
+            assert names(text)[0] == leading
+        assert names(energy, server="ml-train") == ["ml_train_evaluate_predictions"]
+        assert names(water, server="md-analysis", detail="input") == interface
+        args = dict(query=energy, search_servers=["vasp", "ml-train"], detail="index")
+        first = search(**args, limit=1)
+        second = search(**first["next_call"]["arguments"])
+        assert first["tools"] + second["tools"] == search(**args)["tools"]
+        assert [first["tools"][0]["name"], second["tools"][0]["name"]] == [
+            "ml_train_evaluate_predictions", "vasp_parse_dos",
+        ]
 
         # Search compact cards, then reopen only the selected public schemas.
         # A related parser is not the tool for building a new surface.

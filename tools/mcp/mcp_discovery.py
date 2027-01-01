@@ -14,6 +14,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from difflib import get_close_matches
 from functools import lru_cache, partial
+from itertools import pairwise
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from threading import Lock
@@ -436,7 +437,7 @@ class _CatalogIndex:
     description_versions: dict[str, str]
     definition_versions: dict[str, str]
     from_disk: bool
-    matches: Callable[[str | None, frozenset[str] | None], tuple[str, ...]]
+    matches: Callable[[str | None, frozenset[str] | None], tuple[tuple[str, int], ...]]
 
     @classmethod
     def read(cls, rows: dict, *, from_disk: bool):
@@ -959,18 +960,19 @@ def _mcp_discovery_view(
     if detail == "index":
         index = _catalog_index(server, mode, scope, catalog, loader, directory, generation)
         descriptions, index_from_disk = index.descriptions, index.from_disk
-        selected_names = index.matches(query, stage_tools)
+        selected_names = [name for name, _ in index.matches(query, stage_tools)]
         available_names = index.available
         rows = [mcp_discovery_index_row(name, descriptions[name]) for name in selected_names]
     else:
         available_tools = _mcp_discovery_catalog(server, catalog, loader)
         available_names = tuple(sorted(available_tools))
-        selected_names = _matching_descriptions(
+        ranked = _matching_descriptions(
             {name: mcp_discovery_description(name, tool.description) for name, tool in available_tools.items()},
             {name: frozenset(_input_terms(tool.input_schema)) for name, tool in available_tools.items()}
             if query else {},
             query, stage_tools,
         )
+        selected_names = [name for name, _ in ranked]
         rows = [
             mcp_tool_discovery_row(
                 server, available_tools[name], mode=mode, detail=detail, copy_input=False
@@ -997,37 +999,69 @@ def _mcp_discovery_view(
     )
 
 
+def _question_text(terms: list[str]) -> str:
+    # Chinese prose often pads an inline engine name with spaces. Keep keyword
+    # lists as AND searches and every identifier mandatory.
+    question = " ".join(terms)
+    if len(terms) > 1 and re.search(r"是不是|是否|怎么|如何|为何|为什么|[吗呢?\uff1f]", question):
+        question = re.sub(r"(?<=[一-鿿]) (?=[a-z0-9_])|(?<=[a-z0-9_]) (?=[一-鿿])", "", question)
+    if " " in question or not re.search(r"[一-鿿]", question):
+        return ""
+    return re.sub(
+        r"能不能|不能|是否|怎么|怎样|如何|可以|需要|应该|已有|查看|检查|提取|支持|使用|推荐", " ", question
+    )
+
+
+def _question_score(pairs: list[tuple[int, str]], text: str, context_end: int) -> int:
+    """Weight distinct evidence and continuous phrases, not repetitions."""
+    hits = [(i, pair) for i, pair in pairs if pair in text]
+    if len(hits) < 2:
+        return 0
+
+    def independent(sentence, *, cross_sentence=False):
+        # Two distinct non-overlapping pairs in both question and description.
+        spans = [(i, pair, sentence.find(pair), sentence.rfind(pair))
+                 for i, pair in hits if pair in sentence
+                 and not (cross_sentence and (i < context_end or "的" in pair))]
+        return any(
+            j >= i + 2 and j >= context_end and left != right
+            and (end_b >= start_a + 2 or end_a >= start_b + 2)
+            for i, left, start_a, end_a in spans
+            for j, right, start_b, end_b in spans
+        )
+
+    # A condition or grammatical fragment (e.g. 的 + the first character
+    # of a noun) should not connect unrelated sentences in a multi-topic card.
+    if not independent(text, cross_sentence=True) and not any(independent(part) for part in text.split("。")):
+        return 0
+    triples = {left + right[1] for (i, left), (j, right) in pairwise(hits)
+               if j == i + 1 and left + right[1] in text}
+    return len({word for _, word in hits}) + len(triples)
+
+
 def _question_matches(
     question: str,
     names: list[str],
     descriptions: dict[str, str],
     inputs: dict[str, frozenset[str]],
-) -> tuple[str, ...]:
+) -> tuple[tuple[str, int], ...]:
     """Conservative fallback for a single unsegmented Chinese query, never a route."""
-    # Generic question words and actions aren't independent evidence of a topic.
-    content = re.sub(
-        r"是否|怎么|如何|可以|需要|应该|已有|查看|检查|提取|支持|使用|推荐", " ", question
-    )
-    pairs = [(m.start(), m[1]) for m in re.finditer(r"(?=([一-鿿]{2}))", content)]
+    pairs = [(m.start(), m[1]) for m in re.finditer(r"(?=([一-鿿]{2}))", question)]
     if len(pairs) < 2:
         return ()
+    # A leading condition ends at punctuation or a removed question/action
+    # word. Do not split domain words merely because they contain 时 or 下.
+    prefix = re.match(r"[一-鿿]{2,12}?(?:下|时|期间)(?=\W)", question)
+    context_end = prefix.end() if prefix else 0
     identifiers = re.findall(r"[a-z0-9_]+", question)
-    matches = []
+    scores = {}
     for name in names:
         text = f"{name} {descriptions[name]}".casefold()
         if not all(term in text or term in inputs[name] for term in identifiers):
             continue
-        # Two distinct, non-overlapping pairs in both the question and the
-        # description. One shared word, repeated words or a single Han character
-        # cannot by themselves turn an unrelated question into a match.
-        hits = [(i, pair, text.find(pair), text.rfind(pair)) for i, pair in pairs if pair in text]
-        if any(
-            j >= i + 2 and left != right and (end_b >= start_a + 2 or end_a >= start_b + 2)
-            for i, left, start_a, end_a in hits
-            for j, right, start_b, end_b in hits
-        ):
-            matches.append(name)
-    return tuple(matches)
+        if score := _question_score(pairs, text, context_end):
+            scores[name] = score
+    return tuple(sorted(scores.items(), key=lambda row: -row[1]))
 
 
 def _matching_descriptions(
@@ -1035,13 +1069,13 @@ def _matching_descriptions(
     inputs: dict[str, frozenset[str]],
     query: str | None,
     stage_tools: frozenset[str] | None,
-) -> tuple[str, ...]:
+) -> tuple[tuple[str, int], ...]:
     terms = (query or "").casefold().split()
     names = sorted(
         descriptions.keys() if stage_tools is None else descriptions.keys() & stage_tools
     )
     if not terms:
-        return tuple(names)
+        return tuple((name, 0) for name in names)
     matches = []
     parameter_matches = []
     for name in names:
@@ -1050,15 +1084,9 @@ def _matching_descriptions(
             matches.append(name)
         elif all(term in text or term in inputs[name] for term in terms):
             parameter_matches.append(name)
-    if not matches and not parameter_matches and terms:
-        question = " ".join(terms)
-        # Chinese prose often pads an inline engine name with spaces. Keep
-        # keyword lists as AND searches and every identifier mandatory.
-        if len(terms) > 1 and re.search(r"是不是|是否|怎么|如何|为何|为什么|[吗呢?\uff1f]", question):
-            question = re.sub(r"(?<=[一-鿿]) (?=[a-z0-9_])|(?<=[a-z0-9_]) (?=[一-鿿])", "", question)
-        if " " not in question and re.search(r"[一-鿿]", question):
-            return _question_matches(question, names, descriptions, inputs)
-    return tuple(matches + parameter_matches)
+    if not matches and not parameter_matches and (question := _question_text(terms)):
+        return _question_matches(question, names, descriptions, inputs)
+    return tuple((name, 0) for name in matches + parameter_matches)
 
 
 def _catalog_search(
@@ -1132,11 +1160,16 @@ def _catalog_search(
                 index_hits += index.from_disk
             except (ImportError, FileNotFoundError) as exc:
                 unavailable.append(_unavailable_domain(server, exc))
-        matches = [
-            (server, name)
+        ranked = [
+            (server, name, score)
             for server, index in catalogs.items()
-            for name in index.matches(query, stage_tools)
+            for name, score in index.matches(query, stage_tools)
         ]
+        # Rank fallback questions across domains before slicing. Exact matches
+        # and parameter/keyword requests retain the original catalog order.
+        if ranked and all(score for _, _, score in ranked):
+            ranked.sort(key=lambda row: -row[2])
+        matches = [(server, name) for server, name, _ in ranked]
         catalog_version = _digest(
             [
                 _schema_runtime() if directory else runtime_server_version(),
