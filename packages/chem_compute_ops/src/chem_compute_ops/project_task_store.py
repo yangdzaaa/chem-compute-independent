@@ -1260,6 +1260,38 @@ def _matches_retained_collection(record: JsonDict) -> bool:
     return record["calculation_id"] == _calculation_id(record) and matches_retained_manifest(retained, identity)
 
 
+def collection_repair_preview(record: JsonDict, card: JsonDict, mode: str) -> JsonDict:
+    """Reopen the retained scope, never infer filenames or check the remote here."""
+    if card["next_action"] in {"monitor", "reconcile"}:
+        return {"status": "verify_allocation_first"}
+    if incomplete_collection_names(record):
+        result = {"status": "partial_collection", "collection": card["review"]["collection"]}
+        retry = task_recovery_card(record).get("next_call") or {}
+        args = retry.get("arguments", {})
+        if retry.get("tool") == "chem_compute_project_collect" and args.get("expected_partial_sha256"):
+            result["preview"] = {"tool": retry["tool"], "arguments": dict(args, execution_mode=mode, execute=False)}
+        return result
+    if not record.get("job_ids") or not _matches_retained_collection(record):
+        return {"status": "retained_manifest_unavailable"}
+    manifest = record["retained_vasp_collection"]
+    root = record["project_root"]
+    return {
+        "status": "compare_local_first", "source_rechecked": False,
+        "local_check": {"tool": "chem_compute_campaign_hash_manifest", "arguments": {
+            "execution_mode": mode, "source_root": root,
+            "paths": [item["relative_path"] for item in manifest["artifacts"]],
+        }},
+        "preview": {"tool": "chem_compute_project_collect", "arguments": {
+            "project_root": root, "execution_mode": mode, "task_id": record["task_id"],
+            "execute": False, "parse": False, "local_dir": manifest["directory_relative"],
+            "artifact_names": manifest["expected"], "expected_allocation_sha256": collection_allocation_digest(record),
+            "expected_partial_sha256": {item["name"]: item["sha256"] for item in manifest["artifacts"]},
+        }},
+        "next_step": "先核对本地文件和原摘要。仅缺失项考虑补收, 保留原清单和摘要。"
+                     "同名内容不同先保留本地修改。预览不检查远端, 来源换版应停下核对。",
+    }
+
+
 def collection_stage(record: JsonDict, stage: str, *, pending: bool) -> str:
     """Distinguish completed execution from complete collection for this attempt."""
     if stage == "planned" and record.get("action") in {"collect", "analyze", "supplement"}:

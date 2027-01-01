@@ -1442,6 +1442,13 @@ def test_reopen_jobs_after_source_resolution_timeout(retained_case, monkeypatch)
     call = rows["405"]["next_call"]
     assert call["arguments"]["artifact_names"] == list(data) and call["arguments"]["parse"]
     assert call["arguments"]["expected_allocation_sha256"]
+    repair_query = dict(query, job_ids=["405"], fields=["collection_repair"])
+    partial, = invoke(card["name"], repair_query)["tasks"]
+    repair_hint = partial["collection_repair"]
+    assert repair_hint["collection"]["unverified"] == ["CONTCAR"]
+    retry_args = repair_hint["preview"]["arguments"]
+    assert retry_args["expected_partial_sha256"] == call["arguments"]["expected_partial_sha256"]
+    assert not retry_args["execute"] and invoke(**repair_hint["preview"])["status"] == "planned"
     invalid = deepcopy(snapshot)
     invalid["operation_results"]["analyze"]["vasp_collection"]["artifacts"][0]["local_sha256"] = "a" * 64
     assert not task_recovery_card(invalid).get("next_call")
@@ -1470,12 +1477,26 @@ def test_reopen_jobs_after_source_resolution_timeout(retained_case, monkeypatch)
 
     # A later repair can use the recorded hashes without parsing the job again.
     tools = case.server.build_tools("compute")
-    row, = invoke(card["name"], dict(query, job_ids=["405"], view="full", fields=["output_identity"]))["tasks"]
-    pins = {name: item["sha256"] for name, item in row["output_identity"].items()}
-    repair = dict(call["arguments"], parse=False, expected_partial_sha256=pins)
+    found = invoke("chem_compute_list_tools", dict(query="只补没收回来的文件", detail="index"))
+    tool = found["tools"][0]["name"]
+    assert tool == "chem_compute_project_tasks"
+    spec, = invoke("chem_compute_list_tools", dict(server="compute", tool=tool, detail="input"))["tools"]
+    assert "collection_repair" in spec["inputSchema"]["properties"]["fields"]["description"]
+    request = dict(project_root=root, view="results", task_id="job-405", fields=["collection_repair"])
     endpoint = path.with_name("CONTCAR")
     old = endpoint.rename(path.with_name("saved"))
     sent.clear()
+    hint = invoke(tool, request)["task"]["collection_repair"]
+    assert hint["status"] == "compare_local_first"
+    local = invoke(**hint["local_check"])
+    assert {Path(f["path"]).name: f["status"] for f in local["files"]} == {"OUTCAR": "ok", "CONTCAR": "missing"}
+    preview = hint["preview"]
+    params = preview["arguments"]
+    assert params["expected_partial_sha256"] == {name: item["sha256"] for name, item in done["output_identity"].items()}
+    assert params["expected_allocation_sha256"] == call["arguments"]["expected_allocation_sha256"]
+    assert not params["execute"] and not params["parse"]
+    assert invoke(**preview)["status"] == "planned" and not endpoint.exists() and not sent
+    repair = dict(params, execute=True)
     data["CONTCAR"] = b"new attempt"
     blocked = invoke(collect, repair)
     assert "collection_partial_changed:CONTCAR" in blocked["blockers"]
