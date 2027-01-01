@@ -65,7 +65,9 @@ def _live_window(handle: Any, size: int) -> str:
         if b"TOTAL-FORCE" in line.upper():
             table = True
             separators = 0
-        if table or lattice_rows or keep.search(line) or (b"=" in line and parameter.match(line)):
+        if table or lattice_rows or keep.search(line) or (
+            b"=" in line and any(parameter.match(part) for part in line.split(b";"))
+        ):
             selected.append(line)
         if lattice_rows:
             lattice_rows -= 1
@@ -276,7 +278,7 @@ def campaign_force_summary(outcar_tail: str, poscar: str, incar: str) -> dict[st
     stop_result = stop.result()
     extra: dict[str, Any] = {}
     optimizer = forces.segment_parameters.get("IBRION", values.get("IBRION"))
-    if complete and rows and rows[-1][0] and optimizer in ("1", "2", "3"):
+    if complete and not forces.segment_pending and rows and rows[-1][0] and optimizer in ("1", "2", "3"):
         window_size = len(contiguous_force_window(forces.history[-5:]))
         extra["recent_force_cycles"] = rows[-window_size:]
         limit = forces.segment_parameters.get("NELM", values.get("NELM", ""))

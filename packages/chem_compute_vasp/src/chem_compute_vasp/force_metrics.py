@@ -12,8 +12,14 @@ from typing import Any
 class ForceMetrics:
     # The same class is shipped to stdlib-only monitor hosts.
     SEGMENT_PARAMETER = re.compile(
-        r"^\s*(NELM|IBRION|POTIM|EDIFFG?|IALGO|ALGO|ISIF|ISPIN|ENCUT|LNONCOLLINEAR|LSORBIT)\s*=\s*([^;\s]+)"
+        r"^\s*(NELM|IBRION|POTIM|EDIFFG?|IALGO|ALGO|ISIF|ISPIN|ENCUT|LNONCOLLINEAR|LSORBIT|"
+        r"NSW|ISMEAR|SIGMA|GGA|METAGGA|PREC|LREAL|ISYM|IVDW|LASPH|LHFCALC)\s*=\s*([^;\s]+)"
     )
+
+    @staticmethod
+    def segment_parts(line: str) -> list[str]:
+        # Match OutcarSettings: a semicolon inside an INCAR comment is not a new tag.
+        return line.partition("#")[0].partition("!")[0].split(";")
 
     def __init__(
         self, mask: Sequence[Sequence[bool]] | None = None, *, capture_final_step: bool = False,
@@ -135,8 +141,10 @@ class ForceMetrics:
             self.segment_parameters.clear()
             self.segment_pending = self.steps > 0
         elif "=" in line:
-            parameter = self.SEGMENT_PARAMETER.match(line)
-            if parameter:
+            for part in self.segment_parts(line):
+                parameter = self.SEGMENT_PARAMETER.match(part)
+                if not parameter:
+                    continue
                 name, value = parameter.groups()
                 if self.steps and self.segment_parameters.get(name) != value:
                     self.segment_pending = True

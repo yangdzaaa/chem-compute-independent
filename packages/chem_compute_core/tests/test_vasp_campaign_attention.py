@@ -199,3 +199,52 @@ def test_ionic_marker_cannot_override_explicit_scf_failure_without_nelm(tmp_path
     for record in (local, reduced):
         assert record["metrics"]["recent_force_cycles"][-1][2] is False
     assert [local["state"], reduced["state"]] == ["continuable", "continuable"]
+
+
+def test_campaign_attention_respects_recovery_window_and_single_rebound(tmp_path):
+    from _mcp_test_helpers import skill_example
+
+    changed = make(tmp_path, "smearing", [0.4] * 5, False)
+    compound = make(tmp_path, "optimizer", [0.4] * 5, False)
+    pending = make(tmp_path, "pending_method", [0.4] * 5, False)
+    rebound = make(tmp_path, "rebound", [0.4, 0.39, 0.38, 0.37, 0.6], False)
+    for folder, change in ((changed, "SIGMA = 0.2"), (compound, "IBRION = 2; POTIM = .1")):
+        path = folder / "OUTCAR"
+        path.write_text(path.read_text().replace("Iteration 5( 1)", change + "\nIteration 5( 1)"))
+    with (pending / "OUTCAR").open("a") as stream:
+        stream.write("POTIM = .1\n")
+    unchanged = make(tmp_path, "comment", [0.6, 0.5, 0.4, 0.3, 0.2], False)
+    out = unchanged / "OUTCAR"
+    out.write_text(out.read_text().replace("Iteration 5( 1)", "IBRION = 2 ! old; POTIM = .1\nIteration 5( 1)"))
+    folders = [changed, compound, pending, rebound, unchanged]
+    for folder in folders:
+        out = folder / "OUTCAR"
+        out.write_text(out.read_text().replace("NELM = 6", "NELM = 6\nNSW = 40"))
+    with start_mcp_server(
+        "compute", env_overrides={"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path)}
+    ) as server:
+        initialize_mcp(server)
+        request = skill_example(
+            "chem-vasp-real-compute-runbook", "monitor_vasp_campaign_readonly", case="offline_campaign"
+        )
+        request["arguments"]["task_dirs"] = list(map(str, folders))
+        report = call_mcp_tool(server, "chem_compute_call_tool", request, 2)["result"]
+        attention = report["relaxation_attention"]
+        assert [row["task"] for row in attention["review"]] == []
+        assert attention["limited_history_count"] == 2
+        assert attention["observe_count"] == 2
+        records = {t["name"]: t["stages"][0]["metrics"] for t in report["stage_dag"]["tasks"]}
+        for index, folder in enumerate(folders, 3):
+            diagnosis = call_mcp_tool(
+                server, "chem_compute_call_tool",
+                dict(server="vasp", tool="vasp_recovery_advice", arguments={"workdir": str(folder)}),
+                index,
+            )["result"]["diagnosis"]
+            health = diagnosis["trajectory_health"]
+            action = "continue_monitoring" if folder == unchanged else "observe"
+            assert health["trajectory_advice"]["action"] == action, health["trajectory_advice"]
+            expected = 5 if folder in (unchanged, rebound) else 0 if folder == pending else 1
+            progress = health["segments"][-1]["progress"]
+            assert (progress["observed_steps"] if health["current_segment_has_frames"] else 0) == expected
+            for metrics in (records[folder.name], _remote_row(folder)["metrics"]):
+                assert len(metrics.get("recent_force_cycles", [])) == expected

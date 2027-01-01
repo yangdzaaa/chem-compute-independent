@@ -183,3 +183,17 @@ def test_cell_change_breaks_configuration_path(tmp_path):
     assert motion["observed_moves"] == 2
     assert motion["configuration_path_ang"] is None
     assert motion["last_move_cosine"] is None
+
+
+def test_live_monitor_filter_preserves_method_boundaries():
+    from io import BytesIO
+
+    from chem_compute_vasp.monitor_convergence import _live_window
+
+    prefix = HEADER + trace([0.4] * 5)
+    for change in ("SIGMA = 0.1", "SYSTEM = fixture; POTIM = 0.3"):
+        data = (prefix + change + "\n" + trace([0.4], start=6)).encode()
+        row = inspect(_live_window(BytesIO(data), len(data)))
+        assert row["classification"]["state"] == "running"
+        assert row["ionic"]["recent_fmax_ev_per_angstrom"] == [0.4]
+        assert row["ionic"]["recent_progress"]["geometry"]["observed_moves"] == 0

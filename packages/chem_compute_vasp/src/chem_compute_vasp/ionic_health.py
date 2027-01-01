@@ -22,9 +22,6 @@ _RMS = re.compile(r"rms\(total\)\s*=\s*(\S+)")
 _RANKS = re.compile(r"running\s+(\d+)\s+mpi-ranks")
 _BAND = re.compile(r"distr:\s+one band on NCORE=\s*(\d+)")
 _NBANDS = re.compile(r"number of bands\s+NBANDS\s*=\s*(\d+)")
-_MORE_PARAMETERS = re.compile(
-    r"^\s*(NSW|ISMEAR|SIGMA|GGA|METAGGA|PREC|LREAL|ISYM|IVDW|LASPH|LHFCALC)\s*=\s*([^;\s]+)"
-)
 
 
 def _number(value: str | None) -> float | None:
@@ -311,8 +308,8 @@ class IonicHealth:
         if match := _NBANDS.search(line):
             self.execution["NBANDS"] = int(match[1])
         if "=" in line:
-            for part in line.split(";"):
-                if match := ForceMetrics.SEGMENT_PARAMETER.match(part) or _MORE_PARAMETERS.match(part):
+            for part in ForceMetrics.segment_parts(line):
+                if match := ForceMetrics.SEGMENT_PARAMETER.match(part):
                     name, value = match.groups()
                     if name == "EDIFFG" and not self.frames and not header.in_echo:
                         # A one-digit OUTCAR parameter is often rounded. Use

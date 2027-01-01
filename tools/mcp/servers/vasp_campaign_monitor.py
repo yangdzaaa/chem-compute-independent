@@ -131,7 +131,7 @@ def monitor_vasp_warnings(queue: JsonDict, nodes: JsonDict, dag: JsonDict) -> li
 
 def _relaxation_attention(dag: JsonDict) -> JsonDict:
     """Prioritize manual review, never change scheduling or convergence."""
-    from chem_compute_vasp.diagnostic_trends import _force_trend
+    from chem_compute_vasp.diagnostic_trends import _force_trend, single_recent_rebound
 
     review: list[JsonDict] = []
     limited = observe = 0
@@ -158,7 +158,7 @@ def _relaxation_attention(dag: JsonDict) -> JsonDict:
             if not reason and failures:
                 reason = "explicit_scf_failure"
             if (not reason and threshold is not None and threshold < 0 and label in {"flat", "up"}
-                    and rows[-1][1] > -threshold):
+                    and rows[-1][1] > -threshold and not single_recent_rebound([r[1] for r in rows])):
                 reason = "alternating_active_force" if trend["alternating_last_five"] else "active_force_not_declining"
             if not reason:
                 if label == "unknown":

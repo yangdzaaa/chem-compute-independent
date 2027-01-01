@@ -182,6 +182,11 @@ def contiguous_force_window(samples: Sequence[dict[str, Any]]) -> Sequence[dict[
     return samples
 
 
+def single_recent_rebound(values: Sequence[float]) -> bool:
+    """A single increase following three consecutive decreases is not a plateau."""
+    return len(values) >= 5 and values[-5] > values[-4] > values[-3] > values[-2] < values[-1]
+
+
 def _force_trend(
     history: Sequence[dict[str, Any]], force_field: str
 ) -> dict[str, Any] | None:

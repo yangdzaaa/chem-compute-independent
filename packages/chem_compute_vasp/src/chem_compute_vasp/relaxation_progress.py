@@ -12,7 +12,11 @@ from typing import Any
 
 from chem_compute_core.log_stream import scan_text_log
 
-from chem_compute_vasp.diagnostic_trends import _force_trend, contiguous_force_window
+from chem_compute_vasp.diagnostic_trends import (
+    _force_trend,
+    contiguous_force_window,
+    single_recent_rebound,
+)
 from chem_compute_vasp.fixture_replay import IONIC_SUMMARY_PATTERN, NUMBER_PATTERN
 
 Row = dict[str, Any]
@@ -150,9 +154,7 @@ def _active_history(rows: list[Row]) -> Row | None:
         "turns": turns,
         "turn_fraction": turns / (len(deltas) - 1) if len(deltas) >= 2 else None,
         "trailing_no_decrease_steps": streak if deltas else None,
-        "single_recent_rebound": len(deltas) >= 4
-        and deltas[-1] > 0
-        and all(change < 0 for change in deltas[-4:-1]),
+        "single_recent_rebound": single_recent_rebound(values),
         "recent_windows": {
             str(n): _force_trend(rows[-n:], _ACTIVE) if len(rows) >= n else None
             for n in (5, 10, 20)
