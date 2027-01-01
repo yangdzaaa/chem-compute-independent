@@ -11,7 +11,9 @@ from chem_mcp_shared import JsonDict
 from servers.authorization import assert_no_reparse_path
 
 
-def candidate_rows(manifest: Path, content: bytes) -> tuple[str, list[JsonDict], JsonDict | None]:
+def candidate_rows(
+    manifest: Path, content: bytes, *, site: JsonDict | None = None,
+) -> tuple[str, list[JsonDict], JsonDict | None]:
     from servers.structure_adsorption_endpoints import bind_candidate
     from servers.structure_poscar import _parse_poscar_bytes
     from servers.structure_source_artifacts import stable_json_hash
@@ -19,17 +21,38 @@ def candidate_rows(manifest: Path, content: bytes) -> tuple[str, list[JsonDict],
     assert_no_reparse_path(Path(manifest.anchor), manifest)
     if not manifest.is_file() or manifest.is_symlink():
         raise ValueError("candidate_manifest_requires_regular_file")
+    if site is not None:
+        from chem_compute_vasp.electronic_descriptors import file_stamp
+
+        before = file_stamp(manifest)
     identity = bind_candidate({"candidate_manifest_path": str(manifest)}, _parse_poscar_bytes(content), None)
     checksum = identity["_candidate_map_sha256"]
     # The existing builder verifier returns a digest and groups. Bind the
     # detailed rows back to that digest even if the manifest was replaced.
     digest = "sha256:" + hashlib.sha256(content).hexdigest()
-    rows, = [
-        candidate["atom_identity_map"] for candidate in json.loads(manifest.read_bytes())["candidates"]
+    raw = manifest.read_bytes()
+    candidate, = [
+        candidate for candidate in json.loads(raw)["candidates"]
         if candidate["atom_identity_map_sha256"] == checksum
     ]
+    rows = candidate["atom_identity_map"]
     if stable_json_hash({"poscar_sha256": digest, "atom_identity_map": rows}) != checksum:
         raise ValueError("candidate_atom_map_unverified")
+    if site is not None:
+        receipt = candidate["builder_receipt"]
+        params = receipt["operation_parameters"]
+        kind = candidate["site_type"]
+        if (file_stamp(manifest) != before
+                or kind not in {"top", "bridge", "hollow"} or kind != params["site_type"]
+                or params != candidate["lineage"]["operation_parameters"]
+                or receipt["output_hash"] != digest
+                or (identity["_directed_site"] and kind != identity["_directed_site"]["site_type"])):
+            raise ValueError("candidate_site_receipt_mismatch")
+        site.update(
+            type=kind, source_sha256=receipt["parent_refs"][0],
+            candidate_manifest_sha256=hashlib.sha256(raw).hexdigest(),
+            basis="directed_placement" if identity["_directed_site"] else "builder_declaration",
+        )
     return checksum, rows, identity["_directed_site"]
 
 

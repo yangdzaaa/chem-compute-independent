@@ -8,6 +8,7 @@ import json
 import math
 from collections import Counter, defaultdict
 from io import StringIO
+from pathlib import Path
 
 from chem_compute_vasp.analyze import (
     VaspRealAdsorptionAnalysisRequest,
@@ -39,6 +40,36 @@ def _source(run: VaspRealOutputPackage) -> JsonDict:
             if k in {"OUTCAR", "vasprun.xml"}
         },
     }
+
+
+def _initial_site(row: JsonDict, item: JsonDict) -> JsonDict:
+    """Bind only the submitted POSCAR; this is not a relaxed occupation check."""
+    from servers.vasp_force_identity import candidate_rows
+
+    directory = Path(row["output_directory"])
+    manifest = directory / item["candidate_manifest_path"]
+    path = directory / "POSCAR"
+    unverified = {"status": "unverified", "candidate_manifest_path": str(manifest)}
+    try:
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > 8_000_000:
+            return dict(unverified, reason="initial_poscar_unavailable")
+        content = path.read_bytes()
+        digest = hashlib.sha256(content).hexdigest()
+        if digest != row["poscar_sha256"] or digest != item.get("expected_poscar_sha256", "").lower():
+            return dict(unverified, reason="initial_poscar_hash_unverified")
+        site: JsonDict = {}
+        checksum, rows, directed = candidate_rows(manifest, content, site=site)
+        if directed:
+            site["slab_atoms_1based"] = [
+                rows[i]["source_atom_index"] + 1 for i in directed["substrate_indices"]
+            ]
+        return dict(
+            site, status="matched_input", candidate_manifest_path=str(manifest),
+            poscar_sha256=digest, atom_identity_map_sha256=checksum,
+            scope="original_builder_site_not_final_occupation",
+        )
+    except (OSError, ValueError, ArithmeticError, KeyError, IndexError, TypeError, AttributeError, RuntimeError):
+        return dict(unverified, reason="candidate_manifest_or_mapping_unverified")
 
 
 def comparison(arguments: JsonDict, common: JsonDict) -> JsonDict:
@@ -88,6 +119,14 @@ def comparison(arguments: JsonDict, common: JsonDict) -> JsonDict:
             row.update(_source(covered))
             if item["output_directory"] != covered.output_directory:
                 row["requested_output_directory"] = item["output_directory"]
+            if item.get("candidate_manifest_path"):
+                site = row["initial_site"] = _initial_site(row, item)
+                if site["status"] == "matched_input":
+                    site["clean_reference_byte_matches"] = [
+                        name for name in ("POSCAR", "CONTCAR")
+                        if "sha256:" + (references["clean_slab"].get(name.lower() + "_sha256") or "")
+                        == site["source_sha256"]
+                    ]
             settings = {
                 **common,
                 **{k: item[k] for k in ("structure_package_ref", "coverage_known") if k in item},
@@ -208,6 +247,8 @@ def _export(references: JsonDict, rows: list[JsonDict], eligible: list[JsonDict]
         "sharing_task_ids",
         "declared_basis_only",
     ]
+    if any("initial_site" in row for row in rows):
+        fields.extend(("initial_site", "initial_site_type", "initial_slab_atoms_1based"))
     table = StringIO()
     writer = csv.writer(table, lineterminator="\n")
     shared = {
@@ -236,6 +277,8 @@ def _export(references: JsonDict, rows: list[JsonDict], eligible: list[JsonDict]
 
     for row in rows:
         exported = dict(row, method_conflicts=row.get("method_review", {}).get("conflicts", []))
+        site = row.get("initial_site", {})
+        exported.update(initial_site_type=site.get("type"), initial_slab_atoms_1based=site.get("slab_atoms_1based"))
         writer.writerow([safe(exported.get(k)) for k in fields] + [safe(v) for v in shared.values()])
     output: JsonDict = {
         "csv": table.getvalue(),
@@ -274,14 +317,36 @@ def _export(references: JsonDict, rows: list[JsonDict], eligible: list[JsonDict]
                 ],
             )
         )
+    axis = PlotAxis(label="Task", tick_labels={r["index"]: r["task_id"] for r in eligible})
+    span = eligible[-1]["index"] - eligible[0]["index"] + 1
+    with_sites = any("initial_site" in row for row in eligible)
+    if with_sites:
+        short = span > 6 or any(len(row["task_id"]) > 12 for row in eligible)
+        ticks = {}
+        for row in eligible:
+            site = row.get("initial_site", {})
+            label = site.get("type", "?")
+            atoms = "+".join(map(str, site.get("slab_atoms_1based", [])))
+            if short:
+                ticks[row["index"]] = f'{row["index"]}\n{label[0].upper()}'
+            else:
+                detail = f"{label} {atoms}" if atoms and len(atoms) <= 7 else label
+                ticks[row["index"]] = f'{row["task_id"]}\n{detail}'
+        title = "Task index / initial site (top, bridge, hollow)" if short else "Task / initial site"
+        if any(not row.get("initial_site", {}).get("type") for row in eligible):
+            title += "  (? unverified)"
+        axis = PlotAxis(label=title, tick_labels=ticks)
     doc = ScientificPlot(
         figure_id="adsorption-" + key,
         title="Adsorption energy by collected task (electronic only)",
         kind="scatter",
-        x_axis=PlotAxis(label="Task", tick_labels={r["index"]: r["task_id"] for r in eligible}),
+        x_axis=axis,
         y_axis=PlotAxis(label="Mean adsorption energy", unit=unit),
         datasets=datasets,
     )
+    if with_sites:
+        doc.style.tick_font.size_pt = 10 if span > 12 else 12
+        doc.style.axis_font.size_pt = 16
     return dict(
         output,
         document=doc.model_dump(mode="json", exclude_none=True),

@@ -278,3 +278,84 @@ def test_directory_alias_cannot_assign_two_face_counts_to_one_result(tmp_path):
     separate = shutil.copytree(tmp_path / "single", tmp_path / "another")
     moved.update(output_directory=str(separate), expected_poscar_sha256=single["expected_poscar_sha256"])
     assert _call(args)["status"] == "review"
+
+
+def test_builder_to_initial_site_ticks_and_reopened_energy_plot(tmp_path, monkeypatch):
+    from itertools import pairwise
+    from xml.etree import ElementTree as ET
+
+    from ase.io import read
+    from chem_compute_core.scientific_plot import ScientificPlot
+    from chem_compute_core.scientific_plot_render import build_figure
+
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(project))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "evidence"))
+    args = _inputs(project)
+    slab, atom = project / "bare", project / "atom.xyz"
+    slab.write_text("Pt\n1\n6 0 0\n0 6 0\n0 0 20\nPt\n2\nCartesian\n1 2 5\n3.5 2 5\n")
+    atom.write_text("1\ncarbon\nC 0 0 0\n")
+
+    def collect(item, directory, content):
+        for name in ("POSCAR", "CONTCAR"):
+            (directory / name).write_bytes(content)
+            item["expected_" + name.lower() + "_sha256"] = sha256(content).hexdigest()
+        atoms = read(directory / "POSCAR", format="vasp")
+        item.update(expected_atom_count=len(atoms), output_directory=str(directory))
+        output = directory / "OUTCAR"
+        lines = output.read_text().splitlines()
+        rows = [f"{i} {x} {y} {z} 0 0 0" for i, (x, y, z) in enumerate(atoms.positions, 1)]
+        output.write_text("\n".join(lines[:3] + rows + lines[-4:]) + "\n")
+        xml = ET.parse(directory / "vasprun.xml")
+        forces = xml.find("./calculation/varray")
+        for row in list(forces):
+            forces.remove(row)
+        for _ in atoms:
+            ET.SubElement(forces, "v").text = "0 0 0"
+        xml.write(directory / "vasprun.xml")
+
+    collect(args["clean_slab"], _write_run(project, "bare-run", -10), slab.read_bytes())
+    items = []
+    for name, anchor, energy in (("one", [1], -11.7), ("two", [0, 1], -11.9)):
+        directory = _write_run(project, name, energy)
+        built = _call(dict(
+            slab_path=str(slab), adsorbate_path=str(atom), output_dir=str(directory / "poses"), height=1.8,
+            placement=dict(site_indices=anchor, molecule_index=0, molecule_axis=[0, 0, 1], direction="surface_normal"),
+        ), "structure_build_adsorption_sites")
+        item = dict(args["slab_adsorbate"], task_id=name, isolated_reference_units=1, adsorbed_faces=1,
+                    execution_evidence_ref="exec." + name, candidate_manifest_path="poses/adsorption_candidates.json")
+        collect(item, directory, Path(built["candidates"][0]["path"]).read_bytes())
+        items.append(item)
+    # An unrelated archived task has no manifest. It is not assigned to a nearby site.
+    double = dict(items[0], task_id="other", isolated_reference_units=2, execution_evidence_ref="exec.other")
+    collect(double, _write_run(project, "other", -13.2),
+            slab.read_text().replace("Pt\n2\n", "Pt C\n2 2\n").encode() + b"1 2 6.8\n3.5 2 6.8\n")
+    args.update(slab_adsorbate=[*items, double], periodic_boundary_flags=[True, True, False])
+    result = _call(args)
+    assert result["status"] == "review", result["rows"]
+    one, two, other = result["rows"]
+    assert one["initial_site"]["slab_atoms_1based"] == [2]
+    assert two["initial_site"]["source_sha256"] == "sha256:" + sha256(slab.read_bytes()).hexdigest()
+    assert two["initial_site"]["clean_reference_byte_matches"] == ["POSCAR", "CONTCAR"]
+    assert other["initial_site"]["status"] == "unverified"
+    assert other["adsorption_energy_ev_per_reference_unit"] == pytest.approx(-.1)
+    table = list(csv.DictReader(io.StringIO(result["csv"])))
+    assert [r["initial_site_type"] for r in table] == ["top", "bridge", ""]
+    assert table[1]["initial_slab_atoms_1based"] == "[1, 2]"
+    file = dict(project_root=str(project), path="sites.plot.json")
+    _call(dict(file, operation="save", document=result["document"]), "visualization_scientific_plot")
+    saved = _call(dict(file, operation="load"), "visualization_scientific_plot")["document"]
+    plot = ScientificPlot.model_validate(saved)
+    assert plot.x_axis.tick_labels == {1: "one\ntop 2", 2: "two\nbridge 1+2", 3: "other\n?"}
+    assert "initial site" in plot.x_axis.label and len(plot.datasets) == 2
+    assert plot.datasets[0].source.point_sources["2"]["initial_site"] == two["initial_site"]
+    figure = build_figure(plot)
+    figure.canvas.draw()
+    boxes = [label.get_window_extent() for label in figure.axes[0].get_xticklabels()]
+    assert all(not a.overlaps(b) for a, b in pairwise(boxes))
+    assert all(box.y0 >= 0 and box.x0 >= 0 and box.x1 < figure.bbox.x1 for box in boxes)
+    items[1]["candidate_manifest_path"] = str(project / "one" / "poses" / "adsorption_candidates.json")
+    stale = _call(args)["rows"][1]
+    assert stale["initial_site"]["status"] == "unverified" and "type" not in stale["initial_site"]
+    assert stale["adsorption_energy_ev"] == pytest.approx(-.4)

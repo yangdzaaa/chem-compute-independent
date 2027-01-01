@@ -2558,6 +2558,12 @@ def execution_tools(_handlers) -> list[ToolSpec]:
                             "items": object_schema({
                                 "task_id": {"type": "string", "minLength": 1},
                                 "run_label": {"const": "slab_adsorbate"},
+                                "candidate_manifest_path": {
+                                    "type": "string", "minLength": 1,
+                                    "description": "Optional builder manifest relative to output_directory. "
+                                                   "Label the initial site in CSV and plot after POSCAR matching; "
+                                                   "not the relaxed occupation. ? means unverified or missing.",
+                                },
                                 "output_directory": {"type": "string", "minLength": 1},
                                 "expected_contcar_sha256": {"type": "string"},
                                 "expected_poscar_sha256": {"type": "string"},
