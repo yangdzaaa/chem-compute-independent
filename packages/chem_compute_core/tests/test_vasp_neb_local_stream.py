@@ -131,3 +131,44 @@ def test_local_scan_budget_changed_file_and_broken_encoding(tmp_path, monkeypatc
     path.write_bytes(HEADER.encode() + b"\xff\n" + (FRAME + END).encode())
     broken, _ = reader._local_neb_parser_file(path, "OUTCAR", scans=scans, scan_budget=size)
     assert broken.exists and not scans[tmp_path.name].complete and broken.text.endswith(END)
+
+
+def test_streamed_cache_retains_final_cycle_with_full_scan_identity(tmp_path, monkeypatch):
+    import hashlib
+
+    from _mcp_router_helpers import load_mcp_module
+
+    reader = load_mcp_module("servers.vasp_neb_observation")
+    scan = reader.scan_local_outcar
+    (tmp_path / "INCAR").write_text("IMAGES=1\n")
+    for name in ("00", "01", "02"):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "POSCAR").write_text(STRUCTURE)
+    (tmp_path / "01/CONTCAR").write_text(STRUCTURE)
+    (tmp_path / "01/OSZICAR").write_text("15 F= -2 E0= -2\n")
+    path = tmp_path / "01/OUTCAR"
+    limit = reader.VASP_NEB_PARSER_FILE_LIMITS["OUTCAR"]
+    original = HEADER + PADDING + FRAME.replace("15(", "14(") + FRAME + END
+
+    def old_tail(path, size, limit, **kwargs):
+        _, result = scan(path, size, limit, **kwargs)
+        return path.read_bytes()[-limit:].partition(b"\n")[2].decode(), result
+
+    for content in (original, original.replace("bounded padding", " VERY BAD NEWS!", 1),
+                    original + HEADER, original + " Iteration 15( 2)\n", original[:-5]):
+        path.write_text(content)
+        text, observed = scan(path, path.stat().st_size, limit)
+        assert observed.sha256 == hashlib.sha256(content.encode()).hexdigest()
+        assert text.startswith("Iteration 15(") and len(text) < 512
+        current = reader.vasp_parse_neb({"workdir": str(tmp_path)})
+        with monkeypatch.context() as patch:
+            patch.setattr(reader, "scan_local_outcar", old_tail)
+            previous = reader.vasp_parse_neb({"workdir": str(tmp_path)})
+        for key in ("images", "status", "parser_blockers"):
+            assert current[key] == previous[key]
+
+    # Complete logs without a local magnetization table are "missing", not "unknown".
+    compact = HEADER + FRAME + END
+    path.write_text(compact)
+    assert scan(path, path.stat().st_size, limit)[0] == compact
+    assert reader.vasp_parse_neb({"workdir": str(tmp_path)})["images"][1]["local_moments_status"] == "missing"

@@ -113,7 +113,7 @@ class LocalOutcarScan(NamedTuple):
 def scan_local_outcar(
     path: Path, size: int, limit: int, *, contents: bytes | None = None,
 ) -> tuple[str, LocalOutcarScan | None]:
-    """Keep the same bounded tail while checking the whole immutable local log."""
+    """Scan the whole immutable local log and retain bounded terminal evidence."""
     if contents is not None and size <= limit and not re.search(rb"(?im)^[ \t]*executed on\s+", contents):
         # Preserve compact exports lacking the native timing footer convention.
         return contents.decode("utf-8", errors="ignore"), None
@@ -167,8 +167,16 @@ def _scan_outcar(path: Path, size: int, limit: int, contents: bytes | None) -> t
     # Ignore any partial line at the head of the bounded tail, including
     # the suffix of a number or a marker split by the byte limit.
     text = tail.encode()[-limit:].partition(b"\n")[2].decode("utf-8") if size > limit else tail
-    iterations = list(_ITER.finditer(text))
-    last = text[iterations[-1].end():] if iterations else ""
+    iteration = None
+    for match in _ITER.finditer(text):
+        iteration = match
+    last = text[iteration.end():] if iteration else ""
+    if size > limit and iteration:
+        # Already truncated: the immutable image cache only needs the final
+        # cycle, not 256 KiB of earlier cycles per image. Keep the marker
+        # itself (and any later restart header) for _parse_image. Never
+        # shorten a complete file: truncation controls local-moment status.
+        text = text[iteration.start():]
     complete = bool(
         clean and headers == 1 and not reset and previous > 0
         and re.search(r"(?im)^[ \t]*General timing and accounting\b", last)
