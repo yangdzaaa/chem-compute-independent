@@ -329,12 +329,18 @@ def test_monitor_overview_cannot_update_or_publish_stale_state(overview, monkeyp
     control = load_mcp_module("project_monitor_control")
     values = load_mcp_module("project_monitor_values")
     monkeypatch.setattr(control, "_monitor_directory", lambda *_: tmp_path)
-    monkeypatch.setattr(
-        control, "_refresh_worker_state", lambda *_: pytest.fail("wrote worker state")
-    )
-    monkeypatch.setattr(
-        control, "_refresh_notification_delivery", lambda *_: pytest.fail("sent notification")
-    )
+    delivery = load_mcp_module("project_monitor_delivery")
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("read-only monitor overview attempted a write, delivery or remote call")
+
+    # Reading receipts may update the in-memory projection, never the monitor or transport.
+    monkeypatch.setattr(control, "_refresh_worker_state", forbidden)
+    monkeypatch.setattr(control, "_atomic_json", forbidden)
+    monkeypatch.setattr(delivery.monitor_storage, "write", forbidden)
+    for name in ("send_direct", "offer_to_reply", "_queue", "_append_wakeup_receipt"):
+        monkeypatch.setattr(delivery, name, forbidden)
+    monkeypatch.setattr(mod, "lifecycle_delegate_tool", forbidden)
     args.pop("target")
     args.update(monitor_id="example")
     snapshot = dict(target="site", observed_at=values._utc_now(), jobs={})
@@ -349,9 +355,22 @@ def test_monitor_overview_cannot_update_or_publish_stale_state(overview, monkeyp
     (tmp_path / "state.json").write_bytes(values._json_bytes(state))
     path = tmp_path / "latest_snapshot.json"
     path.write_bytes(values._json_bytes(snapshot))
-    result = mod.project_status_overview(args)
+    (tmp_path / "wakeup_receipts.jsonl").write_bytes(
+        values._json_bytes(dict(batch_id="batch", status="queued", event_ids=["pending"]))
+    )
+
+    def files():
+        return {p: (p.stat().st_mtime_ns, p.read_bytes()) for p in tmp_path.rglob("*") if p.is_file()}
+
+    def preview(query):
+        original = files()
+        result = mod.project_status_overview(query)
+        assert files() == original
+        return result
+
+    result = preview(args)
     assert result["counts"] == {"unknown": 1} and result["source"] == "monitor"
-    assert mod.project_status_overview(dict(args, project_root=str(tmp_path.parent)))[
+    assert preview(dict(args, project_root=str(tmp_path.parent)))[
         "blockers"
     ] == ["monitor_project_mismatch"]
     # A second worker can commit a valid snapshot between the two reads.
@@ -359,16 +378,18 @@ def test_monitor_overview_cannot_update_or_publish_stale_state(overview, monkeyp
     before = control.background_monitor_control
 
     def concurrent_read(query, **kwargs):
+        assert kwargs["read_only"] is True
         result = before(query, **kwargs)
         if query["action"] == "status":
+            assert result["monitor"]["queued_count"] == 1
             result["monitor"]["last_snapshot_sha256"] = "a" * 64
         return result
 
     with monkeypatch.context() as local:
         local.setattr(mod, "background_monitor_control", concurrent_read)
-        assert mod.project_status_overview(args)["blockers"] == ["monitor_snapshot_changed_during_read"]
+        assert preview(args)["blockers"] == ["monitor_snapshot_changed_during_read"]
     path.write_bytes(values._json_bytes(dict(snapshot, target="other")))
-    assert mod.project_status_overview(args)["blockers"] == ["monitor_snapshot_hash_mismatch"]
+    assert preview(args)["blockers"] == ["monitor_snapshot_hash_mismatch"]
 
 
 def test_changes_ignore_clock_and_retry_incomplete_progress(overview, monkeypatch):
