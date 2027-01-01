@@ -247,3 +247,21 @@ Molden/FCHK，再通过项目文件服务保存；未配置不会尝试猜测程
 17 个上游数值模块的固定来源、hash 和修改范围在 `chem_compute_core/_ester/SOURCE.json`，
 许可随包保留；这是非官方接入。协议替身证明封装和产物交接，不是原生科学数值验收。
 Windows 程序、DLL 与真实数值验收待用户提供后端后执行。
+
+## PySCF 双构象溶剂单点（MCP，固定几何）
+
+仅在接受固定几何电子能近似时，以 `engine=pyscf`、`operation=conformer_inputs`、
+`parameters.review_only=true` 复核结构和去重。核对原子顺序、物种和闭壳层状态。
+保留原请求，在 `parameters.single_point_review` 中放入返回的 `selection`
+（`frame_indices` 选择两个不同代表，保留 `review_sha256`）和 `electronic_model`。
+例：`{"method":"RHF","basis":"6-31g*","solvation_model":"ddCOSMO","epsilon":78.4}`。
+这是用指定相对介电常数模拟水的例子，不自动选择溶剂或方法。
+
+对缺日志的每个 `single_point_review.observations` 项，检查 `run_template`，另经授权后
+补齐 `arguments.env_id` 和项目内独立空目录的绝对 `workdir`，用 `chem_compute_call_tool`
+调用已有 `local-runtime.local_run_python_env`。使用已装 PySCF、无用户配置的可信环境，
+不替换脚本、不要拼接数据到代码中。运行回执可能含坐标。
+在 `single_point_review.sources` 按 `candidate_id` 填写项目相对路径 `path`（各自的
+`ddcosmo.log`）、stdout 里的 `expected_sha256` 和执行回执的 `exit_code`，再发原复核请求。
+两份记录及打印的模型、几何等一致后，`second_minus_first_kj_mol` 按所选顺序相减。
+不自动加气相热修正，不代表溶液自由能或已优化的极小值。

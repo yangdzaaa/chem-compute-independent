@@ -200,3 +200,107 @@ def ensemble_reader(params):
                                  fragment_sha256=fragment_hash(fragment), **evidence))
 
     return "pyscf.rhf.rrho.v1", reader
+
+
+# Data travel separately in args. The caller must authorize local-runtime, choose
+# a registered environment and a fresh working directory; this module never runs it.
+_DDCOSMO_SP = r"""
+import hashlib, io, json, re, sys
+from pyscf import gto, lib, scf, solvent
+lib.num_threads(1)
+fragment, model = map(json.loads, sys.argv[1:])
+log = io.StringIO()
+mol = gto.Mole()
+mol.stdout = log
+mol.build(parse_arg=False, verbose=4, basis=model["basis"], atom=fragment["atom"],
+          unit=fragment["unit"], charge=fragment["charge"], spin=fragment["spin"])
+mf = solvent.ddCOSMO(scf.RHF(mol))
+mf.with_solvent.eps = model["epsilon"]
+mf.conv_tol = 1e-10
+mf.chkfile = None
+energy = mf.kernel()
+if not mf.converged:
+    raise RuntimeError("SCF not converged")
+# Exclude machine, path and environment headers from the portable observation.
+text = log.getvalue()
+version = re.search(r"^PySCF version [^\n]+", text, re.M).group()
+data = (version + "\n" + text[text.index("[INPUT] verbose"):]).encode()
+with open("ddcosmo.log", "xb") as out:
+    out.write(data)
+print(json.dumps(dict(expected_sha256=hashlib.sha256(data).hexdigest(), energy_hartree=energy)))
+"""
+
+
+def _ddcosmo_observation(read, source, fragment, model):
+    if (set(source) != {"path", "expected_sha256", "exit_code"}
+            or type(source["exit_code"]) is not int or source["exit_code"] != 0):
+        raise ValueError("pyscf_single_point_failed")
+    raw, digest = read(source["path"])
+    if digest != source["expected_sha256"]:
+        raise ValueError("pyscf_single_point_revision_mismatch")
+    text = raw.decode().replace("\r\n", "\n")
+    parsed = _parse("pyscf", text, len(fragment["atom"]), pyscf_fragment=fragment)
+    if (parsed.get("printed_input_check") != "matched"
+            or parsed.get("printed_model") != {"method": "ddCOSMORHF", "basis": model["basis"]}):
+        raise ValueError("pyscf_single_point_input_or_model_mismatch")
+    before, _, after = text.partition("converged SCF energy")
+    fields = {"basis": model["basis"], "ecp": "{}", "method": "ddCOSMORHF", "SCF conv_tol": "1e-10",
+              "eps": str(model["epsilon"]), "frozen": "False", "equilibrium_solvation": "False",
+              "lebedev_order": "17 (110 grids per sphere)", "lmax": "6", "eta": "0.1"}
+    versions = re.findall(r"^PySCF version ([\w.+-]+)$", before, re.M)
+    if (len(versions) != 1 or not re.fullmatch(r" = \S+\s*", after)
+            or "ddCOSMO E_diel =" not in before or re.search(r"Traceback|XC functionals|dispersion", before, re.I)
+            or re.findall(r"^grids dens level: (.*)$", before, re.M) != ["3"]
+            or any(re.findall("^" + re.escape(key) + r" = (.*)$", before, re.M) != [value]
+                   for key, value in fields.items())):
+        raise ValueError("pyscf_ddcosmo_settings_unconfirmed")
+    return dict(path=source["path"], sha256=digest, version=versions[0],
+                energy_hartree=parsed["source_value"], printed_input_check="matched")
+
+
+def solvent_pair(preview, policy, read):
+    """Review only two selected closed-shell fixed geometries, never gas thermal corrections."""
+    import json
+
+    selection, model = policy["selection"], policy["electronic_model"]
+    indices = selection["frame_indices"]
+    if (set(policy) - {"selection", "electronic_model", "sources"}
+            or set(selection) != {"frame_indices", "review_sha256"}
+            or selection["review_sha256"] != preview["selection"]["review_sha256"]
+            or not isinstance(indices, list) or len(indices) != 2
+            or any(type(i) is not int or i not in preview["selection"]["frame_indices"] for i in indices)
+            or indices[0] == indices[1]):
+        raise ValueError("two_distinct_reviewed_pyscf_representatives_required")
+    if (set(model) != {"method", "basis", "solvation_model", "epsilon"}
+            or model["method"] != "RHF" or model["basis"] not in ("sto-3g", "6-31g*", "def2-svp")
+            or model["solvation_model"] != "ddCOSMO" or type(model["epsilon"]) not in (float, int)
+            or not 1 < model["epsilon"] <= 200):
+        raise ValueError("explicit_pyscf_rhf_ddcosmo_model_required")
+    model = dict(model, epsilon=float(model["epsilon"]))
+    candidates = [preview["candidates"][i] for i in indices]
+    receipts = policy.get("sources", {})
+    if not isinstance(receipts, dict) or set(receipts) - {c["candidate_id"] for c in candidates}:
+        raise ValueError("unexpected_pyscf_single_point_source")
+    observations = []
+    for row in candidates:
+        fragment = row.get("pyscf_start")
+        if not fragment or fragment["spin"] != 0:
+            raise ValueError("closed_shell_pyscf_start_required")
+        key = row["candidate_id"]
+        result = dict(frame_index=row["frame_index"], candidate_id=key, fragment_sha256=fragment_hash(fragment))
+        if key not in receipts:
+            result["run_template"] = dict(server="local-runtime", tool="local_run_python_env", arguments=dict(
+                code=_DDCOSMO_SP, args=[json.dumps(fragment), json.dumps(model)], expected_outputs=["ddcosmo.log"],
+            ))
+        else:
+            result.update(_ddcosmo_observation(read, receipts[key], fragment, model))
+        observations.append(result)
+    report = dict(status="awaiting_outputs", electronic_model=model, observations=observations,
+                  quantity="fixed_geometry_electronic_energy_only", scientifically_qualified=False)
+    if len(receipts) == 2:
+        a, b = observations
+        if a["version"] != b["version"] or a["sha256"] == b["sha256"]:
+            raise ValueError("independent_same_version_pyscf_outputs_required")
+        report.update(status="complete", second_minus_first_kj_mol=(
+            b["energy_hartree"] - a["energy_hartree"]) * _JMOL / 1000)
+    return report

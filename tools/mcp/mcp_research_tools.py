@@ -370,6 +370,11 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                 ),
             }
             if "source_path" in scope:
+                handoff["next_action"] += (
+                    "若确认固定几何的 RHF/ddCOSMO 近似,用 geometry_template 复核起点,再给 "
+                    "parameters.single_point_review={selection,electronic_model},核对基组和介电常数。"
+                    "run_template 需另行授权;取得日志后按 candidate_id 回填 sources,不作热校正。"
+                )
                 handoff["geometry_template"] = {"operation": "conformer_inputs", "engine": "pyscf",
                     "source_path": scope["source_path"], "parameters": {"review_only": True}}
             return handoff

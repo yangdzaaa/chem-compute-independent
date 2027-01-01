@@ -62,7 +62,7 @@ def test_local_output(interface, tmp_path, engine, text, energy):
 
 
 @pytest.fixture
-def pyscf_mcp(tmp_path):
+def pyscf_mcp(tmp_path, tmp_path_factory):
     from importlib.util import find_spec
 
     from _mcp_test_helpers import initialize_mcp, start_mcp_server
@@ -71,7 +71,7 @@ def pyscf_mcp(tmp_path):
         pytest.skip("Requires PySCF in main-python")
     process = start_mcp_server("compute", env_overrides={
         "HOME": str(tmp_path), "PYSCF_CONFIG_FILE": "", "PYSCF_EXT_PATH": "",
-        "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path), "PYSCF_DISABLE_EVAL": "1",
+        "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path_factory.mktemp("evidence")), "PYSCF_DISABLE_EVAL": "1",
         "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path),
         "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1",
     })
@@ -309,3 +309,66 @@ print(json.dumps(row, allow_nan=False))
     exported = invoke(8, "spectroscopy", "spectroscopy_export_xy", xy=curve["xy"], output_path=str(path))
     assert exported["output_path"] == str(path.resolve())
     assert len(path.read_text().splitlines()) == 1 + len(curve["xy"])
+
+
+def test_pyscf_ddcosmo_selected_pair_through_mcp(tmp_path, pyscf_mcp):
+    """Real fixed-geometry solvent single points on two archived formic acid geometries."""
+    import itertools
+    import json
+    from pathlib import Path
+
+    from _mcp_test_helpers import call_mcp_tool
+
+    ids = itertools.count(2)
+    xyz = tmp_path / "formic.xyz"
+    with xyz.open("x") as stream:
+        for label in ("trans", "cis"):
+            log = Path(__file__).parent / "fixtures" / "pyscf" / (label + ".txt")
+            print(5, label, sep="\n", file=stream)
+            for line in log.read_text().splitlines():
+                if " AA " in line and " Bohr " in line:
+                    print(*line.split()[2:6], file=stream)
+    settings = dict(smiles="C(O)=O", charge=0, multiplicity=1, rmsd_angstrom=.1, review_only=True,
+                    symmetry_aware=True, expected_sha256=sha256(xyz.read_bytes()).hexdigest())
+
+    def review():
+        response = call_mcp_tool(pyscf_mcp, "chem_compute_call_tool", dict(
+            server="visualization", tool="visualization_molecular_analysis",
+            arguments=dict(project_root=str(tmp_path), engine="pyscf", operation="conformer_inputs",
+                           source_path=xyz.name, parameters=settings)), next(ids))
+        receipt = response["result"]
+        return receipt.get("result", receipt)
+
+    model = dict(method="RHF", basis="6-31g*", solvation_model="ddCOSMO", epsilon=78.4)
+    sources = {}
+    settings["single_point_review"] = dict(selection=review()["selection"], electronic_model=model, sources=sources)
+    assert review()["single_point_review"]["status"] == "awaiting_outputs"
+    energies = []
+    for i in range(2):
+        pending = review()["single_point_review"]
+        assert "second_minus_first_kj_mol" not in pending
+        row = pending["observations"][i]
+        folder = tmp_path / f"sp{i}"
+        folder.mkdir()
+        template = row["run_template"]
+        assert (template["server"], template["tool"]) == ("local-runtime", "local_run_python_env")
+        template["arguments"].update(env_id="main-python", workdir=str(folder), timeout_seconds=120)
+        result = call_mcp_tool(pyscf_mcp, "chem_compute_call_tool", template, next(ids))["result"]
+        assert result["exit_code"] == 0, result["stderr"]
+        details = json.loads(result["stdout"])
+        energies.append(details["energy_hartree"])
+        sources[row["candidate_id"]] = dict(path=folder.name + "/ddcosmo.log", exit_code=result["exit_code"],
+                                            expected_sha256=details["expected_sha256"])
+    answer = review()["single_point_review"]
+    assert answer["quantity"] == "fixed_geometry_electronic_energy_only" and not answer["scientifically_qualified"]
+    assert [o["energy_hartree"] for o in answer["observations"]] == pytest.approx(energies, abs=1e-10)
+    assert answer["second_minus_first_kj_mol"] == pytest.approx(9.81104, abs=.001)
+    model["epsilon"] = 40
+    assert review()["blockers"] == ["pyscf_ddcosmo_settings_unconfirmed"]
+    model["epsilon"] = 78.4
+    a, b = sources
+    sources[a], sources[b] = sources[b], sources[a]
+    assert review()["blockers"] == ["pyscf_input_geometry_mismatch"]
+    sources[a], sources[b] = sources[b], sources[a]
+    sources[b]["expected_sha256"] = "a"*64
+    assert review()["blockers"] == ["pyscf_single_point_revision_mismatch"]
