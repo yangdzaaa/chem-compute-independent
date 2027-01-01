@@ -95,6 +95,50 @@ def _initial_site(row: JsonDict, item: JsonDict) -> JsonDict:
         return dict(unverified, reason="candidate_manifest_or_mapping_unverified")
 
 
+def _increments(rows: list[JsonDict], references: JsonDict, runs: dict[int, VaspRealOutputPackage],
+                isolated: VaspRealOutputPackage) -> None:
+    """Compare specified endpoints, never a lower envelope or a gap divided by N."""
+    from chem_compute_vasp.adsorption_method import adsorption_method_review, surface_review
+
+    for row in rows:
+        if row["status"] != "review":
+            continue
+        n = row["isolated_reference_units"]
+        step = row["increment"] = dict(from_units=n - 1, to_units=n, status="unavailable")
+        previous = references["clean_slab"]
+        if n > 1:
+            lower = [r for r in rows if r["isolated_reference_units"] == n - 1]
+            matches = [r for r in lower if r["adsorbed_faces"] == row["adsorbed_faces"]]
+            usable = [r for r in matches if r["status"] == "review"]
+            if len(usable) != 1:
+                step["candidate_indices"] = [r["index"] for r in lower]
+                if not lower:
+                    step["reason"] = "missing_previous_coverage"
+                elif not matches:
+                    step["reason"] = "no_matching_face_count"
+                else:
+                    step["reason"] = "ambiguous_previous_coverage" if usable else "excluded_previous_coverage"
+                continue
+            previous = usable[0]
+            step["from_index"] = previous["index"]
+            # Shared references may lack XML tags that contradict each other
+            # in the two covered runs. Compare those outputs directly as well.
+            a, b = runs[previous["index"]], runs[row["index"]]
+            method = adsorption_method_review(dict(previous=a, current=b))
+            surface = surface_review(dict(clean_slab=a, slab_adsorbate=b, isolated_adsorbate=isolated))
+            if method["blockers"] or surface["blockers"]:
+                step.update(reason="incompatible_adjacent_runs", method_conflicts=method["conflicts"],
+                            surface_conflicts=surface["blockers"])
+                continue
+        step.update(from_task_id=previous["task_id"], from_energy_ev=previous["energy_ev"])
+        value = row["energy_ev"] - previous["energy_ev"] - references["isolated_adsorbate"]["energy_ev"]
+        if math.isfinite(value):
+            step["status"] = "review"
+            row["incremental_adsorption_energy_ev"] = value
+        else:
+            step["reason"] = "non_finite_increment"
+
+
 def comparison(arguments: JsonDict, common: JsonDict) -> JsonDict:
     import numpy as np
 
@@ -123,6 +167,7 @@ def comparison(arguments: JsonDict, common: JsonDict) -> JsonDict:
     counts = Counter(item["task_id"] for item in items)
     rows: list[JsonDict] = []
     eligible: list[JsonDict] = []
+    runs: dict[int, VaspRealOutputPackage] = {}
     by_directory: dict[str, list[tuple[JsonDict, JsonDict]]] = defaultdict(list)
     for i, item in enumerate(items, 1):
         units, faces = item["isolated_reference_units"], item.get("adsorbed_faces")
@@ -200,6 +245,7 @@ def comparison(arguments: JsonDict, common: JsonDict) -> JsonDict:
             reference_units_per_adsorbed_angstrom2=units / (area * faces),
             adsorption_energy_ev_per_adsorbed_angstrom2=delta / (area * faces),
         )
+        runs[i] = covered
         by_directory[covered.output_directory].append((row, normalization))
 
     # Only otherwise qualified covered calculations enter the identity check. The
@@ -217,6 +263,7 @@ def comparison(arguments: JsonDict, common: JsonDict) -> JsonDict:
             row["blockers"].append("ambiguous_covered_output_directory")
             row["sharing_task_ids"] = tasks
             row["declared_basis_only"] = normalization
+    _increments(rows, references, runs, common["isolated_adsorbate"])
     return {
         "status": "review" if len(rows) == len(eligible) else "partial" if eligible else "blocked",
         "task_id": arguments["task_id"],
@@ -224,6 +271,9 @@ def comparison(arguments: JsonDict, common: JsonDict) -> JsonDict:
         "references": references,
         "rows": rows,
         "energy_convention": "electronic_free_energy_TOTEN_or_e_fr_energy",
+        "increment_convention": "E(N) - E(N-1) - E(isolated), eV for one added reference unit. "
+        "N=0 is the clean slab. Requires one eligible predecessor at the same declared face count for N>1. "
+        "Specified endpoints may rearrange; not a derivative, site binding energy or equilibrium prediction.",
         "scope": "Declared tasks, not verified final site occupations. Area averages over declared adsorbed faces. "
         "Repeated covered directories: declared_basis_only is a recalculation, not an independent run. "
         "No cross-coverage ranking, thermochemical correction or activity inference.",
@@ -268,6 +318,8 @@ def _export(references: JsonDict, rows: list[JsonDict], eligible: list[JsonDict]
         "requested_output_directory",
         "sharing_task_ids",
         "declared_basis_only",
+        "increment",
+        "incremental_adsorption_energy_ev",
     ]
     if any("initial_site" in row for row in rows):
         fields.extend(("initial_site", "initial_site_type", "initial_slab_atoms_1based"))

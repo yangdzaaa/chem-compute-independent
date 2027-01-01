@@ -816,6 +816,8 @@ The small example uses atom counts 1, 2 and 3 to exercise composition closure. R
 
 `rows`、`csv` 保留原任务顺序及缺项原因。检查元素计量、原始能量与结构摘要；只有资格通过且同胞、面积与面数明确的行进入可保存的 `document`（交给 `visualization_scientific_plot`）。图按每份参考的电子吸附能 ΔE/N 对照；表附全胞 ΔE 和 ΔE/(A × 吸附面数)，A 是裸表面两周期晶格矢量叉积的模（Å²）。双面值是平均，不代表每一面的单独贡献。任务号不是弛豫后的位点证明；先看原始 POSCAR、CONTCAR 和位点变化，不按跨覆盖度能量直接排活性。
 
+问“再吸附一份”时看数组结果的 `incremental_adsorption_energy_ev`，即 E(N) − E(N−1) − E(孤立参考)，第一份以裸面为起点。对照 `increment.from_task_id` 和原始总能，不要相减两个平均值。N>1 需同面数且唯一可用的 N−1 项；缺项、歧义或相邻方法冲突时看 `increment.reason`，指定要比较的两个端点重新传入，不跳级或自动取最低值。负值只表示相对该参考添加一份电子能降低，可包含重构与换位，不代表平衡覆盖度或单个位点结合强度。
+
 ## Native vibration readback
 
 `chem_compute_project_analyze` 读有限差分振动归档时，`analysis_result.scalar_scope=finite_difference_series` 表示不把末次位移的能量和力当作未位移结构的端点值。查看 `diagnostic_summary.force_scope_source`：`OUTCAR` 表示已读到执行的 IBRION；`snapshot.INCAR` 是回显不足时按同一快照或核对过摘要的已备输入限定用途，不证明任务已执行。仅有 OSZICAR 时保留原始读数；需要结构能量时用未位移构型的独立静态结果。

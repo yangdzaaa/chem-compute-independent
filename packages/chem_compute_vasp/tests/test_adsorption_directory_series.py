@@ -439,3 +439,48 @@ def test_single_and_series_use_the_same_slab_basis_not_the_gas_box(tmp_path):
             path = Path(single["output_directory"]) / name
             path.write_text(path.read_text().replace(new, old))
             single["expected_" + name.lower() + "_sha256"] = sha256(path.read_bytes()).hexdigest()
+
+
+def test_increment_requires_unique_adjacent_same_face_task_and_compatible_outputs(tmp_path):
+    import shutil
+
+    args = _series(tmp_path)
+    one, _, two = args["slab_adsorbate"]
+    key = "incremental_adsorption_energy_ev"
+
+    def compare(*others):
+        result = _call(dict(args, slab_adsorbate=[two, *others]))
+        row = result["rows"][0]
+        assert row["adsorption_energy_ev_per_reference_unit"] == pytest.approx(-.4)
+        exported = next(csv.DictReader(io.StringIO(result["csv"])))
+        assert json.loads(exported["increment"]) == row["increment"]
+        if key in row:
+            assert float(exported[key]) == row[key]
+        else:
+            assert not exported[key]
+        return result["rows"]
+
+    assert compare()[0]["increment"]["reason"] == "missing_previous_coverage"
+    assert compare(one)[0]["increment"]["reason"] == "no_matching_face_count"
+    two["adsorbed_faces"] = 1
+    last, first = compare(one)
+    assert first[key] == pytest.approx(-.6)
+    assert first["increment"]["from_task_id"] == args["clean_slab"]["task_id"]
+    assert last[key] == pytest.approx(-.2)
+    assert last["increment"]["from_task_id"] == one["task_id"]
+    assert last["increment"]["from_index"] == 2
+
+    alternative = shutil.copytree(one["output_directory"], tmp_path / "alternative")
+    other = dict(one, output_directory=str(alternative), task_id="alternative", execution_evidence_ref="alt")
+    row = compare(one, other)[0]
+    assert key not in row and row["increment"]["reason"] == "ambiguous_previous_coverage"
+    excluded = compare(dict(one, expected_poscar_sha256="0" * 64))[0]
+    assert key not in excluded and excluded["increment"]["reason"] == "excluded_previous_coverage"
+
+    # Neither XML reference records GGA; only the pair exposes this mismatch.
+    _observed_method(one, [("Pt", 1), ("C", 1)])
+    _observed_method(two, [("Pt", 1), ("C", 2)], gga="91")
+    last, first = compare(one)
+    assert key not in last and last["increment"]["reason"] == "incompatible_adjacent_runs"
+    assert last["increment"]["method_conflicts"][0]["tag"] == "GGA"
+    assert first[key] == pytest.approx(-.6)
