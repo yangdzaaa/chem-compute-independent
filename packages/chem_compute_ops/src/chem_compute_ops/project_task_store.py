@@ -1835,25 +1835,48 @@ def result_event_page(arguments: JsonDict) -> JsonDict:
         TASK_AUTHORITY_SCOPE, entity_prefix=prefix, start_ns=start, end_ns=end, before=before, limit=limit + 1,
     )
     page = keys[:limit]
-    project = Path(configured_authorization_context(arguments)["project_root"])
-    # An entity's event times increase strictly. Replay at most once per task on this page.
-    selected: dict[str, set[str]] = {}
-    for entity, _, event in page:
-        selected.setdefault(entity, set()).add(event)
-    records = {}
-    for entity, events in selected.items():
-        request = dict(arguments, task_id=entity.removeprefix(prefix))
-        for record in _task_history_records(request, events, project, retained_only=True):
-            if record.get("action") not in {"collect", "analyze"}:
-                raise ValueError("task_authority_event_identity_invalid")
-            records[entity, record["recorded_at_ns"], record["event_id"]] = record
-    if any(key not in records for key in page):
-        raise ValueError("task_authority_event_missing")
+    records = _retained_result_events(arguments, [(entity.removeprefix(prefix), event) for entity, _, event in page])
+    if any(row["recorded_at_ns"] != key[1] for row, key in zip(records, page, strict=True)):
+        raise ValueError("task_authority_event_identity_invalid")
     cursor = None
     if len(keys) > limit:
         entity, stamp, _ = page[-1]
         cursor = base64.urlsafe_b64encode(json.dumps(["result-events-v1", scope, stamp, entity]).encode()).decode()
-    return {"records": [records[key] for key in page], "has_more": bool(cursor), "next_cursor": cursor}
+    return {"records": records, "has_more": bool(cursor), "next_cursor": cursor}
+
+
+def selected_result_events(arguments: JsonDict) -> list[JsonDict]:
+    """Resolve exactly the caller's ordered, project-bound events, never the latest task."""
+    refs = arguments["result_refs"]
+    if (not isinstance(refs, list) or not 1 <= len(refs) <= 100
+            or not all(isinstance(ref, str) for ref in refs) or len(set(refs)) != len(refs)):
+        raise ValueError("result_refs_invalid")
+    project = str(Path(configured_authorization_context(arguments)["project_root"]).resolve())
+    keys = []
+    for ref in refs:
+        task, event = parse_task_record_ref(ref, project)
+        if not event:
+            raise ValueError("result_ref_requires_event")
+        keys.append((task, event))
+    return _retained_result_events(arguments, keys)
+
+
+def _retained_result_events(arguments: JsonDict, keys: list[tuple[str, str]]) -> list[JsonDict]:
+    project = Path(configured_authorization_context(arguments)["project_root"])
+    # Replay each task only once, even when comparing different versions of it.
+    selected: dict[str, set[str]] = {}
+    for task, event in keys:
+        selected.setdefault(task, set()).add(event)
+    records = {}
+    for task, events in selected.items():
+        request = dict(arguments, task_id=task)
+        for record in _task_history_records(request, events, project, retained_only=True):
+            if record.get("action") not in {"collect", "analyze"}:
+                raise ValueError("result_ref_requires_collection_or_analysis")
+            records[task, record["event_id"]] = record
+    if any(key not in records for key in keys):
+        raise ValueError("task_authority_event_missing")
+    return [records[key] for key in keys]
 
 
 def read_task_authority_page(

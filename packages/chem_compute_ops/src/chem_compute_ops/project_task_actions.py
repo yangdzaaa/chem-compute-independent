@@ -453,7 +453,7 @@ class _ProjectTaskActions:
         def project_fields(row: dict[str, Any]) -> dict[str, Any]:
             if fields := arguments.get("fields"):
                 guards = _TASK_FIELD_GUARDS
-                if "result_window" in arguments:
+                if "result_window" in arguments or "result_refs" in arguments:
                     guards = guards | {"task_record_ref", "recorded_at_ns", "last_action", "last_status",
                                        "analysis_status", "recorded_next_action", "target", "engine"}
                 row, selection = select_result_fields(row, fields, guards)
@@ -465,7 +465,7 @@ class _ProjectTaskActions:
 
         def project_record(record, *, single=False, historical=False):
             revisions.append(record.get("event_id"))
-            if view == "results":
+            if view == "results" or "result_refs" in arguments:
                 row = recorded_result_card(record, include_next_call=include_call and not historical)
             elif view == "full":
                 row = record
@@ -511,7 +511,7 @@ class _ProjectTaskActions:
                 "live_state_verified": False, "side_effects_executed": False,
             }
         scope = {k: arguments[k] for k in (
-            "review_filter", "job_ids", "target", "result_window",
+            "review_filter", "job_ids", "target", "result_window", "result_refs",
             "project_root", "task_id", "task_ids", "record_ref", "engine", "cursor", "limit", "fields"
         ) if k in arguments}
         version = hashlib.sha256(json.dumps(
@@ -536,8 +536,42 @@ class _ProjectTaskActions:
         result["task_version"] = version
         return result
 
+    def _export_selected_results(self, arguments, rows):
+        path = Path(arguments.get("export_path") or "")
+        root = Path(configured_authorization_context(arguments)["project_root"])
+        if (not path.is_absolute() or not path.is_relative_to(root) or ".." in path.parts
+                or path.suffix.lower() != ".json"):
+            return self.blocked("result_export_requires_project_json_path")
+        for row in rows:
+            row.pop("next_call", None)
+        payload = {"scope": "retained_collect_analyze_events", "tasks": rows,
+                   "history_is_authorization": False, "live_state_verified": False}
+        data = json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False).encode()
+        receipt = {"export_path": str(path), "result_refs": arguments["result_refs"],
+                   "sha256": hashlib.sha256(data).hexdigest(), "total": len(rows)}
+        with PinnedOutputDirectory(path.parent) as directory:
+            if path.exists() or path.is_symlink():
+                return self.blocked("result_export_path_exists")
+            if arguments.get("execute") is not True:
+                return {"status": "planned", **receipt}
+            publish_new_bytes(Path(path.name), data, parent_fd=directory.fd,
+                              on_staged=lambda *_: directory.verify())
+            directory.verify()
+        return {"status": "exported", **receipt}
+
     def _list_records(self, arguments, project_record):
         results = arguments.get("view") == "results"
+        if "result_refs" in arguments:
+            if arguments.get("view") not in {"results", "export"} or any(key in arguments for key in (
+                "task_id", "task_ids", "job_ids", "record_ref", "result_window", "engine", "target",
+                "review_filter", "limit", "cursor",
+            )):
+                return self.blocked("result_refs_require_results_or_export_without_other_selectors")
+            rows = [project_record(record, historical=True) for record in _store.selected_result_events(arguments)]
+            if not results:
+                return self._export_selected_results(arguments, rows)
+            return {"status": "ok", "tasks": rows, "total": len(rows), "result_refs": arguments["result_refs"],
+                    "live_state_verified": False, "history_is_authorization": False}
         if "result_window" in arguments:
             if not results or any(key in arguments for key in (
                 "task_id", "task_ids", "job_ids", "record_ref", "engine", "target", "review_filter",
@@ -545,6 +579,7 @@ class _ProjectTaskActions:
                 return self.blocked("result_window_requires_results_page_without_other_selectors")
             page = _store.result_event_page(arguments)
             return {
+                "result_refs": [task_record_ref(record) for record in page["records"]],
                 "status": "ok", "tasks": [project_record(record, historical=True) for record in page.pop("records")],
                 "scope": "retained_collect_analyze_events", "live_state_verified": False,
                 "history_is_authorization": False, **page,

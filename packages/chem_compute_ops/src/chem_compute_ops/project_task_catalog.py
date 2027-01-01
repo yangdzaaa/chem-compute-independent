@@ -104,6 +104,14 @@ def project_task_tools(executor: Any, *, facade: Any=None) -> Any:
                         "additionalProperties": {"type": "string", "minLength": 1, "maxLength": 128},
                         "description": "Optional for annotate with note. Named scientific labels for this calculation only.",
                     },
+                    "result_refs": {
+                        "type": "array", "minItems": 1, "maxItems": 100, "uniqueItems": True,
+                        "items": {"type": "string", "maxLength": 256},
+                        "description": "Ordered pinned events from one or more result_window pages. "
+                                       "Use view=results to compare, or view=export with a new absolute .json path "
+                                       "inside this project to preview the summary. execute=true writes once. "
+                                       "Do not combine with other selectors.",
+                    },
                     "result_window": {
                         "type": "object", "additionalProperties": False, "required": ["start", "end"],
                         "properties": {key: {"type": "string", "maxLength": 40} for key in ("start", "end")},

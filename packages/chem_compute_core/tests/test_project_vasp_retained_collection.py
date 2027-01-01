@@ -786,6 +786,12 @@ def test_result_window_reopens_prior_day_across_sites_after_later_edits(retained
     assert molecule["engine"] == "gaussian" and molecule["task_record_ref"].startswith("chem-task://")
     assert molecule["review"]["observations"]["last_scf_energy_hartree"] == -12.34
     assert "gaussian_check_blocked" in molecule["scientific_warnings"]
+    chosen = [row["task_record_ref"] for row in (raw, saved, molecule)]
+    summary = invoke("tasks", dict(project_root=root, view="results", result_refs=chosen))
+    assert [row["task_record_ref"] for row in summary["tasks"]] == chosen
+    assert [row["target"] for row in summary["tasks"][:2]] == [first["target"], other["target"]]
+    assert summary["tasks"][0]["analysis_status"] == "unavailable"
+    assert summary["tasks"][2]["review"]["observations"]["last_scf_energy_hartree"] == -12.34
     assert invoke("tasks", dict(today, cursor=page["next_cursor"]))["status"] == "blocked"
     assert invoke("tasks", dict(query, result_window=dict(start=start[:-6], end=end)))["status"] == "blocked"
     assert invoke("tasks", dict(query, job_ids=["123"]))["status"] == "blocked"

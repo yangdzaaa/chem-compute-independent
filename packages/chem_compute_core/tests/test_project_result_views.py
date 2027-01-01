@@ -550,3 +550,72 @@ def test_project_handoff_by_scheduler_numbers(project, monkeypatch):
     assert lookup(dict(query, view="annotate", note="no"))["status"] == "blocked"
     assert lookup(scoped)["missing_job_ids"] == ["99"]
     assert len(pages) == 1 and sorted(pages[0]) == ["a", "c"]
+
+
+def test_export_selected_window_results_preserves_prior_versions(project):
+    import hashlib
+    import json
+
+    server, args = project
+    tools = server.build_tools("compute")
+    root = Path(args["project_root"])
+
+    def invoke(action, **kwargs):
+        reply = server.invoke_mcp_tool(
+            "compute", "chem_compute_project_" + action, tools,
+            dict(project_root=str(root), **kwargs), execution_mode="assist",
+        )
+        assert reply["call_status"] == "ok", reply.get("error")
+        return reply["payload"]
+
+    def analyze():
+        receipt = invoke("analyze", engine="vasp", backend="local", local_outputs={"same": "a"},
+                         task_family="relax", execute=True)
+        assert receipt["status"] == "ok"
+        return receipt["results"][0]["metrics"]["energy_ev"]
+
+    outcar = root / "a/OUTCAR"
+    first = analyze()
+    original = outcar.read_text()
+    outcar.write_text(original.replace("-12.34560000", "-11.34560000"))
+    second = analyze()
+    assert first != second
+    query = dict(view="results", result_window={"start": "2020-01-01T00:00Z", "end": "2100-01-01T00:00Z"}, limit=1)
+    newest = invoke("tasks", **query)
+    assert newest["has_more"]
+    older = invoke("tasks", **query, cursor=newest["next_cursor"])
+    # The user wants the earlier result first, not whatever now belongs to this task ID.
+    chosen = older["result_refs"] + newest["result_refs"]
+    outcar.write_text(original.replace("-12.34560000", "-10.34560000"))
+    latest = analyze()
+    assert latest not in {first, second}
+    current = invoke("tasks", task_id="same", view="results")["task"]
+    selected = invoke("tasks", view="results", result_refs=chosen)
+    assert [row["metrics"]["energy_ev"] for row in selected["tasks"]] == [first, second]
+    assert [row["task_record_ref"] for row in selected["tasks"]] == chosen
+    destination = root / "chosen.json"
+    request = dict(view="export", result_refs=chosen, export_path=str(destination))
+    preview = invoke("tasks", **request)
+    assert preview["status"] == "planned" and not destination.exists()
+    assert invoke("tasks", **request, execute=True, task_id="same")["status"] == "blocked"
+    linked = root / "linked"
+    linked.symlink_to(root.parent, target_is_directory=True)
+    for parent in (root.parent, linked):
+        unsafe = dict(request, export_path=str(parent / "outside.json"))
+        assert invoke("tasks", **unsafe, execute=True)["status"] == "blocked"
+    assert not (root.parent / "outside.json").exists()
+    for bad in (chosen[0].rsplit("/", 1)[0], chosen[0].rsplit("/", 1)[0] + "/" + "0" * 32,
+                chosen[0].replace(chosen[0].split("/")[2], "0" * 64)):
+        assert invoke("tasks", **dict(request, result_refs=[chosen[1], bad]), execute=True)["status"] == "blocked"
+    assert not destination.exists()
+    result = invoke("tasks", **request, execute=True)
+    assert result["status"] == "exported", result.get("blockers")
+    body = destination.read_bytes()
+    assert preview["sha256"] == result["sha256"] == hashlib.sha256(body).hexdigest()
+    rows = json.loads(body)["tasks"]
+    assert [row["recorded_at_ns"] for row in rows] == [p["tasks"][0]["recorded_at_ns"] for p in (older, newest)]
+    assert [row["metrics"]["energy_ev"] for row in rows] == [first, second]
+    assert all(row["historical"] and "next_call" not in row and not row["can_promote_to_success"] for row in rows)
+    assert invoke("tasks", **request, execute=True)["status"] == "blocked"
+    assert destination.read_bytes() == body
+    assert invoke("tasks", task_id="same", view="results")["task"] == current
