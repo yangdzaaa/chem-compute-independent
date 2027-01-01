@@ -70,9 +70,10 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             "spectroscopy_compare_experiment",
-            "理论红外与实测光谱叠图、构象峰重叠对照。 Compare peak positions; optional overlay=true "
-            "with 1-4 computed_ir_files and absorbance CSV returns a selected-mode document for "
-            "visualization_scientific_plot save/export (separate relative scales, not populations). Supply experimental_peaks or project_root + experimental_csv "
+            "红外测量表与理论计算峰按波数对照。实测光谱与构象峰重叠可用 overlay=true, "
+            "experimental_csv (吸光度) + 1-4 个 computed_ir_files 生成叠图文档,交 visualization_scientific_plot 导出。"
+            "Compare peak positions. Optional overlay returns selected modes only (separate relative scales, "
+            "not populations). Supply experimental_peaks or project_root + experimental_csv "
             "(UTF-8 wavenumber_cm1,absorbance or wavenumber_cm1,transmittance; strict interior extrema). "
             "Use computed_peaks or computed_ir_files (project-relative selected-mode JSON from "
             "ir_from_dipoles.py, raw replay or {replay,xy}; not arbitrary scaled XY curves). "

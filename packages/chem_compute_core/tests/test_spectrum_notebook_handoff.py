@@ -277,12 +277,23 @@ def test_experimental_ir_csv_retains_overlapping_candidates_and_raw_positions(tm
     }) as proc:
         initialize_mcp(proc)
 
+        def discover(question):
+            return call_mcp_tool(proc, "chem_compute_list_tools",
+                                 dict(query=question, detail="index"), next(ids))["tools"]
+
+        overlay = discover("有一份红外测量表和两支计算峰,叠画在一起看是否吻合")[0]
+        assert overlay["name"] == "spectroscopy_compare_experiment"
+        assert all(key in overlay["description"] for key in ("overlay=true", "experimental_csv", "computed_ir_files"))
+        assert discover("红外实验表和计算峰怎么对比?")[0]["name"] == overlay["name"]
+        assert discover("SMILES: CCO 怎么获得红外峰?")[0]["name"] == "chem_compute_research_orchestrate"
+        assert not discover("室温下怎么修红外遥控器?")
+
         def compare(**overrides):
             args = dict(project_root=str(root), experimental_csv=source.name, tolerance=2)
             if "computed_ir_files" not in overrides:
                 args["computed_peaks"] = [dict(frequency=121), dict(frequency=123)]
             response = call_mcp_tool(proc, "chem_compute_call_tool", dict(
-                server="spectroscopy", tool="spectroscopy_compare_experiment",
+                server=overlay["server"], tool=overlay["name"],
                 arguments={**args, **overrides}), next(ids))
             assert response["call_status"] == "ok"
             return response["result"]
