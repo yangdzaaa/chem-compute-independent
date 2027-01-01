@@ -104,3 +104,66 @@ def test_live_requeue_after_timeout_and_resize(project, tmp_path):
     assert final["accounting"][job]["sluid"] == "two-c"
     assert latest_task(args)["scheduler_identity"]["sluid"] == "two-c"
     assert task_review(latest_task(args))["labels"] == {"run": "two"}
+
+
+def test_job_lookup_after_restart_keeps_prior_files_historical(project, monkeypatch):
+    from _mcp_router_helpers import load_mcp_module
+
+    server, args, _ = project
+    job = "123"
+    path = args["remote_workdir"]
+    first = "2026-01-02T10:00:00"
+    current = "2026-01-02T11:00:00"
+    save_task_event(args, action="submit", result=dict(
+        status="submitted", job_id=job, scheduler_identity=dict(
+            owner="fixture", job_id=job, submit_time=first, cluster="site",
+            sluid="one", original_sluid="one", restarts="0",
+        ),
+    ))
+    save_task_event(args, action="status", result=dict(
+        status="completed", scheduler_terminal_confirmed=True, job_ids=[job],
+    ))
+    digest = {"OUTCAR": {"sha256": "a" * 64, "bytes": 181}}
+    save_task_event(args, action="collect", result=dict(
+        status="collected", job_id=job, output_origin="collected", output_identity=digest,
+    ))
+
+    def scheduler(**request):
+        assert request["tool_id"] == "squeue"
+        return dict(status="completed", stdout=(
+            f"WORKDIR={path}\nACCOUNT_USER=fixture\n{job}|{path}|{current}|{job}|N/A\n"
+            "ACCOUNT_FIELDS=JobID,State,ExitCode,User,WorkDir,Submit,Cluster,SLUID,OriginalSLUID,Restarts\n"
+            f"ACCOUNT|{job}|COMPLETED|0:0|fixture|{path}|{first}|site|one|one|0\n"
+            f"ACCOUNT|{job}|RUNNING|0:0|fixture|{path}|{current}|site|two|one|1\n"
+        ))
+
+    monkeypatch.setattr(load_mcp_module("mcp_router_catalog"), "run_remote_process", scheduler)
+    tools = server.build_tools("compute")
+
+    def invoke(action, **values):
+        reply = server.invoke_mcp_tool("compute", f"chem_compute_project_{action}", tools,
+                                       dict(project_root=args["project_root"], **values), execution_mode="assist")
+        assert reply["call_status"] == "ok", reply.get("error")
+        return reply["payload"]
+
+    def lookup():
+        row, = invoke("tasks", view="results", job_ids=[job],
+                      fields=["task_record_ref", "next_action", "next_call", "failure_codes"])["tasks"]
+        return row
+
+    prior = lookup()
+    assert prior["next_action"] == "analyze"
+    for issue in ("scheduler_restart_identity_mismatch", "remote_unreachable"):
+        save_task_event(args, action="status", result=dict(status="unknown", job_ids=[job], blockers=[issue]))
+        card = lookup()
+        assert card["next_action"] == "reconcile", card
+        assert "scheduler_restart_identity_mismatch" in card["failure_codes"]
+        assert card["next_call"]["tool"] == "chem_compute_project_reconcile"
+    result = invoke("reconcile", task_id=card["task_id"], execute=True)
+    assert result["verified_requeue_submit_times"] == {job: current}, result
+    assert lookup()["next_action"] == "monitor"
+    record, = invoke("tasks", view="full", job_ids=[job], fields=["scheduler_identity", "output_identity"])["tasks"]
+    assert record["scheduler_identity"]["sluid"] == "two" and not record["output_identity"]
+    old = invoke("tasks", view="full", record_ref=prior["task_record_ref"],
+                 fields=["scheduler_identity", "output_identity"])["task"]
+    assert old["scheduler_identity"]["sluid"] == "one" and old["output_identity"] == digest

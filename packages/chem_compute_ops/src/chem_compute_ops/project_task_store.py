@@ -1166,6 +1166,7 @@ def scheduler_identity_rejection(record: JsonDict) -> str | None:
     if attempt.get("status") not in {"unknown", "blocked", "error"}:
         return None
     rejections = (
+        "scheduler_restart_identity_mismatch",
         "scheduler_job_identity_mismatch", "scheduler_allocation_identity_mismatch", "scheduler_job_duplicate",
     )
     for code in rejections:

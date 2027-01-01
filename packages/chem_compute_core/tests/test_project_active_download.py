@@ -85,7 +85,13 @@ def test_active_snapshot_does_not_skip_final_collection_in_a_mixed_batch(project
     assert (root / "03_计算" / task / "OUTCAR").read_bytes() == b"early"
     assert len(downloads) == 3
     assert read()[0] == done
-    assert read()[1]["stage"] == "collected" and "collection" not in read()[1]["review"]
+    final = read()[1]
+    assert final["stage"] == "collected" and final["next_action"] == "analyze"
+    assert "partial_collection" not in final["review"]["findings"]
+    # The successful transfer receipt survives, not the early retry scope.
+    receipt = final["review"]["collection"]
+    assert "expected_names" not in receipt and not receipt["missing"] and not receipt["unverified"]
+    assert receipt["transfer_summary"]["files"] == 1
     old = invoke("tasks", view="full", record_ref=early[task], fields=["output_identity"])["task"]
     assert old["output_identity"]["OUTCAR"]["sha256"] == hashlib.sha256(b"early").hexdigest()
     assert latest_task(dict(args, task_id=task))["output_identity"]["OUTCAR"]["sha256"] == hashlib.sha256(data).hexdigest()

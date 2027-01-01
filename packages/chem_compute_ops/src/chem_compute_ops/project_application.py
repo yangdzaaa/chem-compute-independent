@@ -791,13 +791,6 @@ class ProjectApplication:
                 action_reasons["submit"] = "输入或资源配置已变化。请重新检查。"
             if full.get("submission_uncertain"):
                 action_reasons["submit"] = "原提交结果尚未确认。请先核对提交。"
-            # A failed identity probe retains the previous successful snapshot.
-            # It is history, not permission to act on another restart.
-            if "scheduler_restart_identity_mismatch" in (attempt.get("blockers") or []):
-                for action in ("cancel", "collect", "recover", "analyze"):
-                    if action in actions:
-                        actions.remove(action)
-                    action_reasons[action] = "调度器重启次数与登记不符。请先核对当前作业轮次。"
             identity_failure = (job_error or {}).get("failure_class")
             if raw_job and identity_failure in {
                 "scheduler_submission_identity_not_bound", "scheduler_job_identity_mismatch"
@@ -811,7 +804,7 @@ class ProjectApplication:
                     if action in actions:
                         actions.remove(action)
                     action_reasons[action] = reason
-            if scheduler_identity_rejection(full):
+            if rejection := scheduler_identity_rejection(full):
                 identity_verified = False
                 query_status = "unverified"
                 if "reconcile" not in actions:
@@ -819,7 +812,11 @@ class ProjectApplication:
                 for action in ("cancel", "collect", "recover", "analyze"):
                     if action in actions:
                         actions.remove(action)
-                    action_reasons[action] = "最新查询无法匹配本次作业。请先核对项目目录和提交记录。"
+                    action_reasons[action] = (
+                        "调度器重启次数与登记不符。请先核对当前作业轮次。"
+                        if rejection == "scheduler_restart_identity_mismatch"
+                        else "最新查询无法匹配本次作业。请先核对项目目录和提交记录。"
+                    )
             scheduler = {"cluster": context.get("target"), "job_id": first_job,
                 **scheduler_member_fields(jobs, observed),
                 "state": raw_job.get("JobState") or observed.get("status") or "Not provided",
