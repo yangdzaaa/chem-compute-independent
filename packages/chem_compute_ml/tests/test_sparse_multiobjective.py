@@ -596,3 +596,35 @@ def test_sparse_static_preview_skips_claimed_work_and_matches_pinned_slab(panel,
     assert not any("preview_call" in r for r in skipped)
     panel["completion"]["budget"]["total"] += 1
     assert call(panel)["status"] == "BLOCK"
+
+
+def test_reopen_sparse_inventory_when_router_cannot_report_a_model(panel, call, tmp_path):
+    from _mcp_router_helpers import load_chem_mcp_server
+    from packages.chem_compute_ml.tests.test_grouped_parity_mcp import _save
+
+    panel.update(
+        layers=[panel["layers"][2]], objectives={"saddle": "minimize"},
+        completion=dict(budget=dict(total=1, spent=0, reserved=0, cost_unit="single_points"),
+                        max_parents=1, layer_costs=dict(saddle=1)),
+    )
+    saved = load_chem_mcp_server().chem_compute_call_tool(dict(
+        server="ml-train", tool="ml_train_evaluate_predictions", execution_mode="assist",
+        arguments=dict(project_root=str(tmp_path), request=panel),
+    ))
+    assert saved["call_status"] == "ok" and saved["result_status"] == "blocked"
+    review = dict(operation=panel["operation"], review_only=True, previous_panel=_save(tmp_path / "saved.json", saved))
+    response = call(review)
+    assert not response["training_executed"] and not response["evaluation_executed"]
+    report = response["receipt"]
+    assert report["label_inventory"]["saddle"]["status"] == "not_evaluable"
+    assert report["expansion"]["decision"] == "hold"
+    assert report["retained_plan"]["planned_cost"] == 1
+    assert call(dict(review, previous_panel=_save(tmp_path / "failed.json", dict(saved, call_status="error"))))["status"] == "BLOCK"
+
+
+def test_sparse_reexport_of_same_pinned_measurement_is_not_an_independent_row(panel):
+    rows = panel["layers"][0]["observations"]
+    rows[0]["observation_sha256"] = rows[-1]["observation_sha256"] = "e" * 64
+    rows[-1]["label_evidence"]["artifact_sha256"] = "f" * 64
+    with pytest.raises(ValueError, match="sparse_reused_observation_pin"):
+        fit_sparse_multiobjective(panel)

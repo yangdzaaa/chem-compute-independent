@@ -65,7 +65,11 @@ from chem_compute_ml.prediction_evaluation import (
 )
 from chem_compute_ml.ranking_archive import MlRankingSnapshot, build_ml_ranking_snapshot
 from chem_compute_ml.regression_acquisition import AcquisitionFeedback
-from chem_compute_ml.sparse_multiobjective import SparseMultiobjective, fit_sparse_multiobjective
+from chem_compute_ml.sparse_multiobjective import (
+    SparseMultiobjective,
+    fit_sparse_multiobjective,
+    review_sparse_panel,
+)
 from chem_compute_ml.training_preview import (
     MlTrainingEvaluationPreviewRequest,
     compile_ml_training_evaluation_preview,
@@ -521,6 +525,9 @@ def tools() -> list[ToolSpec]:
                 " multiobjective_matrix_v1 binds several measured targets to the same matrix and held-out identities. "
                 " 催化剂新元素外推须按金属留出。用 needs_labels 区分 C/H/O/N 描述符和中间体缺项。"
                 "completion.selected 只列训练组可负担的整套补算。勿挪用留出集或把缺值填零。"
+                " To review a saved sparse panel after returns, including an unevaluable model, send only "
+                "operation=sparse_multiobjective_v1, previous_panel={receipt_path,expected_file_sha256}, "
+                "review_only=true. Check label_inventory, expansion and retained_plan; no refit or new budget."
                 " sparse_multiobjective_v1 fits observed target/fidelity layers on shared subject groups. "
                 "For structure-aware groups supply feature_matrix with dataset or its pinned electronic result. "
                 "Do not supply placeholder group, method or observation IDs. "
@@ -752,6 +759,12 @@ def _evaluation_schema() -> JsonDict:
             fields["feature_matrix"] = {"oneOf": [fields["feature_matrix"], SavedElectronic.model_json_schema()]}
         if model is SparseMultiobjective:
             body["properties"]["previous_panel"] = SavedRegression.model_json_schema()
+            variants.append(dict(
+                type="object", title="SparsePanelReview", additionalProperties=False,
+                properties=dict(operation={"const": "sparse_multiobjective_v1"}, review_only={"const": True},
+                                previous_panel=SavedRegression.model_json_schema()),
+                required=["operation", "previous_panel", "review_only"],
+            ))
             preview = _dataset_schema("completion_preview", SparsePreview)
             regression["$defs"].update(preview["$defs"])
             body["properties"]["completion_preview"] = preview["properties"]["completion_preview"]
@@ -1138,6 +1151,10 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                     )
                 if operation == "sparse_multiobjective_v1":
                     parent = previous_sparse_panel(project, raw["previous_panel"]) if "previous_panel" in raw else None
+                    if "review_only" in raw:
+                        if raw["review_only"] is not True or not parent or set(raw) != {"operation", "previous_panel", "review_only"}:
+                            raise ValueError("sparse_review_requires_only_previous_panel")
+                        return _preview_result(operation, mode, receipt=review_sparse_panel(parent), independent_validation=False)
                     if "completion_preview" in raw:
                         return _preview_result(operation, mode, receipt=sparse_preview(project, raw, parent))
                     sparse_receipt = fit_sparse_multiobjective(

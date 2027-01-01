@@ -119,7 +119,22 @@ class GroupedParity(SavedRegression):
 
 def previous_sparse_panel(project: Path, locator: JsonDict) -> JsonDict:
     source = SavedRegression.model_validate(locator)
-    return _receipt(_read_project_json(project, source), operation="sparse_multiobjective_v1")
+    data = _read_project_json(project, source)
+    # The router marks a successful sparse inventory blocked if no layer
+    # can be evaluated. Reopen it for review/completion only, never inference.
+    if data.get("result_status") == "blocked":
+        body = data.get("result")
+        receipt = body.get("receipt") if isinstance(body, dict) else None
+        layers = receipt.get("layers") if isinstance(receipt, dict) else None
+        if not (
+            data.get("call_status") == "ok" and isinstance(layers, dict) and layers
+            and body.get("metric_origin") == "not_evaluable" and receipt.get("fitted_layers") == []
+            and body.get("training_executed") is False and body.get("evaluation_executed") is False
+            and all(isinstance(row, dict) and row.get("status") == "not_evaluable" for row in layers.values())
+        ):
+            raise ValueError("invalid_saved_regression_envelope")
+        data = body
+    return _receipt(data, operation="sparse_multiobjective_v1")
 
 
 def read_feedback(project: Path, source: SavedRegression) -> JsonDict:

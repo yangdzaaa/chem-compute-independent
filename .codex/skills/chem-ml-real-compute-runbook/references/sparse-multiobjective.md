@@ -6,6 +6,8 @@
 
 用 `ml-train/ml_train_evaluate_predictions` 的 `sparse_multiobjective_v1` 处理同一批主体的不同观测子集。一层对应一个目标和一个保真层。层的 `key`、`objectives` 的键和 `paired_baseline` 必须逐字匹配，不接受首尾空白。若出现近似重复的键，先核实原始层名和优化方向，不要自动去空格合并。先核对主体、描述符来源和标签来源。每层必须保持单位、参考态和计算口径一致。低成本结果要单独成层，不能补进高成本标签。没有观测时传空数组，实测零值照常传入。
 
+只想判断第一批回算后是否能缩小筛选范围，不必手抄训练参数。给 `ml_train_evaluate_predictions` 的 request 仅传 `operation="sparse_multiobjective_v1"`、`review_only=true` 和 `previous_panel={receipt_path,expected_file_sha256}`。原调用成功但所有层都无法评估时，也可保留完整路由结果重开清单。核对 label_inventory 的训练行数与独立组数、joint_test 和 expansion。若 hold，只按 retained_plan 中既有预算和选中的缺项做人工复核，不按模型淘汰候选；budget_exhausted 就不再补算。同一金属上的两个方向不是两个独立金属；重命名或重新导出也不能把同一 observation_sha256 当新证据。此复核不重读原 XML，不再训练，也不产生新授权。
+
 下例是可运行的合成数据，哈希为夹具标识。替换项目路径。实用时按来源填写哈希、任务号、主体分组和标签证据。仅检查声明与关联，不读取原始电子结构输出。若使用已有 DOS 导出，传完整 `feature_matrix` 并移除 `features` 和每行的 `values`，保持样本、任务、来源哈希与矩阵一致。
 
 ```json mcp=ml_train_evaluate_predictions case=sparse-layers

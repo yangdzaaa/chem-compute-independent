@@ -197,6 +197,14 @@ def _descriptors(
     return features, vectors, spec, subjects
 
 
+def _check_observation_pins(rows: list[SparseObservation]) -> None:
+    # An individual observation pin survives re-export under a different CSV
+    # hash. It cannot become another sample by renaming the surface or group.
+    pins = [r.observation_sha256 for r in rows if r.observation_sha256]
+    if len(set(pins)) != len(pins):
+        raise ValueError("sparse_reused_observation_pin")
+
+
 def _observations(
     panel: SparseMultiobjective, groups: dict[str, str],
 ) -> dict[str, dict[str, SparseObservation]]:
@@ -229,6 +237,7 @@ def _observations(
                 or low.target.unit != layer.target.unit or low.reference != layer.reference
             ):
                 raise ValueError("incompatible_paired_baseline:" + key)
+        _check_observation_pins(layer.observations)
         rows = {r.sample_id: r for r in layer.observations}
         if len(rows) != len(layer.observations) or not rows.keys() <= groups.keys():
             raise ValueError("sparse_duplicate_or_unknown_sample:" + key)
@@ -815,14 +824,15 @@ def fit_sparse_multiobjective(raw: JsonDict, *, previous: JsonDict | None = None
     return dict(result, receipt_sha256=digest(result))
 
 
-def saved_layer(panel: JsonDict, key: str) -> tuple[JsonDict, list[SparseObservation]]:
-    """Validate the shared partition and measured layer for either plotting or inference."""
+def saved_layer(panel: JsonDict, key: str, *, review_only: bool = False) -> tuple[JsonDict, list[SparseObservation]]:
+    """Plotting and inference require evaluation; a label inventory does not."""
     if panel.get("method") != "sparse_multiobjective_v1" or (
         digest({k: v for k, v in panel.items() if k != "receipt_sha256"}) != panel.get("receipt_sha256")
     ):
         raise ValueError("saved_sparse_panel_digest_mismatch")
     layer = panel["layers"].get(key)
-    if not layer or layer["key"] != key or layer["status"] != "evaluated":
+    allowed = ("evaluated", "not_evaluable") if review_only else ("evaluated",)
+    if not layer or layer["key"] != key or layer["status"] not in allowed:
         raise ValueError("saved_sparse_layer_not_evaluable:" + key)
     groups, folds = panel["groups"], panel["folds"]
     train, held, calibration = set(folds), set(panel["test_subjects"]), set(panel["calibration_subjects"])
@@ -836,6 +846,7 @@ def saved_layer(panel: JsonDict, key: str) -> tuple[JsonDict, list[SparseObserva
             if owners.setdefault(groups[sid], slot) != slot:
                 raise ValueError("saved_sparse_group_leakage:" + sid)
     obs = [SparseObservation.model_validate(r) for r in layer["observations"]]
+    _check_observation_pins(obs)
     labels = {r.sample_id: r.label for r in obs}
     target = layer["target"]
     if (
@@ -847,6 +858,35 @@ def saved_layer(panel: JsonDict, key: str) -> tuple[JsonDict, list[SparseObserva
     ):
         raise ValueError("saved_sparse_invalid_observations")
     return layer, obs
+
+
+def review_sparse_panel(panel: JsonDict) -> JsonDict:
+    """Review the retained split and budget, never generate a new fit or acquisition."""
+    inventory = {}
+    for key in panel["layers"]:
+        layer, obs = saved_layer(panel, key, review_only=True)
+        groups = panel["groups"]
+        labels = {r.sample_id for r in obs}
+        training = labels.intersection(panel["folds"])
+        test = labels.intersection(panel["test_subjects"])
+        inventory[key] = dict(
+            training_labels=len(training), training_groups=len({groups[s] for s in training}),
+            held_out_labels=len(test), held_out_groups=len({groups[s] for s in test}),
+            status=layer["status"], reasons=layer["reasons"],
+        )
+    if not inventory:
+        raise ValueError("empty_sparse_panel")
+    plan = panel.get("completion")
+    return dict(
+        source_receipt_sha256=panel["receipt_sha256"], label_inventory=inventory,
+        expansion=panel["expansion"], joint_test=panel["joint_test"], needs_labels=panel["needs_labels"],
+        retained_plan=({k: plan[k] for k in (
+            "status", "remaining_before_plan", "planned_cost", "remaining_after_plan", "cost_unit", "selected",
+        )} if plan else None),
+        scope="Review only. Labels can be retained even without an evaluable model. Hold means no model-based "
+              "narrowing; any retained selection is for missing measurements only. Not a new budget, validation "
+              "or authorization. Declared groups and observation pins checked; original files not reread.",
+    )
 
 
 def saved_layer_model(panel: JsonDict, key: str, expected: str) -> tuple[JsonDict, JsonDict]:
