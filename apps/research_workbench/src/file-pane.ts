@@ -63,6 +63,7 @@ export class FilePane {
   private contentResizeFrame: number | null = null;
   private contentWidth = 0;
   private expandedSizes = [0.3, 0.7];
+  private firstVisibleLayout = true;
   private dragStartSizes: number[] | null = null;
   private breadcrumbTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly watchedTabBars = new WeakSet<object>();
@@ -212,7 +213,7 @@ export class FilePane {
     this.panel.addWidget(this.right);
     SplitPanel.setStretch(this.browser, 0);
     SplitPanel.setStretch(this.right, 1);
-    this.panel.setRelativeSizes([0.3, 0.7]);
+    this.panel.setRelativeSizes(this.expandedSizes);
     this.dock.spacing = 5;
     this.dock.layoutModified.connect(() => this.syncActiveTab());
     this.panel.node.addEventListener("pointerdown", event => {
@@ -568,6 +569,17 @@ export class FilePane {
   }
 
   resize(): void {
+    // Task deep links attach the split while its host is hidden. Lumino can
+    // consume the initial ratios at width zero and leave just the border.
+    // showMode can run just before the task tab hides the host again.
+    // Wait for a real directory width, not just a visible parent.
+    if (this.firstVisibleLayout && this.host.clientWidth > 0) {
+      if (this.browserCollapsed || this.dragStartSizes || this.browser.node.clientWidth > 0) {
+        this.firstVisibleLayout = false;
+      } else {
+        this.panel.setRelativeSizes(this.expandedSizes);
+      }
+    }
     const header = this.contentHeader?.node;
     if (header && this.right.node.getBoundingClientRect().width > 0) {
       // Lumino LayoutItem defaults to contain:strict. Size containment would

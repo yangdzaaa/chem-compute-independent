@@ -864,6 +864,13 @@ async function run() {
     await page.locator('.wb-workspace:not([hidden]) .wb-task-list button[data-task-id="ui-fixture"][aria-pressed="true"]').waitFor();
     assert.equal(new URL(page.url()).searchParams.get("project"), secondProjectId);
     assert.equal(taskReads(secondProjectId), readsBeforeCard + 1, "a hub task link reads one fresh project index");
+    // Returning from advanced analysis starts on a task with a hidden file pane.
+    await page.reload();
+    await page.locator('.wb-workspace:not([hidden]) .wb-task-list button[data-task-id="ui-fixture"][aria-pressed="true"]').waitFor();
+    await page.getByRole("button", { name: "项目文件", exact: true }).click();
+    await fileRows("uploaded.txt").dblclick();
+    assert.equal(await page.locator(".cm-content:visible").innerText(), sealedText);
+    assert.ok((await browserPane.boundingBox()).width > 120, "the initially hidden directory is actually usable");
     const forbidden = networks.filter(url => /\/api\/(sessions|kernels|kernelspecs|terminals)|\/api\/translations|cdn\./.test(url));
     assert.deepEqual(forbidden, []);
     assert.equal(errors.length, 0, errors.slice(0, 3).join("\n\n"));
