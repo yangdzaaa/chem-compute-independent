@@ -143,6 +143,14 @@ def tools() -> list[ToolSpec]:
     }, required=["binding_index", "expected_atom_names", "sites"])
     refs={k:{"type":"string"} for k in ("topology_ref","force_field_ref","method_profile_ref","sampling_ref")}
     samples={**edges,"minItems":1}
+    dhdl_selection = {
+        "expected_last_time_ps": {
+            "type": "number",
+            "description": "Check the final native XVG time before cropping. Printing precision cannot excuse a difference of half the final recording interval or more.",
+        },
+        "time_range_ps": {**samples, "minItems": 2, "maxItems": 2, "description":"Closed absolute ps interval. TI integrates to the boundaries; BAR and MBAR use measured samples only."},
+        "max_sample_gap_ps": {"type": "number", "exclusiveMinimum": 0},
+    }
     openmm_receipt = object_schema({
         "total_mass_da":{"type":"number","exclusiveMinimum":0,"description":"Manifest-bound sum of simulated masses for density. Never infer from element names."},
         "seeds":{"type":"array","minItems":1,"maxItems":8,"uniqueItems":True,"items":{"type":"integer","minimum":1}},
@@ -835,12 +843,7 @@ def tools() -> list[ToolSpec]:
                         "expected_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
                         "production":production_receipt | {"description":"From collect.dhdl_inputs only. Retain the corresponding production_binding_sha256 and XVG digest. Native window, no continuations."},
                         "production_binding_sha256":digest,
-                        "expected_last_time_ps": {
-                            "type": "number",
-                            "description": "Check against the last native XVG time. Printing precision cannot excuse a difference of half the final recording interval or more.",
-                        },
-                        "time_range_ps": {**samples, "minItems": 2, "maxItems": 2},
-                        "max_sample_gap_ps": {"type": "number", "exclusiveMinimum": 0},
+                        **dhdl_selection,
                     }, required=["path"]) | {"oneOf": [
                         {"required": ["lambda"]},
                         {"required": ["state_index"]},
@@ -852,6 +855,7 @@ def tools() -> list[ToolSpec]:
                     "items":object_schema({
                         "workdir":{"type":"string","minLength":1},
                         "seed":{"type":"integer","minimum":1},
+                        **dhdl_selection,
                         "dhdl_inputs":object_schema({
                             "gromacs_lambda_states":lambda_grid,
                             "excluded_seeds":{"type":"array","minItems":1,"maxItems":64,
@@ -869,7 +873,7 @@ def tools() -> list[ToolSpec]:
                                 }, required=["path","state_index","expected_sha256","production_binding_sha256","production"])},
                         },required=["gromacs_lambda_states","gromacs_dhdl_windows"]),
                     },required=["workdir","dhdl_inputs"]),
-                    "description":"Copy workdir and dhdl_inputs per collected state under project_root. Choose seed when multiple are available or excluded_seeds is present. All schedules must match in native order. Use explicit windows instead for repeated independent MBAR states or cuts.",
+                    "description":"Copy workdir and dhdl_inputs per collected state under project_root. Choose seed when multiple are available or excluded_seeds is present. All schedules must match in native order. For each collection set time_range_ps beside workdir, not inside its receipt. Use explicit windows for repeated independent MBAR states.",
                 },
                 "gromacs_unsampled_target_indices": {
                     "type": "array", "uniqueItems": True, "maxItems": 126,

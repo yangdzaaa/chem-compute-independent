@@ -166,6 +166,23 @@ def test_collect_native_windows_and_read_schedule(tmp_path, monkeypatch):
         }
     assert energies[0, 2] == pytest.approx(2)
     assert energies[2, 0] == pytest.approx(-2)
+    cut = [
+        entry
+        | dict(time_range_ps=[0.055, 0.135], max_sample_gap_ps=0.02, expected_last_time_ps=0.2)
+        for entry in collections
+    ]
+    cropped = batch(cut, "mbar", include_sample_indices=True)
+    assert cropped["status"] == "ok", str(cropped)[:400]
+    assert cropped["result"]["free_energy_differences_kj_mol"][0][-1] == pytest.approx(2)
+    for item in cropped["result"]["gromacs_dhdl"]["windows"]:
+        assert item["selected_xvg_rows"] == [3, 4, 5, 6]
+        assert item["recorded_time_range_ps"] == [0, 0.2]
+        assert item["observed_time_range_ps"] == [0.06, 0.12]
+        assert item["time_range_ps"] == [0.055, 0.135]
+    for field, value in (("expected_last_time_ps", 0.135), ("max_sample_gap_ps", 0.01)):
+        invalid = batch([cut[0] | {field: value}, *cut[1:]])
+        assert invalid["status"] == "blocked"
+        assert field in invalid["result"]["diagnostic"]
     changed = copy.deepcopy(collections)
     changed[0]["dhdl_inputs"]["gromacs_lambda_states"].reverse()
     assert batch(changed)["status"] == "blocked"
@@ -233,8 +250,18 @@ def test_partial_dhdl_collections_require_explicit_survivor(tmp_path, monkeypatc
         for name in args["expected_input_identity"]:
             (work / name).write_text("input\n")
         stub = STUB.replace("-o) file=", '-dhdl) cp native.xvg "$2" ;;\n            -o) file=')
+        # Linear slope: dH/dlambda = 1 + lambda + 100(t-0.1), with t in ps.
+        # Full-window time average is unchanged; a cut tests TI boundary integration.
+        xvg = work / "native.xvg"
+        _write(xvg, i, states, np.zeros((2, 11)), times=np.arange(11) / 50)
+        lines = xvg.read_text().splitlines()
+        for n, line in enumerate(lines):
+            if not line.startswith("@"):
+                fields = line.split()
+                fields[2] = str(1 + i + 100 * (float(fields[0]) - 0.1))
+                lines[n] = " ".join(fields)
+        xvg.write_text("\n".join(lines) + "\n")
         for replica in plan["pipeline"]["replicas"]:
-            _write(work / "native.xvg", i, states, np.zeros((2, 11)), times=np.arange(11) / 50)
             subprocess.run(["bash", "-ec", stub + replica["bash"]], cwd=work, check=True)
         (work / "fixed.replicas.tsv").write_text("seed\texit_code\n7\t0\n9\t69\n")
         failed = gromacs_runtime.md_engine_gromacs_run(args)
@@ -283,3 +310,16 @@ def test_partial_dhdl_collections_require_explicit_survivor(tmp_path, monkeypatc
     assert result["result"]["dhdl_exclusions"] == excluded
     saved = json.loads((tmp_path / "surviving" / "analysis.json").read_text())
     assert saved["result"]["dhdl_exclusions"] == excluded
+    assert all(w["sample_count"] == 11 for w in saved["result"]["gromacs_dhdl"]["windows"])
+    for entry in entries:
+        entry["time_range_ps"] = [0.055, 0.135]
+    cut = estimate(execute=True, dhdl_report=dict(destination="cut"))
+    # Time midpoint 0.095 ps; substituting the measured midpoint 0.09 would give 0.5.
+    assert cut["result"]["delta_kj_mol"] == pytest.approx(1)
+    with (tmp_path / "cut/windows.csv").open() as handle:
+        sources = list(csv.DictReader(handle))
+    for r in sources:
+        assert int(r["sample_count"]) == 4
+        assert (float(r["start_ps"]), float(r["stop_ps"])) == (0.055, 0.135)
+        assert (float(r["first_observation_ps"]), float(r["last_observation_ps"])) == (0.06, 0.12)
+        assert (float(r["recorded_first_ps"]), float(r["recorded_last_ps"])) == (0, 0.2)

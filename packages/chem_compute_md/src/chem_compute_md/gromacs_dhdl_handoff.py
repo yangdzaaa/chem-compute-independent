@@ -151,5 +151,10 @@ def combine_collections(entries: list[JsonDict]) -> JsonDict:
         seen.add(row["state_index"])
         if Path(row["path"]).name != row["path"] or "/" in row["path"] or "\\" in row["path"]:
             raise ValueError("use the original collected DHDL filename and separate workdir")
-        windows.append(dict(row, path=str(Path(entry["workdir"]) / row["path"])))
+        selection = {
+            key: entry[key]
+            for key in ("time_range_ps", "max_sample_gap_ps", "expected_last_time_ps")
+            if key in entry
+        }
+        windows.append(dict(row, path=str(Path(entry["workdir"]) / row["path"]), **selection))
     return dict(gromacs_lambda_states=states, gromacs_dhdl_windows=windows, dhdl_exclusions=skipped)

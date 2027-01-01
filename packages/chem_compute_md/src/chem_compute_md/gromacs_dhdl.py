@@ -342,6 +342,10 @@ def read_dhdl_window(
                 and error < (times[-1] - times[-2]) / 2
             ):
                 raise ValueError("XVG last time differs from expected_last_time_ps")
+        source["recorded_time_range_ps"] = times[[0, -1]].tolist()
+        for key in ("expected_last_time_ps", "max_sample_gap_ps"):
+            if key in window:
+                source[key] = window[key]
         timespan = window.get("time_range_ps", times[[0, -1]])
         start, stop = timespan
         if not times[0] <= start < stop <= times[-1]:
@@ -405,6 +409,7 @@ def read_dhdl_window(
                 state_index=state,
                 time_range_ps=[float(start), float(stop)],
                 sample_count=len(origin_rows),
+                observed_time_range_ps=times[origin_rows[[0, -1]]].tolist(),
                 first_xvg_row=int(left + origin_rows[0]),
                 last_xvg_row=int(left + origin_rows[-1]),
                 lambda_vector=list(states[state]),
