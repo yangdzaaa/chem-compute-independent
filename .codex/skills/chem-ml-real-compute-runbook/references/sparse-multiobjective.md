@@ -99,6 +99,30 @@
 
 ## 同基准能差，不做活性排序
 
+**手里已有两列配对计算表时**，可以直接用项目内 UTF-8 CSV，替代逐条 subjects 和 layers。示例 request：
+
+```json
+{
+  "operation": "sparse_multiobjective_v1",
+  "seed": 13,
+  "features": [{"name":"O","source":"declared adsorption energy","unit":"eV/cell"}],
+  "energy_contrast": {"left":"NOH","right":"NHO","degeneracy_ev":0.03},
+  "contrast_csv": {
+    "csv_path":"<项目内绝对路径.csv>","expected_file_sha256":"<文件字节摘要>",
+    "kind":"electronic_structure","method":"<实际方法>","settings_hash":"<设置标识>",
+    "fidelity":"<层级>","reference":"<两支共用的参照定义>","energy_kind":"reaction_energy"
+  }
+}
+```
+
+一行是同一表面和位点。示例必备列（按列名，不靠列序）：
+`sample_id,material_id,element,parent_id,rotation_group,task_id,source_sha256,split,facet,site,conditions,stoichiometric_basis,O,O_unit,NOH,NOH_unit,NHO,NHO_unit`。
+其他特征同样在 features 声明，并附对应 _unit。各行都填单位，两个目标必须是 eV，空目标表示缺测，不能填 NA 或假零。
+同一金属不同面共用 material_id 和 split（train、calibration 或 test），每个主体保留自己的任务和来源哈希。
+按统一参照预先换算两支，不要将不同孤立物为参照的吸附能直接放入。只有两列数值、没有身份或共用参照时先补证据。
+检查 table_audit 的文件摘要和 record_sample_ids，以及 energy_contrast.excluded。证据只定位到 CSV、样本与列，
+不查原始计算。保存回执后仍可按下述步骤复核四态。
+
 已有同一主体、同一参考和同一计量口径的两条反应或过渡态标签时，仍用上面的
 `sparse_multiobjective_v1`。不要把原始总能、吸附能或不同物种的裸能量直接当作反应自由能。
 先在上游核对反应物、配平、计量单位、电荷和储库修正，固定比较阈值；不能建立共同基准时只报告不可比。

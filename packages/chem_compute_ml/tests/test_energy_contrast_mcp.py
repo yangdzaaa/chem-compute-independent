@@ -1,5 +1,6 @@
 """Paired branch energies are diagnostics, not an electrochemical activity ranking."""
 
+import csv
 import hashlib
 import json
 from copy import deepcopy
@@ -339,3 +340,42 @@ def test_sparse_skill_reopens_only_named_evaluated_layer(workflow: tuple[Path, I
         del changed["receipt_sha256"]
         changed["receipt_sha256"] = digest(changed)
         assert reason in ml(dict(request, artifact=dict(_save(path, changed), layer="high")))["message"]
+
+
+def test_paired_csv_keeps_ids_missing_and_common_holdout(
+    workflow: tuple[Path, Invoke, Invoke, Invoke],
+) -> None:
+    project, ml, _, _ = workflow
+    path = project / "paired.csv"
+    rows = [
+        dict(sample_id=f"s{i}", parent_id=f"p{i}", rotation_group=f"r{i}", material_id=metal,
+             element=metal, task_id=f"t{i}", source_sha256=digest(i), split="train" if i < 6 else "test",
+             facet="100" if i % 2 else "111", site="atop", conditions="fixed", stoichiometric_basis="one",
+             x=i, x_unit="1", NHO="" if i == 1 else i / 2, NHO_unit="eV", NOH=i + 1, NOH_unit="eV")
+        for i, metal in enumerate(("Fe", "Fe", "Ni", "Ni", "Cu", "Cu", "Pt", "Pt", "Ag", "Ag"))
+    ]
+
+    def invoke() -> JsonDict:
+        with path.open("w", newline="") as f:
+            writer = csv.DictWriter(f, list(rows[0]))
+            writer.writeheader()
+            writer.writerows(rows)
+        return ml(dict(
+            operation="sparse_multiobjective_v1", seed=1, trees=4,
+            energy_contrast=dict(left="NOH", right="NHO", degeneracy_ev=.01),
+            features=[dict(name="x", unit="1", source="fixture")],
+            contrast_csv=dict(csv_path=str(path), expected_file_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+                              method="fixture", reference="shared", settings_hash="same", fidelity="fixture",
+                              kind="electronic_structure", energy_kind="reaction_energy"),
+        ))
+
+    receipt = invoke()["receipt"]
+    paired = receipt["energy_contrast"]
+    assert paired["rows"]["s0"]["label"] == 1 and paired["excluded"] == {"s1": ["missing:NHO"]}
+    assert receipt["folds"]["s0"] == receipt["folds"]["s1"]
+    assert receipt["joint_test"]["independent_groups"] == 2
+    assert receipt["table_audit"]["source_verified"] is False
+    rows.reverse()
+    assert invoke()["receipt"]["energy_contrast"] == paired
+    rows[0]["NHO_unit"] = "meV"
+    assert "grouped_csv_unit_mismatch" in invoke()["message"]

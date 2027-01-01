@@ -42,6 +42,17 @@ class CsvReference(BaseModel):
     expected_file_sha256: str = Field(pattern="^[0-9a-f]{64}$")
 
 
+class ContrastCsv(CsvReference):
+    """One column per branch; the common reference and method are declarations."""
+
+    kind: Literal["dft", "electronic_structure", "mlp", "mkm"]
+    method: ExactIdentifier
+    settings_hash: ExactIdentifier
+    fidelity: ExactIdentifier
+    reference: ExactIdentifier
+    energy_kind: Literal["reaction_energy", "reaction_free_energy", "activation_energy", "activation_free_energy"]
+
+
 class DescriptorCsv(CsvReference):
     """Map distinct model feature names to their literal CSV column names in one declared source."""
 
@@ -150,7 +161,12 @@ def _parse(
         raise ValueError("grouped_csv_digest_mismatch")
     mixed = isinstance(table, GroupedCsv) and table.include_candidates
     pool = not targets
+    paired = isinstance(table, ContrastCsv)
     metadata = set(_Origin.model_fields) if pool else _METADATA
+    if paired:
+        metadata = set(_Origin.model_fields) | {
+            "split", "element", "site", "facet", "conditions", "stoichiometric_basis",
+        }
     if mixed:
         metadata = metadata | {"poscar_path"}
     if isinstance(table, DescriptorCsv):
@@ -165,7 +181,7 @@ def _parse(
     reserved = _METADATA | QUALIFICATION_FIELDS | set(units) | set(declared) | set(recipes)
     if mixed:
         reserved.add("poscar_path")
-    if isinstance(table, CandidateCsv):
+    if paired or isinstance(table, CandidateCsv):
         reserved |= metadata
     if len(set(map(str.casefold, names))) != len(names) or set(map(str.casefold, names)) & {
         key.casefold() for key in reserved
@@ -187,6 +203,8 @@ def _parse(
             required = {"sample_id"}
         if mixed:
             required = required | {"split", *units}
+        if paired:
+            required = metadata | set(units)
         # Inspection-only exports deliberately omit recipe hashes. Report
         # the source restriction before suggesting the user supply columns.
         column_error = None
@@ -227,11 +245,16 @@ def _parse(
             if candidate and record[targets[0].name] != "":
                 raise ValueError(f"grouped_csv_labelled_candidate:line_{stream.line_num}")
             fields: JsonDict = {key: record[key] for key in keys & metadata if not pool or record[key] != ""}
+            if paired:
+                fields["labels"] = {
+                    c.name: _number(record[c.name], c.name, stream.line_num)
+                    for c in targets if record[c.name] != ""
+                }
             if mixed and (candidate or fields.get("split") == ""):
                 fields.pop("split")
             if candidate:
                 fields = {k: v for k, v in fields.items() if v != ""}
-            elif not pool:
+            elif not pool and not paired:
                 # A labelled row may retain its path after feedback. The model
                 # consumes the structural identity, never the path as a feature.
                 if mixed:

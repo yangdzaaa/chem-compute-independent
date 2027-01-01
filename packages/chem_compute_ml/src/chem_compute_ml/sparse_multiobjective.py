@@ -14,6 +14,7 @@ from pydantic import Field
 
 from chem_compute_ml.acquisition_continuation import AcquisitionBalance
 from chem_compute_ml.candidate_eligibility import ExactIdentifier, GroupKey
+from chem_compute_ml.grouped_csv import ContrastCsv, _parse
 from chem_compute_ml.grouped_regression import (
     Column,
     LabelEvidence,
@@ -73,6 +74,43 @@ class EnergyContrast(_Record):
     right: ExactIdentifier
     degeneracy_ev: float = Field(ge=0)
     include_ridge_equations: bool = False
+
+
+class ContrastTable(_Record):
+    operation: Literal["sparse_multiobjective_v1"]
+    contrast_csv: ContrastCsv
+    energy_contrast: EnergyContrast
+    features: list[Column] = Field(min_length=1, max_length=128)
+    seed: int = Field(ge=0, le=4294967295)
+    trees: int = Field(default=16, ge=2, le=64)
+
+
+def expand_contrast_csv(request: ContrastTable, content: bytes) -> tuple[JsonDict, JsonDict]:
+    """A wide CSV is declared evidence, not verification of the underlying calculations."""
+    table, pair = request.contrast_csv, request.energy_contrast
+    columns = [Column(name=k, unit="eV", source=table.method) for k in (pair.left, pair.right)]
+    rows, audit = _parse(request.features, table, content, columns)
+    layers = {
+        c.name: dict(key=c.name, target=c.model_dump(), observations=[],
+                     **table.model_dump(include={"settings_hash", "reference", "fidelity", "energy_kind"}))
+        for c in columns
+    }
+    materials: dict[str, str] = {}
+    for row in rows:
+        sid = row["sample_id"]
+        element = row["element"]
+        if missing_group_label(element) or materials.setdefault(element.casefold(), row["material_id"]) != row["material_id"]:
+            raise ValueError("contrast_csv_requires_one_material_id_per_element:" + sid)
+        context = {k: row.pop(k) for k in ReactionContext.model_fields}
+        row["reaction_context"] = context
+        for key, value in row.pop("labels").items():
+            layers[key]["observations"].append(dict(
+                sample_id=sid, label=value, reaction_context=context,
+                label_evidence=dict(kind=table.kind, method=table.method, unit="eV",
+                                    artifact_sha256=table.expected_file_sha256, observation_id=digest([sid, key])),
+            ))
+    audit.update(column_keys=[pair.left, pair.right], record_sample_ids=[r["sample_id"] for r in rows])
+    return dict(request.model_dump(exclude={"contrast_csv"}), subjects=rows, layers=list(layers.values())), audit
 
 
 class SparseObservation(_Record):

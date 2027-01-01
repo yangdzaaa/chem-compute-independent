@@ -66,7 +66,9 @@ from chem_compute_ml.prediction_evaluation import (
 from chem_compute_ml.ranking_archive import MlRankingSnapshot, build_ml_ranking_snapshot
 from chem_compute_ml.regression_acquisition import AcquisitionFeedback
 from chem_compute_ml.sparse_multiobjective import (
+    ContrastTable,
     SparseMultiobjective,
+    expand_contrast_csv,
     fit_sparse_multiobjective,
     review_sparse_panel,
 )
@@ -555,6 +557,11 @@ def tools() -> list[ToolSpec]:
                 " For a frozen-slab static return set completion_preview.adsorption_return to a pinned "
                 "{receipt_path,expected_file_sha256} of the adsorption_table_v1 request. Use selected_candidate_id "
                 "as adsorbed.task_id. Inspect completion_return before reusing its sparse request."
+                " For paired adsorption columns (配对吸附能表), use sparse_multiobjective_v1 with features, "
+                "seed, energy_contrast and contrast_csv instead of subjects/layers. CSV: sample_id,material_id,"
+                "element,parent_id,rotation_group,task_id,source_sha256,split,facet,site,conditions,"
+                "stoichiometric_basis, named features and both branch keys, each numeric column plus its "
+                "_unit. Blank branch = missing. One material_id per element. Declarations only, not verified DFT."
                 " Optional energy_contrast compares left minus right in eV when both energy_kind and each"
                 " paired observation reaction_context match. Supply degeneracy_ev before evaluation;"
                 " omit objectives to disable ranks. Inspect energy_contrast.facet_review for same-material "
@@ -740,7 +747,7 @@ def _evaluation_schema() -> JsonDict:
     variants = [props["request"]]
     for model in (
         GroupedRegression, EmtRefit, MatrixRegression, StudyRegression, PredictGrouped, FeatureExplanation, GroupedParity, ElectronicTable, VaspTrajectoryLabels,
-        MultiobjectiveFit, MultiobjectivePredict, SparseMultiobjective, AdsorptionTable, AdsorptionPanel,
+        MultiobjectiveFit, MultiobjectivePredict, SparseMultiobjective, ContrastTable, AdsorptionTable, AdsorptionPanel,
     ):
         regression = _dataset_schema("request", model)
         if model in (GroupedRegression, PredictGrouped):
@@ -1169,12 +1176,19 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                                                independent_validation=False)
                     if "completion_preview" in raw:
                         return _preview_result(operation, mode, receipt=sparse_preview(project, raw, parent))
+                    table_audit = None
+                    if "contrast_csv" in raw:
+                        paired = ContrastTable.model_validate(raw)
+                        raw, table_audit = expand_contrast_csv(paired, read_table(project, paired.contrast_csv))
                     sparse_receipt = fit_sparse_multiobjective(
                         {k: v for k, v in raw.items() if k != "previous_panel"}, previous=parent,
                     )
-                    if electronic is not None:
+                    if electronic is not None or table_audit is not None:
                         sparse_receipt.pop("receipt_sha256")
-                        sparse_receipt["reopened_electronic"] = electronic
+                        if table_audit is not None:
+                            sparse_receipt["table_audit"] = table_audit
+                        else:
+                            sparse_receipt["reopened_electronic"] = electronic
                         sparse_receipt["receipt_sha256"] = digest(sparse_receipt)
                     fitted = bool(sparse_receipt["fitted_layers"])
                     return _preview_result(
