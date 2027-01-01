@@ -284,6 +284,7 @@ def test_pwscf_source_to_static_qe_label_and_mlp(tmp_path):
             )
             assert temperature_frame["thermo"]["temperature_k"] == pytest.approx(110)
             chosen = _ok(await _example(client, static))
+            assert "qe_input_constraints" not in chosen  # no explicit flags in md.pwi
             frame = chosen["frames"][0]
             geometry = frame["static_geometry"]
             assert geometry["required_run_type"] == "calculation='scf', ibrav=0"
@@ -792,5 +793,54 @@ def test_pwscf_type_order_and_declared_if_pos_survive_replay(tmp_path):
             assert (await review("energy.db"))["force_type_check"] == "no_force_table"
             (tmp_path / "fe.pwi").write_text(deck.replace(" 0 1 0\n", " 0 2 0\n"))
             assert "if_pos" in (await ingest("invalid.db"))["error"]["message"]
+
+    asyncio.run(run())
+
+
+def test_static_summary_distinguishes_qe_declarations_from_written_geometry(tmp_path):
+    import json
+
+    deck = (
+        _INPUT.replace("MODE", "scf")
+        .replace("O 0.0 0.0 0.0", "O 0.0 0.0 0.0 0 1 0")
+        .replace("H 0.3 0.0 0.0", "H 0.3 0.0 0.0 0 0 0")
+    )
+    (tmp_path / "scf.pwi").write_text(deck)
+    (tmp_path / "scf.pwo").write_text(_HEADER + _RESULTS + "\n JOB DONE.\n")
+    spec = dict(format="qe_pw_output", path="scf.pwo", input_path="scf.pwi", step_offset=12,
+                source_kind="synthetic", method_ref="qe-pbe", task_ref="reference")
+
+    async def run():
+        async with _router(tmp_path) as client:
+            _ok(await _call(client, tmp_path, "ingest", execute=True, store_path="qe.db", segments=[spec]))
+            for engine, fmt in (("vasp", "vasp"), ("cp2k", "xyz")):
+                options = dict(static_steps=[12], static_geometry_format=engine)
+                if engine == "vasp":
+                    options["vasp_species_order"] = ["H", "O"]
+                result = _ok(await _call(
+                    client, tmp_path, "select", execute=True, store_path="qe.db",
+                    options=options, destination=engine,
+                ))
+                [row] = result["frames"]
+                assert row["step"] == 12 and row["source"]["native_step"] == 0
+                assert row["source"]["segment"] == 0 and row["source"]["method_ref"] == "qe-pbe"
+                [review] = result["qe_input_constraints"]
+                assert review["segment"] == 0 and review["applied_to_static_geometry"] is False
+                assert review["basis"] == "cartesian"
+                order = [1, 0] if engine == "vasp" else [0, 1]
+                mask = [[0, 1, 0], [0, 0, 0]]
+                assert review["explicit_if_pos"] == [
+                    dict(target_atom_1based=i, source_atom_1based=j+1, if_pos=mask[j])
+                    for i, j in enumerate(order, 1)
+                ]
+                native = row["static_geometry"]
+                bundle = json.loads(Path(result["manifest_path"]).read_text())
+                assert bundle["frames"][0]["static_geometry"] == native
+                exported = tmp_path / engine / native["filename"]
+                assert hashlib.sha256(exported.read_bytes()).hexdigest() == bundle["file_sha256"][native["filename"]]
+                atoms = read(exported, format=fmt)
+                assert not atoms.constraints
+                assert atoms.get_chemical_symbols() == [["O", "H"][j] for j in order]
+                assert atoms.positions[:, 0] == pytest.approx(np.array([0, 3])[order] * create_units("2006").Bohr)
 
     asyncio.run(run())

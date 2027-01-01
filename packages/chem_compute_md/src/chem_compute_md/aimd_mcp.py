@@ -793,6 +793,39 @@ def _response_summary(request, result):
             for item in frames[:128]
         ]
         summary["frames_shown"] = len(summary["frames"])
+        # Static exports are geometry only. Show earlier PWscf movement flags
+        # in target order once per segment, without writing them into a new deck.
+        reviews = {}
+        for row, item in zip(summary["frames"], frames[:128], strict=True):
+            if "static_geometry" not in item:
+                continue
+            source = item["source"]
+            index = source["segment"]
+            row["source"] = {
+                key: source[key] for key in ("segment", "native_step", "source_frame", "task_ref", "method_ref")
+            }
+            if index in reviews or not source_segments:
+                continue
+            pwscf = source_segments[index]["companions"].get("pwscf", {})
+            original = pwscf.get("input_metadata") or {}
+            flags = original.get("sites", {}).get("explicit_cartesian_if_pos", [])
+            card = original.get("sampling_declarations", {}).get("constraints_card", False)
+            if not flags and not card:
+                continue
+            permutation = item["static_geometry"].get("source_to_label_atom_index")
+            mapped = []
+            for flag in flags:
+                atom = flag["atom_1based"]
+                target = permutation[atom - 1] + 1 if permutation else atom
+                mapped.append(dict(source_atom_1based=atom, target_atom_1based=target, if_pos=flag["if_pos"]))
+            mapped.sort(key=lambda flag: flag["target_atom_1based"])
+            reviews[index] = dict(
+                segment=index, basis="cartesian", applied_to_static_geometry=False,
+                site_label_check=pwscf.get("site_label_check"), separate_constraints_card=card,
+                explicit_if_pos=mapped[:16], explicit_if_pos_count=len(mapped),
+            )
+        if reviews:
+            summary["qe_input_constraints"] = list(reviews.values())
         if "event_clips" in summary:
             summary["event_clips"] = [
                 dict(
