@@ -1090,6 +1090,14 @@ def recorded_result_card(record: JsonDict, *, include_next_call: bool = False) -
         "source_rechecked": False,
         "can_promote_to_success": False,
     }
+    # The VASP lifecycle groups assessment under "analyze". In the result
+    # view the bound analysis is already readable; retain the assessment
+    # handoff without suggesting another parse.
+    if (analysis and result["engine"] == "vasp" and result["next_action"] == "analyze"
+            and result["output_origin"] == "collected"):
+        result["next_action"] = "review"
+        if (card.get("next_call") or {}).get("tool") == "chem_compute_project_analyze":
+            include_next_call = False
     if include_next_call and "next_call" in card:
         result["next_call"] = card["next_call"]
     context = record.get("context") or {}
@@ -2226,7 +2234,7 @@ def recovery_children(arguments: JsonDict, parent: JsonDict) -> JsonDict:
         pin = lineage.get("parent_allocation_sha256")
         if pin and pin != allocation:
             continue
-        card = task_recovery_card(current_submission_snapshot(arguments, child))
+        card = recorded_result_card(current_submission_snapshot(arguments, child))
         attempt = child.get("last_observation_attempt") or {}
         unknown = (card["next_action"] == "reconcile"
                    or attempt.get("status") in {"unknown", "blocked", "error"}
@@ -2235,6 +2243,7 @@ def recovery_children(arguments: JsonDict, parent: JsonDict) -> JsonDict:
             "task_id": child["task_id"], "job_ids": card["job_ids"], "target": child["context"].get("target"),
             "mode": mode, "binding": "allocation" if pin else "calculation",
             "recorded_stage": "unknown" if unknown else card["stage"],
+            "analysis_status": card["analysis_status"], "assessment_status": card["assessment_status"],
             "next_action": card["next_action"], "recorded_at_ns": child["recorded_at_ns"],
         })
     if len(rows) > 20:

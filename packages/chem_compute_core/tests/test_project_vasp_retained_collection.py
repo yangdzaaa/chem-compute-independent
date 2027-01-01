@@ -1838,3 +1838,47 @@ def test_local_import_reopens_adsorption_runs_without_using_generated_workdir(re
     checks = {row["task_id"]: row["vasp_adsorption_run"] for row in changed["tasks"]}
     assert checks["clean_slab"] == {"status": "recheck_import"}
     assert "run" in checks["slab_adsorbate"]
+
+
+def test_reopened_child_distinguishes_analysis_from_assessment(retained_case, monkeypatch):
+    case = retained_case
+    save = case.tasks.save_task_event
+    save(case.arguments, action="status", result=dict(status="failed", job_ids=["123"], scheduler_terminal_confirmed=True))
+    parent = case.tasks.latest_task(case.arguments)
+    child = dict(case.arguments, task_id="retry", remote_workdir="/validation/retry", local_dir="03_计算/retry", workdir="03_计算/retry")
+    lineage = dict(parent_task_id=parent["task_id"], parent_calculation_id=parent["calculation_id"], recovery_mode="original")
+    save(child, action="recover_inputs", result=dict(status="prepared", lineage=lineage))
+    save(child, action="submit", result=dict(status="submitted", job_id="456"))
+    save(child, action="status", result=dict(status="completed", job_ids=["456"], scheduler_terminal_confirmed=True))
+    tools = case.server.build_tools("compute")
+
+    def invoke(tool, arguments):
+        reply = case.server.invoke_mcp_tool("compute", tool, tools, arguments)
+        assert reply["call_status"] == "ok", reply.get("error")
+        return reply["payload"]
+
+    def reopen():
+        query = dict(project_root=str(case.project), view="results")
+        row = invoke("chem_compute_project_tasks", dict(query, task_id=parent["task_id"], fields=["recovery_children"]))["task"]
+        link, = row["recovery_children"]["children"]
+        saved = invoke("chem_compute_project_tasks", dict(query, task_id=link["task_id"],
+                       fields=["next_call", "analysis_status", "assessment_status", "metrics"]))["task"]
+        assert link["job_ids"] == ["456"]
+        for key in ("analysis_status", "assessment_status", "next_action"):
+            assert link[key] == saved[key]
+        return saved
+
+    (case.project / "03_计算/retry").mkdir(parents=True, exist_ok=True)
+    collected = invoke("chem_compute_project_collect", child)
+    assert collected["status"] == "collected", collected.get("blockers")
+    raw = reopen()
+    assert raw["analysis_status"] == "unavailable" and raw["next_action"] == "analyze"
+    monkeypatch.setattr(load_mcp_module("mcp_project_results"), "lifecycle_delegate_tool", case.real_delegate)
+    assert invoke(**raw["next_call"])["status"] == "ok"
+    tools = case.server.build_tools("compute")
+    before = case.tasks.latest_task(child)
+    parsed = reopen()
+    assert parsed["analysis_status"] == "recorded" and parsed["assessment_status"] == "not_evaluated"
+    assert parsed["metrics"]["energy_ev"] == -12.3456 and parsed["next_action"] == "review"
+    assert parsed["next_call"]["tool"] == "chem_compute_project_vasp_assess"
+    assert case.tasks.latest_task(child) == before and case.calls.count("transfer") == 1
