@@ -209,6 +209,11 @@ def check_energy_context(rows: Iterable[Mapping[str, object]], *, require_gibbs:
         site = row.get("site")
         if isinstance(site, str):
             pools.add(site.strip())
+        # Compare explicit surface Gibbs conventions within a site pool, not
+        # across different phases or against individual gas thermal corrections.
+        if require_gibbs and "standard_state" in row:
+            for pool in pools:
+                check("standard_state", row["standard_state"], pool)
         ratio = support_composition(row)
         if ratio is not None:
             for pool in pools:

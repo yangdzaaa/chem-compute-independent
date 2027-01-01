@@ -204,7 +204,7 @@ def test_stoichiometry_not_silently_repaired(invoke, kind):
         assert "delta_g_ev" not in step
 
 
-@pytest.mark.parametrize("field", ["support_id", "energy_reference", "method_version", "system_ref"])
+@pytest.mark.parametrize("field", ["support_id", "energy_reference", "method_version", "system_ref", "standard_state"])
 def test_conflicting_identity_excludes_only_affected_paths(invoke, field):
     doc = peroxide()
     for index, row in enumerate(doc["states"]):
@@ -508,7 +508,7 @@ def test_catmap_disputed_reference_never_implies_full_selectivity(run):
     assert rows[0]["values"] is None and rows[1]["values"] == {"B": 1.0}
 
 
-@pytest.mark.parametrize("field", ["energy_reference", "method_version", "system_ref", "support_id"])
+@pytest.mark.parametrize("field", ["energy_reference", "method_version", "system_ref", "support_id", "standard_state"])
 def test_intermediate_without_metadata_cannot_bridge_two_reference_scales(invoke, field):
     doc = peroxide()
     first, _, last = doc["states"]
