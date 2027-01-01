@@ -8282,3 +8282,42 @@ def test_uv_same_basename_reopens_with_original_case_and_route(analysis):
             assert settings["route"] == records[1 - case][headings.index("route")] == row["route"]
             assert settings["raw_sticks"][0]["energy_ev"] == [3.0, 3.1][case]
     book.close()
+
+
+def test_repeated_basename_summary_keeps_printed_routes_through_offline_export(analysis):
+    root, call = analysis
+    folder = root / "repeat-energy"
+    sources = []
+    expected = []
+    for engine in ("gaussian", "orca"):
+        for i, solvent in enumerate(("Water", "Ethanol")):
+            path = folder / engine / solvent / "same.out"
+            path.parent.mkdir(parents=True)
+            model = f"SCRF=(SMD,Solvent={solvent})" if engine == "gaussian" else f"CPCM({solvent})"
+            expected.append(model)
+            text = _outputs(engine, str(i) * 64)[0][0].replace(" Opt", " Opt " + model)
+            path.write_text(text)
+            sources.append(
+                dict(
+                    engine=engine,
+                    path=path.relative_to(root).as_posix(),
+                    level="SCF" if engine == "gaussian" else "FINAL",
+                )
+            )
+    request = dict(operation="output_summaries", parameters=dict(sources=sources, detail="compact"))
+    saved = call(**request, output_path="same-energy.json")
+    replay = call(**request)
+    assert all(row["parser_reused"] for row in replay["rows"])
+    folder.rename(root / "former-energy")
+    document = call(operation="load", path=saved["path"])["document"]
+    call(operation="export_data", path=saved["path"], format="xlsx", output_path="same-energy.xlsx")
+    book = load_workbook(root / "same-energy.xlsx", read_only=True)
+    header, *values = book["Outputs"].values
+    for row, cached, record, target in zip(
+        document["rows"], replay["rows"], values, expected, strict=True
+    ):
+        assert target in row["route"]
+        assert row["route"] == cached["route"] == record[header.index("route")]
+        assert row["energy_hartree"] == record[header.index("energy_hartree")] == -75.0
+        assert row["sha256"] == record[header.index("sha256")]
+    book.close()

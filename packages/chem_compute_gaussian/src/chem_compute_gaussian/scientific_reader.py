@@ -28,7 +28,7 @@ from chem_compute_gaussian.toolkit import (
 if TYPE_CHECKING:
     from chem_compute_core.molecular_log_evidence import LogObservations
 
-VERSION = "gaussian.scientific-reader.v47"
+VERSION = "gaussian.scientific-reader.v48"
 
 _NORMAL_END = re.compile(r"(?im)^[ \t]*Normal termination of Gaussian\b[^\r\n]*")
 _LOG_LINE = re.compile(r"[^\r\n]*(?:\r\n|\n|\r)|[^\r\n]+\Z")
@@ -213,6 +213,8 @@ def _summary(
             else None
         ),
     )
+    if route := (parsed.get("route_metadata") or {}).get("route_line"):
+        result["route"] = route
     if include_evidence:
         from chem_compute_core.molecular_spectra import printed_summary
 
