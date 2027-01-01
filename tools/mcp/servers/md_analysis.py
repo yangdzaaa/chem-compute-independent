@@ -74,6 +74,9 @@ def tools() -> list[ToolSpec]:
     },required=["ensemble_sha256","trajectory_sha256","last_step","segments_sha256"]) | {
         "description":"Use collect.interface_inputs from GROMACS, not the unverified plan. Keep each seed's binding for complete transferred XTC/TRR and input GRO; verify ensemble comparability separately."
     }
+    monomer_state = object_schema({
+        "charge": {"type":"integer"}, "spin": {"type":"integer","minimum":0},
+    }, required=["charge","spin"])
     atom_index = {"type": "integer", "minimum": 0}
     indices = {"type": "array", "items": atom_index, "minItems": 1}
     edges = {"type": "array", "items": {"type": "number"}, "minItems": 2}
@@ -384,6 +387,10 @@ def tools() -> list[ToolSpec]:
                         "nearest_water": object_schema({
                             "symbols": {"type":"array","minItems":1,"items":{"type":"string","minLength":1},
                                 "description":"Confirmed elements of the entire topology in particle order, unless verified by OpenMM."},
+                            "frozen_monomers": object_schema({
+                                "center":monomer_state, "water":monomer_state,
+                            },required=["center","water"]) | {
+                                "description":"Optional frozen monomer PySCF handoffs at the same dimer coordinates. Explicit charge and spin (2S) for each; center must have multiple atoms. No energy calculation or counterpoise correction."},
                             "charge": {"type":"integer","description":"Total charge of the isolated center + one water."},
                             "spin": {"type":"integer","minimum":0,"description":"2S of that cluster, not multiplicity."},
                             "equilibrated_after_ps": {"type":"number","description":"User-declared start of the retained window in ps."},

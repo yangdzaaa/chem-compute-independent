@@ -348,7 +348,41 @@ def water_candidates(frames, request, sources, atoms):
             **{k: request[k] for k in required},
         )
 
+        if "frozen_monomers" in request:
+            candidate["frozen_monomers"] = _frozen_monomers(
+                candidate["handoff"], request["frozen_monomers"]
+            )
     return pair
+
+
+def _frozen_monomers(dimer, states):
+    """Slice by global ID after imaging; preserve the exact dimer geometry and clock."""
+    if states["center"]["charge"] + states["water"]["charge"] != dimer["charge"]:
+        return dict(status="fragment_charge_mismatch")
+    frame, = dimer["frames"]
+    water = set(dimer["neighbors"])
+    parts = {}
+    for role in ("center", "water"):
+        keep = [
+            i for i, pid in enumerate(frame["particle_ids"])
+            if (pid in water) == (role == "water")
+        ]
+        if len(keep) < 2:
+            return dict(status="md_interface_requires_multiatom_center")
+        part = frame | {
+            key: [frame[key][i] for i in keep] for key in ("particle_ids", "symbols", "positions")
+        }
+        ids = part["particle_ids"]
+        anchor = dimer["center"] if role == "center" else ids[part["symbols"].index("O")]
+        parts[role] = dict(
+            dimer, frames=[part], center=anchor, neighbors=[i for i in ids if i != anchor],
+            charge=states[role]["charge"], spin=states[role]["spin"],
+        )
+    return dict(
+        status="candidate", handoffs=parts,
+        scope="Frozen isolated fragments. Compare E(AB)-E(A)-E(B) at the same model; "
+              "no counterpoise correction, periodic environment or free energy.",
+    )
 
 
 def water_shell_change(frames, pair, sources, binding, vectors):

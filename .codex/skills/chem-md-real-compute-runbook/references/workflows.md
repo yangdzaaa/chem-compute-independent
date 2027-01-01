@@ -411,6 +411,8 @@ OpenMM 8.6 的 [DCDReporter](https://github.com/openmm/openmm/blob/master/wrappe
 
 `status=candidate` 时，直接把其中的 `handoff` 作为 `chem_compute_campaign_plan_followups` 的 `task.handoff`（`task_family=md_interface`），不要再改抄坐标或换算单位。逐帧核对 `source` 中的轨迹段和坐标拓扑 SHA-256、种子及零基段号/帧号；保留力场拓扑与人工衍生说明，坐标文件摘要本身不能证明化学身份。只生成非周期 PySCF 候选，不执行量化。
 
+**这一对分子的冻结相互作用。** 对已选定的中性单重态水二聚体，在 `shell.nearest_water` 内保留二聚体的 charge、spin、equilibrated_after_ps，另给 `"frozen_monomers":{"center":{"charge":0,"spin":0},"water":{"charge":0,"spin":0}}`（仅本例的电子态，spin 为 2S）。`handoff` 是 AB；`frozen_monomers.handoffs.center`、`.water` 是 A、B。各自直接交给 `md_interface`。仅支持多原子中心分子；单体总电荷不符不生成单体候选，仍可查 AB。沿用 AB 已跨周期取像的原坐标和粒子顺序，不分别重包裹、优化或手抄。核验三份轨迹来源、时刻、全局 ID、打印坐标和相同电子结构方法、基组、能量单位。计算 `E(AB)−E(A)−E(B)` 是该孤立构型的电子相互作用能，未做基组叠加误差校正，不代表松弛结合能、自由能、整盒或统计平均。
+
 **逐帧比较。** 不指定时间时至少需两个保留帧，默认只导出最常见配位数（指定元素时为组成）首次出现的一帧。要算不同时间的单点，对同一组直接 `frames` 每次传一个 `frame_time_ps`，原样复制目标帧的 `time_ps`，不插值、不就近匹配；可仅传该帧，仍遵守设定的保留时间窗。未命中时不导出结构；`frame_lookup.retained_neighbors` 仅列出本次提交且在保留窗内的前后邻帧（可单侧或为空），不代表原轨迹全部可用帧。先向用户确认时刻，再用该帧原始 `time_ps` 重试，同步核对来源片段和日志归属。核对返回的 `source`、`joined_frame`、`step`、`time_ps` 和 `particle_ids`；`input_frame_index` 只是本次列表零基下标。来源帧号与步数由调用者从 MD 回执带入，不由 campaign 重读轨迹核实。单帧计数只描述该帧，不表示总体分布。每帧保存单独日志并按各自的 `fragment_sha256` 回读；PySCF 用 `verbose=4`，检查 `printed_input_check="matched"`。相同输入摘要不证明独立计算，平移或旋转导致的坐标差异也不等于内部构象变化。
 
 示例每 0.125 ps 存帧，原始保存间隔先处理跨胞，隔帧取原点与终点。小盒和短拟合窗只做工程对照。默认 `msd_comparison` 为 nonaffine、total（三维）；需要 lab 或平行/法向时显式指定，平行/法向只相对起点晶胞 a×b。只读分析去掉 project_root、profile_report、execute，直接读取 msd_comparison；写报告时读取 profile_report.conditions 中的同名字段，保留独立 MSD 图表，无浓度输出。可用 saved_profiles 从带哈希的 profile-0.json 切换分量，不可事后改选原子。采样时钟、续段重叠、流式回执及拟合交接沿用下文规则。

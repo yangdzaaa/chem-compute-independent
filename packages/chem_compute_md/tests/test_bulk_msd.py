@@ -487,6 +487,47 @@ def test_nearest_water_uses_closest_site_and_topology_not_input_group_order():
     with pytest.raises(ValueError, match="conflict"):
         water_candidates([frame], options | dict(symbols=["O"] * 8), sources, 8)
 
+
+def test_frozen_monomers_keep_dimer_images_and_noncontiguous_ids():
+    from chem_compute_md.interface import _vectors
+    from chem_compute_md.solvent_shell import snapshot_shell, water_candidates
+
+    groups = [
+        dict(particle_ids=[1, 3, 5], positions_nm=[[0.1, 0, 0], [0.2, 0, 0], [0.1, 0.1, 0]],
+             symbols=["O", "H", "H"]),
+        dict(particle_ids=[0, 2, 4], positions_nm=[[1.9, 0, 0], [1.8, 0, 0], [1.8, 0.1, 0]],
+             symbols=["H", "O", "H"]),
+    ]
+    frame = dict(
+        whole_molecules=groups, cell_nm=2*np.eye(3), time_ps=0.5, step=250, joined_frame=5,
+        source_segment=0, source_frame=5, seed=17, topology="box.gro",
+    )
+    crop = frame["shell"] = snapshot_shell(frame, dict(center=1, radius_nm=0.3), _vectors)
+    states = dict(center=dict(charge=0, spin=0), water=dict(charge=0, spin=0))
+    options = dict(charge=0, spin=0, equilibrated_after_ps=0.4)
+    def select(**extra):
+        water_candidates([frame], options | extra, {0: "a"*64, 1: "b"*64}, 6)
+        return crop["nearest_water"]
+
+    original = select()
+    assert "frozen_monomers" not in original
+    pair = select(frozen_monomers=states)
+    assert pair["handoff"] == original["handoff"]
+    ab = pair["handoff"]["frames"][0]
+    fragments = pair["frozen_monomers"]["handoffs"]
+    for role, ids, center in [("center", [1,3,5], 1), ("water", [0,2,4], 2)]:
+        hand = fragments[role]
+        assert hand["center"] == center
+        assert hand["source"] == original["handoff"]["source"]
+        sample = hand["frames"][0]
+        assert sample["particle_ids"] == ids
+        assert sample["positions"] == [ab["positions"][i] for i in ids]
+    assert fragments["water"]["frames"][0]["positions"][1][0] < 0
+    bad = select(frozen_monomers=states | dict(water=dict(charge=1, spin=1)))
+    assert bad["frozen_monomers"] == dict(status="fragment_charge_mismatch")
+    assert bad["handoff"] == original["handoff"]
+
+
 def test_water_change_requires_common_source_for_particle_identity():
     from chem_compute_md.interface import _vectors
     from chem_compute_md.solvent_shell import water_shell_change
