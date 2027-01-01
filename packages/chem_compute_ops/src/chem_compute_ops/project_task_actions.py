@@ -463,6 +463,11 @@ class _ProjectTaskActions:
 
     def listing(self, arguments: dict[str, Any]) -> Any:
         view = arguments.get("view", "summary")
+        compare = "seen_result_refs" in arguments
+        if compare and view != "results":
+            return self.blocked("seen_result_refs_require_results")
+        seen_outputs = set()
+        seen_analyses = set()
         criteria = arguments.get("review_filter")
         if criteria is not None and (view != "results" or "task_id" in arguments
                                      or "record_ref" in arguments or not isinstance(criteria, dict)
@@ -491,7 +496,7 @@ class _ProjectTaskActions:
 
         def project_fields(row: dict[str, Any]) -> dict[str, Any]:
             if fields := arguments.get("fields"):
-                guards = _TASK_FIELD_GUARDS
+                guards = _TASK_FIELD_GUARDS | {"result_comparison"} if compare else _TASK_FIELD_GUARDS
                 if "result_window" in arguments or "result_refs" in arguments:
                     guards = guards | {"task_record_ref", "recorded_at_ns", "last_action", "last_status",
                                        "analysis_status", "recorded_next_action", "target", "engine"}
@@ -506,6 +511,15 @@ class _ProjectTaskActions:
             revisions.append(record.get("event_id"))
             if view == "results" or "result_refs" in arguments:
                 row = recorded_result_card(record, include_next_call=include_call and not historical)
+                if compare:
+                    key = _store.result_output_key(record)
+                    analysis = row.get("analysis_id")
+                    row["result_comparison"] = {
+                        "output_key": key,
+                        "output": "unavailable" if not key else "seen" if key in seen_outputs else "not_in_baseline",
+                        "analysis": ("unavailable" if not key or not analysis else "seen"
+                                     if (key, analysis) in seen_analyses else "not_in_baseline"),
+                    }
                 if include_evidence and not historical and row.get("engine") == "vasp":
                     row["vasp_evidence"] = _store.vasp_evidence_files(record, row)
             elif view == "full":
@@ -548,6 +562,13 @@ class _ProjectTaskActions:
         with project_authorization_scope(
             arguments.get("project_root"), read_only=read_view or view == "history",
         ):
+            if compare:
+                baseline = dict(arguments, result_refs=arguments["seen_result_refs"])
+                for prior in _store.selected_result_events(baseline):
+                    if key := _store.result_output_key(prior):
+                        seen_outputs.add(key)
+                        if _store._bound_analysis(prior):
+                            seen_analyses.add((key, prior["analysis_id"]))
             result = self._list_records(arguments, project_record)
         if not read_view or result.get("status") not in {"ok", "partial"}:
             return result
@@ -562,7 +583,7 @@ class _ProjectTaskActions:
             if window:
                 result["selection"].update(submission_window=window, unverified_submission_time_task_ids=missing_times)
         scope = {k: arguments[k] for k in (
-            "review_filter", "job_ids", "target", "result_window", "result_refs",
+            "review_filter", "job_ids", "target", "result_window", "result_refs", "seen_result_refs",
             "project_root", "task_id", "task_ids", "record_ref", "engine", "cursor", "limit", "fields"
         ) if k in arguments}
         version = hashlib.sha256(json.dumps(

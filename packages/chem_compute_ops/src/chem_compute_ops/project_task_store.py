@@ -1933,6 +1933,21 @@ def result_event_page(arguments: JsonDict) -> JsonDict:
     return {"records": records, "has_more": bool(cursor), "next_cursor": cursor}
 
 
+def result_output_key(record: JsonDict) -> str | None:
+    """Compare recorded bytes within one task and allocation, never file timestamps."""
+    outputs = safe_file_identity(record.get("output_identity"))
+    if (not outputs or outputs != record.get("output_identity") or scheduler_identity_rejection(record)
+            or not any(item["bytes"] != 0 for item in outputs.values())):
+        return None
+    context = record.get("context") or {}
+    return _request_digest({
+        "project": record["project_root_sha256"], "task": record["task_id"],
+        "engine": context.get("engine"), "target": context.get("target"),
+        "allocation": collection_allocation_digest(record), "local_run": record.get("local_run_id"),
+        "outputs": {name: item["sha256"] for name, item in outputs.items()},
+    })
+
+
 def selected_result_events(arguments: JsonDict) -> list[JsonDict]:
     """Resolve exactly the caller's ordered, project-bound events, never the latest task."""
     refs = arguments["result_refs"]

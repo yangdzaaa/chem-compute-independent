@@ -807,6 +807,26 @@ def test_result_window_reopens_prior_day_across_sites_after_later_edits(retained
     assert invoke("tasks", dict(query, job_ids=["123"]))["status"] == "blocked"
     assert case.calls == before
 
+    # A repeated download or an analysis of yesterday's bytes isn't new output.
+    stamp += 10**9
+    assert invoke("collect", first)["task_record_ref"] == raw["task_record_ref"]
+    assert invoke("analyze", dict(project_root=root, task_id=first["task_id"], execute=True))["status"] == "ok"
+    before = list(case.calls)
+    comparison = dict(today, seen_result_refs=chosen[:2], fields=["review.findings"])
+    fresh = invoke("tasks", comparison)
+    analyzed, = fresh["tasks"]
+    assert analyzed["task_id"] == first["task_id"]
+    assert analyzed["result_comparison"]["output"] == "seen"
+    assert analyzed["result_comparison"]["analysis"] == "not_in_baseline"
+    added, = invoke("tasks", dict(comparison, cursor=fresh["next_cursor"]))["tasks"]
+    assert added["task_id"] == "molecule" and added["result_comparison"]["output"] == "not_in_baseline"
+    reread = invoke("tasks", dict(comparison, seen_result_refs=chosen + fresh["result_refs"],
+                                  if_task_version=fresh["task_version"]))
+    assert reread["tasks"][0]["result_comparison"]["analysis"] == "seen"
+    wrong = chosen[0].replace(chosen[0].split("/")[2], "0" * 64)
+    assert invoke("tasks", dict(comparison, seen_result_refs=[wrong]))["status"] == "blocked"
+    assert case.calls == before
+
 
 @pytest.mark.parametrize("scenario", ["unchanged", "changed", "requeue"])
 def test_collect_resumes_xml_with_actual_transfer_receipts(
@@ -1182,6 +1202,11 @@ def test_historical_job_separates_unread_from_missing_outputs(retained_case, tmp
     assert scope["without_recorded_identity"] == scope["missing"] == ["vasprun.xml"]
     assert scope["transfer_summary"] == partial["vasp_collection"]["transfer_summary"]
     assert scope["transfer_summary"]["transferred_bytes"] == source.stat().st_size
+    check = dict(query, seen_result_refs=[partial["task_record_ref"]])
+    same, = invoke("chem_compute_project_tasks", check)["tasks"]
+    assert same["result_comparison"]["output"] == "seen"
+    assert same["review"]["collection"]["missing"] == ["vasprun.xml"]
+    assert same["next_call"] == call and sent == ["OUTCAR"]
 
     from chem_compute_ops.project_task_store import task_recovery_card
 
@@ -1199,6 +1224,8 @@ def test_historical_job_separates_unread_from_missing_outputs(retained_case, tmp
     recovered = invoke(**pending["next_call"])
     assert recovered["status"] == "collected", recovered.get("blockers")
     assert recovered["vasp_collection"]["transfer_summary"]["reused_files"] == 1
+    updated, = invoke("chem_compute_project_tasks", check)["tasks"]
+    assert updated["result_comparison"]["output"] == "not_in_baseline"
     assert not recovered["vasp_collection"].get("empty")
     next_call = lookup()["next_call"]
     assert next_call["tool"] == "chem_compute_project_analyze"

@@ -58,6 +58,7 @@ def project_task_tools(executor: Any, *, facade: Any=None) -> Any:
             "VASP 计算中断后补哪些文件: view=results, fields=[vasp_evidence] 分查结构、力和能量。"
             "项目计算进度与待处理任务: 只读翻完各页, 区分补收、诊断和待核结果。"
             "恢复中断作业、接着做上次的批次时先核对已有结果。"
+            "区分新增结果与上次已查看的输出: seen_result_refs 对照结果内容, 缺文件看 review.collection。"
             "按提交或入队时间查 review_filter.submission_window, 同批用已绑定 labels。result_window 只查回收和分析事件。"
             "Read a task card, project page, ordered task_ids or current Slurm job_ids. Treat next_call as a suggestion, not authorization. "
             "Use results for stored metrics, result_window for dated collection/analysis events, full for inputs.",
@@ -110,6 +111,15 @@ def project_task_tools(executor: Any, *, facade: Any=None) -> Any:
                         "type": "object", "minProperties": 1, "maxProperties": 32,
                         "additionalProperties": {"type": "string", "minLength": 1, "maxLength": 128},
                         "description": "Optional for annotate with note. Named scientific labels for this calculation only.",
+                    },
+                    "seen_result_refs": {
+                        "type": "array", "minItems": 1, "maxItems": 100, "uniqueItems": True,
+                        "items": {"type": "string", "maxLength": 256},
+                        "description": "For view=results pass previously reviewed result_refs from result_window pages. "
+                                       "result_comparison compares recorded output bytes and analysis separately. "
+                                       "Group repeated events by non-null output_key across pages. not_in_baseline "
+                                       "means absent from these refs only, not necessarily newly run or complete. "
+                                       "Check review.findings, review.collection and current tasks for missing outputs.",
                     },
                     "result_refs": {
                         "type": "array", "minItems": 1, "maxItems": 100, "uniqueItems": True,

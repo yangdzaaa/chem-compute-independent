@@ -167,3 +167,18 @@ def test_job_lookup_after_restart_keeps_prior_files_historical(project, monkeypa
     old = invoke("tasks", view="full", record_ref=prior["task_record_ref"],
                  fields=["scheduler_identity", "output_identity"])["task"]
     assert old["scheduler_identity"]["sluid"] == "one" and old["output_identity"] == digest
+
+    def compare():
+        row, = invoke("tasks", view="results", job_ids=[job],
+                      seen_result_refs=[prior["task_record_ref"]], fields=["next_action"])["tasks"]
+        return row["result_comparison"]["output"]
+
+    assert compare() == "unavailable"
+    # Same directory, same bytes and same job number, but a distinct attempt.
+    save_task_event(args, action="status", result=dict(
+        status="completed", scheduler_terminal_confirmed=True, job_ids=[job],
+    ))
+    save_task_event(args, action="collect", result=dict(
+        status="collected", job_id=job, output_origin="collected", output_identity=digest,
+    ))
+    assert compare() == "not_in_baseline"
