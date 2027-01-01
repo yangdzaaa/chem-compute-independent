@@ -522,6 +522,13 @@ def _classify_goal(user_goal_text: str) -> _GoalClassification:
         for kind, system_class, terms, properties in rules
         if any(_goal_has_term(goal, term) for term in terms)
     ]
+    # "Screen conformers" by itself does not request machine learning.
+    if (re.search(r"构象|\bconformers?\b", goal)
+            and (not matches or ("smiles" in goal and {item[0] for item in matches} == {"ml_screening"}
+                 and not re.search(r"机器学习|代理模型|machine learning|surrogate|(?<![a-z])ml(?![a-z])", goal)))
+            and re.search(r"低能|构象搜索|筛选|\blow[- ]energy\b|\bconformer (?:search|screening)\b", goal)
+            and not _new_quantum_run_requested(goal)):
+        matches = [("conformer_screening", "molecular_system", ("candidate_geometries",))]
     if not matches and _imaginary_mode_review(goal):
         matches.append(("spectroscopy", "molecular_system", ("imaginary_mode_review",)))
     if not matches and _peak_shift_inventory(goal):

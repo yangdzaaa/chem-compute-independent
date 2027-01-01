@@ -178,6 +178,39 @@ def _pyscf_reported_conditions(raw: bytes) -> JsonDict:
     return result
 
 
+def _conformer_search_preview(question: str, scope: JsonDict) -> JsonDict | None:
+    """Pass one explicit, case-sensitive SMILES as data to the existing RDKit validator."""
+    if (set(scope) - {"project_root", "workspace_root", "backend", "smiles"}
+            or scope.get("backend", "local") != "local"
+            or re.search(r"不要|禁止|不许|不做|不使用|\b(?:never|without|avoid|do not)\b", question, re.I)):
+        return None
+    labels = list(re.finditer(r"(?i:smiles)\s*(?:[:=\uff1a]|是|为|\bis\b)\s*", question))
+    smiles = scope.get("smiles")
+    if labels:
+        value = question[labels[0].end():]
+        if len(labels) != 1 or not (token := re.match(r"([^\s,;\uff0c\u3002\uff1b\uff1f?]+)(?:\s*[,;\uff0c\u3002\uff1b\uff1f?]|\s*$)", value)):
+            return None
+        if "smiles" in scope and smiles != token[1]:
+            return None
+        smiles = token[1]
+    if not isinstance(smiles, str) or not re.fullmatch(r"[A-Za-z0-9@+%#=:/\\()\[\]*-]{1,512}", smiles):
+        return None
+    return {
+        "search_template": {"server": "structure", "tool": "structure_conformer_search",
+                            "arguments": {"smiles": smiles, "num_conformers": 20, "write_converged_sdf": True}},
+        "candidate_preview": {"server": "visualization", "tool": "visualization_molecular_analysis",
+                              "arguments": {"operation": "conformer_inputs"}},
+        "next_action": (
+            "先核实单分子 SMILES、立体化学及质子化态。获准写文件后给 search_template 补项目计算目录下"
+            "未占用的绝对 .sdf output_path;20 次仅为小分子初筛,按柔性与预算调整。"
+            "成功后以 output_receipt.project_relative_path 为 source_path,复制 candidate_preview_parameters "
+            "到 candidate_preview 的 parameters,核实 multiplicity 并选 rmsd_angstrom、symmetry_aware。"
+            "指定支持的 engine 后只读复核 selection.frame_indices。可选本地 pyscf 取得代表帧 pyscf_start,"
+            "确认环境、方法与授权后才做单点。力场排序和固定几何电子能都不证明量化极小值、自由能或布居。"
+        ),
+    }
+
+
 def _local_molecular_preview(request: AutonomousResearchRequest, plan: AutonomousResearchPlan) -> JsonDict | None:
     """Resolve existing molecular logs, never an executable project step."""
     from chem_compute_campaign.research_goal_classification import (
@@ -190,6 +223,10 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         _water_order_review,
     )
 
+    if (plan.research_task_kinds == ["conformer_screening"] and not request.steps
+            and not request.recipe_id and not request.materials and not plan.steps and not plan.blockers
+            and set(plan.needs_information) <= {"materials_or_structure_source", "execution_route_unavailable:conformer_screening"}):
+        return _conformer_search_preview(request.research_question, request.available_resources)
     question = request.research_question.casefold()
     imaginary = _imaginary_mode_review(question) and "spectroscopy" in plan.research_task_kinds
     inventory = _molecular_output_inventory(question) and "quantum_output_analysis" in plan.research_task_kinds
@@ -741,7 +778,10 @@ def _orchestrate_captured_research(arguments: JsonDict) -> JsonDict:
 
         # Separate identity from any saved general research plan. This is
         # a handoff to the agent, not authority to dispatch or resume a tool.
-        if "workload_request" in analysis_preview:
+        if "search_template" in analysis_preview:
+            engine = "structure"
+            identity = json.dumps(analysis_preview, sort_keys=True, ensure_ascii=False)
+        elif "workload_request" in analysis_preview:
             engine = analysis_preview["workload_request"]["engine"]
             identity = json.dumps(analysis_preview, sort_keys=True, ensure_ascii=False)
         elif "independent_sources" in analysis_preview:
@@ -751,7 +791,8 @@ def _orchestrate_captured_research(arguments: JsonDict) -> JsonDict:
         else:
             engine = analysis_preview["import_request"]["engine"]
             identity = engine
-        review = ("conformer-reuse" if "conformer_reuse" in plan.research_task_kinds else
+        review = ("conformer-screening" if "search_template" in analysis_preview else
+                  "conformer-reuse" if "conformer_reuse" in plan.research_task_kinds else
                   "irc-endpoints" if "path_sources" in analysis_preview or "path_request" in analysis_preview else
                   "imaginary-mode" if analysis_preview.get("summary_request", {}).get("parameters", {}).get("imaginary_review") else
                   "output-inventory" if analysis_preview.get("inventory_only") else

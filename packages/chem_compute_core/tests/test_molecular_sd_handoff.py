@@ -26,6 +26,8 @@ def modeling(tmp_path_factory):
     ids = itertools.count(2)
 
     def invoke(server, tool, **arguments):
+        if server == "compute" and tool == "chem_compute_research_orchestrate":
+            return call_mcp_tool(process, tool, dict(arguments, project_root=str(root)), next(ids))
         if server == "project":
             assert tool == "chem_compute_project_prepare" and arguments["execute"] is False
             return call_mcp_tool(process, tool, arguments, next(ids))
@@ -1215,3 +1217,37 @@ def test_ring_component_screening_preview_preserves_product_order(modeling):
     assert not list(root.glob("ring-opt*.inp"))
     frames.write_bytes(frames.read_bytes() + b"\n")
     assert review(**preview)["blockers"] == ["candidate_source_revision_mismatch"]
+
+
+def test_smiles_question_to_local_screen_and_quantum_fragments(modeling):
+    root, invoke = modeling
+
+    def ask(question, **scope):
+        return invoke("compute", "chem_compute_research_orchestrate", research_question=question,
+                      available_resources=dict(backend="local", **scope), execute=True)
+
+    question = "只有乙醇的 SMILES: CCO,想找低能构象,怎么算,结果能说明什么?"
+    plan = ask(question)
+    assert not plan["side_effects_executed"] and not plan["plan"]["steps"]
+    handoff = plan["analysis_handoff"]
+    search = handoff["search_template"]
+    assert search["arguments"]["smiles"] == "CCO" and "output_path" not in search["arguments"]
+    assert "analysis_handoff" not in ask(question, smiles="COC")
+    assert "analysis_handoff" not in ask("SMILES: CCO, SMILES: COC,找低能构象")
+    assert "analysis_handoff" not in ask("找低能构象,SMILES: CCO.O")
+    assert "analysis_handoff" not in ask("SMILES: CCO,用机器学习筛选构象")
+    aromatic = ask("SMILES 是 Cc1ccccc1,如何筛选构象?")
+    assert aromatic["analysis_handoff"]["search_template"]["arguments"]["smiles"] == "Cc1ccccc1"
+    target = root / "03_计算" / "ethanol-screen.sdf"
+    result = invoke(search["server"], search["tool"], **search["arguments"], output_path=str(target))
+    assert result["energy_scope"] == "converged_force_field_screening_not_gibbs"
+    preview = handoff["candidate_preview"]
+    assert "engine" not in preview["arguments"]
+    settings = dict(result["candidate_preview_parameters"], multiplicity=1, rmsd_angstrom=.15, symmetry_aware=True)
+    checked = invoke(preview["server"], preview["tool"], **preview["arguments"], project_root=str(root),
+                     source_path=result["output_receipt"]["project_relative_path"], engine="pyscf", parameters=settings)
+    indices = checked["selection"]["frame_indices"]
+    assert 1 < len(indices) < checked["frame_count"]
+    for i in indices:
+        fragment = checked["candidates"][i]["pyscf_start"]
+        assert fragment["charge"] == fragment["spin"] == 0 and len(fragment["atom"]) == 9
