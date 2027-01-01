@@ -341,7 +341,7 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="md_analysis_interface",
-            description="轨迹抽帧: 标记进过固定选区的水分子、薄层进出区间, 导出周期盒与整分子结构。按水氧追踪阳离子周围初始水合层成员首次离开与再入 (detail=rdf, rdf_sites.neighbor_exchange), 区别于最近水排名变化。离子近邻、完整水分子与量化候选 (shell.nearest_water, PySCF). Read ordered local trajectories with coordinates and periodic box on every record. XTC/TRR or native formats. LAMMPS full and bulk MSD uses xu, xsu or complete image flags without nearest-image aliasing. Only plain wrapped Cartesian restart overlaps can match periodic images, counted in lammps_type_evidence.periodic_restart_frames. Right-handed triclinic or changing cell, one surface layer, normal a cross b. Zero-based indices and frames. Atomic C/N density, SEM, survival, laboratory and nonaffine MSD (detail=msd for bulk tracer atoms without a surface), optional RDF, orientation, fit and H bonds. discard_ps is absolute start time.",
+            description="轨迹抽帧: 标记进过固定选区的水分子、薄层进出区间, 导出周期盒与整分子结构。按水氧追踪阳离子周围初始水合层成员首次离开与再入 (detail=rdf, rdf_sites.neighbor_exchange), 区别于最近水排名变化。离子近邻、完整水分子与量化候选, 可固定同一对水 (shell.nearest_water, PySCF). Read ordered local trajectories with coordinates and periodic box on every record. XTC/TRR or native formats. LAMMPS full and bulk MSD uses xu, xsu or complete image flags without nearest-image aliasing. Only plain wrapped Cartesian restart overlaps can match periodic images, counted in lammps_type_evidence.periodic_restart_frames. Right-handed triclinic or changing cell, one surface layer, normal a cross b. Zero-based indices and frames. Atomic C/N density, SEM, survival, laboratory and nonaffine MSD (detail=msd for bulk tracer atoms without a surface), optional RDF, orientation, fit and H bonds. discard_ps is absolute start time.",
             input_schema=object_schema(
                 {
                     "project_root": {"type":"string","minLength":1},
@@ -393,6 +393,8 @@ def tools() -> list[ToolSpec]:
                     }, required=["center"]) | {"description": "固定分子跨帧提取。One molecular MSD run: extract the whole bonded group containing this global atom, without any radius or nearest-water ranking. Optional isolated PySCF bridge_batch draft requires confirmed elements and all four explicit fields. Supply actual source gate per item after review. No execution."},
                     "shell":object_schema({
                         "nearest_water": object_schema({
+                            "fixed_oxygen_id": atom_index | {
+                                "description":"Override nearest ranking with one complete partner water by zero-based global oxygen ID. Must be in the shell by any atom. No fallback or radius change; check selection and status on each frame."},
                             "symbols": {"type":"array","minItems":1,"items":{"type":"string","minLength":1},
                                 "description":"Confirmed elements of the entire topology in particle order, unless verified by OpenMM."},
                             "frozen_monomers": object_schema({

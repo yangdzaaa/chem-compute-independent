@@ -440,6 +440,8 @@ OpenMM 8.6 的 [DCDReporter](https://github.com/openmm/openmm/blob/master/wrappe
 
 `status=candidate` 时，直接把其中的 `handoff` 作为 `chem_compute_campaign_plan_followups` 的 `task.handoff`（`task_family=md_interface`），不要再改抄坐标或换算单位。逐帧核对 `source` 中的轨迹段和坐标拓扑 SHA-256、种子及零基段号/帧号；保留力场拓扑与人工衍生说明，坐标文件摘要本身不能证明化学身份。只生成非周期 PySCF 候选，不执行量化。
 
+**固定同一对水跨帧比较。** 在同一条已核实的轨迹上保持 `shell.center` 和半径不变。用首帧选中的 `water.particle_ids` 在 `water_shell_change` 中匹配整组，取其 `oxygen_id`（不是最近的氢），传给 `shell.nearest_water.fixed_oxygen_id` 后重取两帧。检查 `selection="fixed_water"` 和两组完整粒子 ID；这会替代逐帧最近排名，不改变壳层进出统计。若指定编号不对应壳内另一颗完整水的氧，返回 `requested_water_not_in_shell`，不替换、不扩大半径。对每帧分别做下述冻结比较；若未固定且最近水换人，两帧能量差不是同一对水的变化。
+
 **这一对分子的冻结相互作用。** 对已选定的中性单重态水二聚体，在 `shell.nearest_water` 内保留二聚体的 charge、spin、equilibrated_after_ps，另给 `"frozen_monomers":{"center":{"charge":0,"spin":0},"water":{"charge":0,"spin":0}}`（仅本例的电子态，spin 为 2S）。`handoff` 是 AB；`frozen_monomers.handoffs.center`、`.water` 是 A、B。各自直接交给 `md_interface`。仅支持多原子中心分子；单体总电荷不符不生成单体候选，仍可查 AB。沿用 AB 已跨周期取像的原坐标和粒子顺序，不分别重包裹、优化或手抄。核验三份轨迹来源、时刻、全局 ID、打印坐标和相同电子结构方法、基组、能量单位。计算 `E(AB)−E(A)−E(B)` 是该孤立构型的电子相互作用能，未做基组叠加误差校正，不代表松弛结合能、自由能、整盒或统计平均。
 
 **三份日志同框核对。** 将上述三项 `md_interface` 各自带原 `handoff.output_files.pyscf` 回执，用 `chem_compute_campaign_plan_followups` 的内联 `task_family=bridge_batch`，在 `task` 下与 `items` 并列给 `"md_frozen_pair":{"dimer":"AB","center":"A","water":"B"}`（值为实际 task_id，不按数组顺序）。无需重跑，不能和持久 batch_ref 混用。读取 `md_frozen_pair` 而非仅看批次状态。仅对同来源哈希标识、步号、时间和 joined_frame 的非周期单帧、闭壳层 RKS 日志，核对打印的泛函、基组、电子态、坐标和电荷加和；由 AB 的完整 neighbors 而非截断半径内的 contact_ids 定义 B。只比较原坐标，不能用重优化后的单体。status=observed 时读 interaction_ha 和 interaction_kj_mol。缺失、错配或打印信息不足时看 components 和 reasons，不报差值。日志与交接声明相符不证明采样充分、所有积分选项相同或具备基组极限精度，不替代上游对原轨迹的绑定核验。

@@ -277,6 +277,9 @@ def water_candidates(frames, request, sources, atoms):
         crop = frame["shell"]
         ids = crop["particle_ids"]
         candidate = crop["nearest_water"] = {}
+        fixed = request.get("fixed_oxygen_id")
+        if fixed is not None:
+            candidate.update(selection="fixed_water", fixed_oxygen_id=fixed)
         labels = crop.get("symbols")
         if declared is not None:
             supplied = [declared[i] for i in ids]
@@ -300,6 +303,14 @@ def water_candidates(frames, request, sources, atoms):
                 tuple(sorted(g["particle_ids"])): next(i for i in g["particle_ids"] if elements[i] == "O")
                 for g in waters
             })
+        # Pin only the dimer partner; turnover still sees every shell member.
+        if fixed is not None:
+            waters = [
+                g for g in waters if fixed in g["particle_ids"] and elements[fixed] == "O"
+            ]
+            if not waters:
+                candidate.update(status="requested_water_not_in_shell")
+                continue
         if not waters:
             candidate.update(status="no_water_in_radius")
             continue

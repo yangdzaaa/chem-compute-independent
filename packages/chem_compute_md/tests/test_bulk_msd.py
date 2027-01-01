@@ -488,6 +488,12 @@ def test_nearest_water_uses_closest_site_and_topology_not_input_group_order():
     assert h["source"] == "b" * 64 + ":seed=17:segment=1:frame=0:topology=" + "a" * 64
     assert h["frames"][0]["positions"][1][0] == -0.25
     assert h["frames"][0]["symbols"] == ["O", "H", "H", "Na"]
+    water_candidates([frame], options | dict(fixed_oxygen_id=0), sources, 8)
+    assert crop["nearest_water"]["handoff"] == h
+    for not_water_oxygen in (1, 7):
+        water_candidates([frame], options | dict(fixed_oxygen_id=not_water_oxygen), sources, 8)
+        assert crop["nearest_water"]["status"] == "requested_water_not_in_shell"
+        assert "handoff" not in crop["nearest_water"]
     water_candidates([frame], options | dict(equilibrated_after_ps=0.6), sources, 8)
     assert (
         crop["nearest_water"]["status"] == "before_window"
@@ -598,6 +604,16 @@ def test_shell_bonds_match_indexed_endpoints_not_water_rank(tmp_path):
     for key, oxygen in (("entered", 3), ("retained", 0)):
         water = change[key][0]
         assert water["oxygen_id"] == oxygen and water["hbond_edges"] == dict(before=0, after=1, delta=1)
+    # Keep the entering water, not the always-closer O0. Never substitute O0
+    # on the earlier frame where the specified partner is outside the shell.
+    args["shell"]["nearest_water"].update(fixed_oxygen_id=3)
+    pinned = analyze_segments(**args, hbonds=spec, resume_state=prior["resume_state"])
+    assert pinned["water_shell_change"] == change
+    inside, outside = [s["shell"]["nearest_water"] for s in pinned["indexed_snapshots"]]
+    assert inside["selection"] == "fixed_water" and inside["fixed_oxygen_id"] == 3
+    assert inside["water"]["particle_ids"] == [3, 4, 5]
+    assert outside["status"] == "requested_water_not_in_shell" and "water" not in outside
+    args["shell"]["nearest_water"].pop("fixed_oxygen_id")
     unknown = analyze_segments(**args, hbonds=spec | dict(triples=[[0, 1, 6]]))
     assert unknown["water_shell_change"]["entered"][0]["hbond_edges"] is None
     with pytest.raises(ValueError, match="donor molecule"):
