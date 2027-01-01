@@ -388,7 +388,7 @@ def molecular_sheets(book, document):
                 "forward_barrier_kj_mol", "reverse_barrier_kj_mol", "kind", "participants", "analysis_id",
                 "solvation_keywords_by_species", "declared_reaction", "electrons", "protons", "ph",
                 "reference_ph", "reference_mode", "delta_delta_g_ev", "cycle_delta_g_ev",
-                "included_standard_shift_kj_mol",
+                "included_standard_shift_kj_mol", "irc_sides",
             ],
             ({**r, **context(run)} for run in runs for r in run.get("reactions", [])),
         )
@@ -1128,7 +1128,7 @@ def molecular_sheets(book, document):
             "protons",
             "analysis_ids",
             "reason",
-            "solvation_keywords_by_species", "declared_reaction", "reference_conditions", "included_standard_shift_kj_mol",
+            "solvation_keywords_by_species", "declared_reaction", "reference_conditions", "included_standard_shift_kj_mol", "irc_sides",
         ],
         document["reactions"],
     )

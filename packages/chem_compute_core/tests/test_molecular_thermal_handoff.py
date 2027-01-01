@@ -7898,3 +7898,88 @@ def test_frequency_maps_compose_from_deck_then_reopen_for_sp(analysis, engine, w
     assert row["status"] == "used", row
     assert row["g_hartree"] == pytest.approx(-75.19)
     assert row["atom_map"] == freq_map and row["optimization"]["atom_map"] == parent_in_freq_order
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_one_verified_irc_supports_both_equations_and_reopened_reverse_levels(analysis, engine):
+    from chem_compute_core.molecular_reactions import KJ
+    from packages.chem_compute_ops.tests.test_molecular_reactions import batch
+
+    root, call = analysis
+    batch(root, engine)
+    request = _example(engine, "irc_barrier")
+    request["output_stem"] = engine + "-reverse"
+    settings = request["parameters"]["prepare"]
+    # Common order O,H,C -> printed C,O,H. Keep physical branch names independent of the equation.
+    settings["parent_atom_map"] = [1, 2, 0]
+    settings["irc"].update(
+        atomnos=[8, 1, 6], expected_bonds={"reactant": [[1, 2]], "product": [[0, 1]]}
+    )
+    for item in (*settings["paths"].values(), *settings["minima"].values()):
+        item["atom_map"] = [1, 2, 0]
+    if engine == "orca":
+        for direction, before, after in (("forward", "1.85", "1.08"), ("reverse", "1.08", "1.85")):
+            path = root / (direction + ".out")
+            path.write_text(path.read_text().replace(before, after))
+        settings["irc"]["expected_assignment"] = {"forward": "reactant", "reverse": "product"}
+    done = call(**request)
+    assert done["status"] == "endpoints_matched" and not done["scientifically_qualified"]
+    assignment = done["endpoint_check"]["assignment"]
+    reaction = done["reaction_request"]
+    p = reaction["parameters"]
+    p["reactions"].append(
+        dict(label="back", reactants={"product": 1}, products={"reactant": 1}, ts="ts")
+    )
+    p["plot_reaction"] = dict(label="back")
+    chart = engine + "-back.plot.json"
+    report = call(**reaction, plot_path=chart)
+    outward, back = report["reactions"]
+    assert report["status"] == "complete" and report["plot"]["status"] == "saved", back
+    assert back["delta_g_kj_mol"] == pytest.approx(-outward["delta_g_kj_mol"])
+    assert back["forward_barrier_kj_mol"] == pytest.approx(outward["reverse_barrier_kj_mol"])
+    assert back["reverse_barrier_kj_mol"] == pytest.approx(outward["forward_barrier_kj_mol"])
+    (binding,) = back["irc_sides"]
+    assert binding["reactants"] == outward["irc_sides"][0]["products"]
+    assert binding["products"] == outward["irc_sides"][0]["reactants"]
+    for side, role in (("reactants", "product"), ("products", "reactant")):
+        assert (
+            binding[side]["species"]
+            == binding[side]["role"]
+            == assignment[binding[side]["direction"]]
+            == role
+        )
+    assert report["conformers"][-1]["irc"]["assignment"] == assignment
+    doc = call(tool="visualization_scientific_plot", operation="load", path=chart)["document"]
+    assert doc["y_axis"]["unit"] == "kJ/mol" and "back" in doc["title"]
+    for data, energy, species in zip(
+        doc["datasets"], (0, 0.03 * KJ, 0.01 * KJ), ("product", "ts", "reactant"), strict=True
+    ):
+        assert data["points"][0]["y"] == pytest.approx(energy)
+        assert f"{energy:+.2f}" in data["label"]
+        point = data["source"]["point_sources"]["left"]
+        assert point["reaction"]["irc_sides"] == [binding]
+        (member,) = point["members"]
+        assert (
+            member["species"] == species
+            and member["atom_map"] == [1, 2, 0]
+            and member["state"] == [0, 2]
+        )
+    workbook = engine + "-back.xlsx"
+    call(operation="export_data", document=report, format="xlsx", output_path=workbook)
+    book = load_workbook(root / workbook, read_only=True)
+    keys, _, values = book["Reactions"].values
+    book.close()
+    exported = dict(zip(keys, values, strict=True))
+    assert json.loads(exported["irc_sides"]) == [binding]
+    for field in ("delta_g_kj_mol", "forward_barrier_kj_mol", "reverse_barrier_kj_mol"):
+        assert exported[field] == pytest.approx(back[field])
+
+    # The same atoms and route from a different minimum cannot complete either equation.
+    p["species"]["reactant"]["conformers"][0] = dict(
+        path="second.out", degeneracy=1, atom_map=[1, 2, 0]
+    )
+    rejected = call(**reaction, plot_path=engine + "-wrong.plot.json")
+    assert rejected["plot"]["status"] == "blocked"
+    for row in rejected["reactions"]:
+        assert row["reason"] == "irc_endpoint_outside_reaction:reactant"
+        assert "forward_barrier_kj_mol" not in row and "irc_sides" not in row

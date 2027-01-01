@@ -610,6 +610,37 @@ def _molecular_terms(
     return balance
 
 
+def _irc_sides(
+    ts: str, left: dict[str, int], right: dict[str, int], conformers: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Match both ends for each used TS. IRC branch names do not orient a chemical equation."""
+    # Used stationary segments are unique across species (see duplicate_conformer_use_degeneracy).
+    names = left.keys() | right.keys()
+    used = {
+        (c["sha256"], c["segment_index"]): c
+        for c in conformers if c["status"] == "used" and c["species"] in names
+    }
+    bindings = []
+    for member in conformers:
+        if member["species"] != ts or member["status"] != "used":
+            continue
+        path = member["irc"]
+        ends = {}
+        for direction, role in path["assignment"].items():
+            record = path["records"][role]
+            match = used.get((record["sha256"], record["segment"]["segment_index"]))
+            if match is None:
+                raise ValueError("irc_endpoint_outside_reaction:" + role)
+            ends[role] = dict(direction=direction, role=role, species=match["species"], index=match["index"])
+        a, b = ends["reactant"], ends["product"]
+        if a["species"] not in left or b["species"] not in right:
+            if b["species"] not in left or a["species"] not in right:
+                raise ValueError("irc_endpoints_not_on_opposite_sides")
+            a, b = b, a
+        bindings.append(dict(ts_index=member["index"], reactants=a, products=b))
+    return bindings
+
+
 def _reaction(row, reaction, species, ensembles, conformers):
     check_isotopes = any(
         "isotope_masses_amu" in species[name]
@@ -665,19 +696,7 @@ def _reaction(row, reaction, species, ensembles, conformers):
             or inventory(species[ts]) != atoms
         ):
             raise ValueError("ts_unavailable_or_unbalanced")
-        for r in conformers:
-            if r["species"] != ts or r["status"] != "used":
-                continue
-            for role, side_names in (("reactant", left), ("product", right)):
-                endpoint = r["irc"]["records"][role]
-                if not any(
-                    c["species"] in side_names
-                    and c["status"] == "used"
-                    and c["sha256"] == endpoint["sha256"]
-                    and c["segment_index"] == endpoint["segment"]["segment_index"]
-                    for c in conformers
-                ):
-                    raise ValueError("irc_endpoint_outside_reaction:" + role)
+        row["irc_sides"] = _irc_sides(ts, left, right, conformers)
         names.add(ts)
         g = ensembles[ts]["g_hartree"]
         row.update(ts=ts, forward_barrier_kj_mol=(g - a) * KJ, reverse_barrier_kj_mol=(g - b) * KJ)
