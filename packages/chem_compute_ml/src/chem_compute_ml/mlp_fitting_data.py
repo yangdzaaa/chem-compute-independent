@@ -740,6 +740,14 @@ def mace_label_extxyz(entries, *, omit_labels=False):
     return buffer.getvalue(), missing_stress
 
 
+def check_qe_widths(widths):
+    if len(widths) > 1:
+        raise MlpError("incompatible_qe_smearing_contract", {
+            "degauss_ry": sorted(w for w in widths if w is not None),
+            "undeclared": None in widths,
+        })
+
+
 def check_dataset(frames, *, require_train=True, geometries_in_order=None):
     """Enforce independent parent, trajectory, and source artifacts across splits."""
     splits = {frame.split for frame in frames}
@@ -747,6 +755,9 @@ def check_dataset(frames, *, require_train=True, geometries_in_order=None):
         raise MlpError("train_and_test_splits_required")
     lineage = {label_lineage(frame.source) for frame in frames}
     if len(lineage) != 1:
+        check_qe_widths({
+            c.degauss_ry if (c := frame.source.qe_smearing_contract) else None for frame in frames
+        })
         raise MlpError("incompatible_method_or_energy_reference")
     groups = {}
     frame_ids, source_frames, geometries = set(), set(), {}

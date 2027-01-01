@@ -15,6 +15,7 @@ from chem_compute_ml.mlp_fitting_data import (
     MlpGeometry,
     MlpLabeledFrame,
     canonical_labels,
+    check_qe_widths,
     cyclic_geometry_keys,
     digest,
     frame_groups,
@@ -595,8 +596,17 @@ def revise_published_dataset(rows, previous, expected, removals, directory, deco
         if selected is None or selected["entries"].get(frame_id) is not entry
     )
     lineage = {entry["lineage_sha256"] for entry in chain(entries.values(), retired.values())}
+    # Keep the exact width in the manifest for diagnostics on incremental
+    # revisions without having to reopen an arbitrary historical shard.
+    widths = {
+        (entry["frame"]["source"].get("qe_smearing_contract") or {}).get("degauss_ry")
+        for entry in chain(entries.values(), retired.values())
+    }
     if previous and previous.get("lineage_sha256"):
         lineage.add(previous["lineage_sha256"])
+        widths.add((previous.get("qe_smearing_contract") or {}).get("degauss_ry"))
+    check_qe_widths(widths)
+    width = next(iter(widths), None)
     if len(lineage) > 1:
         raise MlpError("incompatible_method_or_energy_reference")
     if previous is None:
@@ -634,6 +644,7 @@ def revise_published_dataset(rows, previous, expected, removals, directory, deco
         "dataset_sha256": digest({bucket: ref["sha256"] for bucket, ref in refs.items()}),
         "parent_dataset_sha256": previous["dataset_sha256"] if previous else None,
         "lineage_sha256": next(iter(lineage), None),
+        **({"qe_smearing_contract": dict(kind="gaussian", degauss_ry=width)} if width is not None else {}),
         "frame_count": frame_count,
         "withdrawn_frame_count": retired_count,
         "checked_labels": updated,

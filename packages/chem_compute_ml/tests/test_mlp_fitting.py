@@ -670,3 +670,35 @@ def test_step_lr_epoch_restart_matches_uninterrupted_fit_and_rejects_damage(spec
             expected = "rng_state"
         rejected = fit_mlp(request, snapshot=damaged, on_epoch=(2, lambda *_: pytest.fail("trained after damaged checkpoint")))
         assert rejected["code"] == f"mlp_epoch_invalid_{expected}", (kind, rejected)
+
+
+def test_ase_qe_gaussian_width_survives_fit_lineage_and_mace_export():
+    from chem_compute_ml.mlp_fitting_data import check_dataset
+
+    def read(index, fields):
+        row = frame(index, 2.5)
+        binding = {k: row[k] for k in ("frame_id", "source", "split", "trajectory_id", "parent_id")}
+        text = (
+            '2\nLattice="9 0 0 0 9 0 0 0 9" Properties=species:S:1:pos:R:3:forces:R:3 '
+            f"free_energy=-3 {fields}\nNa 0 0 0 0 0 0\nCl {2.5+index*.1} 0 0 0 0 0\n"
+        )
+        sha = sha256(text.encode()).hexdigest()
+        binding["source"].update(energy_kind="free_energy", source_sha256=sha)
+        return labeled_frames_from_extxyz(text, sha, [binding])[0]
+
+    fields = "qe_smearing=gaussian qe_degauss_ry="
+    row = read(0, fields + ".02")
+    assert row["source"]["qe_smearing_contract"] == dict(kind="gaussian", degauss_ry=.02)
+    exported, _ = mace_label_extxyz([dict(frame=row, label_sha256=digest(row))])
+    assert next(read_extxyz(io.StringIO(exported))).info["qe_degauss_ry"] == .02
+
+    def check(other):
+        check_dataset([MlpLabeledFrame.model_validate(r) for r in (row, other)], require_train=False)
+
+    check(read(1, fields + ".020"))
+    for different in (fields + ".04", fields + ".02000001", ""):
+        with pytest.raises(MlpError, match="incompatible_qe_smearing_contract"):
+            check(read(1, different))
+    for invalid in ("qe_smearing=gaussian", "qe_degauss_ry=.02", fields + "0", fields + "NaN"):
+        with pytest.raises(MlpError, match="invalid_extxyz_qe_smearing"):
+            read(1, invalid)
