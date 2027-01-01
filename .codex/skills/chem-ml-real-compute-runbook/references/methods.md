@@ -618,6 +618,26 @@ zero-based; neither page order nor a filename establishes identity.
   on a digest error. The inspection does not edit data, retrain a model or
   certify a previous fit. Rebuild affected labels separately before use.
 
+**Check a potential on that frame without a dynamics candidate.** In
+`mlip_compare_model_agreement` set `result_rows=[]`. For each `aligned_frames`
+row use `dataset_reference={item,state}` instead of `dft`. Pass one intact
+`dataset_export.items[]` as `item` and use its `frame_id` as `candidate_id`.
+Keep the review above: a reported mismatch prevents comparison of that item.
+The label digest checks consistency, not authenticity. Supply `state.active_mask`
+in exported geometry order from the original constraints, never inferred from
+zero forces. Give the matching charge and magnetic state when known. Use
+`mask_basis` on row and both sides for partial masks. Supply `ml` with its
+own geometry, mask and raw forces, and `atom_map[i]` mapping exported geometry
+index i to ML index. The label's own force permutation is applied separately.
+
+Read `groups.all.vector_rmse`, `max_vector_error`, `direction_comparable_n`,
+`mean_cosine` and their `active` counterparts. A small net force error can
+hide opposite atom errors. `model_energy_ev_per_cell` and
+`dataset_ref.energy_ev_per_cell` are separate values, not a residual across
+different reference zeros. These rows are observations, including for the
+training split. Do not count them as independent validation or pool them
+with a ranking panel.
+
 With the MACE 0.3.16 interpreter and three separately saved partitions, the
 periodic H₂ smoke case uses the following arguments in an isolated evidence
 directory. Set the atomic reference for the actual method and species. The

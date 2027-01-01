@@ -570,7 +570,14 @@ def align(rows, *, allow_pending_references=False):
         try:
             if not is_identifier(name) or not is_identifier(key):
                 raise ValueError("missing_comparison_identity")
-            if "trajectory_reference" in row:
+            if "dataset_reference" in row:
+                from chem_compute_ml.trajectory_reference import adapt_dataset_reference
+
+                ml = row["ml"]
+                dft, report["dataset_ref"] = adapt_dataset_reference(row, digest)
+                row = {**row, "dft": dft}
+                normalized[index] = row
+            elif "trajectory_reference" in row:
                 from chem_compute_ml.trajectory_reference import adapt_trajectory_reference
 
                 ml, dft = adapt_trajectory_reference(row, digest)
@@ -654,6 +661,15 @@ def align(rows, *, allow_pending_references=False):
                     raise ValueError("conflicting_" + field)
             report["input_sha256"] = digest(row)
             metrics = compare_frame(row)
+            if "dataset_ref" in report:
+                # Report separately; an empirical potential need not share a DFT zero.
+                value = ml.get("energy_ev")
+                if not compatible_energy_units(row, ml):
+                    report["model_energy_issue"] = "energy_unit_conflict"
+                elif type(value) not in (int, float) or not isfinite(value):
+                    report["model_energy_issue"] = "missing_finite_energy"
+                else:
+                    report["model_energy_ev_per_cell"] = value
             report["geometry_checked"] = not row.get("endpoint")
             report["electronic_checks"] = dict(
                 electronic_checks(ml, dft),

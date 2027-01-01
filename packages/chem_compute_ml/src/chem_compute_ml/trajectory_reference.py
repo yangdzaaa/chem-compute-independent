@@ -91,6 +91,47 @@ def adapt_trajectory_reference(row, digest):
         raise ValueError("trajectory_prediction_geometry_mismatch")
     if ml.get("active_mask") != selected_mask:
         raise ValueError("trajectory_prediction_constraint_mismatch")
+    return ml, _reference(frame, state, digest, digest(bundle["label"]))
+
+
+def adapt_dataset_reference(row, digest):
+    """Read an exported dataset item without inventing a dynamics candidate."""
+    if "trajectory_reference" in row or "dft" in row or row.get("endpoint"):
+        raise ValueError("ambiguous_dataset_reference")
+    reference = row["dataset_reference"]
+    item, state = reference["item"], reference["state"]
+    frame = MlpLabeledFrame.model_validate(item["frame"])
+    pin = label_digest(item["frame"])
+    if (
+        item["label_sha256"] != pin
+        or row["candidate_id"] != frame.frame_id
+        or item["frame_id"] != frame.frame_id
+        or item["parent_id"] != frame.parent_id
+        or item["split"] != frame.split
+        or item["source_sha256"] != frame.source.source_sha256
+        or item["source_frame_index"] != frame.source.source_frame_index
+    ):
+        raise ValueError("dataset_label_identity_mismatch")
+    review = item.get("ase_review", {})
+    if "ase_review" in item and (
+        review.get("status") != "match" or review.get("replayed_label_sha256") != pin
+    ):
+        raise ValueError("dataset_source_review_required")
+    if state.get("force_basis", "raw") != "raw" or not compatible_force_units(state):
+        raise ValueError("dataset_raw_force_reference_required")
+    dft = _reference(frame, state, digest, pin)
+    # No proof the supplied model was blind to this export, even for split=test.
+    dft["label_scope"] = "observation"
+    info = dft.pop("trajectory_ref")
+    info.update(
+        method_ref=frame.source.method_ref, ase_review=review.get("status", "not_rechecked"),
+        energy_ev_per_cell=dft["energy_ev"], source_force_unit=frame.force_unit,
+        mask_source="caller", label_scope="observation",
+    )
+    return dft, info
+
+
+def _reference(frame, state, digest, pin):
     _, energy, forces, _ = canonical_labels(frame)
     source = frame.source
     electronic = source.electronic_state
@@ -103,7 +144,7 @@ def adapt_trajectory_reference(row, digest):
         or (spin == "nonmagnetic" and electronic.multiplicity != 1)
     ):
         raise ValueError("trajectory_label_electronic_state_mismatch")
-    return ml, dict(
+    return dict(
         geometry=frame.geometry.model_dump(mode="json"),
         force_basis="raw",
         forces_ev_per_angstrom=forces.tolist(),
@@ -131,6 +172,6 @@ def adapt_trajectory_reference(row, digest):
             source_frame_index=source.source_frame_index,
             evidence_kind=source.evidence_kind,
             split=frame.split,
-            label_sha256=digest(bundle["label"]),
+            label_sha256=pin,
         ),
     )

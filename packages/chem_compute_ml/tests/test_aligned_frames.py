@@ -163,6 +163,48 @@ def test_missing_trajectory_or_invalid_applicability_isolated_from_other_groups(
     assert out["aligned"]["summary"]["qualification"]["comparable"] == 3
 
 
+def test_exported_label_without_dynamics_is_diagnostic_only(call):
+    from ase.units import Bohr, Hartree
+
+    row = deepcopy(batch()["aligned_frames"][0])
+    dft = row.pop("dft")
+    dft["geometry"]["pbc"] = row["ml"]["geometry"]["pbc"] = [True] * 3
+    source = dict(
+        evidence_kind="replay", source_ref="ase", source_sha256="b" * 64, source_frame_index=2,
+        source_version="v1", method_ref="pbe", energy_reference="same_composition",
+        energy_kind="free_energy", electronic_converged=True,
+    )
+    label = dict(
+        frame_id=row["candidate_id"], parent_id=row["parent_id"], trajectory_id="t0",
+        split="train", geometry=dft["geometry"], force_basis="raw", energy=1.0, energy_unit="Ha",
+        forces=[[0, 0, Bohr / Hartree], [0, 0, 0], [0, 0, 0]], force_unit="Ha/bohr",
+        label_to_geometry=[1, 2, 0], force_species=["N", "O", "Cu"], source=source,
+    )
+    item = dict(
+        frame=label, label_sha256=label_digest(label), source_frame_index=2,
+        source_sha256=source["source_sha256"], split="train", parent_id=label["parent_id"],
+        frame_id=label["frame_id"],
+    )
+    state = {key: dft[key] for key in ("charge", "magnetic_state", "active_mask")}
+    row["dataset_reference"] = dict(item=item, state=state)
+
+    def check():
+        return call(dict(result_rows=[], aligned_frames=[row]))["aligned"]["frames"][0]
+
+    result = check()
+    assert result["reason"] == "reference_observation_only"
+    assert result["dataset_ref"]["energy_ev_per_cell"] == pytest.approx(Hartree)
+    assert result["groups"]["all"]["active"]["max_vector_error"] == pytest.approx(2)
+    assert result["groups"]["all"]["direction_comparable_n"] == 1
+    assert result["groups"]["all"]["mean_cosine"] == pytest.approx(-1)
+    row["ml"]["energy_unit"] = "eV/atom"
+    assert check()["model_energy_issue"] == "energy_unit_conflict"
+    item["ase_review"] = dict(status="matches_energy_instead_of_free_energy")
+    assert check()["reason"] == "dataset_source_review_required"
+    label["energy"] = 2.0
+    assert check()["reason"] == "dataset_label_identity_mismatch"
+
+
 def test_trajectory_candidate_label_receipt(call):
     from ase.units import Hartree
     from chem_compute_ml.trajectory_reference import adapt_trajectory_reference
