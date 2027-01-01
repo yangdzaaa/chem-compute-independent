@@ -24,21 +24,35 @@ PROGRESS_BLOCK_BYTES = 256 * 1024
 # is not necessarily the cause (e.g. memory allocation during an SCF).
 _FAILURE_LINES = re.compile(
     rb"(?im)^[ \t]*+(?![.\d+-])(?:(?P<gaussian>#[pnt]?[ \t]+)|(?P<orca>(?:\|[ \t]*\d+>[ \t]*)?![ \t]*)"
+    rb"|(?P<scheduler>slurmstepd:[ \t]*error:[ \t]*)"
     rb"|(?P<normal>Normal termination of Gaussian\b|\*+[ \t]*ORCA TERMINATED NORMALLY\b)"
     rb"|(?P<terminal>(?:ORCA finished by )?error termination\b|ORCA terminated abnormally\b)"
-    rb"|(?:\*+[ \t]*)?(?:ERROR[ \t]*:[ \t]*)?(?:"
+    rb"|(?:\*+[ \t]*)?(?:WARNING[ \t:!]+)?(?:ERROR[ \t]*:[ \t]*)?(?:"
     rb"(?P<basis_error>Basis set data is not found|(?:There are )?No basis functions (?:assigned to|on) atom\b)"
     rb"|(?P<memory_error>galloc:[ \t]*(?:could not|failed to) allocate|malloc failed|out[- ]of[- ]memory\b"
     rb"|(?:not enough|insufficient) memory\b)"
-    rb"|(?P<scf_convergence>Convergence failure[ \t]*--[ \t]*run terminated|SCF (?:has )?not converged\b)"
-    rb"|(?P<opt_convergence>Optimization stopped\b|The optimization did not converge\b)))"
+    rb"|(?P<scf_convergence>Convergence failure[ \t]*--[ \t]*run terminated|SCF (?:(?:has )?not converged|did not converge|failed to converge)\b)"
+    rb"|(?P<optimization_step_limit>Maximum number of optimization cycles reached\b|Number of steps exceeded\b"
+    rb"|(?:The )?optimization did not converge but reached the maximum number of optimization cycles\b)"
+    rb"|(?P<opt_convergence>Optimization stopped\b|(?:The )?optimization (?:did not converge|has not converged)\b)))"
+    rb"|^[ \t]*--[ \t]+(?P<step_limit_gaussian>Number of steps exceeded\b)"
 )
 _REQUESTED_STEP = re.compile(rb"(?i)(?:^|[ \t])(Opt(?:TS)?|(?:Num|An)?Freq|SP|IRC)(?=[ \t=(]|$)")
+
+
+_SCHEDULER_LINE = re.compile(
+    rb"(?i)(?:\*+[ \t]+(?:JOB|STEP)[ \t]+(?P<timeout>[0-9][0-9_.+a-z-]*)[ \t]+"
+    rb"(?:ON[ \t]+[^\s]+[ \t]+)?CANCELLED\b[^\r\n]*?\bDUE TO TIME LIMIT\b"
+    rb"|Detected[ \t]+[1-9]\d*[ \t]+oom[-_]kill events? in StepId=(?P<oom>[0-9][0-9_.+a-z-]*?)(?=\.[ \t]|\s|$))"
+)
 
 
 def _observe_selected(
     state: dict[str, Any], spec: dict[str, Any], offset: int, complete: bytes,
 ) -> None:
+    line = state.get("observed_complete_lines", 0) + 1
+    state["observed_complete_lines"] = line - 1 + complete.count(b"\n")
+    cursor = 0
     starts = state.get("starts", [0])
     segment = spec.get("segment_index")
     if segment is None:
@@ -55,6 +69,8 @@ def _observe_selected(
             segment=segment, start_byte=start, requested_steps=[], symptoms={},
         )
     for match in _FAILURE_LINES.finditer(complete, max(0, start - offset), stop - offset):
+        line += complete.count(b"\n", cursor, match.start())
+        cursor = match.start()
         tag = match.lastgroup
         if tag in ("gaussian", "orca"):
             if tag == spec["engine"] and "termination_byte" not in record:
@@ -63,13 +79,32 @@ def _observe_selected(
                     label = step.decode().lower()
                     if label not in record["requested_steps"]:
                         record["requested_steps"].append(label)
+        elif tag == "scheduler":
+            # A line in a combined stdout file is not proof of task identity.
+            # Retain each scheduler job/step separately and never turn it
+            # into an engine termination or replace the parser's reason.
+            if "normal_termination_byte" not in record:
+                evidence = _SCHEDULER_LINE.match(complete, match.end(), min(stop - offset, match.end() + 512))
+                if evidence:
+                    code = "time_limit" if evidence["timeout"] else "oom_kill"
+                    job = (evidence["timeout"] or evidence["oom"]).decode()
+                    notices = record.setdefault("scheduler_notices", {})
+                    if len(notices) < 16:
+                        notices.setdefault(code + ":" + job, dict(
+                            code=code, job_or_step=job, start_byte=offset + match.start(tag),
+                            task_binding="unverified_log_text", line=line,
+                        ))
+                    elif code + ":" + job not in notices:
+                        record["scheduler_notices_truncated"] = True
         elif tag == "normal":
+            record["normal_termination_line"] = line
             record["normal_termination_byte"] = offset + match.start()
         elif tag == "terminal" and "termination_byte" not in record:
             tail = complete[match.end():match.end() + 512].split(b"\n", 1)[0]
             if ((match[tag].lower().startswith(b"orca") and spec["engine"] != "orca")
                     or (spec["engine"] == "orca" and tail.strip().lower().startswith(b"via lnk1e"))):
                 continue
+            record["termination_line"] = line
             record["termination_byte"] = offset + match.start(tag)
             module = re.search(rb"(?i)\b(l\d+\.exe)\b", tail) if spec["engine"] == "gaussian" else (
                 re.match(rb"(?i)[ \t]+in[ \t]+([a-z][\w-]*)\b", tail)
@@ -77,8 +112,9 @@ def _observe_selected(
             if module:
                 record["reported_module"] = module[1].decode()
         elif tag and "termination_byte" not in record and "normal_termination_byte" not in record:
-            record["symptoms"].setdefault(tag, dict(
-                code=tag, marker=match[tag][:180].decode(), start_byte=offset + match.start(tag),
+            code = "optimization_step_limit" if tag == "step_limit_gaussian" else tag
+            record["symptoms"].setdefault(code, dict(
+                code=code, line=line, marker=match[tag][:180].decode(), start_byte=offset + match.start(tag),
             ))
 
 
@@ -277,7 +313,7 @@ def snapshot(files, cache, reader, version, spec, refresh):
             spec.get("segment_index"),
             "parts" if "parts" in spec else "file",
             spec.get("include_evidence", False),
-            "poll.v13",
+            "poll.v14",
         ]
     )
     target = cache / (key + ".json")
@@ -565,12 +601,25 @@ def snapshot(files, cache, reader, version, spec, refresh):
             except (ValueError, IndexError, OverflowError) as exc:
                 row["reason"] = str(exc)
                 observed = state.get("selected_observations", {})
-                if "termination_byte" in observed and "normal_termination_byte" not in observed:
+                normal = "normal_termination_byte" in observed
+                failed = "termination_byte" in observed
+                symptoms = observed.get("symptoms", {})
+                notices = observed.get("scheduler_notices", {})
+                # ORCA can reach MaxIter and exit normally. Keep that
+                # distinction, and don't invent an engine exit for an
+                # incomplete scheduler-interrupted log.
+                stopped = normal and row["reason"] == "orca_optimization_not_converged" and symptoms
+                if (failed and not normal) or (stopped and not failed) or (not normal and notices):
                     row["failure_evidence"] = {
-                        **observed, "scope": "selected_segment", "termination": "error",
-                        "symptoms": sorted(observed["symptoms"].values(), key=lambda item: item["start_byte"]),
+                        **observed, "scope": "selected_segment",
+                        "termination": "normal" if normal else "error" if failed else "unconfirmed",
+                        "symptoms": sorted(symptoms.values(), key=lambda item: item["start_byte"]),
                         "historical": observed["segment"] != p["segment"],
                     }
+                    if notices:
+                        row["failure_evidence"]["scheduler_notices"] = sorted(
+                            notices.values(), key=lambda item: item["start_byte"],
+                        )
         with opened(files, spec) as current:
             if stamp(stream) != before or stamp(current) != before:
                 raise ValueError("source_changed_during_analysis_read")

@@ -818,6 +818,7 @@ def molecular_sheets(book, document):
         modes = []
         scan_points = []
         failures: list[dict[str, Any]] = []
+        notices = []
         for index, row in enumerate(document["rows"], 1):
             evidence = row.get("evidence", {})
             printed = row.get("printed_electronic", {})
@@ -829,11 +830,14 @@ def molecular_sheets(book, document):
                     if action and len(json.dumps(action, ensure_ascii=False)) > 32767:
                         action = {"sheet": "Scientific data", "output": index}
                     actions[key] = action
+                for item in failure.get("scheduler_notices", []):
+                    notices.append(dict(output=index, path=row["path"], segment=failure["segment"],
+                                        truncated=failure.get("scheduler_notices_truncated", False), **item))
                 for symptom in failure["symptoms"] or [{}]:
                     failures.append({
                         **{k: row.get(k) for k in ("engine", "path", "sha256", "manifest_sha256", "task_id")},
                         **failure, "output": index, "code": symptom.get("code"), "marker": symptom.get("marker"),
-                        "marker_byte": symptom.get("start_byte"), **actions,
+                        "marker_byte": symptom.get("start_byte"), "marker_line": symptom.get("line"), **actions,
                     })
             output_rows.append(dict(
                 row, output=index, segment=selected, evidence=compact_evidence(evidence) or None,
@@ -973,11 +977,15 @@ def molecular_sheets(book, document):
                  "raw_hartree", "offset_hartree", "energy_hartree"],
                 scan_points,
             )
+        if notices:
+            table("Scheduler notices", ["output", "path", "segment", "job_or_step", "code", "start_byte",
+                                        "line", "task_binding", "truncated"], notices)
         if failures:
             table(
                 "Failure evidence",
                 ["output", "engine", "path", "segment", "historical", "start_byte", "requested_steps",
-                 "termination", "reported_module", "termination_byte", "code", "marker", "marker_byte",
+                 "termination", "reported_module", "termination_byte", "termination_line", "normal_termination_byte",
+                 "normal_termination_line", "code", "marker", "marker_byte", "marker_line",
                  "sha256", "manifest_sha256", "task_id", "prior_segments_request", "prior_optimization"],
                 failures,
             )

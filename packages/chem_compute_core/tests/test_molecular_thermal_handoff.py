@@ -7418,3 +7418,84 @@ def test_import_last_selector_reuses_exact_segment_without_stale_metadata(
         assert current["document"]["data"]["atomcoords"] != one["data"]["atomcoords"]
     finally:
         path.unlink()
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_selected_step_limit_and_unbound_scheduler_notices_are_distinct(analysis, engine):
+    root, call = analysis
+    path = root / f"limits-{engine}.out"
+    src = dict(_example(engine, "thermal_sources")["parameters"]["sources"][0], path=path.name)
+    opt = _outputs(engine, "e" * 64)[0][0]
+    if engine == "orca":
+        sep = "INPUT FILE\n"
+        pre = opt.split("THE OPTIMIZATION HAS")[0] + "FINAL SINGLE POINT ENERGY -75.0\n"
+        marker = "MAXIMUM NUMBER OF OPTIMIZATION CYCLES REACHED"
+        limit = f"*** {marker} ***\n****ORCA TERMINATED NORMALLY****\n"
+        electronic = "SCF DID NOT CONVERGE\nORCA finished by error termination in SCF\n"
+    else:
+        sep = "--Link1--\n"
+        pre = opt.split("Optimization completed")[0]
+        marker = "Number of steps exceeded"
+        limit = f" Optimization stopped.\n    -- {marker}, NStep= 10\n Error termination via Lnk1e in l9999.exe\n"
+        electronic = (
+            "Convergence failure -- run terminated.\nError termination via Lnk1e in l502.exe\n"
+        )
+
+    def review(*sources):
+        return call(
+            operation="output_summaries", parameters=dict(sources=list(sources), detail="compact")
+        )
+
+    path.write_text(sep.join([opt, pre + limit, pre + electronic]))
+    pending, prior, scf = review(dict(src, segment_index=1), dict(src, segment_index=0), src)[
+        "rows"
+    ]
+    assert pending["status"] == "blocked" and "energy_hartree" not in pending
+    assert prior["status"] == "available" and "failure_evidence" not in prior
+    assert [v["code"] for v in scf["failure_evidence"]["symptoms"]] == ["scf_convergence"]
+    reason = pending["failure_evidence"]
+    assert reason["segment"] == 1 and reason["historical"]
+    assert reason["termination"] == ("normal" if engine == "orca" else "error")
+    issue = reason["symptoms"][-1]
+    assert issue["code"] == "optimization_step_limit"
+    assert marker in path.read_text().splitlines()[issue["line"] - 1]
+    assert path.read_bytes()[issue["start_byte"] :].startswith(marker.encode())
+    wall = "slurmstepd: error: *** JOB 123 ON host CANCELLED AT 2026-01-01T12:00:01 DUE TO TIME LIMIT ***"
+    oom = "slurmstepd: error: Detected 1 oom_kill event in StepId=124.batch. Some of the step tasks have been OOM Killed."
+    path.write_text(
+        opt
+        + sep
+        + pre
+        + "SCF has not yet converged\n"
+        + oom.replace("Detected 1", "Detected 0")
+        + "\n"
+        + wall
+    )
+    assert "failure_evidence" not in review(src)["rows"][0]
+    with path.open("a") as stream:
+        stream.write("\n" + wall + "\n" + oom + "\n")
+    report = review(src)
+    current = report["rows"][0]
+    assert current["reason"] == "normal_termination_pending"
+    item = current["failure_evidence"]
+    assert item["termination"] == "unconfirmed" and not item["symptoms"]
+    notices = item["scheduler_notices"]
+    assert [(v["job_or_step"], v["code"]) for v in notices] == [
+        ("123", "time_limit"),
+        ("124.batch", "oom_kill"),
+    ]
+    for v in notices:
+        assert v["task_binding"] == "unverified_log_text"
+        assert path.read_text().splitlines()[v["line"] - 1].startswith("slurmstepd:")
+    filename = engine + "-limits.xlsx"
+    call(operation="export_data", document=report, format="xlsx", output_path=filename)
+    book = load_workbook(root / filename, read_only=True)
+    header, timeout, memory = book["Scheduler notices"].values
+    assert (
+        timeout[header.index("line")] == notices[0]["line"]
+        and memory[header.index("job_or_step")] == "124.batch"
+    )
+    book.close()
+    path.write_text(opt + wall + "\n")
+    row = review(src)["rows"][0]
+    assert row["status"] == "available" and "failure_evidence" not in row

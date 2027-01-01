@@ -330,6 +330,8 @@ Multiwfn 的 `analysis_reused=true` 表示复核了输入、附属文件、已�
 
 多步日志显式选择中断段时，查看 `output_summaries` 的 `failure_evidence`（XLSX “Failure evidence”）。按零基段号与字节位置回查已完整打印的错误终止行和症状；`requested_steps` 是输入请求，`reported_module` 是报告终止的模块，均不证明根因。`progress` 只追踪最新段；后续正常结束不会使此前段合格。症状为空时不要凭 Link 号断定 SCF 或结构失败。
 
+检查 `failure_evidence.symptoms` 的 code、line（一基文件行号）与 start_byte（零基）。例如 `optimization_step_limit` 对应明确的步数耗尽，不是电子不收敛；ORCA 可正常退出但优化未收敛。完整 Slurm 行只在选中段的 `scheduler_notices`（XLSX “Scheduler notices”）保留 time_limit 或 oom_kill、任务/步骤标识与位置；按来源去重，最多 16 组，超出有截断标记。它们没有绑定任务，不能代替调度系统终态；`termination=unconfirmed` 时先核实作业，不按日志片段自动重投。
+
 先复查前一步而非重做优化：如本段请求 MP2 单点，`optimization.prior_segments_request` 仍按 MP2 核对；另有 `optimization.prior_optimization.request` 时可选择按 SCF（Gaussian）或 FINAL（ORCA）读数复核旧结构。仅对通过模型、电子态和收敛检查的记录使用其 `followup_request`，不能用旧能量补本次单点。
 
 若最后一段不可续算，多段日志可查看 `optimization.prior_segments_request`，另行复核此前最多八段，`earlier_segments_omitted` 表示更早未列入的段数。这是同一份文件快照的独立审查，不代表末段或任务成功。先核对早期段的分子、标题和模型；日志有追加时先更新原报告。已锁定具体段摘要或限制读取预算时，不自动建议换段。
