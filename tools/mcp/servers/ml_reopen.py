@@ -99,6 +99,9 @@ class GroupedParity(SavedRegression):
     review: ResidualReview | None = None
     compare_to: SavedRegression | None = None
     feedback_round: bool = False
+    feedback_evidence: SavedRegression | None = Field(
+        default=None, description="Pinned mixed-table prediction result with follow_up plan and EMT feedback.",
+    )
     linear_feature: str | None = Field(default=None, min_length=1)
     evaluation_weights: dict[str, Annotated[float, Field(gt=0, le=1e12)]] = Field(default_factory=dict)
     export_format: Literal["csv", "svg", "aligned_csv"] | None = None
@@ -122,6 +125,22 @@ def parity_report(project: Path, request: JsonDict) -> JsonDict:
         (_read(project, options.compare_to), options.compare_to.expected_file_sha256)
         if options.compare_to else None
     )
+    feedback = None
+    if options.feedback_round and "table_audit" in receipt and "matrix" not in receipt and not options.feedback_evidence:
+        raise ValueError("mixed_feedback_comparison_requires_feedback_evidence")
+    if options.feedback_evidence:
+        if not options.feedback_round or options.scope != "independent_test" or not comparison:
+            raise ValueError("feedback_comparison_requires_independent_test_and_parent")
+        for fit in (receipt, comparison[0]):
+            _validated_training(fit, fit["artifact_sha256"])
+        stored = _read_project_json(project, options.feedback_evidence)
+        if "receipt" in stored:
+            stored = _receipt(stored, operation="predict_grouped_v1")
+        feedback = dict(
+            plan=stored["candidate_table"]["follow_up"] if "candidate_table" in stored else stored["plan"],
+            evidence=stored["emt_feedback"] if "emt_feedback" in stored else stored["feedback"],
+            file_sha256=options.feedback_evidence.expected_file_sha256,
+        )
     table_sha = None
     if options.source_table is not None:
         source = options.source_table
@@ -131,7 +150,7 @@ def parity_report(project: Path, request: JsonDict) -> JsonDict:
         receipt, options.expected_file_sha256, options.scope,
         options.evaluation_weights, options.export_format, options.linear_feature, table_sha, comparison, options.plot, options.feedback_round,
         review=options.review.model_dump() if options.review else None, layer=options.layer,
-        formula=options.expected_formula_sha256 is not None,
+        formula=options.expected_formula_sha256 is not None, feedback=feedback,
     )
 
 

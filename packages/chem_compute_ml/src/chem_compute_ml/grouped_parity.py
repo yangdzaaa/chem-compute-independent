@@ -485,14 +485,73 @@ def _feedback_link(current: JsonDict, previous: JsonDict) -> JsonDict:
     )
 
 
+def _mixed_feedback_link(current: JsonDict, previous: JsonDict, saved: JsonDict) -> JsonDict:
+    """A mixed table promotes rows in place. Require the same measured and unmeasured identities."""
+    plan, evidence = saved["plan"], saved["evidence"]
+    keys = ("plan_sha256", "artifact_sha256", "calculator", "reference", "results_file_sha256",
+            "observations", "original_file_sha256", "updated_file_sha256")
+    if (
+        not isinstance(plan, dict) or not isinstance(evidence, dict)
+        or digest({k: v for k, v in plan.items() if k != "plan_sha256"}) != plan["plan_sha256"]
+        or digest({k: evidence[k] for k in keys}) != evidence["evidence_sha256"]
+        or plan["plan_sha256"] != evidence["plan_sha256"]
+        or not plan["artifact_sha256"] == evidence["artifact_sha256"] == previous["artifact_sha256"]
+        or not plan["pool_sha256"] == evidence["original_file_sha256"] == previous["table_audit"]["file_sha256"]
+        or evidence["updated_file_sha256"] != current["table_audit"]["file_sha256"]
+    ):
+        raise ValueError("mixed_feedback_plan_or_evidence_mismatch")
+    old, new = previous["request"], current["request"]
+    observations = evidence["observations"]
+    chosen = {row["sample_id"]: row for row in plan["selected"]}
+    if (
+        not chosen or plan["status"] != "review_only" or not isinstance(observations, dict)
+        or chosen.keys() != observations.keys() or len(chosen) != len(plan["selected"])
+        or type(plan["budget"]) is not int or len(chosen) > plan["budget"]
+        or old["target"] != dict(name="energy", unit="eV", source="ASE_EMT")
+        or digest(dict(new, rows=old["rows"], candidates=old["candidates"])) != previous["request_sha256"]
+        or [r for r in new["rows"] if r["sample_id"] not in chosen] != old["rows"]
+        or [r for r in old["candidates"] if r["sample_id"] not in chosen] != new["candidates"]
+        or any(previous["dataset_version"]["partitions"][split] != current["dataset_version"]["partitions"][split]
+               for split in ("calibration", "test"))
+    ):
+        raise ValueError("mixed_feedback_requires_only_selected_training_additions")
+    candidates = {row["sample_id"]: row["values"] for row in old["candidates"]}
+    records = {row["sample_id"]: row for row in previous["table_audit"]["candidate_records"]}
+    labels = {row["sample_id"]: row for row in new["rows"]}
+    for key, pick in chosen.items():
+        row, obs, source = labels[key], observations[key], records[key]
+        if (
+            not isinstance(obs, dict) or row["split"] != "train" or row["values"] != candidates[key]
+            or not finite_number(obs["energy_ev"]) or row["label"] != obs["energy_ev"]
+            or row["settings_hash"] != digest(evidence["calculator"]) or row["reference"] != evidence["reference"]
+            or row["structure_sha256"] != obs["poscar_sha256"] or source["linked_partitions"]
+            or any(row[k] != obs[k] for k in ("task_id", "source_sha256"))
+            or any(not row[k] == source[k] == pick[k] for k in (
+                "material_id", "parent_id", "task_id", "source_sha256", "structure_sha256", "element",
+            ))
+            or any(row[k] != source[k] for k in ("species", "rotation_group", "material_class"))
+        ):
+            raise ValueError("mixed_feedback_label_or_source_mismatch:" + key)
+    return dict(
+        completed=sorted(chosen), plan_sha256=plan["plan_sha256"], evidence_file_sha256=saved["file_sha256"],
+        previous_artifact_sha256=previous["artifact_sha256"], current_artifact_sha256=current["artifact_sha256"],
+        training_rows_before=previous["dataset_version"]["partitions"]["train"]["count"],
+        training_rows_after=current["dataset_version"]["partitions"]["train"]["count"],
+        prior_plan_budget=plan["budget"], prior_plan_count=len(chosen),
+        scope="Retained model and feedback evidence only. Not a fresh test, issuer verification or authorization.",
+    )
+
+
 def _pair(
     receipt: JsonDict, reference: JsonDict, points: list[JsonDict], scope: str, weights: dict[str, float],
-    feedback_round: bool,
+    feedback_round: bool, feedback: JsonDict | None,
 ) -> JsonDict | None:
     """Validate both evaluations first; a partial intersection is never a comparison."""
     target, other, _ = _points(reference, scope, weights, None)
     request, second = receipt["request"], reference["request"]
-    link = _feedback_link(receipt, reference) if feedback_round else None
+    link = None
+    if feedback_round:
+        link = _mixed_feedback_link(receipt, reference, feedback) if feedback else _feedback_link(receipt, reference)
     if not link and (
         target != request["target"] or request["features"] != second["features"]
         or receipt["dataset_version"]["sha256"] != reference["dataset_version"]["sha256"]
@@ -604,6 +663,7 @@ def grouped_parity(
     linear_feature: str | None = None, table_sha: str | None = None,
     comparison: tuple[JsonDict, str] | None = None, plot: str = "parity", feedback_round: bool = False,
     *, review: JsonDict | None = None, layer: str | None = None, formula: bool = False,
+    feedback: JsonDict | None = None,
 ) -> JsonDict:
     import numpy as np
 
@@ -623,7 +683,7 @@ def grouped_parity(
                 point.update(prediction_origin="formula_replay", formula_sha256=receipt["artifact_sha256"])
     if feedback_round and (comparison is None or scope != "independent_test"):
         raise ValueError("feedback_comparison_requires_independent_test_and_parent")
-    link = _pair(receipt, comparison[0], points, scope, weights, feedback_round) if comparison else None
+    link = _pair(receipt, comparison[0], points, scope, weights, feedback_round, feedback) if comparison else None
     groups = np.array([r["group"] for r in points])
     folds = {r["group"]: r["fold"] for r in points}
     relative = np.array([r["weight"] for r in points])
@@ -758,6 +818,25 @@ def grouped_parity(
         link["group_mae_change"] = report["model_comparison"]["model_minus_comparison_group_mae"]
         link["median_group_mae_change"] = (
             overall["training_median"]["group_mae"] - link["previous_median_errors"]["group_mae"]
+        )
+        delta = link["group_mae_change"]
+        baseline = receipt["artifact"].get("model_driven_expansion", "unassessed")
+        groups_tested = overall["model"]["groups"]
+        if groups_tested < 2:
+            advice = "insufficient_independent_groups"
+        elif baseline == "stop_baseline_not_improved":
+            advice = "stop_baseline_not_improved"
+        elif delta >= 0:
+            advice = "pause_no_fixed_test_improvement"
+        else:
+            advice = "review_fresh_validation_and_budget_before_expanding"
+        link.update(
+            fixed_test_groups=groups_tested, unit=target["unit"],
+            group_mae_before=overall["comparison"]["group_mae"], group_mae_after=overall["model"]["group_mae"],
+            error_direction="higher" if delta > 0 else "lower" if delta < 0 else "unchanged",
+            observed_improvement=delta < 0, training_fold_guidance=baseline, model_driven_expansion=advice,
+            interpretation="Equal-group MAE, current minus previous. Descriptive only; reused test, no causal "
+                           "or significance claim. Exploration remains possible. No budget or execution granted.",
         )
         report["feedback_round"] = link
     single_group_folds = sorted({row["fold"] for row in points if row["training_groups"] == 1})

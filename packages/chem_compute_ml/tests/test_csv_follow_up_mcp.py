@@ -179,7 +179,8 @@ def test_emt_receipt_feedback_by_sample_not_result_order(workflow: tuple[Path, I
     assert "receipt_mismatch" in submit({first: complete[second], second: complete[first]})["message"]
     assert "successful_local" in submit({**complete, first: dict(complete[first], backend="local_mlip")})["message"]
     assert "receipt_mismatch" in submit({**complete, first: dict(complete[first], ranking=[])})["message"]
-    result = submit(complete)["receipt"]["emt_feedback"]
+    returned = submit(complete)
+    result = returned["receipt"]["emt_feedback"]
     assert not result["files_written"] and not result["retrained"]
     changed = result["csv_preview"]
     path = project / "next.csv"
@@ -189,6 +190,32 @@ def test_emt_receipt_feedback_by_sample_not_result_order(workflow: tuple[Path, I
     assert len(labels) == 54 and again["test_group_validation"]["groups"] == 13
     for key, response in complete.items():
         assert labels[key] == response["prescreen_receipt"]["candidate_scores"][0]["score"]
+    record = dict(plan=returned["receipt"]["candidate_table"]["follow_up"], feedback=result)
+    _check_round(ml, project, body["arguments"]["request"]["artifact"], record, again)
     for row in rows:
         row["reference"] = "aqueous"
     assert "matching_neutral_periodic" in route(prepare())["message"]
+
+
+def _check_round(ml: Invoke, project: Path, prior: JsonDict, feedback: JsonDict, current: JsonDict) -> None:
+    evidence = project / "round.json"
+    query = dict(
+        operation="grouped_parity_v1", scope="independent_test", feedback_round=True, compare_to=prior,
+        feedback_evidence=_save(evidence, feedback), **_save(project / "after.json", current),
+    )
+    response = ml(query)
+    assert "receipt" in response, str(response)[:500]
+    report = response["receipt"]
+    assert not response["training_executed"] and not report["inference_executed"]
+    result = report["feedback_round"]
+    assert result["fixed_test_groups"] == 13
+    assert result["group_mae_after"] == pytest.approx(current["test_group_validation"]["group_mae"])
+    assert result["group_mae_before"] < result["group_mae_after"]
+    assert result["training_fold_guidance"] == "requires_independent_evidence"
+    assert not result["observed_improvement"] and result["error_direction"] == "higher"
+    assert result["model_driven_expansion"] == "pause_no_fixed_test_improvement"
+    assert "requires_independent_test" in ml(dict(query, scope="out_of_fold"))["message"]
+    wrong = _save(project / "wrong-parent.json", current)
+    assert "evidence_mismatch" in ml(dict(query, compare_to=wrong))["message"]
+    feedback["feedback"]["observations"][result["completed"][0]]["energy_ev"] += .1
+    assert "evidence_mismatch" in ml(dict(query, feedback_evidence=_save(evidence, feedback)))["message"]
