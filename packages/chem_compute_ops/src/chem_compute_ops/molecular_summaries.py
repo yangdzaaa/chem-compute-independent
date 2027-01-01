@@ -193,6 +193,7 @@ def _summary_task_source(service: Any, spec: dict[str, Any]) -> dict[str, Any]:
 
 def _review_optimization(
     service: Any, request: dict[str, Any], spec: Any, row: dict[str, Any], geometries: dict[str, bytes],
+    *, workload_route: str | None = None,
 ) -> dict[str, Any]:
     """Energy acceptance alone says nothing about convergence or the requested state."""
     from chem_compute_core.molecular_followup import validated_followup_record
@@ -237,6 +238,10 @@ def _review_optimization(
             review.update(convergence="confirmed", charge=observed["state"][0], multiplicity=observed["state"][1])
             raise
         review.update(convergence="confirmed", charge=observed["state"][0], multiplicity=observed["state"][1])
+        # Exclude a stale Opt result before choosing representatives. It must
+        # neither absorb a current geometry nor invalidate unrelated children.
+        if workload_route is not None and observed["route"].split() != workload_route.split():
+            raise ValueError("optimization_route_mismatch")
         candidate = observed["optimized_candidate"]
         if "geometry_review" in options:
             # Use the same snapshot, precision and child atom order as the verified deck.
@@ -1229,7 +1234,7 @@ def _imaginary_review(service: Any, spec: dict[str, Any], row: dict[str, Any]) -
     return review
 
 
-def summaries(service, request):
+def summaries(service, request, *, workload_route: str | None = None):
     p = request["parameters"]
     sources = p["sources"]
     policy = p.get("followup_review")
@@ -1329,7 +1334,9 @@ def summaries(service, request):
         if imaginary:
             row["imaginary_review"] = _imaginary_review(service, spec, row)
         if reviewing:
-            row["optimization"] = _review_optimization(service, request, spec, row, geometries)
+            row["optimization"] = _review_optimization(
+                service, request, spec, row, geometries, workload_route=workload_route,
+            )
             _prior_review(request, spec, row)
             if not handoff:
                 row.pop("thermal_source", None)
@@ -1771,7 +1778,7 @@ def optimization_workload(service, request, params, rows, writer, suffix):
         summary = summaries(service, {
             "output_stem": request["output_stem"],
             "parameters": {"sources": sources, "optimization_review": {engine: options}},
-        })
+        }, workload_route=route)
         group = summary["geometry_review"][engine]
         for spec, record in zip(sources, summary["rows"], strict=True):
             entry = inventory[spec["candidate_id"]]
@@ -1781,9 +1788,6 @@ def optimization_workload(service, request, params, rows, writer, suffix):
             elif review["followup_request"]["parameters"]["optimization_source"].get("candidate_id") != entry["candidate_id"]:
                 entry["reason"] = "candidate_title_missing_or_mismatched"
                 group = {"reason": "verify_optimization_sources_before_grouping"}
-            elif review["optimization_route"].split() != route.split():
-                entry["reason"] = "optimization_route_mismatch"
-                group = {"reason": "resolve_mixed_optimization_routes_before_grouping"}
             else:
                 entry.pop("reason")
                 entry.update(optimization_status="ready_for_followup", optimized_candidate_id=review["candidate_id"],

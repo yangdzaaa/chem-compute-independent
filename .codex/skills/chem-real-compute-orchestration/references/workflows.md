@@ -73,6 +73,7 @@ prepare an explicit revision. Do not substitute a sibling POSCAR.
 
 - `workload_review` 传原来的 `electronic_model`、`geometry_review.rmsd_angstrom`、显式 Opt `sources`（初始候选 ID、engine、level、path），按需传 `spin_tolerance` 和同介质的 `single_point_model`。
 - 已有子任务时加 `child_review={max_rmsd_angstrom,sources}`。从优化后候选的 `review_sources.frequency` 或 `.single_point` 复制 engine、level 和优化后 ID，补上同角色 `artifacts` 的路径为 `input_path`、输出的 `path` 或已分析的 `task_id`。固定版本时沿用 `expected_sha256` 和段落信息。不要用初始 ID 代替优化后 ID。
+- 若个别优化返回 `optimization_route_mismatch`，先查那一项是否拿错了旧输出。它不参与当前几何分组，但不影响其他同条件代表的频率和单点核销。即使现有代表的 `unverified_representative_jobs` 已空，未决优化仍可能产生新代表，不能把预算上限当作必跑清单。
 - `child_inventory` 分项解释，`unverified_representative_jobs` 只列已有代表几何的证据缺口。优化未决时，`additional_job_upper_bounds` 仍包含最坏情形。写出输入不是执行，缺结果不是重投授权；查活动作业与回收状态再安排计算。更换溶剂时用新模型与对应路由重新复核。复用频率只认振动证据，不表示温压、自由能或论文结论已核验。
 
 ## Local molecular single point

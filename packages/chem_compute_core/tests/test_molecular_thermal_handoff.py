@@ -8675,6 +8675,17 @@ def test_review_optimization_workload_rechecks_decks_and_outputs_without_dispatc
     assert paired["additional_job_upper_bounds"] == {"optimization": 0, "frequency": 1, "single_point": 1}
     assert paired["reusable_child_counts"] == {"frequency": 1, "single_point": 1}
     assert paired == audit()
+    # One stale optimization route must not erase independently checked Freq/SP receipts.
+    stale_path = root / policy["sources"][2]["path"]
+    last_opt = stale_path.read_text()
+    stale_path.write_text(last_opt.replace("def2-SVP Opt", "def2-SVP Opt NoSymm" if engine == "gaussian"
+                                          else "def2-SVP Opt TightSCF"))
+    mixed = audit()
+    assert mixed["candidates"][2]["reason"] == "optimization_route_mismatch", mixed["candidates"][2]
+    assert mixed["ready_optimization_count"] == 2
+    assert mixed["reusable_child_counts"] == {"frequency": 1, "single_point": 1}, mixed["geometry_review_blocker"]
+    assert mixed["additional_job_upper_bounds"] == {"optimization": 1, "frequency": 1, "single_point": 1}
+    stale_path.write_text(last_opt)
     assert paired["unverified_representative_jobs"] == [
         {"candidate_id": complete["candidates"][2]["optimized_candidate_id"], "role": kind}
         for kind in ("frequency", "single_point")
