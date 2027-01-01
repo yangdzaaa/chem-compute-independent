@@ -72,6 +72,7 @@ def pyscf_mcp(tmp_path):
     process = start_mcp_server("compute", env_overrides={
         "HOME": str(tmp_path), "PYSCF_CONFIG_FILE": "", "PYSCF_EXT_PATH": "",
         "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path), "PYSCF_DISABLE_EVAL": "1",
+        "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path),
         "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1",
     })
 
@@ -196,13 +197,17 @@ from pyscf.hessian.thermo import harmonic_analysis
 
 water = gto.M(atom=[("O",(0,0,0)), ("H",(1.1,0,0)), ("H",(-0.2,0.95,0))],
           unit="Angstrom", basis="def2-svp", charge=0, spin=0, parse_arg=False, verbose=0)
-def evaluate(x):
+def solve(x):
     mol = water.set_geom_(x.reshape(-1,3), unit="Bohr", inplace=False)
     mf = scf.RHF(mol)
     mf.conv_tol = 1e-12
     mf.kernel()
     if not mf.converged:
         raise RuntimeError("SCF not converged")
+    return mf
+
+def evaluate(x):
+    mf = solve(x)
     return mf, mf.nuc_grad_method().kernel().ravel()
 
 def value_gradient(x):
@@ -222,13 +227,51 @@ if opt.success and abs(grad).max() <= gtol:
     modes = harmonic_analysis(mf.mol, mf.Hessian().kernel(), imaginary_freq=False)
     row.update(frequencies_cm1=modes["freq_wavenumber"].tolist(),
                masses_u=mf.mol.atom_mass_list(isotope_avg=True).tolist())
+    if len(row["frequencies_cm1"]) == 3 and min(row["frequencies_cm1"]) > 0:
+        from ase import Atoms, units
+        from ase.calculators.calculator import Calculator
+        from ase.vibrations import Infrared
+        from pyscf.data.nist import BOHR
+
+        # Projected Cartesian displacements already include 1/sqrt(mass_u).
+        # h in bohr sqrt(u), dipoles in D; compare two central-difference steps.
+        def strengths(h):
+            out = []
+            for mode in modes["norm_mode"]:
+                d = h * mode.ravel()
+                plus = solve(opt.x + d).dip_moment(unit="Debye", verbose=0)
+                minus = solve(opt.x - d).dip_moment(unit="Debye", verbose=0)
+                derivative = (plus - minus) / (2 * h * BOHR)
+                out.append(derivative @ derivative)
+            return out
+
+        # Independent Cartesian force and dipole differences. ASE builds its
+        # own numerical Hessian and modes; only the underlying RHF model is shared.
+        class Water(Calculator):
+            implemented_properties = ["forces", "dipole"]
+            def calculate(self, atoms, properties, system_changes):
+                super().calculate(atoms, properties, system_changes)
+                state, grad = evaluate(atoms.positions.ravel() / units.Bohr)
+                self.results["forces"] = -grad.reshape(-1,3) * units.Hartree / units.Bohr
+                self.results["dipole"] = state.dip_moment(unit="AU", verbose=0) * units.Bohr
+
+        atoms = Atoms("OH2", positions=row["positions_angstrom"], masses=row["masses_u"],
+                      calculator=Water())
+        ir = Infrared(atoms, delta=0.001)
+        ir.run()
+        ir.read()
+        row.update(ir_d2_a2_u=strengths(0.001), coarse=strengths(0.002),
+                   ase_d2_a2_u=ir.intensities[-3:].tolist(),
+                   ase_cm1=(ir.hnu[-3:].real / units.invcm).tolist(),
+                   km_mol_factor=ir.intensity_prefactor("km/mol")[0])
 print(json.dumps(row, allow_nan=False))
 """)
-        assert run["exit_code"] == 0
+        assert run["exit_code"] == 0 and not run["stdout_truncated"]
         return json.loads(run["stdout"])
 
     partial = calculate(2, 1)
     assert not partial["optimizer_converged"] and "frequencies_cm1" not in partial
+    assert "ir_d2_a2_u" not in partial
     final = calculate(3, 40)
     assert final["optimizer_converged"] and final["max_gradient_ha_bohr"] <= 1e-6
     assert final["energy_ha"] < partial["energy_ha"]
@@ -246,3 +289,23 @@ print(json.dumps(row, allow_nan=False))
     assert preview["missing_intensity_unit_height_preview"]["count"] == 3
     assert "peak_center_outside_sampled_grid" not in preview["warnings"]
     assert "missing_intensity_unit_height_preview" in preview["warnings"]
+
+    strength = final["ir_d2_a2_u"]
+    integrated = [s * final["km_mol_factor"] for s in strength]
+    assert integrated == pytest.approx([82.69, 26.80, 74.48], abs=0.1)
+    assert strength == pytest.approx(final["coarse"], rel=0.001)
+    assert strength == pytest.approx(final["ase_d2_a2_u"], rel=0.001)
+    assert modes == pytest.approx(final["ase_cm1"], abs=0.2)
+    # A common width preserves integrated ratios for relative-height broadening.
+    weighted = [dict(frequency=f, intensity=s / max(strength))
+                for f, s in zip(modes, strength, strict=True)]
+    curve = invoke(7, "spectroscopy", "spectroscopy_broaden_ir",
+                   peaks=weighted, x_min=1200, x_max=4600, step=10, fwhm=40)
+    assert curve["warnings"] == []
+    for peak in weighted:
+        _, y = min(curve["xy"], key=lambda pair: abs(pair[0] - peak["frequency"]))
+        assert y == pytest.approx(peak["intensity"], rel=0.05)
+    path = tmp_path / "water-relative-ir.csv"
+    exported = invoke(8, "spectroscopy", "spectroscopy_export_xy", xy=curve["xy"], output_path=str(path))
+    assert exported["output_path"] == str(path.resolve())
+    assert len(path.read_text().splitlines()) == 1 + len(curve["xy"])

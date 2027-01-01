@@ -82,6 +82,14 @@ prepare an explicit revision. Do not substitute a sibling POSCAR.
 
 在同一终态和模型上算 `mf.Hessian().kernel()`，用 `pyscf.hessian.thermo.harmonic_analysis(..., imaginary_freq=False)` 投影平移和转动，保留带符号波数与所用质量。非线性水分子应有 3 个振动模式；梯度收敛且三者显著为正才支持该模型下的局部极小值。谐频不是实测峰位，未计算偶极导数就没有 IR 强度。只作峰位示意时可将 `freq_wavenumber` 按 `frequency` 交给 `spectroscopy_broaden_ir`，按全体峰位选择范围，不要假定 4000 cm⁻¹ 足够；缺强度的单位峰高不可拿来比强弱。
 
+### 从振动模式到红外强度
+
+“水的哪条红外带最强？”不能只看频率。对上面的孤立中性水，可用同一 PySCF 模型做双谐近似：势能取二阶，偶极矩取一阶。要求实际计算 IR 强度时不要用等高曲线代替。
+
+1. 使用同一终态、原子顺序和质量。PySCF 的 `norm_mode` 已含质量因子，不再除以质量平方根。沿每个模式在固定坐标系中用 `x ± h * norm_mode` 位移（x 用 Bohr，h 用 Bohr·√u），不重新优化或转轴。分别收敛 SCF，用 `dip_moment(unit="Debye", verbose=0)` 取总偶极三分量。显式关闭这项打印以免混入 JSON。
+2. 用中心差分求导，分母为 `2 * h * BOHR`（`pyscf.data.nist.BOHR` 为 Å/Bohr）。三个分量的导数平方和单位为 D²/(Å²·u)。例中比较 h=0.002 与 0.001。弱峰需看绝对误差，步长敏感时先检查 SCF 精度。可用 [ASE Infrared](https://docs.ase-lib.org/_modules/ase/vibrations/infrared.html) 独立对笛卡尔力和偶极作差分核对模式及强度，输入力为 eV/Å，偶极为 eÅ；其 `intensity_prefactor("km/mol")` 可换算积分强度。这不是独立电子结构方法或实验验证。
+3. `spectroscopy_broaden_ir` 接收峰高。用相同半高全宽时，可除以最大非零强度，按模式一一传 `frequency` 和 `intensity`，显式保留零强度，纵轴标为相对强度。全零时不归一化。宽度不同则不能直接用积分强度代峰高。区分离散强度与重叠后曲线峰高，说明模型、质量、未缩放谐频和展宽设置。
+
 ## Preserve Research Intent Before Project Tasks
 
 Match the operation before selecting an engine. Keep explicit exclusions in the
