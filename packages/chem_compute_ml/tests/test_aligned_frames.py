@@ -1386,6 +1386,28 @@ def test_coadsorbate_rigid_groups_and_parent_force_difference(call):
     assert call(args)["aligned"]["frames"][0]["reason"] == "rigid_groups_must_partition_adsorbate"
 
 
+def test_shared_lateral_force_errors_retain_candidates_without_preselection_leakage(call):
+    args = batch()
+    for row in args["aligned_frames"]:
+        i = int(row["candidate_id"])
+        row["dft"]["geometry"]["positions_angstrom"][1][2] = 2 + .2 * i
+        row["ml"]["geometry"]["positions_angstrom"][2][2] = 2 + .2 * i
+        # ML order O,Cu,N; DFT order Cu,N,O. Opposite lateral errors cancel.
+        x = (1 if i == 0 or row["ml"]["weight_ref"] == "m1" else -1) if i < 2 else .01
+        row["ml"].update(energy_ev=2-i, forces_ev_per_angstrom=[[-x, 0, 0], [0, 0, 0], [x, 0, 1]])
+        row.update(adsorbate_indices=[1, 2], force_error_limit_ev_per_angstrom=.2)
+    result = call(dict(args, compact=True))
+    screen = result["comparisons"][0]
+    assert screen["dft_check"]["missed_by_all_models"] == ["0"]
+    assert "0" not in screen["dft_review"]["candidate_ids"]
+    frames = result["aligned"]["frames"]
+    assert all(r["height_review"] == "scan_required" for r in frames)
+    assert [r["force_outliers"]["dft_indices"] for r in frames] == [[1, 2]] * 4 + [[], []]
+    assert result["aligned"]["summary"]["retain_candidates"] == [
+        dict(comparison_group="CuNO", candidate_id=i) for i in ("0", "1")
+    ]
+
+
 def test_coadsorbate_reversal_survives_same_sign_total_and_compact_output(call):
     row = batch()["aligned_frames"][0]
     row.update(adsorbate_indices=[1, 2], rigid_groups={"N": [1], "O": [2]})

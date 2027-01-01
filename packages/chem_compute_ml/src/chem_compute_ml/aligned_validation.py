@@ -1082,7 +1082,10 @@ def summarize(aligned, rows, compact):
                 | {
                     (r["comparison_group"], r["candidate_id"])
                     for r in reports
-                    if r.get("endpoint_review_reasons") or r.get("height_review")
+                    # Opposing residuals can cancel in the net normal force.
+                    # This is a post-reference review, never a pre-DFT selection rule.
+                    if r.get("force_outliers", {}).get("dft_indices")
+                    or r.get("endpoint_review_reasons") or r.get("height_review")
                     in ("state_unverified", "retain_alternatives", "near_zero_or_constrained",
                         "raw_forces_unavailable")
                 }
