@@ -159,8 +159,12 @@ def _parse(
             required = {"sample_id"}
         if mixed:
             required = required | {"split", *units}
+        # Inspection-only exports deliberately omit recipe hashes. Report
+        # the source restriction before suggesting the user supply columns.
+        column_error = None
         if missing := (required | set(names) | set(recipes)) - keys:
             field = min(missing)
+            column_error = f"grouped_csv_missing_column:{field}"
             if formula_inputs is not None and field != "sample_id":
                 owner = field
                 if field in units:
@@ -168,10 +172,9 @@ def _parse(
                 elif field in recipes:
                     owner = field.removesuffix("_recipe_sha256")
                 purpose = "formula_and_domain" if owner in formula_inputs else "domain_only"
-                raise ValueError(f"grouped_csv_missing_column:{field}:required_for_{purpose}")
-            raise ValueError(f"grouped_csv_missing_column:{field}")
-        if extra := keys - metadata - QUALIFICATION_FIELDS - set(units) - set(names) - set(declared) - set(recipes):
-            raise ValueError(f"grouped_csv_undeclared_column:{min(extra)}")
+                column_error += f":required_for_{purpose}"
+        elif extra := keys - metadata - QUALIFICATION_FIELDS - set(units) - set(names) - set(declared) - set(recipes):
+            column_error = f"grouped_csv_undeclared_column:{min(extra)}"
         for row in stream:
             if len(samples) >= 4096:
                 raise ValueError("grouped_csv_exceeds_4096_rows")
@@ -181,6 +184,8 @@ def _parse(
             held = record.get("split") in ("test", "calibration")
             if reason := candidate_exclusion(record, csv=True, allow_holdout=held):
                 raise ValueError(f"grouped_csv_ineligible:{reason}:line_{stream.line_num}")
+            if column_error:
+                raise ValueError(column_error)
             for name in units.keys() & keys:
                 if record[name] != units[name]:
                     raise ValueError(f"grouped_csv_unit_mismatch:{name}:line_{stream.line_num}")
@@ -207,7 +212,7 @@ def _parse(
     except csv.Error as exc:
         raise ValueError(f"invalid_grouped_csv:line_{stream.line_num}") from exc
     if not samples:
-        raise ValueError("empty_grouped_csv")
+        raise ValueError(column_error or "empty_grouped_csv")
     return samples, dict(
         file_sha256=table.expected_file_sha256, rows=len(samples), rows_sha256=digest(samples),
         checked_unit_columns=sorted(units.keys() & keys), source_verified=False,

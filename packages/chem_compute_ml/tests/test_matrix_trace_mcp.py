@@ -498,7 +498,14 @@ def test_project_saved_partial_observations_with_zero_and_missing_values(
     intact = ml(dict(request, samples=["4"]))["receipt"]["export"]
     pool.write_bytes(intact["content"].encode())
     query["candidates"]["expected_file_sha256"] = intact["sha256"]
-    assert "grouped_csv_ineligible" in ml(query)["message"]
+    blocked = ml(query)
+    assert "grouped_csv_ineligible:unverified:line_2" in blocked["message"]
+    assert "receipt" not in blocked
+    # Relabelling a partial export "ok" cannot stand in for method evidence.
+    assert ",partial," in intact["content"]
+    pool.write_bytes(intact["content"].replace(",partial,", ",ok,").encode())
+    query["candidates"]["expected_file_sha256"] = hashlib.sha256(pool.read_bytes()).hexdigest()
+    assert f"grouped_csv_missing_column:{center}_recipe_sha256" in ml(query)["message"]
     for options in (dict(samples=["1", "1"]), dict(features=["invented"])):
         assert "unknown_or_duplicate" in ml(dict(request, **options))["message"]
     result["dataset"]["rows"][0][center] = 22
