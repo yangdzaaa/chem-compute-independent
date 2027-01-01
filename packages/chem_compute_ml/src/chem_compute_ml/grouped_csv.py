@@ -14,6 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
 from chem_compute_ml.candidate_eligibility import ExactIdentifier, GroupKey, is_identifier
 from chem_compute_ml.grouped_regression import (
+    GROUP_KEYS,
     Column,
     GroupedRegression,
     Sample,
@@ -152,6 +153,10 @@ def _parse(
         ):
             raise ValueError("grouped_csv_ambiguous_header")
         required = {"sample_id", *units} if pool else _REQUIRED
+        # A pinned side table can declare group membership. Require every
+        # training key after the exact, one-to-one sample join instead.
+        if isinstance(table, GroupedCsv) and table.descriptor_tables:
+            required = {"sample_id"}
         if mixed:
             required = required | {"split", *units}
         if missing := (required | set(names) | set(recipes)) - keys:
@@ -267,8 +272,8 @@ def _joined_rows(
         for row, vector in zip(rows, values, strict=True):
             key = row["sample_id"]
             _, item = index[key]
-            for group in ("material_id", "parent_id", "rotation_group"):
-                if group in item and item[group] != row.get(group):
+            for group in GROUP_KEYS:
+                if group in item and row.setdefault(group, item[group]) != item[group]:
                     raise ValueError(f"descriptor_group_mismatch:{src.source}:{key}:{group}")
             structure = item.get("structure_sha256")
             if structure and row.setdefault("structure_sha256", structure) != structure:
@@ -279,6 +284,8 @@ def _joined_rows(
             record_numbers_in_primary_order=[index[key][0] for key in ids],
         ))
     for row, vector in zip(rows, values, strict=True):
+        if targets and (absent := _REQUIRED - row.keys()):
+            raise ValueError(f"grouped_csv_missing_column:{min(absent)}:sample:{row['sample_id']}")
         row["values"] = [vector[c.name] for c in features]
     audit["rows_sha256"] = digest(rows)
     return rows, audit

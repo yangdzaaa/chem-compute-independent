@@ -509,6 +509,35 @@ def test_join_project_descriptors_by_sample_not_file_order(tmp_path: Path) -> No
         assert "descriptor 1 record: 33" in title and "descriptor 2 record: 2" in title
         unchecked = ml({k: v for k, v in check.items() if k != "source_table"})
         assert "descriptor_records" not in unchecked["receipt"]["parent_diagnostics"]["worst_sample"]
+        # Group IDs need not be copied from the original, independently
+        # pinned calculations into a separate response file.
+        orphan = [{k: v for k, v in row.items() if k not in ("material_id", "parent_id", "rotation_group")}
+                  for row in data]
+        _write(query, orphan)
+        assert "grouped_csv_missing_column:material_id:sample:000" in ml(query)["message"]
+        surfaces = [dict(d, material_id=row["material_id"], rotation_group=row["rotation_group"])
+                    for d, row in zip(descriptors(ids, "eV", .25), data, strict=True)]
+        families = [dict(d, parent_id=row["parent_id"]) for d, row in zip(second, reversed(data), strict=True)]
+        _write(dict(rows=tables[0]), surfaces)
+        _write(dict(rows=tables[1]), [dict(d, material_id="wrong") for d in families])
+        assert "descriptor_group_mismatch:CP2K:vacuum:000:material_id" in ml(query)["message"]
+        _write(dict(rows=tables[1]), families)
+        joined = ml(query)
+        for field in ("request", "predictions", "folds", "artifact_sha256"):
+            assert joined["receipt"][field] == fit[field]
+        # Reopen in another directory using only the relocated files.
+        saved = _save(tmp_path / "joined.json", joined)
+        moved = tmp_path / "relocated"
+        moved.mkdir()
+        for ref in (saved, query["rows"], *tables):
+            field = "csv_path" if "csv_path" in ref else "receipt_path"
+            path = Path(ref[field])
+            ref[field] = str(path.rename(moved / path.name))
+        migrated = {k: v for k, v in query["rows"].items() if k != "other_targets"}
+        recheck = ml(dict(check, **saved, source_table=migrated))
+        assert not recheck["training_executed"] and recheck["receipt"]["csv_checked"]
+        assert recheck["receipt"]["overall"] == parity["overall"]
+
         pool = dict(csv_path=str(tmp_path / "pool.csv"), target=query["target"], descriptor_tables=[
             dict(src, csv_path=str(tmp_path / f"new{i}.csv")) for i, src in enumerate(tables)
         ])
@@ -567,6 +596,19 @@ def test_join_project_descriptors_by_sample_not_file_order(tmp_path: Path) -> No
                            candidates=dict(pool, review_sample_ids=["0012"])))["receipt"]["candidate_table"]
         assert off_page["descriptor_tables"][0]["record_numbers_by_primary_record"] == {"2": 3, "3": 2}
         assert list(csv.DictReader(io.StringIO(short["export"]["content"]))) == exported[1:]
+
+        _write(dict(rows=pool), [
+            dict(sample_id=k, element="Zn", species="O", settings_hash="same", reference="ZnO")
+            for k in ("100", "0012")
+        ])
+        _write(dict(rows=a), [dict(d, parent_id=parent) for d, parent in zip(
+            descriptors(["0012", "100"], "eV", .1), ("cat0", "cat7"), strict=True,
+        )])
+        inherited = ml(replay)
+        assert not inherited["training_executed"]
+        assert [(r["sample_id"], r["parent_scope"]) for r in inherited["receipt"]["candidate_table"]["records"]] == [
+            ("100", "held_out_parent"), ("0012", "training_parent"),
+        ]
 
 
 def test_aligned_mixed_export_preserves_primary_records_without_model(
