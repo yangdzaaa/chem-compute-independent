@@ -1800,6 +1800,62 @@ def read_task_authority_scope(
     ]
 
 
+def _result_instant_ns(value: object) -> int:
+    if not isinstance(value, str) or not re.fullmatch(
+        r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}(?::[0-9]{2}(?:\.[0-9]{1,6})?)?(?:Z|[+-][0-9]{2}:[0-5][0-9])",
+        value,
+    ):
+        raise ValueError("result_window_requires_iso_time_and_offset")
+    elapsed = datetime.fromisoformat(value) - datetime(1970, 1, 1, tzinfo=UTC)
+    return (elapsed.days * 86400 + elapsed.seconds) * 10**9 + elapsed.microseconds * 1000
+
+
+def result_event_page(arguments: JsonDict) -> JsonDict:
+    """A later edit, monitor check or new allocation must not redate a result."""
+    window = arguments["result_window"]
+    start, end = (_result_instant_ns(window[key]) for key in ("start", "end"))
+    limit = arguments.get("limit", 20)
+    if not 0 <= start < end < 2**63 or not 1 <= limit <= 100:
+        raise ValueError("result_window_bounds_invalid")
+    prefix = _task_authority_key(arguments).entity_id
+    scope = [prefix, start, end]
+    before = (end, prefix)
+    if cursor := arguments.get("cursor"):
+        try:
+            version, bounds, stamp, entity = json.loads(base64.b64decode(cursor, altchars=b"-_", validate=True))
+            if (version != "result-events-v1" or bounds != scope or type(stamp) is not int
+                    or not start <= stamp < end or not entity.startswith(prefix)):
+                raise ValueError
+            before = (stamp, entity)
+        except (ValueError, TypeError, AttributeError, binascii.Error) as exc:
+            raise ValueError("task_cursor_invalid_or_scope_mismatch") from exc
+    if not _task_authority_available(arguments):
+        raise ValueError("result_window_requires_durable_index")
+    keys = _task_authority_store(arguments, read_only=True).read_task_event_page(
+        TASK_AUTHORITY_SCOPE, entity_prefix=prefix, start_ns=start, end_ns=end, before=before, limit=limit + 1,
+    )
+    page = keys[:limit]
+    project = Path(configured_authorization_context(arguments)["project_root"])
+    # An entity's event times increase strictly. Replay at most once per task on this page.
+    selected: dict[str, set[str]] = {}
+    for entity, _, event in page:
+        selected.setdefault(entity, set()).add(event)
+    records = {}
+    for entity, events in selected.items():
+        request = dict(arguments, task_id=entity.removeprefix(prefix))
+        for record in _task_history_records(request, events, project, retained_only=True):
+            if record.get("action") not in {"collect", "analyze"}:
+                raise ValueError("task_authority_event_identity_invalid")
+            records[entity, record["recorded_at_ns"], record["event_id"]] = record
+    if any(key not in records for key in page):
+        raise ValueError("task_authority_event_missing")
+    cursor = None
+    if len(keys) > limit:
+        entity, stamp, _ = page[-1]
+        cursor = base64.urlsafe_b64encode(json.dumps(["result-events-v1", scope, stamp, entity]).encode()).decode()
+    return {"records": [records[key] for key in page], "has_more": bool(cursor), "next_cursor": cursor}
+
+
 def read_task_authority_page(
     arguments: JsonDict, *, limit: int = 20, codex_thread_id: str | None = None
 ) -> JsonDict:

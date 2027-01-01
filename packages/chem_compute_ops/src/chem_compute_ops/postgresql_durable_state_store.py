@@ -374,6 +374,30 @@ class PostgresqlDurableStateStore:
         except (psycopg.Error, ValidationError, TypeError, ValueError) as exc:
             raise DurableStateIntegrityError("durable state write integrity failure") from exc
 
+    def read_task_event_page(
+        self, scope: str, *, entity_prefix: str, start_ns: int, end_ns: int,
+        before: tuple[int, str], limit: int,
+    ) -> list[tuple[str, int, str]]:
+        """Locate retained result events, not last writes. The caller replays verified deltas."""
+        _validate_recent_page(scope, entity_prefix, None, None, limit)
+        return self._fetchall(
+            f"""
+            with events as (
+                select entity_id,
+                       coalesce(payload_json::jsonb ->> 'recorded_at_ns',
+                                payload_json::jsonb ->> 'event_recorded_at_ns')::bigint as stamp,
+                       payload_json::jsonb ->> 'event_id' as event_id
+                  from {self.schema}.durable_state_record_history
+                 where scope = %s and left(entity_id, length(%s)) = %s
+                   and payload_json::jsonb ->> 'action' in ('collect', 'analyze')
+            )
+            select entity_id, stamp, event_id from events
+             where stamp >= %s and stamp < %s and (stamp, entity_id) < (%s, %s)
+             order by stamp desc, entity_id desc limit %s
+            """,
+            (scope, entity_prefix, entity_prefix, start_ns, end_ns, *before, limit),
+        )
+
     def read_history(
         self, key: DurableStateKey, *, limit: int = 10_000
     ) -> list[DurableStateRecord]:

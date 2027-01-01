@@ -521,6 +521,34 @@ class SqliteDurableStateStore:
         finally:
             connection.close()
 
+    def read_task_event_page(
+        self, scope: str, *, entity_prefix: str, start_ns: int, end_ns: int,
+        before: tuple[int, str], limit: int,
+    ) -> list[tuple[str, int, str]]:
+        """Locate retained result events, not last writes. The caller replays verified deltas."""
+        _validate_recent_page(scope, entity_prefix, None, None, limit)
+        try:
+            with closing(self._connect()) as connection:
+                return connection.execute(
+                    """
+                    with events as (
+                        select entity_id,
+                               coalesce(json_extract(payload_json, '$.recorded_at_ns'),
+                                        json_extract(payload_json, '$.event_recorded_at_ns')) as stamp,
+                               json_extract(payload_json, '$.event_id') as event_id
+                          from durable_state_record_history
+                         where scope = ? and substr(entity_id, 1, length(?)) = ?
+                           and json_extract(payload_json, '$.action') in ('collect', 'analyze')
+                    )
+                    select entity_id, stamp, event_id from events
+                     where stamp >= ? and stamp < ? and (stamp, entity_id) < (?, ?)
+                     order by stamp desc, entity_id desc limit ?
+                    """,
+                    (scope, entity_prefix, entity_prefix, start_ns, end_ns, *before, limit),
+                ).fetchall()
+        except sqlite3.Error as exc:
+            raise DurableStateIntegrityError("task event page read failed") from exc
+
     def read_history(
         self, key: DurableStateKey, *, limit: int = 10_000
     ) -> list[DurableStateRecord]:

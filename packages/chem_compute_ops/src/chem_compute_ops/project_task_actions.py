@@ -452,7 +452,11 @@ class _ProjectTaskActions:
 
         def project_fields(row: dict[str, Any]) -> dict[str, Any]:
             if fields := arguments.get("fields"):
-                row, selection = select_result_fields(row, fields, _TASK_FIELD_GUARDS)
+                guards = _TASK_FIELD_GUARDS
+                if "result_window" in arguments:
+                    guards = guards | {"task_record_ref", "recorded_at_ns", "last_action", "last_status",
+                                       "analysis_status", "recorded_next_action", "target", "engine"}
+                row, selection = select_result_fields(row, fields, guards)
                 if selection["missing"]:
                     row["missing_fields"] = selection["missing"]
                 if "missing_count" in selection:
@@ -507,7 +511,7 @@ class _ProjectTaskActions:
                 "live_state_verified": False, "side_effects_executed": False,
             }
         scope = {k: arguments[k] for k in (
-            "review_filter", "job_ids", "target",
+            "review_filter", "job_ids", "target", "result_window",
             "project_root", "task_id", "task_ids", "record_ref", "engine", "cursor", "limit", "fields"
         ) if k in arguments}
         version = hashlib.sha256(json.dumps(
@@ -534,6 +538,17 @@ class _ProjectTaskActions:
 
     def _list_records(self, arguments, project_record):
         results = arguments.get("view") == "results"
+        if "result_window" in arguments:
+            if not results or any(key in arguments for key in (
+                "task_id", "task_ids", "job_ids", "record_ref", "engine", "target", "review_filter",
+            )):
+                return self.blocked("result_window_requires_results_page_without_other_selectors")
+            page = _store.result_event_page(arguments)
+            return {
+                "status": "ok", "tasks": [project_record(record, historical=True) for record in page.pop("records")],
+                "scope": "retained_collect_analyze_events", "live_state_verified": False,
+                "history_is_authorization": False, **page,
+            }
         if "job_ids" in arguments:
             jobs = arguments["job_ids"]
             if (arguments.get("view", "summary") not in {"summary", "full", "results"}

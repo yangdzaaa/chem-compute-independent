@@ -719,3 +719,74 @@ def test_job_lookup_reopens_unassessed_outcar_for_local_diagnosis(retained_case,
     assert "scientific_input_missing_or_symlink:INCAR" in assessment["blockers"]
     retained, = invoke("chem_compute_project_tasks", query)["tasks"]
     assert retained["metrics"] == after["metrics"]
+
+
+def test_result_window_reopens_prior_day_across_sites_after_later_edits(retained_case, monkeypatch):
+    from datetime import datetime
+
+    from chem_compute_ops import project_task_events
+
+    case = retained_case
+    tools = case.server.build_tools("compute")
+
+    def invoke(name, arguments):
+        response = case.server.invoke_mcp_tool("compute", "chem_compute_project_" + name, tools, arguments)
+        assert response["call_status"] == "ok", response.get("error")
+        return response["payload"]
+
+    first = case.arguments
+    other = dict(first, task_id="second", target="other.fixture", remote_workdir="/validation/second",
+                 local_dir="03_计算/second")
+    case.tasks.save_task_event(other, action="submit", result={"status": "submitted", "job_id": "123"})
+    for key in (first, other):
+        case.tasks.save_task_event(key, action="status",
+            result={"status": "completed", "job_id": "123", "scheduler_terminal_confirmed": True})
+    start = "2035-06-01T00:00:00+08:00"
+    end = "2035-06-02T00:00:00+08:00"
+    stamp = int(datetime.fromisoformat(start).timestamp()) * 10**9
+    monkeypatch.setattr(project_task_events, "time", SimpleNamespace(time_ns=lambda: stamp))
+    assert invoke("collect", first)["status"] == "collected"
+    module = load_mcp_module("mcp_project_results")
+    monkeypatch.setattr(module, "lifecycle_delegate_tool", case.real_delegate)
+    parsed = invoke("collect", dict(other, parse=True))
+    assert parsed["status"] == "ok", parsed.get("blockers")
+    stamp = int(datetime.fromisoformat(end).timestamp()) * 10**9
+    # A later annotation must neither hide yesterday's analysis nor count as a new result.
+    root = str(case.project)
+    assert invoke("tasks", dict(project_root=root, task_id="second", view="annotate", note="follow up"))["status"] == "recorded"
+    (case.project / "sample.log").write_text(
+        " SCF Done: E(RHF) = -12.34 A.U. after 5 cycles\n Normal termination of Gaussian 16\n"
+    )
+    local = invoke("analyze", dict(
+        project_root=root, engine="gaussian", backend="local", execute=True,
+        local_outputs={"molecule": "sample.log"},
+        analyze_arguments={"use_cclib": False, "checks": ["thermochemistry"]},
+    ))
+    assert local["status"] == "ok", local.get("blockers")
+    before = list(case.calls)
+    query = dict(project_root=root, view="results", result_window=dict(start=start, end=end), limit=1)
+    page = invoke("tasks", query)
+    assert page["has_more"] and page["live_state_verified"] is False
+    rows = page["tasks"] + invoke("tasks", dict(query, cursor=page["next_cursor"]))["tasks"]
+    assert len(rows) == 2 and all(r["historical"] and r["next_action"] == "review" for r in rows)
+    by_target = {row["target"]: row for row in rows}
+    saved = by_target[other["target"]]
+    assert saved["metrics"]["energy_ev"] == parsed["analysis_result"]["energy_ev"]
+    assert saved["last_action"] == "analyze" and not saved["source_rechecked"]
+    raw = by_target[first["target"]]
+    assert raw["analysis_status"] == "unavailable" and raw["last_status"] == "collected"
+    assert raw["recorded_next_action"] == "analyze"
+    reroute = dict(project_root=root, job_ids=raw["job_ids"], target=raw["target"],
+                   view="results", fields=["next_call"])
+    current, = invoke("tasks", reroute)["tasks"]
+    assert current["next_call"]["tool"] == "chem_compute_project_analyze"
+    assert invoke("tasks", dict(query, if_task_version=page["task_version"]))["not_modified"]
+    today = dict(query, result_window=dict(start=end, end="2035-06-03T00:00:00+08:00"))
+    molecule, = invoke("tasks", dict(today, fields=["review.observations.last_scf_energy_hartree"]))["tasks"]
+    assert molecule["engine"] == "gaussian" and molecule["task_record_ref"].startswith("chem-task://")
+    assert molecule["review"]["observations"]["last_scf_energy_hartree"] == -12.34
+    assert "gaussian_check_blocked" in molecule["scientific_warnings"]
+    assert invoke("tasks", dict(today, cursor=page["next_cursor"]))["status"] == "blocked"
+    assert invoke("tasks", dict(query, result_window=dict(start=start[:-6], end=end)))["status"] == "blocked"
+    assert invoke("tasks", dict(query, job_ids=["123"]))["status"] == "blocked"
+    assert case.calls == before

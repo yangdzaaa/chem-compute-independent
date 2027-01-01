@@ -56,7 +56,7 @@ def project_task_tools(executor: Any, *, facade: Any=None) -> Any:
         ToolSpec(
             "chem_compute_project_tasks",
             "Read a task card, project page, ordered task_ids or current Slurm job_ids. Use next_call when present. "
-            "Use results for stored metrics, full with fields for precise recorded inputs. Reuse task_version.",
+            "Use results for stored metrics, result_window for dated collection/analysis events, full for inputs.",
             object_schema(
                 {
                     "project_root": {"type": "string"},
@@ -103,6 +103,14 @@ def project_task_tools(executor: Any, *, facade: Any=None) -> Any:
                         "type": "object", "minProperties": 1, "maxProperties": 32,
                         "additionalProperties": {"type": "string", "minLength": 1, "maxLength": 128},
                         "description": "Optional for annotate with note. Named scientific labels for this calculation only.",
+                    },
+                    "result_window": {
+                        "type": "object", "additionalProperties": False, "required": ["start", "end"],
+                        "properties": {key: {"type": "string", "maxLength": 40} for key in ("start", "end")},
+                        "description": "For view=results, page through retained collect/analyze events across sites. "
+                                       "ISO 8601 start inclusive, end exclusive; specify UTC offsets. Event times, "
+                                       "not scheduler finish times. Includes unsuccessful attempts. Use limit/cursor "
+                                       "only, no task selectors. Verify current task before acting.",
                     },
                     "review_filter": {
                         "type": "object", "additionalProperties": False, "minProperties": 1,
