@@ -424,6 +424,7 @@ _DISCOVERY_HINTS = {
         "项目任务记录用 status_scope=project。作业账号 scheduler_login 不代表请求人。"
         "旧观测须保留原查询范围, 未记录 UID 时请求人未知。"
         "对照失败阶段、首发信号与节点。共同症状不能证明故障原因相同。"
+        "作业占着的节点数看 observed_distinct_nodes, 核对 observed_node_coverage。"
     ),
     "chem_compute_project_tasks": (
         "任务未收齐或还没收完: view=results, fields 查 next_call, review。导入的 VASP 任务比吸附能前查 vasp_adsorption_run。"

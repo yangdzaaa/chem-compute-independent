@@ -404,6 +404,12 @@ def test_project_allocation_overview_is_bound_across_pages(local_commands, tmp_p
     ))
     for question in ("谁撤销了这个任务\uff1f", "Slurm 记录里能看到谁撤单吗\uff1f", "能查出取消作业的账号吗\uff1f"):
         assert discover(question) == [card]
+    for question in ("我关掉终端了\uff0c那批作业还占着几台机器\uff1f", "哪些作业还占着资源\uff1f"):
+        matches = discover(question)
+        assert matches[0] == card
+        assert all(row["name"] == "chem_compute_project_tasks" for row in matches[1:])
+    for question in ("我今天的学习任务还剩几个没做完\uff1f", "快递单号 431 和 438 怎么还没到\uff1f"):
+        assert not discover(question)
     for question in ("刚才是谁取消了会议\uff1f", "航班被取消了怎么办\uff1f", "能帮我取消订单吗\uff1f"):
         assert not discover(question)
     assert not transport
