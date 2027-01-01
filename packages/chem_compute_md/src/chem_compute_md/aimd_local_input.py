@@ -436,5 +436,8 @@ def validate_artifact(method, name, data):
         functional = re.search(
             r"^\s*([^\n]+?)\s+Exchange-Correlation functional\s*$", header, re.M | re.I
         )
-    if functional is None or "PBE" not in functional[1].upper().split():
+    # QE Modules/funct.f90: PBE = sla+pw+pbx+pbc. Public PAW UPFs
+    # often use the complete component tuple rather than the short name.
+    terms = functional[1].upper().split() if functional else []
+    if "PBE" not in terms and terms != ["SLA", "PW", "PBX", "PBC"]:
         raise ValueError(f"{name} must identify a PBE pseudopotential")

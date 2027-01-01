@@ -137,3 +137,18 @@ C 0 0 4
         assert mismatch["status"] == "incomparable" and "delta_ev_per_cell" not in mismatch
     ref["parsed_trajectory"]["qe_single_point"]["scf"] = "failed"
     assert compare()["reason"] == "reference_energy_or_scf_unconfirmed"
+
+
+def test_public_paw_pbe_components_require_the_whole_qe_tuple():
+    from chem_compute_md.aimd_local_input import validate_artifact
+
+    def check(functional):
+        # As printed by H.pbe-kjpaw.UPF, not inferred from the filename.
+        data = f'<PP_HEADER element=" H" functional="{functional}" />'.encode()
+        validate_artifact(SimpleNamespace(engine="qe"), "H.upf", data)
+
+    check(" SLA  PW   PBX  PBC ")
+    check("PBE")
+    for other in ("SLA PW PSX PSC", "SLA PW RPB PBC", "SLA PW PBX", "SLA PW PBX PBC extra"):
+        with pytest.raises(ValueError, match="PBE pseudopotential"):
+            check(other)

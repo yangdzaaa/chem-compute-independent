@@ -63,7 +63,7 @@ CP2K 恒温示例沿用下方 `local-aimd-prepare` 的 H₂，按本机版本填
 }
 ```
 
-将示例中的文件摘要换为实际摘要。QE 的 `method` 使用 `engine="qe"`，每个 `kinds` 项提供 `potential` 与 `mass_amu`，同时声明波函数和密度截断 `cutoff_ry`、`density_cutoff_ry`。本机需在 MCP 进程的 PATH 中提供可信原生可执行文件，并声明精确版本。收到准备结果后，向同一工具提交原 `protocol`、`operation="run"`、`execute=true`、新 `run_id` 及 `expected_input_sha256`。证据根由 `CHEM_COMPUTE_EVIDENCE_ROOT` 指定，且应位于源码工作区之外。每次运行使用独立目录、固定引擎参数、单线程和受限的超时及文件大小。
+将示例中的文件摘要换为实际摘要。QE 的 `method` 使用 `engine="qe"`，每个 `kinds` 项提供 `potential` 与 `mass_amu`，同时声明波函数和密度截断 `cutoff_ry`、`density_cutoff_ry`。QE 的 UPF 头可用 `PBE` 或 [QE 定义的完整分量](https://github.com/QEF/q-e/blob/qe-6.6/Modules/funct.f90) `SLA PW PBX PBC`，不能靠文件名确认。单点完成后用 `status` 查看 `qe_force_review` 和电子收敛；`optimization_termination=not_applicable` 不能解读为几何已优化。本机需在 MCP 进程的 PATH 中提供可信原生可执行文件，并声明精确版本。收到准备结果后，向同一工具提交原 `protocol`、`operation="run"`、`execute=true`、新 `run_id` 及 `expected_input_sha256`。证据根由 `CHEM_COMPUTE_EVIDENCE_ROOT` 指定，且应位于源码工作区之外。每次运行使用独立目录、固定引擎参数、单线程和受限的超时及文件大小。
 
 ```json mcp=md_engine_aimd_run case=local-aimd-status
 {
