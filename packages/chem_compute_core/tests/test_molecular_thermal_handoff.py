@@ -9392,3 +9392,67 @@ def test_orca_temperature_review_from_saved_frequency_receipt(analysis):
     parent.write_text(parent.read_text() + "\n")
     stale = call(operation="reaction_free_energies", **study)["conformers"][1]
     assert stale["reason"] == "optimization_source_revision_mismatch" and "temperature_review" not in stale
+
+
+def test_research_negative_mode_to_two_trial_optimizations(analysis):
+    """Synthetic distorted water for plumbing, not evidence of two water conformers."""
+    from packages.chem_compute_gaussian.tests.test_geometry_convergence import TABLE
+    from packages.chem_compute_gaussian.tests.test_linked_irc_gate import (
+        END,
+        ENERGY,
+        MODES,
+        STATE,
+        STATIONARY,
+        frame,
+    )
+
+    root, call = analysis
+    outputs = {}
+    for i, x in enumerate((-0.24, -0.27)):
+        geometry = (frame(x).replace("1 6 0 0 0 0", "1 8 0 0 0 0")
+                    .replace("2 7 0 2.8", "2 1 0 0.96").replace("0.2 0", "0.93 0"))
+        modes = MODES.replace("1   6 ", "1   8 ").replace("2   7 ", "2   1 ")
+        if i:
+            modes = modes.replace("-100.00", "100.00")
+        text = (" #p HF/STO-3G Opt Freq\n -----\n" + STATE + geometry + ENERGY + " Step number 1\n" + TABLE + STATIONARY + modes
+                + "Temperature 320.00 Kelvin. Pressure 1.00 Atm.\nSum of electronic and thermal Free Energies= -91.4\n" + END)
+        name = f"mode-water-{i}"
+        outputs[name] = name + ".log"
+        (root / outputs[name]).write_text(text)
+
+    params = dict(method="HF", basis="STO-3G", temperature_k=320, reference="1atm", target="1atm",
+                  environment="gas", species={"water": dict(role="minimum", charge=0, multiplicity=1,
+                                                           smiles="O", atomnos=[8, 1, 1], rmsd_angstrom=0.001)})
+    result = call(tool="chem_compute_research_orchestrate", execute=True,
+                  research_question="比较这两个已有气相构象的 Gaussian 日志在 320 K 的相对稳定性",
+                  available_resources={"local_outputs": outputs, "parameters": params})
+    comparison = result["conformer_comparison"]
+    assert comparison["status"] == "blocked" and "ranking" not in comparison
+    assert "虚频" in result["next_action"]
+    evidence = comparison["source_evidence"]["mode-water-0"]
+    assert evidence["vibrations"]["imaginary_modes"] == [{"mode_index": 0, "frequency_cm1": -100.0}]
+    review = comparison["imaginary_review_request"]
+    (row,) = call(**review)["rows"]
+    assert row["task_analysis_id"] == evidence["analysis_id"]
+    (mode,) = row["imaginary_review"]["modes"]
+    assert "leading_atoms" in mode, row["imaginary_review"]
+    assert mode["leading_atoms"][0]["source_atom_index"] == 2
+    motion = mode["vibration_request"]
+    motion["parameters"]["amplitude_angstrom"] = 0.08
+    scene = call(**motion, output_path="review-water.json")
+    trials = call(operation="export_data", path=scene["path"], format="xyz", output_path="both-water.extxyz",
+                  parameters={"mode_extrema": True})
+    assert [o["signed_amplitude_angstrom"] for o in trials["frame_origins"]] == [0.08, -0.08]
+    plan = dict(trials["candidate_preview_template"], engine="gaussian", output_stem="adjust-water")
+    plan["parameters"].update(smiles="O", rmsd_angstrom=0.001)
+    preview = call(**plan)
+    plan["parameters"].update(review_only=False, selection=preview["selection"], route="# HF/STO-3G Opt",
+                              nprocshared=1, memory="512MB")
+    jobs = call(**plan)["candidates"]
+    assert len(jobs) == 2
+    for job, x in zip(jobs, ["-0.160000", "-0.320000"], strict=True):
+        deck = (root / job["artifact"]["path"]).read_text()
+        assert x in deck and "HF/STO-3G Opt" in deck and "0 1\n" in deck
+    path = root / outputs["mode-water-0"]
+    path.write_text(path.read_text() + "\n")
+    assert call(**review)["rows"][0]["imaginary_review"]["status"] == "blocked"

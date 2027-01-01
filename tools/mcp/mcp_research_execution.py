@@ -385,6 +385,7 @@ def _comparison_review(steps, rows, params, failures) -> JsonDict:
         return {}
     target = params["temperature_k"]
     evidence = {}
+    mode_sources = []
     for step, row in zip(steps, rows, strict=True):
         result = step["result"]
         parsed = result["analysis_result"]
@@ -399,6 +400,14 @@ def _comparison_review(steps, rows, params, failures) -> JsonDict:
                if k in row},
             "vibrations": {k: modes[k] for k in ("status", "reason", "frequency_count") if k in modes},
         }
+        if failures.get(step["step_id"]) == "stationary_point_modes_invalid":
+            # Use the checked frequency inventory, not the optimizer's mode count.
+            witness = evidence[step["step_id"]]
+            witness["vibrations"].update({k: row[k] for k in ("expected_mode_count", "imaginary_modes") if k in row})
+            if row.get("imaginary_modes") and result["engine"] in {"gaussian", "orca"}:
+                mode_sources.append(dict(task_id=step["step_id"], analysis_id=witness["analysis_id"],
+                                         expected_sha256=witness["sha256"], segment_index=row["segment_index"],
+                                         level="SCF" if result["engine"] == "gaussian" else "FINAL"))
     review: JsonDict = {"requested_temperature_k": target, "requested_pressure_atm": 1,
                         "source_evidence": evidence}
     reasons = set(failures.values())
@@ -426,5 +435,16 @@ def _comparison_review(steps, rows, params, failures) -> JsonDict:
         review["next_action"] = (
             f"对照 source_evidence 查找被拒构象在 {target} K、1 atm 下的原始热化学表,不要用其他温度替代。"
             "若确无匹配表,先评估能否用已有频率数据补热化学分析,不要直接重投计算。"
+        )
+    if mode_sources:
+        review["imaginary_review_request"] = {
+            "operation": "output_summaries",
+            "parameters": {"sources": mode_sources, "imaginary_review": True, "detail": "compact"},
+        }
+        review["next_action"] = review.get("next_action", "") + (
+            "用 visualization_molecular_analysis 调用 imaginary_review_request 复核虚频。"
+            "先看 leading_atoms 和 vibration_request 的振型;无位移时先找回配套数据。"
+            "若目标是极小值且振型适合调整,用 mode_extrema 导出正负位移,同条件优化后再验频。"
+            "虚频本身不能证明过渡态。"
         )
     return review

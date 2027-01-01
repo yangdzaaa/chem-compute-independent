@@ -258,7 +258,7 @@ Multiwfn 先用 `operation="capabilities"` 核对后端。小样例使用 `opera
 
 用 `visualization_molecular_analysis` 的 `output_summaries`，传 `parameters={"sources":[{"engine":"gaussian","path":"water.log","level":"SCF"}]}`。批量时追加 sources。末段失败可在单项加 `segment_index=0` 回查首段，历史成功不代表重启成功。文件替换后可在 parameters 加 `refresh=true` 强制复核。
 
-**从频率清单查看虚频。** 在 `output_summaries.parameters` 加 `"imaginary_review":true`。在 `rows[].imaginary_review.modes` 或 XLSX 的 Imaginary review 页选择负频对应的 `vibration_request`。若 ORCA 日志没有位移表，可在来源项给配套 `mode_source:{path,expected_sha256}`（.hess）；不猜文件。各模式按最大原子笛卡尔位移归一化，`leading_atoms` 同时列场景与原日志的零基索引。动画默认最大位移 0.1 Å，不是动力学轨迹，也不证明得到过渡态。没有可读位移不能当成没有负频。
+**从频率清单查看虚频。** 若 `chem_compute_research_orchestrate` 比较两个已有构象时报告 `stationary_point_modes_invalid`，先核对 `source_evidence` 中的 `vibrations.imaginary_modes` 与预期模式数。若返回 `conformer_comparison.imaginary_review_request`，将它直接交给 `visualization_molecular_analysis` 复查有负频的原任务，无需重填来源。手动选择日志时，在 `output_summaries.parameters` 加 `"imaginary_review":true`。在 `rows[].imaginary_review.modes` 或 XLSX 的 Imaginary review 页选择负频对应的 `vibration_request`。若 ORCA 日志没有位移表，可在来源项给配套 `mode_source:{path,expected_sha256}`（.hess）；不猜文件。各模式按最大原子笛卡尔位移归一化，`leading_atoms` 同时列场景与原日志的零基索引。动画默认最大位移 0.1 Å，不是动力学轨迹，也不证明得到过渡态。没有可读位移不能当成没有负频。
 
 要从复查过的场景试调结构，保持正振幅、帧数为 4 的倍数，`export_data` 指定 `format:"xyz"`、`parameters:{"mode_extrema":true}`，生成正负两个试探构型。沿用回包的 `candidate_preview_template`，补充引擎、结构 SMILES 和 RMSD 阈值，复查连接关系和电子态后再选帧准备独立优化。不自动运行或计入热力学集合。
 
