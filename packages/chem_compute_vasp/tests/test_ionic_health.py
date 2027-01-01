@@ -240,3 +240,22 @@ def test_fixed_geometry_spin_seeds_and_mixed_control(tmp_path):
     }
     assert mixed["runs"][0]["unavailable_inputs"] == ["POTCAR"]
     assert mixed["runs"][1]["delta_energy_ev"] is None
+
+
+def test_truncated_table_also_consumes_its_electronic_iteration(tmp_path):
+    path = tmp_path / "OUTCAR"
+    partial = frame(1, .3).partition(" 0 0 1 0 0")[0]
+    orphan = " POSITION" + frame(2, .01).partition(" POSITION")[2]
+    path.write_text("NIONS = 2\n" + partial + orphan)
+    summary = stream_outcar_summary(path, 128, capture_relaxation_step=True, health_options={})
+    final = summary["final_ionic_step"]
+    assert final["force_table_complete"] and not final["force_table_is_final"]
+    assert final["ionic_iteration"] is None and not final["cell_from_force_iteration"]
+    health = summary["trajectory_health"]
+    assert health["complete_steps"] == 1 and health["endpoint_scf_converged"] is None
+    assert health["segments"][0]["frames"][0]["scf_energy_range_ev"] is None
+
+    path.write_text(path.read_text() + frame(3, .02))
+    health = stream_outcar_summary(path, 128, health_options={})["trajectory_health"]
+    assert health["complete_steps"] == 2 and health["endpoint_scf_converged"] is True
+    assert health["last_scf_converged_iteration"] == 3

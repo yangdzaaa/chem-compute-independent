@@ -345,6 +345,13 @@ class IonicHealth:
             else:
                 self._reset_electronic_observations()
             self.iterations = electronic
+        if "TOTAL-FORCE" in line.upper() and forces.block_iteration is None and (
+            self.ionic is not None or self.bound is not None
+        ):
+            # ForceMetrics consumes each iteration marker once, even for a
+            # truncated table. A later orphan table cannot reuse its SCF data.
+            self.ionic = None
+            self._reset()
         if ElectronicCycleTracker.failure_marker(line):
             self.converged = False
         elif "EDIFF is reached" in line:

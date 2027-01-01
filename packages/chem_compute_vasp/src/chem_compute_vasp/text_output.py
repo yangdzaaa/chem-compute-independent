@@ -238,7 +238,6 @@ class RelaxationStep:
 
     def __init__(self) -> None:
         self.line_number = 0
-        self.iteration: int | None = None
         self.cycle = 0
         self.cell: list[tuple[float, ...]] | None = None
         self.cell_rows: list[tuple[float, ...]] | None = None
@@ -251,10 +250,8 @@ class RelaxationStep:
 
     def consume_line(self, line: str, forces: ForceMetrics) -> None:
         self.line_number += 1
-        if iteration := ElectronicCycleTracker.ITERATION.search(line):
-            self.iteration = int(iteration[1])
-            if int(iteration[2]) == 1:
-                self.cycle += 1
+        if (iteration := ElectronicCycleTracker.ITERATION.search(line)) and int(iteration[2]) == 1:
+            self.cycle += 1
         if "direct lattice vectors" in line and "reciprocal lattice vectors" in line:
             self.cell = None
             self.cell_rows = []
@@ -284,10 +281,10 @@ class RelaxationStep:
         if "TOTAL-FORCE" in line.upper():
             self.force_cycle = self.cycle
             self.step = {
-                "ionic_iteration": self.iteration,
+                "ionic_iteration": forces.block_iteration,
                 "force_table_line": self.line_number,
                 "cell_ang": self.cell,
-                "cell_from_force_iteration": self.cell_cycle == self.cycle,
+                "cell_from_force_iteration": forces.block_iteration is not None and self.cell_cycle == self.cycle,
                 "energy_footer_line": None,
                 "ionic_accuracy_reached": False,
                 "energy_footer_count": 0,
@@ -320,7 +317,9 @@ class RelaxationStep:
             **self.step,
             "input_cell_ang": self.input_cell,
             "input_positions_direct": self.input_positions,
-            "force_table_is_final": bool(self.force_cycle and self.force_cycle == self.cycle),
+            "force_table_is_final": bool(
+                self.step["ionic_iteration"] is not None and self.force_cycle and self.force_cycle == self.cycle
+            ),
             "force_table_complete": forces.latest_complete,
             "positions_ang": forces.last_positions if forces.latest_complete else [],
         }

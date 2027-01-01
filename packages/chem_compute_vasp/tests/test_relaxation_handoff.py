@@ -565,3 +565,22 @@ def test_static_parent_input_options_survive_directory_change_and_site_seed(tmp_
     grid.unlink()
     no_grid = local_compute(parent, include_static_recommendation=True)
     assert no_grid["static_input_review"]["grid_option"] == {"status": "not_available"}
+
+
+def test_unnumbered_force_table_cannot_reuse_previous_scf_evidence(tmp_path, compute):
+    run_files(tmp_path, [.3, .01], stop="")
+    out = tmp_path / "OUTCAR"
+    # A partial log can retain the last force table but lose its SCF section.
+    first, _, second = out.read_text().partition("Iteration 2( 1)")
+    out.write_text(first + " POSITION" + second.partition(" POSITION")[2])
+    health = compute(tmp_path, "vasp_diagnose_convergence")["trajectory_health"]
+    segment = health["segments"][-1]
+    last = segment["frames"][-1]
+    assert health["complete_steps"] == 2
+    assert last["ionic_iteration"] is None
+    assert last["scf_iterations"] is None and last["scf_converged"] is None
+    assert health["endpoint_scf_converged"] is None
+    assert segment["unknown_scf_steps"] == 1
+    assert segment["nelm_contact_steps"] is None
+    assert segment["steps_below_negative_ediffg"]["active_max_force_ev_per_ang"] == 1
+    assert segment["scf_converged_steps_below_negative_ediffg"]["active_max_force_ev_per_ang"] == 0
