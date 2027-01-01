@@ -399,3 +399,32 @@ def test_legacy_export_check_is_not_an_interval_or_an_oof_prediction(tmp_path: P
         assert "export_check_group_mismatch" in plot(altered)["message"]
         original["export_check"].pop(0)
         assert "export_check_mismatch" in plot(original)["message"]
+
+
+def test_narrow_total_energy_axes_keep_absolute_reference(tmp_path: Path) -> None:
+    batch = _transfer()
+    for row in batch["rows"]:
+        row["label"] = -12461.52387 + row["label"] * 0.0005
+    with _server(tmp_path) as ml:
+        query = dict(
+            operation="grouped_parity_v1", scope="independent_test",
+            **_save(tmp_path / "first.json", ml(batch)),
+            compare_to=_save(tmp_path / "second.json", ml(dict(batch, rows=batch["rows"][::-1], trees=9, seed=6))),
+        )
+        table = ml(dict(query, export_format="csv"))["receipt"]
+        rows = list(csv.DictReader(io.StringIO(table["export"]["content"])))
+        chart = ml(dict(query, export_format="svg"))["receipt"]
+        assert chart["points_sha256"] == table["points_sha256"]
+        assert not chart["refitted"] and not chart["inference_executed"]
+        doc = ElementTree.fromstring(chart["export"]["content"])
+        values = [float(r[k]) for r in rows for k in ("label", "prediction", "comparison_prediction")]
+        lo, hi = min(values), max(values)
+        assert len(rows) == 24 and {r["unit"] for r in rows} == {"eV"}
+        assert "Reference energy (eV)" in list(doc.itertext())
+        x = doc.findall('.//{*}text[@y="677"]')
+        y = doc.findall('.//{*}text[@x="112"]')
+        assert len(x) == len(y) == 5
+        for i, (a, b) in enumerate(zip(x, y, strict=True)):
+            assert a.text == b.text and a.text is not None
+            assert abs((float(a.text) - lo) / (hi - lo) * 500 - i * 125) <= 0.5
+            assert a.attrib["textLength"] == b.attrib["textLength"] == "78"

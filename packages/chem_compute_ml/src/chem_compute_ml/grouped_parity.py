@@ -1052,15 +1052,25 @@ def _svg(points: list[JsonDict], report: JsonDict, error_plot: bool) -> str:
             f'<text x="50" y="107" text-anchor="start" fill="#6b399e">{marker}Linear ({escape(name)}): '
             f'{actual["linear"]["group_mae"]:.5g} {escape(target["unit"])}</text>'
         )
-    ticks = [f"{lo + span * (i / 4):.5g}" for i in range(5)]
-    if len(set(ticks)) != len(ticks):
+    # Absolute energies can share many leading digits. Never round a tick
+    # farther than half a pixel on the 500 px axis, or change the zero of energy.
+    positions = [lo + span * (i / 4) for i in range(5)]
+    for digits in range(5, 13):
+        ticks = [f"{value:.{digits}g}" for value in positions]
+        if len(set(ticks)) == 5 and all(
+            abs(float(tick) - value) <= span / 1000 for tick, value in zip(ticks, positions, strict=True)
+        ):
+            break
+    else:
         raise ValueError("parity_axis_precision_insufficient_use_csv")
     for i, tick in enumerate(ticks):
         x, y = 140 + 125 * i, 640 - 125 * i
+        # Reserve the rotated axis title's gutter for long absolute values.
+        fit = ' textLength="78" lengthAdjust="spacingAndGlyphs" font-size="12"' if len(tick) > 9 else ""
         svg.extend([
             f'<path d="M{x} 120V660 M120 {y}H660" stroke="#dbe4ed"/>',
-            f'<text x="{x}" y="677">{tick}</text>',
-            f'<text x="112" y="{y+5}" text-anchor="end">{tick}</text>',
+            f'<text x="{x}" y="677"{fit}>{tick}</text>',
+            f'<text x="112" y="{y+5}" text-anchor="end"{fit}>{tick}</text>',
         ])
     diagonal = "M140 640L640 140" if error_plot else "M120 660L660 120"
     svg.extend([
