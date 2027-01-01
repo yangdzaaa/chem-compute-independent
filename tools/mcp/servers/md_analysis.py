@@ -376,6 +376,8 @@ def tools() -> list[ToolSpec]:
                     "openmm_binding": openmm_binding, "gromacs_binding": gromacs_binding,
                     "seed": {"type":"integer","minimum":1,"description":"First replica seed, required with replicas."},
                     "thermo":thermo,
+                    "topology_symbols":{"type":"array","minItems":1,"items":{"type":"string","minLength":1},
+                        "description":"Ordered physical elements for XTC/TRR detail=msd or rdf. Overrides inferred labels, not masses. Must agree with nearest_water.symbols and bound OpenMM atomic numbers."},
                     "shell":object_schema({
                         "nearest_water": object_schema({
                             "symbols": {"type":"array","minItems":1,"items":{"type":"string","minLength":1},
@@ -1431,9 +1433,17 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
             options["resume_state"] = unpack_state(state)
     snapshot_identity = None
     if report and comparison["export_snapshots"] and "aimd" not in options and options["topology"] is not None:
+        from chem_compute_md.interface_report import snapshot_topology
         from chem_compute_md.trajectory_stream import _identity
 
         snapshot_identity = _identity(options["topology"])
+        data = snapshot_topology(options["topology"], snapshot_identity, report.get("snapshot_elements"))
+        comparison["snapshot_topology_data"] = data
+        if (
+            options.get("detail") in ("rdf", "msd") and "native" not in options and data["elements"]
+            and options.setdefault("topology_symbols", data["elements"]) != data["elements"]
+        ):
+            raise ValueError("topology_symbols conflict with snapshot_elements")
     result = analyze_segments(**options)
     if verify_charges:
         verify_charges()
@@ -1442,12 +1452,8 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
 
         result["msd_comparison"] = compare_msd(result.get("replicas", [result]), **motion)
     if report and result.get("status", "ok") == "ok":
-        if snapshot_identity is not None:
-            from chem_compute_md.interface_report import snapshot_topology
-
-            comparison["snapshot_topology_data"] = snapshot_topology(
-                options["topology"], snapshot_identity, report.get("snapshot_elements")
-            )
+        if snapshot_identity is not None and snapshot_identity != _identity(options["topology"]):
+            raise ValueError("snapshot topology changed during analysis")
         selection = {k:options[k] for k in (
             "surface", "carbon", "nitrogen", "discard_ps", "stride", "block_frames",
             "paths", "topology", "aimd", "native", "step_clock", "seed", "openmm_binding", "gromacs_binding",

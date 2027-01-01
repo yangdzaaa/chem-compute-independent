@@ -20,6 +20,34 @@ def _site(index: int, top: Any, symbols: list[str] | None) -> tuple[str | None, 
     return atom.residue.name, atom.name, symbol
 
 
+def xdr_elements(
+    top: Any, declared: list[str] | None, water_request: JsonDict | None, digest: str | None
+) -> tuple[list[Any] | None, str]:
+    """Do not infer chemistry from an ambiguous coordinate label such as GRO NA."""
+    from ase.data import atomic_numbers
+
+    requested = (water_request or {}).get("symbols")
+    if requested is not None:
+        if declared is not None and declared != requested:
+            raise ValueError("topology_symbols conflict with nearest_water symbols")
+        declared = requested
+    if declared is not None:
+        if len(declared) != top.n_atoms or not all(atomic_numbers.get(s) for s in declared):
+            raise ValueError("topology_symbols must cover every atom with a physical element")
+        if not digest:
+            return declared, "caller_declared"
+    if digest:
+        symbols: list[Any] = declared or [a.element.symbol if a.element else None for a in top.atoms]
+        numbers = bytes(atomic_numbers.get(symbol, 0) for symbol in symbols)
+        if 0 not in numbers and hashlib.sha256(numbers).hexdigest() == digest:
+            return symbols, "verified_openmm"
+        if declared is not None:
+            raise ValueError("declared elements conflict with OpenMM TOP atomic numbers")
+        # A digest alone cannot recover a missing element assignment.
+        return [None] * top.n_atoms, "unresolved_openmm_elements"
+    return None, "parsed_unverified"
+
+
 def resolve_groups(options: JsonDict, top: Any, symbols: list[str] | None = None) -> None:
     """Resolve exact topology labels once per replica, before pair work or resume hashing."""
     if "rdf_sites" in options:
@@ -84,6 +112,8 @@ def describe_groups(record: JsonDict, selection: JsonDict, response: str) -> Non
             first_indices=sites[:8],
             zero_based_indices_sha256=hashlib.sha256(np.asarray(sites, dtype="<i8")).hexdigest(),
         )
+        if "element_source" in record:
+            info["element_source"] = record["element_source"]
         if response == "compact" or (response == "auto" and len(sites) > 128):
             owner.pop(field)
             info["indices_omitted"] = True

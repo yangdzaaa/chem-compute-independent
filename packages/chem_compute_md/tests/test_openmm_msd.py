@@ -417,6 +417,15 @@ def test_molecular_snapshot_symbols(tmp_path, monkeypatch, export):
         )
     )["result"]
     assert result["openmm_binding"]["status"] == "verified"
+    assert result["block_msd"]["element_source"] == "verified_openmm"
+    mismatch = chem_compute_call_tool(
+        dict(
+            server="md-analysis",
+            tool="md_analysis_interface",
+            arguments=replay["analysis_inputs"] | dict(topology_symbols=["N", "H", "H", "O", "H", "H"]),
+        )
+    )
+    assert "conflict with OpenMM TOP" in str(mismatch)
     assert [
         (s["source_segment"], s["source_frame"], s["joined_frame"], s["step"], s["time_ps"])
         for s in result["indexed_snapshots"]

@@ -63,6 +63,11 @@ def test_indexed_trr_snapshots(tmp_path, router):
     router(update, "duplicate", mapping=[*ELEMENTS, ELEMENTS[0]], error=True)
     reply = router(update, "picked", mapping=ELEMENTS)
     assert reply["new_frames"] == 0
+    assert reply["rdf"]["element_source"] == "caller_declared"
+    assert reply["rdf"]["site_summary"]["reference"][0]["element"] == "Na"
+    router(
+        update | dict(topology_symbols=["N", "O", "O", "O"]), "wrong", mapping=ELEMENTS, error=True
+    )
     rows, frames, order = _read(tmp_path / "picked", reply)
     assert [r["residue_name"] for r in order] == ["NA", "HOH", "HOH", "HOH"]
     assert [r["source_frame"] for r in rows] == [1, 2, 0]

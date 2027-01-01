@@ -112,3 +112,21 @@ def test_router_compact_labels_full_profile(tmp_path, monkeypatch):
     assert archive["replicas"][0]["rdf"]["neighbors"] == ids
     full = call(response_detail="full", resume_state=compact["resume_state"])
     assert full["new_frames"] == 0 and full["rdf"]["neighbors"] == ids
+
+
+def test_explicit_elements_distinguish_identical_gro_labels(tmp_path):
+    args = _fixture(tmp_path)
+    top = Path(args["topology"])
+    text = top.read_text().replace("    2HOH      O", "    2LIG     NA")
+    top.write_text(text.replace("    3HOH      O", "    3LIG    QQZ"))
+    explicit = ["Na", "N", "C", "O"]
+    raw = analyze_segments(**(args | dict(rdf_sites=dict(reference=[0, 1, 2], neighbors=[3]))))
+    assert raw["rdf"]["element_source"] == "parsed_unverified"
+    for i, symbol in enumerate(explicit[:3]):
+        sites = dict(reference=dict(element=symbol, expected_count=1), neighbors=[3])
+        result = analyze_segments(**(args | dict(topology_symbols=explicit, rdf_sites=sites)))
+        assert result["rdf"]["reference"] == [i]
+        assert result["rdf"]["site_summary"]["reference"][0]["element"] == symbol
+        assert result["rdf"]["element_source"] == "caller_declared"
+    with pytest.raises(ValueError, match="cover every atom"):
+        analyze_segments(**args, topology_symbols=explicit[:3])

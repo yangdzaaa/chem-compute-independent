@@ -381,6 +381,13 @@ def test_snapshot_shell_keeps_complete_bonded_images_and_original_ids(tmp_path):
     assert empty["indexed_snapshots"][0]["shell"]["particle_ids"] == [3]
     assert empty["block_msd"] == run["block_msd"]
     assert "nearest_water" not in crop
+    assert run["block_msd"]["element_source"] == "parsed_unverified"
+    corrected = analyze_segments(**args, topology_symbols=["O", "H", "H", "Na"])
+    block = corrected["block_msd"]
+    assert block["element_source"] == "caller_declared"
+    assert {s["element"] for s in block["mobile_site_summary"]} == {"O", "H", "Na"}
+    assert block["molecules"][0]["masses_da"] == [23]
+    assert block["lab_msd_nm2"] == run["block_msd"]["lab_msd_nm2"]
 
     def select(radius, **options):
         selected = analyze_segments(

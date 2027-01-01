@@ -844,6 +844,8 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         raise ValueError("streaming alignment requires XTC or TRR")
     standalone = msd_only or rdf_only or hbond_only or align_only
     water_request = (options.get("shell") or {}).get("nearest_water")
+    if "topology_symbols" in options and not (msd_only or rdf_only):
+        raise ValueError("topology_symbols requires XTC/TRR MSD or RDF")
     if water_request is not None and not msd_only:
         raise ValueError("nearest_water requires molecular MSD extracts")
     native_bulk = standalone and ("native" in options or "aimd" in options)
@@ -865,6 +867,8 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             "resume_state",
             *ANALYSIS_REFS,
         }
+        if not native_bulk and (msd_only or rdf_only):
+            allowed.add("topology_symbols")
         if align_only:
             allowed.update({"alignment", "molecules", "molecule_blocks", "molecule_blocks_sha256"})
             if "molecule_blocks" in options and (
@@ -1571,10 +1575,20 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             )
             if template_digest is not None and fit.graph is None:
                 raise ValueError("fit atoms must belong to one resolved TOP molecule")
+        symbols = None
+        if rdf_only or msd_only:
+            from .trajectory_sites import xdr_elements
+
+            symbols, element_source = xdr_elements(
+                top, options.pop("topology_symbols", None), water_request,
+                (binding or {}).get("atomic_numbers_sha256"),
+            )
+            if water_request is not None and element_source == "caller_declared":
+                water_request = dict(water_request, symbols=symbols)
         if rdf_only or "msd_directional" in options:
             from chem_compute_md.trajectory_sites import resolve_groups
 
-            resolve_groups(options, top)
+            resolve_groups(options, top, symbols)
         result = density(
             paths,
             topology,
@@ -1599,15 +1613,23 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
 
             radial = result["rdf"]
             radial["site_summary"] = {
-                key: site_summary(radial[key], top) for key in ("reference", "neighbors")
+                key: site_summary(radial[key], top, symbols) for key in ("reference", "neighbors")
             }
         if msd_only:
             from chem_compute_md.msd_sites import summarize_sites
 
-            summarize_sites(result["block_msd"], top)
+            summarize_sites(result["block_msd"], top, symbols)
+        if rdf_only or msd_only:
+            result["rdf" if rdf_only else "block_msd"]["element_source"] = element_source
+            if element_source in ("parsed_unverified", "unresolved_openmm_elements"):
+                result["limitations"] += (
+                    " Topology element labels are unverified; use topology_symbols for ambiguous atom names."
+                )
         source_hashes = verify_binding(result)
         if centers is not None:
-            centers.annotate_snapshots(result, top, _vectors)
+            centers.annotate_snapshots(
+                result, symbols if element_source == "verified_openmm" else None, _vectors
+            )
             if crop:
                 from .solvent_shell import snapshot_shell
 
