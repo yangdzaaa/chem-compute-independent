@@ -505,7 +505,7 @@ def geometry_tools(_handlers) -> list[ToolSpec]:
                 {
                     **adsorption_policy_schema_properties(),
                     "candidate_manifest_path": _candidate_manifest(),
-                    "adsorption": {"type": "object", "description": "Optional ASE metrics as for single preflight. fragments partitions adsorbate_indices by molecule. Positive symprec_A (optional positive slab_symprec_A) requests geometry groups within compatible roles, masks and records. Groups and skipped indices use original batch order. This does not filter candidates or transfer energies."},
+                    "adsorption": {"type": "object", "description": "Optional ASE metrics as for single preflight. fragments partitions adsorbate_indices by molecule. Positive symprec_A (optional positive slab_symprec_A) requests geometry groups within compatible roles, masks and records. Groups and skipped indices use original batch order. The same geometry may have both ok and review rows. Inspect endpoint_identity separately per row; grouping does not filter candidates or transfer energies."},
                     "fit_recheck": {
                         "type": "array", "minItems": 1, "items": {"type": "object"},
                         "description": (

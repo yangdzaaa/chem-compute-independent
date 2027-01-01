@@ -729,8 +729,9 @@ def _batch_equivalence(rows: list[JsonDict], policy: JsonDict) -> JsonDict:
             row["status"] = "invalid"
             row["problems"].append("adsorption_reread_failed")
             continue
+        # Review flags depend on the starting pose and on wrapping. They
+        # belong to the individual row, not the endpoint geometry class.
         key = (
-            row["status"],
             tuple(row["adsorbate_indices"]),
             tuple(row["slab_indices"]),
             labels,

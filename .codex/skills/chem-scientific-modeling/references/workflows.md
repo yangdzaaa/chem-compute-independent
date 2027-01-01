@@ -116,6 +116,8 @@ SD 吸附物的 `mapped_adsorbate.source_ctab_atoms` 按输入顺序列出同位
 
 逐行核对 `results[].reference_path`、`endpoint_identity.reference_sha256` 和 `reference_comparison.initial`、`final` 的 `fragment_contacts`。同一片段初末齿数都为 2 且 `endpoint_identity.retain_original_label=true` 才列入原双齿保留组。齿数不变也可能换位，按 `events` 分列迁移、锚点变化与失去接触。单列缺文件、映射不明和几何复核项；不要把 `geometry_ready_paths` 当作保留清单。
 
+末态去重时给上例的 `adsorption` 加 `"symprec_A":0.0001`（示例容差，Å）。按 `equivalence.groups` 的零基索引逐条回查 `results`：同一几何组可含保留、迁移或坐标跨胞的不同记录。例如两个末态都接触 Cu 0、2，其中一个从 Cu 0、1 换位，仍只计一组。保留各自的初态摘要、事件和复核标志，不能把组首的判定套给其他成员。跳过项另列未知；分组数不是已验证的能量极小值数。
+
 ## 双齿吸附物的末态复核：一个锚点离开表面、单齿位姿与脱附
 
 以下示例用三行 Cu 和 O、C、O 三行吸附物，底层第 2 行全冻结。两端分别接触第 0、1 行 Cu。使用实际体系的物种、位点和结合方式确定接触范围。示例的 `ranges` 为距离与 ASE 共价半径和之比。局部修正用 `pair_ranges`，键由升序的两个零基行号拼成，如 `"1-5"`。每条 `required_contacts` 按吸附物、底物的顺序填写。

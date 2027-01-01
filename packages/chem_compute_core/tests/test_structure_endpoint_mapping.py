@@ -236,6 +236,7 @@ def test_same_bidentate_endpoint_different_initial_contacts(tmp_path):
     xyz.write_text("3\nOCO\nO 0 0 0\nC 1.2 0 .55\nO 2.4 0 0\n")
     key = "structure_adsorption_batch_preflight"
     args = _example(key, "paired_oco_endpoints", tmp_path)
+    args["adsorption"]["symprec_A"] = 1e-4
     args = json.loads(json.dumps(args).replace("/project/", str(tmp_path) + "/"))
     with _router(tmp_path) as run:
         built = run("structure_build_adsorption_sites", dict(
@@ -265,6 +266,26 @@ def test_same_bidentate_endpoint_different_initial_contacts(tmp_path):
         assert kept["endpoint_identity"]["retain_original_label"] is True
         assert moved["endpoint_identity"]["retain_original_label"] is False
         assert "site_migration" in moved["endpoint_identity"]["events"]
+        # A periodic image of the retained endpoint is a layout review, not
+        # another minimum. The other original orientation stays separate.
+        wrapped = target.copy()
+        wrapped.positions[5] += wrapped.cell[1]
+        other = read(built["candidates"][0]["path"], format="vasp")
+        other.positions[4:, 2] += .03
+        image, distinct = (str(tmp_path / f"CONTCAR.{tag}") for tag in ("wrap", "distinct"))
+        write(image, wrapped, format="vasp", direct=True)
+        write(distinct, other, format="vasp", direct=True)
+        extra_refs = {**refs, image: refs[paths[0]], distinct: refs[paths[1]]}
+        batch = run(key, dict(
+            args, structure_paths=[*paths, image, distinct],
+            reference=dict(paths_by_structure=extra_refs, same_order=True),
+        ))
+        assert batch["equivalence"]["groups"] == [[0, 1, 2], [3]]
+        assert batch["equivalence"]["duplicate_fraction"] == 0.5
+        assert batch["geometry_ready_paths"] == [paths[0], distinct]
+        assert batch["review_paths"] == [paths[1], image]
+        assert batch["results"][:2] == [kept, moved]
+        assert batch["results"][2]["endpoint_identity"]["retain_original_label"] is True
         explicit = dict(paths_by_structure=refs, target_indices=indices)
         assert run(key, dict(args, reference=explicit))["results"] == [kept, moved]
         for extra in ({"path": refs[paths[0]]}, {"target_indices": indices}):
