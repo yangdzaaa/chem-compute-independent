@@ -43,7 +43,8 @@ class RecordedSweep(SweepPlot):
     )
     local_activation_indices: list[Annotated[int, Field(ge=0)]] | None = Field(
         default=None, min_length=3, max_length=3,
-        description="Three recorded indices in increasing K for apparent activation energy from net production.",
+        description="Three recorded indices in increasing K for apparent activation energy from net production. "
+                    "Optional transition_state also reads the input reference barriers, not a control assignment.",
     )
     compare: ProductComparison | None = None
     barrier_variant: BarrierVariant | None = None
@@ -307,6 +308,36 @@ def neb_trace(
     return trace
 
 
+def _reference_barrier(
+    ts: str, row: dict[str, Any], handoff: dict[str, Any],
+) -> dict[str, Any]:
+    """Read the chosen input pair, before any CHE, coverage or activity effects."""
+    channel = row.get("neb_barriers_ev", {}).get(ts)
+    if channel is not None:
+        return dict(source="neb_barriers_ev", thermal_grid_index=channel["thermal_grid_index"],
+                    forward_ev=channel["forward"], reverse_ev=channel["reverse"])
+    cases = handoff.get("condition_sweep", {}).get("temperatures", [])
+    for i, case in enumerate(cases):
+        if case["temperature_k"] != row.get("temperature_k"):
+            continue
+        from .kinetic_sweep import TemperatureCase
+
+        entry = TemperatureCase.model_validate(case)
+        if entry.evidence != row.get("temperature_evidence"):
+            return dict(reason="temperature_evidence_mismatch")
+        step = next((s for s in handoff.get("steps", []) if s["ts"].strip() == ts), None)
+        if step is None or ts not in entry.forward_barriers_ev:
+            return dict(reason="transition_state_not_recorded_at_temperature")
+        left, right = ({k.strip(): v for k, v in step[side].items()} for side in ("reactants", "products"))
+        delta = math.fsum(
+            (right.get(s, 0) - left.get(s, 0)) * entry.species_g_ev[s] for s in left.keys() | right.keys()
+        )
+        forward = entry.forward_barriers_ev[ts]
+        return dict(source="condition_sweep.temperatures", thermal_grid_index=i,
+                    forward_ev=forward, reaction_ev=delta, reverse_ev=forward - delta)
+    return dict(reason="temperature_input_not_recorded")
+
+
 def recorded_sweep(
     options: RecordedSweep, anchor: str, keys: set[str], records: dict[str, Any],
     *, neb_trace: dict[str, Any] | None = None,
@@ -331,6 +362,10 @@ def recorded_sweep(
     context = dict(base["condition_context"], source_sha256=identity)
     if options.metric == "net_product_selectivity" and not context.get("review_products"):
         context["review_products"] = _review_products(context, records[anchor])
+    reference_ts = options.transition_state if options.local_activation_indices else None
+    if reference_ts:
+        # The ordinate still describes the net rate, not a TS-control metric.
+        options = options.model_copy(update={"transition_state": None})
     options = options.resolved(context)
     if options.site_pool:
         context.update(selected_pool(_pools(base, records[anchor]), options.site_pool, options.species))
@@ -453,7 +488,14 @@ def recorded_sweep(
         result["comparison"] = comparison
     if options.local_order_indices or options.local_activation_indices:
         key = "local_order" if options.local_order_indices else "local_activation_ev"
-        result[key] = _local_response(options, rows)
+        response = _local_response(options, rows)
+        if reference_ts:
+            response.update(reference_ts=reference_ts, barrier_basis="network_input_before_potential_and_coverage")
+            handoff = records[anchor].get("item", {}).get("handoff", {})
+            for point in response["points"]:
+                if point["status"] == "evaluated":
+                    point["reference_barrier"] = _reference_barrier(reference_ts, rows[point["index"]], handoff)
+        result[key] = response
     if options.include_table:
         result["table"] = table
     if options.include_plot:

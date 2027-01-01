@@ -444,6 +444,9 @@ def test_local_apparent_activation_from_signed_saved_rates(monkeypatch, tmp_path
     handoff["sample_times_s"] = [15, 20]
     temperatures = handoff["condition_sweep"]["temperatures"]
     temperatures.append(dict(temperatures[0], temperature_k=330, evidence="synthetic-330"))
+    # B has zero activity in the driven series. Changing its energy changes
+    # the reverse barrier but cannot change that series' net rate.
+    temperatures[1]["species_g_ev"]["B"] = .015
     stored = run(dict(task=dict(task, items=[item])))
     assert stored["status"] == "ok"
     opts = dict(axis="temperature_k", metric="reservoir_production_per_site_s", species="B",
@@ -467,6 +470,22 @@ def test_local_apparent_activation_from_signed_saved_rates(monkeypatch, tmp_path
     rows = list(csv.DictReader(io.StringIO(sweep_csv(report, stored["snapshot_token"]))))
     assert sum(bool(row["local_activation_ev"]) for row in rows) == 1
     assert float(rows[2]["local_activation_ev"]) == pytest.approx(expected)
+    opts["transition_state"] = "outB"
+    reread = run(dict(task=read))
+    assert reread["solver_invocations"] == 0
+    with_barrier = reread["kinetic_sweep"]["local_activation_ev"]
+    assert with_barrier["value"] == result["value"] and with_barrier["reference_ts"] == "outB"
+    assert [p["reference_barrier"]["reverse_ev"] for p in with_barrier["points"]] == pytest.approx([.76, .745, .76])
+    report, receipt = sweep_artifact(read, tmp_path, table=True)
+    assert receipt["local_activation_ev"]["reference_ts"] == "outB"
+    rows = list(csv.DictReader(io.StringIO(sweep_csv(report, stored["snapshot_token"]))))
+    assert float(rows[2]["reference_forward_ev"]) == .76 and float(rows[2]["reference_reverse_ev"]) == pytest.approx(.745)
+    assert not rows[3]["reference_forward_ev"] and not rows[3]["local_activation_ev"]
+    opts["transition_state"] = "unknown"
+    missing = run(dict(task=read))["kinetic_sweep"]["local_activation_ev"]
+    assert missing["value"] == result["value"]
+    assert missing["points"][1]["reference_barrier"] == {"reason": "transition_state_not_recorded_at_temperature"}
+    del opts["transition_state"]
     for indices, reason in [([0, 2, 5], "other_conditions_differ"), ([1, 3, 5], "net_production_not_resolved_positive"),
                             ([0, 4, 2], "positive_increasing_temperatures_required")]:
         opts["local_activation_indices"] = indices

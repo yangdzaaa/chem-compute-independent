@@ -122,6 +122,11 @@ def sweep_csv(report: dict[str, Any], token: str) -> str:
         fields.extend(["flux_resolution_per_site_s", "review_status", key + "_point", value_column, *sides])
         shared[key + "_indices"] = [point["index"] for point in response["points"]]
         shared[key + "_reason"] = response.get("reason")
+    references = {}
+    if response and "reference_ts" in response:
+        shared.update(reference_ts=response["reference_ts"], barrier_basis=response["barrier_basis"])
+        fields.extend(["reference_forward_ev", "reference_reverse_ev", "reference_barrier"])
+        references = {p["index"]: p["reference_barrier"] for p in response["points"] if "reference_barrier" in p}
     if "barrier_contrast" in report:
         fields.extend(["baseline", "variant"])
         shared.update({k: report["barrier_contrast"][k] for k in (
@@ -180,6 +185,9 @@ def sweep_csv(report: dict[str, Any], token: str) -> str:
             for key in ("net_per_site_s", "gross_formation_per_site_s", "selectivity_sigma")
         }
         values = {**split, **row, **selected}
+        if ref := references.get(row["index"]):
+            values.update(reference_forward_ev=ref.get("forward_ev"), reference_reverse_ev=ref.get("reverse_ev"),
+                          reference_barrier=ref)
         if comparison:
             roles = [side for side in ("from", "to") if row["index"] == comparison[side + "_index"]]
             values["comparison_endpoint"] = ",".join(roles)
