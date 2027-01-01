@@ -335,3 +335,56 @@ def test_nonfinite_gro_project_and_staged_guard(tmp_path, monkeypatch):
     gro.write_text(valid)
     assert prepare("finite")["payload"]["status"] == "prepared"
     assert guard().returncode == 0
+
+
+def test_resume_between_completed_stages(tmp_path):
+    from chem_compute_md.gromacs_request_plan import _gromacs_run_plan
+    from packages.chem_compute_md.tests.test_gromacs_pipeline_submit import request
+    from packages.chem_compute_md.tests.test_gromacs_thermo_pipeline import STUB
+
+    work = tmp_path / "work"
+    work.mkdir()
+    for name in ("input.gro", "system.top"):
+        (work / name).write_text("input\n")
+
+    def script(**options):
+        result, blockers = _gromacs_run_plan(request(tmp_path, work, **options), run_id="test")
+        assert not blockers
+        return result["pipeline"]["replicas"][0]["bash"]
+
+    def run(deck):
+        return subprocess.run(
+            ["bash", "-ec", STUB + deck], cwd=work, text=True, capture_output=True
+        )
+
+    def through(deck, stage):
+        marker = f"echo {stage}:checks_passed >> r7_stages.log"
+        return deck[: deck.index(marker) + len(marker)]
+
+    deck = script()
+    for stage, following in (("em", "nvt"), ("nvt", "npt"), ("npt", "production")):
+        result = run(through(deck, stage))
+        assert result.returncode == 0, result.stderr
+        mode = f"after_{stage}"
+        deck = script(resume={"7": mode, "9": "nvt"})
+        assert script(resume=mode) == deck
+        assert f"gmx mdrun -s r7_{stage}.tpr" not in deck
+        assert f"-c r7_{stage}.gro" in deck and "-cpi" not in deck
+        if stage != "em":
+            assert f"-t r7_{stage}.cpt" in deck
+        for ext in ("gro", "log", "handoff.sha256", "mdp", "tpr"):
+            path = work / f"r7_{stage}.{ext}"
+            original = path.read_bytes()
+            path.write_bytes(b"swapped")
+            assert run(deck).returncode != 0
+            path.write_bytes(original)
+            assert not (work / f"r7_{following}.mdp").exists()
+        conflict = work / f"r7_{following}.log"
+        conflict.write_text("prior attempt")
+        assert run(deck).returncode == 66 and conflict.read_text() == "prior attempt"
+        conflict.rename(work / f"prior-{following}.log")
+    assert run(deck).returncode == 0
+    records = (work / "r7_stages.log").read_text().splitlines()
+    for stage in ("em", "nvt", "npt", "production"):
+        assert records.count(f"{stage}:running") == records.count(f"{stage}:checks_passed") == 1
+    assert plan(resume="after_production")["status"] == "BLOCK"

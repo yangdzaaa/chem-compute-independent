@@ -8,6 +8,7 @@ from collections.abc import Iterator
 from itertools import pairwise
 
 STAGES = ("em", "nvt", "npt", "production")
+_AFTER = {f"after_{stage}": stage for stage in STAGES[:-1]}
 
 
 def _settings(name, text):
@@ -329,11 +330,11 @@ def stage_plan(options, coordinate, topology):
         if (
             not resume
             or set(resume) - set(map(str, seeds))
-            or any(v not in (*STAGES[1:], "complete", "thermo") for v in resume.values())
+            or any(v not in (*STAGES[1:], *_AFTER, "complete", "thermo") for v in resume.values())
         ):
-            raise ValueError("resume maps declared seed strings to dynamics stages, complete or thermo")
-    elif resume is not None and resume not in STAGES[1:]:
-        raise ValueError("resume requires a dynamics stage")
+            raise ValueError("resume maps seeds to dynamics stages, after_em/nvt/npt, complete or thermo")
+    elif resume is not None and resume not in (*STAGES[1:], *_AFTER):
+        raise ValueError("resume requires a dynamics stage or after_em, after_nvt, after_npt")
     for filename, suffix in [(coordinate, ".gro"), (topology, ".top")]:
         if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", filename) or not filename.endswith(
             suffix
@@ -413,6 +414,11 @@ def stage_plan(options, coordinate, topology):
             if not thermo:
                 raise ValueError("thermo resume requires the original collect_thermo selection")
             restart = "complete"  # Verify all stages without launching mdrun.
+        # A completed boundary is not an interrupted dynamics stage. Validate
+        # its original products and prepare the next TPR without re-running it.
+        boundary = _AFTER.get(restart)
+        if boundary:
+            restart = boundary
         prefix = f"r{seed}_"
         production_base = prefix + "production"
         dhdl_path = f"{production_base}.dhdl.xvg" if dhdl else None
@@ -449,9 +455,18 @@ def stage_plan(options, coordinate, topology):
                     f"test ! -L {base}.sha256 && {input_hashes} | cmp - {base}.sha256 "
                     f"|| {{ echo {base}_INPUT_MISMATCH >&2; exit 1; }}"
                 )
-            if restart == "complete" or (restart and i < STAGES.index(restart)):
+            handoff = f"sha256sum {base}.sha256 {base}.gro {base}.log"
+            if i:
+                handoff += f" {base}.restart.sha256"
+            if restart == "complete" or name == boundary or (restart and i < STAGES.index(restart)):
                 if i:
                     lines.append(verify_restart)
+                if name == boundary:
+                    lines.append(
+                        f"test ! -L {base}.handoff.sha256 && test ! -L {base}.gro && "
+                        f"{handoff} | cmp - {base}.handoff.sha256 "
+                        f"|| {{ echo {base}_HANDOFF_MISMATCH >&2; exit 67; }}"
+                    )
                 lines.append(f"grep -qx '{name}:checks_passed' {prefix}stages.log")
                 lines.extend(_checks(base, checks.get(name, {}), replay=True))
                 continue
@@ -545,6 +560,13 @@ def stage_plan(options, coordinate, topology):
             # mdrun -maxh may save a clean checkpoint without a final GRO.
             # Report the short stage (69) before testing the final structure.
             lines.append(f"test -s {base}.gro")
+            if name != "production":
+                lines.extend(
+                    [
+                        f"test ! -L {base}.gro && test ! -L {base}.handoff.sha256 || exit 67",
+                        f"{handoff} > {base}.handoff.sha256",
+                    ]
+                )
             lines.append(f"echo {name}:checks_passed >> {prefix}stages.log")
         # The final GRO may be later than the last saved TRR/XTC frame. A
         # successful replay needs both, even for a previously completed seed.
