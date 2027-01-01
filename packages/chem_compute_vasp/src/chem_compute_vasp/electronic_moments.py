@@ -5,7 +5,7 @@ import re
 
 from chem_compute_core.log_stream import scan_text_log
 
-IONIC_START = re.compile(r"\bIteration\s+\d+\(\s*1\s*\)|^\s*vasp\.\d")
+ITERATION_START = re.compile(r"\bIteration\s+\d+\(\s*\d+\s*\)|^\s*vasp\.\d")
 FERMI = re.compile(r"^\s*E-fermi\s*:\s*([^\s]+)", re.I)
 MAGNETIZATION = re.compile(r"^\s*magnetization\s+\(([xyz])\)\s*$", re.I)
 
@@ -15,14 +15,20 @@ def final_collinear_moments(path, ions, expected_sha256=None):
     values = []
     fermi = None
     geometry_finished = moments_finished = False
+    table_count = 0
+    first_table = None
     section = None
     spinor = False
 
     def consume(text):
         nonlocal fermi, geometry_finished, moments_finished, section, spinor
+        nonlocal first_table, table_count
         for line in text.splitlines():
             fields = line.split()
-            if IONIC_START.search(line):
+            if ITERATION_START.search(line):
+                # A force frame cannot inherit projections from an earlier SCF step.
+                table_count = 0
+                first_table = None
                 fermi = None
                 coords.clear()
                 values.clear()
@@ -39,6 +45,9 @@ def final_collinear_moments(path, ions, expected_sha256=None):
             if match := MAGNETIZATION.match(line):
                 if match[1].lower() != "x":
                     spinor = True
+                # A final reprint after the force frame must corroborate the
+                # first table, not silently replace it.
+                table_count += 1
                 values.clear()
                 moments_finished = False
                 section = "magnetization"
@@ -72,6 +81,12 @@ def final_collinear_moments(path, ions, expected_sha256=None):
                 moments_finished = len(values) == ions and math.isclose(
                     total, math.fsum(values), rel_tol=0, abs_tol=0.00051 * (ions + 1)
                 )
+                if table_count == 1 and moments_finished and not geometry_finished:
+                    first_table = (tuple(values), total)
+                elif table_count > 1:
+                    moments_finished &= (
+                        table_count == 2 and geometry_finished and first_table == (tuple(values), total)
+                    )
                 section = None
 
     source = scan_text_log(path, consume)

@@ -424,7 +424,23 @@ def test_spin_moment_volume_and_periodic_bond_pair(tmp_path):
     assert bad["metal.chgdiff"]["reason"] == "field_grid_truncated"
     assert bad["metal.moment"] == changes["metal.moment"]
     outcar = tmp_path / "1" / "OUTCAR"
-    outcar.write_text(outcar.read_text().replace("-1.5", "1.5"))
+    original = outcar.read_text()
+    projection, force = original.split("POSITION", 1)
+    table = projection[projection.index("magnetization"):]
+    earlier = projection.replace("-1.5", "-0.5")
+    for ambiguous in (
+        earlier + "Iteration 1( 2)\n E-fermi : 0.00000\nPOSITION" + force,
+        original + table.replace("-1.5", "-0.5"),
+    ):
+        outcar.write_text(ambiguous)
+        uncertain = render(args)["paired_changes"]["records"]["1"]["changes"]
+        assert uncertain["metal.moment"]["clean"] == -2
+        assert uncertain["metal.moment"]["delta"] is None
+        assert uncertain["metal.moment"]["reason"] == "complete_final_magnetization_frame_required"
+        assert uncertain["pdos_window.1.metal.s.sum.states"] == changes["pdos_window.1.metal.s.sum.states"]
+    outcar.write_text(earlier + original.replace("1( 1)", "1( 2)") + table)
+    assert render(args)["paired_changes"]["records"]["1"]["changes"]["metal.moment"] == changes["metal.moment"]
+    outcar.write_text(original.replace("-1.5", "1.5"))
     flipped = render(args)["paired_changes"]["records"]["1"]
     assert flipped["spin_alignment"] == "mapped_sign_reversal"
     assert (
