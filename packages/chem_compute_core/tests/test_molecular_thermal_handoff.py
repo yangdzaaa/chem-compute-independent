@@ -9974,3 +9974,106 @@ def test_research_vibration_stability_reviews_conditions_before_choosing_energy(
     observed = [row["evidence"]["thermochemistry"] for row in (first, second)]
     assert [(v["temperature_kelvin"], v["pressure_atm"]) for v in observed] == [(298.15, 1), (320, 2)]
     assert "analysis_handoff" not in call(**request, research_question="不要读取文件," + question)
+
+
+def test_proton_transfer_cannot_hide_inside_composite_rmsd(analysis):
+    """Synthetic H2O + HS- and OH- + H2S: same atom order, charge and spin."""
+    root, call = analysis
+
+    def sample(moved=False, rotated=False, kind="Opt Freq"):
+        xyz = [
+            (8, 0, 0, 0),
+            (16, 2.95, 0, 0),
+            (1, 1.60 if moved else 0.96, 0, 0),
+            (1, -0.24, 0.93, 0),
+            (1, 3.0, 0, 1.34) if rotated else (1, 3.0, 1.34, 0),
+        ]
+        geometry = "".join(f" {i} {z} 0 {x} {y} {w}\n" for i, (z, x, y, w) in enumerate(xyz, 1))
+        method = "MP2/def2-TZVP" if kind == "SP" else "HF/def2-SVP"
+        text = (
+            f"#p {method} {kind}\nCharge = -1 Multiplicity = 1\n"
+            " Standard orientation:\n -----\n Center Atomic Atomic Coordinates (Angstroms)\n"
+            " Number Number Type X Y Z\n -----\n" + geometry + " -----\n SCF Done: E(RHF) = -475.1\n"
+        )
+        if "Opt" in kind:
+            text += "Optimization completed.\nStationary point found.\n"
+        if "Freq" in kind:
+            text += " Frequencies -- 200.00 350.00 400.00\n Frequencies -- 500.00 850.00 1250.00\n Frequencies -- 1380.00 2600.00 3660.00\nTemperature 320.00 Kelvin. Pressure 1.00 Atm.\nSum of electronic and thermal Free Energies= -475.0\n"
+        if kind == "SP":
+            text += " EUMP2 = -475.3\n"
+        return text + " Normal termination of Gaussian 16\n"
+
+    (root / "a.log").write_text(sample())
+    (root / "a-sp.log").write_text(sample(kind="SP"))
+    (root / "b.log").write_text(sample(rotated=True))
+    (root / "b-sp.log").write_text(sample(rotated=True, kind="SP"))
+    members = [dict(path=f"{c}.log", degeneracy=1, single_point=dict(path=f"{c}-sp.log")) for c in "ab"]
+    p = dict(
+        ensemble_only=True,
+        method="HF",
+        basis="def2-SVP",
+        temperature_k=320,
+        reference="1atm",
+        target="1atm",
+        environment="gas",
+        species=dict(
+            pair=dict(
+                role="minimum",
+                charge=-1,
+                multiplicity=1,
+                smiles="O.[SH-]",
+                atomnos=[8, 16, 1, 1, 1],
+                rmsd_angstrom=0.01,
+                conformers=members,
+            )
+        ),
+        single_point_model=dict(method="MP2", basis="def2-TZVP", environment="gas", max_rmsd_angstrom=0.31),
+    )
+
+    def review():
+        return call(operation="reaction_free_energies", engine="gaussian", parameters=p)
+
+    valid = review()
+    assert valid["status"] == "complete"
+    assert [row["weight"] for row in valid["conformers"]] == pytest.approx([0.5, 0.5])
+
+    def reject(reason):
+        result = review()
+        assert result["status"] == "partial", result
+        assert result["ensembles"]["pair"]["weight_scope"] == "accepted_only"
+        a, b = result["conformers"]
+        assert a["weight"] == 1 and b["reason"] == reason and "weight" not in b
+        assert "relative_g_kj_mol" not in b and "electronic_shift_hartree" not in b
+
+    # The transferred H moves just 0.64 A; the whole-molecule RMSD is
+    # 0.254 A, less than the declared alignment tolerance.
+    (root / "b-sp.log").write_text(sample(moved=True, rotated=True, kind="SP"))
+    reject("single_point_candidate_connectivity_changed")
+    summary = call(
+        operation="output_summaries",
+        parameters=dict(sources=[dict(engine="gaussian", path="b-sp.log", level="MP2")]),
+    )
+    assert summary["rows"][0]["energy_hartree"] == pytest.approx(-475.3)
+    (root / "b.log").write_text(sample(moved=True, rotated=True))
+    reject("candidate_connectivity_changed")
+    # With the other graph and an explicit graph-to-print map, these same
+    # logs describe a separate species, not a second well in the first pool.
+    order = [0, 1, 3, 2, 4]
+    transferred = dict(members[1], atom_map=order, single_point=dict(members[1]["single_point"], atom_map=order))
+    pair = p["species"]["pair"]
+    split = call(
+        operation="reaction_free_energies", engine="gaussian",
+        parameters=dict(p, species=dict(original=dict(pair, conformers=members[:1]),
+                                        transferred=dict(pair, smiles="[OH-].S", conformers=[transferred]))),
+    )
+    assert split["status"] == "complete", split.get("conformers")
+    assert [row["weight"] for row in split["conformers"]] == [1, 1]
+    (root / "b-sp.log").write_text(sample(rotated=True, kind="SP"))
+    (root / "b.log").write_text(sample(rotated=True, kind="Freq"))
+    (root / "b-opt.log").write_text(sample(moved=True, rotated=True, kind="Opt"))
+    members[1]["optimization"] = dict(path="b-opt.log", max_rmsd_angstrom=0.31)
+    reject("optimization_candidate_connectivity_changed")
+    (root / "b-opt.log").write_text(sample(rotated=True, kind="Opt"))
+    assert review()["status"] == "complete"
+    (root / "b.log").write_text(sample(moved=True, rotated=True, kind="Freq"))
+    reject("frequency_candidate_connectivity_changed")

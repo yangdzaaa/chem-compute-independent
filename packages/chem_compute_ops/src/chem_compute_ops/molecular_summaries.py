@@ -683,6 +683,7 @@ def _review_children(
     )
     from chem_compute_core.molecular_reactions import (
         _bind_frequency,
+        _check_paired_graph,
         _population_routes,
         _single_point_alignment,
     )
@@ -744,6 +745,7 @@ def _review_children(
                 order = member["atom_map"]
                 z, reference = [z[i] for i in order], [reference[i] for i in order]
             state = frequency["state"]
+            _check_paired_graph(frequency, member.get("atom_map", list(range(len(z)))), settings.get("smiles"), "frequency")
             check_minimum_modes(frequency, np.asarray(reference, dtype=float), "followup")
         except ValueError as exc:
             if not allow_rejection:
@@ -780,7 +782,7 @@ def _review_children(
         if point["state"] != state:
             raise ValueError("single_point_state_or_atoms_mismatch")
         mapping = ref.get("atom_map", list(range(len(z))))
-        distance = _single_point_alignment(point, mapping, z, reference, limit)
+        distance = _single_point_alignment(point, mapping, z, reference, limit, smiles=settings.get("smiles"))
         return {**evidence, "status": "retained", "rmsd_angstrom": distance, "energy_selection": selection}
     except (ValueError, KeyError, OSError, TypeError, IndexError, OverflowError) as exc:
         if not allow_rejection:

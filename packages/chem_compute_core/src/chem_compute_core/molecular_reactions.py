@@ -845,8 +845,27 @@ def _exchange(row, reaction, p, ensembles, conformers):
     )
 
 
+def _check_paired_graph(record, order, smiles, role):
+    """An RMSD bound cannot certify proton ownership or stereochemistry."""
+    if smiles is None:
+        return
+    charge, multiplicity = record["state"]
+    spec = dict(smiles=smiles, charge=charge, multiplicity=multiplicity)
+    frames = record["frames"]
+    # Optimizations may start on a different graph. Only the final frame
+    # is being handed off; frequency and SP jobs must stay fixed throughout.
+    for numbers, xyz in frames[-1:] if role == "optimization" else frames:
+        try:
+            _checked_geometry(numbers, xyz, spec, order, single_frame=True)
+        except ValueError as exc:
+            if str(exc) in {"candidate_connectivity_changed", "candidate_stereochemistry_changed"}:
+                raise ValueError(f"{role}_{exc}") from exc
+            raise
+
+
 def _single_point_alignment(
     point: dict[str, Any], mapping: list[int], numbers: list[int], reference: list[list[float]], limit: float,
+    *, smiles: str | None = None,
 ) -> float:
     """Check all fixed-nuclei orientations, including the ones before the energy."""
     if any(type(index) is not int for index in mapping) or sorted(mapping) != list(range(len(numbers))):
@@ -862,6 +881,7 @@ def _single_point_alignment(
         if not finite(distance) or distance > limit:
             raise ValueError("single_point_geometry_mismatch")
         maximum = max(maximum, distance)
+    _check_paired_graph(point, mapping, smiles, "single_point")
     return maximum
 
 
@@ -1238,7 +1258,7 @@ def reaction_batch(engine, version, p, source, reader, *, resolve_task=None):
             snapshots[path] = source(path)
         return snapshots[path]
 
-    def read(spec, role, *, inventory_only=False):
+    def read(spec, role, *, inventory_only=False, smiles=None):
         path = spec["path"]
         raw, digest = snapshot(path)
         # Report a stale pinned SP before diagnosing a different file's geometry.
@@ -1314,6 +1334,13 @@ def reaction_batch(engine, version, p, source, reader, *, resolve_task=None):
             if role == "stationary":
                 verify_thermal_source(reference, optimized, "optimization")
             binding = _bind_frequency(record, optimized, reference)
+            if smiles is not None:
+                order = spec.get("atom_map", list(range(len(binding["atom_map"]))))
+                if any(type(i) is not int for i in order) or sorted(order) != list(range(len(binding["atom_map"]))):
+                    raise ValueError("stationary_atom_map_not_bijective")
+                parent_order = [binding["atom_map"][i] for i in order]
+                _check_paired_graph(optimized, parent_order, smiles, "optimization")
+                _check_paired_graph(record, order, smiles, "frequency")
             if role == "stationary":
                 binding["spin_check"] = check_spin(optimized, p.get("spin_tolerance"))
                 if "candidate_id" in reference:
@@ -1385,8 +1412,9 @@ def reaction_batch(engine, version, p, source, reader, *, resolve_task=None):
                     or not conf.get("expected_sha256") or type(conf.get("segment_index")) is not int
                 ):
                     raise ValueError("hess_requires_pinned_orca_ts_and_mode_overlap")
+                graph = spec.get("smiles") if spec["role"] == "minimum" else None
                 try:
-                    record = read(conf, "stationary")
+                    record = read(conf, "stationary", smiles=graph)
                 except ValueError as exc:
                     if not (engine == "orca" and only and followup and "optimization" in conf and str(exc) in {
                         "orca_unique_matching_thermal_temperature_required", "orca_single_thermal_block_required",
@@ -1394,7 +1422,7 @@ def reaction_batch(engine, version, p, source, reader, *, resolve_task=None):
                     }):
                         raise
                     # Inventory still passes the same pin, state and parent geometry checks.
-                    record = read(conf, "stationary", inventory_only=True)
+                    record = read(conf, "stationary", inventory_only=True, smiles=graph)
                     record["thermal_selection_error"] = str(exc)
                 if by_temperature and "thermal_selection_error" not in record:
                     row["thermal_block"] = record["thermal_block"]
@@ -1571,7 +1599,7 @@ def reaction_batch(engine, version, p, source, reader, *, resolve_task=None):
                     if not finite(limit) or limit <= 0:
                         raise ValueError("single_point_geometry_mismatch")
                     mapping = conf["single_point"].get("atom_map", list(range(len(numbers))))
-                    distance = _single_point_alignment(point, mapping, numbers, coordinates, limit)
+                    distance = _single_point_alignment(point, mapping, numbers, coordinates, limit, smiles=graph)
                     if expected_masses is not None:
                         check_isotopes(expected_masses, point, mapping)
                     delta = point["energy_hartree"] - record["electronic"]
