@@ -10465,3 +10465,53 @@ def test_research_bidirectional_gaussian_irc_requires_reviewed_job_and_minima(an
     assert call(**route["path_request"])["status"] == "path_only"
     path.write_text(path.read_text().replace("Calculation of REVERSE path complete.", ""))
     assert call(**route["path_request"])["status"] == "blocked"
+
+
+def test_research_small_imaginary_mode_preserves_motion_not_a_cutoff(analysis):
+    """Same synthetic printed value, contrasting internal motion and rigid translation."""
+    from packages.chem_compute_gaussian.tests.test_linked_irc_gate import (
+        END,
+        ENERGY,
+        MODES,
+        STATE,
+        STATIONARY,
+        TABLE,
+        frame,
+    )
+
+    root, call = analysis
+    log = root / "soft-mode.log"
+    geometry = (frame(-.24).replace("1 6 0 0 0 0", "1 8 0 0 0 0")
+                .replace("2 7 0 2.8", "2 1 0 0.96").replace("0.2 0", "0.93 0"))
+    header = " #p HF/STO-3G Opt Freq\n -----\n" + STATE + geometry + ENERGY + " Step number 1\n" + TABLE + STATIONARY
+    modes = MODES.replace("1   6 ", "1   8 ").replace("2   7 ", "2   1 ").replace("-100.00", "-4.21")
+    log.write_text(header + modes + END)
+    request = dict(tool="chem_compute_research_orchestrate", execute=True,
+                   research_question="这份频率计算有一个很小的虚频,需要重新优化吗?",
+                   available_resources={"log_path": log.name})
+    preview = call(**request)
+    assert preview["planning_status"] == "ready" and not preview["plan"]["steps"]
+    handoff = preview["analysis_handoff"]
+    assert "固定频率阈值" in handoff["next_action"]
+
+    def inspect():
+        row, = call(**handoff["summary_request"])["rows"]
+        review = row["imaginary_review"]
+        assert not review["scientifically_qualified"]
+        mode, = review["modes"]
+        assert mode["frequency_cm1"] == -4.21
+        return mode
+
+    def span(mode):
+        motion = mode["vibration_request"]
+        motion["parameters"].update(frame_count=4, amplitude_angstrom=.05)
+        frames = call(**motion)["frames"]
+        return abs(math.dist(frames[1][1], frames[1][2]) - math.dist(frames[3][1], frames[3][2]))
+
+    local = inspect()
+    assert local["leading_atoms"][0]["source_atom_index"] == 2 and span(local) > .05
+    translated = modes.replace("     0.00   0.00   0.00", "     1.00   0.00   0.00", 2)
+    log.write_text(header + translated + END)
+    assert span(inspect()) < 1e-8
+    log.write_text(header + " Frequencies -- -4.21 200 300\n" + END)
+    assert "vibration_request" not in inspect()

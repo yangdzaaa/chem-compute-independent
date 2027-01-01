@@ -156,11 +156,13 @@ def _gas_workload_handoff(scope: JsonDict, engine: str | None) -> JsonDict | Non
 def _local_molecular_preview(request: AutonomousResearchRequest, plan: AutonomousResearchPlan) -> JsonDict | None:
     """Resolve existing local Gaussian or ORCA logs, never an executable project step."""
     from chem_compute_campaign.research_goal_classification import (
+        _imaginary_mode_review,
         _optimized_conformer_review,
         _vibration_stability_review,
     )
 
     question = request.research_question.casefold()
+    imaginary = _imaginary_mode_review(question) and "spectroscopy" in plan.research_task_kinds
     identity = _optimized_conformer_review(question)
     stability = identity or _vibration_stability_review(question)
     scan = next((k for k in ("scan_barrier", "scan_minimum") if k in plan.research_task_kinds), None)
@@ -182,7 +184,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     if irc and not shared_irc and set(sources) != {"forward", "reverse", "reactant", "product"}:
         return None
     batch = len(sources) > 1
-    if (scan and batch) or (stability and len(sources) != 2):
+    if ((scan or imaginary) and batch) or (stability and len(sources) != 2):
         return None
     # A single-log question with several supplied files remains ambiguous.
     if batch and not irc and not reuse and not re.search(
@@ -224,7 +226,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
             or scope.get("backend", "local") != "local"
             or ("log_path" in scope) == ("local_outputs" in scope)):
         return None
-    if not irc and not reuse and not stability and not scan and not re.search(r"红外|(?<![a-z0-9_])(?:infrared|ir)(?![a-z0-9_])", question):
+    if not imaginary and not irc and not reuse and not stability and not scan and not re.search(r"红外|(?<![a-z0-9_])(?:infrared|ir)(?![a-z0-9_])", question):
         return None
     if not stability and re.search(r"自由能|gibbs|free energy", question):
         return None
@@ -260,6 +262,23 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                 return None
             routes[label] = {"reason": "ir_engine_conflict" if engine else "ir_engine_unidentified"}
             continue
+        if imaginary:
+            source = dict(engine=engine, path=path, include_evidence=True,
+                          level="SCF" if engine == "gaussian" else "FINAL")
+            return {
+                "server": "visualization", "tool": "visualization_molecular_analysis",
+                "independent_sources": {label: source},
+                "summary_request": {"operation": "output_summaries", "parameters": {
+                    "sources": [source], "imaginary_review": True,
+                }},
+                "next_action": (
+                    "执行 summary_request,核对任务段、最终几何、约束和优化收敛。查看 rows[0].imaginary_review.modes "
+                    "的 leading_atoms 和 vibration_request,缺位移先找对应的振动数据,不按固定频率阈值判真伪。"
+                    "若目标是极小值,整体平移或转动为主时先复核数值精度、积分网格和 Hessian;柔性扭转也可能是真实负曲率。"
+                    "未收敛或明确内坐标变化时,考虑沿模式正负小幅位移分别更严优化并复算频率,核查是否回到同一结构。"
+                    "未核实前不称极小值或过渡态,不自动重算。"
+                ),
+            }
         if scan:
             if engine != "gaussian":
                 return None
@@ -514,6 +533,7 @@ def _orchestrate_captured_research(arguments: JsonDict) -> JsonDict:
             identity = engine
         review = ("conformer-reuse" if "conformer_reuse" in plan.research_task_kinds else
                   "irc-endpoints" if "path_sources" in analysis_preview or "path_request" in analysis_preview else
+                  "imaginary-mode" if analysis_preview.get("summary_request", {}).get("parameters", {}).get("imaginary_review") else
                   "stability" if "summary_request" in analysis_preview else
                   "scan-barrier" if "scan_barrier" in plan.research_task_kinds else
                   "scan-minimum" if "trajectory_template" in analysis_preview else "ir")

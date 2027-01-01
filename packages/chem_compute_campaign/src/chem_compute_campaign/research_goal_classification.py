@@ -522,6 +522,8 @@ def _classify_goal(user_goal_text: str) -> _GoalClassification:
         for kind, system_class, terms, properties in rules
         if any(_goal_has_term(goal, term) for term in terms)
     ]
+    if not matches and _imaginary_mode_review(goal):
+        matches.append(("spectroscopy", "molecular_system", ("imaginary_mode_review",)))
     if (
         re.search(r"构象|\bconformers?\b", goal)
         and re.search(r"气相|\bgas[- ]phase\b", goal)
@@ -649,6 +651,15 @@ def _classify_goal(user_goal_text: str) -> _GoalClassification:
             ),
         },
         target_properties=properties,
+    )
+
+
+def _imaginary_mode_review(goal: str) -> bool:
+    """An existing negative molecular mode to inspect, not a request to launch an optimization."""
+    return bool(
+        re.search(r"虚频|\bimaginary (?:frequenc(?:y|ies)|modes?)\b", goal)
+        and re.search(r"是否|需不需要|要不要|吗|噪声|诊断|哪些原子|\b(?:should|need|reason|noise|diagnose|which atoms)\b", goal)
+        and not re.search(r"声子|晶体|周期|晶格|过渡态|红外|拉曼|\b(?:phonons?|vasp|outcar|crystal|periodic|irc|ts|raman|infrared)\b", goal)
     )
 
 
