@@ -492,11 +492,22 @@ def _prepare_conformers(arguments: Any, result: dict[str, Any]) -> Any:
             gjf = workdir / f"candidate-{index}.gjf"
             gjf.write_text(rendered.text, encoding="utf-8")
             gaussian_inputs.append({"path": str(gjf), "sha256": _digest(gjf)})
+    output_revision = _revision(output)
+    output_size = output_revision[2]
+    if not output_size:
+        raise ValueError("empty_output")
+    output_sha256 = _digest(output)
+    if _revision(output) != output_revision:
+        raise ValueError("conformer_output_changed_during_read")
     result.update(
         {
             "status": "ok",
             "output": str(output),
-            "output_sha256": _digest(output),
+            "output_sha256": output_sha256,
+            "input_hash": input_sha256,
+            "output_hash": output_sha256,
+            "output_size_bytes": output_size,
+            "output_collected": True,
             "generated_count": count,
             "retained_count": len(retained),
             "ensemble_source": {"path": str(ensemble), "sha256": ensemble_sha256,

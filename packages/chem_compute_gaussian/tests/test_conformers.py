@@ -3,10 +3,12 @@ from __future__ import annotations
 import hashlib
 import json
 import subprocess
+from pathlib import Path
 
 import pytest
 from ase import Atoms
 from ase.io import write
+from chem_compute_core.stage_response import stage_response_from_payload
 
 from chem_compute_gaussian import conformers
 
@@ -58,10 +60,19 @@ def test_xtb_state_checked_against_request_and_molden(native_installation, monke
     monkeypatch.setattr(multiwfn_backend, "inspect_wavefunction", lambda _: meta)
     result = conformers.prepare_conformers(dict(request, dry_run=False, search=False, export_molden=True))
     assert result["stages"][0]["exit_code"] == 0
+    stage = stage_response_from_payload(result)
     if mutation == "valid":
         assert result["status"] == "ok" and result["wavefunction"]["occupation_sum"] == 8
         assert result["xtb_state"]["represented_electron_count"] == 8
+        data = Path(result["output"]).read_bytes()
+        assert result["output_size_bytes"] == len(data) > 0
+        assert stage["output_hash"] == result["output_sha256"] == hashlib.sha256(data).hexdigest()
+        assert stage["execution_completed"] and stage["output_collected"] and stage["output_parsed"]
+        assert stage["integrity_passed"] and not stage["blockers"]
+        assert stage["qualification_ceiling"] == "engineering_validation"
+        assert not stage["scientific_qualification_passed"] and not stage["claim_release_allowed"]
     else:
+        assert not stage["output_collected"] and not stage["output_parsed"]
         assert result["status"] == "failed" and result["blockers"][0].startswith("xtb_")
         assert "gaussian_inputs" not in result and "wavefunction" not in result
 
@@ -108,8 +119,6 @@ def test_native_search_deduplicates_rotations_and_preserves_gaussian_state(nativ
     assert result["clusters"] == [{"candidate_index": 0, "native_frame_index": 0, "observed_members": 2}]
     assert result["unassigned_after_limit"] == 0 and result["ensemble_source"]["engine"] == "crest"
     assert len(result["stages"]) == 2
-    from pathlib import Path
-
     assert "\n0 1\n" in Path(result["gaussian_inputs"][0]["path"]).read_text()
     assert "--uhf" in calls[0] and calls[0][calls[0].index("--uhf") + 1] == "0"
     assert conformers.prepare_conformers(request)["status"] == "failed"
@@ -149,6 +158,7 @@ def test_xtb_only_does_not_require_a_crest_installation(native_installation, mon
     args = {**request, "search": False}
     preview = conformers.prepare_conformers(args)
     assert preview["status"] == "preview"
+    assert not stage_response_from_payload(preview)["output_collected"]
     assert len(preview["commands"]) == 1
     result = conformers.prepare_conformers({**args, "dry_run": False})
     assert result["status"] == "ok" and result["retained_count"] == 1
@@ -170,8 +180,6 @@ def test_bad_intermediate_atom_order_blocks_crest(native_installation, monkeypat
 
 
 def test_source_replacement_during_read_blocks_conformer_preview(native_installation, monkeypatch):
-    from pathlib import Path
-
     import ase.io
 
     request, atoms = native_installation
@@ -240,8 +248,6 @@ def test_native_zero_exit_without_convergence_is_failed(native_installation, mon
 
 
 def test_crest_timeout_preserves_completed_xtb_stage(native_installation, monkeypatch):
-    from pathlib import Path
-
     request, atoms = native_installation
 
     def run(command, *, cwd, timeout, **kwargs):
@@ -258,3 +264,24 @@ def test_crest_timeout_preserves_completed_xtb_stage(native_installation, monkey
     assert crest["exit_code"] is None and crest["timed_out"]
     assert "CREST partial output" in Path(crest["log"]).read_text()
     assert not (Path(result["workdir"]) / "candidates.extxyz").exists()
+
+
+def test_empty_candidates_are_not_collected(native_installation, monkeypatch):
+    request, atoms = native_installation
+
+    def run(command, *, cwd, **kwargs):
+        write(cwd / "xtbopt.xyz", atoms)
+        return subprocess.CompletedProcess(command, 0, "GEOMETRY OPTIMIZATION CONVERGED", "")
+
+    def empty_candidates(path, *args, **kwargs):
+        if path.name == "candidates.extxyz":
+            path.touch()
+        else:
+            write(path, *args, **kwargs)
+
+    monkeypatch.setattr(conformers, "run_local_process", run)
+    monkeypatch.setattr("ase.io.write", empty_candidates)
+    result = conformers.prepare_conformers(dict(request, dry_run=False, search=False))
+    assert result["status"] == "failed" and result["blockers"] == ["empty_output"]
+    stage = stage_response_from_payload(result)
+    assert not stage["output_collected"] and not stage["output_parsed"] and not stage["integrity_passed"]
