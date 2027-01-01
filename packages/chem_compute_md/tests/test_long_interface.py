@@ -1776,3 +1776,115 @@ ALL 1
         points = plot["datasets"][0]["points"]
         assert [pt["x"] for pt in points] == pytest.approx(x)
         assert [pt["y"] for pt in points] == pytest.approx(y)
+
+
+@pytest.mark.parametrize("virtual", [True, False])
+def test_fixed_charge_water_profile(series, tmp_path, monkeypatch, virtual):
+    import hashlib
+    from pathlib import Path
+
+    pytest.importorskip("openmm")
+    import mdtraj as md
+    from chem_compute_md.trr_current import _charges
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools" / "mcp"))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    from mcp_router_call import chem_compute_call_tool
+
+    base, _ = series
+    gro = Path(base["topology"])
+    lines = gro.read_text().splitlines()
+    lines[1] = "7" if virtual else "6"
+    gro.write_text(
+        "\n".join(lines[:5]) + "\n"
+        "    3HOH      O    4   0.500   0.500   0.280\n"
+        "    3HOH     H1    5   0.580   0.500   0.340\n"
+        "    3HOH     H2    6   0.420   0.500   0.340\n"
+        + ("    3HOH     MW    7   0.500   0.500   0.292\n" if virtual else "")
+        + " 2 2 2\n"
+    )
+    top = tmp_path / "processed.top"
+    site = "7 MW 3 HOH MW 4 -0.8476 0\n[ virtual_sites3 ]\n7 4 5 6 1 0.1 0.1\n" if virtual else ""
+    top.write_text(f"""[ defaults ]
+1 2 yes 0.5 0.5
+[ atomtypes ]
+AU 79 197 0.0 A 0.3 0.1
+C 6 12 0.0 A 0.3 0.1
+N 7 14 0.0 A 0.3 0.1
+O 8 16 0.0 A 0.3 0.1
+H 1 1 0.0 A 0 0
+MW 0.00 0.00 A 0.00 0.00
+[ moleculetype ]
+ALL 1
+[ atoms ]
+1 AU 1 ELE AU 1 0 197
+2 C 2 MOL C 2 0 12
+3 N 2 MOL N 3 0 14
+4 O 3 HOH O 4 {0 if virtual else -0.8476} 16
+5 H 3 HOH H1 4 0.4238 1
+6 H 3 HOH H2 4 0.4238 1
+{site}[ system ]
+Layer
+[ molecules ]
+ALL 1
+""")
+    if virtual:
+        with pytest.raises(ValueError, match="without virtual sites"):
+            _charges(gro, top)
+    xyz = np.tile(md.load(str(gro)).xyz, (4, 1, 1))
+    steps = np.arange(4, dtype=np.int32)
+    with md.open(str(tmp_path / "water.trr"), "w") as stream:
+        stream.write(xyz, time=steps * 0.25, step=steps, box=np.tile(2 * np.eye(3), (4, 1, 1)))
+
+    ref = dict(
+        path=top.name,
+        same_atom_order=True,
+        topology_sha256=hashlib.sha256(top.read_bytes()).hexdigest(),
+        coordinate_sha256=hashlib.sha256(gro.read_bytes()).hexdigest(),
+    )
+    params = base | dict(
+        project_root=str(tmp_path),
+        topology=gro.name,
+        paths=["water.trr"],
+        detail="density",
+        edges_nm=[-0.1, 0.29, 0.31, 0.5],
+        charge_profile=dict(processed_top=ref),
+    )
+
+    def analyze(options):
+        return chem_compute_call_tool(
+            dict(server="md-analysis", tool="md_analysis_interface", arguments=options)
+        )
+
+    q = [0, 0, 0, 0, 0.4238, 0.4238, -0.8476] if virtual else [0, 0, 0, -0.8476, 0.4238, 0.4238]
+    for detail in ("full", "density"):
+        response = analyze(params | dict(detail=detail))
+        assert response["status"] == "ok", str(response.get("error"))[:500]
+        profile = response["result"]["charge_profile"]
+        assert profile["fixed_charge_source"].get("virtual_sites", 0) == int(virtual)
+        manual = analyze(
+            base
+            | dict(
+                paths=[str(tmp_path / "water.trr")],
+                detail=detail,
+                edges_nm=params["edges_nm"],
+                charge_profile=dict(charges_e=q, source_ref="control"),
+            )
+        )["result"]["charge_profile"]
+        expected = np.array([0, -0.8476, 0.8476] if virtual else [-0.8476, 0, 0.8476])
+        assert profile["density_e_nm3"] == pytest.approx(
+            expected / (4 * np.diff(params["edges_nm"]))
+        )
+        for key in ("density_e_nm3", "cumulative_e_nm2"):
+            assert profile[key] == pytest.approx(manual[key])
+
+    if virtual:
+        with md.open(str(tmp_path / "missing.trr"), "w") as stream:
+            stream.write(
+                xyz[:, :6], time=steps * 0.25, step=steps, box=np.tile(2 * np.eye(3), (4, 1, 1))
+            )
+        for detail in ("full", "density"):
+            assert analyze(params | dict(detail=detail, paths=["missing.trr"]))["status"] == "error"
+        top.write_text(top.read_text().replace("MW 4 -0.8476 0", "MW 4 -0.8476 0 MW 0 0"))
+        ref["topology_sha256"] = hashlib.sha256(top.read_bytes()).hexdigest()
+        assert "alchemical" in str(analyze(params))

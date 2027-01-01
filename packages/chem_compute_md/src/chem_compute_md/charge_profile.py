@@ -40,7 +40,7 @@ def processed_topology(options: JsonDict, top: Path) -> Callable[[], None]:
         )
     gro = Path(options["topology"])
     stamps = _identity(gro), _identity(top)
-    q, info = _charges(gro, top)
+    q, info = _charges(gro, top, positions_only=True)
     if any(info[k] != ref[k] for k in ("coordinate_sha256", "topology_sha256")):
         raise ValueError("processed_top GRO or TOP SHA-256 mismatch")
     evidence = {
@@ -50,6 +50,12 @@ def processed_topology(options: JsonDict, top: Path) -> Callable[[], None]:
         ordered_charges_sha256=hashlib.sha256(np.asarray(q, dtype="<f8")).hexdigest(),
         scope="Static force-field charges in GRO/TOP order. XTC/TRR order confirmed by caller, not verified by atom labels. No frame-dependent charge response.",
     )
+    if info.get("virtual_sites"):
+        evidence["virtual_sites"] = info["virtual_sites"]
+        evidence["scope"] += (
+            " Includes recorded virtual-site coordinates. No site construction, "
+            "geometric verification or inference of velocities."
+        )
     options["charge_profile"] = dict(
         charges_e=q.tolist(),
         source_ref="processed_top:" + info["topology_sha256"],

@@ -16,22 +16,28 @@ from .openmm_thermo import _read_series
 
 
 def fixed_charges(xml: str, gromacs: Any = None) -> NDArray[np.float64]:
+    return ordered_charge_data(xml, gromacs, positions_only=False)[0]
+
+
+def ordered_charge_data(
+    xml: str, gromacs: Any, *, positions_only: bool
+) -> tuple[NDArray[np.float64], int]:
+    """A recorded site position supports charge density, not a velocity current."""
     from openmm import NonbondedForce, XmlSerializer, unit  # type: ignore[import-untyped]
 
     system = XmlSerializer.deserialize(xml)
     (force,) = [f for f in system.getForces() if isinstance(f, NonbondedForce)]
-    if (
-        force.getNumParticleParameterOffsets()
-        or any(system.isVirtualSite(i) for i in range(system.getNumParticles()))
-        or (
-            gromacs is not None
-            and any(
-                len(row) > 8
-                for name, _ in gromacs._molecules
-                for row in gromacs._moleculeTypes[name].atoms
-            )
+    if force.getNumParticleParameterOffsets() or (
+        gromacs is not None
+        and any(
+            len(row) > 8
+            for name, _ in gromacs._molecules
+            for row in gromacs._moleculeTypes[name].atoms
         )
     ):
+        raise ValueError("require fixed unperturbed charges without alchemical states")
+    virtual_sites = sum(system.isVirtualSite(i) for i in range(system.getNumParticles()))
+    if virtual_sites and not positions_only:
         raise ValueError("current requires fixed unperturbed charges without virtual sites")
     q = np.array(
         [
@@ -41,7 +47,7 @@ def fixed_charges(xml: str, gromacs: Any = None) -> NDArray[np.float64]:
     )
     if not np.any(q) or abs(math.fsum(q)) > 1e-6:
         raise ValueError("require a neutral system with nonzero charges")
-    return q
+    return q, virtual_sites
 
 
 def current_inputs(

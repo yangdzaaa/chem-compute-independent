@@ -17,8 +17,10 @@ from .online import check_step_clock, check_trr_records, validate_step_clock
 from .trajectory_stream import _identity
 
 
-def _charges(gro: Path, top: Path) -> tuple[NDArray[np.float64], JsonDict]:
-    from .openmm_current import fixed_charges
+def _charges(
+    gro: Path, top: Path, *, positions_only: bool = False
+) -> tuple[NDArray[np.float64], JsonDict]:
+    from .openmm_current import ordered_charge_data
     from .solution import _inspect_topology
 
     if gro.suffix.lower() != ".gro" or top.suffix.lower() != ".top":
@@ -29,7 +31,7 @@ def _charges(gro: Path, top: Path) -> tuple[NDArray[np.float64], JsonDict]:
             raise ValueError("supply a preprocessed TOP without include or conditional directives")
     inspect: Callable[..., tuple[JsonDict, tuple[Any, Any, str]]] = _inspect_topology
     info, (_, parsed, xml) = inspect(str(gro), str(top))
-    q = fixed_charges(xml, parsed)
+    q, virtual_sites = ordered_charge_data(xml, parsed, positions_only=positions_only)
     evidence = {
         k: info[k]
         for k in (
@@ -42,6 +44,8 @@ def _charges(gro: Path, top: Path) -> tuple[NDArray[np.float64], JsonDict]:
             "molecule_charges_e",
         )
     }
+    if virtual_sites:
+        evidence["virtual_sites"] = virtual_sites
     evidence["type_ranges"] = [
         (row["name"], row["start_index"], row["stop_exclusive"]) for row in info["atom_blocks"]
     ]

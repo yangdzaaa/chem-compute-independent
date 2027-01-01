@@ -447,7 +447,7 @@ def tools() -> list[ToolSpec]:
                              "coordinate_sha256":digest,"topology_sha256":digest,
                              "same_atom_order":{"const":True},
                          }, required=["path","coordinate_sha256","topology_sha256","same_atom_order"]) | {
-                             "description":"Use project_root, the matching GRO as topology and this preprocessed TOP for neutral static force-field charges. Confirm complete XTC/TRR atom order. No virtual sites or time-dependent or alchemical charges."
+                             "description":"Use project_root, the matching GRO as topology and this preprocessed TOP for neutral static force-field charges. Confirm complete XTC/TRR atom order including recorded virtual-site positions. No site reconstruction, time-dependent or alchemical charges."
                          },
                          "time_dependent": object_schema({
                              "atom_indices": indices,
