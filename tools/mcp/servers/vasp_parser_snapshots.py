@@ -27,7 +27,7 @@ from chem_compute_vasp.live_log import OszicarSteps, current_outcar_version, obs
 from chem_compute_vasp.oszicar_electronic import (
     OSZICAR_ELECTRONIC_CONTRACT,
     parse_oszicar_electronic_history,
-    scan_cycle_ends,
+    scan_oszicar_history,
 )
 from chem_mcp_shared import (
     MAX_REMOTE_SNAPSHOT_FILE_BYTES,
@@ -471,15 +471,15 @@ def vasp_parse_oszicar(arguments: JsonDict, *, cycle_ends_only: bool = False) ->
         return blocker
     assert path is not None
     history = OszicarSteps()
-    if cycle_ends_only:
-        try:
-            electronic_history = scan_cycle_ends(path, lambda text: history.consume(text.splitlines()))
-        except ValueError as exc:
-            if str(exc) != "log_line_exceeds_buffer_limit":
-                raise
-            # Discard the partial count and preserve full-reader behavior for unusual lines.
-            return vasp_parse_oszicar(arguments)
-    else:
+    try:
+        electronic_history = scan_oszicar_history(
+            path, lambda text: history.consume(text.splitlines()), cycle_ends_only=cycle_ends_only
+        )
+    except ValueError as exc:
+        if str(exc) != "log_line_exceeds_buffer_limit":
+            raise
+        # Discard all partial observations before the legacy long-line fallback.
+        history = OszicarSteps()
         source_bytes = path.read_bytes()
         history.consume(source_bytes.decode("utf-8", errors="replace").splitlines())
         try:
@@ -494,12 +494,12 @@ def vasp_parse_oszicar(arguments: JsonDict, *, cycle_ends_only: bool = False) ->
                 )
             )
         except (ValueError, OSError) as exc:
-            electronic_history = {
-                "schema_version": OSZICAR_ELECTRONIC_CONTRACT,
-                "status": "unavailable",
-                "reason": str(exc),
-                "cycles": [],
-            }
+            electronic_history = {"reason": str(exc)}
+        cycle_ends_only = False
+    if not cycle_ends_only and "reason" in electronic_history:
+        electronic_history.update(
+            schema_version=OSZICAR_ELECTRONIC_CONTRACT, status="unavailable", cycles=[],
+        )
     return project_local_vasp_parser_result(
         {
             "status": "ok",

@@ -178,3 +178,57 @@ def test_pending_cga_agrees_with_native_history_across_append_and_restart(tmp_pa
     path.write_text("DAV: 1 -2 -1 -1 4 1\n")
     assert read(**live)["read_strategy"] == "rescan"
     assert read(**live)["last_free_energy"] is None
+
+
+def test_full_mcp_streams_once_before_native_parse_and_rechecks_after(tmp_path, monkeypatch):
+    from .test_relaxation_segments import _call
+
+    source = artifact(tmp_path, HEADER + "DAV: 1 -1 -1 -1 4 1\n 1 F= -1 E0= -1 d E = -1\n")
+    expected = electronic.parse_oszicar_electronic_history(source)
+    events = []
+    read_bytes, verify, parse = Path.read_bytes, electronic.verify_artifact_file, electronic._load_oszicar
+
+    def prohibit_full_copy(path):
+        assert path != Path(source.uri)
+        return read_bytes(path)
+
+    def observe_verify(receipt):
+        events.append("verify")
+        return verify(receipt)
+
+    def observe_parse(path):
+        events.append("native")
+        return parse(path)
+
+    monkeypatch.setattr(Path, "read_bytes", prohibit_full_copy)
+    monkeypatch.setattr(electronic, "verify_artifact_file", observe_verify)
+    monkeypatch.setattr(electronic, "_load_oszicar", observe_parse)
+    result = _call("vasp_parse_oszicar", path=source.uri)
+    assert events == ["native", "verify"]
+    assert result["electronic_history"] == expected
+    assert result["last_free_energy"] == -1
+
+    def changing_file(path):
+        data = parse(path)
+        path.write_text(path.read_text().replace("-1", "-2"))
+        return data
+
+    monkeypatch.setattr(electronic, "_load_oszicar", changing_file)
+    changed = _call("vasp_parse_oszicar", path=source.uri)
+    assert changed["electronic_history"] == {
+        "reason": "artifact_hash_mismatch_or_source_changed",
+        "schema_version": electronic.OSZICAR_ELECTRONIC_CONTRACT,
+        "cycles": [], "status": "unavailable",
+    }
+
+
+def test_oversize_line_fallback_discards_partial_counts(tmp_path):
+    from .test_relaxation_segments import _call
+
+    source = artifact(
+        tmp_path, HEADER + " 1 F= -1 E0= -1 d E = -1\n" + " \n" * 65536
+        + " " * 131073 + "\n 2 F= -2 E0= -2 d E = -1\n",
+    )
+    result = _call("vasp_parse_oszicar", path=source.uri)
+    assert result["ionic_step_count"] == 2 and result["last_free_energy"] == -2
+    assert result["electronic_history"]["status"] == "unavailable"

@@ -40,6 +40,12 @@ def parse_oszicar_electronic_history(artifact: ArtifactReceipt) -> dict[str, Any
     """
     _check_capacity(artifact)
     groups, count = _observations(artifact, verify_artifact_file(artifact))
+    return _history(artifact, groups, count)
+
+
+def _history(
+    artifact: ArtifactReceipt, groups: list[list[dict[str, Any]]], count: int
+) -> dict[str, Any]:
     cycles = []
     for index, group in enumerate(groups, start=1):
         rows = []
@@ -99,7 +105,14 @@ def _observations(artifact: ArtifactReceipt, path: Path) -> tuple[list[list[dict
 
 
 def scan_cycle_ends(path: Path, consume: Callable[[str], None]) -> dict[str, Any]:
-    """Compact recovery needs only the final printed N in each upstream group.
+    """Compact recovery needs only the final printed N in each upstream group."""
+    return scan_oszicar_history(path, consume, cycle_ends_only=True)
+
+
+def scan_oszicar_history(
+    path: Path, consume: Callable[[str], None], *, cycle_ends_only: bool = False
+) -> dict[str, Any]:
+    """Read the local ionic summary and form its electronic source receipt together.
 
     The initial scan both feeds the ordinary step reader and verifies the
     source while hashing. Keep the independent check after pymatgen reopens
@@ -115,9 +128,11 @@ def scan_cycle_ends(path: Path, consume: Callable[[str], None]) -> dict[str, Any
     )
     try:
         _check_capacity(artifact)
-        groups, _ = _observations(artifact, path)
+        groups, count = _observations(artifact, path)
     except (ValueError, OSError) as exc:
         return {"reason": str(exc)}
+    if not cycle_ends_only:
+        return _history(artifact, groups, count)
     return {
         "source_sha256": artifact.sha256,
         "_cycle_ends": [_iteration(group[-1]) for group in groups if group],
