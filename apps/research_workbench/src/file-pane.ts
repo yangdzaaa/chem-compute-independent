@@ -64,6 +64,7 @@ export class FilePane {
   private contentWidth = 0;
   private expandedSizes = [0.3, 0.7];
   private firstVisibleLayout = true;
+  private directoryDeferred = false;
   private dragStartSizes: number[] | null = null;
   private breadcrumbTimer: ReturnType<typeof setTimeout> | null = null;
   private readonly watchedTabBars = new WeakSet<object>();
@@ -150,7 +151,16 @@ export class FilePane {
         preferKernel: false, canStartKernel: false
       }
     }));
-    const model = new ProjectFileBrowserModel({ manager: this.docs });
+    const model = new ProjectFileBrowserModel({
+      manager: this.docs,
+      // Jupyter's default only checks whether the whole tab is hidden. Do
+      // not poll every project's directory while viewing tasks or results.
+      refreshStandby: () => {
+        if (this.host.clientWidth) return "when-hidden";
+        this.directoryDeferred = true;
+        return true;
+      }
+    });
     const browser = new ProjectFileBrowser({
       id: `files-${api.project.id}`, model, translator: nullTranslator,
       handleOpenFile: path => this.previewFile ? this.previewFile(path) : void this.docs.openOrReveal(path)
@@ -569,6 +579,10 @@ export class FilePane {
   }
 
   resize(): void {
+    if (this.directoryDeferred && this.host.clientWidth > 0) {
+      this.directoryDeferred = false;
+      void this.perform(() => this.browser.model.refresh());
+    }
     // Task deep links attach the split while its host is hidden. Lumino can
     // consume the initial ratios at width zero and leave just the border.
     // showMode can run just before the task tab hides the host again.

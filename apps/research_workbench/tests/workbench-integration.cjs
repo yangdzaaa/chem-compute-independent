@@ -871,6 +871,24 @@ async function run() {
     await fileRows("uploaded.txt").dblclick();
     assert.equal(await page.locator(".cm-content:visible").innerText(), sealedText);
     assert.ok((await browserPane.boundingBox()).width > 120, "the initially hidden directory is actually usable");
+    // Reconnection refreshes the task and document metadata immediately,
+    // but the hidden directory need not be fetched until it is visible.
+    await page.getByRole("button", { name: "检查 · 提交 · 跟踪", exact: true }).click();
+    await page.evaluate(() => dispatchEvent(new PageTransitionEvent("pagehide", { persisted: true })));
+    files.set("arrived.txt", "new while disconnected");
+    const listReads = () => requestLog.filter(request => request.method === "GET" &&
+      request.path.split("?")[0] === `/api/projects/${secondProjectId}/contents/`).length;
+    const beforeReconnect = listReads();
+    await Promise.all([
+      page.waitForResponse(response => response.url().endsWith(`/api/projects/${secondProjectId}/tasks/?compact_logs=1`)),
+      page.evaluate(() => dispatchEvent(new PageTransitionEvent("pageshow", { persisted: true })))
+    ]);
+    await page.evaluate(() => new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done))));
+    assert.equal(listReads(), beforeReconnect, "no directory refresh while only the task is visible");
+    await page.getByRole("button", { name: "项目文件", exact: true }).click();
+    await fileRows("arrived.txt").waitFor();
+    assert.equal(listReads(), beforeReconnect + 1, "reopening catches up on the current directory once");
+    assert.equal(await page.locator(".cm-content:visible").innerText(), sealedText);
     const forbidden = networks.filter(url => /\/api\/(sessions|kernels|kernelspecs|terminals)|\/api\/translations|cdn\./.test(url));
     assert.deepEqual(forbidden, []);
     assert.equal(errors.length, 0, errors.slice(0, 3).join("\n\n"));
