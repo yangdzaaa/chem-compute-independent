@@ -20,7 +20,7 @@ from .results import (
     electronic_route,
     final_energy_records,
     observe_scan_coordinate,
-    printed_electronic,
+    printed_spin_values,
     printed_state_values,
     printed_vibrations,
     termination_evidence,
@@ -61,9 +61,15 @@ def _spin_table(tail: str) -> dict[str, Any]:
     tables = list(re.finditer(r"(?im)^[ \t]*MULLIKEN ATOMIC CHARGES AND SPIN POPULATIONS[ \t\r]*$", tail))
     if not tables:
         return {}
+    blocks = [_population_block(tail[header.end():tables[i + 1].start() if i + 1 < len(tables) else None])
+              for i, header in enumerate(tables)]
+    return blocks[0] if all(block == blocks[0] for block in blocks) else {"rows": []}
+
+
+def _population_block(text: str) -> dict[str, Any]:
     rows: list[tuple[str, str, str]] = []
     table: dict[str, Any] = {}
-    for line in tail[tables[-1].end():].splitlines():
+    for line in text.splitlines():
         if not line.strip("- \t"):
             continue
         if re.match(r"\s*Sum of (atomic charges|spin populations)", line, re.I):
@@ -220,6 +226,16 @@ def read_state(
     elif next(iter(references)).upper() not in {"RHF", "UHF", "ROHF", "RKS", "UKS", "ROKS"}:
         issues.append("unsupported_reference")
     tail = tail[scf_markers[0].end():]
+    # Only the final converged SCF can support the comparison. Neither a
+    # later spin print nor a repeated verdict resolves conflicting evidence.
+    spin = set(printed_spin_values(tail))
+    if len(spin) > 1:
+        issues.append("conflicting_spin_diagnostics")
+    verdicts = {v.lower() for v in re.findall(
+        r"(?im)^[ \t]*(?:the[ \t]+)?wave[ \t]*function[ \t]+is[ \t]+(unstable|stable)[.! \t\r]*$", tail,
+    )}
+    if "unstable" in verdicts:
+        issues.append("wavefunction_unstable")
     modes = printed_vibrations(current[current.rfind(OPTIMIZATION_CONVERGED):] if optimized else current)
     frequency = modes["vibfreqs"] or re.search(r"(?i)\b(?:an|num)?freq\b", route)
     result.update(
@@ -228,7 +244,8 @@ def read_state(
         restart_requested=restart, energy_label="FINAL SINGLE POINT ENERGY",
         evaluated_frame=record.get("evaluated_frame"),
         state=record["state"], frames=record["frames"], local=_spin_table(tail),
-        s2=printed_electronic(tail).get("s2"),
+        s2=spin.pop() if len(spin) == 1 else None,
+        wavefunction_stability="stable" in verdicts if len(verdicts) == 1 else None,
         frequency_count=len(modes["vibfreqs"]), imaginary_count=sum(v < 0 for v in modes["vibfreqs"]),
         frequency_invalid=bool(frequency and modes.get("vibration_table_count") != 1),
         role="scan_endpoint" if steps else "frequency" if frequency

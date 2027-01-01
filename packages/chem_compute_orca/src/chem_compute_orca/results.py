@@ -448,15 +448,24 @@ _MAYER_PAIR = re.compile(
 )
 
 
+def printed_spin_values(text: str) -> list[float | None]:
+    """Keep malformed rows distinct from an absent spin diagnostic."""
+    spin = re.findall(r"(?im)^[ \t]*Expectation value of <S\*\*2>[ \t]*[:=]([^\r\n]*)", text)
+    values = []
+    for field in spin:
+        token = field.strip()
+        value = printed_number(token) if re.fullmatch(NUMBER, token) else None
+        values.append(value if value is not None and math.isfinite(value) else None)
+    return values
+
+
 def printed_electronic(text: str) -> dict[str, Any]:
     """Last printed spin expectation and thresholded Mayer pairs, zero-based."""
-    spin = re.findall(r"(?im)^[ \t]*Expectation value of <S\*\*2>[ \t]*[:=]([^\r\n]*)", text)
+    spin = printed_spin_values(text)
     headings = list(re.finditer(r"(?im)^\s*Mayer bond orders[^\n]*", text))
     result: dict[str, Any] = {}
-    if spin and re.fullmatch(NUMBER, spin[-1].strip()):
-        value = printed_number(spin[-1].strip())
-        if math.isfinite(value):
-            result["s2"] = value
+    if spin and spin[-1] is not None:
+        result["s2"] = spin[-1]
     if headings:
         # Use only the population table for this block. Some logs contain
         # just the thresholded pairs, without the population table.

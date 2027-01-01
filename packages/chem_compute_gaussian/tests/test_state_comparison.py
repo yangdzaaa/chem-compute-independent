@@ -607,3 +607,36 @@ def test_partial_local_sign_change_cannot_prove_global_reversal(tmp_path, compar
     row = compare(args)["candidates"][0]
     assert row["source"]["local_state"] == "unknown"
     assert "spin_evidence_or_tolerance_missing" in row["blockers"]
+
+
+def test_orca_final_scf_diagnostics_must_agree_before_comparison(tmp_path, compare):
+    args = setup(tmp_path, orca)
+    source = tmp_path / "state0.log"
+    table = """MULLIKEN ATOMIC CHARGES AND SPIN POPULATIONS
+ 0 H : 0.0  0.90
+ 1 H : 0.0 -0.90
+Sum of atomic charges = 0.0"""
+    stable = "The wavefunction is stable."
+    unstable = "The wavefunction is unstable."
+    spin = "Expectation value of <S**2> : "
+    for extra, reason in (
+        (spin + "2.0\n" + spin + "0.0", "conflicting_spin_diagnostics"),
+        (table.replace("0.90", "0.01") + "\n" + table, "local_population_inconsistent"),
+        (unstable, "wavefunction_unstable"),
+        (unstable + "\n" + stable, "wavefunction_unstable"),
+    ):
+        source.write_text(orca(extra=extra))
+        result = compare(args)
+        first, second = result["candidates"]
+        assert reason in first["blockers"]
+        assert first["source"]["energy_hartree"] == -1.1
+        assert first["source"]["local_state"] == "unknown"
+        assert second["status"] == "verified" and second["source"]["wavefunction_stability"] is None
+        assert "delta_e_hartree" not in result["pairs"][0]
+        if extra == unstable:
+            assert first["source"]["wavefunction_stability"] is False
+    raw = orca(extra="\n".join([table, table, spin + "0.00D+00", stable]))
+    source.write_text(raw.replace("*** SCF", unstable + "\n*** SCF"))
+    result = compare(args)
+    assert result["candidates"][0]["source"]["wavefunction_stability"] is True
+    assert result["comparable_pairs"] == 1 and result["ground_state"] is None
