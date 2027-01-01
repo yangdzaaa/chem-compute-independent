@@ -953,7 +953,23 @@ def test_historical_job_separates_unread_from_missing_outputs(retained_case, tmp
     assert receipt["scheduler_terminal_confirmed"]
     call = lookup()["next_call"]
     assert call["tool"] == "chem_compute_project_collect"
-    result = invoke(**call)
+    scan = dict(project_root=str(case.project), view="results", engine="vasp", limit=1,
+                fields=["next_call", "review.collection"], review_filter={"findings": ["partial_collection"]})
+
+    def offline(**kw):
+        raise TimeoutError
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ports, "run_remote_process", offline)
+        assert "remote_workdir_resolution_failed" in invoke(**call)["blockers"]
+    page = invoke("chem_compute_project_tasks", scan)
+    pending, = page["tasks"]
+    assert pending["task_id"] == args["task_id"] and pending["next_call"] == call
+    first = pending["review"]["collection"]
+    assert first["unverified"] == first["without_recorded_identity"] == ["OUTCAR", "vasprun.xml"]
+    assert not first["missing"] and "transfer_summary" not in first
+    assert not case.calls
+    result = invoke(**pending["next_call"])
     assert result["status"] == "blocked" and not case.calls
     failed = result["vasp_collection"]
     assert failed["missing"] == ["vasprun.xml"] and failed["unverified"] == ["OUTCAR"], failed
@@ -971,6 +987,10 @@ def test_historical_job_separates_unread_from_missing_outputs(retained_case, tmp
         assert "remote_artifact_resolution_timeout:OUTCAR" in restored["blockers"], restored
         assert "remote_artifact_missing:vasprun.xml" in restored["blockers"]
         assert restored["stage"] == "completed" and restored["assessment_status"] == "not_evaluated"
+        waiting, = call_mcp_tool(process, "chem_compute_project_tasks", scan, 3)["tasks"]
+        assert waiting["next_call"] == call
+        assert waiting["review"]["collection"]["unverified"] == ["OUTCAR"]
+        assert waiting["review"]["collection"]["missing"] == ["vasprun.xml"]
 
     assert invoke("chem_compute_project_reconcile", key)["scheduler_terminal_confirmed"]
     resumed = lookup()
@@ -1026,4 +1046,5 @@ def test_historical_job_separates_unread_from_missing_outputs(retained_case, tmp
     final = lookup()
     assert final.get("next_action") not in {"collect", "monitor", "submit"}, final
     assert final["assessment_status"] == "not_evaluated"
+    assert not invoke("chem_compute_project_tasks", scan)["tasks"]
     assert sent == ["OUTCAR", "vasprun.xml"]

@@ -908,8 +908,7 @@ def _task_review(record: JsonDict, bound: JsonDict | None, *, replay: bool = Fal
         }
     if collection := matching_vasp_collection(record):
         details = review.setdefault("collection", {})
-        details["transfer_summary"] = collection["transfer_summary"]
-        for field in ("missing", "unverified"):
+        for field in ("transfer_summary", "missing", "unverified"):
             if field in collection:
                 details[field] = collection[field]
     evidence = (record.get("operation_results") or {}).get("assess") or {}

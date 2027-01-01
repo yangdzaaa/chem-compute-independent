@@ -93,15 +93,33 @@ def matching_vasp_collection(record: JsonDict) -> JsonDict:
     context = record.get("context") or {}
     identity = record.get("output_identity")
     if (context.get("engine") != "vasp" or context.get("backend") != "remote"
-            or record.get("output_origin") != "collected" or not identity
-            or not isinstance(receipt, dict) or receipt.get("output_identity") != identity
+            or not isinstance(receipt, dict)
             or receipt.get("task_id") != record.get("task_id")):
         return {}
     collection = receipt.get("vasp_collection") or {}
     if (not isinstance(collection, dict) or not collection.get("remote_workdir")
-            or collection["remote_workdir"] != context.get("remote_workdir")
-            or not isinstance(collection.get("transfer_summary"), dict)):
+            or collection["remote_workdir"] != context.get("remote_workdir")):
         return {}
+    if identity:
+        if (record.get("output_origin") != "collected" or receipt.get("output_identity") != identity
+                or not isinstance(collection.get("transfer_summary"), dict)):
+            return {}
+    else:
+        # No file identity can bind a probe that never reached the first file.
+        # Only the current blocked read, or its same-attempt pending scope,
+        # may carry it across reconciliation. Never revive an old operation.
+        expected = collection.get("expected")
+        if (receipt.get("output_identity") or receipt.get("status") != "blocked"
+                or collection.get("collection_status") != "failed" or collection.get("artifacts") != []
+                or not expected or not isinstance(expected, list)
+                or not all(isinstance(name, str) for name in expected)
+                or not ((record.get("action") == "collect" and record.get("status") == "blocked")
+                        or sorted(expected) == record.get("incomplete_collection"))
+                or not any(str(code).partition(":")[0] in {
+                    "remote_workdir_resolution_failed", "remote_artifact_resolution_timeout",
+                    "remote_artifact_missing", "vasp_artifact_transfer_timeout",
+                } for code in receipt.get("blockers") or [])):
+            return {}
     return collection
 
 
@@ -110,11 +128,11 @@ def incomplete_collection_names(record: JsonDict) -> set[str]:
     if "incomplete_collection" in record:
         return set(record["incomplete_collection"])
     identity = record.get("output_identity")
-    if not identity:
-        return set()
     vasp = matching_vasp_collection(record)
     if vasp.get("collection_status") == "failed":
-        return set(identity) | interrupted_artifact_names({"vasp_collection": vasp})
+        return set(identity or {}) | interrupted_artifact_names({"vasp_collection": vasp})
+    if not identity:
+        return set()
     receipt = (record.get("operation_results") or {}).get("collect")
     if (not isinstance(receipt, dict) or receipt.get("collection_status") != "partial"
             or receipt.get("output_identity") != identity):
