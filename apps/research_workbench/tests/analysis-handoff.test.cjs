@@ -326,3 +326,55 @@ test("file selectors and conditional saves keep a real leading space distinct fr
   }
   assert.equal((await open("file=neigh%0Abour.out")).calls.length,0);
 });
+
+test("an HTTP success with no orbitals or usable sticks is not a measured result or a failed job", async () => {
+  const {get,context}=await open("task=A");
+  const orbitals={channels:[], unit:"eV",analysis_id:"analysis.a",
+    definition:"occupied/unoccupied orbital gap per spin channel"};
+  const run=async(operation,result)=>{
+    context.fetch=async()=>({ok:true,json:async()=>({status:"ok",result})});
+    await context.execute({operation});
+    assert.deepEqual(JSON.parse(get("result").textContent).result,result);
+    return get("status").textContent;
+  };
+  assert.match(await run("orbitals",orbitals),/无可用轨道/);
+  for (const kind of ["ir","raman","uv_vis"]) {
+    const message=await run(kind,{status:"unavailable",reason:"no_usable_spectral_data",omitted:[{}]});
+    assert.match(message,/无可用光谱/);
+    assert.doesNotMatch(message,/已完成|失败/);
+  }
+  assert.match(await run("uv_vis",{status:"available",processing_id:"p",x_unit:"eV",y_unit:"relative",
+    sticks:[{}],omitted:[{}]}),/1 条谱线.*eV.*relative.*略过 1/);
+  const result={...orbitals,channels:[
+    {spin:"alpha",homo:{energy:0},lumo:{energy:0},gap:0},
+    {spin:"beta",status:"occupation_unavailable",gap:null}
+  ]};
+  assert.match(await run("orbitals",result),/部分/);
+  assert.match(get("energies").textContent,/α.*HOMO 0 eV.*LUMO 0 eV.*轨道能隙 0 eV.*β.*占据数缺失/);
+  context.fetch=async()=>({ok:true,json:async()=>({status:"ok",document:result,sha256:"file-b"})});
+  await context.execute({operation:"load",path:"previous.json"});
+  assert.match(get("status").textContent,/历史.*部分/);
+  assert.doesNotMatch(get("workbench").href,/task=/);
+  assert.match(get("energies").textContent,/previous.json.*analysis.a/);
+  assert.doesNotMatch(get("energies").textContent,/任务 A/);
+});
+
+test("only a unique digest match can name a recorded output; analysis files override the draft task", async () => {
+  const {get,context}=await open("task=A");
+  const sha256="f".repeat(64);
+  const source={task_id:"A",sha256,output_identity:{"other.log":{sha256:"0".repeat(64)},"real.out":{sha256}}};
+  assert.equal(context.recordedOutput(source,"B"),"");
+  assert.equal(context.recordedOutput({...source,sha256:undefined},"A"),"");
+  assert.equal(context.recordedOutput({...source,output_identity:{a:{sha256},b:{sha256}}},"A"),"");
+  const doc={source,analysis_id:"analysis.a",engine:"orca"};
+  const binding={task_id:"A",project_id:"A",analysis_id:doc.analysis_id,engine:"orca"};
+  context.fetch=async()=>({ok:true,json:async()=>({status:"ok",result:doc,analysis_binding:binding})});
+  await context.execute({operation:"from_task",task_id:"A"});
+  assert.match(get("origin").textContent,/记录输出 real.out/);
+  get("path").value="older.plot.json";
+  get("operation").value="plot_export";
+  context.updateControls();
+  assert.match(get("origin").textContent,/older.plot.json.*不复用/);
+  assert.doesNotMatch(get("origin").textContent,/real.out/);
+  assert.equal(context.requestBody().analysis_binding,undefined);
+});

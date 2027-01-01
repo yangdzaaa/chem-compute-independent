@@ -23,7 +23,7 @@ const entry = new URLSearchParams(location.search);
 const fields = ["operation", "engine", "task", "source", "path", "output", "stem", "parameters", "options", "document"];
 const molecularViews = new Set(["scene","vibration","orbitals","tables","trajectory","ir","uv_vis","raman","export_data"]);
 const documentViews = new Set([...molecularViews,"plot_export","slice_export","render","animation","sequence"]);
-let analysisBinding = null, generation = 0;
+let analysisBinding = null, taskOutput = "", generation = 0;
 let active = "", revision = null, savedText = "", pending = false;
 for (const [value,label] of Object.entries(labels)) $("operation").add(new Option(label,value));
 function chooseOperation(){
@@ -87,6 +87,46 @@ function showEnergies(data, snapshot){
   notes.textContent = Array.isArray(data.warnings) ? data.warnings.filter(w=>typeof w === "string").join(" · ") : "";
   target.replaceChildren(info,table,notes);
 }
+function molecularReading(body, reply){
+  const snapshot = body.operation === "load";
+  const data = snapshot ? reply.document : reply.result;
+  if (reply.status !== "ok" || !data) return "";
+  const prefix = snapshot ? "历史文件，未复核来源 · " : "";
+  if (snapshot || ["ir","raman","uv_vis"].includes(body.operation)) {
+    if (data.status === "unavailable" && data.reason === "no_usable_spectral_data")
+      return prefix + "无可用光谱数据，请核对原始输出与缺测项。";
+    if (data.status === "available" && Array.isArray(data.sticks) && data.sticks.length &&
+        typeof data.x_unit === "string" && typeof data.y_unit === "string" && data.processing_id)
+      return prefix + `光谱 · ${data.sticks.length} 条谱线 · 横轴 ${data.x_unit} · 纵轴 ${data.y_unit}` +
+        (data.omitted?.length ? ` · 已略过 ${data.omitted.length} 项，详见原始数据` : "");
+  }
+  if (snapshot ? data.definition !== "occupied/unoccupied orbital gap per spin channel" : body.operation !== "orbitals")
+    return "";
+  if (data.unit !== "eV" || !Array.isArray(data.channels) || data.channels.length > 2 ||
+      !data.channels.every(c => ["restricted","alpha","beta"].includes(c?.spin))) return "";
+  if (!data.channels.length) return prefix + "无可用轨道数据，请核对原始输出。";
+  const value = number => Number.isFinite(number) ? Number(number.toPrecision(9)) + " eV" : "—";
+  let complete = 0;
+  const rows = data.channels.map(channel => {
+    const spin = {restricted:"共用能量轴",alpha:"α",beta:"β"}[channel.spin];
+    if (channel.status === "occupation_unavailable") return spin + "：占据数缺失或无效";
+    const h = channel.homo?.energy, l = channel.lumo?.energy;
+    const valid = channel.status !== "incomplete" && [h,l,channel.gap].every(Number.isFinite);
+    if (valid) complete++;
+    return spin + "：HOMO " + value(h) + "，LUMO " + value(l) + "，轨道能隙 " + value(valid ? channel.gap : null);
+  });
+  const source = [body.path, data.analysis_id].filter(x => typeof x === "string").join(" · ");
+  $("energies").textContent = [...rows, source].filter(Boolean).join(" ｜ ");
+  return prefix + (complete === rows.length ? "已读取轨道能隙" :
+    (complete ? "部分通道无可用能隙" : "无可用轨道能隙") + "，— 表示缺测。");
+}
+// Only name a recorded output when the parser digest singles it out.
+// Do not claim a current disk read or guess from the first log extension.
+function recordedOutput(source, task){
+  if (!task || source?.task_id !== task || !/^[a-f0-9]{64}$/.test(source.sha256)) return "";
+  const matches = Object.entries(source.output_identity || {}).filter(([,file])=>file?.sha256 === source.sha256);
+  return matches.length === 1 ? " · 记录输出 " + matches[0][0] : "";
+}
 function pathValue(id){
   // A non-blank filename is an identity, not prose to be trimmed.
   const value = $(id).value;
@@ -98,8 +138,11 @@ function updateControls(){
   for (const id of fields) $(id).disabled = pending || !active;
   $("run").disabled = pending || !active;
   $("save").disabled = pending || !active || !path || !$("document").value.trim();
-  $("origin").textContent = analysisBinding
-    ? `复用 ${analysisBinding.engine} · ${analysisBinding.task_id || analysisBinding.source_path} · 科学结论待复核。原读取操作填“保存到”可保存本次结果为 JSON，留空可重新读取。分析文件路径留空可继续查看表格、轨道、光谱或生成场景。`
+  const viewingFile = path && documentViews.has($("operation").value);
+  $("origin").textContent = analysisBinding && viewingFile
+    ? `使用分析文件 ${path}，不复用上次读取的任务或原始输出。清空文件路径可返回原来源。`
+    : analysisBinding
+    ? `复用 ${analysisBinding.engine} · ${analysisBinding.task_id || analysisBinding.source_path}${taskOutput} · 科学结论待复核。原读取操作填“保存到”可保存本次结果为 JSON，留空可重新读取。分析文件路径留空可继续查看表格、轨道、光谱或生成场景。`
     : "";
   $("binding").textContent = revision
     ? `读取版本 ${revision.path} · SHA-256 ${revision.hash}${path !== revision.path ? " · 新路径仅允许新建文件" : ""}`
@@ -108,12 +151,13 @@ function updateControls(){
 function changeProject(){
   generation++;
   if (active) drafts.set(active, {
-    values: Object.fromEntries(fields.map(id => [id, $(id).value])), revision, savedText, analysisBinding,
+    values: Object.fromEntries(fields.map(id => [id, $(id).value])), revision, savedText, analysisBinding, taskOutput,
   });
   active = $("project").value;
   const draft = drafts.get(active);
   drafts.delete(active);
   analysisBinding = draft?.analysisBinding || null;
+  taskOutput = draft?.taskOutput || "";
   revision = draft?.revision || null;
   savedText = draft?.savedText || "";
   for (const id of fields) $(id).value = draft?.values[id] ?? ({operation:"import", engine:"gaussian"}[id] || "");
@@ -154,6 +198,7 @@ function updateReadLink(){
   $("workbench").href = "./" + back.search;
 }
 $("project").addEventListener("change",changeProject);
+$("operation").addEventListener("change",updateControls);
 for (const id of ["path","document"]) $(id).addEventListener("input",updateControls);
 window.addEventListener("beforeunload",event=>{
   if ($("document").value !== savedText || [...drafts.values()].some(d => d.values.document !== d.savedText)) {
@@ -344,6 +389,7 @@ async function execute(body,automaticLog=false){
             binding.source_path !== (body.operation === "import" ? body.source_path : undefined))
           throw new Error("来源与当前项目不一致。");
         analysisBinding = binding;
+        taskOutput = recordedOutput(loaded.source,binding.task_id);
         $("task").value = binding.task_id || "";
         $("path").value = "";
         $("source").value = binding.source_path || "";
@@ -377,8 +423,11 @@ async function execute(body,automaticLog=false){
     }
     const plot = result.plot || result.result?.plot;
     const snapshot = body.operation === "load";
+    const reading = plot?.status === "blocked" ? "" : molecularReading(body,result);
     const energies = snapshot ? result.document : body.operation === "fragment_energies" ? result.result : null;
-    if (result.status === "ok" && energies?.quantity === "electronic_energy" &&
+    if (reading) {
+      $("status").textContent = reading;
+    } else if (result.status === "ok" && energies?.quantity === "electronic_energy" &&
         Number.isFinite(energies.interaction_raw?.hartree) && Array.isArray(energies.components?.fragments) &&
         energies.components.fragments.length >= 2 && energies.components.fragments.every(f=>typeof f?.label === "string")) {
       showEnergies(energies, snapshot);
@@ -393,6 +442,8 @@ async function execute(body,automaticLog=false){
       $("status").textContent = "操作未完成，请查看结果中的原因。";
     } else if (result.status === "partial" || result.result?.status === "partial") {
       $("status").textContent = "部分完成，请核对缺失项。";
+    } else if (result.status === "saved" && ["ir","raman","uv_vis","orbitals"].includes(body.operation)) {
+      $("status").textContent = "已保存文件，请读取 JSON 核对可用数据。";
     } else {
       $("status").textContent = "已完成";
     }
