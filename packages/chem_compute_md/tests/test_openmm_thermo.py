@@ -174,6 +174,10 @@ def test_thermo_receipt_stdio(tmp_path, monkeypatch):
                     [0.05, 0.088]
                 )
                 assert run["mean"] == pytest.approx(data[20:, 4].mean())
+                assert run["segment_count"] == 2 and run["selected_segment_count"] == 1
+                (last,) = run["selected_segments"]
+                assert last["segment_index"] == 1 and last["row_count"] == 20
+                assert last["step_range"] == [50, 88] and last["means"] == run["means"]
                 assert run["sampling_diagnostics"]["reason"] == "too_few_samples"
 
             report = receipt | dict(
@@ -200,6 +204,21 @@ def test_thermo_receipt_stdio(tmp_path, monkeypatch):
                 assert (
                     len(records) == 40 and sum(row["selected"] == "True" for row in records) == 35
                 )
+                assert [int(row["segment_index"]) for row in records] == [0] * 20 + [1] * 20
+                assert run["selected_segment_count"] == 2
+                for i, (segment, part) in enumerate(
+                    zip(run["selected_segments"], [raw[5:20], raw[20:]], strict=True)
+                ):
+                    assert segment["segment_index"] == i and segment["row_count"] == len(part)
+                    assert segment["time_range_ps"] == pytest.approx(part[[0, -1], 1])
+                    assert segment["means"]["temperature_k"] == pytest.approx(
+                        part[:, 3].mean() * 2 / (9 * 0.00831446261815324)
+                    )
+                    assert segment["means"]["density_kg_m3"] == pytest.approx(
+                        (40 / (0.602214076 * part[:, 5])).mean()
+                    )
+                    tsv = root / name[:-4] / f"production-{int(part[-1, 0]):09}" / "thermo.tsv"
+                    assert segment["thermo_sha256"] == hashlib.sha256(tsv.read_bytes()).hexdigest()
                 assert [float(row["recorded_time_ps"]) for row in records] == pytest.approx(
                     raw[:, 1]
                 )

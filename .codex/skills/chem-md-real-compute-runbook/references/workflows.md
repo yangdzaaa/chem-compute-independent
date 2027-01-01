@@ -1210,7 +1210,9 @@ OpenMM 本地双种子调用共用解析后的输入，每个种子独立构造�
 
 默认按引擎报告的自由度将动能换算为 `temperature_k`（无正自由度时默认势能）。也可改 `column` 为 `pressure_bar`、`potential_kj_mol`、`kinetic_kj_mol` 或 `volume_nm3`。需要截去已判定的初始过渡时段时，传 `production_start_ps`，按包含预热的绝对时钟选取不早于该值的生产记录；不自动选平衡段。检查每副本实际步数和时间范围、各列 `means` 与所选列后半减前半的差值（奇数行跳过中点）。各种子等权，`replica_sem` 是副本间差异。单次运行的 `sampling_diagnostics` 沿用能量采样诊断，少于 32 行不估计时间相关 SEM；两者都不是收敛证明。
 
-需要可复核的温压曲线时，额外加 `"execute":true,"thermo_report":{"destination":"review"}`。只写运行目录下新的非种子子目录，默认不写。每种子 CSV 保留所有生产记录；`recorded_time_ps` 是原表时间，`time_ps` 由已核验的步数时钟换算，`selected` 标示统计所用时窗。`thermo.plot.json` 与 `thermo.png` 显示所选列；温度、压力的水平线是协议设定值，不是实测均值。每种子超 1024 点时图中只显示首尾和按时间分组的原始极值，完整 CSV 与统计不抽点。用 `manifest.json` 核对文件哈希。
+**温度偏离设定值时如何继续？** 先分清 `equilibration.endpoint_evidence` 的 NVT/NPT 末点和生产记录。逐种子核对 `target_temperature_k` 与 `selected_segments[].means` 中的 `temperature_k`、`density_kg_m3`（有质量依据时），检查实际入选步号、时间和行数。例：双水示例若预热 8 步、生产每 8 步一段、每 2 步存一帧、步长 0.001 ps，`production_start_ps=0.014` 只保留首段最后两行和次段四行；全窗统计按保留观测等权，不能等权平均这两个段均值。`segment_count` 是原生产段数，`selected_segment_count` 才是有入选观测的段数。同一种子的相邻段不是独立重复。均温偏离或短序列缺误差都不是自动改温控参数的理由。若原计划未完成，核对检查点和剩余步数，按已授权的原协议续跑；若已完成，重复提交不延长生产，先核对模型、预热、盒体与采样长度，若需更长协议另用新目录，不修改旧回执。
+
+需要可复核的温压曲线时，额外加 `"execute":true,"thermo_report":{"destination":"review"}`。只写运行目录下新的非种子子目录，默认不写。每种子 CSV 保留所有生产记录，`segment_index` 从零起，对应 `selected_segments` 中的原段号；`recorded_time_ps` 是原表时间，`time_ps` 由已核验的步数时钟换算，`selected` 标示统计所用时窗。`thermo.plot.json` 与 `thermo.png` 显示所选列；温度、压力的水平线是协议设定值，不是实测均值。每种子超 1024 点时图中只显示首尾和按时间分组的原始极值，完整 CSV 与统计不抽点。用 `manifest.json` 核对文件哈希。
 
 #### OpenMM 多副本直接计算溶剂质心 MSD
 

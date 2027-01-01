@@ -178,6 +178,23 @@ def summarize(
             # Numeric mass in Da corresponds to molar mass in g/mol; use each
             # observed volume before averaging, not the inverse mean volume.
             columns["density_kg_m3"] = mass / (0.602214076 * columns["volume_nm3"])
+        # _read_series checked every file's row count and absolute step grid.
+        # Keep its original segment index even when selection cuts through a file.
+        per_segment = protocol.segment_steps // stride
+        selected_segments = []
+        for index in range(first // per_segment, len(hashes)):
+            start = max(first, index * per_segment)
+            stop = (index + 1) * per_segment
+            selected_segments.append(
+                dict(
+                    segment_index=index,
+                    thermo_sha256=hashes[index],
+                    row_count=stop - start,
+                    step_range=[int(steps[start]), int(steps[stop - 1])],
+                    time_range_ps=[float(time[start]), float(time[stop - 1])],
+                    means={k: float(v[start:stop].mean()) for k, v in columns.items()},
+                )
+            )
         if destination is not None:
             traces.append(
                 dict(
@@ -186,6 +203,7 @@ def summarize(
                     recorded_time_ps=data[:, 0],
                     **columns,
                     selected=np.arange(len(rows)) >= first,
+                    segment_index=np.arange(len(rows)) // per_segment,
                 )
             )
         columns = {key: values[first:] for key, values in columns.items()}
@@ -197,6 +215,8 @@ def summarize(
                 seed=seed,
                 manifest_sha256=manifest,
                 segment_count=len(hashes),
+                selected_segment_count=len(selected_segments),
+                selected_segments=selected_segments,
                 target_temperature_k=protocol.temperature_k,
                 production_ensemble=protocol.production_ensemble,
                 equilibration_pressure_bar=protocol.pressure_bar,
@@ -239,7 +259,9 @@ def summarize(
         mean=float(means.mean()),
         replica_sem=float(means.std(ddof=1) / np.sqrt(len(means))) if len(means) > 1 else None,
         scope="Production observations only. Verified record lineage and thermo bytes against "
-        "the supplied handoff; no TRR or checkpoint binaries read. Equal replica means; "
+        "the supplied handoff; no TRR or checkpoint binaries read. segment_count includes "
+        "discarded segments. selected_segments uses zero-based file indices and selected "
+        "observations only. Segments of a seed are not independent replicas. Equal replica means; "
         "SEM assumes independent seeds. Within-run diagnostics assume stationarity. "
         "No equilibration or convergence test.",
         scientific_qualification_passed=False,
