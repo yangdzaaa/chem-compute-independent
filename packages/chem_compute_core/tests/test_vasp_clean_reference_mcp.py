@@ -163,6 +163,10 @@ def test_clean_reference_closure(tmp_path, count):
         assert row["frozen_value"] == pytest.approx(-1 if count else .05)
         if count:
             assert row["adsorbates_per_angstrom2"] == pytest.approx(.05)
+            energy = row["adsorption_energy"]
+            assert energy["clean_reference"] == "relaxed"
+            assert energy["ev_per_cell"] == pytest.approx(-count + .4)
+            assert energy["ev_per_adsorbed_angstrom2"] == pytest.approx((-count + .4) / (20 * count))
         else:
             assert report["details"]["selected_key"] == "point-000-relaxed"
         del params["clean_reference"]
@@ -355,3 +359,44 @@ def _check_selected_thermal_source(root, args, call):
     assert "free_energy:frequency_active_dof_requires_executed_finite_differences:scan" in call("acceptance")["blockers"]
     binding["expected_mode_count"] = 1
     del args["reuse_observations"]
+
+
+def test_supercell_repeat_is_not_dilution(tmp_path):
+    from test_modeling_offline_handoffs import _router
+
+    # One CO on Cu2 or Cu4; repeat the whole covered cell along a, at fixed coverage.
+    with _router(tmp_path) as call:
+        for width in (1, 2):
+            root = tmp_path / str(width)
+            root.mkdir()
+            cu = [[(i+x)/width, y, .4] for i in range(width) for x, y in ((0, .25), (.5, .75))]
+            source = snapshot(["Cu"] * len(cu) + ["C", "O"], [*cu, [0, .25, .52], [0, .25, .6]],
+                              length=5 * width)
+            params = dict(policy="static-specialized-series.v1", reference_kpoints=[1, 1, 1],
+                          observable="adsorption_energy", tolerance_ev_per_adsorbate=.01,
+                          reference_structure=snapshot(["C", "O"], [[.3, .3, .3], [.3, .3, .38]], length=12),
+                          adsorbate_indices_1based=[len(cu)+1, len(cu)+2])
+            args = dict(workdir=str(root), task_family="convergence", analysis_parameters=params,
+                        modeling_request=dict(axis="supercell", values=[[n, 1, 1] for n in (1, 2, 3)],
+                                              source_structure=source))
+            tool = "vasp_task_family_check"
+            plan = call(tool, dict(args, mode="preflight"))
+            assert plan["status"] == "ok", plan
+            for point in plan["points"]:
+                n = point["value"][0]
+                energy = {"scan": (-10*width-7)*n, "clean": -10*width*n, "reference": -6}[point["role"]]
+                write_point(root / point["key"], point, energy, encut=450)
+            result = call(tool, args)["details"]
+            assert "fixed_coverage" in result["coverage_scope"]
+            for n, component in enumerate(result["components"], 1):
+                assert component["molecules_per_cell"] == n
+                assert component["area_angstrom2"] == pytest.approx(20*width*n)
+                energy = component["adsorption_energy"]
+                assert energy["ev_per_cell"] == pytest.approx(-n)
+                assert energy["ev_per_molecule"] == pytest.approx(-1)
+                assert energy["ev_per_projected_angstrom2"] == pytest.approx(-.05/width)
+                assert energy["ev_per_adsorbed_angstrom2"] is None
+            (root / "point-001-clean/vasprun.xml").unlink()
+            incomplete = call(tool, args)
+            assert "point-001-clean" in incomplete["retry_points"]
+            assert "components" not in incomplete.get("details", {})

@@ -530,6 +530,17 @@ def _surface_report(rows: list[dict[str, Any]], parameters: dict[str, Any],
                              mapping=relaxed_row["metadata"]["mapping"],
                              active_max_force_ev_per_ang=relaxed_row["active_max_force_ev_per_ang"])
         numbers.append(component[selected_reference + "_value"])
+        if not surface:
+            # Use the same clean reference and any excess-species terms as the
+            # per-molecule observable. A projected cell can expose two faces.
+            per_cell = numbers[-1] * coefficient
+            projected = per_cell / meta["area_angstrom2"]
+            component["adsorption_energy"] = {
+                "clean_reference": selected_reference, "energy_kind": "e_0_energy",
+                "ev_per_cell": per_cell, "ev_per_molecule": numbers[-1],
+                "ev_per_projected_angstrom2": projected,
+                "ev_per_adsorbed_angstrom2": projected / faces if faces else None,
+            }
         if "excess_atoms" in meta:
             shifts = [[-n*(x-mu[s])/denominator for x in reservoir["bounds_ev"][s]]
                       for s,n in meta["excess_atoms"].items()]
@@ -563,6 +574,8 @@ def _surface_report(rows: list[dict[str, Any]], parameters: dict[str, Any],
             result["surface_terminations"] = parameters["surface_terminations"]
     elif selected_reference == "relaxed":
         result["scope"] = "relaxed_slab_per_reference_molecule"
+    if not surface and result["axis"] == "supercell":
+        result["coverage_scope"] = "fixed_coverage_repeating_both_slab_and_adsorbates_not_a_dilution_test"
     result["clean_reference"] = selected_reference
     result["definition"] = ("(E_clean - n_bulk E_bulk) / (2 A)" if surface else
                             "(E_covered - E_clean - N E_molecule) / N")
