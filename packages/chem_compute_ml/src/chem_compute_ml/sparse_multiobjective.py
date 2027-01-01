@@ -86,7 +86,18 @@ class ContrastTable(_Record):
     trees: int = Field(default=16, ge=2, le=64)
 
 
-def expand_contrast_csv(request: ContrastTable, content: bytes) -> tuple[JsonDict, JsonDict]:
+def _contrast_gaps(rows: list[JsonDict], keys: list[str]) -> list[JsonDict]:
+    return [
+        dict(csv_record_number=i, sample_id=r["sample_id"], material_id=r["material_id"], split=r["split"],
+             reaction_context={k: r[k] for k in ReactionContext.model_fields}, label_columns=r["labels"],
+             missing_layers=[k for k in keys if k not in r["labels"]])
+        for i, r in enumerate(rows, 2) if len(r["labels"]) < len(keys)
+    ]
+
+
+def expand_contrast_csv(
+    request: ContrastTable, content: bytes, previous: JsonDict | None = None,
+) -> tuple[JsonDict, JsonDict]:
     """A wide CSV is declared evidence, not verification of the underlying calculations."""
     table, pair = request.contrast_csv, request.energy_contrast
     columns = [Column(name=k, unit="eV", source=table.method) for k in (pair.left, pair.right)]
@@ -96,6 +107,7 @@ def expand_contrast_csv(request: ContrastTable, content: bytes) -> tuple[JsonDic
                      **table.model_dump(include={"settings_hash", "reference", "fidelity", "energy_kind"}))
         for c in columns
     }
+    audit.update(missing_branches=_contrast_gaps(rows, list(layers)), label_kind=table.kind)
     materials: dict[str, str] = {}
     for row in rows:
         sid = row["sample_id"]
@@ -111,7 +123,10 @@ def expand_contrast_csv(request: ContrastTable, content: bytes) -> tuple[JsonDic
                                     artifact_sha256=table.expected_file_sha256, observation_id=digest([sid, key])),
             ))
     audit.update(column_keys=[pair.left, pair.right], record_sample_ids=[r["sample_id"] for r in rows])
-    return dict(request.model_dump(exclude={"contrast_csv"}), subjects=rows, layers=list(layers.values())), audit
+    expanded = dict(request.model_dump(exclude={"contrast_csv"}), subjects=rows, layers=list(layers.values()))
+    if previous is not None:
+        _restore_contrast_csv(expanded, audit, previous)
+    return expanded, audit
 
 
 class SparseObservation(_Record):
@@ -988,6 +1003,47 @@ def _review_covered_states(panel: JsonDict, balance: AcquisitionBalance) -> Json
     )
 
 
+def _restore_contrast_csv(raw: JsonDict, audit: JsonDict, previous: JsonDict) -> None:
+    """Validate a complete replacement file but retain every old observation and source."""
+    old = previous.get("table_audit", {})
+    contract = previous.get("energy_contrast", {})
+    if (old.get("column_keys") != audit["column_keys"] or not old.get("record_sample_ids")
+            or old.get("label_kind", audit["label_kind"]) != audit["label_kind"]
+            or any(previous[k] != raw[k] for k in ("features", "seed", "trees"))
+            or any(contract.get(k) != v for k, v in raw["energy_contrast"].items())):
+        raise ValueError("contrast_csv_previous_contract_mismatch")
+    subjects = sorted(raw["subjects"], key=lambda s: s["sample_id"])
+    if digest([SparseSubject.model_validate(s).model_dump() for s in subjects]) != previous["subject_sha256"]:
+        raise ValueError("contrast_csv_subjects_or_split_changed")
+    added = []
+    retained = {}
+    for layer in raw["layers"]:
+        key = layer["key"]
+        prior, rows = saved_layer(previous, key, review_only=True)
+        if any(prior[k] != v for k, v in layer.items() if k != "observations"):
+            raise ValueError("contrast_csv_method_or_reference_changed:" + key)
+        remaining = {r.sample_id: r for r in rows}
+        for row in layer["observations"]:
+            sid, pin = row["sample_id"], row["label_evidence"]
+            before = remaining.pop(sid, None)
+            if before is None:
+                if sid not in previous["folds"]:
+                    raise ValueError("contrast_csv_cannot_extend_holdout:" + sid)
+                added.append(dict(sample_id=sid, layer=key))
+                continue
+            original = before.label_evidence.model_dump()
+            if (before.label != row["label"] or original != dict(pin, artifact_sha256=original["artifact_sha256"])):
+                raise ValueError(f"contrast_csv_existing_label_changed:{sid}:{key}")
+            row["label_evidence"] = original
+            retained[original["observation_id"]] = original["artifact_sha256"]
+        if remaining:
+            raise ValueError("contrast_csv_removed_observation:" + key)
+    if not added:
+        raise ValueError("contrast_csv_no_new_training_labels")
+    audit.update(previous_receipt_sha256=previous["receipt_sha256"], added=added,
+                 retained_source_sha256=retained, retained_count=len(retained))
+
+
 def _contrast_trace(panel: JsonDict, material: str, source: tuple[CsvReference, bytes] | None) -> JsonDict:
     """Project the saved evidence, never join an updated table to old predictions."""
     audit = panel.get("table_audit", {})
@@ -1005,46 +1061,51 @@ def _contrast_trace(panel: JsonDict, material: str, source: tuple[CsvReference, 
         point = contrast["rows"].get(sid)
         if not point or point["material_id"] != material:
             continue
-        labels = {}
+        labels, origins = {}, {}
         for k in keys:
             obs = observations[k][sid]
             pin = obs["label_evidence"]
-            if (pin["artifact_sha256"] != audit["file_sha256"] or pin["observation_id"] != digest([sid, k])
+            origins[k] = audit.get("retained_source_sha256", {}).get(pin["observation_id"], audit["file_sha256"])
+            if (pin["artifact_sha256"] != origins[k] or pin["observation_id"] != digest([sid, k])
                     or obs["reaction_context"] != point["reaction_context"]):
                 raise ValueError("contrast_trace_label_mismatch")
             labels[k] = obs["label"]
-        rows.append(dict(**point, csv_record_number=number, label_columns=labels))
-    if not rows:
-        raise ValueError("contrast_trace_no_paired_rows_for_material")
+        rows.append(dict(**point, csv_record_number=number, label_columns=labels, label_source_sha256=origins))
+    gaps = audit.get("missing_branches", [])
     first = layers[keys[0]]
     method = first["target"]["source"]
     declarations = {k: first[k] for k in ("reference", "settings_hash", "energy_kind", "fidelity")}
     if source is not None:
         if source[0].expected_file_sha256 != audit["file_sha256"]:
             raise ValueError("contrast_trace_requires_original_table")
-        table = ContrastCsv(
-            **source[0].model_dump(), method=method,
-            kind=first["observations"][0]["label_evidence"]["kind"], **declarations,
-        )
+        kind = next((obs["label_evidence"]["kind"] for k in keys for obs in layers[k]["observations"]),
+                    audit.get("label_kind"))
+        if not kind:
+            raise ValueError("contrast_trace_missing_label_kind")
+        table = ContrastCsv(**source[0].model_dump(), method=method, kind=kind, **declarations)
         records, checked = _parse(
             [Column.model_validate(c) for c in panel["features"]], table, source[1],
             [Column.model_validate(layers[k]["target"]) for k in keys],
         )
         if checked["rows_sha256"] != audit["rows_sha256"] or [r["sample_id"] for r in records] != ids:
             raise ValueError("contrast_trace_source_records_mismatch")
+        gaps = _contrast_gaps(records, keys)
         for row in rows:
             raw = records[row["csv_record_number"] - 2]
             if (raw["labels"] != row["label_columns"] or raw["material_id"] != material
                     or any(raw[k] != v for k, v in row["reaction_context"].items())):
                 raise ValueError("contrast_trace_source_label_mismatch")
             row["source_record"] = raw
+    missing = [gap for gap in gaps if gap["material_id"] == material]
+    if not rows and not missing:
+        raise ValueError("contrast_trace_no_paired_rows_for_material")
     return dict(
-        **declarations, method=method, material_id=material, csv_sha256=audit["file_sha256"],
+        missing_branches=missing, **declarations, method=method, material_id=material, csv_sha256=audit["file_sha256"],
         **{k: contrast[k] for k in ("left", "right", "operation", "unit", "degeneracy_ev")},
         rows=rows, source_table_checked=source is not None,
         **({"features": panel["features"]} if source is not None else {}),
         facet_review=[item for item in contrast["facet_review"] if item["material_id"] == material],
-        scope="Paired observations only. CSV records count the header as 1. Train predictions are out of fold. "
+        scope="Only paired rows have contrasts. CSV records count the header as 1. Train predictions are out of fold. "
               "CSV identity is not verification of calculations, activity or generalization.",
     )
 

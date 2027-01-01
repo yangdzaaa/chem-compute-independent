@@ -385,7 +385,7 @@ def test_paired_csv_keeps_ids_missing_and_common_holdout(
         for i, metal in enumerate(("Fe", "Fe", "Ni", "Ni", "Cu", "Cu", "Pt", "Pt", "Ag", "Ag"))
     ]
 
-    def invoke() -> JsonDict:
+    def invoke(**extra: object) -> JsonDict:
         with path.open("w", newline="") as f:
             writer = csv.DictWriter(f, list(rows[0]))
             writer.writeheader()
@@ -397,6 +397,7 @@ def test_paired_csv_keeps_ids_missing_and_common_holdout(
             contrast_csv=dict(csv_path=str(path), expected_file_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
                               method="fixture", reference="shared", settings_hash="same", fidelity="fixture",
                               kind="electronic_structure", energy_kind="reaction_energy"),
+            **extra,
         ))
 
     output = invoke()
@@ -425,3 +426,17 @@ def test_paired_csv_keeps_ids_missing_and_common_holdout(
     assert not archived["source_table_checked"] and archived["csv_sha256"] == source["expected_file_sha256"]
     rows[0]["NHO_unit"] = "meV"
     assert "grouped_csv_unit_mismatch" in invoke()["message"]
+
+    rows[0]["NHO_unit"] = "eV"
+    previous = query["previous_panel"]
+    gap, = receipt["table_audit"]["missing_branches"]
+    assert gap["sample_id"] == "s1" and gap["missing_layers"] == ["NHO"]
+    rows[-2]["NHO"] = 0.0
+    filled = invoke(previous_panel=previous)["receipt"]
+    assert filled["table_audit"]["added"] == [{"layer": "NHO", "sample_id": "s1"}]
+    assert filled["table_audit"]["retained_count"] == 19
+    assert filled["layers"]["NOH"]["observations"] == receipt["layers"]["NOH"]["observations"]
+    assert filled["folds"] == receipt["folds"] and filled["test_subjects"] == receipt["test_subjects"]
+    assert filled["energy_contrast"]["rows"]["s1"]["label"] == 2.0
+    rows[-2]["NOH"] = 0.5
+    assert "contrast_csv_existing_label_changed" in invoke(previous_panel=previous)["message"]

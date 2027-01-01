@@ -562,6 +562,9 @@ def tools() -> list[ToolSpec]:
                 "element,parent_id,rotation_group,task_id,source_sha256,split,facet,site,conditions,"
                 "stoichiometric_basis, named features and both branch keys, each numeric column plus its "
                 "_unit. Blank branch = missing. One material_id per element. Declarations only, not verified DFT."
+                " Check table_audit.missing_branches. To refit only after filling blank training targets, "
+                "repeat contrast_csv with the complete updated table and previous_panel pinned to the prior "
+                "receipt. Inspect added and retained_count. Existing observations and splits cannot change."
                 " Optional energy_contrast compares left minus right in eV when both energy_kind and each"
                 " paired observation reaction_context match. Supply degeneracy_ev before evaluation;"
                 " omit objectives to disable ranks. Inspect energy_contrast.facet_review for same-material "
@@ -777,8 +780,9 @@ def _evaluation_schema() -> JsonDict:
         if model in (PredictGrouped, MultiobjectivePredict, MultiobjectiveFit, SparseMultiobjective):
             fields = (regression["$defs"]["MatrixRegression"] if model is MultiobjectiveFit else body)["properties"]
             fields["feature_matrix"] = {"oneOf": [fields["feature_matrix"], SavedElectronic.model_json_schema()]}
-        if model is SparseMultiobjective:
+        if model in (SparseMultiobjective, ContrastTable):
             body["properties"]["previous_panel"] = SavedRegression.model_json_schema()
+        if model is SparseMultiobjective:
             variants.append(dict(
                 type="object", title="SparsePanelReview", additionalProperties=False,
                 properties=dict(operation={"const": "sparse_multiobjective_v1"}, review_only={"const": True},
@@ -1196,8 +1200,9 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                         return _preview_result(operation, mode, receipt=sparse_preview(project, raw, parent))
                     table_audit = None
                     if "contrast_csv" in raw:
-                        paired = ContrastTable.model_validate(raw)
-                        raw, table_audit = expand_contrast_csv(paired, read_table(project, paired.contrast_csv))
+                        paired = ContrastTable.model_validate({k: v for k, v in raw.items() if k != "previous_panel"})
+                        raw, table_audit = expand_contrast_csv(paired, read_table(project, paired.contrast_csv), parent)
+                        parent = None  # CSV delta already checked; not a completion budget replay.
                     sparse_receipt = fit_sparse_multiobjective(
                         {k: v for k, v in raw.items() if k != "previous_panel"}, previous=parent,
                     )

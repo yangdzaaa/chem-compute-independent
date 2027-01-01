@@ -132,6 +132,16 @@ rows 仅列可配对的记录：csv_record_number 从表头 1 起计，label_col
 不附表时只读存档。表的列序、行序或内容已变，不能把旧行号套给新表；另存新版本并重新导入。
 此查询不指定复算预算，不改标签或筛选名单。
 
+**只补空白分支**：核对 `table_audit.missing_branches` 的晶面、条件、已有列和缺列；按材料重开时看
+`contrast_trace.missing_branches`（旧版未留此索引时同时提供原 source_table）。确认新值与原表同一方法、
+设置、参考、能量定义及单位，不能拿代理势、不同孤立物参照或空值代替。另存完整 CSV，仅填训练行原先
+为空的目标格；可换行列顺序，保留主体、描述符及分组。重放原 contrast_csv 请求，换为新表路径和摘要，
+另加 `previous_panel={receipt_path,expected_file_sha256}` 指向上一版完整面板回执，不加 review_only。
+这是重训，不是为旧预测换表；原文件不修改。核对 `table_audit.added`、`retained_count` 和
+`previous_receipt_sha256`。按材料重开新回执时，csv_record_number 属于新表，label_source_sha256
+逐列指向首次导入版本。旧值改删、补入测试或校准标签、未增加训练标签均不作增量回填。
+本入口只核对表和声明，不能验证表外计算或发起任务。
+
 已有同一主体、同一参考和同一计量口径的两条反应或过渡态标签时，仍用上面的
 `sparse_multiobjective_v1`。不要把原始总能、吸附能或不同物种的裸能量直接当作反应自由能。
 先在上游核对反应物、配平、计量单位、电荷和储库修正，固定比较阈值；不能建立共同基准时只报告不可比。
