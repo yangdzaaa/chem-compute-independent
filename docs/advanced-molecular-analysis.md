@@ -9,7 +9,7 @@
 省略时只选最后计算段。内容、解析器版本和选段决定缓存身份。`from_task` 直接复用
 原项目任务保存的完整分析数组；旧记录缺数组时要求重新分析或导入对应输出。
 `tables` 返回已有的原子属性、偶极、NMR/耦合张量、激发态、收敛与热化学。
-缺失字段保持缺失，模式不从 Hessian 重算，HESS 不证明作业收敛。
+缺失字段保持缺失，导入时不从 Hessian 重算模式，HESS 不证明作业收敛。
 
 同位素替换前后的两份 Gaussian 频率日志分别用 `import` 保存为分析文档（`output_path`）。
 例如左侧双原子的 0、1 号原子在右侧次序颠倒，可用以下参数复核该键，不用复制位移数组：
@@ -24,6 +24,22 @@
 孤立伸缩时才给出候选，位移为右减左的未缩放波数差。资料不足时分别看主谱和
 `right_spectrum`；旧文档缺质量表可从原日志重新导入，无须重算。核对模型和两谱
 的原始强度，零强度模式不代表有可见红外峰。
+
+两份 ORCA `.hess` 的已存文档也可按上述方式比较完整 Cartesian 模式。若只有一份
+`.hess`，其中有完整的 `$hessian`、`$atoms` 与 `$vibrational_frequencies`，
+确认原频率分析无约束后，可改用以下形式。示例是模拟的 O、H、F 三原子体系，
+须按原子原顺序给出目标**全部**质量（u），不默认替换任何位置：
+
+```json
+{"operation":"ir","path":"original.json","parameters":{"fwhm":20,
+ "stretch_comparison":{"bond":[0,1],"target_masses_u":[16,2,19],"unconstrained":true}}}
+```
+
+固定几何和笛卡尔力常数（Hartree/Bohr²），用 ASE 按原质量与新质量分别对角化，
+不从打印模式反推力常数。仅限 3–100 原子非线性体系，要求原表前六项为零、其余为正，
+回算刚体模绝对值不超过 2 cm⁻¹、振动模高于 2 cm⁻¹，原质量波数逐项误差不超过
+0.5 cm⁻¹。返回的模式索引保留六个刚体位置。结果是谐近似下的位移候选，不计算新强度。
+原文件没有可用 IR 强度时，谱图状态仍是 `unavailable`，可单独读 `stretch_review`。
 
 在 `visualization_molecular_analysis` 选择 `operation="tables"`，传入导入所得的
 `document`。返回的 `electronic_energies_ev` 保留 SCF、MP 和 CC 各自的序列，扫描

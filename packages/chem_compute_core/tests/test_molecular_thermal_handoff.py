@@ -10112,3 +10112,94 @@ def test_gaussian_archived_stretch_uses_printed_isotope_masses_and_raw_modes(ana
         assert row["stretch_review"]["status"] == "unassigned"
         assert row["points"] and row["right_spectrum"]["points"]
         assert "delta_frequency_cm1" not in row["stretch_review"]
+
+
+def test_orca_hess_reweight_mapped_stretch_against_ase(analysis):
+    """Synthetic three-spring Cartesian Hessian, no intensities or real ORCA calculation."""
+    import numpy as np
+    from ase import Atoms, units
+    from ase.vibrations.data import VibrationsData
+
+    root, call = analysis
+    atoms = Atoms("OHF", positions=[[0, 0, 0], [1, 0, 0], [0, 1.4, 0]], masses=[16, 1, 19])
+    hessian = np.zeros((9, 9))
+    for i, j, stiffness in [(0, 1, 45), (0, 2, 15), (1, 2, 1)]:
+        direction = atoms.positions[j] - atoms.positions[i]
+        q = np.zeros((3, 3))
+        q[i] = direction / np.linalg.norm(direction)
+        q[j] = -q[i]
+        hessian += stiffness * np.outer(q, q)
+    reference = VibrationsData.from_2d(atoms, hessian)
+    target = reference.with_new_masses([16, 2, 19])
+
+    def write(name, vib, *, wrong=False):
+        # Keep full native 3N index space and nontrivial column order.
+        modes = vib.get_modes().reshape(9, 9).T
+        if wrong:
+            modes *= np.sqrt(np.repeat([16, 1, 19], 3))[:, None]
+        freqs = [0.] * 6 + list(vib.get_frequencies().real[-3:])
+        lines = ["$atoms", "3", "O 16 0 0 0", f"H {1 if vib is reference else 2} {1/units.Bohr} 0 0",
+                 f"F 19 0 {1.4/units.Bohr} 0", "$vibrational_frequencies", "9",
+                 *(f"{i} {f:.8f}" for i, f in enumerate(freqs)), "$normal_modes", "9 9"]
+        for columns in ([0, 1, 2, 3, 4], [5, 8, 7, 6]):
+            lines.append(" ".join(map(str, columns)))
+            for i, row in enumerate(modes):
+                lines.append(f"{i} " + " ".join(f"{row[c]:.10e}" for c in columns))
+        lines.extend(["$hessian", "9"])
+        matrix = hessian * units.Bohr**2 / units.Hartree
+        for columns in ([0, 1, 2, 3, 4], [5, 6, 7, 8]):
+            lines.append(" ".join(map(str, columns)))
+            for i, row in enumerate(matrix):
+                lines.append(f"{i} " + " ".join(f"{row[c]:.12e}" for c in columns))
+        (root / f"{name}.hess").write_text("\n".join([*lines, "$end", ""]))
+        call(operation="import", engine="orca", source_path=f"{name}.hess", output_path=f"{name}.json")
+
+    write("oh", reference)
+    write("od", target)
+    write("weighted", reference, wrong=True)
+    original = (root / "oh.hess").read_text()
+    table, matrix = original.split("$hessian")
+    for label, body in {
+        "missing": table + "$end",
+        "constrained": table + "$constraints\n1\n0\n$hessian" + matrix,
+        "linear": original.replace(f"F 19 0 {1.4/units.Bohr} 0", "F 19 -3 0 0"),
+        "imaginary": original.replace("\n6 ", "\n6 -", 1),
+        "mismatch": original.replace(f"{reference.get_frequencies().real[-1]:.8f}", "4000.0"),
+    }.items():
+        (root / f"{label}.hess").write_text(body)
+        call(operation="import", engine="orca", source_path=f"{label}.hess", output_path=f"{label}.json")
+
+    def compare(name="oh", **kwargs):
+        return call(operation="ir", path=f"{name}.json", parameters=dict(
+            fwhm=20, samples=31, stretch_comparison=dict(bond=[0, 1], **kwargs)))
+
+    both = compare(path="od.json", atom_map=[0, 1, 2])
+    assert both["stretch_review"]["status"] == "candidate", both
+    single = compare(unconstrained=True, target_masses_u=[16, 2, 19])
+    assert single["status"] == "unavailable" and "right_spectrum" not in single
+    for result in (single, both):
+        review = result["stretch_review"]
+        assert review["left"]["index"] == 8
+        assert review["right"]["frequency_cm1"] == pytest.approx(target.get_frequencies().real[-1], abs=1e-4)
+    assert single["stretch_review"]["method"] == "fixed_cartesian_hessian_mass_reweighting"
+    # Independent generalized eigenproblem in SI units, without the ASE frequency converter.
+    from scipy.constants import atomic_mass, c, electron_volt
+    from scipy.linalg import eigvalsh
+
+    def wavenumber(masses):
+        matrix = np.diag(np.repeat(masses, 3)) * atomic_mass
+        return np.sqrt(eigvalsh(hessian * electron_volt * 1e20, matrix)[-1]) / (2*np.pi*c*100)
+
+    shift = wavenumber([16, 2, 19]) - wavenumber([16, 1, 19])
+    assert single["stretch_review"]["delta_frequency_cm1"] == pytest.approx(shift, abs=.001)
+    mismatch = compare("mismatch", unconstrained=True, target_masses_u=[16, 2, 19])
+    assert mismatch["stretch_review"]["reason"] == "hessian_printed_frequency_mismatch"
+    for row in (
+        compare("weighted", path="od.json", atom_map=[0, 1, 2]),
+        compare(unconstrained=True, target_masses_u=[16, 2]),
+        compare(unconstrained=True, target_masses_u=[16, True, 19]),
+        compare(target_masses_u=[16, 2, 19]),
+        *(compare(name, unconstrained=True, target_masses_u=[16, 2, 19])
+          for name in ("missing", "linear", "imaginary", "constrained")),
+    ):
+        assert row["stretch_review"]["status"] == "unassigned", row

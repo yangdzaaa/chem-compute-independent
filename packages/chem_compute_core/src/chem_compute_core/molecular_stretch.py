@@ -80,6 +80,71 @@ def stretch_review(left_peaks, spec):
                 limitation="Supplied modes only; verify model, isotope attribution and IR activity separately.")
 
 
+def _orca_frame(doc, *, reweight=None):
+    """ORCA HESS full Cartesian modes, or a checked mass change at fixed force constants."""
+    import numpy as np
+    from ase import Atoms, units
+    from ase.vibrations.data import VibrationsData
+
+    d = doc["data"]
+    if doc["source"].get("format") != "hess":
+        raise ValueError("orca_hess_required")
+    x = np.asarray(d["atomcoords"][-1])
+    n = len(x)
+    if not 3 <= n <= 100 or np.linalg.matrix_rank(x - x.mean(axis=0), tol=1e-6) < 2:
+        raise ValueError("small_nonlinear_molecule_required")
+    masses = np.asarray(d["atommasses"])
+    atoms = Atoms(numbers=d["atomnos"], positions=x, masses=masses)
+    f = np.asarray(d["vibfreqs"])
+    if (d.get("mode_indices") != list(range(3*n)) or f.shape != (3*n,)
+            or np.any(f[:6] != 0) or np.any(f[6:] <= 0)):
+        raise ValueError("six_rigid_zeros_and_positive_vibrations_required")
+
+    def as_frame(freqs, modes, mass):
+        return dict(elements=atoms.get_chemical_symbols(), positions_angstrom=x.tolist(),
+                    masses_u=mass.tolist(), peaks=[dict(frequency=float(v), displacement=q.tolist())
+                    for v, q in zip(freqs[6:], modes[6:], strict=True)])
+
+    if reweight is None:
+        modes = np.asarray(d.get("vibdisps"))
+        if d.get("displacement_convention") != "cartesian" or modes.shape != (3*n, n, 3):
+            raise ValueError("orca_cartesian_modes_required")
+        weighted = (modes[6:] * np.sqrt(masses[:, None])).reshape(3*n-6, -1)
+        norms = np.linalg.norm(weighted, axis=1)
+        if not np.all(norms > 0):
+            raise ValueError("missing_cartesian_modes")
+        weighted /= norms[:, None]
+        if not np.allclose(weighted @ weighted.T, np.eye(len(norms)), atol=1e-4):
+            raise ValueError("nonorthogonal_mass_metric")
+        return as_frame(f, modes, masses)
+
+    if reweight.get("unconstrained") is not True:
+        raise ValueError("confirm_unconstrained_frequency_analysis")
+    if "hessian_hartree_bohr2" not in d:
+        raise ValueError(d.get("hessian_issue", "full_cartesian_hessian_required"))
+    values = reweight["target_masses_u"]
+    if not isinstance(values, list) or any(type(v) not in (int, float) for v in values):
+        raise ValueError("complete_positive_target_masses_required")
+    new = np.asarray(values, dtype=float)
+    if new.shape != (n,) or not np.isfinite(new).all() or np.any(new <= 0):
+        raise ValueError("complete_positive_target_masses_required")
+    h = np.asarray(d["hessian_hartree_bohr2"]) * (units.Hartree / units.Bohr**2)
+    source = VibrationsData.from_2d(atoms, (h + h.T) / 2)
+    target = source.with_new_masses(new)
+    before, after = source.get_frequencies(), target.get_frequencies()
+    for values in (before, after):
+        if (not np.isfinite(values).all() or max(abs(values[:6])) > 2
+                or np.any(values[6:].imag) or min(values[6:].real) <= 2):
+            raise ValueError("hessian_rigid_or_imaginary_modes_unresolved")
+    error = max(abs(before.real[6:] - f[6:]))
+    if error > 0.5:
+        raise ValueError("hessian_printed_frequency_mismatch")
+    return (as_frame(f, source.get_modes(), masses), as_frame(after.real, target.get_modes(), new),
+            dict(method="fixed_cartesian_hessian_mass_reweighting", max_frequency_error_cm1=float(error),
+                 source_matrix_unit="hartree/bohr^2", isotope_intensities_available=False,
+                 right_index_basis="recomputed_3N_ascending"))
+
+
 def archived_stretch_review(left, right, options):
     """Use native mode order and isotope masses from the selected frequency section."""
     from ase.data import chemical_symbols
@@ -101,11 +166,22 @@ def archived_stretch_review(left, right, options):
                     peaks=[dict(frequency=f, displacement=d) for f, d in
                            zip(data["vibfreqs"], data["vibdisps"], strict=True)])
 
-    binding = dict(analysis_ids=[left["analysis_id"], right["analysis_id"]],
+    binding = dict(analysis_ids=[doc["analysis_id"] for doc in (left, right) if doc is not None],
                    atom_map=options.get("atom_map"), bond=options.get("bond"))
     try:
-        a, b = frame(left), frame(right)
-        review = stretch_review(a["peaks"], dict(left=a, right=b, bond=options["bond"], atom_map=options["atom_map"]))
+        if right is None:
+            if left.get("engine") != "orca" or "atom_map" in options:
+                raise ValueError("single_orca_hess_in_native_order_required")
+            a, b, evidence = _orca_frame(left, reweight=options)
+            binding.update(evidence, atom_map=list(range(len(a["elements"]))))
+        elif left.get("engine") == right.get("engine") == "orca":
+            a, b = _orca_frame(left), _orca_frame(right)
+        else:
+            a, b = frame(left), frame(right)
+        review = stretch_review(a["peaks"], dict(left=a, right=b, bond=options["bond"], atom_map=binding["atom_map"]))
+        if left.get("engine") == "orca":
+            for side in ("left", "right"):
+                review[side]["index"] += 6  # ORCA preserves the six rigid columns.
     except (ValueError, KeyError, TypeError, IndexError, ArithmeticError) as exc:
         reason = f"missing_field:{exc.args[0]}" if isinstance(exc, KeyError) else str(exc)
         return dict(**binding, status="unassigned", reason=reason)

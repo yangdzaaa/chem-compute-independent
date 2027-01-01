@@ -20,7 +20,7 @@ def parse_hess(text: str) -> dict[str, Any]:
     sections = {}
     comments = {}
     wanted = {"$atoms", "$vibrational_frequencies", "$normal_modes", "$ir_spectrum", "$raman_spectrum",
-        "$charge", "$multiplicity", "$actual_temperature", "$act_energy"}
+        "$charge", "$multiplicity", "$actual_temperature", "$act_energy", "$hessian", "$constraints"}
     current = None
     for line_number, line in enumerate(text.splitlines(), 1):
         line = line.strip()
@@ -81,28 +81,24 @@ def parse_hess(text: str) -> dict[str, Any]:
     if "$normal_modes" in sections:
         if not modes or [int(n) for n in modes[0][1].split()] != [dim, dim]:
             raise ValueError("hess_mode_dimension_mismatch")
-        if dim * dim > 20_000_000:
-            raise ValueError("hess_mode_matrix_limit")
-        matrix, seen = np.zeros((dim, dim)), np.zeros((dim, dim), dtype=bool)
-        columns, next_row = [], dim
-        for _, line in modes[1:]:
-            tokens = line.split()
-            if next_row == dim:
-                if not tokens or any(not re.fullmatch(r"\d+", token) for token in tokens):
-                    raise ValueError("hess_mode_column_header_invalid")
-                columns = [int(t) for t in tokens]
-                if len(columns) > 5 or len(set(columns)) != len(columns) or any(i >= dim for i in columns):
-                    raise ValueError("hess_mode_column_index_invalid")
-                next_row = 0
-            else:
-                if int(tokens[0]) != next_row or len(tokens) != len(columns) + 1 or seen[next_row, columns].any():
-                    raise ValueError("hess_mode_row_invalid_or_duplicate")
-                matrix[next_row, columns] = [printed_number(t) for t in tokens[1:]]
-                seen[next_row, columns] = True
-                next_row += 1
-        if next_row != dim or not seen.all() or not np.isfinite(matrix).all():
-            raise ValueError("hess_mode_matrix_truncated_or_nonfinite")
+        matrix = _matrix(modes, dim)
         result["vibdisps"] = matrix.T.reshape(dim, count, 3).tolist()
+    # Bound extra storage, and keep the printed spectrum readable even when
+    # an optional force-constant block is damaged or otherwise unsupported.
+    if "$hessian" in sections:
+        block = sections["$hessian"]
+        if dim > 300 or "$constraints" in sections:
+            result["hessian_issue"] = "requires_small_unconstrained_hessian"
+        else:
+            try:
+                if not block or block[0][1].split() != [str(dim)]:
+                    raise ValueError("wrong_dimension")
+                matrix = _matrix(block, dim)
+                if not np.allclose(matrix, matrix.T, atol=1e-8, rtol=1e-6):
+                    raise ValueError("asymmetric")
+                result["hessian_hartree_bohr2"] = matrix.tolist()
+            except (ValueError, OverflowError):
+                result["hessian_issue"] = "invalid_cartesian_hessian"
     for key, target in (("$actual_temperature", "temperature"), ("$act_energy", "electronic_energy_hartree")):
         if key in sections:
             if len(sections[key]) != 1:
@@ -150,3 +146,28 @@ def parse_hess(text: str) -> dict[str, Any]:
         if key in result and not np.isfinite(result[key]).all():
             raise ValueError("hess_nonfinite_quantity:" + key)
     return result
+
+
+def _matrix(modes, dim):
+    if dim * dim > 20_000_000:
+        raise ValueError("hess_mode_matrix_limit")
+    matrix, seen = np.zeros((dim, dim)), np.zeros((dim, dim), dtype=bool)
+    columns, next_row = [], dim
+    for _, line in modes[1:]:
+        tokens = line.split()
+        if next_row == dim:
+            if not tokens or any(not re.fullmatch(r"\d+", token) for token in tokens):
+                raise ValueError("hess_mode_column_header_invalid")
+            columns = [int(t) for t in tokens]
+            if len(columns) > 5 or len(set(columns)) != len(columns) or any(i >= dim for i in columns):
+                raise ValueError("hess_mode_column_index_invalid")
+            next_row = 0
+        else:
+            if int(tokens[0]) != next_row or len(tokens) != len(columns) + 1 or seen[next_row, columns].any():
+                raise ValueError("hess_mode_row_invalid_or_duplicate")
+            matrix[next_row, columns] = [printed_number(t) for t in tokens[1:]]
+            seen[next_row, columns] = True
+            next_row += 1
+    if next_row != dim or not seen.all() or not np.isfinite(matrix).all():
+        raise ValueError("hess_mode_matrix_truncated_or_nonfinite")
+    return matrix

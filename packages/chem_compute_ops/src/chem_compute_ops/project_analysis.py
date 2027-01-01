@@ -970,15 +970,18 @@ class ProjectAnalysisService:
             if comparison is not None:
                 from chem_compute_core.molecular_stretch import archived_stretch_review
 
-                if not isinstance(comparison, dict) or not isinstance(comparison.get("path"), str):
+                if not isinstance(comparison, dict) or ("target_masses_u" in comparison) == ("path" in comparison):
+                    raise ValueError("choose_saved_right_document_or_target_masses")
+                if "path" in comparison and not isinstance(comparison["path"], str):
                     raise ValueError("saved_right_mode_document_required")
-                other = self._load(comparison["path"])
-                for doc in (document, other):
+                other = self._load(comparison["path"]) if "path" in comparison else None
+                for doc in ((document, other) if "path" in comparison else (document,)):
                     if (doc.get("schema_version") != molecular.VERSION or
                             doc.get("analysis_id") != "analysis." + molecular.identity(
                                 {k: v for k, v in doc.items() if k != "analysis_id"})):
                         raise ValueError("invalid_stretch_analysis_document")
-                result["right_spectrum"] = molecular.spectrum(other, kind="ir", **parameters)
+                if other is not None:
+                    result["right_spectrum"] = molecular.spectrum(other, kind="ir", **parameters)
                 result["stretch_review"] = archived_stretch_review(document, other, comparison)
             if request.get("plot_path") and result["status"] == "available":
                 from chem_compute_ops.molecular_plots import spectrum_plot
