@@ -144,3 +144,76 @@ def test_new_output_changed_at_publication(application, monkeypatch, replace):
     assert "collected_output_conflict:water.log" in result["blockers"]
     assert app.task("water")["output_identity"] == {"water.chk": execution.file_identity(root / "water.chk")}
     assert (root / "water.log").read_bytes() == b"later"
+
+
+@pytest.mark.parametrize("change", ["local", "moved", "remote"])
+def test_reopen_collected_analysis_after_output_conflict(application, monkeypatch, change):
+    app, runtime, *_ = application
+    prepare_gaussian(app)
+    call = dict(task_id="water", execute=True)
+    args, _ = app.hydrate(call)
+    save_task_event(args, action="status", result=dict(status="completed", scheduler_terminal_confirmed=True, job_id="781"))
+    root = Path(args["workdir"])
+    log = root / "water.log"
+    initial = b"SCF Done: E(RHF) = -75.0\nNormal termination of Gaussian\n"
+    edited = initial.replace(b"75", b"77")
+    data = {"water.log": initial, "water.chk": b"finish"}
+    copied = []
+
+    def manifest(_args, names, *unused, **kwargs):
+        return {name: (hashlib.sha256(blob).hexdigest(), len(blob))
+                for name, blob in data.items() if name in names}
+
+    def transfer(**kwargs):
+        for output in kwargs["expected_outputs"]:
+            path = Path(output)
+            path.write_bytes(data[path.name])
+            copied.append(path.name)
+        return dict(status="completed", exit_code=0)
+
+    monkeypatch.setattr(runtime, "_manifest", manifest)
+    monkeypatch.setattr(runtime, "transfer", transfer)
+    monkeypatch.setattr(runtime, "observe", lambda *_: {"scheduler_terminal_confirmed": True})
+    monkeypatch.setattr(execution, "local_command_path", lambda *_: "offline")
+    assert app.call("collect", call)["status"] == "collected"
+    assert app.call("analyze", call)["status"] == "analyzed"
+    batch = dict(view="results", task_ids=["water", "not-yet-run"])
+    before = app.call("tasks", batch)["tasks"][0]
+    assert before["metrics"]["last_scf_energy_hartree"] == -75
+    saved = root / "preserved.log"
+    if change == "local":
+        _replace(log, edited)
+    elif change == "moved":
+        log.rename(saved)
+    else:
+        data["water.log"] = edited
+    blocked = app.call("analyze" if change == "moved" else "collect", call)
+    assert blocked["status"] == "blocked"
+    assert copied == ["water.log", "water.chk"]
+    page = app.call("tasks", batch)
+    assert page["missing_task_ids"] == ["not-yet-run"]
+    row, = page["tasks"]
+    if change == "remote":
+        assert log.read_bytes() == initial and row["analysis_id"] == before["analysis_id"]
+        assert row["metrics"] == before["metrics"] and row["source_rechecked"] is False
+        return
+    if change == "local":
+        assert log.read_bytes() == edited
+        log.rename(saved)
+    assert row["analysis_status"] == "unavailable" and "metrics" not in row
+    assert row["review"]["collection"]["expected_names"] == sorted(data)
+    retry = app.call("tasks", dict(batch, review_filter={"findings": ["partial_collection"]}))
+    assert retry["tasks"] == [row]
+    assert "analyze" not in app.call("tasks", {"view": "full"})["tasks"][0]["available_actions"]
+    old = app.call("tasks", dict(view="results", record_ref=before["task_record_ref"]))["task"]
+    assert old["historical"] and old["metrics"] == before["metrics"]
+    data.pop("water.log")
+    assert app.call("collect", call)["blockers"] == ["artifact_missing_on_retry"]
+    assert "partial_collection" in app.call("tasks", batch)["tasks"][0]["review"]["findings"]
+    data["water.log"] = initial
+    assert app.call("collect", call)["status"] == "collected"
+    assert copied == ["water.log", "water.chk", "water.log"]
+    assert app.call("analyze", call)["status"] == "analyzed"
+    final = app.call("tasks", batch)["tasks"][0]
+    assert final["metrics"] == before["metrics"] and "partial_collection" not in final["review"]["findings"]
+    assert saved.read_bytes() == (edited if change == "local" else initial)

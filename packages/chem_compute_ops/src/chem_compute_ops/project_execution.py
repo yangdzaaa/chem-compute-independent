@@ -228,6 +228,13 @@ def _interrupted_collection(failure: JsonDict, names: list[str], **details: Any)
     }
 
 
+def _invalidated_collection(code: str, original: JsonDict) -> JsonDict:
+    """The recorded local group no longer verifies. Preserve its retry scope."""
+    return _interrupted_collection(
+        _blocked(code), list(original), output_identity={}, output_origin=None,
+    )
+
+
 def _signature(value: object) -> str:
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":"),
                                      ensure_ascii=True).encode()).hexdigest()
@@ -887,12 +894,22 @@ class ProjectExecutionRuntime:
             for name, (digest, size) in manifest.items():
                 destination = workdir / name
                 assert_no_reparse_path(project, destination)
-                reused = destination.is_file()
-                if reused:
+                observed = None
+                if destination.is_file():
                     versions[name] = file_observation(destination)
-                    reused = file_identity(destination) == {"sha256": digest, "bytes": size}
+                    observed = file_identity(destination)
+                reused = observed == {"sha256": digest, "bytes": size}
                 if destination.exists() and not reused:
-                    return _blocked("collected_output_conflict:" + name)
+                    reason = "collected_output_conflict:" + name
+                    # A changed remote copy is not evidence that an earlier
+                    # local analysis is invalid. Compare to the recorded local
+                    # identity, using the digest already read for reuse.
+                    original = (prior or {}).get("output_identity") or {}
+                    if (name in original and prior and prior.get("output_origin") == "collected"
+                            and (prior.get("context") or {}).get("workdir") == str(workdir)
+                            and (observed is None or observed["sha256"] != original[name].get("sha256"))):
+                        return _invalidated_collection(reason, original)
+                    return _blocked(reason)
                 if not reused:
                     versions.pop(name, None)
                     pending.append(name)
@@ -1110,7 +1127,10 @@ class ProjectExecutionRuntime:
 
         for name, expected in identity.items():
             if not verified(name, expected):
-                return _blocked(f"collected_output_identity_changed:{name}", next_action="collect")
+                reason = f"collected_output_identity_changed:{name}"
+                if collection is None and source.get("output_origin") == "collected":
+                    return _invalidated_collection(reason, identity)
+                return _blocked(reason, next_action="collect")
         inputs = record.get("input_identity") or {}
         selected_inputs = arguments.get("_analysis_input_names")
         if selected_inputs is not None:
