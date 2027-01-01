@@ -4,11 +4,13 @@ import hashlib
 import json
 import math
 from collections import Counter, defaultdict
+from fractions import Fraction
 from typing import Any
 
 from chem_compute_core.electrochemistry import (
     ElectrochemicalReservoirConvention,
     electrochemical_reservoir_corrections,
+    nernst_ev_per_ph,
 )
 from pydantic import Field
 
@@ -132,12 +134,67 @@ def _record(side, receipt, source, mapping, unmatched):
             yield key, (point, method, {mapping[k]: v for k, v in identity.items()})
 
 
+def _explain_unpaired(candidates):
+    """Diagnose equivalent notation only; never relax the exact-condition join."""
+    groups = defaultdict(lambda: {"left": [], "right": []})
+    for (temperature, target, terms), point, context, identity in candidates:
+        pivot = Fraction(str(terms[0][1]))
+        ratios = tuple((k, Fraction(str(v)) / pivot) for k, v in terms)
+        she = target.potential_v
+        if target.scale == "RHE":
+            she -= target.ph * nernst_ev_per_ph(temperature)
+        group = groups[temperature, target.ph, ratios]
+        group[point["side"]].append((point, target, she, pivot, context, identity))
+
+    def peers(record, others):
+        _, target, she, *_ = record
+        return [other for other in others if other[1] == target or (
+            other[1].scale != target.scale and abs(other[2] - she) <= 1e-12
+        )]
+
+    for group in groups.values():
+        for left in group["left"]:
+            possible = peers(left, group["right"])
+            if len(possible) != 1 or len(peers(possible[0], group["left"])) != 1:
+                continue
+            right = possible[0]
+            a, b = left[0], right[0]
+            factor = right[3] / left[3]
+            refs = a["net_reference_stoichiometry"]
+            if left[4:] != right[4:] or refs.keys() != b["net_reference_stoichiometry"].keys():
+                continue
+            if any(Fraction(str(x[key])) * factor != Fraction(str(y[key])) for x, y, keys in (
+                (a, b, ("electrons_consumed", "protons_consumed")),
+                (refs, b["net_reference_stoichiometry"], refs),
+            ) for key in keys):
+                continue
+            if factor < 0:
+                reason = "opposite_reaction_direction"
+            elif left[1].scale != right[1].scale:
+                reason = "equivalent_potential_different_scale"
+            else:
+                reason = "different_reaction_extent"
+            for point, peer in ((a, b), (b, a)):
+                point.update(reason=reason, counterpart={key: peer[key] for key in (
+                    "source", "path_id", "step_id", "condition")})
+            if reason == "different_reaction_extent":
+                # The left equation is a named extent, not one electron or one product.
+                try:
+                    ratio = float(factor)
+                    normalized = float(Fraction(str(b["delta_g_ev"])) / factor)
+                except OverflowError:
+                    continue
+                if ratio > 0:
+                    a.update(extent_relative_to_left=1.0, delta_g_per_left_extent_ev=a["delta_g_ev"])
+                    b.update(extent_relative_to_left=ratio, delta_g_per_left_extent_ev=normalized)
+
+
 def compare_che_steps(data):
     request = CHEAlignment.model_validate(data)
     mapping = request.state_map
     if len(set(mapping.values())) != len(mapping):
         raise ValueError("one_to_one_CHE_state_map_required")
-    unmatched, pairs, sources = [], [], []
+    unmatched, pairs, sources, candidates = [], [], [], []
     conditions = defaultdict(set)
     groups = defaultdict(lambda: {"left": [], "right": []})
     for label, side, translate in (("left", request.left, mapping),
@@ -175,7 +232,12 @@ def compare_che_steps(data):
             else:
                 pairs.append(dict(left=a, right=b, right_minus_left_ev=b["delta_g_ev"] - a["delta_g_ev"]))
                 continue
-        unmatched.extend(dict(entry[0], reason=reason) for entry in left + right)
+        for point, context, identity in left + right:
+            point["reason"] = reason
+            unmatched.append(point)
+            if len(left) + len(right) == 1:
+                candidates.append((key, point, context, identity))
+    _explain_unpaired(candidates)
     return dict(type="che_step_comparison", unit="eV", state_map=mapping, sources=sources,
                 status=("partial" if pairs else "unavailable") if unmatched else "ok",
                 pairs=pairs, unmatched=unmatched, solver_invocations=0, kinetics_evaluated=False,

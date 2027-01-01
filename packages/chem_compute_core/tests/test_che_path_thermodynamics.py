@@ -885,3 +885,45 @@ def test_saved_che_alignment_uses_reaction_not_step_label(invoke):
     pd["che_profile"]["series"][0]["pathways"][0]["steps"][0]["delta_g_ev"] += .3
     stale = compare()
     assert len(stale["pairs"]) == 3 and any(r["reason"] == "step_energy_mismatch" for r in stale["unmatched"])
+
+
+def test_saved_che_distinguishes_extent_direction_and_scale(invoke):
+    doc = peroxide()
+    cfg = doc["che_profile"]
+    cfg["conditions"] = [dict(scale="RHE", potential_v=.6, ph=7)]
+    original = invoke(FREE, doc)
+    offset = 7 * Boltzmann * doc["temperature_k"] / elementary_charge * math.log(10)
+    for multiplier, scale, voltage, reason in [
+        (2, "RHE", .6, "different_reaction_extent"),
+        (.5, "RHE", .6, "different_reaction_extent"),
+        (-1, "RHE", .6, "opposite_reaction_direction"),
+        (1, "SHE", .6 - offset, "equivalent_potential_different_scale"),
+        (1, "SHE", .6, "no_usable_matching_condition"),
+    ]:
+        changed = deepcopy(doc)
+        profile = changed["che_profile"]
+        profile["conditions"][0].update(scale=scale, potential_v=voltage)
+        steps = profile["pathways"][0]["steps"]
+        for step in steps:
+            step["stoichiometry"] = {name: n * multiplier for name, n in step["stoichiometry"].items()}
+        if multiplier < 0:
+            steps.reverse()
+        request = dict(left=dict(receipts={"a": original}, path_id="peroxide"),
+                       right=dict(receipts={"b": invoke(FREE, changed)}, path_id="peroxide"),
+                       state_map={k: k for k in cfg["counts"]})
+        task = dict(task_id="basis", task_family="periodic_review", gate_status="PASS",
+                    handoff=dict(che_step_comparison=request))
+        report, = invoke(TOOL, {"task": task})["required_followups"]
+        assert not report["pairs"] and len(report["unmatched"]) == 4
+        for point in report["unmatched"]:
+            assert point["reason"] == reason
+            if point["side"] == "right":
+                assert point["condition"]["scale"] == scale
+                assert point["condition"]["potential_v"] == voltage
+            if reason == "different_reaction_extent":
+                factor = multiplier if point["side"] == "right" else 1
+                assert point["extent_relative_to_left"] == factor
+                assert point["delta_g_ev"] == pytest.approx(-.1 * factor)
+                assert point["delta_g_per_left_extent_ev"] == pytest.approx(-.1)
+            else:
+                assert "delta_g_per_left_extent_ev" not in point
