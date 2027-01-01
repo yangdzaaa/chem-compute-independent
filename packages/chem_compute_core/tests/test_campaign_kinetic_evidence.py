@@ -750,6 +750,8 @@ def test_bundled_surface_temperature_rates_match_independent_mcp_runs(run):
     baseline = run(payload)
     comparison = baseline.pop("temperature_comparison")
     assert comparison["failed"] == 1 and comparison["rate_units"] == "kmol_m^-2_s^-1"
+    assert comparison["sampling"] == "independent_isotherms_same_initial_coverages_and_fixed_feed"
+    assert "ptcombust.yaml" in baseline["provenance"]["mechanism_file_sha256"]
     reference, warm, invalid, hot = comparison["conditions"]
     assert invalid["status"] == "failed" and "phase_thermo_range" in invalid["reason"]
     assert reference["temperature_k"] == comparison["reference_temperature_k"] == 800
@@ -779,6 +781,17 @@ def test_bundled_surface_temperature_rates_match_independent_mcp_runs(run):
         assert row["gas_species_net_production"]["CH4"] < 0
         assert row["rate_ratio_to_reference"]["CH4"] is None
         assert row["rate_ratio_to_reference"]["CO2"] > 0
+    cfg.update(steady_state=True, selectivity_products=["CO2", "CH4", "AR", "H2"],
+               additional_temperatures_k=[1000])
+    cold, hot = run(payload)["temperature_comparison"]["conditions"]
+    assert cold["gas_flux_status"] == dict(
+        CO2="net_production", CH4="net_consumption", AR="unresolved", H2="unresolved",
+    )
+    assert 0 < cold["gas_species_net_production"]["H2"] < cold["gas_flux_resolution"]["H2"]
+    assert hot["gas_flux_status"]["H2"] == "net_production"
+    for row in (cold, hot):
+        assert row["selectivity"] is None
+        assert all(row["rate_ratio_to_reference"][name] is None for name in ("H2", "AR", "CH4"))
     cfg.update(additional_temperatures_k=[800])
     run(payload, "comparison_temperatures_must_be_distinct")
     cfg.update(additional_temperatures_k=[900], selectivity_products=[])

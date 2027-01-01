@@ -333,6 +333,7 @@ def cantera_surface_transient(data):
             continue
         rows.append(_temperature_row(result, baseline, products))
     baseline["temperature_comparison"] = dict(
+        sampling="independent_isotherms_same_initial_coverages_and_fixed_feed",
         reference_temperature_k=config.temperature_k,
         endpoint_kind=baseline["endpoint_kind"],
         transient_horizon_s=config.time_s,
@@ -344,12 +345,18 @@ def cantera_surface_transient(data):
 
 
 def _temperature_row(result, baseline, products):
-    def resolved(point, name):
-        rates = point["rates"]
-        return (
-            (not point["steady"]["requested"] or point["steady"]["status"] == "within_tolerance")
-            and rates["gas_species_net_production"][name] > rates["gas_flux_resolution"][name]
-        )
+    def flux_status(point, name):
+        # Reuse the native endpoint's signed, resolution-filtered interface fluxes.
+        flux = point["non_equilibrium"]["gas_net_interface_fluxes"].get(name)
+        if flux is None:
+            return "unresolved"
+        return "net_production" if flux > 0 else "net_consumption"
+
+    comparable = all(
+        not point["steady"]["requested"] or point["steady"]["status"] == "within_tolerance"
+        for point in (result, baseline)
+    )
+    statuses = {name: flux_status(result, name) for name in products}
 
     rates = result["rates"]
     production = rates["gas_species_net_production"]
@@ -357,7 +364,7 @@ def _temperature_row(result, baseline, products):
     ratios = {}
     for name in products:
         ratio = None
-        if resolved(result, name) and resolved(baseline, name):
+        if comparable and statuses[name] == flux_status(baseline, name) == "net_production":
             value = production[name] / reference[name]
             if math.isfinite(value) and value > 0:
                 ratio = value
@@ -367,7 +374,7 @@ def _temperature_row(result, baseline, products):
         steady=result["steady"], coverage=result["coverage"],
         gas_species_net_production={name: production[name] for name in products},
         gas_flux_resolution={name: rates["gas_flux_resolution"][name] for name in products},
-        rate_ratio_to_reference=ratios,
+        gas_flux_status=statuses, rate_ratio_to_reference=ratios,
         element_balance_error=rates["element_balance_error"],
         selectivity=result["selectivity"],
     )
