@@ -2616,7 +2616,9 @@ Keep the parent prediction when handing off `temperature_comparison`: its `prove
 
 无积累时，单程反应物转化率读 `reactant_conversion.fraction`：同一反应物 (入口摩尔流量 − 出口摩尔流量) / 入口摩尔流量，本例 CO₂ 为 40%。入口为零时无定义；负值表示净生成。出口摩尔分数须乘出口总摩尔流量再使用，不能直接代入组成、封闭体系物质的量或固定气相的界面净速率。
 
-若按入口反应物碳定义碳收率，用所求产物的净增碳流量除以入口反应物碳流量；两项均有定义时也等于转化率乘 `listed_carbon_per_consumed_reference.values` 对应项，本例 CH₄ 为 12%。不要乘以所列产物内份额。
+多温项目 CSV：把上例 `species` 整项替换为 `"flow_table":{"path":"flows.csv","condition_id":"cold"}`。UTF-8 表头 `condition_id,temperature_k,boundary,species,formula,inlet,outlet,unit`，可加 `internal_standard` 列（每行重复内标物种名，内标流量也占一行）。同一条件每物种一行，流量须为已换算的绝对摩尔流量，不接受峰面积或组成代替。查另一条件时复用返回的 `flow_table.sha256` 填入请求的 `flow_table` 并换 ID；逐组核实温度、边界、单位、进料、干湿基准、所测物种及内标。内标流量不等或缺失时 `standard_check` 提醒复核，数值仅按原表试算，不自动缩放或断言温度效应；相等也不证明已校准。
+
+`listed_carbon_per_inlet_reference.values` 按物种保留带符号比值；负数为净消耗，不作正收率。`carbon_cofeeds` 列出可能的其他碳源。若按入口反应物碳定义碳收率，用所求产物的净增碳流量除以入口反应物碳流量；两项均有定义时也等于转化率乘 `listed_carbon_per_consumed_reference.values` 对应项，本例 CH₄ 为 12%。不要乘以所列产物内份额。
 
 前两行按定义合计 100%，不证明碳闭合。第三行只解释了 32/40，尚差 8 mmol C/min。核查漏测副产物、积碳、其他物流和测量误差，不将差额指定给某个物种。共进料 CH₄ 也可能参与反应，不能凭净差确定碳来源。列入的产物若净消耗，单列带符号的差值，不取绝对值或静默剔除；分母为零或未分辨时不报比例。
 

@@ -1121,6 +1121,35 @@ def test_flow_review_denominators_and_tracked_carbon(run):
     run(dict(data, products=["unmeasured"]), "missing_species_flow")
 
 
+def test_flow_review_project_table_conditions_and_internal_standard(run):
+    data = example("flow-review")
+    del data["species"]
+    sheet = run.project_root / "flows.csv"
+    data.update(boundary="bed", flow_table=dict(path=sheet.name, condition_id="cold"))
+    rows = ["condition_id,temperature_k,boundary,species,formula,inlet,outlet,unit,internal_standard"]
+    for label, temp, methane, tracer in (("cold", 600, 22, 5), ("hot", 700, 9, 4)):
+        rows += [f"{label},{temp},bed,{name},{name},{a},{b},mmol/min,Ar" for name, a, b in (
+            ("CO2", 100, 60), ("CH4", 10, methane), ("C2H4", 0, 10), ("Ar", 5, tracer))]
+    sheet.write_text("\n".join(rows))
+    cold = run(data)
+    assert cold["flow_table"]["standard_check"] == "equal_reported_flows"
+    assert cold["listed_carbon_per_inlet_reference"]["values"] == {"CH4": .12, "C2H4": .2}
+    assert cold["tracked_carbon_in_minus_out"] == 8
+    data["flow_table"].update(condition_id="hot", sha256=cold["flow_table"]["sha256"])
+    hot = run(data)
+    assert hot["flow_table"]["temperature_k"] == 700
+    assert hot["flow_table"]["standard_check"] == "standard_flow_mismatch_check_basis"
+    assert hot["listed_carbon_per_inlet_reference"]["values"] == {"CH4": -.01, "C2H4": .2}
+    assert hot["listed_carbon_per_inlet_reference"]["carbon_cofeeds"] == ["CH4"]
+    assert hot["listed_carbon_share"]["values"] is None
+    assert hot["tracked_carbon_in_minus_out"] == 21
+    sheet.write_text("\n".join(rows).replace("hot,700", "hot,701", 1))
+    run(data, "flow_table_sha256_mismatch")
+    del data["flow_table"]["sha256"]
+    run(data, "mixed_temperature_or_standard")
+    run(dict(data, unit="mol/s"), "flow_unit_or_boundary_mismatch")
+
+
 def test_saved_cantera_prefactor_sensitivity(run):
     pytest.importorskip("cantera")
     assert "minus" in run({"cantera_schema": "rate_sensitivity"})["required"]

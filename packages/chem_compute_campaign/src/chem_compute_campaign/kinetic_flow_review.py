@@ -1,5 +1,7 @@
 """Read-only comparison of supplied molar flows across one reactor boundary."""
 
+import csv
+import io
 import math
 from typing import Literal
 
@@ -16,6 +18,16 @@ class Flow(Input):
     outlet: float = Field(ge=0)
 
 
+class FlowTable(Input):
+    """One condition in project CSV: condition_id,temperature_k,boundary,species,formula,inlet,outlet,unit
+    and optional internal_standard (species name repeated across the condition). Absolute molar flows only.
+    """
+
+    path: Name = Field(pattern=r"\.[cC][sS][vV]$")
+    condition_id: Name
+    sha256: str | None = Field(default=None, pattern="^[a-f0-9]{64}$")
+
+
 class FlowReview(Input):
     """Same boundary, interval and molar unit for all species. No inventory correction."""
 
@@ -25,19 +37,72 @@ class FlowReview(Input):
     unit: Name = Field(pattern=r"^(kmol|mol|mmol|umol|µmol|μmol|nmol)/(s|min|h)$")
     reactant: Name = Field(description="Carbon-containing reference reactant")
     products: list[Name] = Field(min_length=1, description="Listed products for normalization")
-    species: dict[Name, Flow] = Field(min_length=2, description="All tracked flows, including cofeeds")
+    species: dict[Name, Flow] | None = Field(default=None, min_length=2, description="All tracked flows, including cofeeds")
+    flow_table: FlowTable | None = Field(default=None, description="Instead of species; pin SHA256 across conditions.")
 
 
-def review_flows(data):
+def _from_table(request, read):
+    table = request.flow_table
+    sheet = read(table.path)
+    if table.sha256 and table.sha256 != sheet["hash"]:
+        raise ValueError("flow_table_sha256_mismatch")
+    reader = csv.DictReader(io.StringIO(sheet["content"].removeprefix("\ufeff"), newline=""), strict=True)
+    headers = reader.fieldnames or []
+    required = {"condition_id", "temperature_k", "boundary", "species", "formula", "inlet", "outlet", "unit"}
+    if len(set(headers)) != len(headers) or set(headers) - {"internal_standard"} != required:
+        raise ValueError("expected_flow_table_headers")
+    flows, records, conditions = {}, [], set()
+    for i, row in enumerate(reader, 1):
+        if None in row or None in row.values() or not row["condition_id"].strip():
+            raise ValueError(f"invalid_flow_row:{i}")
+        if row["condition_id"].strip() != table.condition_id:
+            continue
+        if row["unit"].strip() != request.unit or row["boundary"].strip() != request.boundary:
+            raise ValueError(f"flow_unit_or_boundary_mismatch:{i}")
+        name = row["species"].strip()
+        if not name or name in flows:
+            raise ValueError(f"missing_or_duplicate_flow_species:{i}")
+        temperature = float(row["temperature_k"])
+        if not math.isfinite(temperature) or temperature <= 0:
+            raise ValueError(f"invalid_flow_temperature:{i}")
+        conditions.add((temperature, row.get("internal_standard", "").strip()))
+        flows[name] = Flow(formula=row["formula"], inlet=float(row["inlet"]), outlet=float(row["outlet"]))
+        records.append(i)
+    if len(conditions) != 1:
+        raise ValueError("missing_flow_condition_or_mixed_temperature_or_standard")
+    temperature, standard = conditions.pop()
+    check = "not_declared"
+    if standard:
+        tracer = flows.get(standard)
+        if not tracer or not tracer.inlet:
+            check = "missing_standard_flow_or_zero_inlet"
+        else:
+            check = "equal_reported_flows" if tracer.inlet == tracer.outlet else "standard_flow_mismatch_check_basis"
+    return flows, dict(path=table.path, sha256=sheet["hash"], condition_id=table.condition_id, records=records,
+                       temperature_k=temperature, internal_standard=standard or None, standard_check=check)
+
+
+def review_flows(data, *, read=None):
     request = FlowReview.model_validate(data)
+    if (request.species is None) == (request.flow_table is None):
+        raise ValueError("choose_species_or_flow_table")
+    extra = {}
+    flows = request.species
+    if request.flow_table:
+        if read is None:
+            raise ValueError("project_flow_table_reader_required")
+        try:
+            flows, extra["flow_table"] = _from_table(request, read)
+        except csv.Error as exc:
+            raise ValueError("invalid_flow_table_csv") from exc
     ref, products = request.reactant, request.products
     if len(set(products)) != len(products) or ref in products:
         raise ValueError("distinct_flow_reactant_and_products_required")
-    if not {ref, *products} <= request.species.keys():
+    if not {ref, *products} <= flows.keys():
         raise ValueError("missing_species_flow")
 
     rows = {}
-    for name, flow in request.species.items():
+    for name, flow in flows.items():
         count = formula_counts(flow.formula, "invalid_species_flow_formula").get("C", 0)
         delta = flow.outlet - flow.inlet
         if not math.isfinite(count * delta):
@@ -82,7 +147,21 @@ def review_flows(data):
         if not all(math.isfinite(v) for v in relative["values"].values()):
             raise ValueError("carbon_ratio_out_of_range")
 
+    # Unlike product shares, a signed per-inlet ratio remains defined for a
+    # measured product even if a different co-fed product is consumed.
+    inlet_carbon = inlet * rows[ref]["carbon_atoms"]
+    if not math.isfinite(inlet_carbon):
+        raise ValueError("carbon_flow_out_of_range")
+    ratios = {k: v / inlet_carbon for k, v in net.items()} if inlet_carbon and net else None
+    if ratios and not all(math.isfinite(v) for v in ratios.values()):
+        raise ValueError("carbon_ratio_out_of_range")
     return dict(
+        **extra, listed_carbon_per_inlet_reference=dict(
+            denominator=inlet_carbon, unit=carbon_unit, values=ratios,
+            status="zero_reactant_inlet" if not inlet_carbon else "resolved" if net else "no_listed_carbon_product",
+            basis="signed_net_carbon_over_reference_inlet_carbon_not_source_attribution",
+            carbon_cofeeds=[k for k, row in rows.items() if k != ref and row["carbon_atoms"] and row["inlet"]],
+        ),
         type="flow_review", source=request.source, boundary=request.boundary, solver_invocations=0,
         unit=request.unit, carbon_unit=carbon_unit, species=rows, reactant=ref, reactant_conversion=conversion,
         net_consumed_species=[k for k in rows if rows[k]["net"] < 0],
