@@ -96,6 +96,71 @@ def _initial_site(row: JsonDict, item: JsonDict) -> JsonDict:
         return dict(unverified, reason="candidate_manifest_or_mapping_unverified")
 
 
+def _endpoint(row: JsonDict, item: JsonDict, check: JsonDict, flags: list[bool]) -> JsonDict:
+    """Reuse the mapped geometry review. Never inherit a site from the initial task label."""
+    from chem_compute_vasp.electronic_descriptors import digest_at, file_stamp
+
+    from servers.structure_adsorption_checks import structure_adsorption_preflight
+
+    site = row.get("initial_site", {})
+    unknown = {"assessment": "unverified"}
+    if site.get("status") != "matched_input":
+        return dict(unknown, reason="initial_site_unverified")
+    if flags != [True, True, False] or check.get("same_order") is not True:
+        return dict(unknown, reason="requires_ab_surface_and_declared_same_order")
+    directory = Path(row["output_directory"])
+    end = directory / "CONTCAR"
+    if not row.get("contcar_sha256") or row["contcar_sha256"] != item.get("expected_contcar_sha256", "").lower():
+        return dict(unknown, reason="final_hash_unverified")
+    try:
+        if end.is_symlink() or not end.is_file() or end.stat().st_size > 8_000_000:
+            return dict(unknown, reason="final_structure_unavailable")
+        manifest = Path(site["candidate_manifest_path"])
+        stamp = file_stamp(manifest)
+        if digest_at(manifest, stamp) != site["candidate_manifest_sha256"]:
+            return dict(unknown, reason="candidate_manifest_changed")
+        review = structure_adsorption_preflight(dict(
+            candidate_manifest_path=site["candidate_manifest_path"], structure_path=str(end),
+            reference=dict(path=str(directory / "POSCAR"), target_indices=list(range(sum(row["counts"])))),
+            adsorption=dict(ranges=check["ranges"]),
+        ))
+        identity = review.get("endpoint_identity", {})
+        if (file_stamp(manifest) != stamp
+                or identity.get("source_poscar_sha256") != row["contcar_sha256"]
+                or identity.get("reference_sha256") != row["poscar_sha256"]
+                or review.get("atom_identity_map_sha256") != site["atom_identity_map_sha256"]):
+            return dict(unknown, reason="endpoint_binding_unverified", problems=review["problems"])
+        detail = review["adsorption"]
+        comparison = review.get("reference_comparison", {})
+        contacts = detail["contacts"]
+        if review.get("reference_mapping_review"):
+            assessment = "ambiguous_mapping"
+        elif (review["problems"] or identity["geometry_blockers"] or detail["incomplete"]
+              or detail["short"] or detail["unknown_pairs"]):
+            assessment = "unresolved"
+        elif comparison.get("endpoint_has_more_fragments"):
+            assessment = "possible_dissociation"
+        elif identity["original_species_status"] != "declared_checks_passed":
+            assessment = "species_review"
+        elif comparison.get("endpoint_contact_state") == "no_contact":
+            assessment = "no_contact"
+        elif detail["denticity"] == 1 and detail["components"] == 1:
+            assessment = {1: "top_like", 2: "bridge_like"}.get(len(contacts), "coordination_review")
+        else:
+            assessment = "coordination_review"
+        return dict(
+            assessment=assessment, endpoint_identity=identity, index_base=0,
+            contacts=contacts, initial_contacts=comparison.get("initial", {}).get("contacts"),
+            denticity=detail["denticity"], contact_metrics=detail["contact_metrics"],
+            ranges=check["ranges"], radius_source=detail["radius_source"],
+            problems=review["problems"], review_reasons=review["review_reasons"],
+            scope="Declared same order. Contact topology in CONTCAR only, not proof of a site, "
+                  "chemical state, trajectory or desorption. No effect on electronic energy qualification.",
+        )
+    except (OSError, ValueError, KeyError, ArithmeticError, TypeError, IndexError, RuntimeError, ImportError):
+        return dict(unknown, reason="endpoint_review_unavailable")
+
+
 def _increments(rows: list[JsonDict], references: JsonDict, runs: dict[int, VaspRealOutputPackage],
                 isolated: VaspRealOutputPackage) -> None:
     """Compare specified endpoints, never a lower envelope or a gap divided by N."""
@@ -197,6 +262,8 @@ def comparison(arguments: JsonDict, common: JsonDict) -> JsonDict:
                         if "sha256:" + (references["clean_slab"].get(name.lower() + "_sha256") or "")
                         == site["source_sha256"]
                     ]
+            if "endpoint_check" in arguments:
+                row["final_site"] = _endpoint(row, item, arguments["endpoint_check"], flags)
             settings = {
                 **common,
                 **{k: item[k] for k in ("structure_package_ref", "coverage_known") if k in item},
@@ -324,6 +391,8 @@ def _export(references: JsonDict, rows: list[JsonDict], eligible: list[JsonDict]
     ]
     if any("initial_site" in row for row in rows):
         fields.extend(("initial_site", "initial_site_type", "initial_slab_atoms_1based"))
+    if any("final_site" in row for row in rows):
+        fields.extend(("final_site", "final_contact_assessment"))
     table = StringIO()
     writer = csv.writer(table, lineterminator="\n")
     shared = {
@@ -354,6 +423,7 @@ def _export(references: JsonDict, rows: list[JsonDict], eligible: list[JsonDict]
         exported = dict(row, method_conflicts=row.get("method_review", {}).get("conflicts", []))
         site = row.get("initial_site", {})
         exported.update(initial_site_type=site.get("type"), initial_slab_atoms_1based=site.get("slab_atoms_1based"))
+        exported["final_contact_assessment"] = row.get("final_site", {}).get("assessment")
         writer.writerow([safe(exported.get(k)) for k in fields] + [safe(v) for v in shared.values()])
     output: JsonDict = {
         "csv": table.getvalue(),
@@ -419,7 +489,16 @@ def _export(references: JsonDict, rows: list[JsonDict], eligible: list[JsonDict]
         label="Task index" if short else "Task",
         tick_labels={r["index"]: str(r["index"]) if short else r["task_id"] for r in eligible},
     )
-    if with_sites and not coverage:
+    final_sites = not coverage and any("final_site" in r for r in eligible)
+    if final_sites:
+        ticks = {r["index"]: f'{r["index"]}\n{r.get("initial_site", {}).get("type", "?")} > '
+                 f'{r["final_site"]["assessment"]}' for r in eligible}
+        if len(eligible) > 3 or any(len(t.splitlines()[-1]) > 24 for t in ticks.values()):
+            ticks = {k: str(k) for k in ticks}
+            axis = PlotAxis(label="Task index (see CSV for final contacts)", tick_labels=ticks)
+        else:
+            axis = PlotAxis(label="Task index / initial site > final contacts", tick_labels=ticks)
+    elif with_sites and not coverage:
         ticks = {}
         for row in eligible:
             site = row.get("initial_site", {})
@@ -457,8 +536,8 @@ def _export(references: JsonDict, rows: list[JsonDict], eligible: list[JsonDict]
         doc.style.legend_font.size_pt = 12
         doc.style.axis_font.size_pt = 16
         doc.style.tick_font.size_pt = 12
-    elif with_sites or short:
-        doc.style.tick_font.size_pt = 10 if span > 12 else 12
+    elif with_sites or short or final_sites:
+        doc.style.tick_font.size_pt = 10 if span > 12 or final_sites else 12
         doc.style.axis_font.size_pt = 16
     return dict(
         output,

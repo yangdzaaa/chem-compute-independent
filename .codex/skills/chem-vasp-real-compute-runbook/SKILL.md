@@ -820,6 +820,8 @@ The small example uses atom counts 1, 2 and 3 to exercise composition closure. R
 
 数组模式下，默认 `plot_basis="task"` 保留按任务的均值散点。要看覆盖度，传顶层 `plot_basis="coverage"`，把结果 `document` 原样交给 `visualization_scientific_plot` 保存、加载、导出。旧任务图不自动改变；可用原输出目录重新分析，无需重算。横坐标是每胞参考份数 N（不是单层分率）；空心圆 Mean 是平均值，实心菱形 Increment 是后加一份的增量，N=1 两者重合。仅当单一面数且各步唯一连续可核对时连线作视觉引导，否则只画已有点。以 `source.data_note` 查 CSV 列名，`point_id` 对应原始行号 `index`；无增量时查均值点的 `source.point_sources` 中 `increment.reason`。
 
+问“优化后还是原位吗”时，初始标签不是答案。数组模式下，对 a/b 周期表面、确认 POSCAR→CONTCAR 原子顺序未变的各项提供相对路径 `candidate_manifest_path` 和两个结构的预期 SHA256；顶层加 `endpoint_check`，含 `same_order=true` 和 `ranges`（沿用 `structure_adsorption_preflight`，按排序元素对给距离/共价半径和的上下界，须按体系设定）。对照 `initial_site` 与 `final_site` 的初末接触（从 0 编号）、`endpoint_identity.events` 与 `retain_original_label`。末态单锚点接触一个或两个基底原子分别记为 `top_like`、`bridge_like`，不是精确位置或化学键证明。断键、失去接触或映射可疑的行保留能量，不能当作原吸附态的位点排名。需重排对照时用结构入口另给映射，疑似脱附或解离结合中间帧复查。此检查只针对同目录结构，不独立证明能量对应帧。
+
 ## Native vibration readback
 
 `chem_compute_project_analyze` 读有限差分振动归档时，`analysis_result.scalar_scope=finite_difference_series` 表示不把末次位移的能量和力当作未位移结构的端点值。查看 `diagnostic_summary.force_scope_source`：`OUTCAR` 表示已读到执行的 IBRION；`snapshot.INCAR` 是回显不足时按同一快照或核对过摘要的已备输入限定用途，不证明任务已执行。仅有 OSZICAR 时保留原始读数；需要结构能量时用未位移构型的独立静态结果。

@@ -355,6 +355,32 @@ def test_builder_to_initial_site_ticks_and_reopened_energy_plot(tmp_path, monkey
     boxes = [label.get_window_extent() for label in figure.axes[0].get_xticklabels()]
     assert all(not a.overlaps(b) for a, b in pairwise(boxes))
     assert all(box.y0 >= 0 and box.x0 >= 0 and box.x1 < figure.bbox.x1 for box in boxes)
+    # Two different initial declarations reach the very same bridge geometry.
+    # Match both hashes and the builder map; do not transfer the label by row order.
+    moved = project / "one" / "CONTCAR"
+    moved.write_bytes((project / "two" / "CONTCAR").read_bytes())
+    items[0]["expected_contcar_sha256"] = sha256(moved.read_bytes()).hexdigest()
+    args["endpoint_check"] = dict(same_order=True, ranges={"C-Pt": [.6, 1.2], "Pt-Pt": [.5, 1.35]})
+    result = _call(args)
+    first, second, missing = result["rows"]
+    assert first["initial_site"]["type"] == "top" and second["initial_site"]["type"] == "bridge"
+    for row in (first, second):
+        end = row["final_site"]
+        assert end["assessment"] == "bridge_like", end
+        assert end["denticity"] == 1 and len(end["contacts"]) == 2
+        assert end["endpoint_identity"]["source_poscar_sha256"] == row["contcar_sha256"]
+        assert end["endpoint_identity"]["reference_sha256"] == row["poscar_sha256"]
+    assert first["final_site"]["endpoint_identity"]["retain_original_label"] is False
+    assert second["final_site"]["endpoint_identity"]["retain_original_label"] is True
+    assert missing["final_site"]["assessment"] == "unverified"
+    table = list(csv.DictReader(io.StringIO(result["csv"])))
+    assert table[0]["final_contact_assessment"] == "bridge_like"
+    assert json.loads(table[0]["final_site"]) == first["final_site"]
+    plot = ScientificPlot.model_validate(result["document"])
+    assert plot.datasets[0].source.point_sources["1"]["final_site"] == first["final_site"]
+    assert "top > bridge_like" in plot.x_axis.tick_labels[1]
+    items[0]["expected_contcar_sha256"] = "0" * 64
+    assert _call(args)["rows"][0]["final_site"]["reason"] == "final_hash_unverified"
     items[1]["candidate_manifest_path"] = str(project / "one" / "poses" / "adsorption_candidates.json")
     stale = _call(args)["rows"][1]
     assert stale["initial_site"]["status"] == "unverified" and "type" not in stale["initial_site"]
