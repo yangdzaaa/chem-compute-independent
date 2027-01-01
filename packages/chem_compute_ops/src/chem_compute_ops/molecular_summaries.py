@@ -371,6 +371,65 @@ def _geometry_review(
     }
 
 
+def _conformer_identity(service, rows):
+    """Screen two final Opt frames; never promote graph isomorphism to an energy comparison."""
+    from ase.data import chemical_symbols
+    from chem_compute_core.molecular_irc import _rmsd, molecular_bonds, verify_thermal_source
+
+    review = dict(status="unresolved", ranking_performed=False, frames=[], bond_scales=[1.15, 1.25])
+    try:
+        import networkx as nx
+
+        graphs, frames = [], []
+        for row in rows:
+            pin = row.get("thermal_source")
+            if not pin or row["status"] != "available":
+                raise ValueError("two_accepted_optimization_sources_required")
+            raw, digest = service._source(pin["path"])
+            _, reader = service.readers[row["engine"]]
+            record = reader(pin["path"], raw, segment_index=pin["segment_index"], irc_role="optimization")
+            verify_thermal_source(pin, {**record, "sha256": digest}, "optimization")
+            z, xyz = record["frames"][-1]
+            if not 2 <= len(z) <= 256:
+                raise ValueError("small_molecular_geometry_required")
+            bonds, loose = (molecular_bonds(z, xyz, scale) for scale in review["bond_scales"])
+            if bonds != loose:
+                raise ValueError("distance_sensitive_connectivity")
+            graph = nx.Graph()
+            graph.add_nodes_from((i, dict(element=chemical_symbols[num])) for i, num in enumerate(z))
+            graph.add_edges_from(bonds)
+            sites = []
+            for i, num in enumerate(z):
+                if num != 1:
+                    continue
+                if graph.degree[i] != 1:
+                    raise ValueError("hydrogen_attachment_ambiguous")
+                j = next(iter(graph[i]))
+                sites.append(dict(hydrogen=i, attached_to=j, element=chemical_symbols[z[j]]))
+            review["frames"].append(dict(state=record["state"], hydrogen_sites=sites))
+            graphs.append(graph)
+            frames.append((z, xyz))
+        a, b = review["frames"]
+        if a["state"] != b["state"]:
+            raise ValueError("charge_or_multiplicity_changed")
+        if sorted(frames[0][0]) != sorted(frames[1][0]):
+            raise ValueError("composition_changed")
+        mapping = nx.vf2pp_isomorphism(*graphs, node_label="element")
+        if mapping is not None:
+            order = [mapping[i] for i in range(len(mapping))]
+            rmsd = _rmsd(*frames[0], [frames[1][1][i] for i in order])
+            return dict(review, status="same_connectivity_candidate",
+                        possible_left_to_right_map=order, possible_map_rmsd_angstrom=rmsd,
+                        next_action="check_stereochemistry_isotopes_model_and_symmetry_duplicates_before_ranking")
+        heavy = [g.subgraph([i for i in g if g.nodes[i]["element"] != "H"]) for g in graphs]
+        same_heavy = nx.vf2pp_is_isomorphic(*heavy, node_label="element")
+        return dict(review, status="different_connectivity",
+                    reason="hydrogen_attachment_changed" if same_heavy else "heavy_atom_graph_changed",
+                    next_action="review_as_separate_species_not_one_conformer_pool")
+    except (ImportError, OSError, KeyError, ValueError, TypeError, IndexError, OverflowError) as exc:
+        return dict(review, reason=str(exc))
+
+
 def _optimization_comparisons(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Compare only complete batches, with one declared molecule/model per engine."""
     from chem_compute_core.molecular_analysis import finite
@@ -1267,6 +1326,12 @@ def summaries(service, request, *, workload_route: str | None = None):
             raise ValueError("frequency_summary_requires_new_output_path")
         sources = [*pinned, *sources]
     workers = p.get("workers", 1)
+    identity_review = p.get("conformer_identity_review", False)
+    if type(identity_review) is not bool or (identity_review and (
+        len(sources) != 2 or any(k in p for k in ("page", "previous_revisions", "optimization_review", "followup_review"))
+        or any(not isinstance(s, dict) or "read_budget_bytes" in s for s in sources)
+    )):
+        raise ValueError("conformer_identity_requires_two_unbudgeted_outputs")
     handoff = p.get("include_thermal_sources", False)
     if type(handoff) is not bool:
         raise ValueError("include_thermal_sources_requires_boolean")
@@ -1334,7 +1399,7 @@ def summaries(service, request, *, workload_route: str | None = None):
             row.update(result)
             # A manifest of stream parts has no single file for thermal reuse.
             # Bind the observed segment, not the default (moving) last job.
-            if (handoff or reviewing) and result["status"] == "available" and "sha256" in result:
+            if (handoff or reviewing or identity_review) and result["status"] == "available" and "sha256" in result:
                 ref = dict(
                     path=spec["path"], segment_index=result["segment"],
                     expected_sha256=result["sha256"],
@@ -1458,6 +1523,9 @@ def summaries(service, request, *, workload_route: str | None = None):
         "analysis_id": analysis_id,
         "scientifically_qualified": False,
     }
+    if identity_review:
+        result["conformer_identity_review"] = _conformer_identity(service, rows)
+        result["analysis_id"] = identity([analysis_id, result["conformer_identity_review"]])
     if imaginary:
         result["imaginary_review_counts"] = mode_counts
     if reviewing:

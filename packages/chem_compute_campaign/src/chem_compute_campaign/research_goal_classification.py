@@ -647,6 +647,15 @@ def _classify_goal(user_goal_text: str) -> _GoalClassification:
     )
 
 
+def _optimized_conformer_review(goal: str) -> bool:
+    return bool(
+        re.search(r"构象|\bconformers?\b", goal)
+        and re.search(r"优化(?:后的?)?(?:结果|结构|日志|输出)|\boptimi[sz](?:ed|ation) (?:structures|outputs|results|logs)\b", goal)
+        and re.search(r"比较|对比|是否|能否|\b(?:compare|comparable|same)\b", goal)
+        and not re.search(r"异构体|互变体|\b(?:isomers?|tautomers?|vasp|outcar|gromacs|lammps)\b", goal)
+    )
+
+
 def _vibration_stability_review(goal: str) -> bool:
     """Existing vibration reports, without assuming species, phase or energy basis."""
     return bool(
@@ -668,7 +677,7 @@ def _quantum_output_request(goal: str) -> tuple[list[str] | None, list[str]]:
         )
         if any(_goal_has_term(goal, term) for term in terms)
     ]
-    if _vibration_stability_review(goal):
+    if _vibration_stability_review(goal) or _optimized_conformer_review(goal):
         return engines, []
     if _gas_conformer_stability(goal) and re.search(
         r"日志|输出|已有.{0,10}结果|\b(?:logs?|outputs?|existing results?)\b", goal

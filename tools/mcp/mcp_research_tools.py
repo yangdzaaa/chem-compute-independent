@@ -155,10 +155,14 @@ def _gas_workload_handoff(scope: JsonDict, engine: str | None) -> JsonDict | Non
 
 def _local_molecular_preview(request: AutonomousResearchRequest, plan: AutonomousResearchPlan) -> JsonDict | None:
     """Resolve existing local Gaussian or ORCA logs, never an executable project step."""
-    from chem_compute_campaign.research_goal_classification import _vibration_stability_review
+    from chem_compute_campaign.research_goal_classification import (
+        _optimized_conformer_review,
+        _vibration_stability_review,
+    )
 
     question = request.research_question.casefold()
-    stability = _vibration_stability_review(question)
+    identity = _optimized_conformer_review(question)
+    stability = identity or _vibration_stability_review(question)
     scan = "scan_minimum" in plan.research_task_kinds
     reuse = "conformer_reuse" in plan.research_task_kinds
     kind = ("conformer_reuse" if reuse else "quantum_output_analysis" if stability else
@@ -278,8 +282,12 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
             "server": "visualization", "tool": "visualization_molecular_analysis",
             "independent_sources": routes, "comparison_performed": False,
             "summary_request": {"operation": "output_summaries",
-                                "parameters": {"sources": list(routes.values()), "detail": "compact"}},
+                                "parameters": {"sources": list(routes.values()), "detail": "compact",
+                                               **({"conformer_identity_review": True} if identity else {})}},
             "next_action": (
+                "用 summary_request 查看 conformer_identity_review 的终态连接和氢归属。不同连接按独立物种"
+                "复核,不合并布居;同连接仍需核对立体化学、同位素、重复结构、模型和驻点,不直接排序。"
+                if identity else
                 "先调用 summary_request 分列读取两份结果。energy_hartree 是指定层级的电子能,不是自由能。"
                 "先核对物种、电荷、自旋、几何和方法/基组、介质及引擎约定;跨引擎不自动相减。"
                 "仅比较电子能时不要加入热校正。若比较 Gibbs 自由能,先明确共同温度和参考压力,"

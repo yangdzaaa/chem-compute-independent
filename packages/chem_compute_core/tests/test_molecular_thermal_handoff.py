@@ -10203,3 +10203,49 @@ def test_orca_hess_reweight_mapped_stretch_against_ase(analysis):
           for name in ("missing", "linear", "imaginary", "constrained")),
     ):
         assert row["stretch_review"]["status"] == "unassigned", row
+
+
+def test_research_optimization_pair_checks_hydrogen_sites_before_comparison(analysis):
+    """Synthetic formimidic acid OH rotations vs H transfer to formamide."""
+    root, call = analysis
+
+    def log(last, *, reorder=False):
+        xyz = [(6, 0, 0), (8, 1.25, 0), (7, -.68, 1.17), (1, -.54, -.93), (1, -1.69, 1.17), (1, *last)]
+        if reorder:
+            xyz = [(z, -y + 2, x + 3) for z, x, y in reversed(xyz)]
+        lines = "".join(f" {i} {z} 0 {x} {y} 0.0\n" for i, (z, x, y) in enumerate(xyz, 1))
+        return (
+            "#p HF/def2-SVP Opt\nCharge = 0 Multiplicity = 1\n"
+            " Standard orientation:\n -----\n Center Atomic Atomic Coordinates (Angstroms)\n"
+            " Number Number Type X Y Z\n -----\n" + lines + " -----\n SCF Done: E(RHF) = -168.1\n"
+            "Optimization completed.\nStationary point found.\n Normal termination of Gaussian 16\n"
+        )
+
+    a, b = root / "imidic.log", root / "other.log"
+    a.write_text(log((1.68, .85)))
+    b.write_text(log((-.17, 2.04)))
+    request = dict(tool="chem_compute_research_orchestrate", research_question="这两个优化结果可不可以当作构象比较",
+                   available_resources={"local_outputs": {"a": a.name, "b": b.name}})
+    preview = call(**request)
+    assert preview["planning_status"] == "ready", preview
+    route = preview["analysis_handoff"]
+    assert not route["comparison_performed"] and route["tool"] == TOOL
+
+    def inspect_pair():
+        result = call(**route["summary_request"])
+        assert [r["energy_hartree"] for r in result["rows"]] == [-168.1, -168.1]
+        assert "optimization_comparisons" not in result
+        return result["conformer_identity_review"]
+
+    change = inspect_pair()
+    assert change["reason"] == "hydrogen_attachment_changed", change
+    assert [f["hydrogen_sites"][-1]["element"] for f in change["frames"]] == ["O", "N"]
+    b.write_text(log((1.68, .85), reorder=True))
+    duplicate = inspect_pair()
+    assert duplicate["status"] == "same_connectivity_candidate"
+    assert duplicate["possible_map_rmsd_angstrom"] < 1e-6
+    b.write_text(log((1.68, -.85), reorder=True))
+    turn = inspect_pair()
+    assert turn["status"] == "same_connectivity_candidate" and turn["possible_map_rmsd_angstrom"] > .1
+    b.write_text(b.read_text().replace("Optimization completed.", ""))
+    assert inspect_pair()["status"] == "unresolved"
