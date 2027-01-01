@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import math
+import re
 from collections import Counter, defaultdict
 from collections.abc import Mapping
 from decimal import Decimal
@@ -172,6 +173,33 @@ def _units_match(
     )
 
 
+def _qe_smearing_contract(label):
+    """A standalone label can bypass MD bind. Check its declarations, not just its method name."""
+    review = label.get("qe_smearing")
+    smeared = label.get("force_source") == "qe_pwscf" and label["energy_kind"] == "electronic_free_energy_ev"
+    if review is None and not smeared:
+        return None
+    if not smeared or not isinstance(review, dict):
+        raise MlpError("aimd_qe_smearing_unverified", label["frame_id"])
+    width = review.get("input_degauss_ry")
+    printed = review.get("stdout")
+    if (
+        not finite_json_number(width) or width <= 0
+        or review.get("input_kind") not in ("gaussian", "gauss")
+        or review.get("check") != "compatible_at_printed_precision"
+        or not isinstance(printed, dict) or printed.get("multiple")
+        or printed.get("kind") != "gaussian"
+        or not isinstance(printed.get("width_ry"), str)
+        or not re.fullmatch(r"\d{1,12}\.\d{1,15}", printed["width_ry"])
+    ):
+        raise MlpError("aimd_qe_smearing_unverified", label["frame_id"])
+    # Rounded PWscf output only corroborates the input. Never use it to group labels.
+    value = Decimal(printed["width_ry"])
+    if abs(Decimal(str(width)) - value) > Decimal("0.5").scaleb(value.as_tuple().exponent):
+        raise MlpError("aimd_qe_smearing_mismatch", label["frame_id"])
+    return {"kind": "gaussian", "degauss_ry": width}
+
+
 def import_aimd_labels(
     report, bindings, *, energy_reference, expected_manifest=None, previous=None
 ):
@@ -287,6 +315,7 @@ def import_aimd_labels(
             ):
                 raise MlpError("aimd_stress_source_frame_mismatch", frame_id)
             stress_options = binding.stress.model_dump(exclude={"artifact_sha256", "label_frame_index"})
+        smearing = _qe_smearing_contract(label)
         resolved = MlpLabeledFrame(
             frame_id=frame_id,
             parent_id=binding.parent_id,
@@ -306,6 +335,7 @@ def import_aimd_labels(
                 "energy_reference": energy_reference,
                 "energy_kind": energy_kind,
                 "upstream_energy_kind": label["energy_kind"],
+                **({"qe_smearing_contract": smearing} if smearing else {}),
                 "upstream_source_to_label_atom_index": label["source_to_label_atom_index"],
                 "upstream_force_source": label.get("force_source"),
                 "electronic_converged": True,
@@ -368,12 +398,27 @@ def import_aimd_labels(
         accepted_ids = {row["frame_id"] for row in frames}
         unresolved_rejections = {row["frame_id"] for row in rejected}
         missing = planned.keys() - accepted_ids - unresolved_rejections
+    # Partial returns, old MD reports, and standalone labels all meet here.
+    smearing = frames[0]["source"].get("qe_smearing_contract") if frames else None
+    for container in (report, report.get("mlp_lineage"), previous):
+        if (
+            frames and isinstance(container, dict) and "qe_smearing_contract" in container
+            and container["qe_smearing_contract"] != smearing
+        ):
+            raise MlpError("aimd_qe_smearing_mismatch", "manifest")
     # The same trajectory must keep its group even across partial returns.
     groups = {}
     partitions: dict[tuple[str, str], str] = {}
     source_frames = set()
     for row in frames:
         source = row["source"]
+        if source.get("qe_smearing_contract") != smearing:
+            raise MlpError("aimd_qe_smearing_mismatch", row["frame_id"])
+        if (
+            source.get("upstream_force_source") == "qe_pwscf"
+            and source["energy_kind"] == "free_energy" and not smearing
+        ):
+            raise MlpError("aimd_qe_smearing_unverified", row["frame_id"])
         origin = source["origin_trajectory_ref"]
         group = (
             row["parent_id"], row["trajectory_id"], row["split"], source["electronic_state"],
@@ -409,6 +454,7 @@ def import_aimd_labels(
         "rejected": rejected,
         "missing_frame_ids": sorted(missing),
         "feedback_manifest_sha256": plan_sha,
+        **({"qe_smearing_contract": smearing} if smearing else {}),
     }
 
 
