@@ -307,8 +307,9 @@ def tools() -> list[ToolSpec]:
         ToolSpec(
             name="ml_train_evaluate_predictions",
             description=(
-                "已有模型 predict_grouped_v1: artifact={receipt_path,expected_file_sha256}。稀疏多目标加 layer。"
-                "分组留出 grouped_parity_v1。预测需 expected_sha256、features、candidates。归档公式配具名带单位 CSV 可省 features。 "
+                "金属晶面吸附能补算: sparse_multiobjective_v1 按预算补齐缺项。不按活性排名。 "
+                "已有模型 predict_grouped_v1: artifact={receipt_path,expected_file_sha256}。分组留出 grouped_parity_v1。 "
+                "稀疏多目标加 layer。预测需 expected_sha256、features、candidates。归档公式配具名带单位 CSV 可省 features。 "
                 "预测两行或整表均可重开模型不重训。对已保存的随机森林仅在指定 local_sample_ids 时计算局部解释。"
                 "已保存模型的候选预测与结构复核按样本核对 predictions 和 domain。最差样本请查留组误差。 "
                 "For transferred predictions and frozen CSV, recompute explicit holdout MAE/RMSE. "
@@ -518,6 +519,8 @@ def tools() -> list[ToolSpec]:
                 " Supply budget={cost_unit,total,spent,reserved}"
                 " for refreshed charges; retry_failed releases explicit failures only across all targets."
                 " multiobjective_matrix_v1 binds several measured targets to the same matrix and held-out identities. "
+                " 催化剂新元素外推须按金属留出。用 needs_labels 区分 C/H/O/N 描述符和中间体缺项。"
+                "completion.selected 只列训练组可负担的整套补算。勿挪用留出集或把缺值填零。"
                 " sparse_multiobjective_v1 fits observed target/fidelity layers on shared subject groups. "
                 "For structure-aware groups supply feature_matrix with dataset or its pinned electronic result. "
                 "Do not supply placeholder group, method or observation IDs. "

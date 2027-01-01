@@ -524,6 +524,9 @@ def test_sparse_static_preview_skips_claimed_work_and_matches_pinned_slab(panel,
     first, second = response["receipt"]["items"]
     assert [first["status"], second["status"]] == ["preview", "missing_substrate"]
     assert first["anchor_species"] == "O" and first["fixed_indices_zero_based"] == [0, 1, 2, 3]
+    coverage = first["ase_emt_coverage"]
+    assert not coverage["screening_executed"] and not coverage["missing_parameters"]
+    assert coverage["nonstandard_elements"] == ["H", "O"]
     args = first["preview_call"]["arguments"]
     assert not args["write"] and args["task_family"] == "static" and not Path(args["workdir"]).exists()
     # The same missing target can have several *alternative* seeds. Keep the

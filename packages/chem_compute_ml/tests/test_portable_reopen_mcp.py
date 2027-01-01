@@ -593,3 +593,21 @@ def test_find_saved_candidate_review_and_return_only_requested_ids(tmp_path: Pat
         assert small["review"] == table_data["review"] and small["export"] == dict(table_data["export"], rows=2)
         records = list(csv.DictReader(io.StringIO(table_data["export"]["content"])))
         assert [(r["sample_id"], r["csv_record_number"]) for r in records] == [("id:0499", "501"), ("id:0003", "5")]
+
+
+def test_discover_sparse_adsorption_completion_without_server(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "chem_compute_core/tests"))
+    from _mcp_router_helpers import load_chem_mcp_server
+
+    router = load_chem_mcp_server()
+
+    def find(query):
+        result = router.chem_compute_list_tools(dict(query=query, detail="index", execution_mode="assist"))
+        assert result["status"] == "ok"
+        return {row["name"]: row["description"] for row in result["tools"]}
+
+    tool = "ml_train_evaluate_predictions"
+    for query in ("陌生金属先测哪些吸附能?", "中间体缺数据,晶面怎么补算?"):
+        summary = find(query)[tool]
+        assert "sparse_multiobjective_v1" in summary and "预算" in summary
+    assert tool not in find("金属材料的声子频率怎么求?")

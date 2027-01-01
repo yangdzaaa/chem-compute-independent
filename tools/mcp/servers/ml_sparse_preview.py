@@ -22,6 +22,8 @@ class SparsePreview(BaseModel):
 
 
 def sparse_preview(project: Path, raw: JsonDict, previous: JsonDict | None) -> JsonDict:
+    from ase import __version__ as ase_version
+    from ase.calculators.emt import parameters
     from chem_compute_vasp.modeling.adapters import snapshot_to_ase
     from chem_compute_vasp.modeling.adsorption import (
         AdsorbateCollisionError,
@@ -106,6 +108,14 @@ def sparse_preview(project: Path, raw: JsonDict, previous: JsonDict | None) -> J
                 item.update(status="review_site_or_coverage")
                 continue
             candidate = candidates[0]
+            elements = set(candidate.structure.species)
+            # Element coverage in this environment only. The VASP geometry
+            # preview remains usable even for species outside ASE EMT.
+            item["ase_emt_coverage"] = dict(
+                ase_version=ase_version, missing_parameters=sorted(elements - parameters.keys()),
+                nonstandard_elements=sorted(elements.intersection({"H", "C", "N", "O"})),
+                screening_executed=False,
+            )
             fixed = sorted(i for group in candidate.structure.constraints for i in group)
             content, sha, mapping, frozen = _ordered_poscar(snapshot_to_ase(candidate.structure), fixed)
             args = _preview(mesh, content, sha)["preview_parameters"]
@@ -123,5 +133,8 @@ def sparse_preview(project: Path, raw: JsonDict, previous: JsonDict | None) -> J
         scope="Static geometry previews only. Existing states, facets and layer contexts are declarations, "
               "not queue checks, validated labels or method settings. No charge, substitution or dispatch. "
               "Poses sharing a completion_key are alternatives, not extra slots or a stability ranking. "
-              "Use vasp_modeling_adsorption_sites to review ambiguous sites; compare like coverage separately.",
+              "Use vasp_modeling_adsorption_sites to review ambiguous sites; compare like coverage separately. "
+              "Before vasp_modeling_structure_screen_preview check the chosen backend's element coverage. "
+              "Missing ASE EMT parameters preclude EMT; nonstandard CHON parameters are for demonstrations only. "
+              "Neither parameter coverage nor planned status is a score.",
     )
