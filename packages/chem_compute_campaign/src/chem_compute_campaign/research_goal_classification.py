@@ -277,7 +277,8 @@ def _barrier_gap_goal(goal: str) -> bool:
     return bool(re.search(r"路径|分支|分叉", goal)
                 and re.search(r"哪.{0,5}快|快慢|速率|势垒|过渡态", goal)
                 and re.search(r"还缺|缺哪|还需|补算|补哪些|还要补", goal)
-                and not re.search(r"(?:不用|不采用|不使用|without)\s*che|恒电位|非电化学", goal, re.I))
+                and not re.search(r"(?:不用|不采用|不使用|without)\s*che|恒电位|非电化学|"
+                                  r"气相(?:异构化|反应|分解|构象)|gas[- ]phase reaction", goal, re.I))
 
 
 def _che_step_goal(goal: str) -> bool:

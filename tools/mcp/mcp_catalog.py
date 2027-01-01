@@ -1967,6 +1967,7 @@ def research_tools(_handlers) -> list[ToolSpec]:
         ToolSpec(
             name="chem_compute_research_orchestrate",
             description=(
+                "CHE 电位响应: 核对反应分支的势垒缺项, 不判速率。 "
                 "Single internal orchestration entry for Codex. "
                 "分子红外吸收峰:SMILES 起步先核查极小值、振动模式和偶极导数;已有频率输出或日志用 log_path 复核红外峰位和强度。"
                 "室温或常温下的构象布居、占比与相对丰度:先核查频率、自由能、简并度和补算缺项。"
@@ -1990,7 +1991,10 @@ def research_tools(_handlers) -> list[ToolSpec]:
                 "Input-only checks preview preparation. "
                 "For a confirmed VASP relaxation followed by static and frequency stages, "
                 "supply workflow_id, max_seconds and the three ordered stages in available_resources. "
+                "不同电位下比较自由能图、上坡步骤与质子电子计量。"
+                "VASP 的能量用于核对热力学, 比较快慢还需检查过渡态与速率模型。 "
                 "For a CHE profile supply available_resources.free_energy using project_free_energy inputs including che_profile. "
+                "Declare che_profile.pathways for reaction steps. Read che_profile.barrier_review for evidence gaps, not rates. "
                 "For supported monomers and clusters supply free_energy.site_comparison. "
                 "For coverage and selectivity supply kinetic_task with a reviewed open condition sweep. "
                 "For local ML relaxation before VASP supply screening with project_structure_screen inputs. "

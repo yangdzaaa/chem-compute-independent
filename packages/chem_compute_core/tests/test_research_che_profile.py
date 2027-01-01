@@ -283,6 +283,18 @@ def test_potential_step_clarifies_before_using_archived_che_profile(tmp_path):
         gap = "两条 VASP 路径哪个快? 还缺哪些计算?"
         assert "pathways" in call(10, levels, gap)["clarification_requests"][0]["question"]
         evidence = call(11, data, gap)["completed_steps"][0]["result"]["che_profile"]["barrier_review"]
+        for i, query in enumerate((
+            "两条竞争路径在不同电位下哪条反应更快?还缺什么证据?",
+            "改变电位后,两个反应分支的速率比较还需哪些势垒证据?",
+        ), 12):
+            answer = call_mcp_tool(proc, "chem_compute_list_tools", dict(query=query, detail="index"), i)
+            assert answer["tools"][0]["name"] == "chem_compute_research_orchestrate"
+        assert "pathways" in call(14, {}, query)["clarification_requests"][0]["question"]
+        result = call(15, data, query)["completed_steps"][0]["result"]["che_profile"]
+        assert not result["kinetics_evaluated"] and result["barrier_review"] == evidence
+        unrelated = call(16, data, "气相异构化的两条路径哪个更快, 缺哪些计算?")
+        assert unrelated["plan"]["research_task_kind"] != "che_free_energy"
+        assert not unrelated.get("completed_steps")
         assert evidence["new_calculations_required"] is None
         assert not evidence["activation_barriers_supplied"]
         assert [s["next_check"] for s in evidence["steps"]] == ["carrier_transfer_model"] * 3
