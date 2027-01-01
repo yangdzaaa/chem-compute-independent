@@ -29,6 +29,12 @@ def placement_frame(
     )
 
     sites = placement["site_indices"]
+    if "vacancy" in placement:
+        # A virtual site has no substrate atom. Use only its parent coordinate
+        # and the same full-c unfolding as a directed atop placement.
+        if sites or "local_frame" in placement:
+            raise ValueError("candidate_vacancy_site_conflict")
+        positions, sites = [placement["vacancy"]["removed_position_angstrom"]], [0]
     if "local_frame" not in placement:
         # POSCAR rounding can put a bottom-layer coordinate just below the
         # stored cut. Keep it on the same side within the replay tolerance.

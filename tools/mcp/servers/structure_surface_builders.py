@@ -42,6 +42,29 @@ from servers.structure_surface_identity import (
 from servers.structure_values import safe_name
 
 
+def _vacancy_placement(placement: JsonDict, slab_path: Path, slab_ref: str) -> JsonDict:
+    """Replay the removal before using its parent position, never a renumbered slab row."""
+    from servers.vasp_defect_source import bind
+
+    directed = dict(placement)
+    source = directed.pop("vacancy_source")
+    receipt = source["builder_receipt"]
+    if ({"site_indices", "local_frame"} & directed.keys()
+            or receipt["operation"] != "build_defect_candidate"
+            or receipt["tool_backend"] != "chem-structure.local-builder"
+            or receipt["output_hash"] != slab_ref
+            or not isinstance(receipt["operation_parameters"], dict)
+            or receipt["operation_parameters"].get("defect_type") != "vacancy"):
+        raise ValueError("placement_requires_matching_vacancy_receipt")
+    bound = bind(Path.cwd(), source, slab_path.read_bytes())
+    return dict(directed, site_indices=[], vacancy={
+        "parent_sha256": bound["parent_sha256"], "builder_receipt_id": bound["builder_receipt_id"],
+        "parent_site_index": bound["defect"]["site_index"], "removed_species": bound["defect"]["target_species"],
+        "removed_position_angstrom": bound["removed_position_angstrom"],
+        "bare_to_parent_indices": bound["source_indices"],
+    })
+
+
 def _directed_pose(
     slab: JsonDict, adsorbates: list, placement: JsonDict, surface: JsonDict, height: float
 ) -> tuple[str, list[list[float]], JsonDict]:
@@ -52,7 +75,7 @@ def _directed_pose(
     indices = placement.get("site_indices")
     if (
         not isinstance(indices, list)
-        or not 1 <= len(indices) <= 4
+        or not ((indices == [] and "vacancy" in placement) or 1 <= len(indices) <= 4)
         or any(type(i) is not int or not 0 <= i < len(slab["cartesian"]) for i in indices)
         or len(set(indices)) != len(indices)
     ):
@@ -83,13 +106,14 @@ def _directed_pose(
         )
     target = np.asarray(anchor) + height * np.asarray(normal)
     molecule.translate(target - molecule.positions[binding])
-    site = {1: "top", 2: "bridge", 3: "hollow", 4: "hollow"}[len(indices)]
+    site = {0: "vacancy", 1: "top", 2: "bridge", 3: "hollow", 4: "hollow"}[len(indices)]
     return (
         site,
         molecule.positions.tolist(),
         {
             "version": "chem.structure.directed_placement.v1",
             "source_site_indices": indices,
+            **({"vacancy": placement["vacancy"]} if "vacancy" in placement else {}),
             "index_base": 0,
             **({"local_frame": frame} if "local_frame" in placement else {}),
             "site_centroid_angstrom": anchor,
@@ -364,6 +388,11 @@ def _build_adsorption_sites(arguments: JsonDict, stack: ExitStack) -> JsonDict:
     placement = arguments.get("placement")
     if placement is not None and ("site_types" in arguments or not isinstance(placement, dict)):
         raise ValueError("placement requires one explicit site instead of site_types")
+    if placement is not None:
+        if "vacancy" in placement:
+            raise ValueError("use_vacancy_source_with_original_receipt")
+        if "vacancy_source" in placement:
+            placement = _vacancy_placement(placement, slab_path, slab_source_ref)
     slab_source_indices = list(range(len(slab["atom_symbols"])))
     surface = None
     fixed_source_indices: set[int] = set()
@@ -557,7 +586,7 @@ def _build_adsorption_sites(arguments: JsonDict, stack: ExitStack) -> JsonDict:
             candidate_rank=index,
             candidate_path=paths[index],
         )
-        pose_details = {
+        pose_details = {} if pose is not None else {
             "automatic_placement": {
                 "version": "chem.structure.automatic_placement.v4"
                 if normalized_origin

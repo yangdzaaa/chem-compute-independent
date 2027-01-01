@@ -65,6 +65,7 @@ def bind(root: Path, source: JsonDict, content: bytes) -> JsonDict:
         raise ValueError("defect_invalid_parent_site")
     target = parent["atom_symbols"][site]
     if kind == "vacancy":
+        removed_position = parent["cartesian"][site]
         remove_atom(parent, site)
         rows.pop(site)
     else:
@@ -78,6 +79,7 @@ def bind(root: Path, source: JsonDict, content: bytes) -> JsonDict:
     return {
         "operation": receipt["operation"], "builder_receipt_id": receipt["builder_receipt_id"],
         "source_structure_ref": str(path), "parent_sha256": parent["source_poscar_sha256"],
+        **({"removed_position_angstrom": removed_position} if kind == "vacancy" else {}),
         "source_indices": mapping, "atom_order": "builder_output_to_parent_zero_based",
         "species_order": actual["symbols"], "source_run_verified": False,
         "defect": {"kind": kind, "site_index": site, "target_species": target,

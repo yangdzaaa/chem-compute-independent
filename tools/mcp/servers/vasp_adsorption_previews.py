@@ -38,7 +38,7 @@ def _screen(
     receipt = candidate["builder_receipt"]
     name = Path(candidate["path"]).name
     if (
-        site not in ("top", "bridge", "hollow")
+        site not in ("top", "bridge", "hollow", "vacancy")
         or site != receipt["operation_parameters"]["site_type"]
         or receipt["output_path"] != candidate["path"]
         or not name.startswith("POSCAR.ads_")

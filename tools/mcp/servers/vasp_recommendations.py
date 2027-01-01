@@ -211,6 +211,9 @@ def _native_adsorption_candidate(
         "adsorbate_indices_1based": adsorbate, "slab_indices_1based": slab,
         "atom_order": "unchanged_from_builder_poscar", "source_run_verified": False,
     }
+    directed = mapped.get("_directed_site")
+    if directed and "vacancy" in directed:
+        identity["directed_site"] = directed
     return identity, {"adsorbate_indices": adsorbate, "slab_indices": slab}
 
 

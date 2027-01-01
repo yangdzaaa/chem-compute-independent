@@ -122,3 +122,13 @@ with TemporaryDirectory() as work:
 ```
 
 有完整初态和末态时，按[端点比较示例](workflows.md)提供体系适用的 `adsorption` 判据和原子分组，将 `reference.path` 设为清单对应的初态，`reference.target_indices` 给出初态各原子在末态的零基索引。缺少判据会返回 `invalid`。相同晶胞下，`directed_site.motion` 给出锚点整体位移、锚点原子相对中心的最大运动及扣除锚点漂移后的结合原子切向滑移与高度变化，长度均为 Å。它们只反映端点之间的最短镜像位移，不追踪中间路径。晶胞变化或镜像方向有歧义时查看 `reason`，不把缺失值写成零。
+
+## 从已删除的空位放置分子
+
+对每个母体位点分别执行 `structure_build_defect`（`defect_type="vacancy"`，母体零基行号）。保持裸态文件不变，把返回的 `output_path` 用作 `slab_path`，原始母体文件用作 `parent_path`，将下例整个 `builder_receipt` 替换为该次回执。不能把已删除的母体行号直接当作 `site_indices`，后者指**当前裸态仍在的原子**。
+
+```json mcp=structure_build_adsorption_sites case=vacancy_source
+{"server":"structure","tool":"structure_build_adsorption_sites","arguments":{"slab_path":"/project/vac.vasp","adsorbate_path":"/project/CO.xyz","output_dir":"/project/vac-CO","placement":{"vacancy_source":{"parent_path":"/project/POSCAR","builder_receipt":{"builder_receipt_id":"replace","operation":"build_defect_candidate","parent_refs":["replace"],"output_hash":"replace","operation_parameters":{"defect_type":"vacancy","site_index":4},"tool_backend":"chem-structure.local-builder"}},"molecule_index":0,"molecule_axis":[0,0,1],"direction":"surface_normal"},"height":1.8}}
+```
+
+结合原子沿朝向 c 的 a×b 法向从移除前的位置抬高（Å），跨边界时使用完整 c 向量展开。此方式不使用 `local_frame`，不会自动判定是否为表面空位。原始母体、裸态或原子顺序有变化时恢复对应回执和文件，不能按元素猜映射。按上文进行清单预检，检查 `directed_site.vacancy` 的母体行、移除坐标、裸态到母体映射以及 `bare_sha256`。空位没有实际支撑原子，无法跟踪该原子的位移。VASP 裸态推荐用同一来源对象作为 `defect_source`；吸附态用候选文件和清单，核对 `modeling_source.directed_site` 后分别编译。比较吸附能时每个吸附态都要配本身的裸态。

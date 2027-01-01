@@ -612,7 +612,7 @@ def geometry_tools(_handlers) -> list[ToolSpec]:
                 "Automatic seeds use a periodic nearest bridge or local Voronoi hollow. For extended XYZ and SD records, "
                 "v4 places the first atom over the site and the lowest atom at the requested normal height. "
                 "Verify potcar_order and species_counts. Native repeated or empty POTCAR blocks require prior resolution. "
-                "Use placement instead of site_types for one directed pose on explicit source atoms."
+                "Use placement instead of site_types for a directed pose on source atoms or a removed vacancy site."
             ),
             input_schema=object_schema(
                 {
@@ -660,6 +660,18 @@ def geometry_tools(_handlers) -> list[ToolSpec]:
                                 "required": ["frame_indices", "outward_hint"],
                                 "additionalProperties": False,
                             },
+                            "vacancy_source": {
+                                "type": "object", "additionalProperties": False,
+                                "description": "Instead of site_indices: original parent POSCAR and vacancy receipt from structure_build_defect. Use its unchanged output as slab_path. Height starts at the removed atom, along the c-positive surface normal.",
+                                "required": ["parent_path", "builder_receipt"],
+                                "properties": {
+                                    "parent_path": {"type": "string", "minLength": 1},
+                                    "builder_receipt": {"type": "object", "required": [
+                                        "builder_receipt_id", "operation", "parent_refs", "output_hash",
+                                        "operation_parameters", "tool_backend",
+                                    ]},
+                                },
+                            },
                             "site_indices": {
                                 "type": "array",
                                 "minItems": 1,
@@ -693,8 +705,11 @@ def geometry_tools(_handlers) -> list[ToolSpec]:
                                 "description": "Target Cartesian vector or selected surface normal.",
                             },
                         },
+                        "oneOf": [
+                            {"required": ["site_indices"], "not": {"required": ["vacancy_source"]}},
+                            {"required": ["vacancy_source"], "not": {"required": ["local_frame"]}},
+                        ],
                         "required": [
-                            "site_indices",
                             "molecule_index",
                             "molecule_axis",
                             "direction",

@@ -83,15 +83,29 @@ def _directed_site(candidate: JsonDict, source: JsonDict, mapping: list[int]) ->
         for role in ("substrate", "adsorbate")
     )
     sites = placement["site_indices"]
+    vacancy = {}
+    if "vacancy" in placement:
+        record = placement["vacancy"]
+        parent_indices = record["bare_to_parent_indices"]
+        removed = record["parent_site_index"]
+        payload = dict(operation=receipt["operation"], parents=receipt["parent_refs"],
+                       output=receipt["output_hash"], parameters=params)
+        if (sites != [] or pose.get("vacancy") != record or len(parent_indices) != len(substrate)
+                or any(type(i) is not int for i in [*parent_indices, removed])
+                or sorted([*parent_indices, removed]) != list(range(len(substrate) + 1))
+                or receipt["builder_receipt_id"] != "structure-builder-receipt:" + stable_json_hash(payload)[:16]):
+            raise ValueError("candidate_vacancy_mapping_mismatch")
+        vacancy["vacancy"] = dict(record, substrate_indices_in_bare_order=[mapping[i] for i in substrate])
+
     index = placement["molecule_index"]
     if (
         params != candidate["lineage"]["operation_parameters"]
         or type(index) is not int
         or not 0 <= index < len(adsorbate)
-        or not 1 <= len(sites) <= 4
+        or not (vacancy or 1 <= len(sites) <= 4)
         or len(set(sites)) != len(sites)
         or any(type(i) is not int or not 0 <= i < len(substrate) for i in sites)
-        or params["site_type"] != {1: "top", 2: "bridge", 3: "hollow", 4: "hollow"}[len(sites)]
+        or params["site_type"] != {0: "vacancy", 1: "top", 2: "bridge", 3: "hollow", 4: "hollow"}[len(sites)]
         or candidate["site_type"] != params["site_type"]
         or pose["height_reference"] != "binding_atom_above_site_centroid"
         or type(pose["index_base"]) is not int
@@ -158,7 +172,7 @@ def _directed_site(candidate: JsonDict, source: JsonDict, mapping: list[int]) ->
         if np.shape(reported) != (3,) or not np.allclose(reported, expected, atol=1e-7, rtol=0):
             raise ValueError("candidate_placement_mismatch:" + field)
     return {
-        **local,
+        **local, **vacancy,
         "bare_sha256": receipt["parent_refs"][0],
         "adsorbate_sha256": receipt["parent_refs"][1],
         "site_type": params["site_type"],
@@ -180,6 +194,8 @@ def _site_motion(
     cell = source["lattice"]
     if not np.allclose(cell, structure["lattice"], atol=1e-7, rtol=0):
         return {"status": "unavailable", "reason": "cell_changed"}
+    if "vacancy" in site:
+        return {"status": "unavailable", "reason": "removed_site_has_no_substrate_atom_to_track"}
     indices = site["substrate_indices"] + [site["binding_index"]]
     reference = np.asarray(source["cartesian"])[np.argsort(mapping)]
     shifts = np.asarray(structure["cartesian"])[indices] - reference[indices]

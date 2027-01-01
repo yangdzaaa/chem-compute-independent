@@ -652,3 +652,63 @@ def test_constrained_frame_skill_rejects_loss_and_recovers_through_stdio(tmp_pat
         failed = call_mcp_tool(process, "chem_compute_call_tool", request, 8)["result"]
         assert failed["constraint_round_trip"] == "blocked"
         assert not Path(args["output_path"]).exists()
+
+
+def test_vacancy_placement_replays_parent_before_vasp_handoff(tmp_path):
+    import hashlib
+
+    from test_modeling_offline_handoffs import _router
+
+    request = skill_example("chem-scientific-modeling", "structure_build_adsorption_sites",
+                            case="vacancy_source", reference="interface-poses.md")
+    tool = request["tool"]
+    parent, bare, co = (tmp_path / name for name in ("POSCAR", "vac.vasp", "CO.xyz"))
+    # Rotate (x,y,z) to (x,-z,y). A full c shift changes the lateral x too.
+    text = ("MgO\n1\n10 0 0\n0 0 10\n2 -20 0\nMg O\n4 3\nSelective dynamics\nCartesian\n"
+            "0 -17 0 F F F\n5 -17 5 F F F\n2 -19 2 T T T\n7 -19 7 T T T\n"
+            "-2.25 -.1 2 T T T\n4.5 -20.2 7 T T T\n2 -20.2 7 T T T\n")
+    parent.write_text(text)
+    co.write_text("2\nCO\nC 0 0 0\nO 0 0 1.15\n")
+    with _router(tmp_path) as run:
+        vac = run("structure_build_defect", dict(structure_path=str(parent), output_path=str(bare),
+                                                 defect_type="vacancy", site_index=4))
+        args = dict(request["arguments"], slab_path=str(bare), adsorbate_path=str(co),
+                    output_dir=str(tmp_path / "pose"))
+        args["placement"]["vacancy_source"] = dict(parent_path=str(parent), builder_receipt=vac["builder_receipt"])
+        parent.write_text(text.replace("-.1 2", "-.3 2"))
+        run(tool, args, reject="defect_parent_identity_changed")
+        parent.write_text(text)
+        original = bare.read_bytes()
+        rows = original.splitlines(keepends=True)
+        rows[-1], rows[-2] = rows[-2], rows[-1]
+        bare.write_bytes(b"".join(rows))
+        run(tool, args, reject="placement_requires_matching_vacancy_receipt")
+        assert not (tmp_path / "pose").exists()
+        bare.write_bytes(original)
+        built = run(tool, args)
+        c, = built["candidates"]
+        src = dict(structure_path=c["path"], candidate_manifest_path=built["manifest_path"])
+        site = run("structure_adsorption_preflight", src)["directed_site"]
+        assert site["substrate_indices"] == [] and site["binding_index"] == 7
+        assert site["bare_sha256"] == "sha256:" + hashlib.sha256(original).hexdigest()
+        assert site["vacancy"]["bare_to_parent_indices"] == [0, 1, 2, 3, 5, 6]
+        assert site["vacancy"]["parent_site_index"] == 4
+        assert site["reference_site_centroid_angstrom"] == pytest.approx([-.25, -20.1, 2])
+        assert read(c["path"], format="vasp").positions[7] == pytest.approx([-.25, -21.9, 2])
+        # A manual request for current index 4 is still the surviving parent atom 5.
+        manual = dict(args["placement"], site_indices=[4])
+        del manual["vacancy_source"]
+        top = run(tool, dict(args, placement=manual, output_dir=str(tmp_path / "manual")))["candidates"][0]
+        assert top["placement"]["site_centroid_angstrom"] == pytest.approx([4.5, -20.2, 7])
+        plan = run("vasp_recommend_task_settings", dict(src, workdir=str(tmp_path), task_family="adsorption",
+                   periodic_boundary_flags=[True, True, False], maximum_reciprocal_spacing_inv_angstrom=.35))
+        assert plan["modeling_source"]["directed_site"] == site
+        output = tmp_path / "compiled"
+        compile_args = dict(plan["application_plan"]["preview_parameters"], project_root=str(tmp_path),
+                            workdir=str(output))
+        preview = run("vasp_input_bundle_compile", compile_args)
+        reasons = {k: f"合成空位核对 {k}" for k in preview["missing_incar_parameter_reasons"]}
+        saved = run("vasp_input_bundle_compile", dict(compile_args, write=True, parameter_reasons=reasons))
+        assert saved["status"] == "partial"
+        assert (output / "POSCAR").read_bytes() == Path(c["path"]).read_bytes()
+        assert read(output / "POSCAR").positions[7] == pytest.approx([-.25, -21.9, 2])
