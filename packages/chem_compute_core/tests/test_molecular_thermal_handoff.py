@@ -72,6 +72,8 @@ def analysis(tmp_path_factory):
         schemas = {TOOL: catalog["tools"][0]["inputSchema"]}
 
         def call(*, tool=TOOL, **kw):
+            if tool == "chem_compute_list_tools":
+                return invoke(tool, **kw)
             if tool in {"chem_compute_project_analyze", "chem_compute_project_tasks", "chem_compute_research_orchestrate"}:
                 from _mcp_test_helpers import mcp_request
 
@@ -9146,6 +9148,25 @@ def test_gaussian_offset_scan_binds_evaluated_interior_geometry_through_mcp(anal
         assert rejected["status"] == "blocked" and "data" not in rejected, rejected
 
 
+def test_discover_molecular_research_without_engine(analysis):
+    _, call = analysis
+
+    def found(question):
+        result = call(tool="chem_compute_list_tools", query=question, detail="index")
+        for row in result["tools"]:
+            if row["name"] == "chem_compute_research_orchestrate":
+                assert "构象" in row["description"] and "红外" in row["description"]
+                return True
+        return False
+
+    assert found("我算了两个构象,哪个在室温更常见,现有数据够了吗")
+    assert found("常温下构象占比怎么算")
+    assert found("两份红外谱图的峰位不同,可能是什么原因?")
+    assert found("红外光谱的位移怎么解释")
+    assert not found("实验室室温怎么设置")
+    assert not found("红外遥控器失灵怎么办")
+
+
 def test_pyscf_gas_rrho_uses_native_final_geometry_and_modes(analysis):
     """PySCF 2.15.1 formic acid excerpts; host paths and iterative SCF chatter removed."""
     from pathlib import Path
@@ -9205,11 +9226,21 @@ def test_pyscf_gas_rrho_uses_native_final_geometry_and_modes(analysis):
     assert call(**preview, parameters=dict(settings, review_only=False))["status"] == "blocked"
     assert call(**preview, parameters=dict(settings, expected_sha256="f"*64))["status"] == "blocked"
 
-    result = review()
+    ambient = call(tool="chem_compute_research_orchestrate", execute=True,
+                   research_question="我算了两个构象,哪个在室温更常见,现有数据够了吗",
+                   available_resources=dict(local_outputs=logs))
+    assert not ambient["side_effects_executed"] and not ambient["plan"]["steps"]
+    inventory = ambient["analysis_handoff"]
+    assert inventory["independent_sources"] == handoff["independent_sources"]
+    assert "recompute_rrho_at_temperature" in inventory["next_action"]
+    template = inventory["gas_template"]
+    assert "temperature_k" not in template["parameters"]
+    template["parameters"].update(params)
+    result = call(**template)
     assert result["status"] == "complete" and not result["scientifically_qualified"], result
     first, second = result["conformers"]
     assert first["weight"] + second["weight"] == pytest.approx(1)
-    assert first["relative_g_kj_mol"] == 0
+    assert first["relative_g_kj_mol"] == 0 and first["weight"] > .9999
     gas = handoff["gas_template"]
     gas["parameters"].update(params, target="1M")
     assert call(**gas)["conformers"][1]["relative_g_kj_mol"] == pytest.approx(second["relative_g_kj_mol"])

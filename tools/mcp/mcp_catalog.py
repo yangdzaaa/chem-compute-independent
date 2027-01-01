@@ -1950,9 +1950,11 @@ def research_tools(_handlers) -> list[ToolSpec]:
         ToolSpec(
             name="chem_compute_research_orchestrate",
             description=(
-                "Single internal orchestration entry for Codex: turn the user's research question, "
-                "characterization, materials, and allowed resources into an inspectable plan, then "
-                "optionally run prepare/submit/monitor/collect/analyze through existing project tools. "
+                "Single internal orchestration entry for Codex. "
+                "室温或常温下的构象布居、占比与相对丰度:先核查频率、自由能、简并度和补算缺项。"
+                "比较红外光谱或谱图时区分峰位偏移、同位素位移与显示缩放。 "
+                "Turn the user's research question, characterization, materials, and allowed resources into an inspectable plan. "
+                "Optionally run prepare/submit/monitor/collect/analyze through existing project tools. "
                 "Name the engine and provide input_path for native ORCA inputs. Use log_path for "
                 "existing Gaussian logs or local ORCA outputs, vasp_output_dir for VASP results. "
                 "For a dihedral scan minimum in one Gaussian log, use available_resources.log_path; "

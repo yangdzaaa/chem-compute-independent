@@ -536,7 +536,7 @@ def _classify_goal(user_goal_text: str) -> _GoalClassification:
     water_order = _water_order_review(goal)
     if water_sp_reuse or water_order:
         matches = [item for item in matches if item[0] != "single_point_energy"]
-    if water_sp_reuse or water_order or (
+    if water_sp_reuse or water_order or _ambient_population_review(goal) or (
         re.search(r"构象|\bconformers?\b", goal)
         and re.search(r"气相|\bgas[- ]phase\b", goal)
         and re.search(r"水溶液|水相|水中|\b(?:water|aqueous)\b", goal)
@@ -672,6 +672,17 @@ def _peak_shift_inventory(goal: str) -> bool:
         re.search(r"谱图|光谱|\bspectra\b", goal)
         and re.search(r"峰|\bpeaks?\b", goal)
         and re.search(r"位移|偏移|红移|蓝移|\bshift\w*\b", goal)
+        and not _new_quantum_run_requested(goal)
+    )
+
+
+def _ambient_population_review(goal: str) -> bool:
+    """Review existing conformers; room temperature is not a numeric condition."""
+    return bool(
+        re.search(r"构象|\bconformers?\b", goal)
+        and re.search(r"室温|常温|\b(?:room|ambient) temperature\b", goal)
+        and re.search(r"常见|占比|比例|丰度|布居|分布|\b(?:populations?|abundance|prevalent)\b", goal)
+        and not re.search(r"溶剂|水相|水里|水中|溶液|动力学|轨迹|\b(?:water|aqueous|solvent|solution|trajectory|md)\b", goal)
         and not _new_quantum_run_requested(goal)
     )
 

@@ -156,6 +156,7 @@ def _gas_workload_handoff(scope: JsonDict, engine: str | None) -> JsonDict | Non
 def _local_molecular_preview(request: AutonomousResearchRequest, plan: AutonomousResearchPlan) -> JsonDict | None:
     """Resolve existing local Gaussian or ORCA logs, never an executable project step."""
     from chem_compute_campaign.research_goal_classification import (
+        _ambient_population_review,
         _imaginary_mode_review,
         _optimized_conformer_review,
         _peak_shift_inventory,
@@ -212,10 +213,13 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                  r"(?:不要|禁止|不许|do not|don't|never)\s*(?:看|打开|分析|读取?|read|open|analy[sz]e)", question):
         return None
     allowed = {"project_root", "workspace_root", "engine", "backend", "log_path", "local_outputs"}
-    water_pair = reuse and _water_order_review(question) and len(sources) == 2
-    if water_pair and len({Path(v) for v in sources.values() if isinstance(v, str)}) != 2:
+    population = reuse and _ambient_population_review(question)
+    if population and (len(sources) != 2 or "parameters" in scope):
         return None
-    if reuse and (not water_pair or "source_path" in scope):
+    log_pair = reuse and (_water_order_review(question) or population) and len(sources) == 2
+    if log_pair and len({Path(v) for v in sources.values() if isinstance(v, str)}) != 2:
+        return None
+    if reuse and (not log_pair or "source_path" in scope):
         source = scope.get("source_path")
         if (not isinstance(source, str) or Path(source).is_absolute() or ".." in Path(source).parts
                 or Path(source).suffix.lower() not in {".xyz", ".extxyz", ".sdf", ".mol"}
@@ -248,7 +252,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         allowed.add("source_path")
     compare_media = reuse and "source_path" in scope and len(sources) == 4 and _water_order_review(question)
     solvent_inventory = reuse and "source_path" in scope and (len(sources) <= 2 or compare_media)
-    allowed_engines = ("gaussian", "orca", "pyscf") if water_pair or solvent_inventory else ("gaussian", "orca")
+    allowed_engines = ("gaussian", "orca", "pyscf") if log_pair or solvent_inventory else ("gaussian", "orca")
     if (set(scope) - allowed
             or (conflicts and (not batch or "engine" in scope))
             or (requested is not None and requested not in allowed_engines)
@@ -284,7 +288,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         try:
             with files.open_binary(path) as stream:
                 engine = _quantum_stream_engine(stream)
-                if (water_pair or solvent_inventory) and not conflicts and engine is None and requested in (None, "pyscf"):
+                if (log_pair or solvent_inventory) and not conflicts and engine is None and requested in (None, "pyscf"):
                     stream.seek(0)
                     header = stream.read(16384)
                     if re.search(rb"(?m)^PySCF version [0-9]", header):
@@ -385,6 +389,11 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         }
     if reuse:
         guidance = (
+            "先核实介质、同一物种、电荷与自旋、方法、极小值和完整频率,去重并确认简并度。"
+            "室温不指定唯一温度,列明原表温度、压力和标准态,确认目标条件后用 reaction_free_energies "
+            "查看 conformers 的 relative_g_kj_mol 与 weight。仅为已纳入构象的模型布居,不是实测。"
+            "条件不符先找匹配的热化学表;仅缺目标温度时优先复用已验证几何和频率,不重跑优化。"
+            if population else
             "按介质分别核对同一物种、电荷、自旋、简并度、去重、方法和溶剂模型,只比较同一种能量的排序。"
             "气相几何只作水中优化初猜;水中自由能还需对应极小值、频率热修正、统一温度与标准态。"
             "1 atm 转 1 M 不是溶剂化。明确接受近似时才比较固定气相几何的水中单点电子能,不能当水中自由能。"
@@ -393,7 +402,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
             if not all(r["engine"] == "pyscf" for r in routes.values()):
                 return None
             if solvent_logs:
-                if not solvent_inventory or len(solvent_logs) != (2 if compare_media else len(routes)):
+                if population or not solvent_inventory or len(solvent_logs) != (2 if compare_media else len(routes)):
                     return None
                 try:
                     with files.open_binary(scope["source_path"]) as stream:
@@ -419,7 +428,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                         + guidance
                     ),
                 }
-            if not water_pair:
+            if not log_pair:
                 return None
             handoff = {
                 "server": "visualization", "tool": "visualization_molecular_analysis",
@@ -432,7 +441,9 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                     "补齐 species、方法基组和热化学条件。该入口不读取水相 RRHO。" + guidance
                 ),
             }
-            if "source_path" in scope:
+            if population:
+                handoff["next_action"] += "换温度时可核实原表后显式选择 recompute_rrho_at_temperature=true。"
+            elif "source_path" in scope:
                 handoff["next_action"] += (
                     "若确认固定几何的 RHF/ddCOSMO 近似,用 geometry_template 复核起点,再给 "
                     "parameters.single_point_review={selection,electronic_model},核对基组和介电常数。"
@@ -449,8 +460,9 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
             }},
             "next_action": (
                 "先执行 summary_request 分清优化、频率与单点,核对标题、模型和来源。"
-                "取回原气相构象的 engine、output_stem、parameters(含 selection)、sources、"
-                "optimization_review 和已有 child_review 后再核对工作量。"
+                + ("" if population else
+                   "取回原气相构象的 engine、output_stem、parameters(含 selection)、sources、"
+                   "optimization_review 和已有 child_review 后再核对工作量。")
                 + guidance
             ),
         }
