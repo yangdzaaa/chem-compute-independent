@@ -197,6 +197,12 @@ def test_exported_label_without_dynamics_is_diagnostic_only(call):
     assert result["groups"]["all"]["active"]["max_vector_error"] == pytest.approx(2)
     assert result["groups"]["all"]["direction_comparable_n"] == 1
     assert result["groups"]["all"]["mean_cosine"] == pytest.approx(-1)
+    label["cartesian_move_mask"] = [[bool(v) for v in axis] for axis in state.pop("active_mask")]
+    item["label_sha256"] = label_digest(label)
+    assert check()["dataset_ref"]["mask_source"] == "dataset_cartesian_move_mask"
+    state["active_mask"] = [[True] * 3] * 3
+    assert check()["reason"] == "dataset_move_mask_mismatch"
+    state.pop("active_mask")
     row["ml"]["energy_unit"] = "eV/atom"
     assert check()["model_energy_issue"] == "energy_unit_conflict"
     item["ase_review"] = dict(status="matches_energy_instead_of_free_energy")

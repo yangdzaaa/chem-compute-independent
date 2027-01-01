@@ -128,7 +128,10 @@ def holdout_preview(frame: JsonDict, preview: SeedPreview) -> JsonDict:
     geometry = MlpGeometry.model_validate(frame["geometry"])
     source = frame["source"]
     state = source.get("electronic_state")
-    content, structure_sha, mapping, _ = _ordered_poscar(geometry.to_ase(), [])
+    mask = frame.get("cartesian_move_mask")
+    partial = mask is not None and any(any(row) and not all(row) for row in mask)
+    fixed = [] if mask is None or partial else [i for i, row in enumerate(mask) if not any(row)]
+    content, structure_sha, mapping, output_fixed = _ordered_poscar(geometry.to_ase(), fixed)
     order = frame.get("label_to_geometry") or list(range(len(geometry.species)))
     mapping["output_to_stored_force"] = [order.index(i) for i in mapping["output_to_source"]]
     upstream = source.get("upstream_source_to_label_atom_index")
@@ -145,8 +148,17 @@ def holdout_preview(frame: JsonDict, preview: SeedPreview) -> JsonDict:
         review="No original constraints, potentials or method settings transferred. "
                "Inspect the geometry, electronic state and sampling; not a new blind test or training input.",
     )
+    if mask is not None:
+        result.update(constraints_available=True, constraints_transferred=not partial,
+                      output_cartesian_move_mask=[mask[i] for i in mapping["output_to_source"]],
+                      output_fixed_indices=output_fixed,
+                      review="Cartesian mobility in POSCAR order; partial Cartesian axes cannot be copied "
+                             "as Direct flags. No potential or method transferred.")
+    blockers = ["partial_cartesian_mask_requires_review"] if partial else []
     if not state or state["charge"] != 0 or state["multiplicity"] != 1:
-        result.update(preview_blockers=["review_charge_and_spin_before_vasp"], poscar_content=content)
+        blockers.append("review_charge_and_spin_before_vasp")
+    if blockers:
+        result.update(preview_blockers=blockers, poscar_content=content)
     else:
         result["application_plan"] = _preview(preview, content, structure_sha)
     return result

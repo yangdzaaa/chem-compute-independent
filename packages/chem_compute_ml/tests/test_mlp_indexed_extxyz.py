@@ -98,6 +98,7 @@ def test_indexed_extxyz(tmp_path: Path) -> None:
     file = _trajectory(tmp_path / "sample.extxyz")
     with _server(tmp_path) as ml:
         _audit_energy_page(tmp_path, ml)
+        _audit_move_mask(tmp_path, ml)
         _check_segment_groups(tmp_path, ml)
         charged = tmp_path / "charged.extxyz"
         source = _trajectory(charged, 2)
@@ -251,3 +252,43 @@ def _check_segment_groups(project: Path, ml: Invoke) -> None:
     assert ml(_revision(second, previous=receipt))["code"] == "cross_split_origin_trajectory_leakage"
     second["bindings"][0]["source"]["origin_trajectory_ref"] = "wrong"
     assert ml(_revision(second))["code"] == "extxyz_label_provenance_mismatch"
+
+
+def _audit_move_mask(project: Path, ml: Invoke) -> None:
+    from ase.constraints import FixAtoms, FixCartesian
+
+    path = project / "mask.extxyz"
+    source = _trajectory(path, 3, split="test")
+    images = read(path, index=":")
+    assert isinstance(images, list)
+    images[0].set_constraint(FixAtoms(indices=[0]))
+    images[1].set_constraint(FixCartesian(1, mask=[True, False, True]))
+    write(path, images)
+    sha = source["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    for binding in source["bindings"]:
+        binding["source"]["source_sha256"] = sha
+    saved = ml(_revision(source))["receipt"]
+    query = dict(operation="inspect", receipt=saved, dataset_split="test",
+                 frame_ids=["step-2", "step-0", "step-1"])
+    labels = ml(dict(query, section="dataset_export", ase_label_file=dict(path=str(path), sha256=sha)))["value"]
+    assert labels["ase_review"]["status"] == "match"
+    missing, fixed, partial = labels["items"]
+    assert missing["cartesian_move_mask"] is None
+    assert fixed["cartesian_move_mask"] == [[False] * 3, [True] * 3]
+    assert partial["frame"]["cartesian_move_mask"] == [[True] * 3, [False, True, False]]
+    assert partial["frame"]["forces"][1][0] != 0
+    preview = dict(task_family="static", periodic_boundary_flags=[True] * 3, kpoints=[1] * 3)
+    blind = ml(dict(query, section="dataset_prediction_extxyz", seed_preview=preview))["value"]
+    assert blind["items"][1]["structure_review"]["output_fixed_indices"] == [0]
+    assert "partial_cartesian_mask_requires_review" in blind["items"][2]["structure_review"]["preview_blockers"]
+    assert not blind["labels_included"]
+    exported = read(io.StringIO(blind["extxyz"]), format="extxyz", index=":")
+    assert isinstance(exported, list) and not exported[0].constraints
+    assert exported[2].constraints[1].mask.tolist() == [True, False, True]
+    # Older archives did not retain the move mask. Recheck the original without editing the archive.
+    legacy = dict(partial["frame"])
+    legacy.pop("cartesian_move_mask")
+    prior = ml(dict(operation="revise_dataset", frames=dict(inline=[legacy])))["receipt"]
+    replay = ml(dict(query, receipt=prior, section="dataset_export", frame_ids=["step-1"],
+                     ase_label_file=dict(path=str(path), sha256=sha)))["value"]
+    assert replay["items"][0]["ase_review"]["status"] == "stored_frame_missing_cartesian_move_mask"

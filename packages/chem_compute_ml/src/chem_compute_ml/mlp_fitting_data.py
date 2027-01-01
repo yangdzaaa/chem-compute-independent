@@ -169,6 +169,10 @@ class MlpLabeledFrame(MlpInput):
     forces: tuple[Vector, ...] = Field(min_length=1, max_length=128)
     force_unit: Literal["eV/angstrom", "Ha/bohr"]
     force_basis: Literal["raw"]
+    cartesian_move_mask: tuple[tuple[StrictBool, StrictBool, StrictBool], ...] | None = Field(
+        default=None, min_length=1, max_length=128, exclude_if=lambda value: value is None,
+        description="Geometry order, Cartesian xyz, true means movable. Missing means unrecorded. Never mask raw labels.",
+    )
     sample_weight: Annotated[FiniteFloat, Field(gt=0, le=100)] = Field(
         default=1.0,
         exclude_if=lambda value: value == 1.0,
@@ -180,6 +184,12 @@ class MlpLabeledFrame(MlpInput):
     stress: Voigt | None = None
     stress_unit: Literal["eV/angstrom^3", "GPa", "kbar"] | None = None
     stress_sign: Literal["tensile_positive", "pressure_positive"] | None = None
+
+    @model_validator(mode="after")
+    def _mask_size(self):
+        if self.cartesian_move_mask is not None and len(self.cartesian_move_mask) != len(self.geometry.species):
+            raise MlpError("move_mask_atom_count_mismatch")
+        return self
 
     @field_validator("forces", mode="before")
     @classmethod
@@ -508,7 +518,8 @@ def labeled_frames_from_extxyz(
     indices = [row.source.source_frame_index for row in metadata]
     if select_by_source_index and indices != sorted(set(indices)):
         raise MlpError("extxyz_indices_must_be_unique_and_increasing")
-    text, _ = _extxyz_selection(text, len(metadata), set(indices) if select_by_source_index else None)
+    masks: list[list[list[bool]] | None] = []
+    text, _ = _extxyz_selection(text, len(metadata), set(indices) if select_by_source_index else None, masks=masks)
     try:
         parsed = list(read_extxyz(
             io.StringIO(text), index=slice(None), properties_parser=_ase_label_properties
@@ -570,6 +581,7 @@ def labeled_frames_from_extxyz(
         frame = MlpLabeledFrame(
             **metadata_row,
             geometry=MlpGeometry.from_ase(atoms),
+            cartesian_move_mask=masks[index],
             energy=results[channel],
             energy_unit="eV",
             forces=results["forces"].tolist(),
@@ -609,7 +621,10 @@ def review_extxyz_labels(entries, items, source_sha256, raw):
         fresh = by_id[key]
         channel, ordinary = channels[key]
         reason = "match"
-        if digest(dict(fresh, energy=stored["energy"])) != item["label_sha256"]:
+        context = dict(fresh, energy=stored["energy"])
+        if "cartesian_move_mask" not in stored and context.pop("cartesian_move_mask", None) is not None:
+            reason = "stored_frame_missing_cartesian_move_mask"
+        if digest(context) != item["label_sha256"]:
             reason = "other_label_or_context_changed"
         elif fresh["energy"] != stored["energy"]:
             reason = ("matches_energy_instead_of_free_energy"
@@ -620,6 +635,7 @@ def review_extxyz_labels(entries, items, source_sha256, raw):
             status=reason, energy_kind=fresh["source"]["energy_kind"], source_column=channel,
             stored_energy=stored["energy"], stored_unit=stored["energy_unit"], source_energy_ev=fresh["energy"],
             replayed_label_sha256=digest(fresh),
+            **({"source_cartesian_move_mask": fresh["cartesian_move_mask"]} if "cartesian_move_mask" in fresh else {}),
         )
     return dict(
         status="review_required" if changed else "match", changed_frame_ids=changed,
@@ -628,8 +644,31 @@ def review_extxyz_labels(entries, items, source_sha256, raw):
     )
 
 
+def _move_mask(block: str) -> list[list[bool]] | None:
+    """Validate before ASE can turn malformed logical tokens into frozen axes."""
+    if "move_mask" not in block.lower():
+        return None
+    from chem_compute_core.project_structure_declarations import xyz_header
+    from chem_compute_core.project_structure_io import _check_xyz_columns
+
+    lines = block.splitlines()
+    header = xyz_header(lines[1])
+    _check_xyz_columns(lines, header)  # normalizes logical tokens to T/F
+    columns = str(header.get("Properties", "")).split(":")
+    offset = 0
+    for i in range(0, len(columns) - 2, 3):
+        width = int(columns[i + 2])
+        if columns[i] == "move_mask":
+            if header.get("mask_basis", "cartesian") != "cartesian":
+                raise MlpError("extxyz_move_mask_requires_cartesian_basis")
+            return [[v == "T" for v in row.split()[offset:offset + width]] * (3 // width) for row in lines[2:]]
+        offset += width
+    return None
+
+
 def _extxyz_selection(
     text: str, expected_frames: int, indices: set[int] | None, *, allow_short: bool = False,
+    masks: list[list[list[bool]] | None] | None = None,
 ) -> tuple[str, int]:
     """Bound allocations for every frame and pass only complete requested blocks to ASE."""
     selected: list[str] = []
@@ -648,6 +687,8 @@ def _extxyz_selection(
         for _ in range(n + 1):  # comment and Cartesian atom rows
             if not stream.readline():
                 raise MlpError("truncated_extxyz_frame")
+        if masks is not None and (indices is None or frame_count in indices):
+            masks.append(_move_mask(text[start:stream.tell()]))
         if indices is not None and frame_count in indices:
             selected.append(text[start:stream.tell()])
         frame_count += 1
@@ -714,6 +755,12 @@ def mace_label_extxyz(entries, *, omit_labels=False):
     for entry in entries:
         frame = MlpLabeledFrame.model_validate(entry["frame"])
         atoms, energy, forces, stress = canonical_labels(frame)
+        if frame.cartesian_move_mask is not None:
+            import numpy as np
+
+            # ASE silently omits an all-true move_mask. Emit an explicit logical
+            # array even in that case, without applying constraints to REF_forces.
+            atoms.new_array("cc_move_mask", np.asarray(frame.cartesian_move_mask))
         if frame.source.electronic_state is not None:
             atoms.info.update(frame.source.electronic_state.model_dump(mode="json"))
         if omit_labels:
@@ -737,7 +784,7 @@ def mace_label_extxyz(entries, *, omit_labels=False):
     buffer = io.StringIO()
     if images:
         write_xyz(buffer, images, write_results=False)
-    return buffer.getvalue(), missing_stress
+    return buffer.getvalue().replace(":cc_move_mask:L:3", ":move_mask:L:3"), missing_stress
 
 
 def check_qe_widths(widths):

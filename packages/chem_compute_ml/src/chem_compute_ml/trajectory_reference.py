@@ -119,6 +119,14 @@ def adapt_dataset_reference(row, digest):
         raise ValueError("dataset_source_review_required")
     if state.get("force_basis", "raw") != "raw" or not compatible_force_units(state):
         raise ValueError("dataset_raw_force_reference_required")
+    mask_source = "caller"
+    if frame.cartesian_move_mask is not None:
+        mask = [list(flags) for flags in frame.cartesian_move_mask]
+        if (state.get("active_mask", mask) != mask or state.get("mask_basis", "cartesian") != "cartesian"
+                or row.get("mask_basis", "cartesian") != "cartesian"):
+            raise ValueError("dataset_move_mask_mismatch")
+        state = dict(state, active_mask=mask, mask_basis="cartesian")
+        mask_source = "dataset_cartesian_move_mask"
     dft = _reference(frame, state, digest, pin)
     # No proof the supplied model was blind to this export, even for split=test.
     dft["label_scope"] = "observation"
@@ -126,7 +134,7 @@ def adapt_dataset_reference(row, digest):
     info.update(
         method_ref=frame.source.method_ref, ase_review=review.get("status", "not_rechecked"),
         energy_ev_per_cell=dft["energy_ev"], source_force_unit=frame.force_unit,
-        mask_source="caller", label_scope="observation",
+        mask_source=mask_source, label_scope="observation",
     )
     return dft, info
 

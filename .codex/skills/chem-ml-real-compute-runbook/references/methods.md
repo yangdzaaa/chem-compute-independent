@@ -427,6 +427,18 @@ and pass their receipt as `previous_import` when remaining labels arrive.
 }
 ```
 
+To check frozen layers, reopen the sample by `frame_ids` in `dataset_export` (or
+`dataset_labels`). `items[].cartesian_move_mask` is in geometry order, xyz, true
+for a free axis. Null means **unrecorded**, not all mobile. The ASE import
+retains explicit ExtXYZ `move_mask:L:1` or `move_mask:L:3`, not constraints
+lost before export. Recheck older archives with `ase_label_file`; if the mask
+was omitted inspect `ase_review.source_cartesian_move_mask` before revising.
+Both labelled and blind ExtXYZ exports preserve recorded mobility. Keep the
+raw forces (including fixed atoms); use `get_forces(apply_constraint=False)`.
+A static POSCAR preview can transfer whole fixed atoms but must not turn
+partial Cartesian masks into Direct flags. Inspect `constraints_transferred`
+and `preview_blockers`. A held-out geometry stays held out.
+
 For a **label-free evaluation page**, use the MACE partition example below with
 `section="dataset_prediction_extxyz"` and `dataset_split="test"` or `"validation"`.
 Save the returned text verbatim and verify `extxyz_sha256`. This omits all REF labels.

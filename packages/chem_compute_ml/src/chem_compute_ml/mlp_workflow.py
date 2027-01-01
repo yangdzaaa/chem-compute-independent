@@ -1444,6 +1444,10 @@ def _dataset_page(request, revision, directory, *, ase_raw=None):
     if request.section == "dataset_prediction_errors":
         for item in result["items"]:
             item["source_history"] = entries[item["frame_id"]].get("superseded_sources", ())
+    if request.section in {"dataset_labels", "dataset_export", "dataset_mace_extxyz", "dataset_prediction_extxyz"}:
+        for item in result["items"]:
+            mask = entries[item["frame_id"]]["frame"].get("cartesian_move_mask")
+            item["cartesian_move_mask"] = mask
     if request.section == "dataset_labels":
         for item in result["items"]:
             frame = entries[item["frame_id"]]["frame"]
@@ -1790,6 +1794,8 @@ def run_mlp_workflow(arguments, *, project: Path):
             ) else 7
         if any(b"qe_smearing" in sources[ref] or b"qe_degauss_ry" in sources[ref] for ref in ase_files):
             request_data["ase_label_revision"] = 9
+        if any(b"move_mask" in sources[ref].lower() for ref in ase_files):
+            request_data["ase_label_revision"] = 10
         if isinstance(operation, EvaluateOperation) and operation.previous_evaluation:
             request_data["generation_comparison_revision"] = GENERATION_COMPARISON_REVISION
         if isinstance(operation, ScoreOperation):
