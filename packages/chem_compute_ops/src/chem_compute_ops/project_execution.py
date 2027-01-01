@@ -167,7 +167,9 @@ def _changed_collection_files(
             current = file_observation(path)
             # POSIX ctime records rewrites even when mtime and size are restored.
             # On Windows ctime can denote creation, so keep the full readback.
-            if versions[name] != current or os.name == "nt":
+            # New downloads were hashed on the private staging side. Their
+            # first public observation must be bound to a fresh destination hash.
+            if versions.get(name) != current or os.name == "nt":
                 rehashed = True
                 versions[name] = current
                 if file_identity(path) != expected:
@@ -861,6 +863,7 @@ class ProjectExecutionRuntime:
                 if destination.exists() and not reused:
                     return _blocked("collected_output_conflict:" + name)
                 if not reused:
+                    versions.pop(name, None)
                     pending.append(name)
                 identity[name] = {"sha256": digest, "bytes": size}
                 artifacts.append({"name": name, "local_path": str(destination), "local_sha256": digest,
@@ -941,8 +944,6 @@ class ProjectExecutionRuntime:
                         reason = "artifact_transfer_failed"
                     elif not _publish_verified_output(staged, destination, identity[name]):
                         reason = "artifact_transfer_hash_mismatch"
-                    else:
-                        versions[name] = file_observation(destination)
                 except (FileExistsError, ValueError):
                     reason = "collected_output_conflict"
                 except OSError:

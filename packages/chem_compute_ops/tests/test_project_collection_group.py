@@ -105,3 +105,42 @@ def test_local_group_rechecks_earlier_member(case, monkeypatch, pinned):
     blocked = execution.ProjectExecutionRuntime().collect(args, ["water.out", "stderr"])
     reason = "local_run_output_identity_changed:water.out" if pinned else "collection_local_file_changed"
     assert blocked["blockers"] == [reason] and not blocked.get("output_identity")
+
+
+@pytest.mark.parametrize("replace", [False, True])
+def test_new_output_changed_at_publication(application, monkeypatch, replace):
+    app, runtime, *_ = application
+    prepare_gaussian(app)
+    query = dict(task_id="water", execute=True)
+    args, _ = app.hydrate(query)
+    save_task_event(args, action="status", result=dict(status="completed", scheduler_terminal_confirmed=True, job_id="781"))
+    root = Path(args["workdir"])
+    data = {"water.log": b"first", "water.chk": b"finish"}
+
+    def transfer(**kwargs):
+        for path in map(Path, kwargs["expected_outputs"]):
+            path.write_bytes(data[path.name])
+        return dict(status="completed", exit_code=0)
+
+    publish = execution._publish_verified_output
+
+    def update(staged, destination, identity):
+        result = publish(staged, destination, identity)
+        if destination.name == "water.log":
+            if replace:
+                _replace(destination, b"later")
+            else:
+                destination.write_bytes(b"later")
+        return result
+
+    manifest = {name: (hashlib.sha256(blob).hexdigest(), len(blob)) for name, blob in data.items()}
+    monkeypatch.setattr(runtime, "_manifest", lambda *a, **kw: manifest)
+    monkeypatch.setattr(runtime, "transfer", transfer)
+    monkeypatch.setattr(runtime, "observe", lambda *_: {"scheduler_terminal_confirmed": True})
+    monkeypatch.setattr(execution, "local_command_path", lambda *_: "offline")
+    monkeypatch.setattr(execution, "_publish_verified_output", update)
+    result = app.call("collect", query)
+    assert result["status"] == "partial"
+    assert "collected_output_conflict:water.log" in result["blockers"]
+    assert app.task("water")["output_identity"] == {"water.chk": execution.file_identity(root / "water.chk")}
+    assert (root / "water.log").read_bytes() == b"later"
