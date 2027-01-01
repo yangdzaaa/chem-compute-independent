@@ -2513,6 +2513,8 @@ Keep the parent prediction when handing off `temperature_comparison`: its `prove
 
 读取 `required_followups[0]` 的 `status` 和 `document`。独立恒温点按散点呈现，负值为净消耗。失败点、低于或等于分辨率的通量及未达到所请求稳态容差的点留空，不补零；瞬态仍可按同一时刻比较。图稿的 `datasets[].source.point_sources` 保留原始值、分辨率、稳态检查或失败原因，`analysis_input_identity.isotherms` 保留机理摘要和进料。结果是调用者提供的预测，不是重新鉴定的实验数据。
 
+比较不同温度的产物分配时，核对 `analysis_input_identity.isotherms` 中的机理摘要、进料、初始覆盖度和 `endpoint_kind`。瞬态用同一 `transient_horizon_s`；稳态计算时该时间只是稳态求解前的积分时长。回看会核对参考历史末时刻和各成功温度点的记录。旧结果的 `horizon_evidence=reference_history_only` 表示只能复核参考点，不能把不同批次的行拼成同一时刻。时间不一致时请恢复完整原始结果，分别比较。即使时间相同，净生成份额的变化也不能单独证明某个基元分支起主导作用，更不等于匹配转化率。
+
 要画原来记录的选择性，在 `cantera_rate_plot` 内设 `"metric":"selectivity"`。先核对返回的 `denominator_species` 与问题指定的产物全集。分母为这些气体的界面净生成速率之和，`point_sources` 保留分母、单项速率和全相元素平衡误差。只显示 CO 时仍用原分母。若只记录一个产物、原份额不可用或该物种通量未分辨，保留缺口，不把唯一记录当成 100% 选择性。
 
 例如，只有 CO、CO₂ 两种指定产物时，CO 摩尔份额为 `r_CO/(r_CO+r_CO2)`，两者均为可分辨的正净生成时才比较 `r_CO/r_CO2`。二者各含一个碳，故此例两者之间的碳份额与摩尔份额相同；多碳产物不等价。先核对同一底物、其他含碳来源和遗漏产物。全相守恒不代表瞬态无表面积累。固定气体储库没有反应器进出口流量，不能由此推出甲烷转化率、收率或实验选择性。

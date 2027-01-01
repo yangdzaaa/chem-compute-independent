@@ -740,6 +740,35 @@ def test_molecular_consumer_checks_signed_modes_and_segment_identity(run):
     assert run(data) == baseline
 
 
+def test_cantera_product_shares_do_not_mix_transient_times(run):
+    pytest.importorskip("cantera")
+    cfg = example("cantera-surface-native")["cantera_surface"]
+    cfg.update(temperature_k=800, additional_temperatures_k=[1000],
+               selectivity_products=["CO", "CO2"], steady_state=False, sample_times_s=[])
+    late = run(dict(cantera_surface=dict(cfg, time_s=1e-4)))
+    early = run(dict(cantera_surface=dict(cfg, time_s=1e-8)))
+    request = dict(cantera_rate_plot=dict(prediction=late, metric="selectivity", species=["CO"]))
+    rows = late["temperature_comparison"]["conditions"]
+    plot = run(request)
+    assert plot["denominator_species"] == ["CO", "CO2"] and plot["solver_invocations"] == 0
+    dataset, = plot["document"]["datasets"]
+    assert [p["y"] for p in dataset["points"]] == [row["selectivity"]["CO"] for row in rows]
+    context = dataset["source"]["analysis_input_identity"]["isotherms"]
+    assert context["initial_coverages"] == late["initial_coverages"]
+    assert context["horizon_evidence"] == "reference_history_and_each_evaluated_row"
+    original = rows[1]
+    rows[1] = early["temperature_comparison"]["conditions"][1]
+    run(request, "inconsistent_cantera_transient_horizon")
+    rows[1] = original
+    for row in rows:
+        assert row.pop("transient_horizon_s") == 1e-4
+    old, = run(request)["document"]["datasets"]
+    assert old["points"] == dataset["points"]
+    assert old["source"]["analysis_input_identity"]["isotherms"]["horizon_evidence"] == "reference_history_only"
+    late["temperature_comparison"]["transient_horizon_s"] = 1.0
+    run(request, "inconsistent_cantera_transient_horizon")
+
+
 def test_bundled_surface_temperature_rates_match_independent_mcp_runs(run):
     pytest.importorskip("cantera")
     fields = run({"cantera_schema": "surface"})["properties"]

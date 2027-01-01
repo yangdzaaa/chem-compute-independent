@@ -42,6 +42,7 @@ class _Steady(_Recorded):
 class _Endpoint(_Recorded):
     status: Literal["evaluated"]
     temperature_k: float = Field(gt=0)
+    transient_horizon_s: float | None = Field(default=None, gt=0)
     steady: _Steady
     selectivity: dict[str, float] | None = None
     element_balance_error: dict[str, float] | None = None
@@ -70,6 +71,10 @@ class _Provenance(_Recorded):
     mechanism_file_sha256: dict[str, Annotated[str, Field(pattern="^[0-9a-f]{64}$")]]
 
 
+class _Sample(_Recorded):
+    time_s: float = Field(ge=0)
+
+
 class _Prediction(_Recorded):
     type: Literal["cantera_surface_transient"]
     kind: Literal["prediction"]
@@ -81,6 +86,8 @@ class _Prediction(_Recorded):
     temperature_k: float
     endpoint_kind: str
     temperature_comparison: _Comparison
+    history: list[_Sample] = Field(min_length=1)
+    initial_coverages: dict[str, float]
     selectivity_basis: str | None = None
     units: dict[str, str]
     provenance: _Provenance
@@ -133,6 +140,13 @@ def rate_plot(data):
             or len({row.temperature_k for row in rows}) != len(rows)
             or sum(isinstance(row, _Failure) for row in rows) != grid.failed):
         raise ValueError("inconsistent_cantera_temperature_comparison")
+    # Older comparisons only retain the reference history and a common
+    # horizon. Do not present that as independent timing evidence per row.
+    timed = [row.transient_horizon_s for row in rows if isinstance(row, _Endpoint)]
+    legacy = all(t is None for t in timed)
+    if (result.history[-1].time_s != grid.transient_horizon_s
+            or (not legacy and any(t != grid.transient_horizon_s for t in timed))):
+        raise ValueError("inconsistent_cantera_transient_horizon")
     hashes = result.provenance.mechanism_file_sha256
     if result.mechanism not in hashes:
         raise ValueError("cantera_mechanism_digest_required")
@@ -150,6 +164,8 @@ def rate_plot(data):
     context = dict(
         mechanism=result.mechanism, mechanism_file_sha256=hashes, cantera_version=result.cantera_version,
         gas_phase=result.gas_phase, surface_phase=result.surface_phase, standard_state=result.standard_state,
+        initial_coverages=result.initial_coverages,
+        horizon_evidence="reference_history_only" if legacy else "reference_history_and_each_evaluated_row",
         **grid.model_dump(exclude={"conditions"}),
     )
     shares = request.metric == "selectivity"

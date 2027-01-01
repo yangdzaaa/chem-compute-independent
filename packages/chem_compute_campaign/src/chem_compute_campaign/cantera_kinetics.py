@@ -385,6 +385,7 @@ def _temperature_row(result, baseline, products):
         ratios[name] = ratio
     return dict(
         temperature_k=result["temperature_k"], status="evaluated",
+        transient_horizon_s=result["history"][-1]["time_s"],
         steady=result["steady"], coverage=result["coverage"],
         gas_species_net_production={name: production[name] for name in products},
         gas_flux_resolution={name: rates["gas_flux_resolution"][name] for name in products},
