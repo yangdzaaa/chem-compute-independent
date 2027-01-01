@@ -406,3 +406,20 @@ def test_find_event_export(router):
     assert found("提取进入选区的水分子结构")
     assert not found("把进过这层的访客列出来")
     assert not found("导出后续计算的能带")
+
+
+def test_find_initial_water_return(router):
+    from mcp_router_catalog import chem_compute_list_tools
+
+    def names(query):
+        return [row["name"] for row in chem_compute_list_tools(dict(query=query))["tools"]]
+
+    for question in (
+        "怎么知道原来最靠近阳离子的水离开后又回来了\uff1f",
+        "钠离子周围的水跑出去又回来了吗\uff1f",
+        "一开始在水合层的水分子什么时候首次离开\uff0c后来有没有返回\uff1f",
+        "有这条轨迹\uff0c能取出离钠最近的完整水分子算相互作用能吗\uff1f",
+    ):
+        assert names(question)[0] == TOOL
+    for unrelated in ("阳离子的氧化态怎么确定\uff1f", "访客离开后又回来了\uff1f", "离子离子"):
+        assert TOOL not in names(unrelated)
