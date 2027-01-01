@@ -343,6 +343,39 @@ def test_experimental_ir_csv_retains_overlapping_candidates_and_raw_positions(tm
         trans = compare(**files, overlay=True)
         assert "overlay_document" not in trans and trans["matches"][0]["matched"]
         assert "overlay_requires_absorbance_not_transmittance" in trans["warnings"]
+        assert "transmittance_scale_unspecified_positions_only" in trans["warnings"]
+
+        def convert(unit):
+            return compare(**files, overlay=True, transmittance_to_absorbance=unit)
+
+        percent = convert("percent")
+        assert percent["matches"] == trans["matches"]
+        assert percent["trace"]["csv_lines"] == [3]
+        assert percent["trace"]["extrema"] == "minima"
+        measured, *theory = percent["overlay_document"]["datasets"]
+        assert theory == [first, second]
+        params = measured["source"]["spectrum_parameters"]
+        assert params["raw_transmittance"] == [80, 20, 80] and params["transmittance_unit"] == "percent"
+        assert not params["baseline_corrected"] and params["divisor"] == pytest.approx(-math.log10(.2))
+        assert measured["points"][0]["y"] == pytest.approx(math.log10(.8) / math.log10(.2))
+        assert measured["points"][1] == {"x": 110, "y": 1}
+        assert "overlay_document" not in convert("fraction")
+        source.write_text("wavenumber_cm1,transmittance\n100,.8\n110,.2\n120,.8\n")
+        fraction = convert("fraction")
+        assert fraction["overlay_document"]["datasets"][0]["points"] == measured["points"][::-1]
+        assert fraction["matches"] == trans["matches"]
+        for bad in ("0", "-0.2", "1.01"):
+            source.write_text(f"wavenumber_cm1,transmittance\n100,.8\n110,{bad}\n120,.8\n")
+            invalid = convert("fraction")
+            assert "overlay_document" not in invalid and not invalid["matches"]
+            if bad != "1.01":
+                assert invalid["trace"]["excluded_valley_lines"] == [3]
+            assert "check_transmittance_scale_saturation_and_baseline" in invalid["warnings"]
+        source.write_text("wavenumber_cm1,transmittance\n100,.8\n110,.2\n111,.2\n120,.8\n")
+        plateau = convert("fraction")
+        assert not plateau["matches"] and "no_strict_interior_peaks" in plateau["warnings"]
+        source.write_text("wavenumber_cm1,absorbance\n100,.2\n110,.8\n120,.2\n")
+        assert convert("fraction")["status"] == "BLOCK"
         assert compare(**files, computed_peaks=[])["status"] == "BLOCK"
         for invalid in (dict(frequency_scale=.9), dict(area_unit="arb."), dict(normalized=True)):
             (root/names[1]).write_text(json.dumps({**entry, **invalid}))

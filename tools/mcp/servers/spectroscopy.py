@@ -71,10 +71,12 @@ def tools() -> list[ToolSpec]:
         ToolSpec(
             "spectroscopy_compare_experiment",
             "红外测量表与理论计算峰按波数对照。实测光谱与构象峰重叠可用 overlay=true, "
-            "experimental_csv (吸光度) + 1-4 个 computed_ir_files 生成叠图文档,交 visualization_scientific_plot 导出。"
+            "experimental_csv (吸光度或明确换算的透过率) + 1-4 个 computed_ir_files 生成叠图文档,交 visualization_scientific_plot 导出。"
             "Compare peak positions. Optional overlay returns selected modes only (separate relative scales, "
             "not populations). Supply experimental_peaks or project_root + experimental_csv "
             "(UTF-8 wavenumber_cm1,absorbance or wavenumber_cm1,transmittance; strict interior extrema). "
+            "Transmittance valleys only unless overlay=true and transmittance_to_absorbance explicitly "
+            "declares percent or fraction. Converts positive T by -log10(T fraction), no baseline correction. "
             "Use computed_peaks or computed_ir_files (project-relative selected-mode JSON from "
             "ir_from_dipoles.py, raw replay or {replay,xy}; not arbitrary scaled XY curves). "
             "Optional frequency_scale multiplies computed positions only. All candidate indices within "
@@ -82,6 +84,7 @@ def tools() -> list[ToolSpec]:
             object_schema(
                 {
                     "overlay": {"type": "boolean", "default": False},
+                    "transmittance_to_absorbance": {"type": "string", "enum": ["fraction", "percent"]},
                     "computed_ir_files": {"type": "array", "minItems": 1, "maxItems": 16, "uniqueItems": True,
                                           "items": {"type": "string", "minLength": 1}},
                     "computed_peaks": {"type": "array", "items": {"type": "object"}},
@@ -282,6 +285,7 @@ def _ir_bytes(root: str, path: str, extension: str) -> bytes:
 
 def _ir_csv(root: str, path: str) -> tuple[list[float], JsonDict, list[tuple[float, float]]]:
     from itertools import pairwise
+    from operator import gt, lt
 
     raw = _ir_bytes(root, path, "csv")
     lines = raw.decode("utf-8-sig").splitlines()
@@ -293,13 +297,15 @@ def _ir_csv(root: str, path: str) -> tuple[list[float], JsonDict, list[tuple[flo
         pair = line.split(",")
         if len(pair) != 2 or (x := _number(pair[0])) is None or x <= 0 or (y := _number(pair[1])) is None:
             raise ValueError("invalid_ir_csv_point")
-        points.append((x, y if signal == "absorbance" else -y))
+        points.append((x, y))
     if len(points) < 3:
         raise ValueError("strictly_monotone_ir_grid_required")
     ascending = points[0][0] < points[-1][0]
     if any((a[0] >= b[0] if ascending else a[0] <= b[0]) for a, b in pairwise(points)):
         raise ValueError("strictly_monotone_ir_grid_required")
-    indices = [i for i in range(1, len(points)-1) if points[i-1][1] < points[i][1] > points[i+1][1]]
+    more_extreme = gt if signal == "absorbance" else lt
+    indices = [i for i in range(1, len(points)-1)
+               if more_extreme(points[i][1], points[i-1][1]) and more_extreme(points[i][1], points[i+1][1])]
     if len(indices) > 10_000:
         raise ValueError("narrow_peak_comparison_window")
     return [points[i][0] for i in indices], dict(
@@ -346,18 +352,28 @@ def _ir_mode(root: str, path: str) -> JsonDict:
                 total_modes=count, raw=freq, unit="cm^-1", km_mol=area, fwhm_cm1=width, scope=record["scope"])
 
 
-def _ir_overlay(trace, samples, positions, scale):
+def _ir_overlay(trace, samples, positions, scale, conversion):
     """Shape comparison on separate relative scales, without reusing archived sampled maxima."""
     from itertools import pairwise
 
     from chem_compute_core.scientific_plot import ScientificPlot
 
-    if trace["signal"] != "absorbance":
-        raise ValueError("overlay_requires_absorbance_not_transmittance")
     if len(positions) > 4:
         raise ValueError("overlay_select_up_to_four_modes")
     if len(samples) > 10000:
         raise ValueError("narrow_overlay_window_without_resampling")
+    parameters = dict(signal="absorbance", sampling="original_csv")
+    label = "CSV absorbance / own maximum"
+    if trace["signal"] == "transmittance":
+        if not conversion:
+            raise ValueError("overlay_requires_absorbance_not_transmittance")
+        divisor = {"percent": 100, "fraction": 1}[conversion]
+        if any(not 0 < y/divisor <= 1 for _, y in samples):
+            raise ValueError("check_transmittance_scale_saturation_and_baseline")
+        parameters.update(raw_transmittance=[y for _, y in samples], transmittance_unit=conversion,
+                          conversion="-log10(T fraction)", baseline_corrected=False)
+        samples = [(x, -math.log10(y/divisor)) for x, y in samples]
+        label = "CSV -log10(" + ("T%/100" if divisor == 100 else "T fraction") + ") / own maximum"
     reference = max(y for _, y in samples)
     heights = [p["km_mol"] / p["fwhm_cm1"] / math.sqrt(math.pi / (4 * math.log(2))) for p in positions]
     maximum = max(heights)
@@ -369,8 +385,7 @@ def _ir_overlay(trace, samples, positions, scale):
                     style=dict(width_pt=2, **style), source=dict(source_sha256=record["sha256"],
                         source_ref=dict(path=record["path"]), spectrum_parameters=parameters))
 
-    datasets = [series("csv", "CSV absorbance / own maximum", trace,
-                       dict(signal="absorbance", divisor=reference, sampling="original_csv"),
+    datasets = [series("csv", label, trace, dict(parameters, divisor=reference),
                        [dict(x=x, y=y/reference) for x, y in samples], color="#222222", dash="dash-dot")]
     for i, (p, height) in enumerate(zip(positions, heights, strict=True)):
         width, center = p["fwhm_cm1"], p["scaled"]
@@ -392,7 +407,7 @@ def _ir_overlay(trace, samples, positions, scale):
                           x_axis=dict(label="Wavenumber", unit="cm^-1", reverse=True),
                           y_axis=dict(label="CSV and theory scaled separately", unit="relative", bounds=[low, high]),
                           style=dict(frame="full", legend_position="upper left",
-                                     legend_font=dict(size_pt=11, family="DejaVu Sans"),
+                                     legend_font=dict(size_pt=15 if conversion else 11, family="DejaVu Sans"),
                                      axis_font=dict(size_pt=15, family="DejaVu Sans"),
                                      title_font=dict(size_pt=14, family="DejaVu Sans")),
                           datasets=datasets)
@@ -452,6 +467,26 @@ def spectroscopy_compare_experiment(arguments: JsonDict) -> JsonDict:
             return block(reason if re.fullmatch(r"[a-z0-9_]+", reason) else "ir_csv_unreadable")
         if not experimental:
             warnings.append("no_strict_interior_peaks")
+    conversion = arguments.get("transmittance_to_absorbance")
+    transmission = result.get("trace", {}).get("signal") == "transmittance"
+    if conversion is not None and (not transmission or not arguments.get("overlay")
+                                   or conversion not in ("fraction", "percent")):
+        return block("conversion_requires_transmittance_csv_and_overlay")
+    if transmission:
+        trace = result["trace"]
+        trace.update(extrema="minima", transmittance_unit=conversion, baseline_corrected=False)
+        limit = 1 if conversion == "fraction" else 100
+        if any(not 0 < y <= limit for _, y in samples):
+            warnings.append("nonphysical_or_saturated_transmittance_check_raw_valleys")
+            # Keep candidates elsewhere, not extrema formed by a clipped/invalid sample.
+            lines = trace["csv_lines"]
+            trace["excluded_valley_lines"] = [line for line in lines
+                if any(not 0 < y <= limit for _, y in samples[line-3:line])]
+            excluded = set(trace["excluded_valley_lines"])
+            trace["csv_lines"] = [line for line in lines if line not in excluded]
+            experimental = [samples[line-2][0] for line in trace["csv_lines"]]
+        if not conversion:
+            warnings.append("transmittance_scale_unspecified_positions_only")
     if len(computed) * len(experimental) > 1_000_000:
         return block("narrow_peak_comparison_window")
     matches = []
@@ -468,7 +503,7 @@ def spectroscopy_compare_experiment(arguments: JsonDict) -> JsonDict:
         try:
             if not positions or "trace" not in result:
                 raise ValueError("overlay_requires_computed_ir_files_and_experimental_csv")
-            result["overlay_document"] = _ir_overlay(result["trace"], samples, positions, scale)
+            result["overlay_document"] = _ir_overlay(result["trace"], samples, positions, scale, conversion)
         except ValueError as exc:
             warnings.append(str(exc) if re.fullmatch(r"[a-z0-9_]+", str(exc)) else "invalid_overlay_data")
     result.update(matches=matches, warnings=warnings, computed_positions=positions or [
