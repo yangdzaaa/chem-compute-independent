@@ -903,9 +903,13 @@ def _explanation_input(project: Path, raw: JsonDict) -> JsonDict:
         return raw
     if "receipt_path" in source:
         return reopen_explanation(project, raw)
+    reference = raw.get("regression_receipt")
     if source.get("operation") == "grouped_regression_v1" and isinstance(source.get("rows"), dict):
         table = GroupedCsv.model_validate(source["rows"])
-        expanded, audit = expand_csv(source, table, partial(read_table, project))
+        expanded, audit = expand_csv(
+            source, table, partial(read_table, project),
+            prior_audit=reference.get("table_audit") if isinstance(reference, dict) else None,
+        )
         key = "table_audit"
     elif source.get("operation") == "matrix_regression_v1":
         expanded, electronic = reopen_electronic(project, source)
@@ -914,7 +918,6 @@ def _explanation_input(project: Path, raw: JsonDict) -> JsonDict:
         key, audit = "reopened_electronic", electronic
     else:
         return raw
-    reference = raw.get("regression_receipt")
     if isinstance(reference, dict) and key in reference and reference[key] != audit:
         raise ValueError("explanation_regression_source_mismatch")
     return dict(raw, regression=expanded)

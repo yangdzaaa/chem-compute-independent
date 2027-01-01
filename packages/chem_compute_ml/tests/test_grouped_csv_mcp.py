@@ -801,3 +801,72 @@ def test_external_polymorphs_keep_class_split_separate_from_numeric_support(tmp_
         plain = ml(query)["receipt"]
         assert plain["predictions"] == full["predictions"]
         assert all(r["material_class_partition"] == "unknown" for r in plain["candidate_table"]["records"])
+
+
+def test_reopened_descriptor_observations_follow_aliases_across_partitions(tmp_path: Path) -> None:
+    query, data = _table(tmp_path / "labels.csv")
+    source = "CP2K:vacuum"
+    query.update(export_model=True, coverage=.75, features=[dict(name="g", source=source, unit="Ha")])
+
+    def side(i: int, key: str, origin: str = "first") -> JsonDict:
+        return dict(sample_id=key, gap=(i+1)/100, gap_unit="Ha", task_id=f"task-{i}",
+                    source_sha256=digest([origin, i]))
+
+    def pin(filename: str, rows: list[JsonDict]) -> JsonDict:
+        spec = dict(csv_path=str(tmp_path / filename), source=source, columns={"g": "gap"})
+        _write(dict(rows=spec), rows)
+        return spec
+
+    for i, row in enumerate(data):
+        row.update(element="Zn", species="O", settings_hash="same", reference="ZnO")
+        row["split"] = "test" if i >= 28 else "calibration" if i >= 16 else "train"
+        for field in ("width", "strain", "width_unit", "strain_unit"):
+            del row[field]
+    _write(query, data)
+    pool = dict(csv_path=str(tmp_path / "new.csv"), target=query["target"], descriptor_tables=[
+        pin("observations.csv", [side(29, "held"), side(6, "alias")]),
+    ])
+    _write(dict(rows=pool), [
+        dict(sample_id=k, parent_id=k, material_id=k, rotation_group=k,
+             element="Zn", species="O", settings_hash="same", reference="ZnO")
+        for k in ("alias", "held")
+    ])
+    with _server(tmp_path) as ml:
+        # Identical names, numeric values, task IDs, fitted weights and inference
+        # table. Only the first training run used these exact source bytes.
+        models = []
+        for key in ("other", "first"):
+            query["rows"]["descriptor_tables"] = [pin(
+                key + ".csv", [side(i, row["sample_id"], key) for i, row in reversed(list(enumerate(data)))],
+            )]
+            models.append(ml(query))
+        assert models[0]["receipt"]["artifact_sha256"] == models[1]["receipt"]["artifact_sha256"]
+        request = dict(operation="predict_grouped_v1", features=query["features"], candidates=pool,
+                       interval_policy="supported_only", cache_policy="use", page_size=2,
+                       expected_sha256=models[0]["receipt"]["artifact_sha256"])
+        unrelated = ml(dict(request, artifact=_save(tmp_path / "other.json", models[0])))["receipt"]
+        assert "lower" in unrelated["predictions"][0]
+        assert unrelated["candidate_table"]["records"][0]["training_family_overlap"] is False
+        request["artifact"] = _save(tmp_path / "first.json", models[1])
+        stale = dict(request, expected_pool_sha256=unrelated["page"]["pool_sha256"])
+        assert "prediction_pool_digest_mismatch" in ml(stale)["message"]
+        fresh = ml(request)["receipt"]
+        assert fresh["predictions"] == ml(dict(request, cache_policy="bypass"))["receipt"]["predictions"]
+        before, after = unrelated["predictions"][0], fresh["predictions"][0]
+        assert after["prediction"] == before["prediction"] and "lower" not in after
+        assert after["interval_evidence"]["reasons"] == ["replayed_descriptor_source"]
+        alias, held = fresh["candidate_table"]["records"]
+        assert alias["training_family_overlap"] and alias["replayed_descriptor_samples"] == ["m6"]
+        assert held["linked_partitions"] == ["test"] and held["replayed_descriptor_samples"] == ["m29"]
+
+        # Historical archives still support an exact source-table recheck.
+        # Their original per-file and row digests must remain binding.
+        historical = models[1]["receipt"].copy()
+        historical["table_audit"] = dict(historical["table_audit"])
+        historical["table_audit"].pop("descriptor_source_owners")
+        table = {k: v for k, v in query["rows"].items() if k != "other_targets"}
+        check = dict(operation="grouped_parity_v1", scope="independent_test", source_table=table,
+                     **_save(tmp_path / "legacy.json", historical))
+        assert ml(check)["receipt"]["csv_checked"]
+        table["descriptor_tables"] = [pin("other.csv", [side(i, r["sample_id"], "other") for i, r in enumerate(data)])]
+        assert "parity_source_records_mismatch" in ml(check)["message"]

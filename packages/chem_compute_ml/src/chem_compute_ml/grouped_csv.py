@@ -264,6 +264,11 @@ def _joined_rows(
                 raise ValueError(f"descriptor_repeated_task:{src.source}:{key}")
             if origin.source_sha256 and owners.setdefault(origin.source_sha256.lower(), key) != key:
                 raise ValueError(f"descriptor_repeated_source:{src.source}:{key}")
+            if origin.source_sha256:
+                # Preserve declared per-observation evidence, not a digest
+                # of the whole CSV, task names or inferred value matches.
+                by_source = audit.setdefault("descriptor_source_owners", {})
+                by_source.setdefault(src.source, {})[origin.source_sha256.lower()] = key
             index[key] = number, item
         if missing := set(ids) - index.keys():
             raise ValueError(f"descriptor_missing_sample:{src.source}:{min(missing)}:count={len(missing)}")
@@ -291,10 +296,16 @@ def _joined_rows(
     return rows, audit
 
 
-def expand_csv(raw: JsonDict, table: GroupedCsv, content: TableInput) -> tuple[JsonDict, JsonDict]:
+def expand_csv(
+    raw: JsonDict, table: GroupedCsv, content: TableInput, *, prior_audit: JsonDict | None = None,
+) -> tuple[JsonDict, JsonDict]:
     features = TypeAdapter(list[Column]).validate_python(raw["features"])
     target = Column.model_validate(raw["target"])
     samples, audit = _joined_rows(features, table, content, [target, *table.other_targets])
+    # Older receipts retained only file-level pins. Reproduce their exact
+    # audit for parity/explanation without upgrading the saved evidence.
+    if prior_audit is not None and "descriptor_source_owners" not in prior_audit:
+        audit.pop("descriptor_source_owners", None)
     if table.include_candidates:
         labelled = [i for i, row in enumerate(samples, 2) if "label" in row]
         indices = [i for i, row in enumerate(samples, 2) if "label" not in row]
@@ -336,7 +347,7 @@ def check_training_table(
         include_candidates="candidate_records" in audit, descriptor_tables=table.descriptor_tables,
     )
     raw = receipt["request"]
-    expanded, checked = expand_csv(raw, source, content)
+    expanded, checked = expand_csv(raw, source, content, prior_audit=audit)
     if checked != audit or GroupedRegression.model_validate(expanded) != GroupedRegression.model_validate(raw):
         raise ValueError("parity_source_records_mismatch")
     return checked
@@ -362,6 +373,26 @@ def _formula_columns(batch: GroupedRegression, artifact: JsonDict) -> JsonDict:
                 used.add(node[1])
             pending.extend(node[1:])
     return {f"x{i}": dict(columns[name], used_in_formula=i in used) for i, name in enumerate(selected)}
+
+
+def _descriptor_replay(
+    batch: GroupedRegression, receipt: JsonDict, sources: dict[str, dict[str, str]],
+) -> dict[str, set[str]]:
+    """Intersect exact source pins within one declared method, not across engines."""
+    replay: dict[str, set[str]] = {}
+    if not sources or not (saved := receipt.get("table_audit")):
+        return replay
+    if not isinstance(saved, dict):
+        raise ValueError("invalid_saved_table_audit")
+    previous = TypeAdapter(dict[str, dict[str, str]]).validate_python(saved.get("descriptor_source_owners", {}))
+    # Exclude unlabelled records from a mixed table.
+    known = {row.sample_id for row in batch.rows}
+    for source, owners in sources.items():
+        original = previous.get(source, {})
+        for sha, alias in owners.items():
+            if (owner := original.get(sha)) in known:
+                replay.setdefault(alias, set()).add(owner)
+    return replay
 
 
 def expand_pool(
@@ -421,13 +452,17 @@ def expand_pool(
                         raise ValueError("candidate_poscar_review_too_large_reduce_ids")
                     structures[origin.sample_id] = structure
                 links[origin.poscar_sha256] = structure["structure_fingerprint"]
-        records = _family_records(batch, list(origins), geometry=links)
+        replay = _descriptor_replay(batch, receipt, audit.pop("descriptor_source_owners", {}))
+        records = _family_records(batch, list(origins), geometry=links, replay=replay)
     if aliases:
         audit["formula_columns"] = aliases
     if sources := audit.get("descriptor_tables"):
         # Equal numeric vectors do not make resolved structures or source
         # bindings interchangeable between cached predictions or pages.
-        audit["joined_input_sha256"] = digest([audit["file_sha256"], sources])
+        binding = [audit["file_sha256"], sources]
+        if any("replayed_descriptor_samples" in r for r in records):
+            binding.append(digest(records))
+        audit["joined_input_sha256"] = digest(binding)
     # Project after validating the archived mixed-table audit: don't change
     # its stored rows, or mistake a declared key for verified POSCAR bytes.
     _project_support(records, batch)
@@ -525,6 +560,7 @@ def _review(
 
 def _family_records(
     batch: GroupedRegression, origins: list[_Origin], *, mixed: bool = False, geometry: dict[str, str] | None = None,
+    replay: dict[str, set[str]] | None = None,
 ) -> list[JsonDict]:
     for key in ("sample_id", "task_id", "source_sha256"):
         identity = str.lower if key == "source_sha256" else str
@@ -553,6 +589,18 @@ def _family_records(
             links[row.sample_id] = structure
             partitions.setdefault(structure, set()).add(row.split or "train")
     groups = components([*labelled, *origins], structure_links=links)
+    if replay:
+        from scipy.cluster.hierarchy import DisjointSet
+
+        # Extend the existing components, including any transitive links
+        # through other candidates, without changing the original split.
+        joined = DisjointSet(groups)
+        keys = [r.sample_id for r in labelled] + [origin.sample_id for origin in origins]
+        by_id = dict(zip(keys, groups, strict=True))
+        for alias, prior in replay.items():
+            for owner in prior:
+                joined.merge(by_id[alias], by_id[owner])
+        groups = [joined[g] for g in groups]
     if mixed:
         # Removing an unlabelled bridge must not create apparently independent folds.
         previous: dict[int, int] = {}
@@ -582,6 +630,8 @@ def _family_records(
             training_family_overlap=True if "train" in hits else
             False if known_rotations and parent and origin.material_id and origin.rotation_group else None,
         ))
+        if replay and origin.sample_id in replay:
+            records[-1]["replayed_descriptor_samples"] = sorted(replay[origin.sample_id])
         if fingerprint := links.get(origin.sample_id):
             records[-1].update(structure_fingerprint=fingerprint, structure_partitions=sorted(partitions.get(fingerprint, set())))
     return records

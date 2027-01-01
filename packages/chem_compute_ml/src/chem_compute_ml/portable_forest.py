@@ -624,6 +624,8 @@ def _qualify_intervals(
             reasons.append("descriptor_support_outside_or_unverified")
         if domain.get("seen_id") or key in replayed:
             reasons.append("replayed_sample")
+        if recorded.get("replayed_descriptor_samples"):
+            reasons.append("replayed_descriptor_source")
         if domain.get("seen_structure"):
             reasons.append("known_structure")
         if recorded.get("element") and recorded.get("training_element_status") == "unknown":
