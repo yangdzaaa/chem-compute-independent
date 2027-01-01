@@ -429,11 +429,19 @@ def parse_vasp_real_output_directory(
     forces = ForceMetrics(lattice=constraints.lattice)
     outcar = _parse_outcar_text(outcar_text, forces=forces)
     xml_modes: dict[str, list[str]] = {}
+    method = method_out if contents and "vasprun.xml" in contents else None
+    adsorption = request.run_label in {"clean_slab", "isolated_adsorbate", "slab_adsorbate"}
+    if adsorption and method is None:
+        method = XmlSettings()
     vasprun = _parse_vasprun_text(
         payloads.get("vasprun.xml", b"").decode("utf-8", errors="replace"),
         mode_parameters=xml_modes,
-        method_out=method_out if contents and "vasprun.xml" in contents else None,
+        method_out=method, adsorption=adsorption,
     )
+    if adsorption and method is not None:
+        from chem_compute_vasp.adsorption_method import observation
+
+        vasprun.update(observation(method))
     _bind_static_observations(outcar_text, outcar, xml_modes)
     contcar = _parse_contcar_text(payloads.get("CONTCAR", b"").decode("utf-8", errors="replace"))
     outcar_blockers = _parser_blockers(outcar=outcar, vasprun=vasprun, contcar=contcar)
@@ -741,6 +749,7 @@ def _active_outcar_force(forces: ForceMetrics, constraints: ForceMetrics) -> flo
 
 def _parse_vasprun_text(
     text: str, *, mode_parameters: dict[str, list[str]] | None = None, method_out: XmlSettings | None = None,
+    adsorption: bool = False,
 ) -> dict[str, Any]:
     energy_fields = {
         "e_fr_energy": "free_energy_ev",
@@ -814,8 +823,19 @@ def _parse_vasprun_text(
                 force_value_errors.append(f"nonfinite_row_{row_index}")
                 continue
             forces.append(math.sqrt(sum(value**2 for value in values)))
+    order = {}
+    if adsorption:
+        rows = [rc.findall("c") for rc in root.findall("./atominfo/array[@name='atomtypes']/set/rc")]
+        if rows and all(len(row) >= 2 and (row[0].text or "").strip().isdecimal()
+                        and len(row[0].text or "") < 30
+                        and re.fullmatch("[A-Z][a-z]?", (row[1].text or "").strip()) for row in rows):
+            order = {
+                "species": [(row[1].text or "").strip() for row in rows],
+                "counts": [int(row[0].text or "0") for row in rows],
+            }
     return {
         "xml_valid": True,
+        **({"adsorption_species_blocks": order} if order else {}),
         "calculation_count": len(calculations),
         "generator_version": (root.findtext("./generator/i[@name='version']") or "").strip() or None,
         "xml_error": None,

@@ -2,6 +2,7 @@
 
 import csv
 import io
+import json
 from collections import Counter
 from hashlib import sha256
 from pathlib import Path
@@ -163,3 +164,70 @@ def test_unmarked_plane_does_not_default_to_first_two_vectors(tmp_path):
     assert "document" not in result and result["references"]["projected_area_angstrom2"] is None
     assert result["rows"][0]["energy_ev"] == pytest.approx(-12.1)
     assert "shared_surface_basis_unavailable" in result["rows"][0]["blockers"]
+
+
+def _observed_method(item, blocks, *, gga="PE", channels=None, spin=1):
+    path = Path(item["output_directory"]) / "vasprun.xml"
+    old = path.read_text().split("<calculation>", 1)[1]
+    atomtypes = "".join(f"<rc><c>{n}</c><c>{s}</c></rc>" for s, n in blocks)
+    tags = f'<i name="GGA">{gga}</i><i name="ISPIN">{spin}</i>'
+    if channels is not None:
+        tags += '<i name="LDAU">T</i><i name="LDAUTYPE">2</i>'
+        tags += "".join(f'<v name="{tag}">{v}</v>' for tag, v in channels.items())
+    else:
+        tags += '<i name="LDAU">F</i>'
+    path.write_text(
+        f'<modeling><parameters>{tags}</parameters><atominfo><array name="atomtypes">'
+        f'<set>{atomtypes}</set></array></atominfo><calculation>{old}'
+    )
+
+
+def test_xml_method_conflicts_keep_raw_terms_out_of_series_and_single_delta(tmp_path):
+    args = _series(tmp_path)
+    single, _, double = args["slab_adsorbate"]
+    _observed_method(args["clean_slab"], [("Pt", 1)], channels=dict(LDAUL="2", LDAUU="3.5"))
+    _observed_method(single, [("Pt", 1), ("C", 1)], channels=dict(LDAUL="2 -1", LDAUU="0 3.5"))
+    _observed_method(double, [("Pt", 1), ("C", 2)], gga="91", channels=dict(LDAUL="2 -1", LDAUU="3.5 0"))
+    result = _call(args)
+    assert result["status"] == "blocked" and "document" not in result
+    first, _, last = result["rows"]
+    assert first["energy_ev"] == -12.1 and "adsorption_energy_ev" not in first
+    assert first["blockers"] == ["adsorption_method_mismatch:LDAUU:Pt"]
+    assert last["blockers"] == ["adsorption_method_mismatch:GGA"]
+    review = first["method_review"]
+    assert review["runs"]["isolated_adsorbate"]["source"] == "not_observed"
+    assert review["runs"]["slab_adsorbate"]["task_id"] == "single"
+    assert review["conflicts"] == [dict(roles=["clean_slab", "slab_adsorbate"], element="Pt",
+                                        tag="LDAUU", values=[3.5, 0.0])]
+    rows = list(csv.DictReader(io.StringIO(result["csv"])))
+    assert json.loads(rows[0]["method_conflicts"]) == review["conflicts"]
+    single.pop("adsorbed_faces")
+    single.pop("isolated_reference_units")
+    del args["periodic_boundary_flags"]
+    report = _call(dict(args, slab_adsorbate=single))["report"]
+    assert report["energy_terms_ev"]["slab_adsorbate"] == -12.1
+    assert report["adsorption_energy_ev"] is None and report["method_review"] == review
+
+
+def test_reordered_blocks_match_effective_u_not_slot_or_gas_spin(tmp_path):
+    args = _series(tmp_path)
+    single, _, double = args["slab_adsorbate"]
+    for name in ("POSCAR", "CONTCAR"):
+        path = Path(single["output_directory"]) / name
+        lines = path.read_text().splitlines()
+        lines[5] = "C Pt"
+        lines[9], lines[10] = lines[10], lines[9]
+        path.write_text("\n".join(lines) + "\n")
+        single["expected_" + name.lower() + "_sha256"] = sha256(path.read_bytes()).hexdigest()
+    _observed_method(args["clean_slab"], [("Pt", 1)], channels=dict(LDAUL="2", LDAUU="4", LDAUJ=".5"))
+    _observed_method(args["isolated_adsorbate"], [("C", 1)], spin=2)
+    _observed_method(single, [("C", 1), ("Pt", 1)],
+                     channels=dict(LDAUL="-1 2", LDAUU="9 3.5", LDAUJ="2*0"))
+    # The other task's XML declares an order inconsistent with its own POSCAR and CONTCAR.
+    _observed_method(double, [("C", 2), ("Pt", 1)], channels=dict(LDAUL="-1 2", LDAUU="0 3.5"))
+    result = _call(args)
+    first, _, last = result["rows"]
+    assert first["adsorption_energy_ev"] == pytest.approx(-.6)
+    assert first["method_review"]["runs"]["slab_adsorbate"]["species_order"] == ["C", "Pt"]
+    assert last["blockers"] == ["slab_adsorbate:xml_species_blocks_mismatch"]
+    assert result["document"]["datasets"][0]["points"][0]["x"] == 1

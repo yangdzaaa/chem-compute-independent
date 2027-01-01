@@ -105,6 +105,7 @@ def comparison(arguments: JsonDict, common: JsonDict) -> JsonDict:
                 for k in (
                     "structure_package_ref",
                     "compositions",
+                    "method_review",
                     "force_values_ev_per_ang",
                     "force_threshold_ev_per_ang",
                     "qualification_status",
@@ -184,6 +185,7 @@ def _export(references: JsonDict, rows: list[JsonDict], eligible: list[JsonDict]
         "species",
         "counts",
         "blockers",
+        "method_conflicts",
     ]
     table = StringIO()
     writer = csv.writer(table, lineterminator="\n")
@@ -212,7 +214,8 @@ def _export(references: JsonDict, rows: list[JsonDict], eligible: list[JsonDict]
         return value
 
     for row in rows:
-        writer.writerow([safe(row.get(k)) for k in fields] + [safe(v) for v in shared.values()])
+        exported = dict(row, method_conflicts=row.get("method_review", {}).get("conflicts", []))
+        writer.writerow([safe(exported.get(k)) for k in fields] + [safe(v) for v in shared.values()])
     output: JsonDict = {
         "csv": table.getvalue(),
         "csv_sha256": hashlib.sha256(table.getvalue().encode()).hexdigest(),
