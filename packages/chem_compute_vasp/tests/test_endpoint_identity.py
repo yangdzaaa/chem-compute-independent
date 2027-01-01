@@ -408,3 +408,30 @@ def test_declared_endpoint_evidence_cannot_be_lost_in_component_sum(tmp_path):
     changed = assess_directory(tmp_path, _profile())
     with pytest.raises(ValueError, match="target_species_changed"):
         compute(dict(state, endpoint_identity=changed["endpoint_identity"]))
+
+
+@pytest.mark.parametrize(("initial", "final", "contact"), [
+    ((-.65, .65), (9.35, .65), "retained"),  # one O wraps at the boundary
+    ((-.65, .65), (1.95, 3.25), "declared_equivalent"),
+    ((-.65, .65), (10.65, 1.95), "coordination_migration"),
+    ((.65, 1.95), (9.35, .65), "coordination_migration"),
+])
+def test_equivalent_cu_sites_require_one_mapping_for_both_oxygen_anchors(tmp_path, initial, final, contact):
+    def rows(x):
+        return [(0, 0, 0), (2.6, 0, 0), (x[0], 0, 1.94), (x[1], 0, 1.94)]
+
+    _prepare(tmp_path, rows(final))
+    for name, coords in (("POSCAR", initial), ("CONTCAR", final)):
+        text = _poscar(rows(coords)).replace("Cu OH", "Cu O2").replace("Cu O H\n2 1 1", "Cu O\n2 2")
+        (tmp_path / name).write_text(text)
+    spec = dict(_profile(), method_profile="controlled-O2", periodic_boundary_flags=[True, True, False],
+                hydrogen_owners=[], bonds=[dict(i_1based=3, j_1based=4, min_ang=1.1, max_ang=1.5)])
+    spec["surface_contact"]["equivalent_sites_1based"] = [[1, 2]]
+    result = assess_directory(tmp_path, spec)
+    assert result["geometry"]["surface_contact"]["state"] == contact
+    assert result["geometry"]["bonds"][0]["state"] == "retained"
+    assert result["endpoint_structure"]["reusable_as_new_structure"]
+    assert result["electronic"]["energy_sigma0_ev"] == -10.5
+    eligible = contact != "coordination_migration"
+    assert result["original_species_energy_ev"] == (-10.5 if eligible else None)
+    assert result["retain_original_label"] is eligible

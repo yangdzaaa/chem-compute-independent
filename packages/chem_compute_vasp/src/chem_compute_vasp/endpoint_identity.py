@@ -215,8 +215,13 @@ def surface_contacts(parent: Atoms, atoms: Atoms, spec: JsonDict) -> JsonDict:
     before, initial_min = contacts(parent)
     after, final_min = (before, initial_min) if parent is atoms else contacts(atoms)
 
-    def classes(pairs: list[tuple[int, int]]) -> Counter[tuple[int, int]]:
-        return Counter((i, grouped.get(j, j)) for i, j in pairs)
+    def classes(pairs: list[tuple[int, int]]) -> Counter[tuple[int, tuple[int, ...]]]:
+        # One permutation of equivalent substrate sites must preserve all
+        # anchors together. A shared site cannot split into two equivalent ones.
+        anchors: dict[int, list[int]] = {}
+        for i, j in pairs:
+            anchors.setdefault(j, []).append(i)
+        return Counter((grouped.get(j, j), tuple(indices)) for j, indices in anchors.items())
 
     if not before:
         state = "reference_unbound"
