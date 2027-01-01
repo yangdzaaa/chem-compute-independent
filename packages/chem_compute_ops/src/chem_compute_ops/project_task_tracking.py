@@ -160,6 +160,15 @@ def _early_failure(action: Any, arguments: dict[str, Any], execute: Any, error: 
 def _finish(action: Any, call_arguments: Any, result: dict[str, Any]) -> Any:
     if result.get("recording_error"):
         return {**result, "workbench_projection_error": "task_record_not_committed"}
+    # Project cards are omitted by compact delivery. Surface only the continuation
+    # from this receipt, leaving any operation-specific guidance in place.
+    card = result.get("task_card")
+    if (action in {"prepare", "submit", "status", "collect", "analyze"}
+            and isinstance(card, dict) and card.get("next_call")
+            and result.get("task_record_ref") and not result.get("blockers")
+            and (not result.get("next_action") or result["next_action"] == card.get("next_action"))
+            and (result.get("background_monitor_recording") or {}).get("reason") != "task_context_changed_after_submit"):
+        result.setdefault("next_call", card["next_call"])
     # A proposal (including a failed preflight) is not a task observation.
     # Keep real status and monitor reads visible even when they have no side effects.
     # Legacy read-only analyzers can return a real series without executing a job.

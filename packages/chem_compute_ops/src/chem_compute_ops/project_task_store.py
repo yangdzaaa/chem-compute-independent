@@ -445,6 +445,32 @@ def _task_next_call(record: JsonDict, action: str, *, stop_after: str | None) ->
     engine = context.get("engine")
     if "project_root" not in arguments:
         return None
+    if action == "submit" and engine in {"gaussian", "vasp"} and context.get("backend") == "remote":
+        # Reopen the already staged files, not the structure-generation request.
+        # A preview still has to recheck the remote inputs; it grants no authority.
+        from chem_compute_core.execution_mode import (
+            ExecutionMode,
+            active_execution_mode,
+            configured_execution_mode,
+        )
+
+        if (active_execution_mode() or configured_execution_mode()) is ExecutionMode.CONTROLLED:
+            return None
+        plan = record.get("preparation_plan") or {}
+        pin = _safe_input_identity(record)
+        if (plan.get("engine_adapter_version") or not context.get("remote_workdir")
+                or record.get("job_ids") or record.get("blockers")
+                or not matches_input_identity(pin, record.get("input_identity"))):
+            return None
+        if engine == "gaussian":
+            if set(pin) != {context.get("input_file")}:
+                return None
+        elif not all(plan.get(key) for key in ("input_sha256", "script_sha256", "resource_plan_sha256")):
+            return None
+        return {
+            "tool": "chem_compute_project_submit",
+            "arguments": {**arguments, "engine": engine, "execute": False, "expected_input_identity": pin},
+        }
     arguments["execute"] = True
     if action == "monitor" and (context.get("aimd_run_id") or context.get("openmm_seeds")):
         return {"tool": "chem_compute_project_monitor", "arguments": arguments}

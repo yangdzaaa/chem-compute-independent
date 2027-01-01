@@ -495,6 +495,13 @@ def _gap_summary(data: dict[str, object]) -> dict[str, object]:
 def _receipt_summary(data: dict[str, object]) -> dict[str, object]:
     """Keep a bounded reason beside a pending status in text-only clients."""
     summary = _pick(data, ("status", "call_status", "result_status", "action", "task_id", "job_id"), 128)
+    if (data.get("contract_version") == "chem.mcp.project-facade.v1"
+            and data.get("action") in ("prepare", "submit", "status", "collect", "analyze")
+            and isinstance(call := data.get("next_call"), dict)
+            and str(call.get("tool")).startswith("chem_compute_project_")
+            and isinstance(args := call.get("arguments"), dict)
+            and data.get("task_id") and args.get("task_id") == data["task_id"]):
+        summary.update(_pick(data, ("next_call",), 1536))
     if data.get("call_status") == "error" and isinstance(error := data.get("error"), dict):
         summary.update(_pick(data, ("handler_executed",), 8))
         summary["error"] = _execution_error(error) or _pick(error, ("code", "retryable"), 128)

@@ -704,6 +704,9 @@ def _compact_project_receipt(payload: JsonDict) -> JsonDict:
             if reused and status != "already_running":
                 receipt["submission_reused"] = True
             receipt.update(reuse_fields)
+            card = payload.get("task_card")
+            if isinstance(card, dict) and card.get("next_call") and payload.get("next_call") == card["next_call"]:
+                receipt["next_call"] = card["next_call"]
             monitor = payload.get("background_monitor")
             if isinstance(monitor, dict) and (monitor.get("status") or monitor.get("monitor_id")):
                 receipt["background_monitor"] = {
@@ -1095,6 +1098,7 @@ def _project_collect_parse_receipt(payload: JsonDict) -> JsonDict:
             "files_written",
             "collect_executed",
             "analysis_id",
+            "next_call",
             "task_record_ref",
             "calculation_id",
             "output_origin",
