@@ -2079,7 +2079,7 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
             "分段续跑时按用户顺序核对交接结构。可按离子步提取候选结构。Review relaxation progress, restart artifacts, force windows and declared contacts. "
             "compact=true locates NELM contacts, failed SCF steps and recent active force and atom motion. "
             "Use ionic_iterations to inspect specific completed OUTCAR force tables. "
-            "指定 adsorbate_indices_1based 看吸附物逐步最近的未选原子、距离与受力。复核迁移或脱附。 "
+            "指定 adsorbate_indices_1based 逐步查看吸附物与未选原子的最短距离、对应原子对和受力。复核迁移或脱附。 "
             "Without OUTCAR, step_review.oszicar locates the last segment's printed electronic N "
             "and footer lines; counts do not establish convergence or justify an ALGO change. "
             "Optional step_forecast checks an upper bound against separate local trajectories "
