@@ -86,3 +86,52 @@ def test_notebook_executes_beside_reviewed_input_when_requested(tmp_path):
     assert result["status"] == "completed", result.get("stderr")
     assert "1,2" in nbf.read(output, as_version=4).cells[0].outputs[0].text
     assert not nbf.read(source, as_version=4).cells[0].outputs
+
+
+def test_stretch_comparison_maps_rotated_isotopologue_and_does_not_match_by_order():
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+
+    # Synthetic orthogonal bond stretches. Right frame is rotated 90 degrees,
+    # atom order H(2), O, D(1); target vector also changes sign and scale.
+    peaks = [
+        dict(frequency=1500, displacement=[[0, 0, 0], [0, 1, 0], [1, 0, 0]]),
+        dict(frequency=3500, displacement=[[0, -1, 0], [0, 0, 0], [0, 16, 0]]),
+        dict(frequency=3700, displacement=[[-1, 0, 0], [16, 0, 0], [0, 0, 0]]),
+    ]
+    left = dict(elements=["O", "H", "H"], masses_u=[16, 1, 1],
+                positions_angstrom=[[0, 0, 0], [1, 0, 0], [0, 1, 0]])
+    right = dict(elements=["H", "O", "H"], masses_u=[1, 16, 2],
+                 positions_angstrom=[[0, 1, 0], [1, 1, 0], [1, 2, 0]], peaks=[
+                     dict(frequency=1400, displacement=[[0, 1, 0], [0, 0, 0], [-1, 0, 0]]),
+                     dict(frequency=2700, displacement=[[0, 0, 0], [0, 2, 0], [0, -16, 0]]),
+                     dict(frequency=3500, displacement=[[-16, 0, 0], [1, 0, 0], [0, 0, 0]]),
+                 ])
+    spec = dict(left=left, right=right, atom_map=[1, 2, 0], bond=[0, 1])
+    args = dict(peaks=peaks, step=100, stretch_comparison=spec)
+    process = start_mcp_server("compute")
+    try:
+        initialize_mcp(process)
+        reply = call_mcp_tool(process, "chem_compute_call_tool", dict(
+            server="spectroscopy", tool="spectroscopy_broaden_ir", arguments=args), 2)
+        assert reply["call_status"] == "ok", reply
+        review = reply["result"]["stretch_review"]
+        assert review["status"] == "candidate"
+        assert review["left"]["index"] == 2 and review["right"]["index"] == 1
+        assert review["delta_frequency_cm1"] == -1000
+        assert review["absolute_cartesian_overlap"] > .99
+        assert review["mass_changes"] == [dict(left_index=1, right_index=2, element="H",
+                                               left_u=1, right_u=2)]
+    finally:
+        process.communicate(timeout=20)
+
+    broaden = load_mcp_module("servers.spectroscopy").spectroscopy_broaden_ir
+    for change in (
+        dict(atom_map=[1, 0, 2]), dict(atom_map=[1, 2, 2]),
+        dict(left={k: v for k, v in left.items() if k != "masses_u"}),
+        dict(right=dict(right, peaks=[dict(frequency=p["frequency"]) for p in right["peaks"]])),
+        dict(right=dict(right, peaks=[right["peaks"][1]] * 3)),
+    ):
+        result = broaden(dict(args, stretch_comparison=dict(spec, **change)))
+        assert result["xy"] and result["right_spectrum"]["xy"]
+        assert result["stretch_review"]["status"] == "unassigned"
+        assert "delta_frequency_cm1" not in result["stretch_review"]
