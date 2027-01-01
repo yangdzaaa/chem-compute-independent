@@ -2571,7 +2571,26 @@ def _surface_option(schema: JsonDict) -> JsonDict:
     other = dict(schema, properties={**properties, "slab_adsorbate": series},
                  description="Other surface with its own clean slab and the same isolated reference. "
                              "Use one-element slab_adsorbate arrays on both sides. Difference is other minus first.")
-    return dict(schema, properties={**properties, "compare_surface": other})
+    pair = {**series, "minItems": 2, "maxItems": 2}
+    return dict(schema, required=["task_id", "slab_adsorbate"], properties={
+        **properties, "compare_surface": other,
+        "configuration_only": {
+            "const": True,
+            "description": "Two covered runs only, second minus first. Declare one shared method_profile_ref "
+                           "(including sampling and potentials), structure_package_ref (same slab) and "
+                           "reference_state_ref (same adsorbate unit). Provide both builder manifests or "
+                           "substrate_indices_1based for the same ordered starting slab. No reference energies read.",
+        },
+        "substrate_indices_1based": {"type": "array", "items": {"type": "integer", "minimum": 1},
+                                    "minItems": 1, "uniqueItems": True},
+    }, oneOf=[
+        {"required": schema["required"],
+         "not": {"anyOf": [{"required": ["configuration_only"]}, {"required": ["substrate_indices_1based"]}]}},
+        {"required": ["configuration_only", "periodic_boundary_flags", "method_profile_ref",
+                      "structure_package_ref", "reference_state_ref"],
+         "properties": {"slab_adsorbate": pair, "compare_surface": False, "isolated_reference_units": False,
+                        "plot_basis": False}},
+    ])
 
 
 def execution_tools(_handlers) -> list[ToolSpec]:
@@ -2579,6 +2598,7 @@ def execution_tools(_handlers) -> list[ToolSpec]:
         ToolSpec(
             name="vasp_real_adsorption_qualify",
             description=(
+                "缺裸面或气相参考时用 configuration_only 比较同基底同覆盖度的两构型能差, 不是绝对吸附能。"
                 "比较 CO 等多构型吸附能与覆盖度。用 endpoint_check 复核弛豫末态: "
                 "顶位、桥位是否跑位或换位, 区分迁移、疑似解离和失去接触 (待查脱附)。"
                 "Read VASP clean slab, isolated adsorbate and covered outputs; check hashes/convergence. "

@@ -336,6 +336,11 @@ def test_builder_to_initial_site_ticks_and_reopened_energy_plot(tmp_path, monkey
     args.update(slab_adsorbate=[*items, double], periodic_boundary_flags=[True, True, False])
     result = _call(args)
     assert result["status"] == "review", result["rows"]
+    config = dict(args, configuration_only=True, slab_adsorbate=items)
+    del config["clean_slab"], config["isolated_adsorbate"]
+    relative = _call(config)
+    assert relative["configuration_comparison"]["delta_ev_per_cell"] == pytest.approx(-.2)
+    assert relative["rows"][1]["substrate_indices_1based"] == [1, 2]
     one, two, other = result["rows"]
     assert one["initial_site"]["slab_atoms_1based"] == [2]
     assert two["initial_site"]["source_sha256"] == "sha256:" + sha256(slab.read_bytes()).hexdigest()
@@ -811,3 +816,56 @@ def test_signed_reference_balance_never_rewrites_a_reaction(tmp_path):
     assert row["reference_balance"]["units_for_atom_balance"] == "2"
     assert row["energy_ev"] == -13.8 and "adsorption_energy_ev" not in row
     assert json.loads(next(csv.DictReader(io.StringIO(wrong["csv"])))["reference_balance"]) == row["reference_balance"]
+
+
+def test_covered_pair_without_bare_or_gas_is_not_absolute_adsorption(tmp_path):
+    from .test_static_output_parse import FINAL_CYCLE, IONIC_MARKER, _static_texts
+
+    args = _series(tmp_path)
+    one, _, two = args["slab_adsorbate"]
+    other = dict(one, task_id="other", execution_evidence_ref="exec.other")
+    directory = _write_run(tmp_path, "other", -12.35, atoms=(0, 1))
+    other["output_directory"] = str(directory)
+    for name in ("POSCAR", "CONTCAR"):
+        path = directory / name
+        path.write_text((tmp_path / "single" / name).read_text().replace("0.500000", "0.400000"))
+        other["expected_" + name.lower() + "_sha256"] = sha256(path.read_bytes()).hexdigest()
+    _sync_force_positions(directory)
+    args.update(configuration_only=True, slab_adsorbate=[one, other], substrate_indices_1based=[1])
+    del args["clean_slab"]
+    result = _call(args)
+    assert result["missing_for_absolute"] == ["clean_slab"]
+    assert result["adsorption_energy_ev"] is None
+    assert result["configuration_comparison"]["delta_ev_per_cell"] == pytest.approx(-.25)
+    del args["isolated_adsorbate"]
+
+    def pair(**changes):
+        return _call(dict(args, **changes))["configuration_comparison"]
+
+    assert pair(slab_adsorbate=[other, one])["delta_ev_per_cell"] == pytest.approx(.25)
+    for replacement, reason in (
+        (two, "changed_isolated_reference_units"),
+        (dict(other, adsorbed_faces=2), "changed_adsorbed_faces"),
+        (dict(other, structure_package_ref="another"), "covered_2:different_structure_package"),
+        (dict(other, expected_contcar_sha256="0"*64), "covered_2:contcar_hash_mismatch"),
+    ):
+        mismatch = pair(slab_adsorbate=[one, replacement])
+        assert "delta_ev_per_cell" not in mismatch and reason in mismatch["blockers"]
+
+    for item in (one, other):
+        out = Path(item["output_directory"]) / "OUTCAR"
+        out.write_text(out.read_text().replace(IONIC_MARKER, "").replace(
+            " TOTAL-FORCE", " NSW = 0\n IBRION = -1\n" + FINAL_CYCLE + " TOTAL-FORCE"
+        ))
+        xml = out.with_name("vasprun.xml")
+        xml.write_text(_static_texts()[1].split("<calculation>")[0] + "<calculation>" +
+                       xml.read_text().split("<calculation>")[1])
+        if item is one:
+            assert "changed_geometry_evidence" in pair()["blockers"]
+    fixed = pair()
+    assert fixed["geometry_evidence"] == "static" and fixed["delta_ev_per_cell"] == pytest.approx(-.25)
+    xml.write_text(xml.read_text().replace("<parameters>", '<parameters><i name="ENCUT">450</i>'))
+    assert "changed_method_parameters" in pair()["blockers"]
+    xml.write_text(xml.read_text().replace("<modeling>", '<modeling><kpoints><generation param="Gamma">'
+                                           '<v name="divisions">4 4 1</v></generation></kpoints>'))
+    assert "changed_kpoints_generation" in pair()["blockers"]

@@ -73,7 +73,7 @@ def _reference_formula(run: JsonDict) -> str:
     return formula if 0 < len(formula) <= 12 else "see CSV"
 
 
-def _initial_site(row: JsonDict, item: JsonDict) -> JsonDict:
+def _initial_site(row: JsonDict, item: JsonDict, *, components: bool = False) -> JsonDict:
     """Bind only the submitted POSCAR; this is not a relaxed occupation check."""
     from servers.vasp_force_identity import candidate_rows
 
@@ -90,6 +90,11 @@ def _initial_site(row: JsonDict, item: JsonDict) -> JsonDict:
             return dict(unverified, reason="initial_poscar_hash_unverified")
         site: JsonDict = {}
         checksum, rows, directed = candidate_rows(manifest, content, site=site)
+        if components:
+            site["component_sources"] = sorted({
+                (r["role"], r["source_sha256"], r.get("source_record_sha256", "")) for r in rows
+            })
+            site["substrate_indices_1based"] = [r["poscar_index"] + 1 for r in rows if r["role"] == "substrate"]
         if directed:
             site["slab_atoms_1based"] = [
                 rows[i]["source_atom_index"] + 1 for i in directed["substrate_indices"]
@@ -288,6 +293,121 @@ def _increments(rows: list[JsonDict], references: JsonDict, runs: dict[int, Vasp
             row["incremental_adsorption_energy_ev"] = value
         else:
             step["reason"] = "non_finite_increment"
+
+
+def compare_configurations(arguments: JsonDict) -> JsonDict:
+    """Pair covered cells directly. Neither a missing nor an unused reference is zero."""
+    from chem_compute_vasp.adsorption_method import adsorption_method_review
+    from chem_compute_vasp.text_output import stream_vasprun_summary
+
+    from servers.structure_poscar import _parse_poscar_bytes
+
+    items = arguments["slab_adsorbate"]
+    flags = arguments["periodic_boundary_flags"]
+    if not isinstance(items, list) or len(items) != 2 or sum(flags) != 2:
+        raise ValueError("configuration_only_requires_two_runs_and_surface_axes")
+    refs = {k: arguments[k] for k in ("method_profile_ref", "structure_package_ref", "reference_state_ref")}
+    if not all(v.strip() for v in refs.values()):
+        raise ValueError("declare_shared_method_surface_and_adsorbate_unit")
+    issues = []
+    runs = {}
+    rows = []
+    for i, item in enumerate(items, 1):
+        key = f"covered_{i}"
+        root = Path(item["output_directory"]).expanduser()
+        poscar = root / "POSCAR"
+        payload = {"POSCAR": poscar.read_bytes()} if poscar.is_file() else {}
+        run = runs[key] = parse_vasp_real_output_directory(
+            VaspRealOutputDirectoryRequest.model_validate(item), contents=payload, check_endpoint=True,
+        )
+        data = run.parsed_result.data
+        row = _source(run)
+        row.update(index=i, isolated_reference_units=item["isolated_reference_units"],
+                   adsorbed_faces=item.get("adsorbed_faces"), endpoint_frame=data["outcar_summary"]["endpoint_frame"],
+                   cell_angstrom=data["contcar_summary"].get("lattice_angstrom"), blockers=data["parser_blockers"])
+        rows.append(row)
+        issues.extend(f"{key}:{reason}" for reason in row["blockers"])
+        if row["geometry_evidence"] == "unverified" or row["energy_ev"] is None:
+            issues.append(f"{key}:unconfirmed_result")
+        if item.get("structure_package_ref", refs["structure_package_ref"]) != refs["structure_package_ref"]:
+            issues.append(f"{key}:different_structure_package")
+        if not row["adsorbed_faces"] or not item.get("coverage_known", arguments.get("coverage_known")):
+            issues.append(f"{key}:coverage_unknown")
+        indices = arguments.get("substrate_indices_1based")
+        if item.get("candidate_manifest_path"):
+            site = row["initial_site"] = _initial_site(row, item, components=True)
+            mapped = site.get("substrate_indices_1based")
+            if not mapped or (indices and sorted(indices) != sorted(mapped)):
+                issues.append(f"{key}:unverified_substrate_map")
+            indices = mapped
+            if "endpoint_check" in arguments:
+                row["final_site"] = _endpoint(row, item, arguments["endpoint_check"], flags, {})
+        if row["geometry_evidence"] == "ionic_converged":
+            force = data["force_summary"]["outcar_active_max_force_ev_per_ang"]
+            if force is None:
+                force = data["force_summary"]["selected_max_force_ev_per_ang"]
+            row["max_force_ev_per_ang"] = force
+            if force is None or force > arguments.get("force_threshold_ev_per_ang", .05):
+                issues.append(f"{key}:relaxed_force_threshold_not_met")
+        if "vasprun.xml" in row["output_sha256"]:
+            xml = stream_vasprun_summary(root / "vasprun.xml")
+            if xml["status"] != "ok" or xml["source_sha256"] != row["output_sha256"]["vasprun.xml"]:
+                issues.append(f"{key}:settings_source_unverified")
+            row["kpoints_generation"] = xml.get("kpoints_generation")
+            settings = xml.get("method_settings", {}).get("parameters", {})
+            row["method_parameters"] = {
+                k: settings[k] for k in ("GGA", "METAGGA", "ENCUT", "ENMAX", "ISPIN", "NELECT", "ISMEAR",
+                                         "SIGMA", "IVDW", "LSORBIT", "LNONCOLLINEAR", "LDIPOL", "IDIPOL")
+                if k in settings
+            }
+        if indices and "POSCAR" in payload:
+            pos = _parse_poscar_bytes(payload["POSCAR"])
+            symbols = pos["atom_symbols"]
+            if 0 < len(indices) < len(symbols) and max(indices) <= len(symbols):
+                slab = set(indices)
+                row["substrate_indices_1based"] = sorted(slab)
+                adsorbate = Counter(symbol for j, symbol in enumerate(symbols, 1) if j not in slab)
+                if any(n % row["isolated_reference_units"] for n in adsorbate.values()):
+                    issues.append(f"{key}:non_integral_atoms_per_reference_unit")
+                basis = [pos["lattice"], symbols, [(j, pos["fractional"][j-1]) for j in sorted(slab)]]
+                if row["geometry_evidence"] != "static":
+                    basis.append(pos["selective_flags"])
+                row["input_slab_sha256"] = hashlib.sha256(json.dumps(basis).encode()).hexdigest()
+        if not row.get("input_slab_sha256"):
+            issues.append(f"{key}:provide_builder_manifest_or_substrate_indices_1based")
+    a, b = rows
+    if a["task_id"] == b["task_id"] or a["output_directory"] == b["output_directory"]:
+        issues.append("duplicate_covered_run")
+    for field in ("species", "counts", "cell_angstrom", "isolated_reference_units", "adsorbed_faces",
+                  "geometry_evidence", "energy_source", "input_slab_sha256", "method_parameters", "kpoints_generation"):
+        if a.get(field) != b.get(field):
+            issues.append(f"changed_{field}")
+    if a.get("initial_site", {}).get("component_sources") != b.get("initial_site", {}).get("component_sources"):
+        issues.append("changed_builder_sources")
+    method = adsorption_method_review(runs)
+    issues.extend(method["blockers"])
+    pair = dict(status="unavailable", blockers=issues, method_review=method,
+                difference="second_minus_first", energy_convention="electronic_free_energy_TOTEN_or_e_fr_energy",
+                declared_common_basis=refs, periodic_boundary_flags=flags)
+    if not issues:
+        delta = b["energy_ev"] - a["energy_ev"]
+        if not math.isfinite(delta):
+            raise ValueError("non_finite_configuration_difference")
+        pair.update(status="review", geometry_evidence=a["geometry_evidence"], delta_ev_per_cell=delta,
+                    delta_ev_per_declared_unit=delta / a["isolated_reference_units"],
+                    cancellation="Only with the same clean cell and n identical reference units: "
+                                 "(E2 - Eclean - n Eref) - (E1 - Eclean - n Eref) = E2 - E1.")
+    return dict(
+        status="partial" if issues else "review", task_id=arguments["task_id"], tool="vasp_real_adsorption_qualify",
+        rows=rows, configuration_comparison=pair, adsorption_energy_ev=None,
+        references_not_read=["clean_slab", "isolated_adsorbate"],
+        missing_for_absolute=[k for k in ("clean_slab", "isolated_adsorbate") if k not in arguments],
+        scope="Covered cell difference under declared common method, sampling and reference unit. "
+              "Per unit means per molecule only for a one-molecule reference. XML checks "
+              "are partial; verify POTCAR and k grid. Static is fixed geometry. No final site assignment, "
+              "absolute adsorption energy, incremental binding, stability or thermochemical free energy.",
+        publication_ready=False, can_promote_to_success=False, can_promote_to_claim_evidence=False,
+    )
 
 
 def compare_surfaces(left: JsonDict, first: JsonDict, right: JsonDict, second: JsonDict) -> JsonDict:
