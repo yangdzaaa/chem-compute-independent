@@ -10,6 +10,7 @@ description: Design and execute reaction-kinetics models through Chem Compute, d
 只比较吸附自由能或限制电位时转[电催化](../chem-electrocatalysis/SKILL.md)。需要从势垒、速率或实验时间序列推断动力学时，先核对文末的守恒、参照和统计条件，再从[工作流](references/workflows.md)按以下标题选读，不必通读。
 
 - 已有反应器进出口流量、想核对论文选择性：查[流量与分母](references/workflows.md#flow-basis)。实测流量不是 Cantera 的界面速率。
+- 已有 Cantera 温扫回执，问升温后进料消耗是否加快：在[工作流](references/workflows.md)查 `cantera-rate-plot`，再用同一份回执查 `cantera-reaction-flux`。净消耗是负的净生成速率取反；通量分项不能代替扰动灵敏度。
 - 已有表面反应机理文件，比较不同温度下的产物速率：查 `cantera-project-surface`（项目 YAML）。用 `cantera_surface`，不要把文件路径填进结构化网络用的 `cantera_mapped`。
 - 反应证据、项目谱系与成本：`Check reaction evidence`、`Inspect the cost`、`Closed single-site`。
 - 晶格事件、空间关联、续算：`Run and resume spatial kMC`。

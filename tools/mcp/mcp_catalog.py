@@ -1493,8 +1493,9 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
         ToolSpec(
             name="chem_compute_campaign_plan_followups",
             description=(
-                "进出口摩尔流量、甲烷 CH4 转化率与一氧化碳 CO 碳收率核算: flow_review。"
-                "Cantera 反应灵敏度: 区分净消耗通量与控速步骤, 比较前因子扰动的敏感性 (rate_sensitivity)。"
+                "Cantera 温扫: 固定进料下比较升温前后的净生成与消耗速率 (rate_plot), 分解反应通量 (reaction_flux)。"
+                "进出口摩尔流量、甲烷 CH4 转化率与 CO 碳收率核算: flow_review。"
+                "前因子扰动的敏感性 (rate_sensitivity): 区分反应灵敏度与控速步骤。"
                 " Plan follow-ups and evaluate gated handoffs. For scientific handoffs use a nonblank task_id"
                 " and consistent PASS evidence in gate_status or gate.status. In bridge_batch, malformed"
                 " or cyclic dependencies block the affected branches. Recheck legacy bridge snapshots"
@@ -1517,7 +1518,9 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
                 " For model=open, discover schema=potential_protocol for potential or bulk activity"
                 " steps, or schema=condition_sweep for paged conditions including reservoir cases."
                 " Use schema=backend_probe for availability. For gated microkinetics, request"
-                " handoff.cantera_schema=surface|mapped|compare|reaction_flux|rate_sensitivity for native Cantera;"
+                " handoff.cantera_schema=surface|mapped|compare|rate_plot|reaction_flux|rate_sensitivity for Cantera."
+                " Reuse the same saved cantera_surface required_followups[0] as prediction in handoff.cantera_rate_plot"
+                " and handoff.cantera_reaction_flux at recorded temperatures and time_s; flux is not rate control;"
                 " use handoff.cantera_rate_sensitivity for log sensitivity from three saved project YAML runs or"
                 " handoff.catmap_schema=export|readback for an external CatMAP run."
                 " Schema discovery performs no calculation. Inspect the returned operation type"

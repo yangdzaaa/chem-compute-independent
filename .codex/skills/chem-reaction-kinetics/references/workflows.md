@@ -2541,6 +2541,8 @@ Keep the parent prediction when handing off `temperature_comparison`: its `prove
     "time_s":0.0001,"limit":8}}}}
 ```
 
+从温扫图追溯原因时，复用同一个 `prediction` 对象。按目标物种的 `document.datasets[].points` 遍历有效点，把各点的 `x` 传给 `temperature_k`，把 `prediction.temperature_comparison.transient_horizon_s` 传给 `time_s`（仅瞬态）。逐点核对 `net` 与图中有符号的 `y`，直接读 `contributions[].equation` 和 `reaction_index`，不手填反应号。消耗变快可能来自消耗增加或生成减少；若要判断控速，另查该温度、时刻和进料匹配的扰动记录，不能借用别的温度。
+
 若问“同一产物瞬态净生成为什么变小”，对同一份回执、温度和物种分别查两个已存时刻，核对 `source.prediction_sha256`、`source.denominator_species`（原产物列表，不对本次通量归一化）及单位。比较 `production` 和 `consumption` 的变化。参考温度用 `source.history_index` 对应的已存正逆反应进度速率，不用后续稳态值；其他温度在已存终态复算。两者均用同版 Cantera 和同摘要机理核对覆盖度、温度、压力和固定进料下的瞬时速率，**不积分、不插值**。项目机理须显式重给原 `project_mechanism: {path, sha256}`。按原 `reaction_equations` 的零基 `reaction_index` 查式，不合并同式不同反应。正逆反应进度速率为 f、r，气体反应物和产物系数为 a、b，则生成为 bf+ar、消耗为 af+br，净值为生成减消耗，单位 kmol m⁻² s⁻¹。按生成加消耗降序列出至多 `limit` 项，总数值含省略项。查看 `recorded.raw_rate` 和 `gas_flux_status`；未分辨值不作方向判断。缺条件、版本或摘要不符时不要套用其他机理，回看原记录。分项不等于总收率或速率控制度。
 
 ### Cantera 前因子扰动 · 复用基线和正负对照估计瞬态灵敏度
