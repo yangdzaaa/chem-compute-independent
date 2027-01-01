@@ -393,6 +393,7 @@ def tools() -> list[ToolSpec]:
                     }, required=["center"]) | {"description": "固定分子跨帧提取。One molecular MSD run: extract the whole bonded group containing this global atom, without any radius or nearest-water ranking. Optional isolated PySCF bridge_batch draft requires confirmed elements and all four explicit fields. Supply actual source gate per item after review. No execution."},
                     "shell":object_schema({
                         "nearest_water": object_schema({
+                            "scan_changes": {"type":"boolean","description":"List water_shell_events.changes over distinct extracted observations: compare nearest-atom and center-to-oxygen ranking and membership, independent of fixed_oxygen_id. Copy one turnover_frames pair to extract_turnover."},
                             "fixed_oxygen_id": atom_index | {
                                 "description":"Override nearest ranking with one complete partner water by zero-based global oxygen ID. Must be in the shell by any atom. No fallback or radius change; check selection and status on each frame."},
                             "symbols": {"type":"array","minItems":1,"items":{"type":"string","minLength":1},
@@ -531,7 +532,7 @@ def tools() -> list[ToolSpec]:
                                 "times_ps":{**edges,"maxItems":2},
                             },required=["axis","bounds_nm","basis","entered","left","joined_frames","times_ps"]),
                         },required=["seed","source_segment","source_frame","joined_frame","time_ps","segment_sha256","topology_sha256"]),
-                        "description":"Copy rdf.turnover_frames, water_shell_change.turnover_frames or slab_exchange.changes[].turnover_frames (before and/or after) instead of extract for one XTC/TRR detail=msd. Tracks the original source and exact time across changes in discard_ps or stride. No nearest substitution.",
+                        "description":"Copy rdf.turnover_frames, water_shell_change.turnover_frames, water_shell_events.changes[].turnover_frames or slab_exchange.changes[].turnover_frames (before and/or after) instead of extract for one XTC/TRR detail=msd. Tracks the original source and exact time across changes in discard_ps or stride. No nearest substitution.",
                     },
                     "extract": {**indices, "description": "Zero-based selected frame indices. Density returns indexed raw frames without reconstructing continuous coordinates. Molecular MSD on TRR/XTC also returns whole_molecules (global particle_ids, bonded positions_nm, symbols only if verified against OpenMM atomic numbers)."},
                     "site_tracking": {

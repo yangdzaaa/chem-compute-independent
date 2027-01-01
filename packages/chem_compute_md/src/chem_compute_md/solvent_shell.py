@@ -1,6 +1,7 @@
 """Per-replica whole-molecule coordination around an interfacial atom."""
 
 from collections import Counter
+from itertools import pairwise
 
 import numpy as np
 
@@ -298,7 +299,7 @@ def water_candidates(frames, request, sources, atoms):
             if g is not central
             and sorted(elements[i] for i in g["particle_ids"]) == ["H", "H", "O"]
         ]
-        if len(frames) == 2:
+        if len(frames) == 2 or request.get("scan_changes"):
             pair.append({
                 tuple(sorted(g["particle_ids"])): next(i for i in g["particle_ids"] if elements[i] == "O")
                 for g in waters
@@ -449,6 +450,67 @@ def water_shell_change(frames, pair, sources, binding, vectors):
             before_nm=float(start), after_nm=float(end), delta_nm=float(end - start),
         ))
     return change
+
+
+def _rank_change(before, after):
+    """Distance maps keyed by (whole particle tuple, oxygen ID)."""
+    def closest(group):
+        if not group:
+            return None
+        ids, oxygen = min(group, key=lambda key: (group[key], key[0]))
+        return dict(oxygen_id=oxygen, particle_ids=list(ids), distance_nm=group[ids, oxygen])
+
+    first, last = closest(before), closest(after)
+    return dict(
+        entered=sorted(o for _, o in after.keys() - before.keys()),
+        left=sorted(o for _, o in before.keys() - after.keys()),
+        nearest_before=first, nearest_after=last,
+        rank_changed=bool(first and last and first["particle_ids"] != last["particle_ids"]),
+    )
+
+
+def water_shell_events(frames, groups, sources, binding, vectors):
+    """Read only the selected endpoints; keep fixed partner handoffs out of the ranking."""
+    result = dict(
+        status="observed", center=frames[0]["shell"]["center"],
+        radius_nm=frames[0]["shell"]["radius_nm"], changes=[], skipped=[],
+        scope="Distinct selected frames in time order, not unsampled dynamics. Entered/left "
+              "are oxygen IDs. Each metric defines both membership and rank within radius. "
+              "Rank changes require two nonempty shells; ties by first global particle ID.",
+    )
+    if len(groups) != len(frames):
+        return dict(result, status="needs_symbols")
+    if binding:
+        result["trajectory_sha256"] = binding["trajectory_sha256"]
+    unique = {f["joined_frame"]: i for i, f in enumerate(frames)}
+    ordered = [unique[k] for k in sorted(unique)]
+    result["observations"] = len(ordered)
+    if len(ordered) < 2:
+        return dict(result, status="insufficient_distinct_frames")
+    for i, j in pairwise(ordered):
+        change = water_shell_change(
+            [frames[i], frames[j]], [groups[i], groups[j]], sources, binding, vectors
+        )
+        if change["status"] != "observed":
+            result["status"] = "incomplete"
+            result["skipped"].append(dict(frames=change["frames"], reason=change["status"]))
+            continue
+        rows = change["entered"] + change["left"] + change["retained"]
+        atoms, oxygens = [], []
+        for index, key in ((i, "before_nm"), (j, "after_nm")):
+            distances = {
+                tuple(sorted(m["particle_ids"])): m["distance_nm"]
+                for m in frames[index]["shell"]["members"]
+            }
+            atoms.append({(ids, o): distances[ids] for ids, o in groups[index].items()})
+            oxygens.append({
+                (tuple(row["particle_ids"]), row["oxygen_id"]): row[key]
+                for row in rows if row[key] <= result["radius_nm"]
+            })
+        metrics = dict(any_atom=_rank_change(*atoms), oxygen=_rank_change(*oxygens))
+        if any(v["entered"] or v["left"] or v["rank_changed"] for v in metrics.values()):
+            result["changes"].append(dict(turnover_frames=change["turnover_frames"], **metrics))
+    return result
 
 
 def annotate_shell_bonds(change, frames, spec, symbols, vectors):

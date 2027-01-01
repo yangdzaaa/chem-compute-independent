@@ -426,7 +426,11 @@ OpenMM 8.6 的 [DCDReporter](https://github.com/openmm/openmm/blob/master/wrappe
 - 最近水没换，但 `left` 非空：有别的水离壳。即使中心到该水氧的距离略缩短，最近的氢也可能退到半径外。只有退出不能说有另一颗补入。排名和成员也可能同时变化，分开报告。
 - `no_water_in_radius` 表示半径内没有候选，不扩大半径补齐；缺元素或跨段身份未验证时不能据缺失字段判断换水。
 
-不知道何时变化时，先一次 `extract` 多帧，以上述字段中的前三项加 `indexed_snapshots.shell.members.particle_ids` 扫描。成员表含中心和可能的非水分子；最近水或成员集合变化的相邻观测，再取原窗口对应的两帧按上法确认。不要把 `joined_frame` 当作抽稀后的索引。只报告观测时刻之间的净变化，不推断帧间过程或驻留寿命。
+**自动挑前后帧。** 不知道何时变化时，在 `shell.nearest_water` 加 `"scan_changes":true`，一次 `extract` 取窗口中连续多帧（分批时相邻批重叠一帧），用 `fields=["water_shell_events"]`。核对 `status` 和 `skipped`。按 joined_frame 排序去重，仅比较相邻选中观测；抽稀间隙未知。读 `changes[]`：
+
+- `any_atom` 和 `oxygen` 分别用中心到最近原子、中心到水氧的最小镜像距离，同一半径下各自决定入层和排名。只有中心为氧时后者才是 O–O。两者均按完整水身份比较，独立于固定分片选择。
+- 找出层用 `left`，入层用 `entered`（均为氧 ID）；只找排名变化用 `rank_changed=true` 且这两个列表均为空。比较 `nearest_before/after`，任一端空壳不算换排名。两种变化可同时发生。
+- 取所需事件的 `turnover_frames` 原样放入 `extract_turnover` 替代 `extract`，沿用来源与时钟，恢复上面的两帧字段；需要氧口径时同时保留 `water_shell_events`，普通 `water_shell_change` 成员按任一原子入层。只报告观测间净变化，不推断帧间过程或驻留寿命。
 
 **比较两帧水合壳。** 以 `extract_turnover` 或整数 `extract` 取两帧，给 `shell.nearest_water` 和可靠元素表（无需电荷、自旋）。同一副本的 `water_shell_change` 按时间排序，用整颗水的粒子 ID 区分 `entered`、`left`、`retained`，不按最近水排名或几何置换重配。成员以任一原子入半径为准；`oxygen_id` 对应的中心–O 最小镜像距离是另一观测量，含壳外端点，`before_nm`、`after_nm`、`delta_nm`（后减前）均为 nm。固定拓扑顺序是前提；不同来源片段未经同一轨迹绑定时返回 `unverified_continuity`，不按号认作同一水。两端在壳内不意味着一直未离开，也不代表氢键未变。
 

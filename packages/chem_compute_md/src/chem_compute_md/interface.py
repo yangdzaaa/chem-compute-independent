@@ -1708,6 +1708,12 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
 
                     snapshots = result["indexed_snapshots"]
                     pair = water_candidates(snapshots, water_request, source_hashes, top.n_atoms)
+                    if water_request.get("scan_changes"):
+                        from .solvent_shell import water_shell_events
+
+                        result["water_shell_events"] = water_shell_events(
+                            snapshots, pair, source_hashes, result.get(binding_key), _vectors
+                        )
                     if len(snapshots) == 2:
                         result["water_shell_change"] = water_shell_change(
                             snapshots, pair, source_hashes, result.get(binding_key), _vectors

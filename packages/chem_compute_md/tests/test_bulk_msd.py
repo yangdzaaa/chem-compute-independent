@@ -545,7 +545,7 @@ def test_frozen_monomers_keep_dimer_images_and_noncontiguous_ids():
 
 def test_water_change_requires_common_source_for_particle_identity():
     from chem_compute_md.interface import _vectors
-    from chem_compute_md.solvent_shell import water_shell_change
+    from chem_compute_md.solvent_shell import water_shell_change, water_shell_events
 
     frames = [
         dict(
@@ -560,12 +560,49 @@ def test_water_change_requires_common_source_for_particle_identity():
     sources = {0: "a" * 64, 1: "b" * 64, 2: "c" * 64}
     result = water_shell_change(frames, pair, sources, None, _vectors)
     assert result["status"] == "unverified_continuity" and "retained" not in result
+    events = water_shell_events(frames, pair, sources, None, _vectors)
+    assert events["status"] == "incomplete" and not events["changes"]
+    assert events["skipped"][0]["reason"] == "unverified_continuity"
     binding = dict(trajectory_sha256="d" * 64, status="verified")
     linked = water_shell_change(frames, pair, sources, binding, _vectors)
     assert linked["retained"][0]["before_nm"] == pytest.approx(0.2)
     assert linked["trajectory_sha256"] == binding["trajectory_sha256"]
     frames[1]["seed"] += 1
     assert water_shell_change(frames, pair, sources, binding, _vectors)["status"] == "unverified_continuity"
+
+
+def test_scan_separates_oxygen_rank_from_nearest_site_membership():
+    from chem_compute_md.interface import _vectors
+    from chem_compute_md.solvent_shell import snapshot_shell, water_candidates, water_shell_events
+
+    def frame(i, x, h):
+        # O1 and O4 are both near the center; O1 can approach through a periodic image.
+        groups = [dict(particle_ids=[0], positions_nm=[[0, 0, 0]], symbols=["Na"])]
+        for start, oxygen, hydrogen in [(1, x, h), (4, .21, .15)]:
+            groups.append(dict(
+                particle_ids=[start, start+1, start+2], symbols=["O", "H", "H"],
+                positions_nm=[[oxygen, 0, 0], [hydrogen, 0, 0], [oxygen, .1, 0]],
+            ))
+        row = dict(
+            seed=5, step=i, joined_frame=i, time_ps=i*.02, source_segment=0, source_frame=i,
+            cell_nm=2*np.eye(3), whole_molecules=groups,
+            xyz_nm=[p for g in groups for p in g["positions_nm"]],
+        )
+        row["shell"] = snapshot_shell(row, dict(center=0, radius_nm=.25), _vectors)
+        return row
+
+    a, b, c = frame(0, 1.80, 1.90), frame(1, 1.77, 1.87), frame(2, 1.73, 1.83)
+    frames = [c, a, b, a]
+    sources = {0: "a"*64, 1: "b"*64}
+    groups = water_candidates(frames, dict(scan_changes=True, fixed_oxygen_id=4), sources, 7)
+    result = water_shell_events(frames, groups, sources, None, _vectors)
+    assert result["observations"] == 3
+    one, two = result["changes"]
+    assert [s["joined_frame"] for s in one["turnover_frames"]] == [0, 1]
+    assert one["oxygen"]["rank_changed"] and not one["any_atom"]["rank_changed"]
+    assert one["any_atom"]["nearest_after"]["particle_ids"] == [1, 2, 3]
+    assert two["any_atom"]["rank_changed"] and not two["any_atom"]["left"]
+    assert two["oxygen"]["left"] == [1] and not two["oxygen"]["rank_changed"]
 
 
 def test_shell_bonds_match_indexed_endpoints_not_water_rank(tmp_path):
