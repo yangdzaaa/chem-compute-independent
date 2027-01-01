@@ -649,3 +649,5 @@ Multiwfn ELF 可用 `family="grid"`、`native_operation="generate"` 和 `paramet
 **迁移后的 IR / Raman 图表。** 在新项目内对改名后的 `spectra_batch` 归档执行 `load`，取 `vibration_export_template`，补不同的新 `output_path`（XLSX）和 `plot_path`（图稿 JSON），保留路径和摘要。适用于可用且同类的源谱；`plot_series` 为 `sources` 或已保存的 `weighted`。若已按布居加权后归一化叠加吸光度，只能用 weighted 重现该对照。full 直接用原点，compact 只按原参数、有效峰和活性补采样，完整分析标识不一致就停。Archive 页记录新归档；原日志、热表和 CSV 的路径与摘要是历史出处，不会读取同名替代文件。未报告的峰仍缺失。重新解析、核查位移、改变热力学来源时仍须提供所用原件。
 
 单独重开或导出已确认的归档时，也可向 `load` 或 `export_data` 传 `path` 和 `parameters.expected_sha256`（之前的归档摘要，不是原始日志的摘要），不要再传 `document`。文件改名不改变摘要；若同名归档已换版本，先复查，不要直接替换摘要。单独导出不会自动给 compact 补点，要恢复采样曲线请用上述图表模板。
+
+带标记的 ExtXYZ：`conformer_inputs` 回包和场景 `frame_sources` 中的 `source_atom_columns` 按源文件行保留原始 `id` / `atom_id`；`atom_map[i]` 指第 i 个输入原子来自哪一行（均零基）。`frozen_coordinates` 内同名字段按该约束的原子顺序列出标记。需要保留标记请导出 .extxyz；其中 `source_index` 指直接父文件行号，不是持久标签。标记不用于自动对齐、判定等价或更改量化输入原子名。多帧行序不同请按已核对顺序给 `atom_maps`，不要启用无标记原子的 `symmetry_aware`。

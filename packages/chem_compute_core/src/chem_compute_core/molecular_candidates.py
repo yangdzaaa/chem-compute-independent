@@ -250,7 +250,13 @@ def candidates(
 ) -> Iterator[dict[str, Any]]:
     from rdkit import Chem
 
-    from .project_structure_io import read_xyz_record, sd_atoms, sd_frame_offsets, xyz_frame_offsets
+    from .project_structure_io import (
+        particle_columns,
+        read_xyz_record,
+        sd_atoms,
+        sd_frame_offsets,
+        xyz_frame_offsets,
+    )
 
     mol = Chem.MolFromSmiles(parameters["smiles"])
     if mol is None or not mol.GetNumAtoms():
@@ -314,9 +320,13 @@ def candidates(
             else:
                 atoms, metadata = read_xyz_record(raw[start:end], 0)
                 mass_record = _mass_record(raw[start:end], atoms)
+            # Parent row numbers are provenance, not persistent labels.
+            # Keep both in raw file order; only atom_maps chooses the deck order.
+            columns = particle_columns(atoms)
             if symmetry and (
-                (mass_record is not None and mass_record["nondefault_source_indices"])
-                or any(a["atom_map_number"] or a["isotope"] for a in metadata.get("atom_properties", []))
+                "id" in columns or "atom_id" in columns
+                or (mass_record is not None and mass_record["nondefault_source_indices"])
+                or any(a.get("atom_map_number") or a.get("isotope") for a in metadata.get("atom_properties", []))
             ):
                 raise ValueError("symmetry_review_requires_unlabelled_atoms")
             atoms = _check_frame(atoms, order, mol, canonical, z, q, m, metadata if sd else None)
@@ -337,6 +347,8 @@ def candidates(
             charge=q,
             multiplicity=m,
         )
+        if columns:
+            row["source_atom_columns"] = columns
         if mass_record is not None:
             row["mass_record"] = mass_record
         if sd:
@@ -480,15 +492,20 @@ def frozen_coordinates(row: dict[str, Any], parameters: dict[str, Any]) -> list[
         if key in seen:
             raise ValueError("duplicate_candidate_freeze")
         seen.add(key)
+        indices = [row["atom_map"][i] for i in atoms]
         records.append(
             dict(
                 kind={2: "B", 3: "A", 4: "D"}[len(atoms)],
                 deck_atom_indices=atoms,
-                source_atom_indices=[row["atom_map"][i] for i in atoms],
+                source_atom_indices=indices,
                 value=value,
                 unit=measured["coordinate_unit"],
             )
         )
+        if columns := row.get("source_atom_columns"):
+            records[-1]["source_atom_columns"] = {
+                key: [values[i] for i in indices] for key, values in columns.items()
+            }
     return records
 
 
@@ -533,6 +550,7 @@ def _preview_scene(
                         "frame_sha256",
                         "candidate_id",
                         "atom_map",
+                        "source_atom_columns",
                         "screening_energy",
                         "declared_native_frame",
                         "mass_record",
@@ -577,7 +595,7 @@ def conformer_scene_xyz(
     from ase.data import chemical_symbols
 
     from .molecular_scene import MolecularScene
-    from .project_structure_io import read_xyz_record
+    from .project_structure_io import particle_properties, read_xyz_record
 
     scene = MolecularScene.model_validate(document)
     origin = candidate_origin or scene.source
@@ -623,6 +641,16 @@ def conformer_scene_xyz(
             ):
                 raise ValueError("invalid_scene_atomic_masses")
             properties += ":masses:R:1"
+        declared = record.get("source_atom_columns", {})
+        if not isinstance(declared, dict):
+            raise ValueError("invalid_scene_particle_columns")
+        columns = particle_properties(declared, len(order))
+        labels = {k: [values[i] for i in order] for k, values in columns.items()
+                  if extended and k in ("id", "atom_id")}
+        for key, values in labels.items():
+            if any(len(str(v).split()) != 1 or str(v).strip() != str(v) for v in values):
+                raise ValueError("invalid_scene_particle_label")
+            properties += f":{key}:{'I' if type(values[0]) is int else 'S'}:1"
         header = (
             f'Properties={properties} pbc="F F F" charge={charge} multiplicity={multiplicity} '
             f'cc_scene_sha256=sha256:{scene_digest} cc_scene_index={index} '
@@ -654,23 +682,27 @@ def conformer_scene_xyz(
                 raise ValueError("invalid_native_frame_identity")
             header += f" native_ensemble_sha256=sha256:{ensemble} native_frame_index={native_index}"
         lines = [str(len(positions)), header]
-        for z, xyz, parent in zip(scene.atomnos, positions, order, strict=True):
+        for site, (z, xyz, parent) in enumerate(zip(scene.atomnos, positions, order, strict=True)):
             # ASE's extxyz writer defaults to eight decimals, which can
             # change the identity of ten-decimal candidate input coordinates.
             suffix = f" {parent}" if extended else ""
             if masses is not None:
                 suffix += f" {str(printed[parent]).strip()}"
+            for values in labels.values():
+                suffix += f" {values[site]}"
             lines.append(chemical_symbols[z] + " " + " ".join(map(str, xyz)) + suffix)
         image = ("\n".join(lines) + "\n").encode()
         restored, _ = read_xyz_record(image, 0)
         if (restored.numbers.tolist() != scene.atomnos or restored.positions.tolist() != positions
                 or restored.info.get("charge") != charge or restored.info.get("multiplicity") != multiplicity
                 or (masses is not None and restored.get_masses().tolist() != [masses[i] for i in order])
+                or any(restored.arrays[k].tolist() != v for k, v in labels.items())
                 or (extended and restored.arrays["source_index"].tolist() != order)):
             raise ValueError("conformer_scene_xyz_round_trip_mismatch")
         images.append(image)
         origins.append({
             "scene_sha256": scene_digest, "scene_index": index, "frame_index": frame, "atom_map": order,
+            **({"source_atom_columns": columns} if columns else {}),
             "source_sha256": digest, **displacement, **{k: origin[k] for k in (
                 "analysis_id", "case_id", "species", "temperature_k"
             ) if k in origin},
@@ -721,7 +753,13 @@ def reviewed_candidates(
         if "duplicate_of" not in row:
             unique[row["frame_index"]] = row
     mode = ["graph_symmetry_v1"] if parameters.get("symmetry_aware") else []
-    revision = identity([digest, parameters["rmsd_angstrom"], rows, *mode])
+    # The raw labels are already pinned by digest and each frame hash.
+    # Keep selections reviewed before those columns were displayed valid.
+    inventory = [
+        {k: v for k, v in row.items() if k != "source_atom_columns"} if "source_atom_columns" in row else row
+        for row in rows
+    ]
+    revision = identity([digest, parameters["rmsd_angstrom"], inventory, *mode])
     selection = {"review_sha256": revision, "frame_indices": list(unique)}
     metadata = {"selection": selection, "frame_count": len(rows), "review_only": preview}
     if preview:

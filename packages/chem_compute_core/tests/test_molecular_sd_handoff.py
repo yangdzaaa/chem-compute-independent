@@ -985,3 +985,94 @@ def test_gaussian_template_preserves_cards_and_regenerates_checkpoint_for_each_c
     body = (root / plain["artifact"]["path"]).read_text()
     assert "%chk" not in body and "checkpoint_output" not in plain
     assert "User title\n" + plain["candidate_id"] + "\n\n0 1" in body
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_labelled_extxyz_constraints_follow_explicit_rows_after_scene_rotation(modeling, engine):
+    from chem_compute_core.project_structure_io import read_xyz_record
+
+    root, invoke = modeling
+    stem = "water-id-" + engine
+    source = root / (stem + ".extxyz")
+    header = "3\nProperties=species:S:1:pos:R:3:id:I:1:atom_id:S:1\n"
+    source.write_text(
+        header
+        + "O 0 0 0 8 OX\nH 0.971 0 0 13 HA\nH -0.27 0.94 0 14 HB\n"
+        + header
+        + "H 1.06 0.73 0 14 HB\nO 2 1 0 8 OX\nH 2 2.02 0 13 HA\n"
+    )
+
+    def call(**arguments):
+        return invoke(
+            "visualization", "visualization_molecular_analysis", project_root=str(root), **arguments
+        )
+
+    request = dict(
+        operation="conformer_inputs", engine=engine, source_path=source.name, output_stem=stem
+    )
+    config = dict(
+        smiles="O", charge=0, multiplicity=1, rmsd_angstrom=0.001, atom_maps=[[0, 1, 2], [1, 2, 0]]
+    )
+    preview = dict(
+        config, review_only=True, preview_scene={"coordinate": [0, 1], "frame_indices": [1, 0]}
+    )
+    assert call(**request, parameters=dict(preview, symmetry_aware=True))["blockers"] == [
+        "symmetry_review_requires_unlabelled_atoms"
+    ]
+    reviewed = call(**request, parameters=preview)
+    scene = reviewed["scene"]
+    records = scene["source"]["frame_sources"]
+    assert records[0]["source_atom_columns"] == {"id": [14, 8, 13], "atom_id": ["HB", "OX", "HA"]}
+    assert [r["coordinate"] for r in records] == pytest.approx([1.02, 0.971])
+    saved = call(operation="save", path=stem + ".json", document=scene)
+    exported = call(
+        operation="export_data", format="xyz", path=saved["path"], output_path=stem + "-new.extxyz"
+    )
+    payload = (root / exported["path"]).read_bytes()
+    for i, order in enumerate(([1, 2, 0], [0, 1, 2])):
+        frame, _ = read_xyz_record(payload, i)
+        assert frame.arrays["source_index"].tolist() == order
+        assert frame.arrays["id"].tolist() == [8, 13, 14]
+        assert frame.arrays["atom_id"].tolist() == ["OX", "HA", "HB"]
+        assert frame.positions.tolist() == scene["frames"][i]
+    deck = (
+        dict(nprocshared=1, memory="512MB", route="# HF/def2-SVP Opt=ModRedundant")
+        if engine == "gaussian"
+        else dict(nprocs=1, maxcore_mb=512, keywords="HF def2-SVP Opt")
+    )
+    settings = dict(deck, freeze_coordinates=scene["measurements"])
+    first = call(**request, parameters=dict(config, selection=reviewed["selection"], **settings))
+    hold = first["candidates"][0]["frozen_coordinates"][0]
+    assert hold["source_atom_indices"] == [1, 2]
+    assert hold["source_atom_columns"] == {"id": [8, 13], "atom_id": ["OX", "HA"]}
+    replay = dict(exported["candidate_preview_template"], engine=engine, output_stem=stem + "-copy")
+    review = call(**replay)
+    replay["parameters"].update(review_only=False, selection=review["selection"], **settings)
+    second = call(**replay)
+    for i, (a, b) in enumerate(zip(first["candidates"], second["candidates"], strict=True)):
+        assert (root / a["artifact"]["path"]).read_bytes() == (
+            root / b["artifact"]["path"]
+        ).read_bytes()
+        constraint = b["frozen_coordinates"][0]
+        assert constraint["source_atom_indices"] == [0, 1]
+        assert constraint["source_atom_columns"]["atom_id"] == ["OX", "HA"]
+        assert constraint["source_atom_columns"]["source_index"] == records[i]["atom_map"][:2]
+        assert constraint["value"] == pytest.approx(records[i]["coordinate"])
+
+
+def test_extxyz_parent_indices_are_not_particle_labels():
+    header = "3\nProperties=species:S:1:pos:R:3:source_index:I:1\n"
+    raw = (
+        header
+        + "O 0 0 0 1\nH 0.971 0 0 2\nH -0.27 0.94 0 0\n"
+        + header
+        + "O 0 0 0 1\nH -0.27 0.94 0 0\nH 0.971 0 0 2\n"
+    ).encode()
+    config = dict(smiles="O", charge=0, multiplicity=1, rmsd_angstrom=0.001)
+    first, second = candidates(raw, config)
+    assert "duplicate_of" not in second
+    assert first["atom_map"] == second["atom_map"] == [0, 1, 2]
+    rep, duplicate = candidates(raw, dict(config, symmetry_aware=True))
+    assert duplicate["duplicate_of"] == rep["candidate_id"]
+    assert duplicate["duplicate_atom_map"] == [0, 2, 1]
+    assert duplicate["source_atom_columns"]["source_index"] == [1, 0, 2]
