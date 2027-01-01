@@ -24,7 +24,9 @@ from chem_compute_ml.dataset_ops import (
     _stable_hash,
     validate_frozen_dataset_snapshot,
 )
+from chem_compute_ml.electrochemical_dataset import TARGET_COLUMN
 from chem_compute_ml.external_evaluation import ExternalCalibrationEvidence
+from chem_compute_ml.target_units import check_target_scale, target_scale, target_unit
 
 _INTERVAL_POLICY_REF = "method.ml.holdout-interval-coverage.v1"
 
@@ -43,6 +45,10 @@ class MlPredictionIntervalSpec(_EvaluationModel):
     method_profile_ref: str = Field(min_length=1)
     uncertainty_profile_ref: str = Field(min_length=1)
     target_unit: str = Field(min_length=1)
+    unit_column: str | None = Field(
+        default=None, min_length=1, exclude_if=lambda value: value is None,
+        description="Frozen CSV target-unit metadata; defaults to target_unit for a literal target column.",
+    )
     source_refs: tuple[str, ...] = Field(min_length=1)
 
     @model_validator(mode="after")
@@ -220,13 +226,19 @@ def evaluate_ml_prediction_artifact(
     raw = _bounded_read(dataset_path, request.max_dataset_bytes)
     if hashlib.sha256(raw).hexdigest() != snapshot.content_hash:
         raise ValueError("evaluation dataset changed before parsing")
-    rows, _ = _read_csv_rows(raw)
+    rows, headers = _read_csv_rows(raw)
     if len(rows) > request.max_rows:
         raise ValueError("evaluation dataset row budget exceeded")
+    scale = None
+    if interval_spec is not None:
+        expected = "eV" if snapshot.feature_recipe.target_column == TARGET_COLUMN else None
+        unit = target_unit(interval_spec.target_unit, expected)
+        scale = target_scale(snapshot, headers, interval_spec.model_dump(), unit)
     truth = {}
-    for row in rows:
+    for record, row in enumerate(rows, start=2):
         if row[snapshot.split_strategy.split_column].strip() != request.split_name:
             continue
+        check_target_scale(row, scale, record, request.split_name)
         identity = _stable_hash(row)
         if identity in truth:
             raise ValueError("evaluation duplicate holdout row identity")

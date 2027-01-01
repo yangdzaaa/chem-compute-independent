@@ -499,6 +499,13 @@ def _training_unit(
         intervals = request.prediction_evaluation.request.interval_spec
         if intervals:
             unit = target_unit(intervals.target_unit, unit)
+            spec = request.input_preview.target_spec
+            if "unit_column" in spec:
+                column = intervals.unit_column
+                if column is None and request.model_output_contract.target_column == "target":
+                    column = "target_unit"
+                if spec["unit_column"] != column:
+                    raise ValueError("interval_spec.unit_column must match target_spec.unit_column")
     unit = prediction_unit(request.input_preview.target_spec, unit)
     # The input or validation interval may be the only source of the scale.
     return prediction_unit(request.model_output_contract.prediction_schema, unit)

@@ -49,6 +49,49 @@ def _evaluate(request):
     )
 
 
+def test_frozen_row_scales_checked_only_on_scored_partition(tmp_path):
+    request, payload, submission = _case(tmp_path)
+    original = ml.DatasetSnapshot.model_validate_json(json.dumps(request["dataset_snapshot"]))
+    path = tmp_path / "submission_case.csv"
+    rows = list(csv.DictReader(io.StringIO(path.read_text(encoding="utf-8"))))
+    for row in rows:
+        row["scale"] = "Ha" if row["split"] == "test" else "eV"
+        row["target_unit"] = "meV" if row["target"] == "-0.5" else row["scale"]
+    with path.open("w", encoding="utf-8", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
+        writer.writeheader()
+        writer.writerows(rows)
+    snapshot = ml.freeze_dataset_snapshot(ml.DatasetFreezeRequest(
+        dataset_id=original.dataset_id, source_path=str(path), source_refs=original.source_refs,
+        split_strategy=original.split_strategy, feature_recipe=original.feature_recipe,
+    ))
+    request["dataset_snapshot"] = submission["dataset_snapshot"] = snapshot.model_dump(mode="json")
+    payload.update(
+        dataset_content_hash=snapshot.content_hash,
+        dataset_validation_sha256=FIXTURE["_sha"](request["dataset_snapshot"]),
+    )
+    validation = [row for row in rows if row["split"] == "validation"]
+    for row, prediction in zip(validation, payload["predictions"], strict=True):
+        prediction["row_sha256"] = FIXTURE["_sha"](row)
+    FIXTURE["_rewrite"](request, payload)
+    with pytest.raises(ValueError, match=r"record 5 .*target_unit: expected 'eV', got 'meV'"):
+        _evaluate(request)
+
+    # An explicitly bound alternative column takes precedence. Do not score the Ha test row.
+    request["interval_spec"]["unit_column"] = "scale"
+    with pytest.raises(ValueError, match="context binding mismatch"):
+        _evaluate(request)
+    payload["interval_spec"]["unit_column"] = "scale"
+    FIXTURE["_rewrite"](request, payload)
+    assert _evaluate(request).interval_coverage.covered_count == 3
+    submission["target_spec"]["unit_column"] = "target_unit"
+    with pytest.raises(ValueError, match="unit_column must match"):
+        FIXTURE["HELPERS"]["compile_project"](_training(request, submission))
+    submission["target_spec"]["unit_column"] = "scale"
+    preview = FIXTURE["HELPERS"]["compile_project"](_training(request, submission))
+    assert preview.prediction_evaluation.metric_results == {"mae": 0.5, "rmse": 0.5}
+
+
 def test_intervals_recomputed_against_frozen_holdout_labels(tmp_path):
     request, _, _ = _case(tmp_path)
     receipt = _evaluate(request)

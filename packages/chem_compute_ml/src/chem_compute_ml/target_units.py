@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Mapping
+from typing import TYPE_CHECKING
 
 from chem_compute_ml.grouped_regression import missing_group_label
+
+if TYPE_CHECKING:
+    from chem_compute_ml.dataset_ops import DatasetSnapshot
 
 
 def target_unit(unit: object, expected: str | None = None) -> str:
@@ -71,3 +75,42 @@ def validate_prediction_pool(
         raise ValueError("a declared prediction unit is required for every candidate")
     if sigma_unit is not None and scale is not None:
         target_unit(sigma_unit, scale)
+
+
+def target_scale(
+    snapshot: DatasetSnapshot, headers: tuple[str, ...], spec: Mapping[str, object], unit: str | None,
+) -> tuple[str, str] | None:
+    """Resolve only explicitly bound metadata or the literal target/target_unit pair."""
+    recipe = snapshot.feature_recipe
+    occupied = {
+        recipe.target_column, *recipe.feature_columns, snapshot.split_strategy.split_column,
+        *snapshot.group_columns,
+    }
+    if "unit_column" in spec:
+        column = spec["unit_column"]
+        if not isinstance(column, str) or not column.strip() or column not in headers:
+            raise ValueError(f"unit_column must name an existing CSV column: {column!r}")
+        if column in occupied:
+            raise ValueError(f"unit_column must be separate metadata: {column!r}")
+        if unit is None:
+            raise ValueError("target_spec.unit_column requires target_spec.unit or model_output_contract.target_unit")
+        return column, unit
+    if unit and recipe.target_column == "target" and "target_unit" in headers and "target_unit" not in occupied:
+        return "target_unit", unit
+    return None
+
+
+def check_target_scale(
+    row: Mapping[str, str], scale: tuple[str, str] | None, record: int, split: str,
+) -> None:
+    if scale:
+        column, expected = scale
+        actual = row[column]
+        try:
+            target_unit(actual, expected)
+        except ValueError as exc:
+            detail = repr(actual[:64]) if actual.strip() else "missing"
+            raise ValueError(
+                f"CSV record {record} ({split}) {column}: expected {expected!r}, got {detail}; "
+                "check the recorded scale and re-freeze; no implicit conversion"
+            ) from exc
