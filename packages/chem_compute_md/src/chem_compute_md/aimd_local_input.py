@@ -84,9 +84,9 @@ class QeSpecies(Parameters):
 class QeSampling(Parameters):
     """PWscf INPUT_PW K_POINTS automatic: offsets are in half grid steps."""
 
-    kpoints: list[Annotated[int, Field(strict=True, ge=1, le=64)]] | None = Field(
+    kpoints: list[Annotated[int, Field(strict=True, ge=1, le=2**31 - 1)]] | None = Field(
         default=None, min_length=3, max_length=3, exclude_if=lambda value: value is None,
-        description="QE single point only: a*, b*, c* divisions (at most 64 points before symmetry).",
+        description="QE single point only: a*, b*, c* divisions before symmetry.",
     )
     kpoints_strategy: Literal["gamma", "gamma-only", "monkhorst-pack"] | None = Field(
         default=None, exclude_if=lambda value: value is None,
@@ -107,12 +107,17 @@ class QeSampling(Parameters):
             for axis, active, count in zip("abc", flags, mesh, strict=True):
                 if not active and count != 1:
                     raise ValueError(f"vacuum_axis_{axis}_requires_one_point_zero_shift")
-        if mesh[0] * mesh[1] * mesh[2] > 64:
-            raise ValueError("QE local single points support at most 64 full-grid k points")
+        # PWscf kpoint_grid uses default Fortran integers for nk1*nk2*nk3.
+        full_grid_points = mesh[0] * mesh[1] * mesh[2]
+        if full_grid_points > 2**31 - 1:
+            raise ValueError("QE full grid exceeds the signed 32-bit indexing range")
         # Conventional MP is shifted relative to Gamma on even divisions only.
         offsets = [int(strategy == "monkhorst-pack" and n % 2 == 0) for n in mesh]
-        return dict(strategy=strategy or "gamma", mesh=mesh, offsets=offsets,
-                    card="gamma" if strategy == "gamma-only" else "automatic")
+        return dict(
+            strategy=strategy or "gamma", mesh=mesh, offsets=offsets,
+            full_grid_points=full_grid_points,
+            card="gamma" if strategy == "gamma-only" else "automatic",
+        )
 
 
 class Qe(QeSampling):

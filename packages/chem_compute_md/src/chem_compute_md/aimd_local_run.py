@@ -97,14 +97,13 @@ os.execve(executable, [executable, *args], env)
 """
 
 
-class Status(Parameters):
-    operation: Literal["status"]
+class Attempt(Parameters):
     project_root: PathText
     run_id: RunId
     attempt: int = Field(default=1, ge=1, le=3)
 
 
-class Stop(Status):
+class Stop(Attempt):
     operation: Literal["stop"]
     expected_input_sha256: Digest
     execute: Literal[True]
@@ -114,6 +113,15 @@ class Continuation(Parameters):
     run_id: RunId
     attempt: int = Field(default=1, ge=1, le=3)
     receipt_sha256: Digest
+
+
+class Status(Attempt):
+    operation: Literal["status"]
+    compare_qe_to: Continuation | None = Field(
+        default=None,
+        description="Optional pinned reference for a read-only QE single-point mesh comparison. "
+        "Reports current minus reference, not a convergence verdict.",
+    )
 
 
 class PreparedInput(Parameters):
@@ -336,6 +344,9 @@ def _state(path, expected=None, request_hash=None, *, verify_checkpoint=True):
         if not _artifacts_unchanged(path, recorded):
             recorded.pop("ingest_segment", None)
             recorded.pop("inspect_request", None)
+            point = (recorded.get("parsed_trajectory") or {}).get("qe_single_point")
+            if point:
+                point["verification"] = "evidence_changed"
             recorded.update(
                 status="partial",
                 state="evidence_changed",
@@ -398,8 +409,11 @@ def _stop(path, request):
     return observed | {"stop_requested": True}
 
 
-def _physics_identity(protocol):
+def _physics_identity(protocol, *, mesh_series=False):
     method = protocol.method.model_dump(mode="json")
+    if mesh_series:
+        method.pop("kpoints", None)
+        method.pop("kpoints_strategy", None)
     for key in ("basis", "potential"):
         if key in method:
             method[key] = method[key]["sha256"]
@@ -412,7 +426,7 @@ def _physics_identity(protocol):
                 method=method,
                 geometry=protocol.geometry.model_dump(mode="json"),
                 version=protocol.expected_version,
-                method_ref=protocol.method_ref,
+                method_ref=None if mesh_series else protocol.method_ref,
                 timestep_fs=protocol.timestep_fs,
                 ensemble=protocol.ensemble,
                 thermostat=protocol.thermostat,
@@ -732,6 +746,25 @@ def _readback(path, segment, protocol, parent):
         force_frames=counts["force_frames"],
         stress_frames=counts["stress_frames"],
     )
+    if protocol.method.engine == "qe" and protocol.task == "single_point":
+        from .aimd_qe_mesh import mesh_evidence
+
+        xml_issue = None
+        try:
+            xml = _qe_path(path, NATIVE_XML)
+            raw = _read(xml, _LIMIT)
+            receipt = _receipt(xml)[0]
+            if receipt["sha256"] != _digest(raw):
+                raise ValueError("QE XML changed during readback")
+            artifacts[NATIVE_XML] = receipt
+        except (OSError, ValueError) as exc:
+            # The optional cross-check must not suppress the verified stdout replay.
+            raw = None
+            xml_issue = str(exc)
+        point = mesh_evidence(protocol, last, raw, _physics_identity(protocol, mesh_series=True))
+        if xml_issue:
+            point["diagnostic"] = xml_issue
+        summary["qe_single_point"] = point
     return summary, artifacts, last
 
 
@@ -1202,7 +1235,13 @@ def local_aimd_run(arguments, *, check_path):
         if isinstance(request, Stop):
             return _stop(_attempt(project, request), request)
         if isinstance(request, Status):
-            return _state(_attempt(project, request))
+            current = _state(_attempt(project, request))
+            if reference := request.compare_qe_to:
+                from .aimd_qe_mesh import compare_meshes
+
+                prior = _state(_attempt(project, reference))
+                current["qe_mesh_comparison"] = compare_meshes(current, prior, reference)
+            return current
         request_hash = _digest(
             _json(request.model_dump(mode="json", include={"protocol", "continuation"}))
         )

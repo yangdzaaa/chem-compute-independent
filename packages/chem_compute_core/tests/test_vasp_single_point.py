@@ -267,10 +267,14 @@ def test_qe_surface_sampling_reaches_pwscf(tmp_path, monkeypatch):
     for strategy, mesh, reason in (
         ("gamma-only", [3, 1, 3], "gamma_only"),
         ("gamma", [3, 3, 1], "vacuum_axis_b"),
-        ("gamma", [9, 1, 9], "at most 64"),
+        ("gamma", [65536, 1, 65536], "indexing range"),
     ):
         method.update(kpoints_strategy=strategy, kpoints=mesh)
         assert reason in _call(args)["diagnostic"]
+    method.update(kpoints_strategy="gamma", kpoints=[9, 1, 9])
+    larger = _call(args)
+    assert larger["geometry_source"]["qe_sampling"]["full_grid_points"] == 81
+    assert not larger["execution_performed"]
     method.update(kpoints_strategy="monkhorst-pack", kpoints=[2, 1, 3])
     changed = _call(args)
     assert changed["input_text"].split("K_POINTS automatic")[1].split()[:6] == ["2", "1", "3", "1", "0", "0"]
@@ -289,3 +293,26 @@ def test_qe_surface_sampling_reaches_pwscf(tmp_path, monkeypatch):
         assert len(points) > 1 and np.any(np.all(np.isclose(points, 0), axis=1))
         np.testing.assert_allclose(points[:, 1], 0, atol=1e-6)
         np.testing.assert_allclose(points * 3, np.round(points * 3), atol=1e-5)
+        point = result["parsed_trajectory"]["qe_single_point"]
+        assert point["verification"] == "xml_and_stdout"
+        assert point["irreducible_kpoints"] == len(points)
+        assert point["total_energy_ev"] == pytest.approx(atoms.get_potential_energy(), abs=1e-7)
+        method.update(kpoints=[2, 1, 2])
+        second = _call(args)
+        coarse = _call(dict(run, run_id="coarse", expected_input_sha256=second["input_sha256"]))
+        reference = dict(run_id="coarse", attempt=1, receipt_sha256=coarse["receipt_sha256"])
+        status = dict(project_root=str(project), operation="status", run_id="layer", compare_qe_to=reference)
+        schema.validate(status)
+        comparison = _call(status)["qe_mesh_comparison"]
+        assert comparison["status"] == "compared", comparison
+        assert comparison["scientific_qualification"] == "not_evaluated"
+        folder = Path(coarse["attempt_path"])
+        other = read(folder / "stdout.log", format="espresso-out", index=0)
+        delta = atoms.get_potential_energy() - other.get_potential_energy()
+        assert comparison["delta_ev_per_cell"] == pytest.approx(delta, abs=4e-7)
+        assert comparison["delta_mev_per_atom"] == pytest.approx(delta * 500, abs=2e-4)
+        xml = folder / "scratch" / "aimd.save" / "data-file-schema.xml"
+        xml.write_bytes(xml.read_bytes() + b"\n")
+        stale = _call(status)
+        assert stale["state"] == "finished" and stale["qe_mesh_comparison"]["status"] == "incomparable"
+        assert "delta_ev_per_cell" not in stale["qe_mesh_comparison"]

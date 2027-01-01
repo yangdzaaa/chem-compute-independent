@@ -24,6 +24,10 @@ _CLOCK = re.compile(r"^\s*time\s*=\s*(\d+\.\d+) pico-seconds\s*$")
 def md_xml(path):
     with path.open("rb") as stream:
         raw = stream.read(MAX_XML_BYTES + 1)
+    return parse_qe_xml(raw)
+
+
+def parse_qe_xml(raw, *, single_point=False):
     if len(raw) > MAX_XML_BYTES:
         raise ValueError("PWscf MD XML exceeds the replay limit")
     markup = raw.decode("utf-8-sig")
@@ -34,6 +38,8 @@ def md_xml(path):
     except ET.ParseError as exc:
         raise ValueError("PWscf MD XML is incomplete or invalid") from exc
     status = root.findall("exit_status")
+    if single_point:
+        status.extend(root.findall("status"))  # QEXSD 20.04.20 (PWscf 6.7)
     if not root.tag.endswith("}espresso") or len(status) != 1:
         raise ValueError("PWscf MD XML lacks a unique native exit status")
     return root, int(status[0].text or "")
