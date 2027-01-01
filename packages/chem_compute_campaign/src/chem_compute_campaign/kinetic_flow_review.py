@@ -3,13 +3,14 @@
 import csv
 import io
 import math
+from itertools import pairwise
 from typing import Annotated, Literal
 
 from pydantic import Field, field_validator
 from scipy.constants import physical_constants
 
 from .free_energy_checks import formula_counts
-from .kinetic_handoff import Input, Name
+from .kinetic_handoff import Input, Name, integrate_samples
 from .open_kinetics import net_product_selectivity
 
 MOL = {"kmol": 1e3, "mol": 1., "mmol": 1e-3, "umol": 1e-6, "µmol": 1e-6, "μmol": 1e-6, "nmol": 1e-9}
@@ -39,6 +40,15 @@ class OutletReconstruction(Input):
     evidence: Name = Field(description="Source of the conservation premise, not inferred from the tracer name.")
 
 
+class CurrentTrace(Input):
+    """Batch CSV: condition_id,boundary,time_s,current,current_unit,charge_source. Total current only."""
+
+    path: Name = Field(pattern=r"\.[cC][sS][vV]$")
+    sha256: str | None = Field(default=None, pattern="^[a-f0-9]{64}$")
+    polarity: Literal["negative", "positive"]
+    alignment_source: Name = Field(description="Evidence for common electrode, direction and time origin.")
+
+
 class FlowTable(Input):
     """One condition in project CSV: condition_id,temperature_k,boundary,species,formula,inlet,outlet,unit
     and optional internal_standard (species name repeated across the condition). With outlet_reconstruction use
@@ -47,6 +57,8 @@ class FlowTable(Input):
 
     path: Name = Field(pattern=r"\.[cC][sS][vV]$")
     condition_id: Name | None = Field(default=None, description="Required unless listing batch candidates.")
+    current_trace: CurrentTrace | None = Field(
+        default=None, description="Batch only: replaces the four charge columns, not collection times.")
     operation: Literal["list_conditions"] | None = Field(
         default=None, description="Batch only: omit condition_id, faradaic and batch_replicates to inspect candidates.")
     sha256: str | None = Field(default=None, pattern="^[a-f0-9]{64}$")
@@ -121,6 +133,61 @@ class FlowReview(Input):
     flow_table: FlowTable | None = Field(default=None, description="Instead of species; pin SHA256 across conditions.")
 
 
+def _trace_rows(trace, read, keys):
+    sheet = read(trace.path)
+    if trace.sha256 and trace.sha256 != sheet["hash"]:
+        raise ValueError("current_trace_sha256_mismatch")
+    reader = csv.DictReader(io.StringIO(sheet["content"].removeprefix("\ufeff"), newline=""), strict=True)
+    headers = reader.fieldnames or []
+    if len(headers) != 6 or set(headers) != {
+        "condition_id", "boundary", "time_s", "current", "current_unit", "charge_source",
+    }:
+        raise ValueError("expected_current_trace_headers")
+    traces = {k: [] for k in keys}
+    for row in reader:
+        if None in row or None in row.values() or not row["condition_id"].strip():
+            raise ValueError("invalid_current_trace_row")
+        key = row["condition_id"].strip()
+        if key in traces:
+            traces[key].append(row)
+    return sheet["hash"], traces
+
+
+def _trace_charge(request, key, rows, traces):
+    digest, grouped = traces
+    trace = request.flow_table.current_trace
+    samples = grouped[key]
+    units = {"A": 1., "mA": 1e-3, "uA": 1e-6, "µA": 1e-6, "μA": 1e-6}
+    labels = {(r["boundary"].strip(), r["current_unit"].strip(), r["charge_source"].strip()) for r in samples}
+    if len(labels) != 1:
+        raise ValueError("missing_or_mixed_current_trace")
+    boundary, unit, ref = labels.pop()
+    if boundary != request.boundary or unit not in units or not ref:
+        raise ValueError("current_trace_boundary_unit_or_source_invalid")
+    times = [float(r["time_s"]) for r in samples]
+    if not all(map(math.isfinite, times)) or any(b <= a for a, b in pairwise(times)):
+        raise ValueError("current_times_must_increase")
+    start, end = (float(rows[0][1][k]) for k in ("collection_start_s", "collection_end_s"))
+    if start >= end or start not in times or end not in times:
+        raise ValueError("recorded_current_window_endpoints_required")
+    window = slice(times.index(start), times.index(end) + 1)
+    currents = [float(r["current"]) * units[unit] for r in samples[window]]
+    sign = 1 if trace.polarity == "positive" else -1
+    if any(not math.isfinite(v) or sign * v < 0 for v in currents):
+        raise ValueError("current_not_finite_or_not_declared_single_polarity")
+    gaps = [b - a for a, b in pairwise(times[window])]
+    try:
+        signed = integrate_samples(currents, gaps)
+    except OverflowError as exc:
+        raise ValueError("current_integral_out_of_range") from exc
+    if not math.isfinite(signed):
+        raise ValueError("current_integral_out_of_range")
+    meta = dict(trace.model_dump(), sha256=digest, signed_charge_c=signed, current_unit=unit,
+                formula="trapezoid", sample_count=len(currents), max_sample_gap_s=max(gaps),
+                integration_error="not_estimated")
+    return dict(charge_start_s=start, charge_end_s=end, absolute_charge_c=sign * signed, charge_source=ref), meta
+
+
 def _from_table(request, read):
     table = request.flow_table
     sheet = read(table.path)
@@ -140,8 +207,9 @@ def _from_table(request, read):
     cfg = request.faradaic
     from_sheet = request.flow_table.operation == "list_conditions" or isinstance(cfg, TableCharge)
     if from_sheet:
-        required.update({"potential_v", "potential_scale", "collection_start_s", "collection_end_s",
-                         "charge_start_s", "charge_end_s", "absolute_charge_c", "charge_source"})
+        required.update({"potential_v", "potential_scale", "collection_start_s", "collection_end_s"})
+        if not table.current_trace:
+            required.update({"charge_start_s", "charge_end_s", "absolute_charge_c", "charge_source"})
         if not batch and cfg.amount_basis == "net_amounts_mol":
             required.add("net_amount_mol")
     if len(set(headers)) != len(headers) or set(headers) != required:
@@ -158,19 +226,21 @@ def _from_table(request, read):
         key = row["condition_id"].strip()
         if table.operation or key in grouped:
             grouped.setdefault(key, []).append((i, row))
+    traces = _trace_rows(table.current_trace, read, grouped) if table.current_trace else None
     if table.operation:
-        return _batch_candidates(request, sheet["hash"], grouped)
-    return {key: _condition_rows(request, sheet["hash"], key, rows) for key, rows in grouped.items()}
+        return _batch_candidates(request, sheet["hash"], grouped, traces)
+    return {key: _condition_rows(request, sheet["hash"], key, rows, traces) for key, rows in grouped.items()}
 
 
-def _batch_candidates(request, digest, grouped):
+def _batch_candidates(request, digest, grouped, traces):
     """Keep CSV order and conflicting records; an equal potential does not imply replication."""
     candidates, sources = [], {}
     for key, rows in grouped.items():
-        for ref in {row["charge_source"].strip() for _, row in rows} - {""}:
+        readings = traces[1][key] if traces else [row for _, row in rows]
+        for ref in {row["charge_source"].strip() for row in readings} - {""}:
             sources.setdefault(ref, []).append(key)
         try:
-            _, source, _ = _condition_rows(request, digest, key, rows)
+            _, source, _ = _condition_rows(request, digest, key, rows, traces)
         except ValueError as exc:
             source = dict(condition_id=key, records=[i for i, _ in rows], issue=str(exc)[:240])
         candidates.append(source)
@@ -182,12 +252,15 @@ def _batch_candidates(request, digest, grouped):
     )
 
 
-def _condition_rows(request, digest, key, rows):
+def _condition_rows(request, digest, key, rows, traces):
     if not rows:
         raise ValueError(f"missing_flow_condition:{key}")
     batch = request.mode == "batch_net_amounts"
     recon, cfg = request.outlet_reconstruction, request.faradaic
     from_sheet = request.flow_table.operation == "list_conditions" or isinstance(cfg, TableCharge)
+    if traces:
+        charge, meta = _trace_charge(request, key, rows, traces)
+        rows = [(i, dict(row, **charge)) for i, row in rows]
     readings, amounts = set(), {}
     flows, records, conditions, seen = {}, [], set(), set()
     for i, row in rows:
@@ -243,6 +316,8 @@ def _condition_rows(request, digest, key, rows):
         if not math.isfinite(potential) or not scale:
             raise ValueError("flow_condition_potential_and_scale_required")
         source.update(potential_v=potential, potential_scale=scale, charge_from="flow_table")
+        if traces:
+            source.update(charge_from="current_trace", current_trace=meta)
         charge_data = dict(collection_window_s=[start, end], charge_window_s=[q_start, q_end],
                            absolute_charge_c=charge, charge_source=ref)
         if request.flow_table.operation:
@@ -399,6 +474,8 @@ def review_flows(data, *, read=None):
     request = FlowReview.model_validate(data)
     batch = request.mode == "batch_net_amounts"
     listing = request.flow_table is not None and request.flow_table.operation == "list_conditions"
+    if not batch and request.flow_table and request.flow_table.current_trace:
+        raise ValueError("current_trace_requires_batch_net_amounts")
     if listing:
         if len(set(request.products)) != len(request.products):
             raise ValueError("distinct_flow_reactant_and_products_required")

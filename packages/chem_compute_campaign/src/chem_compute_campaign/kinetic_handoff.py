@@ -3,6 +3,7 @@
 import math
 from importlib.metadata import PackageNotFoundError, version
 from importlib.util import find_spec
+from itertools import pairwise
 from typing import Annotated, Any, Literal
 
 import numpy as np
@@ -14,6 +15,11 @@ from scipy.linalg import expm
 from .free_energy_checks import check_elements, check_energy_context, check_trajectory
 
 Name = Annotated[str, Field(min_length=1)]
+
+
+def integrate_samples(values, gaps):
+    """Signed trapezoidal estimate over consecutive samples and supplied interval lengths."""
+    return math.fsum((a * .5 + b * .5) * dt for (a, b), dt in zip(pairwise(values), gaps, strict=True))
 
 
 class Input(BaseModel):

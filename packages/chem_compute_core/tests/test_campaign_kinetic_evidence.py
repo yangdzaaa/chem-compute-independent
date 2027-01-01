@@ -1451,3 +1451,42 @@ def test_project_cantera_archive_reuses_one_pinned_prediction(run):
     for key, malformed in (("request", []), ("task", 42), ("provenance", "missing")):
         path.write_text(json.dumps({**prediction, key: malformed}))
         plot(dict(path=path.name), "invalid_cantera_archive_metadata")
+
+
+def test_batch_net_amounts_integrate_only_matching_single_direction_current(run):
+    batch = run.project_root / "amounts.csv"
+    trace = run.project_root / "current.csv"
+    batch.write_text(
+        "condition_id,boundary,species,net_amount,unit,potential_v,potential_scale,collection_start_s,collection_end_s\n"
+        + "".join(f"{key},cell,CO,0.1,umol,-0.5,RHE,30,40\n" for key in "abcd")
+    )
+    trace.write_text(
+        "condition_id,boundary,time_s,current,current_unit,charge_source\n"
+        + "".join(f"{key},cell,{t},{value},{unit},source-{key}\n"
+                  for key, unit, currents in [
+                      ("a", "mA", [2, -2, -6, -4]), ("b", "A", [0, -.002, -.006, -.004]),
+                      ("c", "mA", [0, -2, 6, -4]), ("d", "mA", [0, -2, -6]),
+                  ] for t, value in zip([10, 30, 32, 40], currents, strict=False))
+    )
+    opts = dict(path=trace.name, polarity="negative", alignment_source="same cell clock and electrode")
+    table = dict(path=batch.name, current_trace=opts)
+    data = dict(model="flow_review", mode="batch_net_amounts", boundary="cell", unit="umol",
+                products=["CO"], source="synthetic chronoamperometry")
+    inventory = run(dict(data, flow_table=dict(table, operation="list_conditions")))
+    a, b, c, d = inventory["conditions"]
+    assert a["absolute_charge_c"] == b["absolute_charge_c"] == pytest.approx(.048)
+    assert "single_polarity" in c["issue"] and "endpoints" in d["issue"]
+    opts["sha256"] = a["current_trace"]["sha256"]
+    data.update(flow_table=dict(table, condition_id="a", sha256=inventory["sha256"]),
+                faradaic=dict(charge_from="flow_table", amount_basis="net_amounts_mol", amount_source="net CO",
+                              electron_equivalents={"CO": 2}, electron_source="CO2 reduction"))
+    result = run(data)
+    proof = result["flow_table"]["current_trace"]
+    assert proof["signed_charge_c"] == pytest.approx(-.048)
+    assert proof["sample_count"] == 3 and proof["max_sample_gap_s"] == 8
+    expected = 2 * physical_constants["Faraday constant"][0] * 1e-7 / .048
+    assert result["faradaic"]["efficiency_fractions"]["CO"] == pytest.approx(expected)
+    trace.write_text(trace.read_text().replace("mA", "mA/cm2"))
+    run(data, "current_trace_sha256_mismatch")
+    opts.pop("sha256")
+    run(data, "current_trace_boundary_unit_or_source_invalid")

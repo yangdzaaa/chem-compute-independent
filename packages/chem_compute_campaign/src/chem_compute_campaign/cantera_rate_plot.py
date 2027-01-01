@@ -17,7 +17,7 @@ from chem_compute_core.scientific_plot import (
 from pydantic import BaseModel, ConfigDict, Field
 
 from .cantera_archive import ArchiveReference
-from .kinetic_handoff import Input, Name
+from .kinetic_handoff import Input, Name, integrate_samples
 from .kinetics_inference_forward import digest
 
 _CARBON = "carbon_atom_share_of_listed_net_gas_products"
@@ -179,12 +179,9 @@ def history_window(data: dict[str, Any]) -> dict[str, Any]:
                    or not set(names) <= sample.rates.gas_flux_resolution.keys() for sample in window)):
         raise ValueError("choose_distinct_gas_species_recorded_throughout_window")
 
-    def integrate(values: list[float]) -> float:
-        return math.fsum((a * .5 + b * .5) * dt for (a, b), dt in zip(pairwise(values), gaps, strict=True))
-
     gaps = [b.time_s - a.time_s for a, b in pairwise(window)]
-    amounts = {k: integrate([p.rates.gas_species_net_production[k] for p in window]) for k in names}
-    floors = {k: integrate([p.rates.gas_flux_resolution[k] for p in window]) for k in names}
+    amounts = {k: integrate_samples([p.rates.gas_species_net_production[k] for p in window], gaps) for k in names}
+    floors = {k: integrate_samples([p.rates.gas_flux_resolution[k] for p in window], gaps) for k in names}
     if not all(math.isfinite(v) for v in (*amounts.values(), *floors.values())):
         raise ValueError("nonfinite_cantera_window")
     return dict(
