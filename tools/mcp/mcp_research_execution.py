@@ -330,7 +330,9 @@ def compare_local_conformers(root: str, arguments: JsonDict, receipt: JsonDict) 
             or scope.get("temperature_k", temperature) != temperature
             or scope.get("pressure_atm", 1) != 1
             or not conformer_conditions_match(arguments["research_question"], temperature, 1.0)):
-        return {**base, "blockers": ["conformer_settings_conflict"]}
+        return {**base, "blockers": ["conformer_settings_conflict"],
+                "next_action": "先对照原问题核对 parameters.temperature_k、气相和 1 atm 参考态。"
+                               "仅更正误填的分析参数,不要为匹配日志改变研究条件或重投计算。"}
 
     members = []
     for step in receipt["completed_steps"]:
@@ -361,7 +363,8 @@ def compare_local_conformers(root: str, arguments: JsonDict, receipt: JsonDict) 
             member["task_id"]: row["reason"] for member, row in zip(members, rows, strict=False)
             if row.get("reason")
         }
-        return {**base, "rejected": failures, "blockers": list(failures.values()) or payload.get("blockers")
+        review = _comparison_review(receipt["completed_steps"], rows, params, failures)
+        return {**base, **review, "rejected": failures, "blockers": list(dict.fromkeys(failures.values())) or payload.get("blockers")
                 or [(invocation.get("error") or {}).get("code", "conformer_comparison_incomplete")]}
     ranking = sorted(rows, key=lambda row: row["relative_g_kj_mol"])
     fields: tuple[str, ...] = ("task_id", "task_analysis_id", "path", "sha256", "segment_index",
@@ -374,3 +377,54 @@ def compare_local_conformers(root: str, arguments: JsonDict, receipt: JsonDict) 
         "tied": ranking[0]["relative_g_kj_mol"] == ranking[1]["relative_g_kj_mol"],
         "ranking": [{k: row[k] for k in fields} for row in ranking],
     }
+
+
+def _comparison_review(steps, rows, params, failures) -> JsonDict:
+    """Expose existing source evidence, not a fallback ranking or permission to run."""
+    if not failures or len(rows) != len(steps):
+        return {}
+    target = params["temperature_k"]
+    evidence = {}
+    for step, row in zip(steps, rows, strict=True):
+        result = step["result"]
+        parsed = result["analysis_result"]
+        thermal = parsed.get("thermochemistry") or {}
+        modes = parsed.get("vibrations") or {}
+        evidence[step["step_id"]] = {
+            "analysis_id": result["analysis_id"],
+            "sha256": next(iter(result["output_identity"].values()))["sha256"],
+            **{k: thermal[k] for k in ("printed_temperatures_k", "temperature_inventory_reason",
+                                       "temperature_kelvin", "pressure_atm") if k in thermal},
+            **{k: row[k] for k in ("observed_temperature_k", "observed_pressure_atm", "thermal_block")
+               if k in row},
+            "vibrations": {k: modes[k] for k in ("status", "reason", "frequency_count") if k in modes},
+        }
+    review: JsonDict = {"requested_temperature_k": target, "requested_pressure_atm": 1,
+                        "source_evidence": evidence}
+    reasons = set(failures.values())
+    if "orca_single_vibrational_block_required" in reasons:
+        review["next_action"] = (
+            "核对被拒构象的原始频率段和优化终态,先查是否另有完整频率输出。"
+            "只有确认未做频率计算后才评估补算,不要重投优化。"
+        )
+    elif any(item.get("temperature_inventory_reason") for item in evidence.values()):
+        review["next_action"] = (
+            "温度表标记重复或无法核实。核对被拒构象的原始表头、温度行和频率段,不要按表序选择或重投。"
+        )
+    elif (reasons <= {"orca_thermal_temperature_mismatch", "orca_single_thermal_block_required"}
+          and "select_thermal_by_temperature" not in params
+          and all(target in item.get("printed_temperatures_k", [])
+                  and item["vibrations"].get("status") == "available" for item in evidence.values())):
+        review["parameters_patch"] = {"select_thermal_by_temperature": True}
+        review["next_action"] = (
+            f"两份日志均已列出 {target} K。核对来源后仅将 parameters_patch 合入 available_resources.parameters,"
+            "用原问题和原日志重读。仍需核对压力、方法及驻点,无需重投计算。"
+        )
+    elif reasons & {"temperature_or_reference_pressure_mismatch", "orca_unique_matching_thermal_temperature_required",
+                    "orca_thermal_temperature_mismatch", "orca_single_thermal_block_required",
+                    "gaussian_single_thermal_block_required"}:
+        review["next_action"] = (
+            f"对照 source_evidence 查找被拒构象在 {target} K、1 atm 下的原始热化学表,不要用其他温度替代。"
+            "若确无匹配表,先评估能否用已有频率数据补热化学分析,不要直接重投计算。"
+        )
+    return review

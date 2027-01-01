@@ -67,7 +67,7 @@ def chem_compute_research_orchestrate(arguments: JsonDict) -> JsonDict:
                 if comparison["status"] != "complete":
                     if result["status"] == "completed":
                         result.update(status="blocked", analysis_status="completed", blockers=comparison["blockers"])
-                    result["next_action"] = (
+                    result["next_action"] = comparison.get("next_action") or (
                         "仅保留已解析的单项结果。核对 conformer_comparison.blockers 和原始输出后"
                         "再比较,不要重投计算。"
                     )

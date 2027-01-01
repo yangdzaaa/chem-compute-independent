@@ -8780,6 +8780,11 @@ def test_gas_conformer_research_task_pins_reject_changed_temperature(analysis):
     failed = refreshed["conformer_comparison"]
     assert failed["status"] == "blocked" and "ranking" not in failed
     assert failed["rejected"] == {"peroxide-b": "temperature_or_reference_pressure_mismatch"}
+    assert failed["requested_temperature_k"] == 320 and failed["requested_pressure_atm"] == 1
+    rejected = failed["source_evidence"]["peroxide-b"]
+    assert rejected["observed_temperature_k"] == 298.15 and rejected["observed_pressure_atm"] == 1
+    assert rejected["sha256"] == hashlib.sha256(changed.read_bytes()).hexdigest()
+    assert "parameters_patch" not in failed and "320 K" in refreshed["next_action"]
     assert report["status"] == "complete", str(report["conformers"])
     first, second = report["conformers"]
     assert report["ensembles"]["peroxide"]["minimum_conformer_index"] == 1
@@ -8840,12 +8845,23 @@ def test_research_orca_pair_selects_unique_printed_temperature_per_log(analysis)
             available_resources={"local_outputs": sources, "parameters": params},
         )
         assert "conformer_comparison" in reply, reply.get("blockers")
-        return reply["conformer_comparison"]
+        comparison = reply["conformer_comparison"]
+        if comparison["status"] == "blocked":
+            assert comparison["next_action"] == reply["next_action"]
+        return comparison
 
     ambiguous = compare(320)
     assert ambiguous["status"] == "blocked" and "ranking" not in ambiguous
+    assert ambiguous["requested_temperature_k"] == 320
+    assert ambiguous["parameters_patch"] == {"select_thermal_by_temperature": True}
+    assert "parameters_patch" in ambiguous["next_action"]
+    for key, path in outputs.items():
+        item = ambiguous["source_evidence"][f"{key}-320"]
+        assert sorted(item["printed_temperatures_k"]) == [298.15, 320]
+        assert item["sha256"] == hashlib.sha256((root / path).read_bytes()).hexdigest()
+        assert item["vibrations"]["frequency_count"] == 6
     for t, expected, delta in [(320, "rotamer-b", 2.6255), (298.15, "rotamer-a", 13.1275)]:
-        report = compare(t, select_thermal_by_temperature=True)
+        report = compare(t, **ambiguous["parameters_patch"])
         assert report["status"] == "complete", report
         lower, higher = report["ranking"]
         assert lower["task_id"] == f"{expected}-{t}"
@@ -8863,3 +8879,19 @@ def test_research_orca_pair_selects_unique_printed_temperature_per_log(analysis)
         invalid = compare(320, select_thermal_by_temperature=True)
         assert invalid["status"] == "blocked" and "ranking" not in invalid
         assert invalid["rejected"] == {"rotamer-b-320": "orca_unique_matching_thermal_temperature_required"}
+
+        assert "parameters_patch" not in invalid
+        evidence = invalid["source_evidence"]["rotamer-b-320"]
+        if temperature == "298.15":
+            assert evidence["temperature_inventory_reason"] == "orca_unique_matching_thermal_temperature_required"
+            assert "表头" in invalid["next_action"]
+        else:
+            assert evidence["printed_temperatures_k"] == [350.0, 298.15]
+            assert "320 K" in invalid["next_action"] and "已有频率" in invalid["next_action"]
+
+    path.write_text(original.split("VIBRATIONAL FREQUENCIES")[0] + "****ORCA TERMINATED NORMALLY****\n")
+    no_modes = compare(320, select_thermal_by_temperature=True)
+    assert no_modes["status"] == "blocked" and "parameters_patch" not in no_modes
+    assert no_modes["rejected"] == {"rotamer-b-320": "orca_single_vibrational_block_required"}
+    assert no_modes["source_evidence"]["rotamer-b-320"]["vibrations"]["status"] == "unavailable"
+    assert "完整频率输出" in no_modes["next_action"] and "不要重投优化" in no_modes["next_action"]
