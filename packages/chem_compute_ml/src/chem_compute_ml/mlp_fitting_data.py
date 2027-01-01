@@ -440,7 +440,9 @@ def _check_extxyz_provenance(info, binding):
             raise MlpError("extxyz_label_provenance_mismatch", key)
 
 
-def labeled_frames_from_extxyz(text, expected_sha256, bindings, *, select_by_source_index=False):
+def labeled_frames_from_extxyz(
+    text, expected_sha256, bindings, *, select_by_source_index=False, energy_channels=None,
+):
     """Read ASE extxyz labels with explicit per-frame provenance and canonical ASE units.
 
     The source digest binds the UTF-8 document. Use per-cell energy (explicit
@@ -524,7 +526,53 @@ def labeled_frames_from_extxyz(text, expected_sha256, bindings, *, select_by_sou
         )
         canonical_labels(frame)
         frames.append(frame.model_dump(mode="json"))
+        if energy_channels is not None:
+            energy_channels[binding.frame_id] = (channel, results.get("energy"))
     return frames
+
+
+def review_extxyz_labels(entries, items, source_sha256, raw):
+    """Replay a pinned page by original index. Never infer a defect from a receipt's age."""
+    if not items:
+        raise MlpError("empty_ase_review_page")
+    bindings = []
+    for item in items:
+        row = entries[item["frame_id"]]["frame"]
+        if digest(row) != item["label_sha256"]:
+            raise MlpError("mlp_dataset_label_pin_mismatch", item["frame_id"])
+        if row["source"]["source_sha256"] != source_sha256:
+            raise MlpError("ase_review_requires_matching_source", item["frame_id"])
+        bindings.append({k: row[k] for k in FrameBinding.model_fields if k in row})
+    bindings.sort(key=lambda r: r["source"]["source_frame_index"])
+    channels = {}
+    checked = labeled_frames_from_extxyz(
+        raw.decode("utf-8"), source_sha256, bindings, select_by_source_index=True, energy_channels=channels,
+    )
+    by_id = {row["frame_id"]: row for row in checked}
+    changed = []
+    for item in items:
+        key = item["frame_id"]
+        stored = entries[key]["frame"]
+        fresh = by_id[key]
+        channel, ordinary = channels[key]
+        reason = "match"
+        if digest(dict(fresh, energy=stored["energy"])) != item["label_sha256"]:
+            reason = "other_label_or_context_changed"
+        elif fresh["energy"] != stored["energy"]:
+            reason = ("matches_energy_instead_of_free_energy"
+                      if channel == "free_energy" and stored["energy"] == ordinary else "energy_mismatch")
+        if reason != "match":
+            changed.append(key)
+        item["ase_review"] = dict(
+            status=reason, energy_kind=fresh["source"]["energy_kind"], source_column=channel,
+            stored_energy=stored["energy"], stored_unit=stored["energy_unit"], source_energy_ev=fresh["energy"],
+            replayed_label_sha256=digest(fresh),
+        )
+    return dict(
+        status="review_required" if changed else "match", changed_frame_ids=changed,
+        source_sha256=source_sha256, checked=len(items),
+        scope="Selected page and declared source only. No dataset edits, model verification or source authentication.",
+    )
 
 
 def _extxyz_selection(

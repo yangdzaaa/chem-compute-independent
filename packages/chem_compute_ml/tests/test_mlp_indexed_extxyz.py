@@ -97,6 +97,7 @@ def _revision(file: JsonDict, **kwargs: object) -> JsonDict:
 def test_indexed_extxyz(tmp_path: Path) -> None:
     file = _trajectory(tmp_path / "sample.extxyz")
     with _server(tmp_path) as ml:
+        _audit_energy_page(tmp_path, ml)
         charged = tmp_path / "charged.extxyz"
         source = _trajectory(charged, 2)
         charged.write_text(charged.read_text().replace("split=train", "net_charge=2 spin_multiplicity=1 split=train"))
@@ -193,3 +194,33 @@ def test_indexed_extxyz(tmp_path: Path) -> None:
         assert ml(request)["status"] == "ok"
         Path(file["path"]).write_bytes(Path(file["path"]).read_bytes() + b"\n")
         assert ml(template)["code"] == "mlp_source_digest_mismatch"
+
+
+def _audit_energy_page(project: Path, ml: Invoke) -> None:
+    path = project / "dual.extxyz"
+    source = _trajectory(path, 2)
+    path.write_text(path.read_text().replace(" energy=", " free_energy=-1.0 energy="))
+    sha = source["sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    for binding in source["bindings"]:
+        binding["source"].update(source_sha256=sha, energy_kind="free_energy")
+    receipt = ml(_revision(source))["receipt"]
+    request = dict(operation="inspect", section="dataset_export", receipt=receipt,
+                   dataset_split="train", frame_ids=["step-1", "step-0"])
+    frames = [item["frame"] for item in ml(request)["value"]["items"]]
+    frames[0]["energy"] = -0.02  # legacy reader chose energy, not free_energy
+    archived = ml(dict(operation="revise_dataset", frames=dict(inline=frames)))["receipt"]
+    page = dict(request, section="dataset_mace_extxyz", receipt=archived)
+    original = ml(page)["value"]
+    assert original["ase_review"]["status"] == "not_rechecked"
+    pin = dict(path=str(path), sha256=sha)
+    audit = ml(dict(page, ase_label_file=pin))["value"]
+    assert audit["export_withheld"] and "extxyz" not in audit
+    assert audit["ase_review"]["changed_frame_ids"] == ["step-1"]
+    first, second = audit["items"]
+    assert first["source_frame_index"] == 1 and first["ase_review"]["status"] == "matches_energy_instead_of_free_energy"
+    assert second["ase_review"]["status"] == "match"
+    good = ml(dict(page, frame_ids=["step-0"], ase_label_file=pin))["value"]
+    assert good["ase_review"]["status"] == "match" and good["extxyz"]
+    assert ml(page)["value"]["extxyz_sha256"] == original["extxyz_sha256"]
+    path.write_bytes(path.read_bytes() + b"\n")
+    assert ml(dict(page, ase_label_file=pin))["code"] == "mlp_source_digest_mismatch"

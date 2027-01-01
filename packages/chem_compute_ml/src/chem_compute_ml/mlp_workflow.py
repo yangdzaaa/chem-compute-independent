@@ -78,6 +78,7 @@ from chem_compute_ml.mlp_fitting_data import (
     json_bytes,
     labeled_frames_from_extxyz,
     mace_label_extxyz,
+    review_extxyz_labels,
 )
 from chem_compute_ml.mlp_neb import VERSION as NEB_VERSION
 from chem_compute_ml.mlp_neb import NebRequest, run_mlp_neb
@@ -415,6 +416,9 @@ class InspectOperation(MlpInput):
     limit: Annotated[int, Field(strict=True, ge=1, le=128)] = 20
     dataset_split: Literal["train", "validation", "test"] | None = None
     compare_dataset: FileRef | None = None
+    ase_label_file: FileRef | None = Field(
+        default=None, description="Recheck this export page against its pinned original ExtXYZ file.",
+    )
     frame_ids: tuple[Name, ...] | None = Field(
         default=None, min_length=1, max_length=128,
         description="Unique IDs in export order. One split, for label exports or label-free prediction pages and their errors.",
@@ -427,6 +431,10 @@ class InspectOperation(MlpInput):
 
     @model_validator(mode="after")
     def _dataset_options(self):
+        if self.ase_label_file and (
+            self.section not in {"dataset_export", "dataset_mace_extxyz"} or self.dataset_split is None
+        ):
+            raise ValueError("ase_label_file requires a named split and a label export")
         if self.section == "dataset_quality" and self.offset:
             raise ValueError("dataset_quality scans all active frames; limit controls training peaks only")
         if self.frame_ids is not None and (
@@ -1409,7 +1417,7 @@ def _selection(ref: FileRef, split: str, ids: list[str]) -> JsonDict:
     }
 
 
-def _dataset_page(request, revision, directory):
+def _dataset_page(request, revision, directory, *, ase_raw=None):
     export = request.section in {"dataset_export", "dataset_prediction_errors"}
     mace_export = request.section in {"dataset_mace_extxyz", "dataset_prediction_extxyz"}
     limit = min(request.limit, 16) if export or mace_export else request.limit
@@ -1446,6 +1454,17 @@ def _dataset_page(request, revision, directory):
             )
         if request.dataset_split and frame_ids:
             result["selection"] = _selection(request.receipt, request.dataset_split, frame_ids)
+    if request.section in {"dataset_export", "dataset_mace_extxyz"}:
+        for item in result["items"]:
+            source = entries[item["frame_id"]]["frame"]["source"]
+            item.update(source_sha256=source["source_sha256"], source_frame_index=source["source_frame_index"])
+        result["ase_review"] = dict(status="not_rechecked")
+        if request.ase_label_file:
+            result["ase_review"] = review_extxyz_labels(
+                entries, result["items"], request.ase_label_file.sha256, ase_raw,
+            )
+            if mace_export and result["ase_review"]["changed_frame_ids"]:
+                return dict(result, export_withheld=True, split=request.dataset_split)
     if mace_export:
         blind = request.section == "dataset_prediction_extxyz"
         extxyz, missing_stress = mace_label_extxyz(
@@ -1562,6 +1581,9 @@ def _dataset_detail(project, scope, request, revision):
             return report
         if request.compare_dataset is None:
             summary = request.section == "dataset_prediction_summary"
+            if request.ase_label_file:
+                raw = _read_ref(project, scope, request.ase_label_file, max_bytes=8_000_000)
+                return _dataset_page(request, revision, directory, ase_raw=raw)
             page = (_prediction_split if summary else _dataset_page)(request, revision, directory)
             if request.predictions:
                 from chem_compute_ml.mlp_prediction_report import (

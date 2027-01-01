@@ -598,6 +598,26 @@ complete stress coverage before a paired stress-training comparison.
 }
 ```
 
+**Audit an archived ASE export before reusing it.** In the request above, or in
+`dataset_export`, add `"ase_label_file":{"path":"<original.extxyz>","sha256":"<original file SHA-256>"}`.
+Use the original **input**, not a MACE export. One named split and one source
+file per checked page. Group mixed pages by `items[].source_sha256` and request
+the corresponding `frame_ids` explicitly. Original `source_frame_index` is
+zero-based; neither page order nor a filename establishes identity.
+
+- Without the source, `ase_review.status=not_rechecked` leaves historical
+  exports available but does not verify the energy column.
+- With the pin, compare `items[].ase_review` and the archived label digest.
+  `matches_energy_instead_of_free_energy` indicates the other stored energy
+  column matches while the requested free energy differs and the remaining
+  label fields agree. A different context or geometry is not that diagnosis.
+  A match verifies only this page against the specified source and binding.
+- A checked MACE page with mismatches returns `export_withheld=true` and no
+  training file. Inspect `ase_review.changed_frame_ids` using `dataset_export`;
+  unaffected IDs can be checked separately. Restore the exact source bytes
+  on a digest error. The inspection does not edit data, retrain a model or
+  certify a previous fit. Rebuild affected labels separately before use.
+
 With the MACE 0.3.16 interpreter and three separately saved partitions, the
 periodic H₂ smoke case uses the following arguments in an isolated evidence
 directory. Set the atomic reference for the actual method and species. The
