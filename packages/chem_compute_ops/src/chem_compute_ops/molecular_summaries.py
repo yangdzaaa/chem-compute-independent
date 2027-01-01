@@ -671,6 +671,7 @@ def _review_children(
     service: Any, engine: str, settings: dict[str, Any], member: dict[str, Any], limit: float,
     output: dict[str, Any] | None, *, allow_rejection: bool, combined: bool = False,
     frequency_output: dict[str, Any] | None = None, reviewed_deck: str | None = None,
+    target_temperature_k: float | None = None,
 ) -> dict[str, Any]:
     """Check returned fixed-geometry jobs independently of the echoed title."""
     import numpy as np
@@ -752,6 +753,13 @@ def _review_children(
                 rejected["imaginary_cm1"] = [v for v in frequency["frequencies_cm1"] if v < 0]
             return rejected
         if reviewed_deck is not None:
+            if target_temperature_k is not None:
+                from chem_compute_core.molecular_reactions import temperature_inventory
+
+                tables = frequency.get("printed_temperatures_k") or [frequency["temperature"]]
+                return {"status": "retained", "temperature_review": temperature_inventory(
+                    frequency, target_temperature_k, tables,
+                )}
             return {"status": "retained"}
     if output is None:
         return {"status": "missing", "reason": "missing_single_point_output"}
@@ -1659,7 +1667,7 @@ def optimization_frame(
     return content, origins, settings
 
 
-def _child_workload(service, engine, policy, proposals):
+def _child_workload(service, engine, policy, proposals, target_temperature_k):
     """Count only current, verified child outputs of the selected representatives."""
     from chem_compute_core.molecular_analysis import finite
     from chem_compute_core.molecular_followup import child_sources, validated_followup
@@ -1726,8 +1734,11 @@ def _child_workload(service, engine, policy, proposals):
                 member = {"optimization": parent, "single_point": pin}
                 settings = dict(settings, followup_kind="single_point")
             check = _review_children(service, engine, settings, member, limit, row,
-                                     allow_rejection=False, reviewed_deck=inputs[role], frequency_output=row)
+                                     allow_rejection=False, reviewed_deck=inputs[role], frequency_output=row,
+                                     target_temperature_k=target_temperature_k)
             entry["status"] = check["status"]
+            if "temperature_review" in check:
+                entry["temperature_review"] = check["temperature_review"]
         except ProjectFileError as exc:
             if exc.status_code != 404:
                 raise
@@ -1749,7 +1760,7 @@ def optimization_workload(service, request, params, rows, writer, suffix):
             or not isinstance(policy.get("electronic_model"), dict)
             or not isinstance(policy.get("geometry_review"), dict)
             or policy.keys() - {"sources", "electronic_model", "geometry_review", "spin_tolerance",
-                                "single_point_model", "single_point_approximation", "child_review"}):
+                                "single_point_model", "single_point_approximation", "child_review", "temperature_k"}):
         raise ValueError("explicit_optimization_workload_policy_required")
     geometry = policy["geometry_review"]
     if (geometry.keys() - {"rmsd_angstrom", "symmetry_aware"}
@@ -1758,6 +1769,9 @@ def optimization_workload(service, request, params, rows, writer, suffix):
         raise ValueError("explicit_optimization_rmsd_policy_required")
     high = policy.get("single_point_model")
     separate = solvent_on_gas_geometry(policy)
+    target = policy.get("temperature_k")
+    if "temperature_k" in policy and (not finite(target) or target <= 0 or separate or "child_review" not in policy):
+        raise ValueError("positive_temperature_requires_thermal_child_review")
     if "single_point_model" in policy and (not isinstance(high, dict)
             or not high.get("method") or not high.get("basis")
             or (not separate and any(high.get(k) != policy["electronic_model"].get(k)
@@ -1768,7 +1782,7 @@ def optimization_workload(service, request, params, rows, writer, suffix):
             or any(word in route.lower() for word in ("freq", "irc", "modredundant"))):
         raise ValueError("workload_requires_plain_optimization_route")
     check_model(route, policy["electronic_model"])
-    options = {k: v for k, v in policy.items() if k not in {"sources", "child_review"}}
+    options = {k: v for k, v in policy.items() if k not in {"sources", "child_review", "temperature_k"}}
     if separate:
         options["followup_kind"] = "single_point"
     resources = ("nprocs", "maxcore_mb") if engine == "orca" else ("nprocshared", "memory")
@@ -1834,7 +1848,7 @@ def optimization_workload(service, request, params, rows, writer, suffix):
         for i in group["representative_outputs"]:
             review = summary["rows"][i - 1]["optimization"]
             proposals[review["candidate_id"]] = review["followup_request"]
-    children = _child_workload(service, engine, policy["child_review"], proposals) if checked else []
+    children = _child_workload(service, engine, policy["child_review"], proposals, target) if checked else []
     verified = {(row["candidate_id"], row["role"]) for row in children if row["status"] == "retained"}
     retained = {role: sum(kind == role for _, kind in verified) for role in ("frequency", "single_point")}
     # Frequency receipts remain visible, but an electronic SP comparison
@@ -1849,7 +1863,10 @@ def optimization_workload(service, request, params, rows, writer, suffix):
     elif checked and reps:
         action = ("review_fixed_geometry_electronic_energies_only" if separate
                   else "review_thermal_conditions_before_comparison")
+        if any(row.get("temperature_review", {}).get("matching_table_count") == 0 for row in children):
+            action = "recover_target_tables_or_recompute_thermochemistry_from_verified_modes"
     return {
+        **({"requested_temperature_k": target, "thermal_corrections_credited": False} if target is not None else {}),
         "candidates": items, "selected_count": len(items),
         **({"single_point_approximation": policy["single_point_approximation"], "solution_thermochemistry": False,
             "geometry_and_frequency_model": {k: policy["electronic_model"][k] for k in ("method", "basis", "environment")},

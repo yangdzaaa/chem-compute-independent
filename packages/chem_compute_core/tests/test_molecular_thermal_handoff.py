@@ -8675,6 +8675,36 @@ def test_review_optimization_workload_rechecks_decks_and_outputs_without_dispatc
     assert paired["additional_job_upper_bounds"] == {"optimization": 0, "frequency": 1, "single_point": 1}
     assert paired["reusable_child_counts"] == {"frequency": 1, "single_point": 1}
     assert paired == audit()
+    # All starting structures converge to the same representative. Changing T
+    # costs no new Opt/Freq/SP, but does not transfer the old Gibbs correction.
+    last = root / name
+    distinct = last.read_text()
+    last.write_text(_outputs(engine, expected[2])[0][0])
+    policy["temperature_k"] = 320.0
+    shifted = audit()
+    assert shifted["additional_job_upper_bounds"] == {"optimization": 0, "frequency": 0, "single_point": 0}
+    assert not shifted["thermal_corrections_credited"]
+    assert shifted["next_action"] == "recover_target_tables_or_recompute_thermochemistry_from_verified_modes"
+    review = shifted["child_inventory"][0]["temperature_review"]
+    assert review["printed_temperatures_k"] == [298.15] and review["matching_table_count"] == 0
+    assert "320 K" in review["next_action"] and "temperature_review" not in shifted["child_inventory"][1]
+    if engine == "orca":
+        freq_path.write_text(freq.replace(
+            "Temperature ... 298.15 K",
+            "THERMOCHEMISTRY AT 320.0K\nTemperature ... 320.0 K\nPressure ... 1.00 atm\n"
+            "Final Gibbs free energy ... -74.96 Eh\nTHERMOCHEMISTRY AT 298.15K\nTemperature ... 298.15 K",
+        ))
+        available = audit()["child_inventory"][0]["temperature_review"]
+        assert available["matching_table_count"] == 1
+        assert available["parameters_patch"] == {"select_thermal_by_temperature": True}
+        freq_path.write_text(freq)
+    freq_path.write_text(freq.replace("3500.00", "-3500.00"))
+    invalid = audit()
+    assert "temperature_review" not in invalid["child_inventory"][0]
+    assert invalid["additional_job_upper_bounds"] == {"optimization": 0, "frequency": 1, "single_point": 0}
+    freq_path.write_text(freq)
+    last.write_text(distinct)
+    del policy["temperature_k"]
     # One stale optimization route must not erase independently checked Freq/SP receipts.
     stale_path = root / policy["sources"][2]["path"]
     last_opt = stale_path.read_text()

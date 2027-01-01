@@ -351,11 +351,19 @@ def _temperature_review(row, record, p, temperatures):
     """Offer only reanalysis of the checked Opt/Freq pair, never a substitute G."""
     check_minimum_modes(record, np.asarray(record["frames"][-1][1]), "followup")
     _population_routes("orca", row, compare_dispersion=True)
-    target = p["temperature_k"]
+    row["temperature_review"] = {
+        **temperature_inventory(record, p["temperature_k"], temperatures,
+                                selected=p.get("select_thermal_by_temperature")),
+        "reference": p["reference"],
+    }
+
+
+def temperature_inventory(record, target, temperatures, *, selected=False):
+    """Describe printed tables for checked modes, not a qualified thermal correction."""
     matches = sum(abs(t - target) <= 0.001 for t in temperatures)
-    review = dict(requested_temperature_k=target, reference=p["reference"],
+    review = dict(requested_temperature_k=target, matching_table_count=matches,
                   printed_temperatures_k=temperatures, frequency_count=len(record["frequencies_cm1"]))
-    if len(temperatures) > 1 and matches == 1 and not p.get("select_thermal_by_temperature"):
+    if len(temperatures) > 1 and matches == 1 and not selected:
         review.update(parameters_patch={"select_thermal_by_temperature": True},
                       next_action="原表已有目标温度,按温度重读并核对压力,无需重投。")
     elif matches:
@@ -366,7 +374,7 @@ def _temperature_review(row, record, p, temperatures):
             "核实质量、对称数、低频处理和参考压力后仅补热化学分析,无需重跑优化。"
             "不得插值或直接套用旧自由能;RRHO 估算不是实测值。"
         ))
-    row["temperature_review"] = review
+    return review
 
 
 def _read_energy(row, record, spec, conf, p, shift, engine, summary):

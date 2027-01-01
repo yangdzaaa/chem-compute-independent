@@ -261,7 +261,17 @@ XYZ 只含元素和坐标，优化时还须由 Codex 提供 SMILES 拓扑，原�
 没有日志可传 `sources=[]`。需要单点时另传同介质的 `single_point_model`，需要自旋检查时给
 `spin_tolerance`。输入字节相同不等于优化成功；程序按已提供的日志核对标题、模型、收敛与几何，
 按日志顺序对优化后的结构再次去重。返回的 `workload.additional_job_upper_bounds` 只统计每个角色至多一次、
-保留已核实代表的情形，不含重试。不查队列、不扣除已有频率或单点结果、不提交。缺日志先查在途任务并回收输出，不能据此重投。
+保留已核实代表的情形，不含重试；不是机时或费用报价。不查队列、不提交。缺日志先查在途任务并回收输出，不能据此重投。
+
+已有频率或单点时，在同一个 `workload_review` 里加 `child_review={"max_rmsd_angstrom":0.001,"sources":[...]}`
+（阈值仅为示例）。每项复制优化后代表的 `review_sources.frequency` 或 `review_sources.single_point`，
+加上相应的 `input_path`（原输入）与 `path`（实际输出）。仅核实过的角色按 `reusable_child_counts` 分别扣减；
+不传 `child_review` 不扣减频率或单点。不能仅凭文件名、写过输入或优化前的构象编号认领结果。
+
+只改温度时，可同时给 `workload_review.temperature_k=320`（不适用于仅比较溶剂单点电子能）。
+检查 `workload.child_inventory` 中已核实频率的 `temperature_review`。若有多表，按唯一温度选择并复核压力；
+若缺表，先找目标温度的热化学记录，再评估能否用原几何和频率仅重做热化学分析。
+即使三项作业上界都为零，也不代表新温度的自由能已经算好；工作量核对不会沿用旧热校正。
 
 ## 中途查看与保存结果
 
