@@ -485,6 +485,7 @@ def classify_endpoint(
         and comparison["contact_history_complete"]
         and comparison["initial"]["contacts"]
         and not comparison["final"].get("fragment_partition_missing")
+        and not any(comparison[stage].get("interfragment_bond_candidates") for stage in ("initial", "final"))
     ):
         retain = True
     else:

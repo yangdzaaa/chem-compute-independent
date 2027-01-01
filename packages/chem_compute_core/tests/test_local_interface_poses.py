@@ -472,3 +472,49 @@ def test_azimuth_scan_retains_each_water_seed_and_replays_one_parent(tmp_path):
         group["adsorption"]["preserve_adsorbate_order"] = True
         ordered = run(batch, group)
         assert ordered["equivalence"]["groups"] == [[0, 4], [1], [2], [3]]
+
+
+def test_step_coadsorbates_cross_fragment_edges_require_review_even_in_same_cell(tmp_path):
+    from _mcp_test_helpers import skill_example
+    from test_modeling_offline_handoffs import _router
+
+    def args(tool, case, folder):
+        example = skill_example("chem-scientific-modeling", tool, case=case, reference="interface-poses.md")
+        return json.loads(json.dumps(example["arguments"]).replace("/project/", str(folder) + "/"))
+
+    builder = "structure_build_adsorption_sites"
+    batch = "structure_adsorption_batch_preflight"
+    with _router(tmp_path) as run:
+        for dx in (4.6, 1.4, 10.6):
+            folder = tmp_path / str(dx)
+            folder.mkdir()
+            build = args(builder, "local_facet", folder)
+            Path(build["slab_path"]).write_text(
+                "step\n1\n12 0 0\n0 16 0\n0 0 24\nMg O\n4 1\nCartesian\n"
+                "3 5 6\n5.8 5 6\n3 2.6 4.2\n9 5 6\n3 5 4\n"
+            )
+            Path(build["adsorbate_path"]).write_text(
+                f"4\n2 OH\nO 0 0 0\nH 0 0 1.06\nO {dx} 0 0\nH {dx} 0 1.06\n"
+            )
+            candidate = run(builder, build)["candidates"][0]
+            check = args(batch, "facet_fragments", folder)
+            result = run(batch, check)
+            row = result["results"][0]
+            detail = row["adsorption"]
+            assert row["directed_site"]["bare_sha256"] == candidate["lineage"]["parent_refs"][0]
+            assert detail["normal"] == pytest.approx([0, -.6, .8])
+            assert detail["fragment_contacts"][0]["anchors"] == [5]
+            assert detail["fragment_contacts"][0]["coordination"] == 2
+            assert detail["fragment_clearance"]["self_image_A"] == [12, 12]
+            if dx == 4.6:
+                assert result["geometry_ready_paths"] == [candidate["path"]]
+                assert not detail["interfragment_bond_candidates"]
+                continue
+            assert result["review_paths"] == [candidate["path"]] and not result["geometry_ready_paths"]
+            assert "adsorption_interfragment_bond_candidates" in row["review_reasons"]
+            assert detail["interfragment_bond_candidates"] == [[5, 6]]
+            assert detail["fragment_clearance"]["between_min_A"] == pytest.approx(1.4)
+            [check["structure_path"]] = check.pop("structure_paths")
+            check["reference"] = dict(path=candidate["path"], target_indices=list(range(9)))
+            same = run("structure_adsorption_preflight", check)
+            assert same["endpoint_identity"]["retain_original_label"] is None

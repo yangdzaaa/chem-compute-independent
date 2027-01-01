@@ -12,6 +12,16 @@
 
 首个框架原子必须属于结合位点，另两个依次定切向和切平面。用下方 `structure_adsorption_preflight` 对照清单和输出 POSCAR，核对 `directed_site.bare_sha256`、`frame_indices` 和 `atom_identity_map` 的母体、分子来源，不能按元素猜氧原子归属。`directed_site.local_heights` 沿初始局部法向、以当前位点中心为零测结合原子、质心和最低原子高度（Å）。局部模式的高度筛查取该最低值，`height_summary.min_height_above_slab` 仍是全局对照。最短跨组距离、周期镜像及真空需另查。给出完整初末映射时 `motion` 扣除位点平移，但不消除局部表面转动。刚体初猜和几何诊断不等于位点或能量验收。
 
+### 共吸附片段与跨周期接触
+
+例如合成 MgO 台阶沿用上面的晶胞方向与局部桥位。12×16×24 Å 正交裸胞中 Mg 在 (3,5,6)、(5.8,5,6)、(3,2.6,4.2)、(9,5,6)，O 在 (3,5,4)。把两组 OH 当作一个刚体初猜放入上例 XYZ，源顺序为 O(0,0,0)、H(0,0,1.06)、O(4.6,0,0)、H(4.6,0,1.06)。按输出清单 `atom_identity_map` 核对分组后的零基行号，再预检：
+
+```json mcp=structure_adsorption_batch_preflight case=facet_fragments
+{"server":"structure","tool":"structure_adsorption_batch_preflight","arguments":{"structure_paths":["/project/step-pair/POSCAR.ads_00_bridge"],"candidate_manifest_path":"/project/step-pair/adsorption_candidates.json","adsorbate_bond_pairs":[[5,7],[6,8]],"adsorption":{"fragments":[[5,7],[6,8]],"ranges":{"Mg-Mg":[0.5,1.21],"Mg-O":[0.5,1.21],"O-O":[0.5,1.21],"H-Mg":[0.5,1.21],"H-O":[0.5,1.21],"H-H":[0.5,1.21]}}}}
+```
+
+半径比仅为示例。逐组核对 `fragment_contacts`，比较 `fragment_clearance.between` 的片段间周期距离与 `self_image_A` 的自身镜像距离。若第二组 OH 的 x 改为 1.4 或 10.6 Å，两种情况下 O–O 最近距离都为 1.4 Å。`interfragment_bond_candidates` 表示按给定范围出现跨片段连边，要复核摆位、分组和阈值；不是已经成键或发生反应的判据。
+
 ## 取向不同的合理构型 · 等价吸附位姿去重与覆盖度
 
 例：在同一 MgO 台阶顶位预筛水分子的转角，不想算一堆等价构型。合成裸态使用 12×16×24 Å 正交胞，Mg 依次在 (3,5,6)、(5.8,5,6)、(3,2.6,4.2)、(5.8,2.6,4.2)，O 依次在 (4.4,3.6,6)、(3,5,4)、(5.8,5,4)、(3,2.6,2.2)。水分子 O 在原点，H 坐标为 (±0.757,0,0.586) Å，+z 是分角线，+x 是分子切向。将分角线对准局部外法向，0° 时分子切向对准框架第一切向。更换分子后需重新指定这两个向量。

@@ -129,6 +129,13 @@ def _contact_evidence(detail: JsonDict, policy: JsonDict) -> None:
         detail["fragment_partition_missing"] = True
         detail["fragment_contacts"] = []
         return
+    if len(detail["fragment_contacts"]) > 1:
+        # The normalized pair ranges can connect two declared molecules even
+        # when both bind to the slab and neither has an anomalously short pair.
+        owner = {i: k for k, group in enumerate(detail["fragment_contacts"]) for i in group["indices"]}
+        detail["interfragment_bond_candidates"] = [
+            [i, j] for i, j in detail["bonds"] if owner[i] != owner[j]
+        ]
     for fragment in detail["fragment_contacts"]:
         edges = [pair for pair in detail["contacts"] if pair[0] in fragment["indices"]]
         fragment["anchors"] = sorted({i for i, _ in edges})
@@ -514,6 +521,7 @@ def structure_adsorption_preflight(arguments: JsonDict) -> JsonDict:
                 "short",
                 "unknown_pairs",
                 "uncontacted_fragments",
+                "interfragment_bond_candidates",
                 "fragment_partition_missing",
             ):
                 if detail.get(key):
