@@ -18,7 +18,9 @@ from .result_cost import (
     DIMENSIONS,
     FAILED_STATES,
     _accounting_epoch,
+    _accounting_finished,
     _accounting_state,
+    _cost_bounds,
     _cost_lower_bound,
     _identity_mismatch,
     _number,
@@ -1063,6 +1065,8 @@ def recoveries(rows: Sequence[Mapping[str, object]]) -> list[dict[str, object]]:
             or not parent.get("task_id")
             or not child.get("task_id")
             or child["task_id"] == parent["task_id"]
+            or (lin.get("parent_calculation_id") and parent.get("calculation_id")
+                and lin["parent_calculation_id"] != parent["calculation_id"])
             or lin.get("parent_task_id") != parent["task_id"]
             or report.get("parent_task_id") != parent["task_id"]
             or lin.get("recovery_mode") != "final_geometry"
@@ -1095,6 +1099,7 @@ def recoveries(rows: Sequence[Mapping[str, object]]) -> list[dict[str, object]]:
                 raise ValueError("recovery_input_mismatch")
         if report["child_sha256"]["POSCAR"] != source["sha256"]:
             raise ValueError("recovery_geometry_mismatch")
+        retry_bounds = _cost_bounds([child], "dft_core_hours", _accounting_finished(child))
         results.append(
             dict(
                 parent_task_id=parent["task_id"],
@@ -1104,7 +1109,8 @@ def recoveries(rows: Sequence[Mapping[str, object]]) -> list[dict[str, object]]:
                 incar_changes=report["incar_changes"],
                 parameter_intervention=parameter_intervention(child),
                 causal_effect=None,
-                retry_core_hours=child.get("dft_core_hours"),
+                retry_core_hours=retry_bounds[1],
+                retry_core_hours_bounds=retry_bounds,
                 checkpoint_reuse=None,
                 avoided_core_hours=None,
             )

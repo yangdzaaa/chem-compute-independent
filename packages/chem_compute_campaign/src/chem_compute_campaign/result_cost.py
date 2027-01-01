@@ -1018,6 +1018,7 @@ def observed_attempt(task):
     row.pop("_collection_events", None)
     row.pop("_collection_status", None)
     row.pop("_vasp_iteration", None)
+    row.pop("_geometry_lineage", None)
     if row.get("acceptance_withdrawn") is True and (
         not isinstance(row.get("withdrawal_source_ref"), str)
         or not row["withdrawal_source_ref"].strip()
@@ -1049,6 +1050,14 @@ def observed_attempt(task):
         context = record.get("context") or {}
         if not isinstance(identity, dict) or not isinstance(context, dict):
             raise ValueError("invalid_task_record")
+        if context.get("engine") == "vasp":
+            if record.get("input_identity"):
+                bind("input_identity", record["input_identity"])
+            lineage = record.get("lineage")
+            if (isinstance(lineage, dict) and lineage.get("recovery_mode") == "final_geometry"
+                    and lineage.get("parent_calculation_id") and lineage.get("source_artifact")
+                    and lineage.get("recovery_report")):
+                row["_geometry_lineage"] = lineage
         _project_dispatch(row, record, identity, context, scheduler or {}, bind)
         if scheduler:
             jobs = record.get("job_ids")
@@ -2008,6 +2017,15 @@ def evaluate_efficiency(tasks, options):
         group = queue[row["system_id"]]
         if group and bool(group[0].get("cost_only")) != bool(row.get("cost_only")):
             raise ValueError("mixed_cost_only_attempts")
+        # A project may contain only the child. Do not attach a recovery
+        # to a neighbouring attempt merely because their workdirs match.
+        lineage = row.pop("_geometry_lineage", None)
+        if (lineage and group and group[-1]["attempt"] + 1 == row["attempt"]
+                and group[-1].get("task_id") == lineage.get("parent_task_id")
+                and group[-1].get("calculation_id") == lineage["parent_calculation_id"]):
+            if "lineage" in row and not same_evidence_value(row["lineage"], lineage):
+                raise ValueError("recovery_lineage_mismatch")
+            row["lineage"] = lineage
         group.append(row)
     closed = options.get("closed") is True
     for group in queue.values():
@@ -2106,7 +2124,9 @@ def evaluate_efficiency(tasks, options):
             complete = closed and key not in gaps and all(map(_accounting_finished, group))
             if group:
                 status = "observed" if any(r["n"] for r in measured.values()) else "missing_costs"
-                if any(
+                if (status == "observed" and (not complete or any(
+                    stat["n"] and stat["unknown"] for stat in measured.values()
+                ))) or any(
                     row.get(metric) is None and row.get(metric + "_lower") is not None
                     for row in group for metric in measured
                 ):

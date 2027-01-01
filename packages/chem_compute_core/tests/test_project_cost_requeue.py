@@ -64,3 +64,58 @@ def test_analyzed_files_do_not_turn_a_cancelled_job_into_a_success():
     assert matrix(**request)["reason"] == "receipt_outcome_conflict"
     record.update(lifecycle_stage="completed")
     assert matrix(**request)["efficiency"]["unique_valid"] == 1
+
+
+def test_project_geometry_retry_cost_is_not_a_final_charge_until_exit(tmp_path, monkeypatch):
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+    from chem_compute_ops.project_recovery import geometry_recovery_report
+    from chem_compute_ops.project_task_store import latest_task, save_task_event
+
+    root = tmp_path / "project"
+    root.mkdir()
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(root))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "evidence"))
+    monkeypatch.delenv("CHEM_COMPUTE_TASK_AUTHORITY_DSN", raising=False)
+    args = dict(project_root=str(root), engine="vasp", backend="remote", target="fixture",
+                remote_root="/calc", remote_workdir="/calc/same", task_id="parent")
+    old, new = "a" * 64, "b" * 64
+    before, after = ({"POSCAR": {"sha256": h, "bytes": 10}} for h in (old, new))
+    save_task_event(args, action="submit", result=dict(status="submitted", job_id="11", input_identity=before))
+    report = geometry_recovery_report(args, {"POSCAR": old}, new, after, {}, readback=True)
+    lineage = dict(parent_task_id="parent", parent_calculation_id=latest_task(args)["calculation_id"],
+                   recovery_mode="final_geometry", recovery_report=report,
+                   source_artifact=dict(name="CONTCAR", sha256=new),
+                   parent_input_identity=before, child_input_identity=after)
+    save_task_event(dict(args, task_id="child"), action="submit",
+                    result=dict(status="submitted", job_id="12", input_identity=after, lineage=lineage))
+    with start_mcp_server("compute") as process:
+        initialize_mcp(process)
+        parent, child = call_mcp_tool(process, "chem_compute_project_tasks", dict(
+            project_root=str(root), task_ids=["parent", "child"], view="full",
+        ), 2)["tasks"]
+        job = dict(JobId="11", WorkDir="/calc/same", JobState="TIMEOUT", AllocCPUS=4, ElapsedRaw=900)
+        retry = dict(job, JobId="12", JobState="RUNNING", AllocCPUS=8)
+        rows = [dict(system_id="s", attempt=1, task_record=parent, scheduler_receipt=job),
+                dict(system_id="s", attempt=2, task_record=child, scheduler_receipt=retry)]
+
+        def run(i):
+            return call_mcp_tool(process, "chem_compute_campaign_evidence_matrix", dict(
+                tasks=rows, efficiency=dict(closed=True, focus_system_ids=["s"]),
+            ), i)
+
+        result = run(3)["efficiency"]
+        recovery, = result["recoveries"]
+        assert recovery["retry_core_hours"] is None and recovery["retry_core_hours_bounds"] == [2, None]
+        assert recovery["checkpoint_reuse"] is None and recovery["avoided_core_hours"] is None
+        focused = result["focused_attempts"]["s"]
+        assert focused["states"] == {"TIMEOUT": 1, "RUNNING": 1}
+        assert focused["cost_status"] == "partial" and focused["cost_bounds"]["dft_core_hours"] == [3, None]
+        retry.update(JobId="11")
+        assert run(4)["reason"] == "scheduler_receipt_mismatch"
+        retry.update(JobId="12", JobState="COMPLETED")
+        assert run(5)["efficiency"]["recoveries"][0]["retry_core_hours"] == 2
+        job.pop("ElapsedRaw")
+        partial = run(6)["efficiency"]["focused_attempts"]["s"]
+        assert partial["cost_status"] == "partial" and partial["cost_bounds"]["dft_core_hours"] == [2, None]
+        child["lineage"]["parent_calculation_id"] = "another"
+        assert not run(7)["efficiency"]["recoveries"]
