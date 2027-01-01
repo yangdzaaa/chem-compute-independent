@@ -923,6 +923,7 @@ def density(
     openmm_ensemble=None,
     msd_only=False,
     centers=None,
+    scan_selected=False,
     rdf_only=False,
     hbond_only=False,
     fit=None,
@@ -1728,6 +1729,8 @@ def density(
                     charge_mean += delta / (selected // width)
                     charge_m2 += delta * (sample - charge_mean)
                     charge_pending.fill(0)
+    if scan_selected:
+        extract = range(selected)
     if turnover:
         extract = []
         for ref in turnover:

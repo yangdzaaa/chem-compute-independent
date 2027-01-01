@@ -850,6 +850,14 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         raise ValueError("nearest_water requires molecular MSD extracts")
     native_bulk = standalone and ("native" in options or "aimd" in options)
 
+    slab = options.pop("slab_exchange", None)
+    if slab is not None:
+        if not msd_only or native_bulk or replicas or any(
+            key in options for key in ("extract", "extract_turnover", "shell")
+        ):
+            raise ValueError("slab_exchange replaces extract for one XTC/TRR MSD trajectory")
+        if len(paths) > 1 and not (options.get("gromacs_binding") or options.get("openmm_binding")):
+            raise ValueError("slab_exchange requires bound continuity or one segment at a time")
     turnover = options.get("extract_turnover")
     if "extract_turnover" in options and (
         not turnover or not msd_only or native_bulk or replicas or "extract" in options
@@ -1460,7 +1468,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
     from chem_compute_md.joint_blocks import bind_block_sources, observe_block_sources
 
     exchange = rdf_only and options.get("rdf_sites", {}).get("neighbor_exchange")
-    if binding is not None or water_request is not None or turnover or exchange:
+    if binding is not None or water_request is not None or turnover or exchange or slab is not None:
         bound_sources = observe_block_sources(topology, paths)
     if binding is not None:
         bound_clock = options.get("step_clock")
@@ -1473,7 +1481,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
 
         if binding is None:
             frames = run["rdf"].get("turnover_frames") if exchange else None
-            if water_request is not None or turnover:
+            if water_request is not None or turnover or slab is not None:
                 frames = run["indexed_snapshots"]
             if not frames:
                 return {}
@@ -1619,6 +1627,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             openmm_ensemble=binding["ensemble_sha256"] if binding is not None and not is_gromacs else None,
             msd_only=msd_only,
             centers=centers,
+            scan_selected=slab is not None,
             rdf_only=rdf_only,
             hbond_only=hbond_only,
             fit=fit,
@@ -1659,6 +1668,12 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
                     or ref["segment_sha256"] != source_hashes[1 + frame["source_segment"]]
                 ):
                     raise ValueError("Turnover source or time mismatch; restore original segments, topology, seed and clock")
+        if slab is not None:
+            from .slab_exchange import observe_slab
+
+            result["slab_exchange"] = observe_slab(
+                result.pop("indexed_snapshots"), slab, centers, source_hashes, stride, _vectors
+            )
         if centers is not None:
             centers.annotate_snapshots(
                 result, symbols if element_source == "verified_openmm" else None, _vectors

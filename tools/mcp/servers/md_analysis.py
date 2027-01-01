@@ -488,6 +488,13 @@ def tools() -> list[ToolSpec]:
                         **indices,
                         "description": "Full or alignment analysis: equal-weight fit to the first retained frame. Supply a connected molecules bond graph containing all fit atoms for whole-molecule RMSD and RMSF. Otherwise use nearest images of the first fit atom.",
                     },
+                    "slab_exchange": object_schema({
+                        "axis":{"enum":["x","y","z"]},
+                        "bounds_nm":{"type":"array","items":{"type":"number"},"minItems":2,"maxItems":2},
+                        "basis":{"enum":["atom","molecule_marker","molecular_com"]},
+                        "atom_indices":{**indices,"uniqueItems":True},
+                    },required=["axis","bounds_nm","basis"]) | {
+                        "description":"XTC/TRR detail=msd instead of extract. Fixed periodic slab [low,high) nm, orthorhombic box. Provide atom_indices for atom or one marker per declared molecule (e.g. oxygen); omit for bonded molecular_com. Up to 50000 selected atom positions. Changes between retained observations only. Copy changes[].turnover_frames to extract_turnover."},
                     "extract_turnover": {
                         "type":"array","minItems":1,"maxItems":2,
                         "items":object_schema({
@@ -495,7 +502,7 @@ def tools() -> list[ToolSpec]:
                             "source_segment":atom_index,"source_frame":atom_index,"joined_frame":atom_index,
                             "time_ps":{"type":"number"},"segment_sha256":digest,"topology_sha256":digest,
                         },required=["seed","source_segment","source_frame","joined_frame","time_ps","segment_sha256","topology_sha256"]),
-                        "description":"Copy rdf.turnover_frames (before and/or after) instead of extract for one XTC/TRR detail=msd. Tracks the original source and exact time across changes in discard_ps or stride. No nearest substitution.",
+                        "description":"Copy rdf.turnover_frames or slab_exchange.changes[].turnover_frames (before and/or after) instead of extract for one XTC/TRR detail=msd. Tracks the original source and exact time across changes in discard_ps or stride. No nearest substitution.",
                     },
                     "extract": {**indices, "description": "Zero-based selected frame indices. Density returns indexed raw frames without reconstructing continuous coordinates. Molecular MSD on TRR/XTC also returns whole_molecules (global particle_ids, bonded positions_nm, symbols only if verified against OpenMM atomic numbers)."},
                     "site_tracking": {

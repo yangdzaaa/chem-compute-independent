@@ -332,6 +332,10 @@ OpenMM 8.6 的 [DCDReporter](https://github.com/openmm/openmm/blob/master/wrappe
 
 **相同配位数是否意味着邻居不变？** 对下例的单个参考离子，给 `rdf_sites` 增加 `"coordination_cutoff_nm":0.25, "neighbor_exchange":true`（半径须等于实际的正值 RDF 边界），`stride=1`，`sampling_tick_ps` 与 `max_interval_ps` 均填实际保存间隔，建议同时给 `step_interval`。直接沿用带 `gromacs_binding` 或 `openmm_binding` 的 `interface_inputs` 时，保留 `step_clock`、`step_interval`、`expected_last_step` 和全部来源信息，可同时省略这两个 ps 字段；工具按积分步长与保存步距计算，并核对文件、步号和时间。不要以帧间最大允许缺口代替保存步距。上述时钟适用于 XTC/TRR；LAMMPS dump 改用 `native` 的实际步距、单位和步号，不额外传采样间隔。每帧按稳定 ID 排序并核对，`first_turnover` 同时给零基拓扑序号、示例原始 ID 及前后积分步。按持久原子索引判断进出；若要追踪水，每个水只选一个 O，而不是三个原子。内边界严格小于，只有最终边界含等号。核对各副本 `rdf.neighbor_exchange` 或报告 `neighbor-exchange.csv`：`turnover_intervals` 是同时有进入和离开的观测间隔，`first_turnover` 给前后保留帧号、时间和示例原子。首末截断的驻留不计作完整事件；采样间隔内的反复进出不可分辨，不能以此认定连续交换机理或把驻留当独立样本。
 
+**固定空间薄层的进出与结构。** 单副本 XTC/TRR 的 `md_analysis_interface`，保留 `detail=msd`、时钟、拓扑和原分子图，可带 `resume_state`；用 `slab_exchange={"axis":"z","bounds_nm":[0.60,0.63],"basis":"molecule_marker","atom_indices":[0,3]}` 替换 `extract`，例中两颗水各用一个已核实的氧。按单原子改用 `basis=atom` 并列出粒子；按质心改用 `basis=molecular_com`、去掉 atom_indices，先按键还原分子再用给定质量。仅正交轴对齐盒，坐标折回各帧原胞，固定 nm 左闭右开区间，不随表面移动。多段需已绑定连续来源；无绑定分段查。索引读取 discard 和 stride 后全部保留帧（含尾部不足一块的帧，总计不超过 50,000 个原子位置），不会把扫描的坐标全部返回。
+
+查看 `slab_exchange.initial/final` 和 `changes[].entered/left` 中的全局粒子 ID 组。前 100 个发生变化的相邻观测区间附带 `turnover_frames`，检查 omitted_intervals；把选中一对原样传给同一工具的 `extract_turnover`（去掉 slab_exchange），按 particle_ids 在 indexed_snapshots[].whole_molecules 取完整结构。首尾截断，跨帧或抽稀漏掉的再进出未知；相同端点不证明连续停留。仅报告观测时间夹区，不推断精确跃迁时刻、驻留寿命或收敛性。
+
 **把换水前后帧交给量化。** XTC/TRR 首次发生同时进出时，把单个副本的 `rdf.turnover_frames`（依次为前、后；也可只取其中一项，保留数组）原样传给 `detail=msd` 的 `extract_turnover`，替代整数 `extract`。保留相同文件、拓扑、seed、时钟和绑定，配合 `molecules` 和 `shell.nearest_water`。按去重后的 joined_frame 回查，并核对来源片段、局部帧、时间和文件散列；若被窗口或 stride 排除，恢复原 discard_ps 和 stride=1，不改用邻帧。整数 `extract` 始终表示当前窗口采样后的索引，可重复，不会沿用旧窗口的时刻。核对事件示例氧与候选水的 particle_ids；最近原子选中的水未必是发生交换的水。
 
 **体相 RDF 与配位数。** 对等间隔 XTC/TRR，直接给 `md_analysis_interface` 两个零基原子组、从零起的半径边界（nm），不用准备表面和分层。下例是 1 个示意离子和 3 个水氧位点，实际索引由拓扑确定。
