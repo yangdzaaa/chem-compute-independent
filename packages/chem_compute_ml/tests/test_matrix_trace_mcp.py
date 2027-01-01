@@ -892,3 +892,47 @@ def _check_joint_sources(
     saved[1]["additional_batches"][0]["feature_matrix"] = twin
     Path(twin["receipt_path"]).write_bytes(b"{}")
     assert "saved_electronic_file_digest_mismatch" in ml(request)["message"]
+
+
+def test_saved_electronic_matrix_binds_task_and_parent_without_retyping(
+    workflow: tuple[Path, Invoke, Invoke, Invoke], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root, ml, _, route = workflow
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "chem_compute_core/tests"))
+    synthetic = import_module("test_electronic_adsorption")
+    args = synthetic.inputs(root)
+    del args["dataset"]["study"]
+    for spec in args["dataset"]["files"].values():
+        del spec["energy"]
+    result = route(dict(server="electronic-post", tool="sumo_band_dos_render", arguments=args))
+    path = root / "electronic-matrix.json"
+    path.write_text(json.dumps(result), encoding="utf-8")
+    training = _training(dict(feature_matrix=result["feature_matrix"], dataset=result["dataset"]))
+    training.pop("dataset")
+    training["feature_matrix"] = dict(
+        receipt_path=str(path), expected_file_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+    )
+    explicit = ml(training)["receipt"]
+    labels = training["labels"]
+    labels.reverse()
+    for label in labels:
+        del label["task_id"]
+    response = ml(training)
+    assert response["status"] != "BLOCK", response.get("message")
+    assert response["receipt"]["request"]["rows"] == explicit["request"]["rows"]
+    for label in labels:
+        del label["parent_id"]
+    joined = ml(training)["receipt"]
+    assert joined["request"]["rows"] == explicit["request"]["rows"]
+    assert joined["export_check"] == explicit["export_check"]
+    assert joined["predictions"] == explicit["predictions"]
+    dos_only = ml(dict(training, feature_matrix=result["feature_matrix"]))
+    assert "matrix_label_requires_parent_id:1" in dos_only["message"]
+    labels[0]["task_id"] = "task3"
+    assert "parent_or_task_mismatch:4" in ml(training)["message"]
+    del labels[0]["task_id"]
+    labels[0]["parent_id"] = "other"
+    assert "parent_or_task_mismatch:4" in ml(training)["message"]
+    del labels[0]["parent_id"]
+    labels[0]["source_sha256"] = labels[1]["source_sha256"]
+    assert "label_source_mismatch:4" in ml(training)["message"]

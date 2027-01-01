@@ -33,13 +33,17 @@ from chem_compute_ml.regression_acquisition import (
 class MatrixLabel(_Record):
     reference: str | None = None
     settings_hash: str | None = None
-    task_id: ExactIdentifier | None = None
+    task_id: ExactIdentifier | None = Field(
+        default=None, description="May be omitted for a matched electronic dataset with a recorded task.",
+    )
     material_class: str | None = None
     sample_id: ExactIdentifier
     source_sha256: str = Field(pattern="^[a-fA-F0-9]{64}$")
     label: float
     material_id: GroupKey
-    parent_id: GroupKey
+    parent_id: GroupKey | None = Field(
+        default=None, description="Required unless the same electronic dataset records the parent.",
+    )
     rotation_group: GroupKey
     split: Literal["train", "calibration", "test"] | None = None
     species: str | None = None
@@ -917,8 +921,18 @@ def convert(raw, *, partial_from=None, partial_labels=False, joint_projection=Fa
         if key not in labels:
             continue
         label = labels[key]
+        if label.source_sha256.lower() != src["source_sha256"].lower():
+            raise ValueError(f"label_source_mismatch:{key}")
         if request.dataset:
+            # electronic_features already checked the wide and long exports
+            # against the source and sample metadata. Never infer from aliases.
             meta = request.dataset["sample_metadata"][key]
+            inherited = {
+                field: meta[field] for field in ("task_id", "parent_id")
+                if field not in label.model_fields_set and meta.get(field) is not None
+            }
+            if inherited:
+                label = MatrixLabel.model_validate({**label.model_dump(), **inherited})
             if (
                 meta.get("parent_id", label.parent_id) != label.parent_id
                 or label.task_id != src["task_id"]
@@ -928,8 +942,8 @@ def convert(raw, *, partial_from=None, partial_labels=False, joint_projection=Fa
                 raise ValueError("dataset_label_metadata_mismatch:" + key)
         if label.task_id is not None and label.task_id != src.get("task_id"):
             raise ValueError(f"label_task_mismatch:{key}")
-        if label.source_sha256.lower() != src["source_sha256"].lower():
-            raise ValueError(f"label_source_mismatch:{key}")
+        if label.parent_id is None:
+            raise ValueError("matrix_label_requires_parent_id:" + key)
         row = dict(**label.model_dump(), values=values)
         if request.dataset:
             # Equality links folds, not labels: distinct calculations stay distinct.
