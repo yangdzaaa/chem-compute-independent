@@ -72,6 +72,9 @@ def test_chinese_example_headings_distinguish_intent_from_grammar():
     assert not guide("--examples", "上的")
     for question, case in (
         ("金属表面上的 CO 吸附构型", "auto_sites"),
+        ("把小分子放到晶面上, 给我几个初始吸附位点", "auto_sites"),
+        ("在表面放个分子", "auto_sites"),
+        ("NO3 在 Cu(111) 上的吸附自由能", "adsorption-backfill"),
         ("中断的任务怎么恢复", "multi_engine_status"),
         ("核对反应路径缺失的对照", "path-evidence"),
         ("IRC 反应路径", "linked_path"),
