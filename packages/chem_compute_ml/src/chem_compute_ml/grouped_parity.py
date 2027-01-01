@@ -480,38 +480,14 @@ def _sparse_points(panel: JsonDict, key: str, scope: str) -> tuple[JsonDict, lis
     """Only score retained measured rows. The panel need not contain a model or input table."""
     from statistics import median
 
-    from chem_compute_ml.sparse_multiobjective import SparseObservation
+    from chem_compute_ml.sparse_multiobjective import saved_layer
 
-    if panel.get("method") != "sparse_multiobjective_v1" or (
-        digest({k: v for k, v in panel.items() if k != "receipt_sha256"}) != panel.get("receipt_sha256")
-    ):
-        raise ValueError("saved_sparse_panel_digest_mismatch")
-    layer = panel["layers"].get(key)
-    if not layer or layer["key"] != key or layer["status"] != "evaluated":
-        raise ValueError("saved_sparse_layer_not_evaluable:" + key)
-    groups, folds = panel["groups"], panel["folds"]
-    test = scope == "independent_test"
-    train, held, calibration = set(folds), set(panel["test_subjects"]), set(panel["calibration_subjects"])
-    partitions = (train, held, calibration)
-    if set(groups) != train | held | calibration or len(groups) != sum(map(len, partitions)):
-        raise ValueError("saved_sparse_partition_mismatch")
-    owners: dict[str, tuple[int, int | None]] = {}
-    for index, part in enumerate(partitions):
-        for sid in part:
-            slot = (index, folds.get(sid))
-            if owners.setdefault(groups[sid], slot) != slot:
-                raise ValueError("saved_sparse_group_leakage:" + sid)
-    obs = [SparseObservation.model_validate(r) for r in layer["observations"]]
+    layer, obs = saved_layer(panel, key)
     labels = {r.sample_id: r.label for r in obs}
+    groups, folds = panel["groups"], panel["folds"]
+    train, held = set(folds), set(panel["test_subjects"])
+    test = scope == "independent_test"
     target = layer["target"]
-    if (
-        len(labels) != len(obs) or not labels.keys() <= groups.keys()
-        or any(layer[name] != len(split & labels.keys()) for name, split in zip(
-            ("train_count", "test_count", "calibration_count"), partitions, strict=True,
-        ))
-        or any(r.label_evidence.unit != target["unit"] for r in obs)
-    ):
-        raise ValueError("saved_sparse_invalid_observations")
     part = held if test else train
     saved = layer["test_predictions" if test else "oof_predictions"]
     lookup = {row["sample_id"]: row for row in saved}

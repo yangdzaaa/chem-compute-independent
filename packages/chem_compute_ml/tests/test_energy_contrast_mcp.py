@@ -238,3 +238,49 @@ def test_archived_sparse_layer_parity_keeps_only_measured_fold_or_test_rows(
     receipt["receipt_sha256"] = digest(receipt)
     query.update(_save(root / "partial.json", result))
     assert "prediction_membership_mismatch" in ml(query)["message"]
+
+
+def test_sparse_skill_reopens_only_named_evaluated_layer(workflow: tuple[Path, Invoke, Invoke, Invoke]) -> None:
+    from packages.chem_compute_core.tests._mcp_test_helpers import skill_example
+    from packages.chem_compute_ml.tests.test_grouped_parity_mcp import _save
+
+    root, ml, _, _ = workflow
+    panel = skill_example(
+        "chem-ml-real-compute-runbook", "ml_train_evaluate_predictions",
+        case="sparse-layers", reference="sparse-multiobjective.md",
+    )["request"]
+    fit = ml(panel)
+    receipt = fit["receipt"]
+    layer = receipt["layers"]["high"]
+    envelope = dict(call_status="ok", result_status="partial", result=fit)
+    path = root / "sparse.json"
+    ref = _save(path, envelope)
+    parity = ml(dict(operation="grouped_parity_v1", **ref, layer="high", scope="out_of_fold", export_format="csv"))
+    assert parity["receipt"]["overall"]["model"]["rows"] == 4
+    request = dict(operation="predict_grouped_v1", expected_sha256=layer["artifact_sha256"],
+                   features=receipt["features"], candidates=[dict(sample_id="new", values=[.82])])
+    direct = ml(dict(request, artifact=layer["artifact"]))["receipt"]
+    assert "saved_sparse_specify_layer" in ml(dict(request, artifact=ref))["message"]
+    request["artifact"] = dict(ref, layer="high")
+    replay = ml(request)
+    assert replay["status"] == "ok" and not replay["training_executed"]
+    report = replay["receipt"]
+    context = report.pop("reopened_training")
+    assert report == direct
+    assert context["layer"] == "high" and context["fidelity"] == "refined"
+    assert context["unevaluated_layers"] == ["saddle"] and context["expansion_decision"] == "hold"
+    assert context["label_provenance"]["method"] == "fixture-refined"
+    assert "layer_not_evaluable" in ml(dict(request, artifact=dict(ref, layer="saddle")))["message"]
+    assert "artifact_digest_mismatch" in ml(dict(request, artifact=dict(ref, layer="low")))["message"]
+    no_export = ml(dict(panel, export_model=False))
+    assert "requires_export_model" in ml(dict(request, artifact=dict(_save(path, no_export), layer="high")))["message"]
+    for key, reason in [("target", "model_layer_mismatch"), ("method", "label_evidence_mismatch")]:
+        changed = deepcopy(receipt)
+        altered = changed["layers"]["high"]
+        if key == "target":
+            altered["target"]["name"] = "other energy"
+        else:
+            altered["observations"][0]["label_evidence"]["method"] = "other method"
+        del changed["receipt_sha256"]
+        changed["receipt_sha256"] = digest(changed)
+        assert reason in ml(dict(request, artifact=dict(_save(path, changed), layer="high")))["message"]

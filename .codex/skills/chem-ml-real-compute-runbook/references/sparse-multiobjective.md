@@ -66,6 +66,10 @@
 - `expansion` 是本操作的保守筛查建议。各关键层须事先给出 `max_group_mae`，各组不超限，测试特征均在训练范围内，分组和测试等权 MAE 都优于两条简单基线。指定配对层时还需测试配对齐全，按组等权优于配对基线。请求区间时还需上下文有支持且测试组覆盖达到要求。任何缺口均为 hold。满足时仅提示 review，仍需独立核验域外误差和计算成本。本例没有测试组，不支持扩算。
 - 需要复测新主体时，设置 `export_model=true`，将可拟合层的 `artifact` 及独立保存的 `artifact_sha256` 传给 `predict_grouped_v1` 的 `artifact` 和 `expected_sha256`，沿用特征顺序、名称和单位。预测不能替代实测排名。使用 DOS 矩阵做独立筛选时，已见主体、同组近亲及留出集旧观测不能作为新证据。已对齐多目标训练和联合预测继续使用原有 `multiobjective_matrix_v1` 与 `predict_multiobjective_v1`。
 
+要用上例的高保真层预测新主体，将同一份完整工具回执存为项目内 JSON，仍调用 `ml_train_evaluate_predictions`。将 `request` 设为：
+`{"operation":"predict_grouped_v1","artifact":{"receipt_path":"项目内回执绝对路径","expected_file_sha256":"保存时文件摘要","layer":"high"},"expected_sha256":"单独保留的 layers.high.artifact_sha256","features":[{"name":"distance","unit":"angstrom","source":"fixture geometry"}],"candidates":[{"sample_id":"new","values":[0.82]}]}`。
+只对原先已导出模型的层可用。也可沿用原 DOS 候选矩阵入口。核对 `reopened_training` 中的层、方法、参考态及 `unevaluated_layers`：路由结果为 `partial` 时只能复用其中可评估层，不能据此认定整个面板通过。完整回执不含原训练表，不能据此重建训练集或核实原始测量。
+
 要从归档结果画图或找最差样本，把完整成功回执存为项目内 JSON。在同一工具传
 `request={"operation":"grouped_parity_v1","receipt_path":"项目内回执绝对路径","expected_file_sha256":"保存时的文件摘要","layer":"high","scope":"out_of_fold","export_format":"csv"}`。
 `layer` 是层键；换成 `svg` 看预测对参考值，附 `plot="absolute_error"` 看模型与训练中位数的绝对误差对照。只有另留了有实测值的测试集才用 `scope="independent_test"`。

@@ -39,6 +39,12 @@ class SavedRegression(BaseModel):
     expected_file_sha256: str = Field(pattern="^[0-9a-f]{64}$")
 
 
+class SavedSparseLayer(SavedRegression):
+    """One exported forest in a saved sparse_multiobjective_v1 panel."""
+
+    layer: str = Field(min_length=1)
+
+
 class SavedJointRegression(SavedRegression):
     """Complete multiobjective_matrix_v1 training receipt with data-only forests or formulas."""
 
@@ -323,8 +329,22 @@ def _receipt(data: JsonDict, *, operation: str | None = None) -> JsonDict:
     operations = (operation,) if operation else ("matrix_regression_v1", "grouped_regression_v1")
     if "result" in data and isinstance(data["result"], dict):
         if operation and data.get("result_status", "ok") != "ok":
-            raise ValueError("invalid_saved_regression_envelope")
+            # The router marks the entire sparse result partial when even
+            # one *other* layer was not evaluable. Only a complete, hash-
+            # checked panel and an explicitly evaluated layer can be used.
+            result = data["result"]
+            if not (
+                operation == "sparse_multiobjective_v1" and data.get("call_status") == "ok"
+                and data.get("result_status") == "partial" and result.get("operation") == operation
+                and isinstance(result.get("receipt"), dict)
+                and isinstance(result["receipt"].get("layers"), dict)
+                and any(isinstance(r, dict) and r.get("status") == "not_evaluable"
+                        for r in result["receipt"]["layers"].values())
+            ):
+                raise ValueError("invalid_saved_regression_envelope")
         data = data["result"]
+    if operation is None and "sparse_multiobjective_v1" in (data.get("method"), data.get("operation")):
+        raise ValueError("saved_sparse_specify_layer_from_fitted_layers")
     if "receipt" in data:
         if (
             data.get("schema_version") != "chem.compute.ml.preview-operation.v1"
@@ -473,6 +493,15 @@ def reopen_joint(project: Path, request: JsonDict) -> tuple[JsonDict, JsonDict]:
 
 def reopen_regression(project: Path, request: JsonDict) -> tuple[JsonDict, JsonDict]:
     """Always recheck the project file. Only a byte-identical model may reuse prior validation."""
+    if "layer" in request["artifact"]:
+        from chem_compute_ml.sparse_multiobjective import saved_layer_model
+
+        if isinstance(request.get("candidates"), dict):
+            raise ValueError("saved_sparse_use_inline_candidates_or_electronic_matrix")
+        layer = SavedSparseLayer.model_validate(request["artifact"])
+        panel = _receipt(_read_project_json(project, layer), operation="sparse_multiobjective_v1")
+        model, info = saved_layer_model(panel, layer.layer, request["expected_sha256"])
+        return dict(request, artifact=model), dict(info, file_sha256=layer.expected_file_sha256)
     source = SavedRegression.model_validate(request["artifact"])
     content, kind = _checked_bytes(project, source)
     expected = request["expected_sha256"]

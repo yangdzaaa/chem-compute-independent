@@ -602,6 +602,84 @@ def fit_sparse_multiobjective(raw: JsonDict) -> JsonDict:
     return dict(result, receipt_sha256=digest(result))
 
 
+def saved_layer(panel: JsonDict, key: str) -> tuple[JsonDict, list[SparseObservation]]:
+    """Validate the shared partition and measured layer for either plotting or inference."""
+    if panel.get("method") != "sparse_multiobjective_v1" or (
+        digest({k: v for k, v in panel.items() if k != "receipt_sha256"}) != panel.get("receipt_sha256")
+    ):
+        raise ValueError("saved_sparse_panel_digest_mismatch")
+    layer = panel["layers"].get(key)
+    if not layer or layer["key"] != key or layer["status"] != "evaluated":
+        raise ValueError("saved_sparse_layer_not_evaluable:" + key)
+    groups, folds = panel["groups"], panel["folds"]
+    train, held, calibration = set(folds), set(panel["test_subjects"]), set(panel["calibration_subjects"])
+    partitions = (train, held, calibration)
+    if set(groups) != train | held | calibration or len(groups) != sum(map(len, partitions)):
+        raise ValueError("saved_sparse_partition_mismatch")
+    owners: dict[str, tuple[int, int | None]] = {}
+    for index, part in enumerate(partitions):
+        for sid in part:
+            slot = (index, folds.get(sid))
+            if owners.setdefault(groups[sid], slot) != slot:
+                raise ValueError("saved_sparse_group_leakage:" + sid)
+    obs = [SparseObservation.model_validate(r) for r in layer["observations"]]
+    labels = {r.sample_id: r.label for r in obs}
+    target = layer["target"]
+    if (
+        len(labels) != len(obs) or not labels.keys() <= groups.keys()
+        or any(layer[name] != len(split & labels.keys()) for name, split in zip(
+            ("train_count", "test_count", "calibration_count"), partitions, strict=True,
+        ))
+        or any(r.label_evidence.unit != target["unit"] for r in obs)
+    ):
+        raise ValueError("saved_sparse_invalid_observations")
+    return layer, obs
+
+
+def saved_layer_model(panel: JsonDict, key: str, expected: str) -> tuple[JsonDict, JsonDict]:
+    """Match retained label identities, not an unarchived original training table."""
+    layer, obs = saved_layer(panel, key)
+    artifact = layer.get("artifact")
+    if not isinstance(artifact, dict) or artifact.get("format") != "grouped_rf_json_v1":
+        raise ValueError("saved_sparse_layer_requires_export_model:" + key)
+    if layer.get("artifact_sha256") != expected or digest(artifact) != expected:
+        raise ValueError("artifact_digest_mismatch")
+    version = artifact["dataset_version"]
+    train = {r.sample_id for r in obs if r.sample_id in panel["folds"]}
+    groups = panel["groups"]
+    measured = {groups[sid] for sid in train}
+    seen = {sid for sid, group in groups.items() if sid not in panel["folds"] or group in measured}
+    if (
+        artifact["features"] != panel["features"] or artifact["target"] != layer["target"]
+        or artifact["request_sha256"] != layer["request_sha256"]
+        or artifact["label_context"] != dict(reference=layer["reference"], settings_hash=layer["settings_hash"])
+        or set(artifact["seen"]["sample_id"]) != seen
+    ):
+        raise ValueError("saved_sparse_model_layer_mismatch:" + key)
+    # Only calibrated fits included their calibration and test rows in the
+    # original label binding. Exclusion evidence covers all observations.
+    fitted = {r.sample_id: r.label_evidence.model_dump(mode="json") for r in obs
+              if "train" in version["partitions"] or r.sample_id in train}
+    evidence = artifact["label_provenance"]
+    if (
+        digest(fitted) != evidence["binding_sha256"]
+        or any((r.label_evidence.kind, r.label_evidence.method) != (evidence["kind"], evidence["method"]) for r in obs)
+        or artifact["label_observation_sha256"] != sorted(
+            digest([r.label_evidence.artifact_sha256, r.label_evidence.observation_id]) for r in obs
+        )
+    ):
+        raise ValueError("saved_sparse_label_evidence_mismatch:" + key)
+    return artifact, dict(
+        layer=key, fidelity=layer["fidelity"], panel_sha256=panel["receipt_sha256"],
+        unevaluated_layers=sorted(k for k, v in panel["layers"].items() if v["status"] == "not_evaluable"),
+        expansion_decision=panel["expansion"]["decision"],
+        subject_sha256=panel["subject_sha256"], training_request_sha256=layer["request_sha256"],
+        dataset_sha256=version["sha256"], partitions=version["partitions"], label_context=artifact["label_context"],
+        label_provenance=evidence, refitted=False, original_label_sources_reread=False,
+        scope="Stored model, panel membership and label evidence only. Training inputs not reconstructed.",
+    )
+
+
 def _energy_contrast(
     contrast: EnergyContrast, subjects: list[SparseSubject], layers: dict[str, JsonDict],
     labels: dict[str, dict[str, SparseObservation]], groups: dict[str, str],

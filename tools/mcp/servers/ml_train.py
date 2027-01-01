@@ -89,6 +89,7 @@ from servers.ml_reopen import (
     SavedPrediction,
     SavedPricePool,
     SavedRegression,
+    SavedSparseLayer,
     parity_report,
     read_table,
     reopen_electronic,
@@ -295,9 +296,9 @@ def tools() -> list[ToolSpec]:
         ToolSpec(
             name="ml_train_evaluate_predictions",
             description=(
-                "用已有模型预测两行或整表: predict_grouped_v1 传 artifact={receipt_path,expected_file_sha256}、"
-                "expected_sha256、features、candidates。分组留出与误差复核: grouped_parity_v1。 "
-                "重开模型不重训。对已保存的随机森林仅在指定 local_sample_ids 时计算局部解释。"
+                "已有模型 predict_grouped_v1: artifact={receipt_path,expected_file_sha256}。稀疏多目标加 layer。"
+                "分组留出 grouped_parity_v1。预测需 expected_sha256、features、candidates。 "
+                "预测两行或整表均可重开模型不重训。对已保存的随机森林仅在指定 local_sample_ids 时计算局部解释。"
                 "已保存模型的候选预测与结构复核按样本核对 predictions 和 domain。最差样本请查留组误差。 "
                 "For transferred predictions and frozen CSV, recompute explicit holdout MAE/RMSE. "
                 "This evaluation mode verifies opaque model bytes and declared provenance without loading a model or "
@@ -305,7 +306,7 @@ def tools() -> list[ToolSpec]:
                 "artifact uri values also accept local file URIs and an explicit artifact_read_root "
                 "within the current evidence root. Dataset sources remain project-local. "
                 "Return a replayable receipt; file consistency does not authenticate execution."
-                " Optional interval_spec selects v2 interval rows and recomputes full holdout "
+                " 区间复核: optional interval_spec selects v2 interval rows and recomputes full holdout "
                 "coverage/widths under explicit nominal level, tolerance, method and unit. "
                 "Returned calibration evidence binds these counts, without certifying uncertainty."
                 " For grouped_regression_v1, rows can be a project CSV reference (csv_path, "
@@ -679,6 +680,7 @@ def _evaluation_schema() -> JsonDict:
             key, ref = ("artifact", SavedRegression) if model is PredictGrouped else ("bundle", SavedJointRegression)
             body["properties"][key]["oneOf"] = [
                 {"not": {"required": ["receipt_path"]}}, ref.model_json_schema(),
+                *([SavedSparseLayer.model_json_schema()] if model is PredictGrouped else []),
             ]
         schema["$defs"].update(regression["$defs"])
         variants.append(regression["properties"]["request"])

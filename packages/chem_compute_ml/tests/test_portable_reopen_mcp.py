@@ -552,7 +552,7 @@ def test_find_saved_candidate_review_and_return_only_requested_ids(tmp_path: Pat
     import csv
     import io
 
-    queries = ("已有模型", "重开模型", "保存的随机森林", "已保存模型 候选预测", "分组留出 最差样本", "候选 结构 复核")
+    queries = ("稀疏多目标", "区间", "已有模型", "重开模型", "保存的随机森林", "已保存模型 候选预测", "分组留出 最差样本", "候选 结构 复核")
     with _server(tmp_path, queries=queries) as ml:
         fit = ml(_training())["receipt"]
         path = tmp_path / "forest.json"
