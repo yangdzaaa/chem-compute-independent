@@ -368,3 +368,27 @@ def test_reused_job_with_unknown_start_still_checks_submission_time(tmp_path):
     assert not overview._repeated_signals([first, other])
     other["allocation_submit_time"] = "2000-01-01T00:00:00Z"
     assert len(overview._repeated_signals([first, other])) == 1
+
+
+@pytest.mark.parametrize(("rank", "host", "conflict"), [
+    (0, "other", True), (1, "node", True), (1, "other", False), (0, "NODE", False),
+])
+@pytest.mark.parametrize("padding", [0, 9000])
+def test_rank_identity_scoped_to_host_and_cg_phase(tmp_path, rank, host, conflict, padding):
+    (tmp_path / "slurm-7.out").write_text(
+        "vasp.6.4\n1 F= -2\n" + "noise\n" * padding
+        + " CG : 2 -1.5 -0.1E-02 -0.2E-02 1 0.1E-07\n"
+        "= RANK 0 PID 71 RUNNING AT node\n= KILLED BY SIGNAL: 11\n"
+        "rank 0 KILLED BY SIGNAL: 11\n"
+        f"= RANK {rank} PID 71 RUNNING AT {host}\n= KILLED BY SIGNAL: 11\n"
+        + "noise\n" * padding + "rank 2 KILLED BY SIGNAL: 9\n"
+    )
+    issue = diagnose(tmp_path, "7")
+    assert issue["phase"] == "electronic"
+    assert issue["signal_rank_conflict"] is conflict
+    assert issue["signal_scan_complete"] is not conflict
+    assert issue["possible_mpi_cleanup"] is not conflict
+    if conflict:
+        assert "recovery" not in issue
+    else:
+        assert issue["signal_counts"] == {"11": rank + 1, "9": 1}

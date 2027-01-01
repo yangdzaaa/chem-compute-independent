@@ -109,8 +109,9 @@ def _rank_signals(stream, size):
 
     rank_re = re.compile(rb"\brank\s*[:=#]?\s*(\d{1,9})\b|^\s*\[(\d{1,9})\]", re.I)
     pid_re = re.compile(rb"\bPID\s*[:=#]?\s*(\d{1,10})\b", re.I)
+    host_re = re.compile(rb"\bRUNNING\s+AT\s+([a-z0-9_.-]{1,253})(?=\s|$)", re.I)
     killed = re.compile(rb"KILLED BY SIGNAL:\s*(\d{1,2})\b")
-    electronic = re.compile(rb"^\s*(?:DAV|RMM|CGA):\s*\d+")
+    electronic = re.compile(rb"^\s*(?:DAV|RMM|CGA|CG)[ \t]*:\s*\d+(?=\s|$)")
     ionic = re.compile(rb"^\s*\d+\s+F=")
     startup = re.compile(rb"^\s*(?:CHEM_START|vasp\.\d)")
     records, counts, ranks = {}, {}, {}
@@ -133,7 +134,7 @@ def _rank_signals(stream, size):
             pending = None
             continue
         stripped = line.lstrip()
-        if stripped.startswith((b"DAV", b"RMM", b"CGA")) and electronic.match(line):
+        if stripped.startswith((b"DAV", b"RMM", b"CG")) and electronic.match(line):
             phase = "electronic"
         elif stripped[:1].isdigit() and ionic.match(line):
             phase = "ionic"
@@ -160,15 +161,18 @@ def _rank_signals(stream, size):
         rank = int(match[1] or match[2]) if match else None
         pid_match = pid_re.search(line)
         pid = int(pid_match[1]) if pid_match else None
+        host_match = host_re.search(line)
+        host = host_match[1].lower() if host_match else None
         signal = killed.search(line)
         if not signal:
             # Intel MPI prints the RANK / PID header immediately before its signal.
-            pending = (rank, pid) if rank is not None and pid is not None else None
+            pending = (rank, pid, host) if rank is not None and pid is not None else None
             continue
         if pending is not None and rank in (None, pending[0]):
-            rank, header_pid = pending
+            rank, header_pid, header_host = pending
             conflict |= pid is not None and pid != header_pid
-            pid = header_pid
+            conflict |= host is not None and header_host not in (None, host)
+            pid, host = header_pid, header_host or host
         pending = None
         number = int(signal[1])
         key = str(number)
@@ -179,17 +183,26 @@ def _rank_signals(stream, size):
             anonymous = True
         elif rank in ranks:
             # A rank has one terminal outcome. Keep its first report and flag contradictions.
-            previous, previous_pid = ranks[rank]
+            previous, previous_pid, previous_host = ranks[rank]
             conflict |= previous != number or (pid is not None and previous_pid not in (None, pid))
-            if previous_pid is None:
-                ranks[rank] = (previous, pid)
+            conflict |= host is not None and previous_host not in (None, host)
+            ranks[rank] = (previous, previous_pid if previous_pid is not None else pid, previous_host or host)
             continue
         elif len(ranks) >= 65536:
             complete = False
             break
         else:
-            ranks[rank] = (number, pid)
+            ranks[rank] = (number, pid, host)
         counts[key] = counts.get(key, 0) + 1
+    # PID namespaces are node-local. Different ranks claiming the same
+    # process invalidate the rank tally, not evidence of additional deaths.
+    processes = set()
+    for _, pid, host in ranks.values():
+        if pid is not None and host is not None:
+            if (host, pid) in processes:
+                conflict = True
+                break
+            processes.add((host, pid))
     return dict(records=records, counts=counts, first=first, phase=first_phase or "unknown",
                 complete=complete, conflict=conflict, restarted=restarted, main_loop=main_loop,
                 unit="mixed" if anonymous and ranks else "records" if anonymous else "ranks")
