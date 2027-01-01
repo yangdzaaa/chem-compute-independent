@@ -1,9 +1,12 @@
 """Compare sealed, fixed-occupation PWscf single points, not MD frame energies."""
 
+import hashlib
 import math
+from collections import Counter
+from io import StringIO
 
 import numpy as np
-from ase.io.espresso import units
+from ase.io.espresso import read_espresso_in, units
 
 from .aimd_qe_checkpoint import NATIVE_XML, POSITION_TOLERANCE, parse_qe_xml, structure
 
@@ -83,9 +86,9 @@ def mesh_evidence(protocol, frame, raw, series):
     return report
 
 
-def compare_meshes(current, prior, reference):
+def _paired(current, prior, reference, *, allow_stdout=False):
     result = dict(
-        status="incomparable", reference=reference.model_dump(mode="json"),
+        status="incomparable", reference=reference.model_dump(mode="json", exclude={"kind"}),
         current_receipt_sha256=current.get("receipt_sha256"),
         scientific_qualification="not_evaluated",
     )
@@ -95,9 +98,19 @@ def compare_meshes(current, prior, reference):
         if record.get("state") != "finished" or record.get("engine") != "qe" or record.get("task") != "single_point":
             return result | dict(reason=f"{name}_not_a_verified_qe_single_point")
         point = record.get("parsed_trajectory", {}).get("qe_single_point")
-        if not point or point.get("verification") != "xml_and_stdout" or NATIVE_XML not in record["output_artifacts"]:
+        if not point or not (
+            (point.get("verification") == "xml_and_stdout" and NATIVE_XML in record["output_artifacts"])
+            or (allow_stdout and point.get("verification") == "stdout_only")
+        ):
             return result | dict(reason=f"{name}_missing_verified_xml")
         result[name + "_point"] = point
+    return result
+
+
+def compare_meshes(current, prior, reference):
+    result = _paired(current, prior, reference)
+    if "reason" in result:
+        return result
     a, b = result["current_point"], result["reference_point"]
     if a["series_sha256"] != b["series_sha256"] or current["executable"]["sha256"] != prior["executable"]["sha256"]:
         return result | dict(reason="structure_boundary_method_or_executable_changed")
@@ -108,4 +121,80 @@ def compare_meshes(current, prior, reference):
         status="compared", difference="current_minus_reference",
         delta_ev_per_cell=delta, delta_mev_per_atom=1000 * delta / a["atom_count"],
         scope="One fixed-geometry energy difference, not a convergence test for forces or other observables.",
+    )
+
+
+def _configuration(record, raw):
+    """Bind the original fixed-cell input, not the mutable source or rounded stdout."""
+    artifacts = record["output_artifacts"]
+    digest = hashlib.sha256(raw).hexdigest()
+    if artifacts["aimd.in"]["sha256"] != digest:
+        raise ValueError("input_deck_changed")
+    text = raw.decode("utf-8")
+    atoms = read_espresso_in(StringIO(text))
+    header, marker, rows = text.partition("ATOMIC_POSITIONS angstrom\n")
+    # The local writer ends with unconstrained positions. Everything else
+    # (including cutoffs, occupations, species cards and grid) stays identical.
+    if not marker or len(rows.strip().splitlines()) != len(atoms) or any(
+        len(row.split()) != 4 for row in rows.strip().splitlines()
+    ):
+        raise ValueError("unsupported_single_point_deck")
+    symbols = atoms.get_chemical_symbols()
+    potentials = {name: artifacts[name]["sha256"] for name in sorted({s + ".upf" for s in symbols})}
+    return dict(
+        run_id=record["run_id"], attempt=record["attempt"], input_deck_sha256=digest,
+        source_poscar_sha256=record.get("qe_source_mobility", {}).get("source_poscar_sha256"),
+        symbols=symbols, positions_angstrom=atoms.positions.tolist(), cell_angstrom=atoms.cell.tolist(),
+        composition=dict(Counter(symbols)), potential_sha256=potentials,
+        non_position_input_sha256=hashlib.sha256(header.encode()).hexdigest(),
+        version=record["reported_version"], executable_sha256=record["executable"]["sha256"],
+    )
+
+
+def compare_configurations(current, prior, reference, read_deck):
+    """Electronic ordering at fixed coordinates; no fragment reference or geometry relaxation."""
+    result = _paired(current, prior, reference, allow_stdout=True)
+    if "reason" in result:
+        return result
+    a, b = result["current_point"], result["reference_point"]
+    for label, record, point in (("current", current, a), ("reference", prior, b)):
+        if (
+            point.get("scf") != "converged" or point.get("energy_basis") != "fixed_occupation_total_per_cell"
+            or point.get("total_energy_ev") is None or not math.isfinite(point["total_energy_ev"])
+        ):
+            return result | dict(reason=f"{label}_energy_or_scf_unconfirmed")
+        try:
+            result[label + "_configuration"] = _configuration(record, read_deck(record))
+        except (KeyError, ValueError, OSError, IndexError, StopIteration, AssertionError):
+            return result | dict(reason=f"{label}_input_or_potential_unconfirmed")
+    x, y = result["current_configuration"], result["reference_configuration"]
+    for key in ("composition", "cell_angstrom", "potential_sha256", "version", "executable_sha256"):
+        if x[key] != y[key]:
+            return result | dict(reason=f"changed_{key}")
+    if not a.get("periodic_boundary_flags") or a.get("periodic_boundary_flags") != b.get("periodic_boundary_flags"):
+        return result | dict(reason="changed_physical_boundary")
+    if any(a["declared_sampling"][key] != b["declared_sampling"][key] for key in ("mesh", "offsets")):
+        return result | dict(reason="changed_grid_or_offsets")
+    if x["non_position_input_sha256"] != y["non_position_input_sha256"]:
+        return result | dict(reason="changed_non_position_settings")
+    if x["input_deck_sha256"] == y["input_deck_sha256"]:
+        return result | dict(reason="identical_input_geometry")
+
+    # Do not subtract high-precision XML from rounded stdout.
+    xml = a["verification"] == b["verification"] == "xml_and_stdout"
+    delta = (
+        (a["xml_total_energy_hartree"] - b["xml_total_energy_hartree"]) * units["Hartree"]
+        if xml else a["total_energy_ev"] - b["total_energy_ev"]
+    )
+    lower = x if delta < 0 else y if delta > 0 else None
+    return result | dict(
+        status="compared", difference="current_minus_reference", delta_ev_per_cell=delta,
+        lower_attempt=dict(run_id=lower["run_id"], attempt=lower["attempt"]) if lower else None,
+        matched_conditions=["composition", "cell", "physical_boundary", "mesh_and_offsets",
+                            "pseudopotentials", "non_position_deck", "executable_and_version"],
+        energy_source="xml_hartree_checked_against_stdout" if xml else "stdout_ry",
+        lower_electronic_energy="current" if delta < 0 else "reference" if delta > 0 else "tie",
+        relative_ev_per_cell=dict(current=max(0.0, delta), reference=max(0.0, -delta)),
+        scope="Numerical electronic energy ordering of the two supplied configurations only. "
+              "Not an adsorption energy, relaxed stability, or a convergence assessment.",
     )

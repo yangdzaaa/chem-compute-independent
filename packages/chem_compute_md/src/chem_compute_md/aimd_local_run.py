@@ -115,12 +115,17 @@ class Continuation(Parameters):
     receipt_sha256: Digest
 
 
+class QeReference(Continuation):
+    kind: Literal["mesh", "configuration"] = "mesh"
+
+
 class Status(Attempt):
     operation: Literal["status"]
-    compare_qe_to: Continuation | None = Field(
+    compare_qe_to: QeReference | None = Field(
         default=None,
-        description="Optional pinned reference for a read-only QE single-point mesh comparison. "
-        "Reports current minus reference, not a convergence verdict.",
+        description="Pinned QE single point. Use kind=mesh for two grids at one geometry or "
+        "kind=configuration for different positions at the same composition, cell and settings. "
+        "Reports current minus reference, not an adsorption energy or stability verdict.",
     )
 
 
@@ -1262,10 +1267,15 @@ def local_aimd_run(arguments, *, check_path, qe_source_mobility=None):
                 except (OSError, ValueError, TrajectorySourceError) as exc:
                     current["qe_force_review"] = dict(status="unavailable", diagnostic=str(exc))
             if reference := request.compare_qe_to:
-                from .aimd_qe_mesh import compare_meshes
+                from .aimd_qe_mesh import compare_configurations, compare_meshes
 
                 prior = _state(_attempt(project, reference))
-                current["qe_mesh_comparison"] = compare_meshes(current, prior, reference)
+                if reference.kind == "configuration":
+                    current["qe_configuration_comparison"] = compare_configurations(
+                        current, prior, reference, lambda record: _read(Path(record["attempt_path"]) / _DECK, _LIMIT)
+                    )
+                else:
+                    current["qe_mesh_comparison"] = compare_meshes(current, prior, reference)
             return current
         payload = request.model_dump(mode="json", include={"protocol", "continuation"})
         if qe_source_mobility:

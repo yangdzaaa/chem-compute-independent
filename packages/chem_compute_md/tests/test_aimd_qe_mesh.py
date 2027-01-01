@@ -66,3 +66,63 @@ def test_missing_xml_or_different_series_never_yields_a_delta():
         result = compare_meshes(record(valid), record(other), pin)
         assert result["status"] == "incomparable" and "delta_ev_per_cell" not in result
         assert result["reason"] == reason
+
+
+def test_configuration_axis_holds_model_constant_but_not_coordinates():
+    import hashlib
+
+    from chem_compute_md.aimd_local_run import QeReference
+    from chem_compute_md.aimd_qe_mesh import compare_configurations
+
+    def sealed(name, x, energy, *, symbol="H", height=12, cutoff=40, potential="a", offset=0):
+        raw = f"""&CONTROL
+calculation = 'scf'
+/
+&SYSTEM
+ibrav=0, nat=2, ntyp=2, ecutwfc={cutoff}
+/
+ATOMIC_SPECIES
+C 12 C.upf
+{symbol} 1 {symbol}.upf
+K_POINTS automatic
+2 2 1  {offset} 0 0
+CELL_PARAMETERS angstrom
+4 0 0
+0 4 0
+0 0 {height}
+ATOMIC_POSITIONS angstrom
+C 0 0 4
+{symbol} {x} 0 7
+""".encode()
+        return dict(
+            run_id=name, attempt=1, state="finished", engine="qe", task="single_point",
+            executable={"sha256": "e"*64}, receipt_sha256="1"*64, reported_version="6.7", deck=raw,
+            output_artifacts={
+                "aimd.in": {"sha256": hashlib.sha256(raw).hexdigest()},
+                "C.upf": {"sha256": "c"*64}, f"{symbol}.upf": {"sha256": potential*64},
+            },
+            parsed_trajectory=dict(qe_single_point=dict(
+                verification="stdout_only", energy_basis="fixed_occupation_total_per_cell",
+                total_energy_ev=energy, scf="converged", periodic_boundary_flags=[True, True, False],
+                declared_sampling=dict(mesh=[2, 2, 1], offsets=[offset, 0, 0]),
+            )),
+        )
+
+    ref = sealed("top", 0, -20)
+    pin = QeReference(run_id="top", receipt_sha256=ref["receipt_sha256"], kind="configuration")
+
+    def compare(**options):
+        return compare_configurations(sealed("bridge", 1, -20.125, **options), ref, pin, lambda r: r["deck"])
+
+    result = compare()
+    assert result["lower_electronic_energy"] == "current"
+    assert result["lower_attempt"] == dict(run_id="bridge", attempt=1)
+    assert result["current_configuration"]["positions_angstrom"][1] == [1, 0, 7]
+    assert result["reference_configuration"]["positions_angstrom"][1] == [0, 0, 7]
+    assert result["delta_ev_per_cell"] == -.125
+    assert result["relative_ev_per_cell"] == {"current": 0, "reference": .125}
+    for change in (dict(symbol="He"), dict(height=10), dict(cutoff=45), dict(potential="b"), dict(offset=1)):
+        mismatch = compare(**change)
+        assert mismatch["status"] == "incomparable" and "delta_ev_per_cell" not in mismatch
+    ref["parsed_trajectory"]["qe_single_point"]["scf"] = "failed"
+    assert compare()["reason"] == "reference_energy_or_scf_unconfirmed"
