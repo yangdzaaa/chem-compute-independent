@@ -568,6 +568,46 @@ def summarize_replica_horizon(runs, horizon):
     return output
 
 
+def _initial_neighbors(trace, inside, neighbors, grid, entries, exits, offset):
+    """Follow the same markers across sparse tiles, even after a completely dry tile."""
+    if "last" not in trace:
+        atoms = neighbors[inside[0]]
+        trace["initial_neighbors"] = dict(
+            start_ps=float(grid[0]),
+            count=len(atoms),
+            members=[
+                dict(atom_index=int(atom), first_exit=None, first_return=None, exits=0, returns=0)
+                for atom in atoms[:128]
+            ],
+            omitted=max(0, len(atoms) - 128),
+            scope="First retained frame, neighbor list order. Initial spells are left censored; "
+            "present_at_end marks right censoring of the final spell. Transitions are bracketed "
+            "by observations. No observed exit does not prove continuous residence between frames.",
+        )
+    cohort = trace.get("initial_neighbors")
+    if cohort is None:  # Never restart the cohort at a legacy checkpoint boundary.
+        return
+    cohort["end_ps"] = float(grid[-1])
+    positions = {int(atom): j for j, atom in enumerate(neighbors)}
+    for row in cohort["members"]:
+        j = positions.get(row["atom_index"])
+        if j is None:  # Already absent, no observations inside in this tile.
+            continue
+        row["present_at_end"] = bool(inside[-1, j])
+        for changes, count, first in (
+            (exits, "exits", "first_exit"),
+            (entries, "returns", "first_return"),
+        ):
+            hits = np.flatnonzero(changes[:, j])
+            row[count] += len(hits)
+            if len(hits) and row[first] is None:
+                i = int(hits[0])
+                row[first] = dict(
+                    before_frame=offset + i, after_frame=offset + i + 1,
+                    before_ps=float(grid[i]), after_ps=float(grid[i + 1]),
+                )
+
+
 def observe_rdf_exchange(
     trace: JsonDict,
     inside: NDArray[np.bool_],
@@ -596,6 +636,7 @@ def observe_rdf_exchange(
     counts = trace.setdefault("exchange", {})
     offset = counts.get("intervals", 0)
     grid, _, entries, exits = _membership_changes(counts, inside, times, trace.get("last"))
+    _initial_neighbors(trace, inside, neighbors, grid, entries, exits, offset)
     if counts["turnover_intervals"] and "first_turnover" not in counts:
         i = int(np.flatnonzero(entries.any(axis=1) & exits.any(axis=1))[0])
         counts["first_turnover"] = dict(
@@ -622,6 +663,7 @@ def report_rdf_exchange(trace: JsonDict) -> JsonDict:
         stats = _empty_residence(resolution=True)
     return dict(
         **trace["exchange"],
+        initial_neighbors=trace.get("initial_neighbors"),
         **stats,
         complete_spells=stats["residence_survival"]["exits_observed"],
         scope="Observed atom entries and exits, not continuous pathways. Turnover intervals have both. First/last spells can be censored. Left-held exposure; atoms and spells may be correlated.",

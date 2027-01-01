@@ -55,8 +55,14 @@ def test_same_rdf_different_exchange(tmp_path, exchange):
     assert control["entries"] == control["exits"] == control["complete_spells"] == 0
     assert control["left_censored"] == control["right_censored"] == 1
     assert control["mean_complete_residence_ps"] is None
+    initial, = control["initial_neighbors"]["members"]
+    assert initial["atom_index"] == 1 and initial["present_at_end"]
+    assert initial["first_exit"] is initial["first_return"] is None
     observed = switched["neighbor_exchange"]
     assert observed["complete_spells"] == 1
+    left, = observed["initial_neighbors"]["members"]
+    assert left["first_exit"]["before_ps"] == 0.25 and not left["present_at_end"]
+    assert left["exits"] == 1 and left["returns"] == 0 and left["first_return"] is None
     assert observed["entries"] == observed["exits"] == observed["turnover_intervals"] == 2
     assert observed["intervals"] == 5 and observed["site_time_ps"] == 1.25
     assert observed["mean_complete_residence_ps"] == 0.5
@@ -167,6 +173,32 @@ def test_exchange_across_pair_tiles_and_closed_final_edge():
     assert len(stats["neighbor_exchange"]["last"]["starts"]) == 1
     turnover = stats["neighbor_exchange"]["exchange"]["first_turnover"]
     assert turnover["example_leaving_atom"] == 32769 and turnover["example_entering_atom"] == 1
+
+
+def test_initial_neighbor_can_leave_and_return_after_dry_tile():
+    from chem_compute_md.stream_residence import observe_rdf_exchange, report_rdf_exchange
+
+    state = {}
+    # Same members at endpoints. Marker 8 is absent twice; marker 3 never leaves.
+    for i, flags in enumerate([[1, 1], [0, 1], [0, 1], [1, 1], [0, 1], [1, 1]]):
+        observe_rdf_exchange(
+            state, np.asarray([flags], bool), np.array([1.0 + i * 0.25]), np.array([8, 3])
+        )
+    summary = report_rdf_exchange(state)
+    assert summary["turnover_intervals"] == 0
+    cohort = summary["initial_neighbors"]
+    assert cohort["start_ps"] == 1 and cohort["end_ps"] == 2.25
+    returned, stable = cohort["members"]
+    assert returned["atom_index"] == 8 and returned["present_at_end"]
+    assert returned["returns"] == returned["exits"] == 2
+    assert returned["first_exit"] == dict(before_frame=0, after_frame=1, before_ps=1, after_ps=1.25)
+    assert returned["first_return"] == dict(before_frame=2, after_frame=3, before_ps=1.5, after_ps=1.75)
+    assert stable["atom_index"] == 3 and stable["exits"] == stable["returns"] == 0
+    assert summary["left_censored"] == summary["right_censored"] == 2
+    # Old state cannot recover first-frame identities from aggregate statistics.
+    del state["initial_neighbors"]
+    observe_rdf_exchange(state, np.ones((1, 2), bool), np.array([2.5]), np.array([8, 3]))
+    assert report_rdf_exchange(state)["initial_neighbors"] is None
 
 
 def test_empty_tiles_and_contact_carry():
