@@ -180,6 +180,13 @@ def packing(spec, coordinate):
             deviations[name] = local[name] - row["target_mol_L"]
     if abs(charge) > 1e-6:
         raise ValueError(f"non-neutral mixture: {charge:g} e")
+    # editconf -box otherwise translates the geometric center to box/2.
+    # Preserve the original origin for fixed templates and absolute slabs.
+    preserve_origin = any(row.get("fixed") for row in components) or any(
+        region["z_nm"] != [0, box[2]]
+        for regions in packing_regions.values()
+        for region in regions
+    )
     return dict(
         input="\n".join(lines) + "\n",
         command="packmol < packmol.inp",
@@ -208,6 +215,7 @@ def packing(spec, coordinate):
             "packed.pdb",
             "-o",
             coordinate,
+            *(["-noc"] if preserve_origin else []),
             "-box",
             *map(str, box),
         ],

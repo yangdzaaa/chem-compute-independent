@@ -297,6 +297,15 @@ def test_electrode_layers(tmp_path, mixed):
         name for name, count in plan["counts"].items() for _ in range(count)
     ]
     assert packed[0][1] == 2
+    assert "-noc" in plan["conversion_argv"]
+    if shutil.which("gmx"):
+        subprocess.run(
+            plan["conversion_argv"], cwd=tmp_path, timeout=15, check=True, capture_output=True
+        )
+        gro = (tmp_path / "input.gro").read_text().splitlines()
+        assert [float(line[36:44]) for line in gro[2:-1]] == pytest.approx(
+            [z for _, z in packed], abs=0.00051
+        )
     ordered_regions = [
         row["z_nm"]
         for name in list(plan["counts"])[1:]
@@ -629,3 +638,27 @@ def test_fixed_bound_water_and_mobile_water_keep_atom_order(tmp_path):
         ("HOH", "1", "A"),
     ]
     assert md.load(str(packed)).n_atoms == 13
+
+
+def test_editconf_absolute_placement():
+    spec = dict(box_nm=[2, 2, 4], seed=71, tolerance_angstrom=2)
+    ion = dict(name="AR", count=3, charge_e=0)
+    fixed = dict(name="AU", count=1, charge_e=0, fixed=True)
+    salt = dict(
+        name="NaCl",
+        target_mol_L=0.4,
+        z_nm=[0.4, 1.4],
+        ions=[
+            dict(name="NA", charge_e=1, coefficient=1),
+            dict(name="CL", charge_e=-1, coefficient=1),
+        ],
+    )
+    for placement in (
+        dict(components=[fixed, ion]),
+        dict(components=[ion | dict(z_nm=[0.7, 1.1])]),
+        dict(salts=[salt]),
+    ):
+        command = check(packmol=spec | placement)["packing"]["conversion_argv"]
+        assert "-noc" in command
+        assert command[-4:] == ["-box", "2", "2", "4"]
+    assert "-noc" not in check(packmol=spec | dict(components=[ion]))["packing"]["conversion_argv"]
