@@ -1454,7 +1454,13 @@ OpenMM 新版 `bias_window.openmm_source` 将有序轨迹摘要、温度、原�
 ```
 - `gromacs_pipeline.resume` 可按字符串种子指定不同恢复阶段，未列种子从头开始。保留各阶段原文件和校验文件。重用已完成阶段会检查通过标记，并从 EDR 重新核对本次指定的平衡条件。OpenMM DCD 用 `native.check_header=true` 复核帧间隔，首步来自声明。用 `expected_last_step` 检查截短。热力学序列 `thermo` 可配对提供 `potential_kj_mol` 和 `potential_limits`，依次为均值下限、上限和半程漂移绝对上限。样本数达标不代表平衡。
 
+**只有上次 GROMACS 目录时先只读核对。** 找原任务回执、提交脚本、各种子的阶段记录和校验清单；恢复原 MDP、输入散列、种子、附加选项和时间轴，缺少未执行阶段参数就向用户索取，不套用示例。结合调度和作业日志确认旧作业已停止，不能凭没有 CPT 或只有 TPR 推定从未启动。无法判定时不要提交。预览不会检查远端文件；脚本运行时才逐项复核。
+
 若作业恰好停在两段之间，先确认已停止，上一段有 `checks_passed` 和原始 `r{seed}_{stage}.handoff.sha256`，下一段没有任何同名前缀的产物。保留原工作目录、输入与校验文件，换新 `deffnm`，用 `resume="after_em"` 从最小化末帧新建 NVT；`after_nvt` 或 `after_npt` 则用 [grompp -t](https://manual.gromacs.org/2025.2/onlinehelp/gmx-grompp.html) 从前一检查点准备下一阶段，核对步号、时间和耦合设置。不是延续原系综。不同种子可分别指定，例如 `"resume":{"17":"after_em","23":"nvt"}`：后者是 NVT **段内**中断，使用原 TPR 和 CPT 追加。旧任务无交接校验文件时不要补造；已开段仍按原段内方法恢复。
+
+**仅生产段已编译、确认从未启动。** 若核实原作业在生产 `grompp` 成功并写完输入清单后、记录 `production:running` 前停止，且未另行启动生产，用原 `pipeline` 和新 `deffnm`，逐种子明确声明 `resume` 值为 `confirmed_unstarted_production`。脚本复核 NPT 交接、各段输入、原生产 TPR 与 `.sha256`，遇启动记录、已有输出或 `.launch-claim` 不重复启动。仅首次运行原生产 TPR，不重做预平衡、不用 `-cpi`。已有启动痕迹但缺 CPT 时保留现场、核对备份和作业记录，不删除文件绕过检查。
+
+完成后只把生产轨迹交给 `md_analysis_interface`。沿用 `interface_inputs` 的步时钟和拓扑，解析为已核对的本地路径；区分末帧与末步。检查点追加前后的同一份轨迹只计一次，预平衡通过也不代表已有生产样本或达到平衡。
 
 长任务可在 `md_system_preflight` 的 `parameters.gromacs_pipeline` 或 `md_engine_gromacs_run` 的 `pipeline` 设置 `production_max_hours`。此值传入每个种子的生产段 [mdrun -maxh](https://manual.gromacs.org/2022.2/onlinehelp/gmx-mdrun.html)，默认省略。为平衡段、其他副本和检查点写出预留 Slurm 时间。若提前写出检查点，流水线会报告 `INCOMPLETE_STAGE` 和副本退出码 69。核对作业已停止、阶段日志、末步及 CPT、TPR 和原始输出，保留同目录和原 MDP，换用新 `deffnm`，设置 `resume="production"`，按需增加或移除小时上限。核对追加后末步、时间及轨迹连续性。退出码 69 也可能来自时间不符，须先排除此项。
 

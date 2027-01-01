@@ -388,3 +388,46 @@ def test_resume_between_completed_stages(tmp_path):
     for stage in ("em", "nvt", "npt", "production"):
         assert records.count(f"{stage}:running") == records.count(f"{stage}:checks_passed") == 1
     assert plan(resume="after_production")["status"] == "BLOCK"
+
+
+def test_confirmed_unstarted_production_requires_intact_preparation(tmp_path):
+    from packages.chem_compute_md.tests.test_gromacs_thermo_pipeline import STUB
+
+    def script(mode):
+        return plan(resume=mode)["pipeline"]["replicas"][0]["bash"]
+
+    def run(deck):
+        return subprocess.run(
+            ["bash", "-ec", STUB + deck], cwd=tmp_path, text=True, capture_output=True
+        )
+
+    for name in ("input.gro", "system.top"):
+        (tmp_path / name).write_text("input\n")
+    initial = plan()["pipeline"]["replicas"][0]["bash"]
+    assert run(initial.split("echo production:running")[0]).returncode == 0
+    assert run(script("after_npt")).returncode == 66
+    assert run(script("production")).returncode != 0  # No production checkpoint.
+    mode = "confirmed_unstarted_production"
+    deck = script({"7": mode, "11": "complete"})
+    assert deck == script(mode)
+    assert deck.count("gmx mdrun") == 1 and "-cpi" not in deck and "gmx grompp" not in deck
+    log = tmp_path / "r7_stages.log"
+    original = log.read_bytes()
+    for suffix in ("log", "xtc", "cpt", "launch-claim"):
+        artifact = tmp_path / f"r7_production.{suffix}"
+        artifact.write_text("prior attempt")
+        assert run(deck).returncode == 66 and artifact.read_text() == "prior attempt"
+        artifact.unlink()
+    log.write_bytes(original + b"production:running\n")
+    assert run(deck).returncode == 66
+    log.write_bytes(original)
+    for name in ("production.tpr", "production.mdp", "production.sha256", "npt.cpt", "npt.handoff.sha256"):
+        path = tmp_path / f"r7_{name}"
+        old = path.read_bytes()
+        path.write_bytes(b"changed")
+        assert run(deck).returncode != 0
+        path.write_bytes(old)
+    assert log.read_bytes() == original
+    assert run(deck).returncode == 0
+    assert run(deck).returncode == 66
+    assert log.read_bytes() == original + b"production:running\nproduction:checks_passed\n"

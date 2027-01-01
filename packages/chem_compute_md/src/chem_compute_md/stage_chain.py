@@ -10,6 +10,7 @@ from typing import Any
 
 STAGES = ("em", "nvt", "npt", "production")
 _AFTER = {f"after_{stage}": stage for stage in STAGES[:-1]}
+_PREPARED = "confirmed_unstarted_production"
 
 
 def _settings(name, text):
@@ -367,11 +368,11 @@ def stage_plan(options, coordinate, topology, *, inspect_existing=False) -> dict
         if (
             not resume
             or set(resume) - set(map(str, seeds))
-            or any(v not in (*STAGES[1:], *_AFTER, "complete", "thermo") for v in resume.values())
+            or any(v not in (*STAGES[1:], *_AFTER, _PREPARED, "complete", "thermo") for v in resume.values())
         ):
-            raise ValueError("resume maps seeds to dynamics stages, after_em/nvt/npt, complete or thermo")
-    elif resume is not None and resume not in (*STAGES[1:], *_AFTER):
-        raise ValueError("resume requires a dynamics stage or after_em, after_nvt, after_npt")
+            raise ValueError("resume maps seeds to dynamics stages, after_em/nvt/npt, confirmed_unstarted_production, complete or thermo")
+    elif resume is not None and resume not in (*STAGES[1:], *_AFTER, _PREPARED):
+        raise ValueError("resume requires a dynamics stage, after_em, after_nvt, after_npt or confirmed_unstarted_production")
     for filename, suffix in [(coordinate, ".gro"), (topology, ".top")]:
         if not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", filename) or not filename.endswith(
             suffix
@@ -478,7 +479,8 @@ def stage_plan(options, coordinate, topology, *, inspect_existing=False) -> dict
             restart = "complete"  # Verify all stages without launching mdrun.
         # A completed boundary is not an interrupted dynamics stage. Validate
         # its original products and prepare the next TPR without re-running it.
-        boundary = _AFTER.get(restart)
+        prepared = restart == _PREPARED
+        boundary = "npt" if prepared else _AFTER.get(restart)
         if boundary:
             restart = boundary
         prefix = f"r{seed}_"
@@ -511,7 +513,7 @@ def stage_plan(options, coordinate, topology, *, inspect_existing=False) -> dict
                 f"test ! -L {base}.restart.sha256 && {restart_files} | cmp - {base}.restart.sha256 "
                 f"|| {{ echo {base}_RESTART_MISMATCH >&2; exit {67 if name == restart else 1}; }}"
             )
-            if restart == "complete" or (restart and i <= STAGES.index(restart)):
+            if prepared or restart == "complete" or (restart and i <= STAGES.index(restart)):
                 lines.append(f"printf '%s' {shlex.quote(source)} | cmp - {base}.mdp")
                 lines.append(
                     f"test ! -L {base}.sha256 && {input_hashes} | cmp - {base}.sha256 "
@@ -532,7 +534,26 @@ def stage_plan(options, coordinate, topology, *, inspect_existing=False) -> dict
                 lines.append(f"grep -qx '{name}:checks_passed' {prefix}stages.log")
                 lines.extend(_checks(base, checks.get(name, {}), replay=True))
                 continue
-            if name == restart:
+            if prepared:
+                # NPT handoff and the exact production input receipt passed above.
+                # This first launch is neither grompp nor a checkpoint restart.
+                lines.extend([
+                    f"test -f {prefix}stages.log && test ! -L {prefix}stages.log",
+                    f"awk '/^production:/ {{exit 66}} END {{if ($0!=\"npt:checks_passed\") exit 66}}' {prefix}stages.log",
+                    f"for file in {base}.* {base}_* '#{base}.'*; do",
+                    '  if [[ ! -e "$file" && ! -L "$file" ]]; then continue; fi',
+                    '  case "$file" in',
+                    f"    {base}.tpr|{base}.mdp|{base}.processed.top|{base}.processed.mdp|{base}.sha256)",
+                    '      test -f "$file" && test -s "$file" && test ! -L "$file" || exit 67 ;;',
+                    '    *) echo "production: output exists: $file" >&2; exit 66 ;;',
+                    "  esac",
+                    "done",
+                ])
+                for output in plumed_outputs:
+                    lines.append(f"test ! -e {output} && test ! -L {output} || exit 66")
+                # Claim once even if two retries passed the read-only checks together.
+                lines.append(f"mkdir {base}.launch-claim || exit 66")
+            elif name == restart:
                 lines.extend([f"test -s {base}.{ext}" for ext in ("cpt", "tpr", "log")])
                 if name == "production" and dhdl_path:
                     lines.extend(
