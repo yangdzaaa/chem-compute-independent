@@ -8492,3 +8492,53 @@ def test_task_single_point_frame_crosses_engine_without_copying_state(analysis, 
     log.write_text(sp.replace("0.97", "1.17"))
     assert call(**export)["status"] == "blocked"
     assert not (root / export["output_path"]).exists()
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_single_point_frame_rechecks_mass_echo_on_cached_import(analysis, engine):
+    from ase.io import read
+
+    root, call = analysis
+    name = engine + "-sp-18o"
+    source = root / (name + ".out")
+    sp = _outputs(engine, "2" * 64)[0][2]
+    if engine == "gaussian":
+        tagged = sp.replace("Multiplicity = 2", "Multiplicity = 2\n O(Iso=18) 0 0 0")
+        masses = " AtmWgt= 17.99916 1.008\n"
+    else:
+        tagged = sp.replace("Mult .... 2", "Mult .... 2\n O 0 0 0 M=18")
+        masses = (
+            " NO LB ZA FRAG MASS X Y Z\n 0 O 8.0000 0 17.99916 0 0 0\n 1 H 1.0000 0 1.008 0 0 0\n\n"
+        )
+    request = dict(operation="import", engine=engine, source_path=source.name)
+    options = dict(smiles="[OH]", rmsd_angstrom=0.001, source_role="single_point")
+    export = dict(
+        operation="export_data",
+        format="xyz",
+        parameters=dict(frame_index=0, optimization_candidate=options),
+    )
+    source.write_text(tagged)
+    failed = call(**request)
+    assert not failed["parser_reused"]
+    blocked = name + "-blocked.extxyz"
+    assert call(**export, document=failed["document"], output_path=blocked)["blockers"] == [
+        "printed_isotope_masses_required"
+    ]
+    source.write_text(masses + tagged)
+    fresh = call(**request)
+    cached = call(**request, output_path=name + ".json")
+    assert not fresh["parser_reused"] and cached["parser_reused"]
+    first = call(**export, document=fresh["document"], output_path=name + "-a.extxyz")
+    second = call(**export, path=cached["path"], output_path=name + "-b.extxyz")
+    assert first["frame_origins"] == second["frame_origins"]
+    assert (root / first["path"]).read_bytes() == (root / second["path"]).read_bytes()
+    assert read(root / second["path"]).get_masses().tolist() == [17.99916, 1.008]
+    assert (
+        second["frame_origins"][0]["single_point_source"]["sha256"]
+        == hashlib.sha256(source.read_bytes()).hexdigest()
+    )
+    source.write_text(tagged)
+    assert call(**export, path=cached["path"], output_path=blocked)["blockers"] == [
+        "optimization_source_revision_mismatch"
+    ]
+    assert not (root / blocked).exists()
