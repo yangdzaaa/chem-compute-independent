@@ -74,6 +74,9 @@ def handoff(
             continue
         excluded.append(dict(seed=seed, reason=reason))
     result: JsonDict = dict(interface_exclusions=excluded)
+    if pipeline.get("fixed_box_omissions"):
+        # Distinguish explicitly unavailable box quantities from transfer failures.
+        result["fixed_box_omissions"] = sorted(pipeline["fixed_box_omissions"])
     profile_only = pipeline.get("collect_charge_profile") and not pipeline.get("collect_current")
     if not groups:
         if profile_only:

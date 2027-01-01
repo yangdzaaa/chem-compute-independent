@@ -322,6 +322,11 @@ def tools() -> list[ToolSpec]:
                                 "type": ["string", "object"],
                                 "description": "Interrupted dynamics stage or per-seed map. Use after_em, after_nvt or after_npt for a completed boundary with a handoff manifest and no next-stage outputs. A completed seed requires its original trajectory checksum manifest including the final production GRO. After a collect_thermo export interruption only, map that seed to thermo with the same selection to verify pending sources and finish missing XVGs without mdrun. Use complete for already finished seeds.",
                             },
+                            "fixed_box_omissions": {
+                                "type": "array", "minItems": 1, "maxItems": 2, "uniqueItems": True,
+                                "items": {"enum": ["Density","Volume"]},
+                                "description": "Legacy fixed-box export recovery only. Keep original collect_thermo and set every seed to resume=thermo. Explicitly name exactly its unavailable terms. Requires original pending receipts and at least one retained observable. No dynamics.",
+                            },
                             "collect_thermo": {
                                 "type": "array", "minItems": 1, "maxItems": 4, "uniqueItems": True,
                                 "items": {"enum": ["Temperature","Pressure","Density","Volume"]},

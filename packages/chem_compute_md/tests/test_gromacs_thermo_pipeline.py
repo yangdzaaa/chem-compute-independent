@@ -659,3 +659,63 @@ def test_fixed_box_terms_block_launch_but_not_existing_job_inspection(tmp_path):
     plan, blockers = _gromacs_run_plan(args, run_id="early")
     assert "gromacs_pipeline_invalid" in blockers
     assert "nvt: fixed-box GROMACS EDR has no Density" in plan["pipeline_diagnostic"]
+
+
+def test_recover_legacy_fixed_box_without_rewriting_sources(tmp_path):
+    args = request(tmp_path, tmp_path / "run", collect_thermo=TERMS)
+    pipe = args["pipeline"]
+    pipe["seeds"] = [7]
+    pipe["mdp"]["production"] = pipe["mdp"]["production"].replace("pcoupl=C-rescale", "pcoupl=no")
+    for name in args["expected_input_identity"]:
+        (tmp_path / name).write_text("input\n")
+    # Reproduce pre-fix pending data using the original inspection plan.
+    legacy, _ = _gromacs_run_plan(args | dict(operation="collect"), run_id="old")
+    script = legacy["pipeline"]["replicas"][0]["bash"]
+    failed = STUB.replace("Density) units='kg/m^3'", "Density) return 61")
+    assert (
+        subprocess.run(["bash", "-ec", failed + "seed=7\n" + script], cwd=tmp_path).returncode == 61
+    )
+
+    def recovery(**changes):
+        updated = pipe | dict(resume={"7": "thermo"}, fixed_box_omissions=["Volume", "Density"])
+        return _gromacs_run_plan(args | dict(pipeline=updated | changes), run_id="retry")
+
+    for change in [
+        dict(resume={}),
+        dict(resume={"7": "production"}),
+        dict(seeds=[7, 9]),
+        dict(fixed_box_omissions=["Density"]),
+        dict(fixed_box_omissions=["Pressure", "Volume", "Density"]),
+        dict(collect_thermo=["Density", "Volume"]),
+        dict(mdp=pipe["mdp"] | dict(production=pipe["mdp"]["production"] + "\ndeform=0 0 1")),
+    ]:
+        assert "gromacs_pipeline_invalid" in recovery(**change)[1]
+
+    def export(**changes):
+        plan, blockers = recovery(**changes)
+        assert not blockers
+        replica = plan["pipeline"]["replicas"][0]
+        assert replica["thermo_plan"]["fixed_box_omissions"] == ["Density", "Volume"]
+        script = replica["bash"]
+        assert "gmx mdrun" not in script and "gmx grompp" not in script
+        return subprocess.run(
+            ["bash", "-ec", failed + "seed=7\n" + script], cwd=tmp_path, capture_output=True
+        )
+
+    before = {p: (p.stat().st_mtime_ns, p.read_bytes()) for p in tmp_path.rglob("*") if p.is_file()}
+    changed = export(collect_thermo=["Density", "Temperature", "Volume"])
+    assert changed.returncode == 67 and b"THERMO_SOURCE_MISMATCH" in changed.stderr
+    assert not list(tmp_path.glob("*.xvg"))
+    result = export()
+    assert result.returncode == 0, result.stderr
+    assert all((p.stat().st_mtime_ns, p.read_bytes()) == value for p, value in before.items())
+    assert {p.name for p in tmp_path.glob("*.xvg")} == {
+        "r7_production.Pressure.xvg",
+        "r7_production.Temperature.xvg",
+    }
+    receipt = (tmp_path / "r7_production.trajectory.sha256").read_text()
+    assert all(
+        f"r7_production.{suffix}" in receipt
+        for suffix in ("edr", "xtc", "Pressure.xvg", "Temperature.xvg")
+    )
+    assert export().returncode == 66

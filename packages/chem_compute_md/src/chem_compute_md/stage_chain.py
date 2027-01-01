@@ -249,7 +249,7 @@ def _checks(base, checks, *, replay=False):
 
 
 def _thermo_exports(
-    base: str, sources: list[str], exports: dict[str, str], retry: bool
+    base: str, sources: list[str], exports: dict[str, str], retry: bool, requested: list[str]
 ) -> Iterator[str]:
     """Bind the production inputs before gmx energy; promote each complete XVG once."""
     state = f"{base}.thermo-pending"
@@ -263,7 +263,7 @@ def _thermo_exports(
     # complete export selection and both stage receipts to this retry.
     check = (
         f"(sha256sum {' '.join(sources)} {base}.sha256 {base}.restart.sha256 "
-        f"&& echo {' '.join(exports)})"
+        f"&& echo {' '.join(requested)})"
     )
     if retry:
         yield f"test -d {state} && test ! -L {state} && test -f {stamp} && test ! -L {stamp} || exit 67"
@@ -297,16 +297,26 @@ fi
 test -f "$out" && test -s "$out" && test ! -L "$out" || exit 67
 sha256sum "$out" | cmp - "$part/digest" || { echo THERMO_OUTPUT_MISMATCH >&2; exit 67; }
 done"""
+    if len(requested) != len(exports):
+        # An old XTC/TRR must still belong to the original EDR after extraction.
+        yield f"{check} | cmp - {stamp} || {{ echo THERMO_SOURCE_MISMATCH >&2; exit 67; }}"
 
 
-def _check_energy_terms(stage, mdp, terms):
+def _unavailable_terms(mdp, terms):
     # GROMACS 2025.2 mdlib/energyoutput.cpp registers Volume and Density only
     # for inputrecDynamicBox (mdtypes/inputrec.cpp). For integrator=md this
     # means pressure coupling or non-zero box deformation.
     missing = sorted({"Density", "Volume"}.intersection(terms))
     if not missing or mdp.get("pcoupl", "no") != "no":
-        return
+        return []
     if any(float(rate) != 0 for rate in mdp.get("deform", "").split()):
+        return []
+    return missing
+
+
+def _check_energy_terms(stage, mdp, terms):
+    missing = _unavailable_terms(mdp, terms)
+    if not missing:
         return
     raise ValueError(
         f"{stage}: fixed-box GROMACS EDR has no {', '.join(missing)}; "
@@ -325,6 +335,7 @@ def stage_plan(options, coordinate, topology, *, inspect_existing=False) -> dict
         "collect_current",
         "collect_charge_profile",
         "collect_thermo",
+        "fixed_box_omissions",
         "require_contiguous_time",
     }:
         raise ValueError("expected mdp, seeds and optional resume")
@@ -392,6 +403,25 @@ def stage_plan(options, coordinate, topology, *, inspect_existing=False) -> dict
         or int(settings["production"].get("nstenergy", "1")) <= 0
     ):
         raise ValueError("collect_thermo needs distinct named observables and production energy output")
+    requested = sorted(thermo)
+    omissions = options.get("fixed_box_omissions")
+    if "fixed_box_omissions" in options:
+        # Never infer consent to drop a term, run a missing seed, or change
+        # the selection bound into the interrupted job's original receipt.
+        if (
+            not isinstance(omissions, list)
+            or not omissions
+            or any(t not in ("Density", "Volume") for t in omissions)
+            or sorted(omissions) != _unavailable_terms(settings["production"], requested)
+            or len(omissions) == len(requested)
+            or not isinstance(resume, dict)
+            or any(resume.get(str(seed)) != "thermo" for seed in seeds)
+        ):
+            raise ValueError(
+                "fixed_box_omissions requires thermo resume for every seed, exactly the "
+                "unavailable fixed-box terms and at least one retained observable"
+            )
+        thermo = [term for term in requested if term not in omissions]
     # Older jobs may have completed dynamics before a missing export failed.
     # Keep their original artifact lists available for status and collection.
     if not inspect_existing:
@@ -638,7 +668,9 @@ def stage_plan(options, coordinate, topology, *, inspect_existing=False) -> dict
             exports = {term: f"{production_base}.{term}.xvg" for term in sorted(thermo)}
             artifacts.extend(name for name in (edr, deck) if name not in artifacts)
             if restart != "complete" or retry_thermo:
-                lines.extend(_thermo_exports(production_base, artifacts, exports, retry_thermo))
+                lines.extend(
+                    _thermo_exports(production_base, artifacts, exports, retry_thermo, requested)
+                )
                 # Reject an EDR or input deck changed during export.
                 lines.extend([verify_restart, f"{input_hashes} | cmp - {production_base}.sha256"])
             artifacts.extend(exports.values())
@@ -647,6 +679,7 @@ def stage_plan(options, coordinate, topology, *, inspect_existing=False) -> dict
                 source_mdp=deck,
                 source_mdp_sha256=production_digest,
                 exports=exports,
+                **({"fixed_box_omissions": sorted(omissions)} if omissions else {}),
             )
         manifest = f"{production_base}.trajectory.sha256"
         if not thermo or (restart == "complete" and not retry_thermo):
@@ -666,9 +699,11 @@ def stage_plan(options, coordinate, topology, *, inspect_existing=False) -> dict
                     f'cat {receipts} | cmp - <(tail -n {len(exports)} "$ready") || exit 67',
                     f'ln -T -- "$ready" {manifest}',
                     'rm -f -- "$ready"',
-                    f"mv -T -- {state}/sources.sha256 {state}/published.sha256",
                 ]
             )
+            # Preserve the failed job's original source receipt in place.
+            if not omissions:
+                lines.append(f"mv -T -- {state}/sources.sha256 {state}/published.sha256")
         elif restart == "complete":
             lines.append(f"test -f {manifest}")
             lines.append(
