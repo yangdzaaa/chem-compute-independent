@@ -24,6 +24,7 @@ from chem_compute_ops.project_task_store import (
     CONTEXT_FIELDS,
     _calculation_id,
     _record_workbench_projection,
+    collection_allocation_digest,
     latest_task,
     read_task_record,
     save_task_event,
@@ -286,6 +287,7 @@ def recover_final_geometry(runtime: Any, arguments: dict[str, Any], source: Any,
             report = molecular_report
             lineage["recovery_report"] = report
         if engine.engine_id == "vasp":
+            lineage["parent_allocation_sha256"] = collection_allocation_digest(record)
             report = geometry_recovery_report(
                 arguments, {k: v["sha256"] for k, v in original_identity.items()},
                 output_identity["sha256"], identity, changes, readback=False,

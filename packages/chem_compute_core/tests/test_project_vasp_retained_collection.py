@@ -1394,6 +1394,46 @@ def test_geometry_preview_separates_unverified_job_and_unbound_endpoint(retained
     assert reviews["203"]["status"] == "local_geometry_checked"
     assert reviews["204"]["next_tool"] == "chem_compute_project_reconcile" and "geometry" not in reviews["204"]
     assert call("project_tasks", **query)["task_version"] == page["task_version"] and not case.calls
+
+    from chem_compute_ops.project_task_store import collection_allocation_digest
+
+    query["fields"] = ["recovery_children"]
+    before = call("project_tasks", **query)
+    parent_key = dict(case.arguments, task_id="job-203")
+    parent = case.tasks.latest_task(parent_key)
+    for number, state in (("301", "running"), ("302", "unknown"), ("303", "old"), ("304", "prior_allocation")):
+        child = dict(case.arguments, task_id="child-" + number, remote_workdir="/validation/" + number)
+        lineage = dict(parent_task_id="job-203", recovery_mode="final_geometry",
+                       parent_calculation_id="old" if state == "old" else parent["calculation_id"])
+        if number == "301":
+            lineage["parent_allocation_sha256"] = collection_allocation_digest(parent)
+        elif state == "prior_allocation":
+            lineage["parent_allocation_sha256"] = "0" * 64
+        case.tasks.save_task_event(child, action="recover_inputs", result=dict(status="prepared", lineage=lineage))
+        case.tasks.save_task_event(child, action="submit", result=dict(status="submitted", job_id=number))
+        case.tasks.save_task_event(child, action="status", result=dict(
+            status="unknown" if state == "unknown" else "running", job_ids=[number],
+            scheduler_identity_verified=state != "unknown",
+            blockers=["remote_unreachable"] if state == "unknown" else [],
+        ))
+    tools = case.server.build_tools("compute")
+    reopened = call("project_tasks", **query, if_task_version=before["task_version"])
+    plan = call("project_recover", project_root=root, task_id="job-203", new_task_id="explicit-branch",
+                recovery_mode="final_geometry", execute=False)
+
+    by_parent = {r["task_id"]: r["recovery_children"] for r in reopened["tasks"]}
+    assert by_parent["job-202"]["status"] == "none_recorded"
+    assert by_parent["job-204"]["status"] == "unknown"
+    linked = by_parent["job-203"]
+    assert linked["status"] == "review_existing" and not linked["live_state_verified"]
+    assert {c["task_id"]: c["recorded_stage"] for c in linked["children"]} == {
+        "child-301": "running", "child-302": "unknown",
+    }
+    assert plan["status"] == "planned" and not plan["submission_performed"]
+    assert plan["recovery_children"] == linked and not case.calls
+    cards = call("list_tools", server="compute", detail="index", query="上次没收敛的这些 VASP\uff0c哪些现在值得续算\uff1f")
+    assert any(c["name"] == "chem_compute_project_tasks" and "recovery_children" in c["description"]
+               for c in cards["tools"])
     (case.project / "03_计算/job-203/CONTCAR").write_text("different geometry")
     changed = call("project_recover", project_root=root, task_id="job-203", new_task_id="job-203-new",
                    recovery_mode="final_geometry", execute=False)

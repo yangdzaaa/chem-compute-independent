@@ -28,6 +28,7 @@ from chem_compute_ops.project_task_actions import (
 from chem_compute_ops.project_task_store import (
     allocation_stage,
     bundle_input_path,
+    collection_allocation_digest,
     remote_geometry_context,
     vasp_review_spec,
 )
@@ -450,6 +451,7 @@ def recover_remote_geometry(arguments, source, record, executor):
                     "parent_task_id": record["task_id"],
                     "parent_calculation_id": record.get("calculation_id"),
                     "recovery_mode": "final_geometry",
+                    "parent_allocation_sha256": collection_allocation_digest(record),
                     "recovery_report": report,
                 }
             result["task_record_ref"] = save_task_event(
@@ -678,6 +680,10 @@ def recover_remote_geometry(arguments, source, record, executor):
     if result.get("readback_verified"):
         result["task_id"] = new_id
         result["restart_identity"] = next_args.get("restart_identity", {})
+        result["lineage"] = {
+            "parent_task_id": record["task_id"], "parent_calculation_id": record.get("calculation_id"),
+            "parent_allocation_sha256": collection_allocation_digest(record), "recovery_mode": "electronic",
+        }
         result["submission_performed"] = False
         result["task_record_ref"] = save_task_event(
             next_args, action="recover_inputs", result={**result, "job_ids": []}

@@ -2047,6 +2047,44 @@ def submission_reserved(arguments: JsonDict) -> bool:
     return reservation.is_symlink() or reservation.exists()
 
 
+def recovery_children(arguments: JsonDict, parent: JsonDict) -> JsonDict:
+    """Bound direct recovery links only. This is not a queue check or a submission lock."""
+    result = {"scope": "indexed_direct_recoveries", "live_state_verified": False, "children": []}
+    calculation = parent.get("calculation_id")
+    if not calculation or not _task_authority_available(arguments) or scheduler_identity_rejection(parent):
+        return dict(result, status="unknown")
+    prefix = _task_authority_key({**arguments, "task_id": "page"}).entity_id.rsplit(":", 1)[0] + ":"
+    rows, _ = _task_authority_store(arguments, read_only=True).read_scope_recent_page(
+        TASK_AUTHORITY_SCOPE, entity_prefix=prefix, limit=21, include_total=False,
+        payload_equals={"record.lineage.parent_task_id": parent["task_id"],
+                        "record.lineage.parent_calculation_id": calculation},
+    )
+    allocation = collection_allocation_digest(parent)
+    for entry in rows[:20]:
+        child = _checked_task_payload(entry.key, entry.payload)["record"]
+        lineage = child["lineage"]
+        mode = lineage.get("recovery_mode")
+        if mode not in {"original", "final_geometry", "electronic"}:
+            continue
+        pin = lineage.get("parent_allocation_sha256")
+        if pin and pin != allocation:
+            continue
+        card = task_recovery_card(child)
+        attempt = child.get("last_observation_attempt") or {}
+        unknown = (card["next_action"] == "reconcile"
+                   or attempt.get("status") in {"unknown", "blocked", "error"}
+                   or (not pin and str((parent.get("scheduler_identity") or {}).get("restarts", "0")) != "0"))
+        result["children"].append({
+            "task_id": child["task_id"], "job_ids": card["job_ids"], "target": child["context"].get("target"),
+            "mode": mode, "binding": "allocation" if pin else "calculation",
+            "recorded_stage": "unknown" if unknown else card["stage"],
+            "next_action": card["next_action"], "recorded_at_ns": child["recorded_at_ns"],
+        })
+    if len(rows) > 20:
+        return dict(result, status="partial")
+    return dict(result, status="review_existing" if result["children"] else "none_recorded")
+
+
 def latest_tasks_by_job(arguments: JsonDict) -> list[JsonDict]:
     """Resolve only current project bindings; never guess from history or a live queue."""
     if not _task_authority_available(arguments):

@@ -492,6 +492,7 @@ class _ProjectTaskActions:
         revisions = []
         include_call = any(path.partition(".")[0] == "next_call" for path in arguments.get("fields") or [])
 
+        include_children = any(path.partition(".")[0] == "recovery_children" for path in arguments.get("fields") or [])
         include_evidence = any(path.partition(".")[0] == "vasp_evidence" for path in arguments.get("fields") or [])
 
         def project_fields(row: dict[str, Any]) -> dict[str, Any]:
@@ -520,6 +521,8 @@ class _ProjectTaskActions:
                         "analysis": ("unavailable" if not key or not analysis else "seen"
                                      if (key, analysis) in seen_analyses else "not_in_baseline"),
                     }
+                if include_children and not historical and row.get("engine") == "vasp":
+                    row["recovery_children"] = _store.recovery_children(arguments, record)
                 if include_evidence and not historical and row.get("engine") == "vasp":
                     row["vasp_evidence"] = _store.vasp_evidence_files(record, row)
             elif view == "full":
@@ -1937,7 +1940,11 @@ class _ProjectTaskActions:
             source.pop(key, None)
             arguments.pop(key, None)
         if arguments.get("recovery_mode", "original") != "original":
-            return task_integrations().recover_geometry(arguments, source, record, self.executor)
+            result = task_integrations().recover_geometry(arguments, source, record, self.executor)
+            if (arguments.get("execute") is not True and source.get("engine") == "vasp"
+                    and result.get("status") == "planned"):
+                result["recovery_children"] = _store.recovery_children(arguments, record)
+            return result
         new_id = str(arguments.get("new_task_id") or "")
         if new_id == record["task_id"]:
             return self.blocked("new_task_identity_required")
