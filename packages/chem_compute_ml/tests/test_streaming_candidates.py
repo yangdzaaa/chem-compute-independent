@@ -104,7 +104,17 @@ def test_source_mcp_restart(tmp_path, monkeypatch):
                 return reply["result"]
 
             if not restart:
-                fitted = invoke("ml-train", "ml_train_evaluate_predictions", training())
+                fit_request = training()
+                for row in fit_request["rows"]:
+                    row.update(
+                        reference="synthetic",
+                        settings_hash="synthetic-v1",
+                        label_evidence=dict(
+                            kind="mlp", method="synthetic-potential", unit="GPa",
+                            artifact_sha256="a" * 64, observation_id=row["sample_id"],
+                        ),
+                    )
+                fitted = invoke("ml-train", "ml_train_evaluate_predictions", fit_request)
                 assert fitted["training_executed"], fitted
                 rows = [
                     candidate("b"),
@@ -136,6 +146,9 @@ def test_source_mcp_restart(tmp_path, monkeypatch):
                 result = invoke("ml-data", tool, spec)
                 assert result["status"] == "partial" and result["processed_rows"] == 2, result
                 assert "top" not in result
+                lineage = fitted["receipt"]["artifact"]["label_provenance"]
+                assert lineage["kind"] == "mlp" and not lineage["source_verified"]
+                assert result["training_label_provenance"] == lineage
                 # Exercise the same Skill arguments on a library larger than
                 # one maximum-size page. Include real held-out categories.
                 split = training()
@@ -180,7 +193,10 @@ def test_source_mcp_restart(tmp_path, monkeypatch):
                 assert revised["conflicting_group_keys"] == 1
                 assert revised["excluded_component_ids"] == 5
                 assert [r["sample_id"] for r in revised["top"]] == ["OK"]
+                previous = Path(request["checkpoint_dir"]) / "ranking-v3-maximize-explore-0-3.json"
+                previous.write_bytes(b"old receipt")
                 result = invoke("ml-data", tool, request)
+                assert previous.read_bytes() == b"old receipt"
                 assert result["status"] == "ok" and result["reused_rows"] == 2, result
                 assert result["group_scope_sha256"] == pin
                 drift = dict(request["models"][0], expected_group_scope_sha256="0" * 64)
@@ -192,12 +208,15 @@ def test_source_mcp_restart(tmp_path, monkeypatch):
                 artifact = Path(result["ranking_path"]).read_bytes()
                 assert hashlib.sha256(artifact).hexdigest() == result["ranking_file_sha256"]
                 assert json.loads(artifact)["top"] == result["top"]
+                assert json.loads(artifact)["training_label_provenance"] == lineage
+                assert result["training_label_provenance"] == lineage
                 later = invoke(
                     "ml-data", tool, dict(request, rank_offset=result["next_rank_offset"])
                 )
                 assert later["top"][0]["sample_id"] == "d" and later["top"][0]["rank"] == 4
                 assert later["next_rank_offset"] is None and later["new_batches"] == 0
                 assert later["binding_sha256"] == result["binding_sha256"]
+                assert later["training_label_provenance"] == lineage
                 selected = [rows[r["line"] - 1] for r in result["top"]]
                 check = invoke(
                     "ml-train",
@@ -212,6 +231,7 @@ def test_source_mcp_restart(tmp_path, monkeypatch):
                         ],
                     ),
                 )
+                assert check["receipt"]["training_label_provenance"] == lineage
                 assert [p["prediction"] for p in check["receipt"]["predictions"]] == [
                     r["prediction"] for r in result["top"]
                 ]

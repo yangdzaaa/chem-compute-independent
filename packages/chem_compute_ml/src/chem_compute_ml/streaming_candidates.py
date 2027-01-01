@@ -121,6 +121,7 @@ class _Forest(BaseModel):
     training_bounds: list[list[float]] = Field(min_length=2, max_length=2)
     feature_domain: dict[str, object]
     label_context: dict[str, str] | None
+    label_provenance: dict[str, object] | None = None
     seen: dict[str, list[str]]
     leave_out_by: Literal["element", "material_class", "parent_id", "material_id"] | None
     held_out_categories: list[str]
@@ -783,6 +784,7 @@ def _screen(
         tie_break="sample_id_ascending",
         calibration=[m.calibration for m in models],
         label_context=model.label_context,
+        **({"training_label_provenance": model.label_provenance} if model.label_provenance else {}),
         direction=request.direction,
         outside=request.outside,
         top_k=request.top_k,
@@ -850,8 +852,11 @@ def screen_file(request: StreamingRequest) -> dict[str, object]:
         if result["complete"]:
             # A lost reply must never require overwriting a previous rank file.
             # Keep transient progress and machine-specific paths out of it.
+            # Older receipts omitted label evidence. Reuse their scores and
+            # order, but never replace a previously published ranking.
+            suffix = "-lineage" if "training_label_provenance" in result else ""
             name = (
-                f"ranking-{_RANK_VERSION}-{request.direction}-{request.outside}"
+                f"ranking-{_RANK_VERSION}{suffix}-{request.direction}-{request.outside}"
                 f"-{request.rank_offset}-{request.top_k}.json"
             )
             data = json.dumps(result, sort_keys=True, allow_nan=False).encode() + b"\n"
