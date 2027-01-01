@@ -154,7 +154,9 @@ class GaussianProjectEngine(NativeProjectEngine):
     def recovery_artifact_name(self, arguments: Any) -> Any:
         return self.output_names(arguments)[0]
 
-    def final_geometry_inputs(self, inputs: Any, output: Any, arguments: Any) -> Any:
+    def final_geometry_inputs(
+        self, inputs: Any, output: Any, arguments: Any, *, recovery_report: dict[str, Any] | None = None,
+    ) -> Any:
         name = Path(str(arguments["input_file"])).name
         adapter = GaussianWorkbenchAdapter()
         original = adapter.read_structure(name, inputs[name])
@@ -179,7 +181,22 @@ class GaussianProjectEngine(NativeProjectEngine):
             value = parsed["cclib"].get(key)
             if value is not None and (type(value) is not int or value != original["metadata"][field]):
                 raise ValueError("gaussian_final_geometry_" + field + "_mismatch")
-        recovery.verify(observed["positions"])
+        route = " ".join(toolkit.route_keywords(original["metadata"]["route"]).split()).casefold()
+        interrupted = (
+            not parsed["optimization_completed"] and not parsed["normal_termination"]
+            and parsed["log_scope"]["segment_count"] == 1 and re.search(r"\bopt\b", route)
+        )
+        if interrupted:
+            printed = [" ".join(item["route_line"].split()).casefold() for item in parsed["route_history"]]
+            if printed != [route] or parsed["route_history_truncated"]:
+                raise ValueError("gaussian_recovery_optimization_route_mismatch")
+            if re.search(r"\b(?:scan|qst2|qst3|irc|oniom)\b", route):
+                raise ValueError("gaussian_interrupted_optimization_requires_specialized_route")
+        report = recovery.verify(observed["positions"], interrupted=parsed if interrupted else None)
+        if report and recovery_report is not None:
+            recovery_report.update(report, charge=original["metadata"]["charge"],
+                                   multiplicity=original["metadata"]["multiplicity"],
+                                   route=original["metadata"]["route"])
         # cclib's complete XYZ is used here. The summary's last_atomcoords is
         # intentionally unsuitable because it contains at most twenty atoms.
         observed["site_ids"] = original["site_ids"]

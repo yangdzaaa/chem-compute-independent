@@ -7,6 +7,7 @@ import re
 from collections.abc import Callable
 from typing import Any
 
+from .log_metadata import finite_number
 from .state_values import PrintedState, explicit_state
 
 _INTERNAL_STEP = re.compile(r"Link1:\s+Proceeding to internal job step number\s+(\d+)\.?", re.I)
@@ -46,6 +47,32 @@ class RecoveryGeometry:
         self.error: str | None = None
         self.expected_state = explicit_state(original["metadata"]) if "metadata" in original else None
         self.printed_state = PrintedState()
+        self.line_number = 0
+        self.orientation_line = 0
+        self.scf: tuple[int, float] | None = None
+        self.scf_failed = False
+        self.optimizer: dict[str, Any] | None = None
+        self.step_geometry: _Positions | None = None
+
+    def _observe_optimizer(self, text: str) -> None:
+        if any(tag in text for tag in (
+            "convergence failure", "scf has not converged", "convergence criterion not met",
+        )):
+            self.scf_failed = True
+        if text.startswith("scf done:"):
+            energy = re.match(r"scf done:\s+e\([^)]+\)\s+=\s*(\S+)", text)
+            try:
+                self.scf = (self.line_number, finite_number(energy[1])) if energy else None
+            except ValueError:
+                self.scf = None
+        elif text.startswith("step number") and self.scf and not self.scf_failed:
+            step = re.match(r"step number\s+(\d+)\s+out of a maximum of\s+\d+", text)
+            if step:
+                self.step_geometry = self.last
+                self.optimizer = dict(
+                    step_number=int(step[1]), step_line=self.line_number, geometry_line=self.orientation_line,
+                    energy_line=self.scf[0], scf_energy_hartree=self.scf[1],
+                )
 
     def _check_state(self) -> None:
         if self.expected_state is None:
@@ -61,6 +88,7 @@ class RecoveryGeometry:
     def consume(self, line: str, *, boundary: bool) -> None:
         if self.error:
             return
+        self.line_number += 1
         text = line.strip().lower()
         if boundary:
             step = _INTERNAL_STEP.fullmatch(text)
@@ -80,9 +108,14 @@ class RecoveryGeometry:
             self.checkpoint = True
         if self.pending is None:
             if text in _ORIENTATIONS:
+                self.orientation_line = self.line_number
+                self.scf = None
+                self.scf_failed = False
                 self.standard = text.startswith("standard")
                 self.pending = []
                 self.header = 0
+            elif self.last is not None:
+                self._observe_optimizer(text)
             return
         if self.header < 4:
             self.header += 1
@@ -113,12 +146,43 @@ class RecoveryGeometry:
         except ValueError:
             self.error = "gaussian_recovery_orientation_invalid"
 
-    def verify(self, final: _Positions) -> None:
+    def verify(
+        self, final: _Positions, *, interrupted: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
         if not self.error:
             self._check_state()
         if self.error:
             raise ValueError(self.error)
         if self.pending is not None or not self.last:
             raise ValueError("gaussian_recovery_orientation_incomplete")
-        if not _matches(self.last, final, rotate=True):
+        if interrupted is None:
+            if not _matches(self.last, final, rotate=True):
+                raise ValueError("gaussian_final_geometry_readback_mismatch")
+            return None
+        # cclib may omit the last trial when the SCF fails. Only accept its
+        # final XYZ if the corresponding printed optimizer step is complete.
+        table = interrupted["geometry_convergence"]["latest"]
+        step = self.optimizer
+        if not step or not self.step_geometry or not table or table["status"] not in (
+            "some_reported_no", "all_reported_yes",
+        ) or table["start_line"] <= step["step_line"]:
+            raise ValueError("gaussian_recovery_no_complete_optimization_step")
+        excluded = None
+        if self.orientation_line != step["geometry_line"]:
+            if max(item["line"] for item in table["rows"].values()) >= self.orientation_line:
+                raise ValueError("gaussian_recovery_optimizer_geometry_ambiguous")
+            excluded = dict(
+                geometry_line=self.orientation_line,
+                reason="scf_not_converged" if self.scf_failed else "optimizer_step_not_completed",
+            )
+        elif self.scf_failed:
+            raise ValueError("gaussian_recovery_scf_not_converged")
+        if not _matches(self.step_geometry, final, rotate=True):
             raise ValueError("gaussian_final_geometry_readback_mismatch")
+        return dict(
+            **step, optimizer_table=table, excluded_last_frame=excluded,
+            selection="last_complete_optimizer_step_not_stationary_or_best",
+            segment_index=0, source_sha256=interrupted["source_sha256"],
+            normal_termination=interrupted["normal_termination"], optimization_converged=False,
+            readback_verified=False,
+        )
