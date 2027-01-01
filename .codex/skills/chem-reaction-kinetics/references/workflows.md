@@ -2423,9 +2423,28 @@ Discover `schema=external_kinetics_replay` and apply this fragment to the matchi
 
 For a native Cantera surface calculation, discover the domain schema with a gated microkinetics handoff of `{"cantera_schema":"surface"}`, then pass `cantera_surface` as below. The built-in mechanism and phase names are allowlisted. The fixed gas state uses K, Pa and mole fractions summing to one. Interface production rates for both phases are in kmol m⁻² s⁻¹, and the coverage derivative is in s⁻¹. Read the requested transient times in `history`. With `steady_state=true`, the endpoint rates and coverage refer to the subsequent steady solve. The selectivity uses molar net gas production through the interface, for the named products only. A missing Cantera installation or an unknown bare mechanism name blocks the request. Correct the input or retry in a runtime with Cantera available. [Cantera 3.1 kinetics API](https://cantera.org/3.1/python/kinetics.html)
 
-For a project-owned [Cantera surface mechanism](https://cantera.org/3.2/yaml/phases.html), use the same handoff but replace the bare `mechanism` with an object containing `path` (a project-relative `.yaml` or `.yml` file) and `sha256` (64 lowercase hex digits from the verified project file). Use an external evidence root. Read `cantera_schema: surface` first. Set the actual gas and surface names, feed, initial coverages and site density; do not inherit values from another mechanism. With the public Cantera `methane_pox_on_pt.yaml` placed in the project, for example, use `gas` / `Pt_surf`, 2.72e−9 mol cm⁻², CH4/O2/AR = 0.2/0.1/0.7 at 101325 Pa, PT(S) = 1, CO and CO2 at 950 and 1000 K after 1e−5 s, without a steady solve.
+### 项目已有 Cantera 表面反应机理 YAML · 比较不同温度下 CO 和 CO2 的净生成速率
+
+1. 用上面的 `kinetics-backend-probe` 确认 `cantera_surface` 可用。通过 `chem_compute_campaign_plan_followups` 查输入：`{"task":{"task_id":"check","task_family":"microkinetics","gate_status":"PASS","handoff":{"cantera_schema":"surface"}}}`。使用当前绑定的授权项目，证据目录应在项目外。
+2. 对明确指定的项目内普通文件调用 `chem_compute_campaign_hash_manifest`：`source_root` 填已核实的项目根目录，`paths` 只列该文件的项目相对路径。核对 `files[0].status` 为 `ok`、`relative_path` 与目标一致、版本正确后，将相对路径和原文件摘要填入下例。不要以裸文件名代替对象，不要自动接受变更后的摘要。
+3. 按[实际机理](https://cantera.org/3.2/yaml/phases.html)核对相名、物种、位点密度和初始覆盖度；按问题设定分压对应的总压与摩尔分数、温度和观测时间。读 `required_followups[0].temperature_comparison.conditions` 的 `gas_species_net_production`（kmol m⁻² s⁻¹）、`gas_flux_status` 与 `steady`。这是相同进料下各自独立的等温点，不是升温轨迹。
+
+**Fixture:** 项目自有表面反应机理文件比较不同温度下产物速率。此例为 Cantera 3.2.0 公开文件与合成进料，先用 chem_compute_campaign_hash_manifest 核实项目相对路径与 SHA-256；实际计算须换成自己的文件、条件和门控状态。10 μs 瞬态不是稳态或实验产率。
+
+```json mcp=chem_compute_campaign_plan_followups case=cantera-project-surface
+{"task":{"task_id":"project-surface","task_family":"microkinetics","gate_status":"PASS",
+  "handoff":{"cantera_surface":{
+    "mechanism":{"path":"mechanisms/methane_pox_on_pt.yaml",
+      "sha256":"feb60f8240f890be079b9b9756f4eb588ae4fd91e0b67b8ac58cc959e8c02d89"},
+    "gas_phase":"gas","surface_phase":"Pt_surf","expected_site_density_mol_cm2":2.72e-9,
+    "temperature_k":950,"additional_temperatures_k":[1000],"pressure_pa":101325,
+    "gas_mole_fractions":{"CH4":0.2,"O2":0.1,"AR":0.7},"surface_coverages":{"PT(S)":1},
+    "time_s":1e-5,"steady_state":false,"selectivity_products":["CO","CO2"]}}}}
+```
 
 Use a self-contained UTF-8 document with one fixed ideal gas, one adjacent ideal surface, explicit local element and species lists, built-in species thermochemistry, and a local reactions list with Arrhenius or sticking rates. File references, extensions, custom tags, anchors and dynamic gas kinetics are unsupported. If blocked, check the digest against the intended revision, check the phase names, or export a self-contained supported model without dropping scientific terms. Compare `reaction_equations` with the source and keep `provenance.mechanism_file_sha256` with the result. A successful run does not establish model validity.
+
+### Cantera bundled surface mechanisms
 
 For the bundled surface mechanisms, read `thermo_temperature_range_k` for the inclusive intersection of the surface and adjacent [phase limits](https://cantera.org/3.1/python/thermo.html). With Cantera 3.1 the ranges here are 300–3000 K for Pt combustion and 200–3500 K for diamond. If blocked, check the requested Kelvin value and select a mechanism with data covering it. These limits alone do not establish kinetic accuracy or convergence.
 
@@ -2452,6 +2471,8 @@ For the bundled surface mechanisms, read `thermo_temperature_range_k` for the in
 To compare product rates, set `temperature_k: 800` and add `"additional_temperatures_k": [900, 1000]` inside the preceding `cantera_surface`. Supply up to 63 distinct additional isotherms per synchronous solve (repeat the reference for the next group) and name gas products in `selectivity_products`. Each [Cantera interface](https://cantera.org/3.2/python/kinetics.html) starts from the same coverages and fixed feed; this is not a temperature ramp. The normal output describes the reference. Inspect `temperature_comparison.conditions` for signed net interface rates (kmol m⁻² s⁻¹), coverages, balance errors and residuals. `rate_ratio_to_reference` compares each product to itself at the reference, at equal elapsed time or after the requested steady solve. A null ratio means unresolved or nonpositive production, an unresolved requested steady state or a numerically unrepresentable ratio. These are model predictions, not measured yields. Fix an invalid reference first; retry failed additional temperatures separately to inspect the full history.
 
 Keep the parent prediction when handing off `temperature_comparison`: its `provenance` gives the Cantera version, mechanism and file hashes, and `standard_state` gives the feed. Read `sampling` before plotting. For each named gas, `gas_flux_status` distinguishes resolved net production from net consumption and unresolved flux (including zero). Neither a positive number below resolution nor a share in a resolved total proves that an individual product is formed. Check `steady.requested` and `steady.status` separately: passing the endpoint residual is not a stability test.
+
+### Cantera mapped networks and native comparisons
 
 To cross-check your own open network, use `{"cantera_schema":"mapped"}` and pass it as `cantera_mapped.network`. Supply the reference site density in mol cm⁻² with its source, and partial and standard pressures in bar for every ideal-gas reservoir. The mapping supports neutral monodentate species and multiple conserved site pools, including spillover that preserves each pool inventory. It represents the pools in one ideal Cantera surface phase. The native phase density is the reference site density multiplied by the sum of pool capacities. Returned `coverage` is amount per reference site and each sample reports `pool_balance_error_per_reference_site`. The mapped equilibrium constants use the supplied free energies at the chosen temperature. Supply complete energy inputs for each new temperature. The endpoint derivative tests stationarity at the specified time. Use the internal MKM model for CHE, liquid activities, lateral interactions, coverage-dependent barriers and film transport. Correct the site mapping or use that model for multidentate species. [Cantera 3.1 surface thermodynamics](https://www.cantera.org/3.1/python/thermo.html)
 

@@ -1,6 +1,6 @@
 ---
 name: chem-reaction-kinetics
-description: Design and execute reaction-kinetics models through Chem Compute, distinguishing spatial kMC, microkinetic ODEs and scientific rate/coverage evidence. 基元反应速率、稳态覆盖度、选择性及空间采样。仅比较吸附能不建动力学网络。
+description: Design and execute reaction-kinetics models through Chem Compute, distinguishing spatial kMC, microkinetic ODEs and scientific rate/coverage evidence. 项目内 Cantera 表面机理 YAML、不同温度下的净生成速率、基元反应速率、稳态覆盖度、选择性及空间采样。仅比较吸附能不建动力学网络。
 ---
 
 # Reaction kinetics: MKM and kMC
@@ -9,6 +9,7 @@ description: Design and execute reaction-kinetics models through Chem Compute, d
 
 只比较吸附自由能或限制电位时转[电催化](../chem-electrocatalysis/SKILL.md)。需要从势垒、速率或实验时间序列推断动力学时，先核对文末的守恒、参照和统计条件，再从[工作流](references/workflows.md)按以下标题选读，不必通读。
 
+- 已有表面反应机理文件，比较不同温度下的产物速率：查 `cantera-project-surface`（项目 YAML）。用 `cantera_surface`，不要把文件路径填进结构化网络用的 `cantera_mapped`。
 - 反应证据、项目谱系与成本：`Check reaction evidence`、`Inspect the cost`、`Closed single-site`。
 - 晶格事件、空间关联、续算：`Run and resume spatial kMC`。
 - 吸附自由能接入覆盖度网格：`Candidate-specific CHE`。

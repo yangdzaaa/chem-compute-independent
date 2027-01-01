@@ -5,7 +5,7 @@ from itertools import count
 from pathlib import Path
 
 import pytest
-from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
 
 TOOL = "chem_compute_campaign_plan_followups"
 
@@ -20,12 +20,9 @@ def test_project_mechanism_matches_public_cantera_and_requires_local_data(tmp_pa
     mechanism.write_bytes(raw)
     path = mechanism.relative_to(project).as_posix()
     reference = dict(path=path, sha256=sha256(raw).hexdigest())
-    surface = dict(
-        mechanism=reference, gas_phase="gas", surface_phase="project_pt",
-        temperature_k=950, additional_temperatures_k=[1000], pressure_pa=101325,
-        gas_mole_fractions=dict(CH4=0.2, O2=0.1, AR=0.7), surface_coverages={"PT(S)": 1},
-        time_s=1e-5, expected_site_density_mol_cm2=2.72e-9, selectivity_products=["CO", "CO2"],
-    )
+    example = skill_example("chem-reaction-kinetics", TOOL, case="cantera-project-surface")
+    surface = example["task"]["handoff"]["cantera_surface"]
+    surface.update(mechanism=reference, surface_phase="project_pt")
     env = dict(CHEM_COMPUTE_PROJECT_ROOT=str(project), CHEM_COMPUTE_EVIDENCE_ROOT=str(tmp_path / "data"))
     with start_mcp_server("compute", env_overrides=env) as server:
         initialize_mcp(server)
