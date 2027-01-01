@@ -673,3 +673,31 @@ def test_candidate_export_keeps_supported_bounds_without_chemistry_columns(tmp_p
         content = diagnostic["candidate_table"]["export"]["content"]
         assert "interval_lower" not in content
         assert all(row["interval_status"] == "diagnostic_only" for row in csv.DictReader(io.StringIO(content)))
+
+
+def test_paged_candidate_csv_has_whole_pool_columns(tmp_path: Path) -> None:
+    settings, _ = _table(tmp_path / "training.csv")
+    settings["export_model"] = True
+    pool = dict(csv_path=str(tmp_path / "pool.csv"), target=settings["target"], export_format="csv")
+    _write(dict(rows=pool), [
+        dict(sample_id=k, width=.4, strain=.1, width_unit="eV", strain_unit="1",
+             element="Ni" if i else "", structure_sha256="a"*64 if i == 2 else "")
+        for i, k in enumerate(("001", "1E4", "002"))
+    ])
+    with _server(tmp_path) as ml:
+        trained = ml(settings)
+        query = dict(
+            operation="predict_grouped_v1", artifact=_save(tmp_path / "trained.json", trained),
+            expected_sha256=trained["receipt"]["artifact_sha256"], candidates=pool,
+            features=settings["features"], cache_policy="use", compact=True,
+        )
+        full = ml(query)["receipt"]["candidate_table"]["export"]["content"]
+        expected = list(csv.reader(io.StringIO(full)))
+        for i in range(3):
+            reply = ml(dict(query, page_size=1, page_offset=i))
+            assert not reply["training_executed"] and not reply["prediction_executed"]
+            page = reply["receipt"]
+            assert list(csv.reader(io.StringIO(page["candidate_table"]["export"]["content"]))) == [
+                expected[0], expected[i + 1],
+            ]
+            query["expected_pool_sha256"] = page["page"]["pool_sha256"]

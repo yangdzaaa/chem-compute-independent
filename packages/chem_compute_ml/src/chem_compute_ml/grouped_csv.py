@@ -525,6 +525,7 @@ def _family_records(
 
 def candidate_view(receipt: JsonDict, audit: JsonDict, offset: int) -> JsonDict:
     """Project a checked full-pool result without changing the prediction or cache identity."""
+    pool_records = audit["records"]
     if audit.get("review_only"):
         ids = [item["sample_id"] for item in audit["review"]]
         records = {row["sample_id"]: row for row in audit["records"]}
@@ -552,23 +553,25 @@ def candidate_view(receipt: JsonDict, audit: JsonDict, offset: int) -> JsonDict:
             positions = source.pop("record_numbers_in_primary_order")
             source["record_numbers_by_primary_record"] = {str(n): positions[n - 2] for n in sorted(primary)}
     if audit.get("export_format"):
-        audit["export"] = candidate_export(receipt, audit, offset)
+        audit["export"] = candidate_export(receipt, audit, offset, pool_records)
         if "domain_summary" in receipt:  # compact: discard row arrays only after the checked export.
             audit["export"]["rows"] = len(audit.pop("records"))
             receipt = {k: v for k, v in receipt.items() if k not in ("domain", "predictions")}
     return dict(receipt, candidate_table=audit)
 
 
-def candidate_export(receipt: JsonDict, audit: JsonDict, offset: int) -> JsonDict:
+def candidate_export(receipt: JsonDict, audit: JsonDict, offset: int, pool_records: list[JsonDict]) -> JsonDict:
     """Export the current prediction page only. No observed labels or implicit qualification."""
     data = io.StringIO(newline="")
     writer = csv.writer(data)
     keys = ("sample_id", "material_id", "parent_id", "rotation_group", "task_id")
     joined = audit.get("joined_input_sha256")
     structural = ["poscar_sha256", "structure_fingerprint"] if audit.get("checked_poscars") else []
-    if any(row.get("structure_sha256") for row in audit["records"]):
+    # Optional metadata may first appear on a later page. Keep columns
+    # identical to an unpaged export even when this slice has only blanks.
+    if any(row.get("structure_sha256") for row in pool_records):
         structural.append("structure_sha256")
-    context = any("training_element_status" in row for row in audit["records"])
+    context = any("training_element_status" in row for row in pool_records)
     # Explicit supported_only decisions may use separately supplied contexts.
     # Keep them when compact mode removes predictions; don't expose the
     # default diagnostic bounds as supported candidate intervals.
