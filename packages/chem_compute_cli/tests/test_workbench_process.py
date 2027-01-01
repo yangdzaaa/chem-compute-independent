@@ -312,3 +312,38 @@ def test_stop_exits_with_a_browser_event_stream_still_connected(tmp_path):
             if process.poll() is None:
                 process.kill()
                 process.wait(timeout=5)
+
+
+def test_browser_refusal_keeps_a_copyable_web_url_and_never_restarts_the_service(
+    tmp_path, monkeypatch
+):
+    from typer.testing import CliRunner
+
+    from chem_compute_cli import workbench
+
+    url = "http://127.0.0.1:4173/"
+    path = workbench._state_path(tmp_path)
+    state = {"url": url, "instance_id": "test"}
+    workbench._write_json(path, state)
+    monkeypatch.setattr(workbench, "service_health", lambda saved: saved == state)
+    calls = []
+
+    def browser(address):
+        calls.append(address)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr(workbench.webbrowser, "open", browser)
+    for outcome in (False, workbench.webbrowser.Error("internal"), OSError("internal"), True):
+        result = CliRunner().invoke(workbench.app, ["open", "--evidence-root", str(tmp_path)])
+        assert result.exit_code == (0 if outcome is True else 1)
+        payload = json.loads(result.stdout)
+        assert payload["url"] == url
+        assert payload["mode"] == "browser"
+        assert payload["status"] == ("opened" if outcome is True else "browser_not_opened")
+        if outcome is not True:
+            assert "复制" in payload["message"]
+            assert "internal" not in result.output
+        assert workbench._read_state(path) == state
+    assert calls == [url] * 4

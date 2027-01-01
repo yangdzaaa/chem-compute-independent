@@ -529,6 +529,7 @@ def stop(evidence_root: Annotated[Path | None, typer.Option()] = None) -> None:
 
 @app.command("open")
 def open_workbench(evidence_root: Annotated[Path | None, typer.Option()] = None) -> None:
+    """Open the local web workbench in a browser, not a standalone desktop window."""
     evidence = _evidence_root(evidence_root)
     state = _read_state(_state_path(evidence))
     if not service_health(state):
@@ -545,5 +546,19 @@ def open_workbench(evidence_root: Annotated[Path | None, typer.Option()] = None)
         state = _read_state(_state_path(evidence))
     if state is None:
         raise ValueError("workbench_state_missing_after_start")
-    webbrowser.open(state["url"])
-    _emit({"status": "opened", "url": state["url"]})
+    url = state["url"]
+    try:
+        accepted = webbrowser.open(url)
+    except (webbrowser.Error, OSError):
+        accepted = False
+    if not accepted:
+        _emit(
+            {
+                "status": "browser_not_opened",
+                "mode": "browser",
+                "url": url,
+                "message": "未能自动打开网页工作台。请将 url 复制到本机浏览器。无需重新启动服务。",
+            }
+        )
+        raise typer.Exit(1)
+    _emit({"status": "opened", "mode": "browser", "url": url})
