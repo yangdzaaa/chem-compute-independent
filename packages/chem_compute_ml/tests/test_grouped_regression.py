@@ -79,6 +79,22 @@ def test_invalid_batch(bad):
         grouped_regression(data)
 
 
+def test_electronic_alias_requires_one_component():
+    from chem_compute_ml.grouped_regression import grouped_regression
+
+    data = batch()
+    for i in (0, 9):
+        data["rows"][i].update(electronic_observation_sha256="a" * 64, values=[0], label=10)
+    with pytest.raises(ValueError, match="electronic_observation_group_leakage"):
+        grouped_regression(data)
+
+    # An existing link is sufficient, even through another member of the family.
+    data["rows"][9]["parent_id"] = data["rows"][3]["parent_id"]
+    predictions = grouped_regression(data)["predictions"]
+    assert predictions[0]["group"] == predictions[9]["group"]
+    assert predictions[0]["fold"] == predictions[9]["fold"]
+
+
 def test_independent_regression(tmp_path, monkeypatch):
     monkeypatch.syspath_prepend(
         str(Path(__file__).resolve().parents[2] / "chem_compute_core/tests")
@@ -119,6 +135,11 @@ def test_independent_regression(tmp_path, monkeypatch):
     again = run()["result"]["receipt"]
     assert again["calibration"]["radius"] == receipt["calibration"]["radius"]
     assert again["candidates"] == receipt["candidates"]
+    # An alias with no structure hash must not masquerade as a blind sample.
+    data["rows"][0]["electronic_observation_sha256"] = "a" * 64
+    data["rows"][-1].update(electronic_observation_sha256="a" * 64, values=[0], label=10)
+    assert "electronic_observation_group_leakage" in run()["result"]["message"]
+    data["rows"][-1].pop("electronic_observation_sha256")
     data["rows"][-1]["rotation_group"] = "0"
     assert "leakage" in run()["result"]["message"]
 

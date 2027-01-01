@@ -960,6 +960,14 @@ def grouped_regression(
             if family_splits.setdefault(family, row.split) != row.split:
                 raise ValueError("material_parent_or_rotation_leakage")
         ids = [assigned[local] for local in ids]
+    # Direct requests can carry an electronic observation without the structure
+    # hash that normally links its aliases in matrix exports. Require one
+    # component even when two unrelated IDs happen to land in the same fold.
+    observations: dict[str, int] = {}
+    for row, group in zip(rows, ids, strict=True):
+        observation = row.electronic_observation_sha256
+        if observation and observations.setdefault(observation, group) != group:
+            raise ValueError(f"electronic_observation_group_leakage: {row.sample_id}")
     independent = batch.coverage is not None
     if independent:
         if {r.split for r in rows} != {"train", "calibration", "test"} or any(
