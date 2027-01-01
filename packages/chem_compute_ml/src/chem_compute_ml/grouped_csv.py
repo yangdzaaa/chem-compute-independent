@@ -12,7 +12,7 @@ from chem_compute_core.candidate_eligibility import QUALIFICATION_FIELDS, candid
 from chem_compute_core.runtime_support import JsonDict
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
-from chem_compute_ml.candidate_eligibility import ExactIdentifier
+from chem_compute_ml.candidate_eligibility import ExactIdentifier, GroupKey, is_identifier
 from chem_compute_ml.grouped_regression import (
     Column,
     GroupedRegression,
@@ -83,6 +83,7 @@ class _DescriptorOrigin(_Origin):
 
 
 class _PoolOrigin(_Origin):
+    material_class: GroupKey | None = Field(default=None, exclude_if=lambda v: v is None)
     element: str | None = Field(default=None, exclude_if=lambda v: v is None)
     species: str | None = Field(default=None, exclude_if=lambda v: v is None)
     structure_sha256: str | None = Field(default=None, pattern="^[a-f0-9]{64}$", exclude_if=lambda v: v is None)
@@ -398,22 +399,38 @@ def expand_pool(
         audit["export_format"] = table.export_format
     audit.update(
         target=table.target.model_dump(), records=records, records_sha256=digest(records),
-        scope="Declared family links across the full pool, not feature support or independent validation.",
+        scope="Declared family links across the full pool, not feature support or independent validation."
+              + (_CLASS_SCOPE if batch.leave_out_by == "material_class" else ""),
     )
     return dict(request, candidates=[dict(sample_id=s["sample_id"], values=s["values"]) for s in samples]), audit
+
+
+_CLASS_SCOPE = (
+    " Declared material class in the original split, separate from feature range. "
+    "Unseen means absent from all partitions; unknown means not supplied. "
+    "Intervals do not guarantee coverage for new classes."
+)
 
 
 def _project_support(records: list[JsonDict], batch: GroupedRegression) -> None:
 
     partitions: dict[str, set[str]] = {}
     elements = set()
+    # The validated leave-class-out split binds each class to one partition.
+    # Compare only the class names, never held-out labels or descriptors.
+    classes = {}
     for row in batch.rows:
+        if batch.leave_out_by == "material_class" and row.material_class:
+            classes[row.material_class] = row.split or "train"
         if row.structure_sha256:
             partitions.setdefault(row.structure_sha256, set()).add(row.split or "train")
         if row.split in (None, "train"):
             elements.add(row.element)
     states = training_element_states(elements)
     for record in records:
+        if batch.leave_out_by == "material_class":
+            name = record.get("material_class")
+            record["material_class_partition"] = classes.get(name, "unseen") if is_identifier(name) else "unknown"
         structure = record.get("structure_sha256")
         if structure and structure in partitions:
             record.setdefault("structure_partitions", sorted(partitions[structure]))
@@ -564,7 +581,10 @@ def candidate_export(receipt: JsonDict, audit: JsonDict, offset: int, pool_recor
     """Export the current prediction page only. No observed labels or implicit qualification."""
     data = io.StringIO(newline="")
     writer = csv.writer(data)
-    keys = ("sample_id", "material_id", "parent_id", "rotation_group", "task_id")
+    keys: tuple[str, ...] = ("sample_id", "material_id", "parent_id", "rotation_group", "task_id")
+    class_split = "material_class_partition" in pool_records[0]
+    if class_split or any(row.get("material_class") for row in pool_records):
+        keys = (*keys, "material_class")
     joined = audit.get("joined_input_sha256")
     structural = ["poscar_sha256", "structure_fingerprint"] if audit.get("checked_poscars") else []
     # Optional metadata may first appear on a later page. Keep columns
@@ -579,7 +599,8 @@ def candidate_export(receipt: JsonDict, audit: JsonDict, offset: int, pool_recor
     diagnostic = not intervals and any("lower" in row for row in receipt["predictions"])
     show_status = context or intervals or diagnostic
     writer.writerow([
-        "csv_record_number", *keys, "source_sha256", "target", "unit", "prediction",
+        "csv_record_number", *keys, *(["material_class_partition"] if class_split else []),
+        "source_sha256", "target", "unit", "prediction",
         "parent_scope", "training_family_overlap", "linked_partitions", "descriptor_support",
         "outside_features", "nearest_distance", "file_sha256", "model_sha256",
         *(["joined_input_sha256"] if joined else []), *structural,
@@ -596,7 +617,8 @@ def candidate_export(receipt: JsonDict, audit: JsonDict, offset: int, pool_recor
         evidence = prediction.get("interval_evidence", {})
         writer.writerow([
             row.get("csv_record_number", index),
-            *("id:" + row[key] if row[key] else "" for key in keys),
+            *("id:" + row[key] if row.get(key) else "" for key in keys),
+            *([row["material_class_partition"]] if class_split else []),
             "sha256:" + row["source_sha256"] if row["source_sha256"] else "",
             "target:" + receipt["target"]["name"], "unit:" + receipt["target"]["unit"], prediction["prediction"],
             row["parent_scope"], "unknown" if overlap is None else str(overlap).lower(),
@@ -623,6 +645,7 @@ def candidate_export(receipt: JsonDict, audit: JsonDict, offset: int, pool_recor
         scope=("Requested review IDs only. " if audit.get("review_only") else "Current prediction page only. ")
               + "Typed text prefixes protect spreadsheet identifiers. "
               "No observations, validation, selection or submission."
+              + (_CLASS_SCOPE if class_split else "")
               + (" Nominal group coverage is not verified on these candidates. Bounds use target units."
                  if intervals else ""),
     )

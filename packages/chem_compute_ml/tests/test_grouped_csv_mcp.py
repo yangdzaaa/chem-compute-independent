@@ -701,3 +701,61 @@ def test_paged_candidate_csv_has_whole_pool_columns(tmp_path: Path) -> None:
                 expected[0], expected[i + 1],
             ]
             query["expected_pool_sha256"] = page["page"]["pool_sha256"]
+
+
+def test_external_polymorphs_keep_class_split_separate_from_numeric_support(tmp_path: Path) -> None:
+    context = dict(reference="bulk", settings_hash="pbe", element="Ti", species="O")
+    train: JsonDict = dict(
+        operation="grouped_regression_v1", features=[dict(name="angle", unit="degree", source="geometry")],
+        target=dict(name="gap", unit="eV", source="dft"), rows=dict(csv_path=str(tmp_path / "bands.csv")),
+        leave_out_by="material_class", trees=9, coverage=.75, seed=3, export_model=True,
+    )
+    rows: list[JsonDict] = []
+    for i in range(24):
+        key = f"cell{i}"
+        rows.append(dict(
+            sample_id=key, task_id="task" + key, material_id=key, parent_id=key, rotation_group=key,
+            material_class=("rutile", "anatase", "brookite", "bronze")[i // 6],
+            split="train" if i < 12 else "calibration" if i < 18 else "test",
+            source_sha256=sha256(key.encode()).hexdigest(), angle=85. + i % 6, angle_unit="degree",
+            gap=.2 + i * .1, gap_unit="eV", **context,
+        ))
+    _write(train, rows)
+    classes = ["bronze", "rutile", "new", "brookite", ""]
+    candidates = [dict(sample_id=f"{i:03}", material_class=c, angle=87., angle_unit="degree", **context)
+                  for i, c in enumerate(classes)]
+    pool = dict(csv_path=str(tmp_path / "external.csv"), target=train["target"], export_format="csv")
+    _write(dict(rows=pool), candidates)
+    with _server(tmp_path) as ml:
+        fit = ml(train)
+        query = dict(
+            operation="predict_grouped_v1", artifact=_save(tmp_path / "model.json", fit),
+            expected_sha256=fit["receipt"]["artifact_sha256"], features=train["features"], candidates=pool,
+            local_sample_ids=[r["sample_id"] for r in candidates], interval_policy="supported_only", cache_policy="use",
+        )
+        result = ml(query)
+        assert not result["training_executed"] and "receipt" in result, result.get("message")
+        full = result["receipt"]
+        assert [r.get("held_out_category") for r in full["local_attribution"]] == ["bronze", None, None, "brookite", None]
+        export = ml(dict(query, compact=True))["receipt"]["candidate_table"]["export"]
+        assert export["content"] == full["candidate_table"]["export"]["content"]
+        saved = list(csv.DictReader(io.StringIO(export["content"])))
+        assert [r["material_class"] for r in saved] == ["id:" + c if c else "" for c in classes]
+        assert [r["material_class_partition"] for r in saved] == ["test", "train", "unseen", "calibration", "unknown"]
+        assert all(r["descriptor_support"] == "inside" and r["interval_status"] == "empirical_radius" for r in saved)
+        assert len({r["prediction"] for r in saved}) == 1
+        assert "do not guarantee coverage" in export["scope"]
+
+        # No test labels are model inputs, but a new dataset is a different archive.
+        for row in rows[-6:]:
+            row["gap"] += 100.
+        _write(train, rows)
+        second = ml(train)
+        changed = dict(query, artifact=_save(tmp_path / "second.json", second))
+        assert ml(changed)["status"] == "BLOCK"
+        changed["expected_sha256"] = second["receipt"]["artifact_sha256"]
+        assert ml(changed)["receipt"]["predictions"] == full["predictions"]
+        _write(dict(rows=pool), [{k: v for k, v in r.items() if k != "material_class"} for r in candidates])
+        plain = ml(query)["receipt"]
+        assert plain["predictions"] == full["predictions"]
+        assert all(r["material_class_partition"] == "unknown" for r in plain["candidate_table"]["records"])
