@@ -34,7 +34,11 @@ from mcp_profiles import MCP_DISCOVERY_STAGE_TOOLS as MCP_DISCOVERY_STAGE_TOOLS
 from mcp_profiles import SERVER_CHOICES as SERVER_CHOICES
 from mcp_results import canonical_mcp_error as canonical_mcp_error
 from mcp_schemas import _mcp_discovery_detail as _mcp_discovery_detail
-from mcp_schemas import mcp_discovery_index_row, mcp_tool_compatibility_prefixes
+from mcp_schemas import (
+    mcp_discovery_description,
+    mcp_discovery_index_row,
+    mcp_tool_compatibility_prefixes,
+)
 from mcp_schemas import mcp_tool_discovery_row as mcp_tool_discovery_row
 from mcp_schemas import normalize_tool_call_name as normalize_tool_call_name
 
@@ -436,7 +440,7 @@ class _CatalogIndex:
 
     @classmethod
     def read(cls, rows: dict, *, from_disk: bool):
-        descriptions = {name: row[0] for name, row in rows.items()}
+        descriptions = {name: mcp_discovery_description(name, row[0]) for name, row in rows.items()}
         return cls(
             descriptions,
             tuple(descriptions),
@@ -962,7 +966,7 @@ def _mcp_discovery_view(
         available_tools = _mcp_discovery_catalog(server, catalog, loader)
         available_names = tuple(sorted(available_tools))
         selected_names = _matching_descriptions(
-            {name: tool.description for name, tool in available_tools.items()},
+            {name: mcp_discovery_description(name, tool.description) for name, tool in available_tools.items()},
             {name: frozenset(_input_terms(tool.input_schema)) for name, tool in available_tools.items()}
             if query else {},
             query, stage_tools,

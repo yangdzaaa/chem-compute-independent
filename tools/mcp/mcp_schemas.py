@@ -407,6 +407,37 @@ def mcp_sdk_tool(server: str, tool: ToolSpec) -> mcp_types.Tool:
     )
 
 
+# Catalog copy, not tool aliases or execution routes. Keep the first step visible
+# in the compact 160-character index as well as the detailed discovery view.
+_DISCOVERY_HINTS = {
+    "visualization_molecular_analysis": (
+        "构象复用与溶剂变化重算核对: conformer_inputs, parameters.review_only=true, "
+        "workload_review。先核对原始输出。"
+    ),
+    "chem_compute_project_tasks": (
+        "任务未收齐或还没收完: 先查项目记录 view=results, fields 包含 next_call, review。"
+    ),
+    "chem_compute_project_collect": (
+        "结果没收齐时接着收取或断点补收: 先查任务卡, 按 next_call 原范围继续。"
+    ),
+    "structure_build_defect": (
+        "表面空位: 按 site_index 去掉指定原子, 保留挖掉原子前的 POSCAR 和 builder_receipt。"
+    ),
+    "structure_build_adsorption_sites": (
+        "表面放置吸附物分子。放在空位上时用原始结构和回执填 placement.vacancy_source, "
+        "slab_path 指向未改动的缺陷结构。"
+    ),
+    "spectroscopy_broaden_ir": (
+        "同位素氘代前后伸缩峰对应 (O-H/O-D): stretch_comparison 需同一几何的全套振动位移、质量和原子映射。"
+    ),
+}
+
+
+def mcp_discovery_description(name: str, description: str) -> str:
+    hint = _DISCOVERY_HINTS.get(name)
+    return f"{hint} {description}" if hint else description
+
+
 def mcp_discovery_index_row(name: str, description: str) -> JsonDict:
     if len(description) > 160:
         description = description[:157].rsplit(" ", 1)[0] + "..."
@@ -426,7 +457,7 @@ def mcp_tool_discovery_row(
     if schema_mode is not ExecutionMode.CONTROLLED and (server, tool.name) in PURE_LOCAL_READS:
         batch["execution_reuse_available"] = True
     if detail in {"index", "summary"}:
-        index = mcp_discovery_index_row(tool.name, tool.description)
+        index = mcp_discovery_index_row(tool.name, mcp_discovery_description(tool.name, tool.description))
         if detail == "index":
             return index
     input_schema = mcp_tool_input_schema(
@@ -447,7 +478,7 @@ def mcp_tool_discovery_row(
     contract = {
         "name": tool.name,
         **batch,
-        "description": tool.description,
+        "description": mcp_discovery_description(tool.name, tool.description),
         "schema_detail": detail,
         "inputSchema": input_schema,
         "outputSchema": tool.output_schema,

@@ -1135,6 +1135,41 @@ def test_chinese_question_discovery_stdio(tmp_path):
         assert names("MD_ANALYSIS_INTERFACE", server="md-analysis") == interface
         assert names("轨迹 离子 未知字段") == names(question + "unknown_parameter") == []
 
+        # Search compact cards, then reopen only the selected public schemas.
+        # A related parser is not the tool for building a new surface.
+        surface = {
+            "structure_build_defect": ("builder_receipt", {"structure_path", "defect_type", "site_index"}),
+            "structure_build_adsorption_sites": ("placement.vacancy_source", {"slab_path", "adsorbate_path", "placement"}),
+        }
+        for question_text, routes in [
+            ("想知道换成水溶剂后哪些构象要重算", {
+                "visualization_molecular_analysis": ("review_only", {"operation", "parameters", "source_path"}),
+            }),
+            ("这几项只是还没收齐\uff0c怎么接着收", {
+                "chem_compute_project_tasks": ("next_call", {"view", "fields", "job_ids"}),
+                "chem_compute_project_collect": ("原范围", {"task_id", "execute"}),
+            }),
+            ("我要把表面的氧去掉再放个吸附物", surface),
+            ("我想把一个分子放在刚挖掉的氧空位上", surface),
+            ("两份输出里氘代后哪一个峰对应原来的O-H", {
+                "spectroscopy_broaden_ir": ("同一几何", {"peaks", "stretch_comparison"}),
+            }),
+        ]:
+            page = search(query=question_text, detail="index")
+            assert page["match_count"] <= 3
+            cards = {row["name"]: row for row in page["tools"]}
+            for tool, (hint, fields) in routes.items():
+                card = cards[tool]
+                assert hint in card["description"]
+                assert card["call_with"] == ("direct" if card["server"] == "compute" else "chem_compute_call_tool")
+                full, = search(server=card["server"], tool=tool, detail="full")["tools"]
+                assert hint in full["description"]
+                props = full["inputSchema"]["properties"]
+                assert fields <= props.keys()
+                if tool == "structure_build_adsorption_sites":
+                    source = props["placement"]["properties"]["vacancy_source"]
+                    assert set(source["required"]) == {"parent_path", "builder_receipt"}
+
         args = dict(query="怎样设置截断能的收敛测试\uff1f", search_servers=["vasp", "remote-cluster"])
         first = search(**args, limit=1)
         assert first["match_count"] == 2
