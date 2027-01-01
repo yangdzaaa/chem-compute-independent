@@ -385,7 +385,7 @@ OpenMM 8.6 的 [DCDReporter](https://github.com/openmm/openmm/blob/master/wrappe
 
 上面的 `joined` 示例以 `transport_fit_ps` 检查层内横向 MSD。逐层查看 `fit_support` 中的拟合窗内滞后覆盖和最少原点数。始终留层与起始在层内的两组可各自产生描述性拟合，当两者有效滞后不一致时，差值及对应块区间留空或仅汇总有配对证据的块。缺少共同滞后时可缩短到共同覆盖的拟合窗，并核对是否仍有足够时长和原点支持扩散判断。`diffusion_status` 保留未评估，保存帧之间的未观测离层仍不可辨识。
 
-`msd_directional` 用于等间隔块分析。平行和法向相对于各起点晶胞的 a×b，二者的平方位移之和为三维 MSD。可声明与移动原子互不重叠的 `drift_atoms`，对每一时间原点和滞后扣除参考组的等权平均位移。只有明确给出 `fit_ps` 才计算描述性斜率和块区间，且同一窗须覆盖至少 3 个正滞后。邻块斜率相关在有 8 对时才有可能估计。区间以块独立为前提，若区间跨零则对应扩散系数的区间留空。核对平衡、线性区间、块长敏感性及周期跳跃后再判断扩散。示例用均匀平移夹具核对位移和去漂移。[MDAnalysis EinsteinMSD](https://docs.mdanalysis.org/stable/documentation_pages/analysis/msd.html)
+`msd_directional` 用于等间隔块分析。平行和法向相对于各起点晶胞的 a×b，二者的平方位移之和为三维 MSD。可声明与移动原子互不重叠的 `drift_atoms`，对每一时间原点和滞后扣除参考组的等权平均位移。只有明确给出 `fit_ps` 才计算描述性斜率和块区间，且同一窗须覆盖至少 3 个正滞后。时钟已核实的轨迹若拟合点不足或上限超出实测范围，仍返回整条 MSD，见 `block_msd.directional.fit_unavailable` 的原窗、窗内实测滞后和原因，不会自动缩窗或给斜率。可按上文用 `msd_comparison.fit_ps` 复查其他窗口。邻块斜率相关在有 8 对时才有可能估计。区间以块独立为前提，若区间跨零则对应扩散系数的区间留空。核对平衡、线性区间、块长敏感性及周期跳跃后再判断扩散。示例用均匀平移夹具核对位移和去漂移。[MDAnalysis EinsteinMSD](https://docs.mdanalysis.org/stable/documentation_pages/analysis/msd.html)
 
 ```json mcp=md_analysis_interface case=directional_msd
 {

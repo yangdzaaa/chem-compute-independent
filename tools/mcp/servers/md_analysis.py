@@ -516,7 +516,7 @@ def tools() -> list[ToolSpec]:
                     "msd_directional": object_schema({
                         "mobile_atoms": {**atom_group, "description": "Tracer atoms for block MSD; default carbon plus nitrogen in density mode. Atom self MSD, not molecular COM. " + atom_group["description"]},
                         "drift_atoms": {**atom_group, "description": "Subtract the mean displacement of disjoint reference atoms for the same lag pair. " + atom_group["description"]},
-                        "fit_ps": {**edges, "maxItems": 2, "description": "Explicit lag window in ps for signed block slope and conditional uncertainty. Requires three or more sampled lags."},
+                        "fit_ps": {**edges, "maxItems": 2, "description": "Explicit lag window in ps for signed block slope and conditional uncertainty. Requires three or more sampled lags. With a verified clock, insufficient lag support preserves the MSD curve with block_msd.directional.fit_unavailable instead of fitting."},
                     }) | {"description": "With block MSD, return parallel, normal and total motion using each origin interface plane. Includes lab and nonaffine values."},
                     "observable_segment_page": object_schema(
                         {

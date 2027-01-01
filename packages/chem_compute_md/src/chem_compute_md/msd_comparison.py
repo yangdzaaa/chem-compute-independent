@@ -57,7 +57,7 @@ def _curve(run: Record, basis: str, component: str) -> Record:
         msd_nm2=values.tolist(),
         block_sem_nm2=trace["block_sem_nm2"],
         fit_lag_ps=support,
-        fit=trace.get("fit"),
+        fit=trace.get("fit", direction.get("fit_unavailable")),
         image_sampling=block["image_sampling"],
         source_stride=block["source_stride"],
         mobile_atom_indices=block.get("mobile_atom_indices"),
@@ -274,6 +274,11 @@ def compare_msd(
     if any(m["fit_lag_ps"] != support for m in members):
         return dict(result, fit_status="different_lag_support")
     if not support:
+        if not region:
+            reasons = {(member["fit"] or {}).get("reason") for member in members}
+            if reasons != {None}:
+                status = reasons.pop() if len(reasons) == 1 else "different_lag_support"
+                return dict(result, fit_status=status, candidate_diffusion_cm2_s=None)
         return dict(result, fit_status="insufficient_support" if region else "not_requested")
     slopes = [m["fit"]["slope_nm2_ps"] for m in members]
     slope = float(np.mean(slopes))

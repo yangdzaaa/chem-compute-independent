@@ -565,18 +565,31 @@ def _msd_moment(
     return np.asarray(state[name], dtype=float) if name in state else np.zeros(shape)
 
 
+def _clocked_fit_support(
+    times: _Array, fit: Sequence[float]
+) -> tuple[NDArray[np.bool_], str | None]:
+    from chem_compute_md.msd_fit import inclusive_lag_bounds
+
+    low, high = inclusive_lag_bounds(*fit)
+    mask = (low <= times) & (times <= high)
+    if fit[1] > inclusive_lag_bounds(0, times[-1])[1]:
+        return mask, "fit_window_exceeds_measured_lags"
+    if mask.sum() < 3:
+        return mask, "fewer_than_three_measured_lags"
+    return mask, None
+
+
 def _fit_mask(
     times: NDArray[np.float64], dt: float, fit: Sequence[float], *, verified: bool
 ) -> NDArray[np.bool_]:
     if verified:
-        from chem_compute_md.msd_fit import inclusive_lag_bounds
-
-        low, high = inclusive_lag_bounds(*fit)
-        last = inclusive_lag_bounds(0, times[-1])[1]
-    else:
-        # Preserve the raw XDR rounding allowance only on unclocked traces.
-        tolerance = dt * 1e-6
-        low, high, last = fit[0] - tolerance, fit[1] + tolerance, times[-1] + tolerance
+        mask, reason = _clocked_fit_support(times, fit)
+        if reason:
+            raise ValueError(f"MSD fit_ps: {reason}")
+        return mask
+    # Preserve the raw XDR rounding allowance only on unclocked traces.
+    tolerance = dt * 1e-6
+    low, high, last = fit[0] - tolerance, fit[1] + tolerance, times[-1] + tolerance
     mask = (low <= times) & (times <= high)
     if mask.sum() < 3 or fit[1] > last:
         raise ValueError(
@@ -632,19 +645,22 @@ def observe_msd(
         directional_m2 = _msd_moment(directional, "m2", directional_mean.shape)
         fit = direction.get("fit_ps")
         if fit is not None and "dt" in state:
-            # Accumulate per-frame slopes. Convert once when the whole
-            # selected span is known, never mixing units across checkpoints.
             indices = np.arange(1, lag_count + 1)
-            fit_lags = _fit_mask(
-                indices * state["dt"] if verified_lags is None else verified_lags,
-                state["dt"],
-                fit,
-                verified=verified_lags is not None,
-            )
-            if "fit_indices" in directional and not np.array_equal(
-                indices[fit_lags], directional["fit_indices"]
+            # An unusable regression window does not invalidate a clocked path.
+            # Unclocked support stays strict: rounding may change it on replay.
+            if verified_lags is not None:
+                fit_lags, reason = _clocked_fit_support(verified_lags, fit)
+                if reason:
+                    fit = None
+            else:
+                fit_lags = _fit_mask(indices * state["dt"], state["dt"], fit, verified=False)
+            if "fit_indices" in directional and (
+                fit is None or not np.array_equal(indices[fit_lags], directional["fit_indices"])
             ):
                 raise ValueError("MSD fit lag support changed; replay from the first segment")
+        if fit is not None and "dt" in state:
+            # Accumulate per-frame slopes. Convert once when the whole
+            # selected span is known, never mixing units across checkpoints.
             centered = indices[fit_lags] - indices[fit_lags].mean()
             slope_weights = centered / (centered @ centered)
             slope_mean = _msd_moment(directional, "slope_mean", (2, 3))
@@ -773,6 +789,14 @@ def _directional_report(
     rows: dict[str, Any] = {}
     slopes = state.get("slope_mean")
     fit_lags = None
+    if slopes is None and verified and "fit_ps" in direction:
+        requested = direction["fit_ps"]
+        mask, reason = _clocked_fit_support(lag_ps, requested)
+        if reason:
+            rows["fit_unavailable"] = dict(
+                status="unavailable", reason=reason,
+                requested_fit_ps=requested, measured_lag_ps=lag_ps[mask].tolist(),
+            )
     if slopes is not None:
         from scipy.stats import t
 

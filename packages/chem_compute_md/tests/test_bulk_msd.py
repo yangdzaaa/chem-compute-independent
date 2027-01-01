@@ -234,6 +234,33 @@ def test_bulk_tracer_stdio(tmp_path):
             com = molecular_row["msd_comparison"]
             assert com["observable"] == "molecular_com_self_msd" and com["molecules"] == [WATER]
             assert com["msd_nm2"] == pytest.approx([*expected, 4 * expected[0]])
+            clocked = {
+                k: v for k, v in direct.items() if k not in ("resume_state", "resume_response")
+            } | dict(
+                molecules=[WATER],
+                msd_block_max_lag_frames=4,
+                step_clock=dict(first_step=0, origin_ps=0, dt_ps=0.125, max_step_gap=1),
+                step_interval=1,
+            )
+            for window, reason, measured in (
+                ([0.25, 0.5], "fewer_than_three_measured_lags", [0.25, 0.5]),
+                ([0.25, 1.5], "fit_window_exceeds_measured_lags", [0.25, 0.5, 0.75, 1.0]),
+            ):
+                request = clocked | dict(msd_directional=dict(fit_ps=window))
+                diagnostic = await call(request)
+                comparison = diagnostic["msd_comparison"]
+                assert comparison["msd_nm2"] == com["msd_nm2"]
+                assert comparison["fit_status"] == reason
+                assert comparison["candidate_diffusion_cm2_s"] is None
+                assert "fit_handoff" not in comparison and "slope_nm2_ps" not in comparison
+                for row in diagnostic["replicas"]:
+                    block = row["block_msd"]["directional"]
+                    assert block["fit_unavailable"]["measured_lag_ps"] == measured
+                    assert block["fit_unavailable"]["requested_fit_ps"] == window
+                    assert "fit" not in block["lab"]["total"]
+                resumed = await call(request | dict(resume_state=diagnostic["resume_state"]))
+                assert resumed["msd_comparison"] == comparison
+            await call(clocked | dict(msd_directional=dict(fit_ps=[0.5, 0.25])), error=True)
             com_fit = await call(com["fit_handoff"]["arguments"], handoff["tool"])
             assert com_fit["msd_fit_diagnostics"]["candidate_diffusion_cm2_s"] == pytest.approx(
                 candidate
