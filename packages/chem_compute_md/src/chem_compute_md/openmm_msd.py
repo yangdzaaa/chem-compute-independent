@@ -157,3 +157,28 @@ def analysis_inputs(plan: JsonDict, runs: list[JsonDict]) -> JsonDict:
             for row in others
         ]
     return inputs
+
+
+def block_review(plan: JsonDict, protocol: OpenMMProtocol) -> JsonDict:
+    """An explicit second pass; do not duplicate the segment paths or rerun dynamics."""
+    comparison = plan["msd_comparison"].copy()
+    fit = comparison.pop("fit_ps")
+    frames = protocol.production_steps // protocol.output_stride
+    count, pending = divmod(frames, plan["block_frames"])
+    return dict(
+        server="md-analysis",
+        tool="md_analysis_interface",
+        base_arguments="analysis_inputs",
+        overrides=dict(msd_comparison=comparison, msd_directional=dict(fit_ps=fit)),
+        complete_blocks_per_seed=count,
+        pending_frames_per_seed=pending,
+        block_interval_support="conditional_on_independence"
+        if count > 1
+        else "insufficient_blocks",
+        scope=(
+            "Optional: shallow-merge overrides into analysis_inputs to reread the saved frames "
+            "and fit within blocks, without resume_state. Inspect msd_comparison.fit_handoff "
+            "if present. Neither slope nor candidate establishes diffusion. Check log-log "
+            "exponents, equilibrium, lag sensitivity and independence separately."
+        ),
+    )

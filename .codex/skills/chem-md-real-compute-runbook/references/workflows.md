@@ -1188,6 +1188,8 @@ OpenMM 本地双种子调用共用解析后的输入，每个种子独立构造�
 2. 只核验已有段时改为 `execute=true, max_segments=0`，禁用末帧导出且不传 `advance_seeds`。核验并读取检查点，不重新最小化、积分或追加段。新运行也可一开始就传 `msd_handoff`，全部副本齐备后才返回 `analysis_inputs`。
 3. 把 `analysis_inputs` 原样交给 `md_analysis_interface`，不要把分块模板逐副本展开。核对各副本 `openmm_binding.status`（核验轨迹和时钟，不认证手工改过的选组），检查 `msd_comparison` 的分子数、误差、滞后支持和有无扩散区间。此处使用全部生产帧，不认定已平衡；可按上文加只写新目录的 `profile_report`。
 
+如已指定 `fit_ps` 且全部种子完成并核验父链，可选择 `msd_block_review` 复核同一窗口的分块斜率。以完整回执 `r`、`h=r["msd_block_review"]` 为例，用 `h.server`、`h.tool`，参数为 `r[h["base_arguments"]] | h["overrides"]`（顶层覆盖，不递归合并，不带旧 resume_state）。这会重读轨迹而不积分；只有一块时无块间区间，多块也不保证独立。若结果含 `msd_comparison.fit_handoff`，可按其中 tool 和 arguments 在 md-analysis 复查 Einstein 单位换算。对照原始 `mean_fit` 指数及其他滞后窗；候选值不代表已进入扩散区。
+
 生产途中也可传 `msd_handoff`。若所有种子进度相同、检查点父链已核验，且每条至少有一个完整块，将 `progress_msd_inputs` 交给 `md_analysis_interface`。下一批用新输入（完成后用 `analysis_inputs`）加上前一次分析返回的 `resume_state`，保持分子选择和分块不变。中途结果只描述已保存的帧，不代表生产完成或扩散系数。
 
 要检查其中一个分子的内部形变，不用再抄录整张键图。沿用新回执的 `analysis_inputs`，保留 `molecule_blocks`、`molecule_blocks_sha256` 和每个种子的 `openmm_binding`，移除 `block_frames`、`msd_block_max_lag_frames`、`msd_comparison`，改为 `detail="alignment"` 并传 `alignment`。例如从 0 起的两个三原子分子，第二个用 `[3,4,5]`；长链可只给同一分子的非共线子集，按全局零基下标，键图仍包含中间原子。模板摘要绑定原 GRO、系综及 TOP 解析出的实际键和约束。换模板、跨分子或缺少副本绑定会报错。质量用于识别模板，拟合仍为原子等权；刚性约束分子的 RMSD 接近零不代表扩散慢。

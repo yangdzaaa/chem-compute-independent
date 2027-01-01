@@ -1140,10 +1140,14 @@ def run_openmm(arguments):
                 openmm_current=result["thermo_inputs"]["openmm_production"],
             )
     if msd_plan:
-        from chem_compute_md.openmm_msd import analysis_inputs
+        from chem_compute_md.openmm_msd import analysis_inputs, block_review
 
         if complete:
             result["analysis_inputs"] = analysis_inputs(msd_plan, runs)
+            if "fit_ps" in msd_plan["msd_comparison"] and all(
+                row["checkpoint_chain"]["status"] == "verified_parents" for row in runs
+            ):
+                result["msd_block_review"] = block_review(msd_plan, protocol)
         elif (
             all(
                 not row["complete"]

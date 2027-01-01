@@ -127,6 +127,7 @@ def test_openmm_msd_stdio(tmp_path, monkeypatch):
             larger = await engine(max_segments=0, msd_handoff=plan | dict(block_frames=5))
             assert larger["status"] == "partial" and "progress_msd_inputs" not in larger
             checked = await engine(max_segments=0, msd_handoff=plan)
+            assert "msd_block_review" not in checked
             assert "4 of 8" in checked["progress_msd_note"]
             assert checked["progress_msd_inputs"] == partial["progress_msd_inputs"]
             early = await analyze(checked["progress_msd_inputs"])
@@ -169,7 +170,40 @@ def test_openmm_msd_stdio(tmp_path, monkeypatch):
                 inputs["replicas"][0]["openmm_binding"]
                 == done["replicas"][1]["interface_inputs"]["openmm_binding"]
             )
+            review = replay["msd_block_review"]
+            assert review["complete_blocks_per_seed"] == 2
+            assert review["block_interval_support"] == "conditional_on_independence"
+            assert "paths" not in review["overrides"]
+            assert "msd_block_review" not in done
+            one = await engine(max_segments=0, msd_handoff=plan | dict(block_frames=6))
+            assert one["msd_block_review"]["block_interval_support"] == "insufficient_blocks"
+            assert one["msd_block_review"]["pending_frames_per_seed"] == 2
+            single = await analyze(one["analysis_inputs"] | one["msd_block_review"]["overrides"])
+            for row in single["msd_comparison"]["replicas"]:
+                assert row["fit"]["slope_ci95_nm2_ps"] is None
+            reviewed = await session.call_tool(
+                "chem_compute_call_tool",
+                dict(
+                    server=review["server"],
+                    tool=review["tool"],
+                    arguments=replay[review["base_arguments"]] | review["overrides"],
+                ),
+            )
+            diagnostic = reviewed.structuredContent["result"]
+            assert not diagnostic["scientific_qualification_passed"]
+            ref = diagnostic["msd_comparison"]
+            assert all(row["fit"]["slope_ci95_nm2_ps"] for row in ref["replicas"])
+            handoff = ref["fit_handoff"]
+            fitted = await session.call_tool(
+                "chem_compute_call_tool", dict(server="md-analysis", **handoff)
+            )
+            estimate = fitted.structuredContent["result"]
+            assert estimate["estimate_only"] and not estimate["can_promote_to_claim_evidence"]
+            assert estimate["msd_fit_diagnostics"]["candidate_diffusion_cm2_s"] == pytest.approx(
+                ref["slope_nm2_ps"] * 0.01 / 6
+            )
             result = await analyze(inputs)
+            assert ref["msd_nm2"] == result["msd_comparison"]["msd_nm2"]
             resumed = await analyze(inputs | dict(resume_state=early["resume_state"]))
             assert resumed["msd_comparison"] == result["msd_comparison"]
             for run in resumed["replicas"]:
