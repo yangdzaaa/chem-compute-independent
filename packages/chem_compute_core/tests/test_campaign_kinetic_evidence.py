@@ -70,6 +70,12 @@ def run(tmp_path_factory):
 
         for mode, field in (("surface", "mechanism"), ("mapped", "network"), ("compare", "conditions")):
             assert field in invoke({"cantera_schema": mode})["properties"]
+        def call(name, **params):
+            nonlocal counter
+            counter += 1
+            return call_mcp_tool(process, name, params, counter)
+
+        invoke.call = call
         invoke.project_root = Path(root)
         yield invoke
     finally:
@@ -1451,6 +1457,18 @@ def test_project_cantera_archive_reuses_one_pinned_prediction(run):
     for key, malformed in (("request", []), ("task", 42), ("provenance", "missing")):
         path.write_text(json.dumps({**prediction, key: malformed}))
         plot(dict(path=path.name), "invalid_cantera_archive_metadata")
+
+
+def test_batch_net_amounts_discovery_and_two_table_schema(run):
+    for query in ("用电流曲线和产物表核算法拉第效率", "不同电位的产物净生成量和电流时间曲线怎么对照?"):
+        hits = run.call("chem_compute_list_tools", query=query)["tools"]
+        card = next(hit for hit in hits if hit["name"] == TOOL)
+        assert "法拉第效率" in card["description"] and "schema=flow_review" in card["description"]
+    other = run.call("chem_compute_list_tools", query="怎么根据电流曲线测电池容量?")
+    assert TOOL not in {hit["name"] for hit in other["tools"]}
+    schema = run.call(TOOL, task=dict(task_family="microkinetics", schema="flow_review"))["schema"]["$defs"]
+    assert "net_amount,unit" in schema["TableCharge"]["description"]
+    assert "time_s,current,current_unit" in schema["CurrentTrace"]["description"]
 
 
 def test_batch_net_amounts_integrate_only_matching_single_direction_current(run):

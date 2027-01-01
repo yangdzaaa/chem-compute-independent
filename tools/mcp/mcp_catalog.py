@@ -1493,9 +1493,10 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
         ToolSpec(
             name="chem_compute_campaign_plan_followups",
             description=(
-                "Cantera 温扫: 固定进料下比较升温前后的净生成与消耗速率 (rate_plot), 分解反应通量 (reaction_flux)。"
-                "进出口摩尔流量、甲烷 CH4 转化率与 CO 碳收率核算: flow_review。"
-                "前因子扰动的敏感性 (rate_sensitivity): 区分反应灵敏度与控速步骤。"
+                "Cantera 温扫: 固定进料下比较升温前后的净生成与消耗速率、反应通量、前因子扰动的敏感性。"
+                "进出口转化率与碳收率、恒电位电解法拉第效率 (FE): microkinetics schema=flow_review。"
+                "产物净生成量表与同窗电流积分, 分列 FE 和平均净速率。进出口摩尔流量、甲烷 CH4 转化率与 CO 碳收率核算。"
+                "分解反应通量 (reaction_flux), 区分反应灵敏度 (rate_sensitivity) 与控速步骤。"
                 " Plan follow-ups and evaluate gated handoffs. For scientific handoffs use a nonblank task_id"
                 " and consistent PASS evidence in gate_status or gate.status. In bridge_batch, malformed"
                 " or cyclic dependencies block the affected branches. Recheck legacy bridge snapshots"
@@ -1513,6 +1514,11 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
                 " For measured inlet/outlet molar flows use microkinetics schema=flow_review and"
                 " handoff.model=flow_review for conversion, listed shares and the tracked carbon gap. Carbon yield per"
                 " inlet reference = conversion times listed_carbon_per_consumed_reference when defined."
+                " For batch Faradaic efficiency request task {task_family: microkinetics, schema: flow_review}."
+                " Use handoff.model=flow_review, mode=batch_net_amounts. See TableCharge for product CSV;"
+                " flow_table.current_trace (CurrentTrace CSV, A/mA/uA) replaces charge_start_s, charge_end_s,"
+                " absolute_charge_c and charge_source. Keep collection endpoints. List IDs first with"
+                " flow_table.operation=list_conditions; then select condition_id and faradaic.charge_from=flow_table."
                 " For MKM fitting use schema=fit_kinetics or pass handoff with model=fit_kinetics,"
                 " document, max_forward_solves and optional checkpoint."
                 " For model=open, discover schema=potential_protocol for potential or bulk activity"
