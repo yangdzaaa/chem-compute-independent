@@ -9,6 +9,7 @@ import math
 import re
 from collections import Counter, defaultdict
 from io import StringIO
+from itertools import pairwise
 from pathlib import Path
 
 from chem_compute_vasp.analyze import (
@@ -280,11 +281,11 @@ def comparison(arguments: JsonDict, common: JsonDict) -> JsonDict:
         "publication_ready": False,
         "can_promote_to_success": False,
         "can_promote_to_claim_evidence": False,
-        **_export(references, rows, eligible),
+        **_export(references, rows, eligible, coverage=arguments.get("plot_basis") == "coverage"),
     }
 
 
-def _export(references: JsonDict, rows: list[JsonDict], eligible: list[JsonDict]) -> JsonDict:
+def _export(references: JsonDict, rows: list[JsonDict], eligible: list[JsonDict], *, coverage: bool) -> JsonDict:
     from chem_compute_core.scientific_plot import (
         PlotAxis,
         PlotDataset,
@@ -363,34 +364,51 @@ def _export(references: JsonDict, rows: list[JsonDict], eligible: list[JsonDict]
     key = hashlib.sha256(
         json.dumps([references, rows], sort_keys=True, allow_nan=False).encode()
     ).hexdigest()[:20]
+    unit = "eV/reference unit"
+    datasets = []
+
+    def series(group, label, suffix, metric, style):
+        datasets.append(PlotDataset(
+            dataset_id=f"ads-{key}-{suffix}",
+            label=label,
+            y_unit=unit,
+            style=style,
+            source=PlotSource(
+                engine="vasp",
+                data_status="bounded_electronic_energy_review",
+                data_note=metric if coverage else None,
+                analysis_input_identity={"references": references},
+                point_sources={str(r["index"]): r for r in group},
+            ),
+            points=[
+                PlotPoint(point_id=str(r["index"]), x=r["isolated_reference_units" if coverage else "index"],
+                          y=r[metric])
+                for r in group
+            ],
+        ))
+
+    mean = "adsorption_energy_ev_per_reference_unit"
+    increment = "incremental_adsorption_energy_ev"
     groups: dict[tuple[int, int], list[JsonDict]] = defaultdict(list)
     for row in eligible:
-        groups[row["isolated_reference_units"], row["adsorbed_faces"]].append(row)
-    datasets = []
-    unit = "eV/reference unit"
+        groups[0 if coverage else row["isolated_reference_units"], row["adsorbed_faces"]].append(row)
+    connect = coverage and len(groups) == 1 and len(eligible) > 1
     for (n, faces), group in groups.items():
-        datasets.append(
-            PlotDataset(
-                dataset_id=f"ads-{key}-{n}-{faces}",
-                label=f"N={n}, faces={faces}",
-                y_unit=unit,
-                style=PlotSeriesStyle(marker="circle"),
-                source=PlotSource(
-                    engine="vasp",
-                    data_status="bounded_electronic_energy_review",
-                    analysis_input_identity={"references": references},
-                    point_sources={str(r["index"]): r for r in group},
-                ),
-                points=[
-                    PlotPoint(
-                        point_id=str(r["index"]),
-                        x=r["index"],
-                        y=r["adsorption_energy_ev_per_reference_unit"],
-                    )
-                    for r in group
-                ],
-            )
+        if not coverage:
+            series(group, f"N={n}, faces={faces}", f"{n}-{faces}", mean, PlotSeriesStyle(marker="circle"))
+            continue
+        ordered = sorted(group, key=lambda r: r["isolated_reference_units"])
+        steps = [r for r in ordered if increment in r]
+        # Only a single complete predecessor chain has unambiguous line segments.
+        connect = connect and len(steps) == len(ordered) and all(
+            current["increment"].get("from_index") == previous["index"]
+            for previous, current in pairwise(ordered)
         )
+        series(ordered, f"Mean per unit, faces={faces}", f"mean-{faces}", mean,
+               PlotSeriesStyle(marker="circle", marker_size_pt=12))
+        if steps:
+            series(steps, f"Increment (+1 unit), faces={faces}", f"step-{faces}", increment,
+                   PlotSeriesStyle(marker="diamond", marker_size_pt=6, marker_hollow=False, dash="dash"))
     span = eligible[-1]["index"] - eligible[0]["index"] + 1
     with_sites = any("initial_site" in row for row in eligible)
     short = span > 6 or any(
@@ -401,7 +419,7 @@ def _export(references: JsonDict, rows: list[JsonDict], eligible: list[JsonDict]
         label="Task index" if short else "Task",
         tick_labels={r["index"]: str(r["index"]) if short else r["task_id"] for r in eligible},
     )
-    if with_sites:
+    if with_sites and not coverage:
         ticks = {}
         for row in eligible:
             site = row.get("initial_site", {})
@@ -416,21 +434,30 @@ def _export(references: JsonDict, rows: list[JsonDict], eligible: list[JsonDict]
         if any(not row.get("initial_site", {}).get("type") for row in eligible):
             title += "  (? unverified)"
         axis = PlotAxis(label=title, tick_labels=ticks)
+    if coverage:
+        counts = sorted({r["isolated_reference_units"] for r in eligible})
+        axis = PlotAxis(label="Reference units per cell (N)", minor_ticks=0,
+                        tick_labels={n: str(n) for n in counts} if len(counts) <= 10 else {})
     doc = ScientificPlot(
-        figure_id="adsorption-" + key,
+        figure_id=("adsorption-coverage-" if coverage else "adsorption-") + key,
         title=(
-            "Adsorption energy by collected task (electronic only)\n"
+            ("Adsorption energy by coverage (electronic only)\n" if coverage else
+             "Adsorption energy by collected task (electronic only)\n") +
             f"Clean: {_reference_formula(references['clean_slab'])}  |  "
             f"Ref: {_reference_formula(references['isolated_adsorbate'])}  |  "
             f"Pair: {references['reference_pair_id']}"
         ),
-        kind="scatter",
+        kind="line" if connect else "scatter",
         x_axis=axis,
-        y_axis=PlotAxis(label="Mean adsorption energy", unit=unit),
+        y_axis=PlotAxis(label="Adsorption energy" if coverage else "Mean adsorption energy", unit=unit),
         datasets=datasets,
     )
     doc.style.title_font.size_pt = 14
-    if with_sites or short:
+    if coverage:
+        doc.style.legend_font.size_pt = 12
+        doc.style.axis_font.size_pt = 16
+        doc.style.tick_font.size_pt = 12
+    elif with_sites or short:
         doc.style.tick_font.size_pt = 10 if span > 12 else 12
         doc.style.axis_font.size_pt = 16
     return dict(

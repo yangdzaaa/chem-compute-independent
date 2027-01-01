@@ -2602,6 +2602,11 @@ def execution_tools(_handlers) -> list[ToolSpec]:
                         }],
                     },
                     "periodic_boundary_flags": _periodic_boundary_schema(),
+                    "plot_basis": {
+                        "type": "string", "enum": ["task", "coverage"], "default": "task",
+                        "description": "Series only: mean by task, or mean and incremental adsorption energy "
+                                       "by isolated reference count per cell (coverage).",
+                    },
                     "isolated_reference_units": {
                         "type": "integer", "minimum": 1, "maximum": 1_000_000,
                         "description": "Explicit number of isolated reference cells consumed per covered cell. "

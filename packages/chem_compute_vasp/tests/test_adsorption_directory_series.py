@@ -484,3 +484,43 @@ def test_increment_requires_unique_adjacent_same_face_task_and_compatible_output
     assert key not in last and last["increment"]["reason"] == "incompatible_adjacent_runs"
     assert last["increment"]["method_conflicts"][0]["tag"] == "GGA"
     assert first[key] == pytest.approx(-.6)
+
+
+def test_coverage_plot_reopens_with_both_csv_observables_and_no_gap_interpolation(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(project))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "evidence"))
+    args = _series(project)
+    one, _, two = args["slab_adsorbate"]
+    two.update(adsorbed_faces=1)
+    args.update(slab_adsorbate=[two, one])
+    original = _call(args)
+    args.update(plot_basis="coverage")
+    result = _call(args)
+    assert result["csv"] == original["csv"] and result["rows"] == original["rows"]
+    file = dict(project_root=str(project), path="coverage.plot.json")
+    tool = "visualization_scientific_plot"
+    assert _call(dict(file, operation="save", document=result["document"]), tool)["status"] == "saved"
+    plot = _call(dict(file, operation="load"), tool)["document"]
+    assert plot["kind"] == "line"
+    mean, step = plot["datasets"]
+    assert "Mean" in mean["label"] and "Increment" in step["label"]
+    assert [p["y"] for p in step["points"]] == pytest.approx([-.6, -.2])
+    table = {r["index"]: r for r in csv.DictReader(io.StringIO(result["csv"]))}
+    for dataset in (mean, step):
+        assert [p["x"] for p in dataset["points"]] == [1, 2]
+        source = dataset["source"]
+        assert source["analysis_input_identity"]["references"] == result["references"]
+        for pt in dataset["points"]:
+            i = pt["point_id"]
+            assert pt["y"] == float(table[i][source["data_note"]])
+            assert source["point_sources"][i]["task_id"] == table[i]["task_id"]
+    gap = _call(dict(args, slab_adsorbate=[two]))["document"]
+    assert gap["kind"] == "scatter"
+    [mean] = gap["datasets"]
+    assert mean["points"] == [dict(point_id="1", x=2, y=pytest.approx(-.4))]
+    assert mean["source"]["point_sources"]["1"]["increment"]["reason"] == "missing_previous_coverage"
+    two.update(adsorbed_faces=2)
+    mixed = _call(args)["document"]
+    assert mixed["kind"] == "scatter" and all(len(s["points"]) == 1 for s in mixed["datasets"])
