@@ -333,7 +333,8 @@ def test_normal_and_azimuth_are_covariant_under_rigid_rotation():
     )
 
 
-def test_step_local_frame_from_skill_and_source_order_after_oxygen_exchange(tmp_path):
+@pytest.mark.parametrize("dy", [0, -4])
+def test_step_local_frame_from_skill_and_source_order_after_oxygen_exchange(tmp_path, dy):
     from _mcp_test_helpers import skill_example
     from ase.io import read, write
     from test_modeling_offline_handoffs import _router
@@ -357,7 +358,7 @@ def test_step_local_frame_from_skill_and_source_order_after_oxygen_exchange(tmp_
         guest = read(path, format="vasp")
         assert guest.positions[4] == pytest.approx([4.4, 3.8, 7.6])
         perm = [0, 1, 2, 4, 3, 5]
-        guest.positions += [12.1, 0, 0.2]
+        guest.positions += [12.1, dy, 0.2]
         guest.positions[4:] += [0.4, -0.18, 0.24]
         guest.wrap()
         final = tmp_path / "CONTCAR"
@@ -379,6 +380,12 @@ def test_step_local_frame_from_skill_and_source_order_after_oxygen_exchange(tmp_
     assert site["local_heights"]["binding_height_angstrom"] == pytest.approx(2.3)
     assert site["motion"]["tangential_slip_angstrom"] == pytest.approx(0.4)
     assert site["motion"]["height_change_angstrom"] == pytest.approx(0.3)
+    # With dy=-4 the guest wraps across b but the Mg site does not.
+    assert result["reference_comparison"]["height_change_A"] == pytest.approx(0.3)
+    assert result["adsorption"]["com_height_A"] == pytest.approx(
+        site["local_heights"]["center_of_mass_height_angstrom"]
+    )
+    assert result["adsorption"]["anchor_heights_A"]["3"] == pytest.approx(2.3)
 
 
 def test_sidewall_clearance_uses_local_height_and_still_detects_periodic_contacts(tmp_path):

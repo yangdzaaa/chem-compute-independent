@@ -30,6 +30,18 @@
 
 只导出代表构型时，在新目录对同一裸态、同一位点重放 `azimuth_angles_deg=[0,90]`，用新清单回读两份 POSCAR 并核对裸态摘要、映射和坐标。换成桥位 [0,1] 并要求水 O 同时接触两个 Mg 时，本例还会接近基底 O（索引 4）。此时几何分组仍可读，但应先复核额外接触，不直接把各组首项送去计算。
 
+## 两个吸附构型的几何差异 · 分子转动、整体平移与位点迁移
+
+沿用上面的水分子。先确认两份候选来自同一裸态、同一分子和相同晶胞；两者各自按清单核对后，再把第一份作为参照。按参照行序列出它们在第二份里的行号，`adsorption.axis` 指定目标中有方向的两行 H。只有逐原子对应不变才能直接照用示例编号。
+
+```json mcp=structure_adsorption_preflight case=facet_pose_delta
+{"server":"structure","tool":"structure_adsorption_preflight","arguments":{"candidate_manifest_path":"/project/water/adsorption_candidates.json","adsorbate_bond_pairs":[[8,9],[8,10]],"adsorption":{"required_contacts":[[8,0]],"ranges":{"Mg-Mg":[0.45,1.2],"Mg-O":[0.5,1.3],"O-O":[0.5,1.3],"H-Mg":[0.5,1.2],"H-O":[0.65,1.3],"H-H":[0.5,1.2]},"axis":[9,10]},"reference":{"path":"/project/water/POSCAR.ads_00_top","target_indices":[0,1,2,3,4,5,6,7,8,9,10]},"structure_path":"/project/water/POSCAR.ads_01_top"}}
+```
+
+本例 `reference_comparison.orientation_change_deg` 为 90°，但 `directed_site.motion` 的结合原子相对高度和切向滑移都为零。单轴夹角不反映绕该轴的自转，也不能证明同元素原子可互换。整体平移跨过周期边界时，位点位移可以非零；对照扣除基底漂移后的质心切向位移 `site_migration_A` 和逐边接触变化，再判断是否换位。局部 `adsorption.com_height_A` 相对指定表面原子的最高投影，`directed_site.local_heights` 相对位点中心，二者零点不一定相同。
+
+几何不同的两份不能直接对比力。若每份各有同几何、同约束的两组力，分别用 `mlip_compare_model_agreement.aligned_frames`，传相应行映射、吸附物行和 `adsorption.normal`。将 `rigid.raw` 中的质心力矩向量 `torque_ev` 点乘单位外法向才是绕法向的分量（eV）。缺少力时只描述位姿，不推断力矩或稳定性。
+
 ## 从裸态生成一组可复核的初始几何
 
 导出 POSCAR 会按元素分组。重新打开后按 `scientific_lineage.interface_export` 中的 `binding_site_id` 和 `substrate_site_ids` 追踪锚点及基底，核对元素和坐标，不能沿用导出前的行号。

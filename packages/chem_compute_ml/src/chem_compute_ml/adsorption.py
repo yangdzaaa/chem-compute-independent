@@ -108,7 +108,14 @@ def describe(a, p):
     ads, slab, top, n = groups(a, p)
     xyz = unwrap(a, ads)
     com = np.average(xyz, axis=0, weights=a.get_masses()[ads])
-    height = float(max(a.positions[top] @ n))
+    surface = a.positions[top]
+    lateral = np.asarray(a.pbc) & [True, True, False]
+    if "surface_indices" in p and np.any(np.abs(a.cell[lateral] @ n) > 1e-10):
+        # On a tilted facet, wrapping the guest but not its site shifts their
+        # projected heights by a lattice vector. Use the local images of the
+        # declared site; keep the slab's vacuum-direction image unchanged.
+        surface = com + find_mic(surface - com, a.cell, lateral)[0]
+    height = float(max(surface @ n))
     radii = covalent_radii[a.numbers]
     symbols = a.get_chemical_symbols()
     distances = a.get_all_distances(mic=True)
