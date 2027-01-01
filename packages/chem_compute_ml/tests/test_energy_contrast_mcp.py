@@ -542,6 +542,46 @@ def test_paired_csv_keeps_ids_missing_and_common_holdout(
     for key in ("baseline", "extended"):
         assert point[key]["prediction"] == candidate[key]["prediction"]
         assert point[key]["direction_check"] == "unresolved"
+    # A complete synthetic receipt is a parser fixture, not a claim of real DFT.
+    def endpoint(layer: str, owner: int, *, lost: bool = False) -> JsonDict:
+        initial, final = digest([layer, "initial"]), digest([layer, lost])
+        spec = dict(
+            sample_id="Au", layer=layer, facet=rows[1]["facet"], site="atop", initial_sha256=initial,
+            final_sha256=final, contact_pairs_1based=[[3, 1]], hydrogen_owners_1based=[[5, owner]],
+        )
+        record = dict(
+            stage="relax", status="accepted", blockers=[], numerical_convergence=dict(electronic=True, ionic=True),
+            project_original_species_metric_eligible=True, original_species_metric_eligible=True,
+            retain_original_label=not lost,
+            endpoint_identity=dict(
+                classification="desorbed" if lost else "intact", changes=[], evidence_gaps=[], geometry_blockers=[],
+                original_species_status="declared_checks_passed", retain_original_label=not lost,
+                reference_sha256=initial, source_poscar_sha256=final,
+            ),
+            endpoint_structure=dict(sha256=final, matches_output_frame=True),
+            geometry=dict(
+                surface_contact=dict(state="desorbed" if lost else "retained", internal_graph_connected=True,
+                                     initial_pairs_1based=[[3, 1]], final_pairs_1based=[] if lost else [[3, 1]]),
+                hydrogen_assignments=[dict(h_1based=5, initial_owner_1based=owner, owner_1based=owner, state="retained")],
+            ),
+        )
+        f = project / (final + ".json")
+        f.write_text(json.dumps(record))
+        return dict(spec, receipt_path=str(f), expected_file_sha256=hashlib.sha256(f.read_bytes()).hexdigest())
+
+    def screen(*refs: JsonDict) -> JsonDict:
+        output = ml(dict(frozen, contrast_csv=csv_pin(), contrast_endpoints=list(refs)))
+        assert not output["training_executed"]
+        return output["receipt"]["contrast_comparison"]["returns"]["rows"]["Au"]
+
+    left, right = endpoint("NOH", 4), endpoint("NHO", 3)
+    assert screen(right, left)["status"] == "compared"
+    rejected = screen(left, endpoint("NHO", 3, lost=True))
+    assert rejected["identity_conflicts"] == ["NHO"] and "observed" not in rejected
+    assert screen(left)["status"] == "endpoint_conflict"
+    assert screen(left, dict(right, site="bridge"))["status"] == "endpoint_conflict"
+    assert screen(left, dict(right, final_sha256="0"*64))["status"] == "endpoint_conflict"
+    assert screen(left, dict(right, hydrogen_owners_1based=[[5, 4]]))["status"] == "endpoint_conflict"
     rows[0]["NOH"] = 0.3
     assert "contrast_csv_cannot_extend_holdout" in ml(dict(frozen, contrast_csv=csv_pin()))["message"]
     rows[0]["NOH"] = rows[1]["NOH"] = rows[1]["NHO"] = ""

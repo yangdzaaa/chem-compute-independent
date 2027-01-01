@@ -156,6 +156,17 @@ ridge_prediction 和 ridge_direction（线性对照），training_mean_predictio
 这是声明数据的只读核对，不是独立测试或计费。核实后再按下文用同一文件和旧扩展面板回填，
 不要拿新模型的折外预测冒充旧预测。
 
+**结构松弛后再认领旧位点**：在上述只读返回复核中加 `contrast_endpoints`。
+为每个新增单元格提供一条记录，含 `sample_id,layer,facet,site`（与原表一致）、`receipt_path,expected_file_sha256`
+（项目内完整 VASP 评估 JSON，或 `vasp_acceptance_by_family` 的整个 result），并从原任务和返回清单绑定
+`initial_sha256,final_sha256`（POSCAR、对应末帧 CONTCAR）、`contact_pairs_1based`（原吸附原子、基底原子对）
+和 `hydrogen_owners_1based`（原 H、归属原子对，无氢用空数组）。例如原几何锚点是第 3 个原子接触第 1 个，
+第 5 个 H 属于第 4 个 O，则这两项分别是 `[[3,1]]` 和 `[[5,4]]`。只用原有映射，不从文件名或末态倒推。
+看 `returns.rows` 的 `endpoint_checks`、`identity_conflicts` 和 `excluded_layers`。
+脱附、迁移、H 换主、缺回执或帧错配不比较原差值；保留接触但整体验收不足时仍为 `qualification_required`。
+旧表若无身份资料，只是声明型比较。只读复核不改表、不核算能量参照；后续另行回填时只交核实的分支，
+其余留空。不可把失败项从回执列表删掉而保留数值。
+
 **按材料追查错判**：将完整回执存入项目，只传 `operation="sparse_multiobjective_v1"`、`review_only=true`、
 `previous_panel={receipt_path,expected_file_sha256}` 和 `contrast_material_id="Ni"`（用表中的 material_id）。
 读 `contrast_trace` 的 csv_sha256、reference、left、right、degeneracy_ev 和 facet_review。

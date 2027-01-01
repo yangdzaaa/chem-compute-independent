@@ -91,6 +91,7 @@ from servers.ml_materialized_state_collection import tools as materialized_state
 from servers.ml_queue_admission import tools as queue_admission_tools
 from servers.ml_queued_candidate_check import tools as queued_candidate_check_tools
 from servers.ml_reopen import (
+    ContrastEndpoint,
     ElectronicTable,
     EmtRefit,
     GroupedParity,
@@ -100,6 +101,7 @@ from servers.ml_reopen import (
     SavedPricePool,
     SavedRegression,
     SavedSparseLayer,
+    contrast_endpoints,
     parity_report,
     previous_sparse_panel,
     read_table,
@@ -582,6 +584,8 @@ def tools() -> list[ToolSpec]:
                 "Use contrast_comparison.oof for selection, test for audit only. Under unlabelled compare "
                 "training-pool directions. With contrast_completion_budget check affordable_alone instead "
                 "of (not in addition to) coverage. Agreement is not validation. "
+                "For relaxed returns bind contrast_endpoints to pinned VASP assessments by sample and branch; "
+                "inspect identity_blockers and qualification before interpreting an original site. "
                 "Before refit, compare both archived predictions with a filled contrast_csv in review_only "
                 "with previous_panel and compare_to, no budget; inspect contrast_comparison.returns. "
                 "For missing paired CSV branches add contrast_completion_budget={cost_unit:covered_states,"
@@ -810,6 +814,8 @@ def _evaluation_schema() -> JsonDict:
                                 contrast_material_id={"type": "string", "minLength": 1},
                                 source_table=CsvReference.model_json_schema(),
                                 contrast_csv=ContrastCsv.model_json_schema(),
+                                contrast_endpoints={"type": "array", "minItems": 1, "maxItems": 32,
+                                                    "items": ContrastEndpoint.model_json_schema()},
                                 contrast_completion_budget=contrast_budget,
                                 contrast_review_budget=AcquisitionBalance.model_json_schema()),
                 required=["operation", "previous_panel", "review_only"],
@@ -1202,6 +1208,7 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                     parent = previous_sparse_panel(project, raw["previous_panel"]) if "previous_panel" in raw else None
                     if "review_only" in raw:
                         allowed = {"operation", "previous_panel", "review_only", "contrast_review_budget"}
+                        allowed.add("contrast_endpoints")
                         allowed.update({"compare_to", "contrast_material_id", "source_table", "contrast_completion_budget", "contrast_csv"})
                         if raw["review_only"] is not True or not parent or set(raw) - allowed:
                             raise ValueError("sparse_review_requires_only_previous_panel")
@@ -1223,7 +1230,13 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                         if "contrast_csv" in raw:
                             returned = ContrastCsv.model_validate(raw["contrast_csv"])
                             returns = (returned, read_table(project, returned))
+                        endpoints = None
+                        if "contrast_endpoints" in raw:
+                            if not returns or not baseline:
+                                raise ValueError("contrast_endpoints_require_csv_return_review")
+                            endpoints = contrast_endpoints(project, raw["contrast_endpoints"])
                         review = review_sparse_panel(parent, balance, material=material, source=content, returns=returns,
+                                                     endpoints=endpoints,
                                                      completion_budget=completion_budget, compare_to=baseline)
                         return _preview_result(operation, mode, receipt=review, independent_validation=False)
                     if "completion_preview" in raw:

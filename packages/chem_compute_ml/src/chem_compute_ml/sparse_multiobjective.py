@@ -1369,6 +1369,7 @@ def _direction(value: float, threshold: float) -> str:
 
 def _review_returns(
     panel: JsonDict, comparison: JsonDict, source: tuple[ContrastCsv, bytes],
+    endpoints: dict[tuple[str, str], JsonDict] | None,
 ) -> JsonDict:
     """Validate the exact training delta before refit, not against regenerated fold predictions."""
     pair = EnergyContrast.model_validate({k: panel["energy_contrast"][k] for k in EnergyContrast.model_fields})
@@ -1379,7 +1380,10 @@ def _review_returns(
     returns: JsonDict = {}
     gaps = {g["sample_id"]: g for g in panel["table_audit"]["missing_branches"]}
     numbers = {sid: n for n, sid in enumerate(audit["record_sample_ids"], 2)}
-    for sid in sorted({entry["sample_id"] for entry in audit["added"]}):
+    added = {(entry["sample_id"], entry["layer"]) for entry in audit["added"]}
+    if endpoints and endpoints.keys() - added:
+        raise ValueError("contrast_endpoint_not_new_training_branch")
+    for sid in sorted({key[0] for key in added}):
         gap = gaps[sid]
         forecast = comparison.get("unlabelled", {}).get(sid)
         values = {k: layer[sid] for k, layer in labels.items() if sid in layer}
@@ -1388,6 +1392,24 @@ def _review_returns(
             csv_record_number=numbers[sid], previous_record_number=gap["csv_record_number"],
             label_columns=values, missing_layers=sorted(labels.keys() - values.keys()),
         )
+        if endpoints is not None:
+            checks: JsonDict = {}
+            for layer in values:
+                if (sid, layer) not in added:
+                    continue
+                check = endpoints.get((sid, layer), dict(identity_blockers=["missing_endpoint_receipt"]))
+                if (sid, layer) in endpoints and any(
+                    check[k] != gap["reaction_context"][k] for k in ("facet", "site")
+                ):
+                    check["identity_blockers"].append("declared_site_mismatch")
+                checks[layer] = check
+            row["endpoint_checks"] = checks
+            excluded = [k for k, check in checks.items() if check["identity_blockers"]]
+            unqualified = [k for k, check in checks.items() if not check.get("qualification_passed")]
+            if excluded or unqualified:
+                row.update(status="endpoint_conflict" if excluded else "qualification_required",
+                           identity_conflicts=excluded, excluded_layers=sorted(set(excluded + unqualified)))
+                continue
         if row["missing_layers"]:
             row.update(status="incomplete_pair")
             continue
@@ -1419,6 +1441,7 @@ def review_sparse_panel(
     panel: JsonDict, balance: AcquisitionBalance | None = None, *, material: str | None = None,
     source: tuple[CsvReference, bytes] | None = None, completion_budget: ContrastCompletionBudget | None = None,
     compare_to: JsonDict | None = None, returns: tuple[ContrastCsv, bytes] | None = None,
+    endpoints: dict[tuple[str, str], JsonDict] | None = None,
 ) -> JsonDict:
     """Review the retained split and budget, never generate a new fit or acquisition."""
     inventory = {}
@@ -1441,7 +1464,7 @@ def review_sparse_panel(
     if returns:
         if not comparison or completion:
             raise ValueError("contrast_returns_require_saved_comparison_without_budget")
-        comparison["returns"] = _review_returns(panel, comparison, returns)
+        comparison["returns"] = _review_returns(panel, comparison, returns, endpoints)
     return dict(
         source_receipt_sha256=panel["receipt_sha256"], label_inventory=inventory,
         **({"contrast_comparison": comparison} if comparison is not None else {}),

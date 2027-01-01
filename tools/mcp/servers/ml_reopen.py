@@ -39,6 +39,82 @@ class SavedRegression(BaseModel):
     expected_file_sha256: str = Field(pattern="^[0-9a-f]{64}$")
 
 
+class ContrastEndpoint(SavedRegression):
+    """Explicit initial assignment and final-frame pin; never derive species or site from paths."""
+
+    sample_id: str = Field(min_length=1)
+    layer: str = Field(min_length=1)
+    facet: str = Field(min_length=1)
+    site: str = Field(min_length=1)
+    initial_sha256: str = Field(pattern="^[a-f0-9]{64}$")
+    final_sha256: str = Field(pattern="^[a-f0-9]{64}$")
+    contact_pairs_1based: list[list[int]] = Field(min_length=1)
+    hydrogen_owners_1based: list[list[int]]
+
+
+def contrast_endpoints(project: Path, entries: list[JsonDict]) -> dict[tuple[str, str], JsonDict]:
+    from chem_compute_core.energy_evidence import (
+        endpoint_preserved,
+        energy_evidence_issue,
+        species_metric_issue,
+    )
+
+    checks: dict[tuple[str, str], JsonDict] = {}
+    seen = set()
+    for entry in entries:
+        ref = ContrastEndpoint.model_validate(entry)
+        key = (ref.sample_id, ref.layer)
+        if key in checks or ref.final_sha256 in seen:
+            raise ValueError("duplicate_contrast_endpoint_or_assignment")
+        seen.add(ref.final_sha256)
+        for pairs in (ref.contact_pairs_1based, ref.hydrogen_owners_1based):
+            if any(len(pair) != 2 or min(pair) < 1 for pair in pairs):
+                raise ValueError("contrast_endpoint_requires_one_based_pairs")
+        result = _read_project_json(project, ref)
+        record = result.get("scientific_assessment", result)
+        if not isinstance(record, dict):
+            raise ValueError("missing_contrast_endpoint_assessment")
+        identity = record.get("endpoint_identity") or {}
+        frame = record.get("endpoint_structure") or {}
+        geometry = record.get("geometry") or {}
+        contact = geometry.get("surface_contact") if isinstance(geometry, dict) else None
+        if not all(isinstance(v, dict) for v in (identity, frame, geometry, contact or {})):
+            raise ValueError("malformed_contrast_endpoint_assessment")
+        contact = contact or {}
+        blockers: list[str] = []
+        if not endpoint_preserved(identity, require_complete=True) or record.get("retain_original_label") is not True:
+            blockers.append("original_label_not_retained")
+        if (identity.get("reference_sha256") != ref.initial_sha256
+                or identity.get("source_poscar_sha256") != ref.final_sha256
+                or frame.get("sha256") != ref.final_sha256 or frame.get("matches_output_frame") is not True):
+            blockers.append("endpoint_frame_mismatch")
+        if (contact.get("state") != "retained" or contact.get("internal_graph_connected") is not True
+                or contact.get("initial_pairs_1based") != ref.contact_pairs_1based
+                or contact.get("final_pairs_1based") != ref.contact_pairs_1based):
+            blockers.append("surface_contact_changed_or_unverified")
+        owners = geometry.get("hydrogen_assignments")
+        if (not isinstance(owners, list) or any(not isinstance(h, dict) or h.get("state") != "retained" for h in owners)
+                or any([[h.get("h_1based"), h.get(field)] for h in owners] != ref.hydrogen_owners_1based
+                       for field in ("initial_owner_1based", "owner_1based"))):
+            blockers.append("hydrogen_owner_changed_or_unverified")
+        checks[key] = dict(
+            **ref.model_dump(exclude={"receipt_path"}), classification=identity.get("classification"),
+            observed_initial_sha256=identity.get("reference_sha256"), observed_final_sha256=frame.get("sha256"),
+            contact_state=contact.get("state"), final_contacts=contact.get("final_pairs_1based"),
+            identity_blockers=blockers, assessment_blockers=record.get("blockers"),
+            qualification_blockers=result.get("blockers"),
+            qualification_passed=(
+                result.get("status") == record.get("status") == "accepted"
+                and result.get("blockers") == record.get("blockers") == []
+                and record.get("project_original_species_metric_eligible") is True
+                and record.get("stage") == "relax" and not record.get("simulation_only")
+                and record.get("numerical_convergence") == {"electronic": True, "ionic": True}
+                and energy_evidence_issue(record) is None and species_metric_issue(record) is None
+            ),
+        )
+    return checks
+
+
 class EmtRefit(BaseModel):
     """Refit a fixed-split mixed RF from its saved training and checked feedback receipts."""
 
