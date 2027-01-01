@@ -179,6 +179,9 @@ def test_separate_proton_and_electron_and_chemical_limit(invoke):
     report = invoke(FREE, doc)["che_profile"]["potential_comparison"]
     assert report["pathways"][0]["feasible_window_v"] is None
     assert report["pathways"][0]["potential_independent_uphill"] == ["p"]
+    fixed = report["pathways"][0]["step_responses"][0]
+    assert fixed["zero_in_window_v"] is fixed["uphill_side_of_zero"] is None
+    assert neutral["steps"][0]["delta_g_sign"] == "uphill"
     offset = 7 * Boltzmann * doc["temperature_k"] / elementary_charge * math.log(10)
     assert [s["delta_g_ev"] for s in neutral["steps"]] == pytest.approx([-0.1 + offset, -0.2])
 
@@ -691,6 +694,11 @@ def test_window_response_over_written_steps(invoke, metric):
     first, missing, direct, doubled = report["pathways"]
     assert missing["status"] == "unresolved" and "points" not in missing
     assert first["switches_v"] == pytest.approx([0.4])
+    form, release = first["step_responses"]
+    assert form["zero_in_window_v"] is None
+    assert release["zero_in_window_v"] == pytest.approx(.6)
+    assert release["uphill_side_of_zero"] == "above"
+    assert "step_responses" not in missing
     assert first["limiting_steps"] == ["release"]
     assert first["feasible_window_v"] == pytest.approx([0.1, 0.6])
     assert [i["largest_steps"] for i in first["intervals"]] == [["form"], ["release"]]
@@ -738,6 +746,8 @@ def test_window_response_bounds_mixed_directions_and_she(invoke):
     cycle, back = report["pathways"]
     assert cycle["limiting_potential_v"] is None
     assert cycle["switches_v"] == pytest.approx([0.7 - offset])
+    assert [x["zero_in_window_v"] for x in cycle["step_responses"]] == pytest.approx([.7-offset]*2)
+    assert [x["uphill_side_of_zero"] for x in cycle["step_responses"]] == ["above", "below"]
     assert cycle["feasible_window_v"] == pytest.approx([0.7 - offset] * 2)
     assert back["bound"] == "lower" and back["feasible_window_v"] == pytest.approx([0.7 - offset, 1])
 

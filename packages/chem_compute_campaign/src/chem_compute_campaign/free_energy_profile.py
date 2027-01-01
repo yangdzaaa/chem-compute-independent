@@ -586,15 +586,18 @@ def _path_at_condition(
         key = step["step_id"]
         if not math.isfinite(delta):
             raise ValueError("che_nonfinite_step")
+        # Apply the existing per-extent numerical tolerance, not a physical uncertainty band.
+        tolerance = 1e-12 * max(map(abs, terms.values()))
+        sign = "near_zero" if abs(delta) <= tolerance else "uphill" if delta > 0 else "downhill"
         if electrons:
             bound = target.potential_v - delta / electrons
             if not math.isfinite(bound):
                 raise ValueError("che_nonfinite_limit")
             (upper if electrons > 0 else lower)[key] = bound
-        elif delta > 1e-12 * max(map(abs, terms.values())):
+        elif sign == "uphill":
             uphill.append(key)
         evaluated.append(dict(step, electron_shift_ev=electron_shift, proton_shift_ev=proton_shift,
-                              delta_g_ev=delta))
+                              delta_g_ev=delta, delta_g_sign=sign, sign_tolerance_ev=tolerance))
     lo = max(lower.values(), default=None)
     hi = min(upper.values(), default=None)
     impossible = bool(uphill) or (lo is not None and hi is not None and lo > hi + 1e-12)

@@ -90,6 +90,17 @@ def _response(path: Row, anchor: float, window: list[float]) -> Row:
         return dict(potential_v=voltage, largest_step_delta_g_ev=largest,
                     largest_steps=active, net_delta_g_ev=math.fsum(energies.values()))
 
+    def step_response(step: Row) -> Row:
+        # This is a root of one signed step, not a switch of the upper envelope.
+        slope = step["electrons_consumed"]
+        root = in_frame(anchor - step["delta_g_ev"] / slope) if slope else None
+        return dict(
+            step_id=step["step_id"], stoichiometry=step["stoichiometry"],
+            delta_g_at_condition_ev=step["delta_g_ev"], slope_ev_per_v=slope,
+            zero_in_window_v=root if root is not None and left <= root <= right else None,
+            uphill_side_of_zero="above" if slope > 0 else "below" if slope < 0 else None,
+        )
+
     vertices = [left, *switches, right]
     return dict(
         result, switches_v=switches, points=[point(v) for v in vertices],
@@ -97,11 +108,7 @@ def _response(path: Row, anchor: float, window: list[float]) -> Row:
             dict(window_v=[a, b], largest_steps=point(a / 2 + b / 2)["largest_steps"])
             for a, b in pairwise(vertices)
         ],
-        step_responses=[
-            dict(step_id=s["step_id"], stoichiometry=s["stoichiometry"],
-                 delta_g_at_condition_ev=s["delta_g_ev"], slope_ev_per_v=s["electrons_consumed"])
-            for s in steps
-        ],
+        step_responses=[step_response(s) for s in steps],
     )
 
 

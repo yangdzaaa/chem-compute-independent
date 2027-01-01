@@ -247,6 +247,15 @@ def test_potential_step_clarifies_before_using_archived_che_profile(tmp_path):
         step = result["che_profile"]["series"][0]["pathways"][0]["steps"][0]
         assert step["status"] == "balanced" and step["delta_g_ev"] == pytest.approx(-.25)
         assert result["rows"][1]["static_sources"]["adsorbed"]["source_dir"] == "two"
+        data["che_profile"]["conditions"] = [dict(scale="RHE", ph=7, potential_v=v) for v in (.15, .4, .6)]
+        goal = "不同 RHE 电位下哪一步从下坡变为上坡?"
+        assert "pathways" in call(6, levels, goal)["clarification_requests"][0]["question"]
+        sweep = call(7, data, goal)["completed_steps"][0]["result"]
+        assert sweep["rows"] == result["rows"]
+        steps = [s["pathways"][0]["steps"][0] for s in sweep["che_profile"]["series"]]
+        assert [s["delta_g_ev"] for s in steps] == pytest.approx([-.25, 0, .20])
+        assert [s["delta_g_sign"] for s in steps] == ["downhill", "near_zero", "uphill"]
+        assert abs(steps[1]["delta_g_ev"]) <= steps[1]["sign_tolerance_ev"]
 
 
 def test_step_question_does_not_assume_an_electrode_or_a_hydrogen_source():
