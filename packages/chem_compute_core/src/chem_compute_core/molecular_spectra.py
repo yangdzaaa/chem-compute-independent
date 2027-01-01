@@ -1387,6 +1387,39 @@ def _batch_identity(rows: list[Any], compared: list[Any], weighted: list[Any]) -
     return identity([rows, compared] if compared else rows)
 
 
+def vibrational_archive(document: dict[str, Any]) -> bool:
+    rows = document.get("rows")
+    return (document.get("schema_version") == "molecular.spectra.v1"
+            and isinstance(rows, list) and bool(rows)
+            and all(isinstance(r, dict) and r.get("status") == "available"
+                    and r.get("kind") in ("ir", "raman") and r["kind"] == rows[0]["kind"] for r in rows))
+
+
+def archived_vibrations(document: dict[str, Any]) -> dict[str, Any]:
+    """Use saved curves, rebuilding only the samples omitted in compact rows."""
+    if not vibrational_archive(document):
+        raise ValueError("available_ir_or_raman_batch_required")
+    rows = document["rows"]
+    if document.get("detail") == "compact":
+        rows = [dict(row) for row in rows]
+        for row in rows:
+            spec, lines = row["request"], row["sticks"]
+            data = {"vibfreqs": [line["frequency_cm1"] for line in lines]}
+            if row["kind"] == "ir":
+                data["vibirs"] = [line["weight"] for line in lines]
+            else:
+                data["vibramans"] = [line["activity_angstrom4_dalton"] for line in lines]
+            doc = result_document(data, engine=row["engine"], source=row["source"])
+            curve = spectrum(doc, kind=row["kind"], fwhm=spec["fwhm"], **spec.get("options", {}))
+            row["points"] = curve["points"]
+    analysis = _batch_identity(rows, document["comparisons"], document["weighted"])
+    if "experimental_trace" in document:
+        analysis = identity([analysis, document["experimental_trace"]])
+    if analysis != document.get("analysis_id"):
+        raise ValueError("archived_vibration_analysis_identity_mismatch")
+    return {**document, "rows": rows}
+
+
 def archived_nmr(document: dict[str, Any]) -> dict[str, Any]:
     """Restore omitted samples for compact reports, not weights or assignments."""
     rows = document.get("rows")

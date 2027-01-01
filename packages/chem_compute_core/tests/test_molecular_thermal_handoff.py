@@ -7039,11 +7039,11 @@ def test_absorbance_overlay_reopens_only_selected_uv_roots_without_resampling_ex
     )
 
 
-def test_absorbance_overlay_ir_normalizes_only_after_population_weighting(analysis):
+def _ir_overlay(analysis, name):
     from packages.chem_compute_ops.tests.test_molecular_reactions import batch
 
     root, call = analysis
-    folder = root / "ir-mixture"
+    folder = root / name
     folder.mkdir()
     inputs = batch(folder, "gaussian")
     thermal = inputs["parameters"]
@@ -7062,8 +7062,8 @@ def test_absorbance_overlay_ir_normalizes_only_after_population_weighting(analys
             )
             path.write_text(raw)
             conf["path"] = path.relative_to(root).as_posix()
-    table = call(**inputs, output_path="ir-mixture.json")
-    measurement = root / "ir-trace.csv"
+    table = call(**inputs, output_path=name + ".json")
+    measurement = root / (name + ".csv")
     measurement.write_text("wavenumber_cm1,absorbance\n380,0.01\n202,0.4\n101,0.1\n65,0.01\n")
     spec = dict(
         reaction_path=table["path"],
@@ -7083,6 +7083,12 @@ def test_absorbance_overlay_ir_normalizes_only_after_population_weighting(analys
             ),
         ),
     )
+    return args, measurement
+
+
+def test_absorbance_overlay_ir_normalizes_only_after_population_weighting(analysis):
+    root, call = analysis
+    args, measurement = _ir_overlay(analysis, "ir-mixture")
     report = call(**args, plot_path="ir-mixture.plot.json")
     plot = call(
         tool="visualization_scientific_plot", operation="load", path="ir-mixture.plot.json"
@@ -7499,3 +7505,100 @@ def test_selected_step_limit_and_unbound_scheduler_notices_are_distinct(analysis
     path.write_text(opt + wall + "\n")
     row = review(src)["rows"][0]
     assert row["status"] == "available" and "failure_evidence" not in row
+
+
+def test_vibration_archive_replays_weighted_ir_and_measured_trace_after_move(analysis):
+    root, call = analysis
+    args, measurement = _ir_overlay(analysis, "ir-travel")
+    saved = call(**args, output_path="original-ir.json", plot_path="original-ir.plot.json")
+    tool = "visualization_scientific_plot"
+    old = call(tool=tool, operation="load", path="original-ir.plot.json")["document"]
+    (root / "ir-travel").rename(root / "former-project")
+    (root / "ir-travel.json").unlink()
+    measurement.write_text("wavenumber_cm1,absorbance\n400,0\n50,1\n")
+    moved = root / "new-project"
+    moved.mkdir()
+    archive = moved / "renamed.json"
+    (root / saved["path"]).rename(archive)
+    loaded = call(operation="load", path="new-project/renamed.json")
+    request = loaded["vibration_export_template"]
+    assert request["parameters"] == dict(plot_series="weighted", expected_sha256=saved["sha256"])
+    assert "points" not in loaded["document"]["rows"][0]
+    result = call(**request, output_path="new-ir.xlsx", plot_path="new-ir.plot.json")
+    assert result["plot"]["status"] == "saved", result
+    plot = call(tool=tool, operation="load", path="new-ir.plot.json")["document"]
+    assert plot["figure_id"] == old["figure_id"]
+    for actual, before in zip(plot["datasets"], old["datasets"], strict=True):
+        assert actual["points"] == before["points"]
+        meta = actual["source"]["spectrum_parameters"]
+        assert meta["archive_source"] == result["archive_source"]
+        assert meta["archive_source"]["path"] == "new-project/renamed.json"
+    book = load_workbook(root / "new-ir.xlsx", read_only=True)
+    header, receipt = book["Archive"].values
+    assert receipt[header.index("sha256")] == saved["sha256"]
+    header, experimental = book["Experimental source"].values
+    assert experimental[header.index("reading_origin")] == "archived_readings"
+    header, *records = book["Absorbance"].values
+    assert [r[header.index("absorbance")] for r in records] == [0.01, 0.4, 0.1, 0.01]
+    assert len(list(book["Curves"].values)) == 403
+    book.close()
+    changed = loaded["document"]
+    changed["experimental_trace"]["readings"][0]["absorbance"] = 0.8
+    archive.write_text(json.dumps(changed))
+    request.update(output_path="bad-ir.xlsx", plot_path="bad-ir.plot.json")
+    assert call(**request)["blockers"] == ["archived_vibration_revision_mismatch"]
+    request["parameters"]["expected_sha256"] = hashlib.sha256(archive.read_bytes()).hexdigest()
+    assert call(**request)["blockers"] == ["archived_vibration_analysis_identity_mismatch"]
+    assert not (root / "bad-ir.xlsx").exists() and not (root / "bad-ir.plot.json").exists()
+
+
+@pytest.mark.parametrize("detail", ["full", "compact"])
+def test_vibration_archive_orca_raman_rebuilds_without_reindexing(analysis, detail):
+    from packages.chem_compute_ops.tests.test_molecular_reactions import batch
+
+    root, call = analysis
+    folder = root / ("raman-travel-" + detail)
+    folder.mkdir()
+    batch(folder, "orca")
+    path = folder / "reactant.out"
+    lines = "RAMAN SPECTRUM\nMode freq (cm**-1) Activity Depolarization\n"
+    lines += "5: 100.00 3.0 0.5\n6: 200.00 2.0 0.5\n8: 400.00 1.0 0.5\n"
+    path.write_text(path.read_text().replace("NORMAL MODES\n", "NORMAL MODES\n" + lines + "\n"))
+    options = dict(
+        temperature_k=300,
+        laser_wavelength_nm=532,
+        activity_convention="static",
+        samples=101,
+        scale_factor=0.95,
+    )
+    source = dict(
+        engine="orca",
+        method="HF",
+        basis="def2-SVP",
+        path=path.relative_to(root).as_posix(),
+        kind="raman",
+        fwhm=15,
+        options=options,
+    )
+    name = folder.name
+    saved = call(
+        operation="spectra_batch",
+        parameters=dict(sources=[source], detail=detail),
+        output_path=name + ".json",
+        plot_path=name + ".plot.json",
+    )
+    path.unlink()
+    loaded = call(operation="load", path=saved["path"])
+    request = loaded["vibration_export_template"]
+    assert request["parameters"]["plot_series"] == "sources"
+    result = call(**request, output_path=name + ".xlsx", plot_path=name + ".copy.plot.json")
+    assert result["plot"]["status"] == "saved", result
+    tool = "visualization_scientific_plot"
+    old, new = [
+        call(tool=tool, operation="load", path=r["plot"]["path"])["document"]["datasets"][0]
+        for r in (saved, result)
+    ]
+    assert new["points"] == old["points"] and new["source"]["data_status"] == "partial"
+    sticks = new["source"]["spectrum_parameters"]["raw_sticks"]
+    assert [line["mode_index"] for line in sticks] == [5, 6, 8]
+    assert [line["activity_angstrom4_dalton"] for line in sticks] == [3, 2, 1]

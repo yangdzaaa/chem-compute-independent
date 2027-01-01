@@ -586,3 +586,5 @@ Multiwfn `crosscheck` 的来源项可给 `geometry={"path":"xtbopt.xyz","sha256"
 重开后用 `uv_template` 取选定构型；保留 `experimental_trace:{"from_archive":true}` 可复用已保存读数，无需重传 CSV。若要换样，再显式给新路径与标签。XLSX 的 Experimental source 和 Absorbance 页列出原单位、读数、图示量及来源，计算跃迁仍在 Sticks。
 
 **IR 与实测吸光度。** 使用同样的 `experimental_trace`，CSV 首行为 `wavenumber_cm1,absorbance`，不要直接传透射率或 Raman 数据。单构型用 `options.normalize:true`。构象布居加权时，所有成员保留未归一化的原强度，在 `experimental_trace` 内显式加 `normalize_after_weighting:true`，先按布居混合，再仅为展示除各混合谱自身的最大值。Weighted curves 表同时保留物理强度、单位、归一化除数和显示值。
+
+**迁移后的 IR / Raman 图表。** 在新项目内对改名后的 `spectra_batch` 归档执行 `load`，取 `vibration_export_template`，补不同的新 `output_path`（XLSX）和 `plot_path`（图稿 JSON），保留路径和摘要。适用于可用且同类的源谱；`plot_series` 为 `sources` 或已保存的 `weighted`。若已按布居加权后归一化叠加吸光度，只能用 weighted 重现该对照。full 直接用原点，compact 只按原参数、有效峰和活性补采样，完整分析标识不一致就停。Archive 页记录新归档；原日志、热表和 CSV 的路径与摘要是历史出处，不会读取同名替代文件。未报告的峰仍缺失。重新解析、核查位移、改变热力学来源时仍须提供所用原件。

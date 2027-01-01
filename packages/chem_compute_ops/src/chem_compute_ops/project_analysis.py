@@ -634,11 +634,14 @@ class ProjectAnalysisService:
                     loaded["ensemble_actions"] = actions
             if (isinstance(document, dict) and document.get("schema_version") == "molecular.spectra.v1"
                     and isinstance(document.get("rows"), list)):
-                if document["rows"] and all(isinstance(row, dict) and row.get("kind") == "nmr"
-                                            and row.get("status") == "available" for row in document["rows"]):
+                from chem_compute_core.molecular_spectra import vibrational_archive
+
+                vibrations = vibrational_archive(document)
+                if vibrations or (document["rows"] and all(isinstance(row, dict) and row.get("kind") == "nmr"
+                                            and row.get("status") == "available" for row in document["rows"])):
                     groups = document.get("weighted")
                     use_groups = groups and all(isinstance(g, dict) and g.get("status") == "available" for g in groups)
-                    loaded["nmr_export_template"] = {
+                    loaded["vibration_export_template" if vibrations else "nmr_export_template"] = {
                         "operation": "export_data", "format": "xlsx", "path": request["path"],
                         "parameters": {"expected_sha256": digest, "plot_series": "weighted" if use_groups else "sources"},
                     }
@@ -769,31 +772,43 @@ class ProjectAnalysisService:
         paired_plot: ScientificPlot | None = None
         if operation == "export_data" and {"plot_series", "plot_ensemble"}.intersection(request.get("parameters") or {}):
             from chem_compute_core.molecular_cycles import archived_populations
-            from chem_compute_core.molecular_spectra import archived_nmr
+            from chem_compute_core.molecular_spectra import (
+                archived_nmr,
+                archived_vibrations,
+                vibrational_archive,
+            )
 
             from chem_compute_ops.molecular_plots import batch_plot, ensemble_plot
 
             options = request["parameters"]
-            nmr = "plot_series" in options
-            key = "plot_series" if nmr else "plot_ensemble"
-            kind = "nmr" if nmr else "ensemble"
+            spectral = "plot_series" in options
+            key = "plot_series" if spectral else "plot_ensemble"
+            kind = "nmr" if spectral else "ensemble"
             if ("document" in request or not request.get("path") or request.get("format") != "xlsx"
                     or not request.get("plot_path") or not request.get("output_path")
                     or set(options) != {key, "expected_sha256"}
                     or len({Path(request[k]) for k in ("path", "output_path", "plot_path")}) != 3):
                 raise ValueError(f"pinned_{kind}_report_and_distinct_xlsx_plot_paths_required")
             raw, digest = self._source(request["path"])
+            original = json.loads(raw)
+            if spectral and vibrational_archive(original):
+                kind = "vibration"
             if digest != options["expected_sha256"]:
                 raise ValueError(f"archived_{kind}_revision_mismatch")
             selection = options[key]
-            document = archived_nmr(json.loads(raw)) if nmr else archived_populations(json.loads(raw), selection)
+            if spectral:
+                document = archived_vibrations(original) if kind == "vibration" else archived_nmr(original)
+            else:
+                document = archived_populations(original, selection)
             archive = {"path": request["path"], "sha256": digest, "analysis_id": document["analysis_id"],
-                       "scope": "saved_nmr_only_not_reparsed" if nmr else "saved_comparison_only_not_reparsed",
+                       "scope": f"saved_{kind}_only_not_reparsed" if spectral else "saved_comparison_only_not_reparsed",
                        "selection": selection}
             document["archive_source"] = archive
-            paired_plot = batch_plot(document, selection) if nmr else ensemble_plot(document, selection)
+            if kind == "vibration" and document.get("experimental_trace"):
+                document["experimental_trace"].update(reading_origin="archived_readings", archive_source=archive)
+            paired_plot = batch_plot(document, selection) if spectral else ensemble_plot(document, selection)
             for series in paired_plot.datasets:
-                if nmr:
+                if spectral:
                     series.source.spectrum_parameters["archive_source"] = archive
                 else:
                     series.source.field_parameters["archive_source"] = archive

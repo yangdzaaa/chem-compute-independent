@@ -498,7 +498,9 @@ def molecular_sheets(book, document):
         return
     if document.get("schema_version") == "molecular.spectra.v1":
         rows = document["rows"]
-        if document.get("archive_source", {}).get("scope") == "saved_nmr_only_not_reparsed":
+        if document.get("archive_source", {}).get("scope") in (
+            "saved_nmr_only_not_reparsed", "saved_vibration_only_not_reparsed",
+        ):
             table("Archive", ["path", "sha256", "analysis_id", "scope", "selection"], [document["archive_source"]])
             rows = [{**row, "archive_source": document["archive_source"]} for row in rows]
         table(
