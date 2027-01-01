@@ -408,7 +408,8 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                         "在 geometry_template 补齐核实的 smiles、charge、multiplicity、rmsd_angstrom 和必要的 atom_maps。"
                         "读取 single_point_review 的匹配候选;不按文件名或先后认领。核实来源、电子模型及实际 exit_code 后"
                         "才用 review_template 替换 single_point_review 并复读。未匹配不代表没运行。"
-                        + ("两种介质都按同一 selection 的第二项减第一项,检查 gas_comparison。" if compare_media else "")
+                        + ("两种介质都按同一 selection 的第二项减第一项,检查 gas_comparison。"
+                           "不能直接从单点能差或叠加气相热修正推水中构象比例。先查已有水中优化与频率,只补确认缺项。" if compare_media else "")
                         + guidance
                     ),
                 }

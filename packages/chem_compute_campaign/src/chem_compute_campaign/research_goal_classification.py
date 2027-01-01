@@ -531,9 +531,10 @@ def _classify_goal(user_goal_text: str) -> _GoalClassification:
         and re.search(r"复用|沿用|缺少?|还差|只差|\b(?:reuse|missing|remaining)\b", goal)
         and not _new_quantum_run_requested(goal)
     )
-    if water_sp_reuse:
+    water_order = _water_order_review(goal)
+    if water_sp_reuse or water_order:
         matches = [item for item in matches if item[0] != "single_point_energy"]
-    if water_sp_reuse or _water_order_review(goal) or (
+    if water_sp_reuse or water_order or (
         re.search(r"构象|\bconformers?\b", goal)
         and re.search(r"气相|\bgas[- ]phase\b", goal)
         and re.search(r"水溶液|水相|水中|\b(?:water|aqueous)\b", goal)
@@ -664,12 +665,17 @@ def _classify_goal(user_goal_text: str) -> _GoalClassification:
 
 
 def _water_order_review(goal: str) -> bool:
+    # Gas thermal data plus aqueous single points warrant an inventory, not populations.
+    population_check = (
+        re.search(r"单点|\bsingle[- ]points?\b", goal)
+        and re.search(r"构象(?:的)?(?:比例|占比|丰度|布居)|\bconformer populations?\b", goal)
+    )
     return bool(
         re.search(r"构象|\bconformers?\b", goal)
         and re.search(r"水溶液|水相|水中|水里|\b(?:water|aqueous)\b", goal)
         and (re.search(r"稳定(?:性)?(?:顺序|次序|排序)|\bstability (?:order|ranking)\b", goal)
              or (re.search(r"气相|\bgas[- ]phase\b", goal)
-                 and re.search(r"更稳定|最稳定|稳定性|\b(?:more stable|stability)\b", goal)))
+                 and (population_check or re.search(r"更稳定|最稳定|稳定性|\b(?:more stable|stability)\b", goal))))
         and not _new_quantum_run_requested(goal)
     )
 

@@ -10622,9 +10622,13 @@ def test_research_formic_gas_and_ddcosmo_gaps_share_frames_and_sign(analysis):
                 if " AA " in line and " Bohr " in line:
                     print(*line.split()[2:6], file=stream)
     logs = dict(a="cis-ddcosmo.log", b="trans.log", c="cis.log", d="trans-ddcosmo.log")
-    plan = call(tool="chem_compute_research_orchestrate", research_question="气相还是水里哪个构象更稳定?",
-                available_resources=dict(source_path=xyz.name, local_outputs=logs), execute=True)
-    assert not plan["side_effects_executed"] and not plan["plan"]["steps"]
+    for question in ("气相还是水里哪个构象更稳定?", "气相频率和水中单点能能否用于构象布居?",
+                     "只有气相优化和频率,水相有几个单点,能不能直接算水中构象比例?"):
+        plan = call(tool="chem_compute_research_orchestrate", research_question=question,
+                    available_resources=dict(source_path=xyz.name, local_outputs=logs), execute=True)
+        assert not plan["side_effects_executed"] and not plan["plan"]["steps"]
+        assert plan["plan"]["research_task_kinds"] == ["conformer_reuse"]
+        assert "不能直接从单点能差" in plan["analysis_handoff"]["next_action"]
     args = plan["analysis_handoff"]["geometry_template"]
     args["parameters"].update(smiles="C(O)=O", charge=0, multiplicity=1, rmsd_angstrom=.1, symmetry_aware=True)
     proposed = call(**args)["single_point_review"]
