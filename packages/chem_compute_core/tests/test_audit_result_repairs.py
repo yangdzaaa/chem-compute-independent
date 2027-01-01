@@ -160,3 +160,17 @@ def test_vasprun_stream_counts_all_calculations_and_rejects_incomplete_xml(tmp_p
     assert parsed["xml_well_formed"] and not parsed["truncated"]
     path.write_text(text)
     assert stream_vasprun_summary(path, 128)["status"] == "BLOCK"
+
+
+def test_spectroscopy_preview_never_pairs_across_gaussian_jobs():
+    with start_mcp_server("spectroscopy") as proc:
+        initialize_mcp(proc)
+        text = (" Frequencies -- 1122\n Normal termination of Gaussian 16\n --Link1--\n"
+                " IR Inten -- 99\n Frequencies -- 3456\n IR Inten -- 7\n")
+        result = call_mcp_tool(proc, "spectroscopy_parse_gaussian_freq", {"text": text}, 3)
+        assert result["segment_count"] == 2 and result["segment_index"] == 1
+        assert result["warnings"] and result["peaks"] == [{"frequency": 3456, "intensity": 7}]
+        pending = call_mcp_tool(proc, "spectroscopy_parse_gaussian_freq", {
+            "text": text + " Normal termination of Gaussian 16\n # HF/STO-3G Opt\n",
+        }, 4)
+        assert pending["segment_index"] == 2 and pending["peaks"] == []

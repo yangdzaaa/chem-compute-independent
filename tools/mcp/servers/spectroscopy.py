@@ -18,7 +18,9 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             "spectroscopy_parse_gaussian_freq",
-            "Parse Gaussian frequency lines and optional IR intensities.",
+            "Preview frequencies and optional IR intensities in the last Gaussian segment only. "
+            "For Opt/Freq attribution use visualization_molecular_analysis import then ir; "
+            "inspect source.optimization_link before assigning peaks to a parent geometry.",
             io_schema(),
             spectroscopy_parse_gaussian_freq,
         ),
@@ -99,9 +101,17 @@ def spectroscopy_parse_gaussian_freq(arguments: JsonDict) -> JsonDict:
     if arguments.get("path"):
         path = Path(str(arguments["path"])).resolve()
         text = path.read_text(encoding="utf-8", errors="replace")
+    from chem_compute_gaussian.log_segments import GaussianLogBoundary
+
+    scope = GaussianLogBoundary()
     peaks = []
     current = []
     for line in text.splitlines():
+        if scope.consume_line(line):
+            peaks, current = [], []
+        if scope.terminated:
+            current = []
+            continue
         if match := re.match(r"\s*Frequencies\s+-{2,}\s+(.*)", line):
             values = match.group(1).split()
             current = [{"frequency": _number(item), "intensity": None} for item in values]
@@ -112,7 +122,10 @@ def spectroscopy_parse_gaussian_freq(arguments: JsonDict) -> JsonDict:
                 peak["intensity"] = _number(intensity)
             current = []
     return boundary(
-        {"peaks": peaks, "peak_count": len(peaks)}, status="ok", side_effect_level="P0_readonly"
+        {"peaks": peaks, "peak_count": len(peaks),
+         "segment_index": scope.segment_count - 1, "segment_count": scope.segment_count,
+         "warnings": ["last_segment_only_no_optimization_assignment"] if scope.segment_count > 1 else []},
+        status="ok", side_effect_level="P0_readonly",
     )
 
 
