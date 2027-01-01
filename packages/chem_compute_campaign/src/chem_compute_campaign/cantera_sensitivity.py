@@ -6,6 +6,7 @@ from typing import Any, Literal
 
 from pydantic import Field
 
+from .cantera_archive import ArchiveReference, bind_prediction
 from .cantera_project import ProjectMechanism, checked_yaml
 from .cantera_rate_plot import checked_history
 from .kinetic_handoff import Input, Name
@@ -13,7 +14,10 @@ from .kinetics_inference_forward import digest
 
 
 class SavedRun(Input):
-    prediction: dict[str, Any] = Field(description="Full cantera_surface required_followups[0] including history.")
+    prediction: dict[str, Any] | ArchiveReference = Field(
+        description='Full cantera_surface required_followups[0] with history or {"archive":{"path":"run.json"}}. '
+        'Pin each run with its own sources entry prediction_archive. YAML authorization remains separate.'
+    )
     project_mechanism: ProjectMechanism = Field(description="Explicit project YAML path and SHA256 used for this run.")
 
 
@@ -29,7 +33,9 @@ class RateSensitivity(Input):
 
 
 def _sample(run, request, read_mechanism):
-    raw, project = run.prediction, run.project_mechanism
+    source = run.prediction.model_dump() if isinstance(run.prediction, ArchiveReference) else run.prediction
+    options, binding = bind_prediction({"prediction": source}, read_mechanism)
+    raw, project = options["prediction"], run.project_mechanism
     record, times = checked_history(raw)
     if (record.mechanism != project.path or record.provenance.mechanism_file_sha256 != {project.path: project.sha256}
             or raw["provenance"].get("configuration_policy") != "sha256_bound_self_contained_project_yaml"):
@@ -49,7 +55,7 @@ def _sample(run, request, read_mechanism):
                    cantera_version=record.cantera_version, initial_coverages=record.initial_coverages,
                    standard_state=state.model_dump(), reaction_equations=raw["reaction_equations"])
     evidence = dict(project_mechanism=project.model_dump(), prediction_sha256=digest(raw),
-                    raw_rate=signed, target_rate=value, resolution=floor)
+                    raw_rate=signed, target_rate=value, resolution=floor, **binding)
     return context, json.loads(model), evidence
 
 

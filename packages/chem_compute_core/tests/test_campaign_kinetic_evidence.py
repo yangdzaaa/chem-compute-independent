@@ -1125,6 +1125,24 @@ def test_saved_cantera_prefactor_sensitivity(run):
     assert run(dict(cantera_rate_sensitivity=dict(q, target="net_production")))["sensitivity"] is None
     run(dict(cantera_rate_sensitivity=dict(q, plus=saved("other", 2e6, 100))), "prefactor_only")
     run(dict(cantera_rate_sensitivity=dict(q, plus=q["minus"])), "symmetric")
+
+    # Use project archives instead of copying the three predictions into every review.
+    archived = deepcopy(q)
+    for key in ("baseline", "minus", "plus"):
+        path = run.project_root / f"{key}.json"
+        path.write_text(json.dumps(q[key]["prediction"]))
+        archived[key]["prediction"] = dict(archive=dict(path=path.name))
+    review = run(dict(cantera_rate_sensitivity=archived))
+    assert review["sensitivity"] == result["sensitivity"]
+    for key, evidence in review["sources"].items():
+        assert evidence["prediction_sha256"] == result["sources"][key]["prediction_sha256"]
+        archived[key]["prediction"]["archive"] = evidence["prediction_archive"]
+    run(dict(cantera_rate_sensitivity=dict(archived, time_s=1e-5)), "recorded_time")
+    changed = dict(q["minus"]["prediction"], initial_coverages={"X": .9})
+    (run.project_root / "minus.json").write_text(json.dumps(changed))
+    run(dict(cantera_rate_sensitivity=archived), "archive_sha256_mismatch")
+    archived["minus"]["prediction"] = dict(archive=dict(path="minus.json"))
+    run(dict(cantera_rate_sensitivity=archived), "condition_mismatch")
     q["plus"]["prediction"]["temperature_k"] += 1
     run(dict(cantera_rate_sensitivity=q), "condition_mismatch")
 

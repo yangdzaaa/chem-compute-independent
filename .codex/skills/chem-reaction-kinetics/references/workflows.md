@@ -2555,6 +2555,10 @@ Keep the parent prediction when handing off `temperature_comparison`: its `prove
 
 用同一入口的 `handoff={"cantera_schema":"rate_sensitivity"}` 查格式。把 `cantera_surface` 三次运行的 `required_followups[0]` 分别放入 `handoff.cantera_rate_sensitivity` 的 `baseline.prediction`、`minus.prediction`、`plus.prediction`。每份并列附原 `project_mechanism: {path, sha256}`，明确授权核对项目 YAML；不按文件名猜测扰动。另给 `species`、三份历史都有的 `time_s` 和 `target`（`net_consumption` 取净速率相反数，`net_production` 取净速率）。
 
+已有项目归档时，三处 `prediction` 可各填 `{"archive":{"path":"results/base-900.json"}}` 一类的独立引用；仍须逐份显式提供 `project_mechanism`。下一次用 `sources.baseline.prediction_archive` 等各自固定文件和项目，不要把基线摘要套在其他组上。
+
+不同温度逐组三份核对。用各组实际 `condition.temperature_k` 而非文件名标温度；只有三份历史都记录了目标时刻才可用，温扫中只有净速率的其他温度不能替代。跨温度比较前确认除温度外 `condition` 一致，核对 `changes`、各自的机理摘要、物种、目标方向、时刻及步长。某温度缺基线或任一侧对照，就标明缺项；不移用邻温响应。
+
 只比较同温压、进料、初始覆盖度的记录。只允许一组正数 A 同步乘 exp(±h)，从文件推断 `changes` 和 `log_step`。三个目标均为可分辨正值时，`sensitivity` 为 (ln r₊ − ln r₋)/(2h)，不重新求解。对照另一组更小步长核查差分稳定性。正反两个单向反应一起改和只改单向不是同一问题；结果仅代表所选参数组对该时刻目标的响应，不自动判稳态控速步。
 
 ### Cantera 瞬态时间窗 · 两产物累计净生成量与进料净消耗
