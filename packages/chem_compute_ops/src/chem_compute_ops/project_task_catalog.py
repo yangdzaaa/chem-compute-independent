@@ -59,7 +59,7 @@ def project_task_tools(executor: Any, *, facade: Any=None) -> Any:
             "计算中断后补哪些文件用 vasp_evidence 分查结构、力、能量和电子检查点。昨天收回的结果查 result_window。"
             "按日期核对项目记录中导入的本地 VASP 目录: 用 vasp_adsorption_run 查缺件和吸附能对照参数。"
             "项目计算进度与待处理任务: 只读翻完各页, 区分补收、诊断和待核结果。"
-            "排队是否重复提交: 按 target 分站核对作业号、目录和重排记录; 先查状态和等待原因, 不自动撤单或重投。"
+            "排队是否重复提交: 按 target 分站核对作业号、目录和重排记录; 只读核对状态和等待原因, 不更改队列。"
             "恢复中断作业、接着做上次的批次时先核对已有结果。"
             "区分新增结果与上次已查看的输出: seen_result_refs 对照结果内容, 缺文件看 review.collection。"
             "按提交或入队时间查 review_filter.submission_window, 同批用已绑定 labels。result_window 只查回收和分析事件。"
