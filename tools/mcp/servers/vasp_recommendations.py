@@ -567,6 +567,32 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
             )
         except ValueError as exc:
             blockers.append(str(exc))
+    band_content = None
+    if "line_path" in arguments or "points_per_segment" in arguments:
+        if intent != "band" or "line_path" not in arguments:
+            blockers.append("line_sampling_requires_band_task_and_explicit_path")
+        else:
+            from servers.vasp_input_checks import vasp_kpoints_plan
+
+            line: JsonDict = {
+                "strategy": "line", "line_path": arguments["line_path"],
+                "points_per_segment": arguments.get("points_per_segment", 20),
+                "periodic_boundary_flags": arguments.get("periodic_boundary_flags"),
+            }
+            line_plan = vasp_kpoints_plan(line)
+            if line_plan["status"] != "ok":
+                blockers.extend(line_plan["problems"])
+            elif line["periodic_boundary_flags"] is not None:
+                band_content = line_plan["content"]
+                recommendation["kpoints"].update(
+                    mesh=None, plan_arguments=line,
+                    reason="User-supplied reciprocal pairs. Review labels and symmetry for this cell.",
+                )
+                warnings.append("fixed_density_band_requires_matching_static_scf_chgcar")
+                if "maximum_reciprocal_spacing_inv_angstrom" in arguments:
+                    warnings.append("mesh_spacing_not_applied_to_line_path")
+            else:
+                warnings.append("confirm_periodic_boundary_flags_for_band_preview")
     if arguments.get("include_element_magmom") is True and poscar.get("parseable"):
         seed = element_table_magmom(structure_summary["symbols"], structure_summary["counts"])
         if seed["status"] == "candidate" and family != "soc_magnetism":
@@ -632,7 +658,7 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
             **preview, "selective_dynamics_policy": local_modes["selective_dynamics_policy"],
         }
     electronic_next = None
-    if (preview and candidate_content is None and intent in {"static", "dos"}
+    if (preview and candidate_content is None and (intent in {"static", "dos"} or band_content)
             and arguments.get("periodic_boundary_flags") is not None
             and not preview.get("incar_overrides") and not preview.get("selective_dynamics_policy")
             and "magnetic_order" not in recommendation and "MAGMOM" not in recommendation["incar"]
@@ -640,8 +666,10 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
             and selected in {"POSCAR", "CONTCAR"} and not (workdir / selected).is_symlink()
             and content is not None and len(content) <= 8_000_000):
         electronic_next = {
-            "target": "scf" if intent == "static" else "dos",
-            "mesh": preview["kpoints"], "periodic_boundary_flags": preview["periodic_boundary_flags"],
+            **({"target": "bands", "kpath": band_content} if band_content else {
+                "target": "scf" if intent == "static" else "dos", "mesh": preview["kpoints"],
+            }),
+            "periodic_boundary_flags": preview["periodic_boundary_flags"],
             "structure": {"id": selected, "path": str(structure_path), "source_sha256": digest},
         }
         if intent == "dos":
@@ -917,15 +945,21 @@ def _sampling_preview(recommendation: JsonDict, family: str, digest: str | None)
         return None
     preview: JsonDict = {
         "task_family": family, "expected_structure_sha256": digest,
-        "kpoints_strategy": plan["strategy"], "kpoints": plan["mesh"], "shift": plan["shift"],
+        "kpoints_strategy": plan["strategy"],
         "periodic_boundary_flags": plan["periodic_boundary_flags"],
-        "expected_kpoints": {"mesh": plan["mesh"], "shift": plan["shift"], "centering": "Gamma"},
         "prefer_vaspkit": False, "defer_potcar": True, "write": False,
         "incar_overrides": {
             key: entry["recommended"] for key, entry in recommendation["incar"].items()
             if key in {"LDIPOL", "IDIPOL"}
         },
     }
+    if plan["strategy"] == "line":
+        preview.update(line_path=plan["line_path"], points_per_segment=plan["points_per_segment"])
+    else:
+        preview.update(
+            kpoints=plan["mesh"], shift=plan["shift"],
+            expected_kpoints={"mesh": plan["mesh"], "shift": plan["shift"], "centering": "Gamma"},
+        )
     # The compiler starts from task_family, not the reviewed method profile.
     # Carry only a different ionic limit; a later explicit override still wins.
     if family in {"slab", "adsorption"}:

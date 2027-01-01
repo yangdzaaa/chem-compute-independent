@@ -340,6 +340,16 @@ def test_band_path_is_never_silently_replaced_by_slab_dos_mesh(tmp_path):
     assert bands["recommendation"]["kpoints"]["strategy"] == "line"
     assert bands["recommendation"]["kpoints"]["mesh"] is None
     assert bands["application_plan"]["preview_parameters"] is None
+    path = ["G 0 0 0", "Y 0 .5 0"]
+    unconfirmed = vasp.vasp_recommend_task_settings(dict(
+        workdir=str(tmp_path), task_family="band", line_path=path,
+    ))
+    assert "confirm_periodic_boundary_flags_for_band_preview" in unconfirmed["warnings"]
+    assert unconfirmed["application_plan"]["preview_parameters"] is None
+    for options in (dict(task_family="band", points_per_segment=12), dict(task_family="dos", line_path=path)):
+        invalid = vasp.vasp_recommend_task_settings(args | options)
+        assert "line_sampling_requires_band_task_and_explicit_path" in invalid["blockers"]
+        assert "electronic_next" not in invalid["application_plan"]
     dos = vasp.vasp_recommend_task_settings(dict(args, task_family="dos"))
     plan = dos["recommendation"]["kpoints"]["plan_arguments"]
     assert plan["strategy"] == "slab-2d" and plan["mesh"] == [1, 6, 6]

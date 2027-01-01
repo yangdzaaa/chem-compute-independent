@@ -195,6 +195,44 @@ def test_reuse_relaxation_static_and_postprocessing_through_compute(tmp_path):
         assert not dos["blockers"] and dos["project_prepare"]["task_family"] == "dos"
         assert not (root / "03_计算/dos").exists()
 
+        # Use the same collected static artifacts for a separate line-mode band calculation.
+        band = skill_example(skill, "vasp_recommend_task_settings", case="scf_to_bands")
+        band["arguments"].update(workdir=str(static), points_per_segment=24)
+        recommendation = call(band)
+        path_plan = recommendation["application_plan"]
+        source = path_plan["electronic_next"]
+        assert source["target"] == "bands" and "mesh" not in source and "charge" not in source
+        assert source["structure"]["source_sha256"] == hashlib.sha256(selected).hexdigest()
+        preview_args = path_plan["preview_parameters"]
+        assert not {"kpoints", "shift", "expected_kpoints"} & preview_args.keys()
+        band_preview = call(dict(server="vasp", tool=path_plan["preview_tool"],
+                                 arguments=dict(preview_args, workdir=str(root / "preview"))))
+        assert band_preview["files"]["KPOINTS"]["content"] == source["kpath"]
+        bands = "03_计算/bands"
+        assert "matching_chgcar_missing" in prepare(result, source, bands)["blockers"]
+        bound = dict(source, charge=result["charge_candidate"])
+        ready = prepare(result, bound, bands)
+        assert ready["kpoints_verified"] and not ready["blockers"] and not (root / bands).exists()
+        prepared = prepare(result, bound, bands, write=True)
+        assert prepared["written"] and prepared["input_sha256"] == ready["input_sha256"]
+        for name in ("POSCAR", "CHGCAR"):
+            assert (root / bands / name).read_bytes() == (static / name).read_bytes()
+        from pymatgen.io.vasp.inputs import Incar, Kpoints
+
+        kp = Kpoints.from_file(root / bands / "KPOINTS")
+        assert kp.num_kpts == 24 and kp.labels == ["G", "Y", "Y", "M"]
+        assert kp.kpts == [(0, 0, 0), (0, .5, 0), (0, .5, 0), (0, .5, .5)]
+        band_settings = Incar.from_file(root / bands / "INCAR")
+        assert band_settings["ENCUT"] == 450 and band_settings["ICHARG"] == 11
+        assert prepared["project_prepare"]["task_family"] == "band"
+        job = dict(prepared["project_prepare"], project_root=str(root), task_id="band-path")
+        task = call_mcp_tool(server, "chem_compute_project_prepare", job, next(ids))
+        assert task["status"] == "planned" and not task["execute_requested"], task.get("blockers")
+        band["arguments"]["periodic_boundary_flags"] = [True, False, True]
+        wrong = call(band)
+        assert "low_dimensional_line_path_requires_periodic_axis_review" in wrong["blockers"]
+        assert wrong["application_plan"]["preview_parameters"] is None
+
         # This separate route deliberately chooses ICHARG=11, not a new SCF DOS.
         fixed = result["fixed_density_dos_after_review"]
         assert fixed["requires_same_run_and_method_review"] and not result["same_run_verified"]
@@ -233,7 +271,6 @@ def test_reuse_relaxation_static_and_postprocessing_through_compute(tmp_path):
         built = call(build)
         assert built["status"] == "compiled", built.get("blockers")
         from chem_compute_vasp.calculation_analysis import incar_values
-        from pymatgen.io.vasp.inputs import Kpoints
 
         active = incar_values((inputs / "INCAR").read_text())
         assert active["ICHARG"] == "11" and float(active["ENCUT"]) == 450 and int(active["IVDW"]) == 11

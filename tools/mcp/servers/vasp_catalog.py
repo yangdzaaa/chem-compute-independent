@@ -156,6 +156,17 @@ def _adsorption_batch_schema() -> JsonDict:
     }
 
 
+def _line_sampling_properties() -> JsonDict:
+    return {
+        "line_path": {
+            "type": "array", "items": {"type": "string"},
+            "description": "能带路径。Reviewed reciprocal endpoint pairs: label then three coordinates per row. "
+            "Supply periodic_boundary_flags for a band recommendation preview.",
+        },
+        "points_per_segment": {"type": "integer"},
+    }
+
+
 def periodic_sampling_properties() -> JsonDict:
     return {
         "periodic_boundary_flags": _periodic_boundary_schema(),
@@ -2126,6 +2137,7 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
                         "type": "string",
                         "description": "For a supported model specify slab or slab_adsorbate. Two periodic axes alone do not establish a support or a dipole correction.",
                     },
+                    **_line_sampling_properties(),
                     **periodic_sampling_properties(),
                     **vasp_structure_selection_properties(),
                     "poscar_content": {
@@ -2364,8 +2376,7 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
                         "pattern": "^[A-Z]{2,24}$",
                         "description": "Use the named local VASPKIT task 101 template, for example ST. Omit incar_overrides to use the native template as written.",
                     },
-                    "line_path": {"type": "array", "items": {"type": "string"}},
-                    "points_per_segment": {"type": "integer"},
+                    **_line_sampling_properties(),
                     "potential_family": {"type": "string"},
                     "potential_mapping": {
                         "type": "object",
@@ -2448,8 +2459,7 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
                     "strategy": {"type": "string"},
                     "mesh": {"type": "array", "items": {"type": "integer"}},
                     "shift": {"type": "array", "items": {"type": "number"}},
-                    "line_path": {"type": "array", "items": {"type": "string"}},
-                    "points_per_segment": {"type": "integer"},
+                    **_line_sampling_properties(),
                 },
                 required=["strategy"],
             ),

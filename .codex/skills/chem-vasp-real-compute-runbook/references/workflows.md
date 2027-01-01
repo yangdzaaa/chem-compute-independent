@@ -540,6 +540,12 @@ Inspect current schemas for operation-specific resource and write limits.
 3. `next.structure` 绑定选择的结构及摘要。检查它和 XML 求值帧的晶胞、元素顺序、坐标及已声明的冻结约束。摘要变更或几何不符时先核对来源。仅逐字节继承的 CONTCAR 会写入 `scientific_spec.vasp_parent_geometry`。去除速度块后请比较 `structure_identity` 的源和计划摘要，不可声称两份文件相同。
 4. 静态回收后以 `task_family=static` 再做目录检查。可以直接把 `electronic_handoff.xml_readback` 交给 `chem_compute_call_tool` 做单文件只读解析。核对同源后，`native_pair_arguments_after_review` 可作 `vasp_parse_dos_band` 参数；`charge_candidate` 可作为固定密度能带的 `next.charge` 候选。`electronic_prepare_followup` 的 `next.target=dos` 是自洽 DOS，不能靠附带 CHGCAR 把它改为固定密度。
 
+**接续普通固定密度能带**：已核准的路径只需提供一次。将下例的周期方向和倒格矢端点换成实际值。用返回的 `application_plan.electronic_next` 作 `sample.next`，其中已有选定的结构摘要与原生 `kpath`。核实静态母任务后补上 `next.charge`、`next.potcar` 和 `next.directory`，按下文预览。路径通过坐标检查不代表高对称标签正确或采样已收敛；不提供路径时不猜。若只要编译模板，给 `preview_parameters` 指定新目录即可，模板不代表已沿用母计算的电子设置。
+
+```json mcp=vasp_recommend_task_settings case=scf_to_bands
+{"server":"vasp","tool":"vasp_recommend_task_settings","arguments":{"backend":"local","workdir":"/path/to/project/03_计算/scf","task_family":"band","structure_path":"POSCAR","periodic_boundary_flags":[false,true,true],"line_path":["G 0 0 0","Y 0 0.5 0","Y 0 0.5 0","M 0 0.5 0.5"],"points_per_segment":20}}
+```
+
 **接续固定密度 DOS**：同一个本地静态目录以 `task_family=static` 做上述检查。只有静态自洽输入记录、XML、非空母电荷、结构及势文件引用齐备且 `charge_geometry.status=matched` 时，才会给出 `electronic_handoff.fixed_density_dos_after_review`。通用静态模板若未显式写 ICHARG，检查 `charge_execution`：只用同目录 XML 头部明确给出的 `parameters.NSW=0` 和自洽 ICHARG（0、1、2）补证，不推定默认值。参数段在前 2 MB 内不可核实则为 `unverified`；发现 INCAR 或 XML 中明确冲突则为 `conflict`，不提供该交接。它不证明这些文件同源或收敛。核对原始回执、收敛、电子设置、势文件和许可后，才使用以下三个片段：
 
 1. 给 `recommendation_request.arguments` 补上真实 `periodic_boundary_flags` 和拟用的倒空间精度，通过 `chem_compute_call_tool` 取 `application_plan.preview_parameters`。
