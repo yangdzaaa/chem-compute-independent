@@ -522,6 +522,13 @@ def _classify_goal(user_goal_text: str) -> _GoalClassification:
         for kind, system_class, terms, properties in rules
         if any(_goal_has_term(goal, term) for term in terms)
     ]
+    if (re.search(r"构象|\bconformers?\b", goal)
+            and re.search(r"初筛|力场|\b(?:mmff94|uff|force field)\b", goal)
+            and re.search(r"量化|单点|\b(?:quantum|pyscf|dft|single[- ]point)\b", goal)
+            and re.search(r"排序|顺序|相反|不一致|\b(?:ranking|order|disagree)\b", goal)
+            and not _new_quantum_run_requested(goal)
+            and all(item[0] == "single_point_energy" for item in matches)):
+        matches = [("conformer_order_review", "molecular_system", ("screening_order",))]
     # "Screen conformers" by itself does not request machine learning.
     if (re.search(r"构象|\bconformers?\b", goal)
             and (not matches or ("smiles" in goal and {item[0] for item in matches} == {"ml_screening"}

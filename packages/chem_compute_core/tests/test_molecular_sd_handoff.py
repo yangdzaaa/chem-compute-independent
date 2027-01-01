@@ -1260,3 +1260,27 @@ def test_smiles_question_to_local_screen_and_quantum_fragments(structured_modeli
     for i in indices:
         fragment = checked["candidates"][i]["pyscf_start"]
         assert fragment["charge"] == fragment["spin"] == 0 and len(fragment["atom"]) == 9
+
+    # No quantum logs here: replay only the pinned representatives, not a ranking.
+    scope = dict(engine="pyscf", source_path=result["output_receipt"]["project_relative_path"],
+                 parameters=dict(settings, preview_scene={"coordinate": [0, 1, 2, 8]}))
+    conflict = "同样三个构象,初筛和量化排序相反,我该信哪个,还差什么?"
+    followup = ask(conflict, **scope)
+    assert not followup["plan"]["steps"] and not followup["side_effects_executed"]
+    handoff = followup["analysis_handoff"]
+    assert not handoff["comparison_performed"] and "search_template" not in handoff
+    assert "只有摘要" in handoff["next_action"]
+    replay = handoff["candidate_preview"]
+
+    def recheck():
+        return invoke(replay["server"], replay["tool"], **replay["arguments"], project_root=str(root))
+
+    recovered = recheck()
+    assert recovered["selection"] == checked["selection"]
+    frames = recovered["scene"]["source"]["frame_sources"]
+    assert [r["frame_index"] for r in frames] == indices
+    assert all(r["sd_record"]["declared_rdkit_screening"] and r["coordinate"] is not None for r in frames)
+    replay["arguments"]["parameters"]["expected_sha256"] = "0" * 64
+    assert recheck()["blockers"] == ["candidate_source_revision_mismatch"]
+    scope["parameters"]["review_only"] = False
+    assert "analysis_handoff" not in ask(conflict, **scope)

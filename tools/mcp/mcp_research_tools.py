@@ -211,6 +211,37 @@ def _conformer_search_preview(question: str, scope: JsonDict) -> JsonDict | None
     }
 
 
+def _conformer_order_preview(scope: JsonDict) -> JsonDict | None:
+    """Recover the screened representatives; do not substitute another search or infer quantum results."""
+    path, params = scope.get("source_path"), scope.get("parameters", {})
+    if (scope.keys() - {"project_root", "workspace_root", "backend", "source_path", "parameters", "engine"}
+            or scope.get("backend", "local") != "local" or scope.get("engine") not in (None, "pyscf", "gaussian", "orca")
+            or not isinstance(path, str) or Path(path).suffix.lower() != ".sdf"
+            or Path(path).is_absolute() or ".." in Path(path).parts
+            or not isinstance(params, dict) or params.get("review_only", True) is not True
+            or params.keys() - {"smiles", "charge", "multiplicity", "rmsd_angstrom", "symmetry_aware",
+                                "atom_maps", "expected_sha256", "review_only", "preview_scene"}):
+        return None
+    args = {"operation": "conformer_inputs", "source_path": path,
+            "parameters": {"review_only": True, "preview_scene": {}, **params}}
+    if scope.get("engine"):
+        args["engine"] = scope["engine"]
+    return {
+        "candidate_preview": {"server": "visualization", "tool": "visualization_molecular_analysis",
+                              "arguments": args},
+        "comparison_performed": False,
+        "next_action": (
+            "取原筛选 SDF、candidate_preview_parameters 和原量化引擎,沿用已核实的电荷、多重度、"
+            "rmsd_angstrom 与对称设置,核对 expected_sha256 后只读调用 candidate_preview。"
+            "按 scene.source.frame_sources 的 frame_index、candidate_id、原子映射和几何匹配原输入与输出,"
+            "可用 preview_scene.coordinate 复核二面角。初筛看 sd_record.declared_rdkit_screening,"
+            "量化核实同一电子态、方法、基组、介质、收敛与单位后,两列各自减同一参考帧。"
+            "只有摘要时标为未核实,不凭排序或帧号认领结果。固定几何单点与力场都不能证明极小值或布居。"
+            "预算有限先保留两种排序各自偏好的不同代表,同级优化后去重,对保留结构做频率并统一热化学条件。"
+        ),
+    }
+
+
 def _local_molecular_preview(request: AutonomousResearchRequest, plan: AutonomousResearchPlan) -> JsonDict | None:
     """Resolve existing molecular logs, never an executable project step."""
     from chem_compute_campaign.research_goal_classification import (
@@ -223,9 +254,12 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         _water_order_review,
     )
 
-    if (plan.research_task_kinds == ["conformer_screening"] and not request.steps
+    if (plan.research_task_kinds in (["conformer_screening"], ["conformer_order_review"]) and not request.steps
             and not request.recipe_id and not request.materials and not plan.steps and not plan.blockers
-            and set(plan.needs_information) <= {"materials_or_structure_source", "execution_route_unavailable:conformer_screening"}):
+            and set(plan.needs_information) <= {"materials_or_structure_source",
+                                                f"execution_route_unavailable:{plan.research_task_kinds[0]}"}):
+        if plan.research_task_kinds == ["conformer_order_review"]:
+            return _conformer_order_preview(request.available_resources)
         return _conformer_search_preview(request.research_question, request.available_resources)
     question = request.research_question.casefold()
     imaginary = _imaginary_mode_review(question) and "spectroscopy" in plan.research_task_kinds
@@ -778,7 +812,7 @@ def _orchestrate_captured_research(arguments: JsonDict) -> JsonDict:
 
         # Separate identity from any saved general research plan. This is
         # a handoff to the agent, not authority to dispatch or resume a tool.
-        if "search_template" in analysis_preview:
+        if "candidate_preview" in analysis_preview:
             engine = "structure"
             identity = json.dumps(analysis_preview, sort_keys=True, ensure_ascii=False)
         elif "workload_request" in analysis_preview:
@@ -791,7 +825,7 @@ def _orchestrate_captured_research(arguments: JsonDict) -> JsonDict:
         else:
             engine = analysis_preview["import_request"]["engine"]
             identity = engine
-        review = ("conformer-screening" if "search_template" in analysis_preview else
+        review = ("conformer-screening" if "candidate_preview" in analysis_preview else
                   "conformer-reuse" if "conformer_reuse" in plan.research_task_kinds else
                   "irc-endpoints" if "path_sources" in analysis_preview or "path_request" in analysis_preview else
                   "imaginary-mode" if analysis_preview.get("summary_request", {}).get("parameters", {}).get("imaginary_review") else
