@@ -87,8 +87,22 @@ def collection_selection(record: JsonDict) -> list[str]:
     return list(names) if isinstance(names, list) and all(isinstance(name, str) for name in names) else []
 
 
+def _incomplete_download(receipt: JsonDict, collection: JsonDict) -> bool:
+    """An interrupted read can have a nonzero exit instead of a timeout.
+    Do not retry generic transport, permission or integrity failures.
+    """
+    transfers = collection.get("transfers")
+    return isinstance(transfers, list) and any(
+        isinstance(item, dict) and item.get("name") in collection["expected"]
+        and item.get("status") == "interrupted" and item.get("retryable") is True
+        and item.get("failure_class") == "incomplete_download" and item.get("verified") is False
+        and f"vasp_artifact_transfer_failed:{item['name']}" in (receipt.get("blockers") or [])
+        for item in transfers
+    )
+
+
 def interrupted_vasp_analysis(record: JsonDict) -> JsonDict:
-    """Combined collect/parse timed out before parsing. Never infer output identity."""
+    """Combined collect/parse was interrupted before parsing. Never infer output identity."""
     if record.get("output_identity"):
         return {}
     receipt = (record.get("operation_results") or {}).get("analyze")
@@ -111,8 +125,9 @@ def interrupted_vasp_analysis(record: JsonDict) -> JsonDict:
                         or sorted(names) != record.get("incomplete_collection")):
         return {}
     if (not names or not isinstance(expected, list) or len(names) != len(expected)
-            or not any(f"vasp_artifact_transfer_timeout:{name}" in (receipt.get("blockers") or [])
-                       for name in names)):
+            or not (_incomplete_download(receipt, collection)
+                    or any(f"vasp_artifact_transfer_timeout:{name}" in (receipt.get("blockers") or [])
+                           for name in names))):
         return {}
     return collection
 
@@ -147,10 +162,10 @@ def matching_vasp_collection(record: JsonDict) -> JsonDict:
                 or not all(isinstance(name, str) for name in expected)
                 or not ((record.get("action") == "collect" and record.get("status") == "blocked")
                         or sorted(expected) == record.get("incomplete_collection"))
-                or not any(str(code).partition(":")[0] in {
+                or not (_incomplete_download(receipt, collection) or any(str(code).partition(":")[0] in {
                     "remote_workdir_resolution_failed", "remote_artifact_resolution_timeout",
                     "remote_artifact_missing", "vasp_artifact_transfer_timeout",
-                } for code in receipt.get("blockers") or [])):
+                } for code in receipt.get("blockers") or []))):
             return {}
     return collection
 

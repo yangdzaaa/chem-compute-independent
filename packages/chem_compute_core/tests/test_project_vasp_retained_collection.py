@@ -850,6 +850,9 @@ def test_collect_resumes_xml_with_actual_transfer_receipts(
         if offset:
             assert shlex.split(kw["stdin_text"]) == ["reget", str(xml), str(staged)]
         with staged.open("ab") as stream:
+            if changed and len(sent) == 5:
+                stream.write(data[offset:offset + cut // 2])
+                return {"status": "failed", "exit_code": 1}
             stream.write(data[offset:])
         return {"status": "completed"}
 
@@ -880,8 +883,6 @@ def test_collect_resumes_xml_with_actual_transfer_receipts(
     assert receipts, partial.get("blockers")
     assert partial["status"] == "blocked" and not parsed, partial.get("blockers")
     assert receipts[-1]["bytes_received"] == cut and not (case.project / args["local_dir"] / xml.name).exists()
-    if changed:
-        xml.write_bytes(b"<new>calculation</new>" + padding)
     tools = case.server.build_tools("compute")
     query = dict(project_root=str(case.project), job_ids=["431", "123"], view="results",
                  fields=["next_action", "next_call", "review.collection"])
@@ -944,9 +945,24 @@ def test_collect_resumes_xml_with_actual_transfer_receipts(
         assert refreshed["tasks"][0]["next_action"] == "monitor"
         assert "collection" not in refreshed["tasks"][0]["review"]
         return
+    if changed:
+        # A second connection breaks after another MiB, without a timeout.
+        again = case.server.invoke_mcp_tool("compute", call["tool"], tools, call["arguments"])["payload"]
+        middle = again["vasp_collection"]
+        assert again["status"] == "blocked" and not parsed
+        assert middle["transfer_summary"]["transferred_bytes"] == cut // 2
+        assert middle["transfers"][-1]["bytes_present"] == cut + cut // 2
+        assert middle["transfers"][-1]["failure_class"] == "incomplete_download"
+        assert middle["transfer_summary"]["reused_files"] == 3
+        wrong = deepcopy(case.tasks.latest_task(args))
+        wrong["operation_results"]["analyze"]["vasp_collection"]["transfers"][-1]["retryable"] = False
+        assert not task_recovery_card(wrong).get("next_call")
+        retry = case.server.invoke_mcp_tool("compute", "chem_compute_project_tasks", tools, query)["payload"]
+        call = retry["tasks"][0]["next_call"]
+        xml.write_bytes(b"<new>calculation</new>" + padding)
     done = case.server.invoke_mcp_tool("compute", call["tool"], tools, call["arguments"])["payload"]
     assert done["status"] == "ok", done.get("blockers")
-    assert sent == [(name, 0) for name in names] + [(xml.name, 0 if changed else cut)]
+    assert sent == [(name, 0) for name in names] + [(xml.name, cut)] + ([(xml.name, 0)] if changed else [])
     assert (case.project / args["local_dir"] / xml.name).read_bytes() == xml.read_bytes()
     assert parsed == ["vasp_diagnose_convergence", "vasp_parse_vasprun"]
     assert isinstance(done["analysis_result"]["energy_ev"], float)
@@ -971,7 +987,7 @@ def test_collect_resumes_xml_with_actual_transfer_receipts(
         "fields": ["operation_results.analyze.vasp_collection.transfers"],
     })
     assert replay["payload"]["task"]["operation_results"]["analyze"]["vasp_collection"]["transfers"] == interrupted["transfers"]
-    assert parsed == ["vasp_diagnose_convergence", "vasp_parse_vasprun"] and len(sent) == 5
+    assert parsed == ["vasp_diagnose_convergence", "vasp_parse_vasprun"] and len(sent) == (6 if changed else 5)
 
 
 @pytest.mark.parametrize("has_outcar", [False, True])
