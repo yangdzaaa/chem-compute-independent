@@ -83,3 +83,14 @@ def require_non_empty_list(values: list[str], field_name: str) -> None:
         raise ValueError(f"{field_name} must contain at least one value")
     for index, value in enumerate(values):
         require_non_empty(value, f"{field_name}[{index}]")
+
+
+def require_disjoint_features(features: tuple[str, ...], excluded: tuple[str, ...]) -> None:
+    """Reject contradictory declarations without silently changing the fitted column order."""
+    blocked = set(excluded)
+    for name in features:
+        if name in blocked:
+            raise MlQualificationBoundaryError(
+                f"excluded_columns conflict: {name!r} is also in feature_columns; "
+                "remove the excluded feature from feature_columns and re-freeze the dataset"
+            )

@@ -435,3 +435,15 @@ def test_model_registry_package_rejects_promotion():
             storage_references=storage_references,
             promotion_permitted=True,
         )
+
+
+def test_registry_rejects_an_explicitly_excluded_feature():
+    with pytest.raises(ValidationError, match="excluded_columns conflict: 'reference_copy'"):
+        FeatureSchemaRecord(
+            schema_id="schema-002",
+            feature_columns=("volume", "reference_copy"),
+            target_column="energy",
+            excluded_columns=("reference_copy",),
+            feature_recipe_ref="recipe://features/002",
+            source_refs=("source://dataset/raw.csv",),
+        )

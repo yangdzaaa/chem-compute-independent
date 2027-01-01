@@ -14,7 +14,7 @@ from chem_compute_ml.electrochemical_dataset import (
     ElectrochemicalDatasetPolicy,
     validate_electrochemical_rows,
 )
-from chem_compute_ml.task_families import MlQualificationBoundaryError
+from chem_compute_ml.task_families import MlQualificationBoundaryError, require_disjoint_features
 
 _STRUCTURE_MEMBER_CHECK_ID = "electrochemical_structure_members_not_cross_split.v1"
 
@@ -92,6 +92,7 @@ class FeatureRecipeSpec(BaseModel):
         _require_non_empty_tuple(self.source_refs, "source_refs")
         _require_unique(self.feature_columns, "feature_columns")
         _require_unique(self.excluded_columns, "excluded_columns")
+        require_disjoint_features(self.feature_columns, self.excluded_columns)
         return self
 
 

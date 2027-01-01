@@ -290,3 +290,16 @@ def test_dataset_freeze_rejects_empty_group_values(tmp_path: Path) -> None:
 def test_dataset_freeze_blocks_missing_dataset_file() -> None:
     with pytest.raises(ValueError, match="source_path"):
         freeze_dataset_snapshot(_freeze_request(source_path=FIXTURE_PATH.with_name("missing.csv")))
+
+
+def test_excluded_feature_is_not_consumed_on_freeze_or_snapshot_reopen() -> None:
+    request = _freeze_request()
+    recipe = request.feature_recipe.model_copy(update={"excluded_columns": ("split", "sample_id")})
+    clean = request.model_copy(update={"feature_recipe": recipe})
+    snapshot = freeze_dataset_snapshot(clean)
+    assert DatasetSnapshot.model_validate_json(snapshot.model_dump_json()) == snapshot
+    for raw in (clean, snapshot):
+        payload = raw.model_dump(mode="json")
+        payload["feature_recipe"]["excluded_columns"].append("feature")
+        with pytest.raises(ValidationError, match=r"excluded_columns conflict: 'feature'.*re-freeze"):
+            type(raw).model_validate_json(json.dumps(payload))

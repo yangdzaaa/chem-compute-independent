@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from chem_compute_ml.task_families import (
     MlForbiddenSideEffectError,
     MlQualificationBoundaryError,
+    require_disjoint_features,
     require_non_empty,
 )
 
@@ -112,6 +113,7 @@ class FeatureSchemaRecord(BaseModel):
             raise MlQualificationBoundaryError("feature_columns cannot be empty")
         if len(self.source_refs) == 0:
             raise MlQualificationBoundaryError("source_refs cannot be empty")
+        require_disjoint_features(self.feature_columns, self.excluded_columns)
         if self.target_column in self.feature_columns:
             raise MlQualificationBoundaryError("target_column cannot appear in feature_columns")
         if self.target_column in self.excluded_columns:

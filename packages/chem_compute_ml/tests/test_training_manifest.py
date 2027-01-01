@@ -371,3 +371,12 @@ def test_engine_reports_unreadable_manifest_source_as_blocked(
     gate = MlEngine().validate_task(task)
     assert gate.status == GateStatus.BLOCKED
     assert gate.blockers == ["synthetic unreadable frozen source"]
+
+
+def test_old_manifest_cannot_reopen_excluded_feature(manifest_request):
+    request = ml.MlTrainingManifestRequest.model_validate_json(json.dumps(manifest_request))
+    saved = ml.compile_ml_training_manifest(request).model_dump(mode="json")
+    snapshot = saved["request"]["training_preparation"]["input_preview"]["dataset_snapshot"]
+    snapshot["feature_recipe"]["excluded_columns"] = ["feature"]
+    with pytest.raises(ValueError, match="excluded_columns conflict: 'feature'"):
+        ml.MlPreparedTrainingManifest.model_validate_json(json.dumps(saved))
