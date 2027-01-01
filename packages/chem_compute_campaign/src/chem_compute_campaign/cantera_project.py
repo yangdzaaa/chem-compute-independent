@@ -108,15 +108,18 @@ def _local_model(doc, gas, surface):
 
 
 def project_yaml(config, read_mechanism):
+    return checked_yaml(config.mechanism, config.gas_phase, config.surface_phase, read_mechanism)
+
+
+def checked_yaml(source, gas_phase, surface_phase, read_mechanism):
     if read_mechanism is None:
         raise ValueError("cantera_project_file_reader_required")
-    source = config.mechanism
     data = read_mechanism(source.path)
     if sha256(data).hexdigest() != source.sha256:
         raise ValueError("cantera_mechanism_sha256_mismatch")
     try:
         doc = _data(data.decode("utf-8-sig"))
-        model = _local_model(doc, config.gas_phase, config.surface_phase)
+        model = _local_model(doc, gas_phase, surface_phase)
         return model, len(doc["reactions"])
     except (TypeError, KeyError, IndexError, UnicodeError) as exc:
         raise ValueError("cantera_invalid_project_mechanism_data") from exc

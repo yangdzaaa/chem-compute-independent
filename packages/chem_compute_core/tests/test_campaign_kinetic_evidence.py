@@ -25,7 +25,7 @@ def example(case):
 def run(tmp_path_factory):
     root = str(tmp_path_factory.mktemp("campaign-kinetic-evidence"))
     process = start_mcp_server("compute", env_overrides={
-        "CHEM_COMPUTE_PROJECT_ROOT": root, "CHEM_COMPUTE_EVIDENCE_ROOT": root,
+        "CHEM_COMPUTE_PROJECT_ROOT": root, "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path_factory.mktemp("kinetic-data")),
     })
     try:
         initialize_mcp(process)
@@ -70,6 +70,7 @@ def run(tmp_path_factory):
 
         for mode, field in (("surface", "mechanism"), ("mapped", "network"), ("compare", "conditions")):
             assert field in invoke({"cantera_schema": mode})["properties"]
+        invoke.project_root = Path(root)
         yield invoke
     finally:
         process.terminate()
@@ -1094,3 +1095,35 @@ def test_flow_review_denominators_and_tracked_carbon(run):
     run(dict(data, unit="g/s"), "unit")
     run(dict(data, products=["CH4", "CH4"]), "distinct_flow_reactant")
     run(dict(data, products=["unmeasured"]), "missing_species_flow")
+
+
+def test_saved_cantera_prefactor_sensitivity(run):
+    pytest.importorskip("cantera")
+    assert "minus" in run({"cantera_schema": "rate_sensitivity"})["required"]
+
+    def saved(name, factor, energy=0):
+        doc = dict(phases=[
+            dict(name="gas", thermo="ideal-gas", elements=["H"], species=["A", "B"]),
+            {"name": "site", "thermo": "ideal-surface", "kinetics": "surface", "elements": ["Pt"],
+             "species": ["X"], "site-density": 2.7e-8, "adjacent-phases": ["gas"]}],
+            species=[dict(name=k, composition={"Pt" if k == "X" else "H": 1},
+                          thermo={"model": "constant-cp", "cp0": 30000.}) for k in ("A", "B", "X")],
+            reactions=[{"equation": "A + X => B + X", "rate-constant": dict(A=factor, b=0, Ea=energy)}])
+        path = run.project_root / (name + ".yaml")
+        path.write_text(json.dumps(doc))
+        project = dict(path=path.name, sha256=sha256(path.read_bytes()).hexdigest())
+        cfg = dict(mechanism=project, gas_phase="gas", surface_phase="site", temperature_k=800,
+                   pressure_pa=101325, gas_mole_fractions={"A": 1}, surface_coverages={"X": 1},
+                   time_s=1e-4, steady_state=False, selectivity_products=["B"])
+        return dict(project_mechanism=project, prediction=run(dict(cantera_surface=cfg)))
+
+    q = dict(species="A", time_s=1e-4, target="net_consumption", baseline=saved("base", 1e6),
+             minus=saved("low", 5e5), plus=saved("high", 2e6))
+    result = run(dict(cantera_rate_sensitivity=q))
+    assert result["solver_invocations"] == 0 and result["sensitivity"] == pytest.approx(1)
+    assert result["log_step"] == pytest.approx(math.log(2))
+    assert run(dict(cantera_rate_sensitivity=dict(q, target="net_production")))["sensitivity"] is None
+    run(dict(cantera_rate_sensitivity=dict(q, plus=saved("other", 2e6, 100))), "prefactor_only")
+    run(dict(cantera_rate_sensitivity=dict(q, plus=q["minus"])), "symmetric")
+    q["plus"]["prediction"]["temperature_k"] += 1
+    run(dict(cantera_rate_sensitivity=q), "condition_mismatch")

@@ -2543,6 +2543,12 @@ Keep the parent prediction when handing off `temperature_comparison`: its `prove
 
 若问“同一产物瞬态净生成为什么变小”，对同一份回执、温度和物种分别查两个已存时刻，核对 `source.prediction_sha256`、`source.denominator_species`（原产物列表，不对本次通量归一化）及单位。比较 `production` 和 `consumption` 的变化。参考温度用 `source.history_index` 对应的已存正逆反应进度速率，不用后续稳态值；其他温度在已存终态复算。两者均用同版 Cantera 和同摘要机理核对覆盖度、温度、压力和固定进料下的瞬时速率，**不积分、不插值**。项目机理须显式重给原 `project_mechanism: {path, sha256}`。按原 `reaction_equations` 的零基 `reaction_index` 查式，不合并同式不同反应。正逆反应进度速率为 f、r，气体反应物和产物系数为 a、b，则生成为 bf+ar、消耗为 af+br，净值为生成减消耗，单位 kmol m⁻² s⁻¹。按生成加消耗降序列出至多 `limit` 项，总数值含省略项。查看 `recorded.raw_rate` 和 `gas_flux_status`；未分辨值不作方向判断。缺条件、版本或摘要不符时不要套用其他机理，回看原记录。分项不等于总收率或速率控制度。
 
+### Cantera 前因子扰动 · 复用基线和正负对照估计瞬态灵敏度
+
+用同一入口的 `handoff={"cantera_schema":"rate_sensitivity"}` 查格式。把 `cantera_surface` 三次运行的 `required_followups[0]` 分别放入 `handoff.cantera_rate_sensitivity` 的 `baseline.prediction`、`minus.prediction`、`plus.prediction`。每份并列附原 `project_mechanism: {path, sha256}`，明确授权核对项目 YAML；不按文件名猜测扰动。另给 `species`、三份历史都有的 `time_s` 和 `target`（`net_consumption` 取净速率相反数，`net_production` 取净速率）。
+
+只比较同温压、进料、初始覆盖度的记录。只允许一组正数 A 同步乘 exp(±h)，从文件推断 `changes` 和 `log_step`。三个目标均为可分辨正值时，`sensitivity` 为 (ln r₊ − ln r₋)/(2h)，不重新求解。对照另一组更小步长核查差分稳定性。正反两个单向反应一起改和只改单向不是同一问题；结果仅代表所选参数组对该时刻目标的响应，不自动判稳态控速步。
+
 ### Cantera 瞬态时间窗 · 两产物累计净生成量与进料净消耗
 
 **Fragment:** 以已有 `cantera_surface` 的完整 `required_followups[0]` 替换 `prediction`。先查 `history[].time_s`，选择实际记录过的起止秒数。若想从零算起，运行时在 `sample_times_s` 显式保留 0。通过 `{"cantera_schema":"history_window"}` 查输入。
@@ -2582,6 +2588,8 @@ Keep the parent prediction when handing off `temperature_comparison`: its `prove
 | 相对 CO₂ 净消耗碳的比例 | 100 − 60 | 30% | 50% |
 
 无积累时，单程反应物转化率读 `reactant_conversion.fraction`：同一反应物 (入口摩尔流量 − 出口摩尔流量) / 入口摩尔流量，本例 CO₂ 为 40%。入口为零时无定义；负值表示净生成。出口摩尔分数须乘出口总摩尔流量再使用，不能直接代入组成、封闭体系物质的量或固定气相的界面净速率。
+
+若按入口反应物碳定义碳收率，用所求产物的净增碳流量除以入口反应物碳流量；两项均有定义时也等于转化率乘 `listed_carbon_per_consumed_reference.values` 对应项，本例 CH₄ 为 12%。不要乘以所列产物内份额。
 
 前两行按定义合计 100%，不证明碳闭合。第三行只解释了 32/40，尚差 8 mmol C/min。核查漏测副产物、积碳、其他物流和测量误差，不将差额指定给某个物种。共进料 CH₄ 也可能参与反应，不能凭净差确定碳来源。列入的产物若净消耗，单列带符号的差值，不取绝对值或静默剔除；分母为零或未分辨时不报比例。
 

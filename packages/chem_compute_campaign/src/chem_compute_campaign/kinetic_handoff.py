@@ -167,6 +167,7 @@ def kinetics_backend_probe():
         "cantera_mapped": {"cantera_schema": "mapped"},
         "cantera_compare": {"cantera_schema": "compare"},
         "cantera_rate_plot": {"cantera_schema": "rate_plot"},
+        "cantera_rate_sensitivity": {"cantera_schema": "rate_sensitivity"},
         "cantera_reaction_flux": {"cantera_schema": "reaction_flux"},
         "cantera_history_window": {"cantera_schema": "history_window"},
     }
@@ -331,6 +332,7 @@ def kinetic_transient(data, *, read_mechanism=None):
         "cantera_mapped",
         "cantera_compare",
         "cantera_rate_plot",
+        "cantera_rate_sensitivity",
         "cantera_reaction_flux",
         "cantera_history_window",
         "cantera_schema",
@@ -356,6 +358,10 @@ def kinetic_transient(data, *, read_mechanism=None):
         from .cantera_kinetics import cantera_schema
 
         return cantera_schema(data["cantera_schema"])
+    if "cantera_rate_sensitivity" in data:
+        from .cantera_sensitivity import rate_sensitivity
+
+        return rate_sensitivity(data["cantera_rate_sensitivity"], read_mechanism)
     if "cantera_reaction_flux" in data:
         from .cantera_flux import reaction_flux
 

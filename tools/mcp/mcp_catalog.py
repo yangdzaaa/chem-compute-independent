@@ -1489,7 +1489,9 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
         ToolSpec(
             name="chem_compute_campaign_plan_followups",
             description=(
-                "Plan follow-ups and evaluate gated handoffs. For scientific handoffs use a nonblank task_id"
+                "进出口摩尔流量、甲烷 CH4 转化率与一氧化碳 CO 碳收率核算: flow_review。"
+                "Cantera 反应灵敏度: 区分净消耗通量与控速步骤, 比较前因子扰动的敏感性 (rate_sensitivity)。"
+                " Plan follow-ups and evaluate gated handoffs. For scientific handoffs use a nonblank task_id"
                 " and consistent PASS evidence in gate_status or gate.status. In bridge_batch, malformed"
                 " or cyclic dependencies block the affected branches. Recheck legacy bridge snapshots"
                 " once with since_token and changes=[] before paging. Read saved condition pages"
@@ -1504,13 +1506,15 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
                 " Compare stored CHE receipts with task_family=periodic_review, schema=che_step_comparison"
                 " or handoff.che_step_comparison using explicit state mapping and exact recorded conditions."
                 " For measured inlet/outlet molar flows use microkinetics schema=flow_review and"
-                " handoff.model=flow_review for listed shares and the tracked carbon gap, not a prediction."
+                " handoff.model=flow_review for conversion, listed shares and the tracked carbon gap. Carbon yield per"
+                " inlet reference = conversion times listed_carbon_per_consumed_reference when defined."
                 " For MKM fitting use schema=fit_kinetics or pass handoff with model=fit_kinetics,"
                 " document, max_forward_solves and optional checkpoint."
                 " For model=open, discover schema=potential_protocol for potential or bulk activity"
                 " steps, or schema=condition_sweep for paged conditions including reservoir cases."
                 " Use schema=backend_probe for availability. For gated microkinetics, request"
-                " handoff.cantera_schema=surface|mapped|compare for native Cantera or"
+                " handoff.cantera_schema=surface|mapped|compare|reaction_flux|rate_sensitivity for native Cantera;"
+                " use handoff.cantera_rate_sensitivity for log sensitivity from three saved project YAML runs or"
                 " handoff.catmap_schema=export|readback for an external CatMAP run."
                 " Schema discovery performs no calculation. Inspect the returned operation type"
                 " and caveats to distinguish transients, comparisons and external data."

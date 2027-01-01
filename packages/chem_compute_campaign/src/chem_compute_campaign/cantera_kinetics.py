@@ -133,6 +133,10 @@ def cantera_schema(mode):
         from .cantera_rate_plot import CanteraRatePlot
 
         return CanteraRatePlot.model_json_schema()
+    if mode == "rate_sensitivity":
+        from .cantera_sensitivity import RateSensitivity
+
+        return RateSensitivity.model_json_schema()
     if mode == "reaction_flux":
         from .cantera_flux import CanteraReactionFlux
 
@@ -141,7 +145,7 @@ def cantera_schema(mode):
         from .cantera_rate_plot import CanteraHistoryWindow
 
         return CanteraHistoryWindow.model_json_schema()
-    raise ValueError("cantera_schema_requires_surface_mapped_compare_rate_plot_history_window_or_reaction_flux")
+    raise ValueError("cantera_schema_requires_surface_mapped_compare_rate_plot_history_window_reaction_flux_or_rate_sensitivity")
 
 
 def _load_cantera():
