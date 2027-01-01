@@ -158,6 +158,8 @@ def test_synthetic_report_replay_rejects_misbound_or_inconsistent_formula(
     doc = ElementTree.fromstring(figure["export"]["content"])
     assert "Final formula replay" in "".join(doc.itertext())
     assert doc.findtext("{*}metadata") == parity["points_sha256"]
+    without_pin = {k: v for k, v in query.items() if k != "expected_formula_sha256"}
+    assert "saved_final_formula_requires_independent_test_and_expected_formula_sha256" in ml(without_pin)["message"]
     assert "formula_parity_requires" in ml(dict(query, scope="out_of_fold"))["message"]
     assert "artifact_digest_mismatch" in ml(dict(query, expected_formula_sha256="f"*64))["message"]
     stored["receipt"]["withheld"]["predictions"][1]["prediction"] += 1
@@ -343,3 +345,69 @@ def test_checked_final_formula_reopens_against_reordered_csv(
     archive.write_text(json.dumps(changed))
     query["artifact"]["expected_file_sha256"] = hashlib.sha256(archive.read_bytes()).hexdigest()
     assert "saved_regression_formula_mismatch" in ml(query)["message"]
+
+
+def test_retained_fold_predictions_are_not_the_final_sissopp_formula(
+    workflow: tuple[Path, Invoke, Invoke, Invoke],
+) -> None:
+    from collections.abc import Callable
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from chem_compute_ml.grouped_csv import GroupedCsv, expand_csv
+    from chem_compute_ml.grouped_regression import grouped_regression
+    from packages.chem_compute_ml.tests.test_grouped_parity_mcp import _save
+
+    from chem_compute_core import local_process
+    from chem_compute_ml import sissopp_regression as sis
+
+    root, ml, _, _ = workflow
+    request = dict(_request(root, offset=11), export_model=True)
+    table = GroupedCsv.model_validate(request["rows"])
+    raw, _ = expand_csv(request, table, Path(table.csv_path).read_bytes())
+    slopes = iter((2., 3., 2.75))
+
+    def synthetic_outputs(command: list[str], *, cwd: Path, **options: object) -> SimpleNamespace:
+        slope = next(slopes)
+        _, *rows = csv.reader((cwd / "training.csv").read_text().splitlines())
+        output = cwd / "models"
+        output.mkdir()
+        lines = [
+            "# Feature Rung, Units, and Expressions", "# 1; 1; eV; 1; (x0*x1)",
+            "# Coefficients", "# Task, c0,", f"# all, {slope},", "# Sample ID, Actual, Predicted, Error",
+        ]
+        for key, label, x, y in rows:
+            value = float(x) * float(y) * slope
+            lines.append(f"{key}, {label}, {value}, {value - float(label)}")
+        (output / "train_dim_1_model_0.dat").write_text("\n".join(lines))
+        return SimpleNamespace(returncode=0, stdout="Commit: " + sis.SISSOPP_COMMIT)
+
+    # Simulate only the external solver, not the partitioning, evaluation,
+    # serialized regression receipt, or the cold stdio consumer.
+    runtime = (root / "no-executable", root, dict(sissopp="synthetic-not-run"))
+    fit: Callable[..., JsonDict] = grouped_regression
+    with patch.object(sis, "_configured_runtime", return_value=runtime), patch.object(
+        local_process, "run_local_process", synthetic_outputs,
+    ):
+        receipt = fit(raw)
+    path = root / "synthetic-fit.json"
+    query = dict(operation="grouped_parity_v1", export_format="csv", **_save(path, receipt))
+    for scope, count, mae in (("out_of_fold", 8, 99.625), ("independent_test", 2, 11.)):
+        result = ml(dict(query, scope=scope))
+        assert not result["training_executed"] and not result["receipt"]["inference_executed"]
+        report = result["receipt"]
+        assert report["overall"]["model"]["row_mae"] == mae
+        rows = list(csv.DictReader(io.StringIO(report["export"]["content"])))
+        assert len(rows) == count
+        for row in rows:
+            x = int(row["sample_id"][1:]) + 1
+            if scope == "out_of_fold":
+                assert x <= 8 and row["prediction_origin"] == "stored_fold_prediction"
+                assert float(row["prediction"]) == (2 + int(row["fold"])) * x**3
+            else:
+                assert x > 10 and row["prediction_origin"] == "stored_test_prediction"
+                assert float(row["prediction"]) == 2.75 * x**3
+    receipt["predictions"].pop()
+    assert "evaluation_membership_mismatch" in ml(dict(
+        query, scope="out_of_fold", **_save(path, receipt),
+    ))["message"]

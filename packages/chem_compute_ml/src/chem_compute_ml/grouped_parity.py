@@ -243,7 +243,12 @@ def _points(
     version: Callable[..., JsonDict] = _dataset_version
     plans_for: Callable[..., Any] = evaluations
     select: Callable[..., list[int]] = select_training_columns
-    batch, _, x, y, groups, provenance = read(raw, None, formula_parity=formula)
+    # A full symbolic fit retains real fold predictions. A final-only
+    # inspected report does not: never substitute its equation for folds.
+    symbolic = raw.get("model_family") in ("sissopp", "pysr")
+    if symbolic and "partition" in receipt and not formula:
+        raise ValueError("saved_final_formula_requires_independent_test_and_expected_formula_sha256")
+    batch, _, x, y, groups, provenance = read(raw, None, formula_parity=symbolic)
     if version(batch) != receipt.get("dataset_version") or provenance != receipt.get("label_provenance"):
         raise ValueError("saved_regression_dataset_version_mismatch")
     plans = plans_for(batch, groups, scope, descriptive=True)
@@ -344,6 +349,8 @@ def _points(
             ))
             if legacy and not formula:
                 points[-1]["prediction_origin"] = "export_check"
+            elif symbolic and not formula:
+                points[-1]["prediction_origin"] = "stored_test_prediction" if test else "stored_fold_prediction"
             if evidence := sample.label_evidence:
                 points[-1].update(
                     observation_id=evidence.observation_id, label_artifact_sha256=evidence.artifact_sha256,

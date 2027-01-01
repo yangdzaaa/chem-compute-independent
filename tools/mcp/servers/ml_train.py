@@ -371,7 +371,7 @@ def tools() -> list[ToolSpec]:
                 " electronic_table_v1 reads a pinned electronic-post detailed JSON (receipt_path, "
                 "expected_file_sha256); optional ordered samples and features select up to 8192 cells. "
                 "Inspect export.content, source_status, issues and missing reasons. Partial data remain review only."
-                " grouped_parity_v1 checks saved tree regression predictions without refit: project JSON"
+                " grouped_parity_v1 checks stored tree or symbolic regression predictions without refit: project JSON"
                 " receipt_path, expected_file_sha256, scope=out_of_fold or independent_test, optional"
                 " evaluation_weights within groups and export_format=csv or svg. Returns model and median errors."
                 " With expected_formula_sha256=original artifact_sha256 and independent_test, explicitly"
