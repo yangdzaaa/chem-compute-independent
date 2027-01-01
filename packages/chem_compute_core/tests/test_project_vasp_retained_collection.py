@@ -1468,6 +1468,27 @@ def test_reopen_jobs_after_source_resolution_timeout(retained_case, monkeypatch)
     assert done["status"] == "ok" and sent == ["OUTCAR", "OUTCAR", "CONTCAR"]
     assert done["vasp_collection"]["transfer_summary"]["reused_files"] == 1
 
+    # A later repair can use the recorded hashes without parsing the job again.
+    tools = case.server.build_tools("compute")
+    row, = invoke(card["name"], dict(query, job_ids=["405"], view="full", fields=["output_identity"]))["tasks"]
+    pins = {name: item["sha256"] for name, item in row["output_identity"].items()}
+    repair = dict(call["arguments"], parse=False, expected_partial_sha256=pins)
+    endpoint = path.with_name("CONTCAR")
+    old = endpoint.rename(path.with_name("saved"))
+    sent.clear()
+    data["CONTCAR"] = b"new attempt"
+    blocked = invoke(collect, repair)
+    assert "collection_partial_changed:CONTCAR" in blocked["blockers"]
+    assert not endpoint.exists() and not sent
+    data["CONTCAR"] = old.read_bytes()
+    repaired = invoke(collect, repair)
+    assert repaired["status"] == "collected" and sent == ["CONTCAR"]
+    assert endpoint.read_bytes() == old.read_bytes()
+    endpoint.write_bytes(b"local edits")
+    refused = invoke(collect, repair)
+    assert "collection_existing_content_conflict:CONTCAR" in refused["blockers"]
+    assert endpoint.read_bytes() == b"local edits" and sent == ["CONTCAR"]
+
 
 def test_mixed_job_collection_rechecks_restart_before_transfer(retained_case):
     case = retained_case

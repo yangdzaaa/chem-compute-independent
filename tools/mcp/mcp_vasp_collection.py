@@ -418,6 +418,7 @@ def _project_facade_collect_vasp_read_only_outputs(
         if not local_path.is_relative_to(local_dir) or not local_path.is_relative_to(project_root):
             blockers.append(f"vasp_local_artifact_outside_project:{name}")
             continue
+        prior = (arguments.get("expected_partial_sha256") or {}).get(name)
         if local_path.exists() or local_path.is_symlink():
             try:
                 artifact = _project_reuse_collected_file(
@@ -428,7 +429,6 @@ def _project_facade_collect_vasp_read_only_outputs(
                     checksum_tool=checksum_tool,
                     remaining=remaining,
                 )
-                prior = (arguments.get("expected_partial_sha256") or {}).get(name)
                 if prior and prior != artifact["local_sha256"]:
                     raise ValueError("collection_partial_changed:" + name)
                 artifacts.append(artifact)
@@ -444,7 +444,7 @@ def _project_facade_collect_vasp_read_only_outputs(
             continue
 
         resume = {}
-        if name in {"vasprun.xml", "OUTCAR"}:
+        if prior or name in {"vasprun.xml", "OUTCAR"}:
             try:
                 before = checksum_tool(
                     {
@@ -469,6 +469,12 @@ def _project_facade_collect_vasp_read_only_outputs(
             ):
                 blockers.append(f"vasp_artifact_hash_read_failed:{name}")
                 continue
+            # A moved local copy must not let a newer remote file fill the
+            # original slot. Keep the same pin through the transfer race check.
+            if prior and digest[0] != prior:
+                blockers.append("collection_partial_changed:" + name)
+                deferred = expected_artifacts[index + 1:]
+                break
             resume["expected_sha256"] = digest[0]
         transfer_start = time.monotonic()
         try:
