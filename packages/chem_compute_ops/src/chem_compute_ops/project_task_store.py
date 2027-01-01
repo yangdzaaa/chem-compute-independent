@@ -305,11 +305,17 @@ def _task_stage_rank(value: object) -> int:
         return -1
 
 
+def _intermediate_observation(record: JsonDict) -> bool:
+    parameters = record.get("parser_parameters")
+    return isinstance(parameters, dict) and parameters.get("intermediate_observation") is True
+
+
 def _has_collected_gaussian_analysis(record: JsonDict) -> bool:
     return bool(
         (record.get("context") or {}).get("engine") == "gaussian"
         and record.get("scheduler_terminal_confirmed") is True
         and not incomplete_collection_names(record)
+        and not _intermediate_observation(record)
         and record.get("output_origin") == "collected"
         and record.get("parser_contract")
         and record.get("analysis_id")
@@ -973,6 +979,7 @@ def collection_stage(record: JsonDict, stage: str, *, pending: bool) -> str:
         # VASP collect(parse=True) stores one analyze event, including in older histories.
         return "collected"
     elif (stage == "completed" and record.get("action") in {"monitor", "status", "reconcile"}
+          and not _intermediate_observation(record)
           and record.get("output_origin") == "collected" and record.get("output_identity")):
         return "collected"
     return stage

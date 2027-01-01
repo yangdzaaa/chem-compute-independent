@@ -554,6 +554,11 @@ def _analysis_values(record: Any, previous: Any, result: dict[str, Any], *, acti
         record[key] = (
             safe_file_identity(value) if key == "analysis_input_identity" else deepcopy(value)
         )
+    # The intermediate parser ran against a temporary directory. Even when
+    # the final bytes are identical, a plain collection did not parse them.
+    if action == "collect" and result.get("output_identity") and tasks._intermediate_observation(previous):
+        record.update(parser_parameters=deepcopy(result.get("parser_parameters") or {}),
+                      parser_contract=result.get("parser_contract"), analysis_id=result.get("analysis_id"))
     if (
         (
             action == "analyze"

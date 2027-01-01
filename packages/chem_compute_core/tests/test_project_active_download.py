@@ -129,3 +129,59 @@ def test_active_download_cannot_complete_or_cross_attempts(project, outcome, com
     assert row["can_promote_to_success"] is False
     if outcome != "unknown":
         assert row["scheduler_failure_stage"] == outcome
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "vasp"])
+@pytest.mark.parametrize("terminal", ["completed", "failed", "cancelled"])
+def test_temporary_progress_is_not_a_final_download(project, monkeypatch, engine, terminal):
+    server, args, _ = project
+    tools = server.build_tools("compute")
+    args = dict(args, engine=engine)
+    save_task_event(args, action="submit", result={"status": "submitted", "job_id": "123"})
+    module = load_mcp_module("mcp_project_observation")
+    temporary = []
+    name = "input.log" if engine == "gaussian" else "OUTCAR"
+    identity = {name: {"sha256": "c" * 64, "bytes": 123}}
+
+    def observe(values):
+        assert values["job_ids"] == ["123"]
+        return dict(status="observed", scheduler_terminal_confirmed=state != "running",
+                    scheduler_observation=dict(status=state, terminal_confirmed=state != "running"))
+
+    def parse(values, **kwargs):
+        temporary.append(Path(values["local_dir"]))
+        assert temporary[-1].is_dir()
+        return dict(status="ok", analysis_result={"status": "running"}, output_origin="collected",
+                    output_identity=identity, parser_contract="test.progress.v1")
+
+    monkeypatch.setattr(module, "chem_compute_real_run_status", observe)
+    monkeypatch.setattr(module, "_project_facade_" + engine + "_analyze", parse)
+    monkeypatch.setattr(module, "resolve_remote_transfer_source", lambda _, path, **kw: {
+        "status": "completed", "path": path,
+    })
+
+    def invoke(tool, **query):
+        request = dict(project_root=args["project_root"], task_id=args["task_id"], **query)
+        response = server.invoke_mcp_tool("compute", "chem_compute_project_" + tool, tools, request, execution_mode="assist")
+        assert response["call_status"] == "ok", response.get("error")
+        return response["payload"]
+
+    state = "running"
+    sample = invoke("status", include_intermediate=True, include_progress=False)
+    assert sample["intermediate_observation"] and len(temporary) == 1 and not temporary[0].exists()
+    state = terminal
+    invoke("status", include_progress=False)
+    row = invoke("tasks", view="results", fields=["next_call"])["task"]
+    assert row["stage"] == terminal
+    if terminal != "completed":
+        assert row["scheduler_failure_stage"] == terminal
+        return
+    assert row["next_call"]["tool"] == "chem_compute_project_collect"
+    # A real collection with identical bytes still requires a final parse.
+    save_task_event(args, action="collect", result=dict(
+        status="collected", output_origin="collected", output_identity=identity, collection_status="completed",
+    ))
+    assert not latest_task(args)["analysis_id"]
+    invoke("status", include_progress=False)
+    final = invoke("tasks", view="results")["task"]
+    assert final["stage"] == "collected" and final["next_action"] == "analyze"
