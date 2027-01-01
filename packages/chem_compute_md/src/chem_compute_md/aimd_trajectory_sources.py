@@ -25,7 +25,7 @@ from ase.io.vasp import (
 )
 from ase.stress import full_3x3_to_voigt_6_stress
 
-from .aimd_cp2k_input import crosscheck_input, input_evidence
+from .aimd_cp2k_input import StaticGeometry, crosscheck_input, input_evidence
 from .aimd_models import Segment, TrajectorySourceError
 from .aimd_pwscf import normalized_images
 from .aimd_trajectory_logs import cp2k_log, vasp_log
@@ -1030,7 +1030,8 @@ def read_frames(
             frames = _qe_frames(segment, audit)
         elif segment.format == "cp2k_xyz":
             if segment.input_path is not None:
-                cp2k_input = input_evidence(segment.input_path)
+                geometry = StaticGeometry()
+                cp2k_input = input_evidence(segment.input_path, geometry=geometry)
                 audit["cp2k_input"] = cp2k_input
                 dt = cp2k_input.get("timestep_fs")
                 if (
@@ -1138,7 +1139,7 @@ def read_frames(
             audit["_resume_cursor"] = dict(last_native_step=previous, streams=resume_streams)
         for frame in frames:
             if cp2k_input is not None:
-                crosscheck_input(segment, cp2k_input, frame)
+                crosscheck_input(segment, cp2k_input, frame, geometry)
             step = frame.native_step
             if step < 0 or (previous is not None and step <= previous):
                 raise TrajectorySourceError(

@@ -1,6 +1,8 @@
 """Read literal CP2K input metadata without invoking the CP2K preprocessor."""
 
 import shlex
+from collections.abc import Callable
+from typing import Any
 
 from .aimd_models import TrajectorySourceError
 
@@ -14,7 +16,94 @@ _MODE = {
 }
 
 
-def input_evidence(path):
+class StaticGeometry:
+    """Transient literal SUBSYS cards, never stored in the trajectory metadata."""
+
+    def __init__(self) -> None:
+        self.cell: dict[str, list[str]] = {}
+        self.coords: list[list[str]] = []
+        self.seen: set[str] = set()
+        self.unsupported = False
+        self.kind: str | None = None
+
+    def section(self, name: str, args: list[str]) -> None:
+        if name == "KIND":
+            self.kind = args[0] if len(args) == 1 else None
+        if name in {"EXT_RESTART", "TOPOLOGY", "CELL_REF"}:
+            self.unsupported = True
+        if name in {"FORCE_EVAL", "SUBSYS", "CELL", "COORD"}:
+            self.unsupported |= name in self.seen
+            self.seen.add(name)
+
+    def record(self, sections: list[str], tokens: list[str]) -> None:
+        if sections == ["FORCE_EVAL", "SUBSYS", "CELL"]:
+            key = tokens[0].upper()
+            self.unsupported |= key in self.cell or key not in {"A", "B", "C", "PERIODIC"}
+            self.cell[key] = tokens[1:]
+        elif sections == ["FORCE_EVAL", "SUBSYS", "COORD"]:
+            self.coords.append(tokens)
+        elif sections == ["FORCE_EVAL", "SUBSYS", "KIND"] and tokens[0].upper() == "ELEMENT":
+            self.unsupported |= tokens[1:] != [self.kind]
+
+    def review(self, segment: Any, frame: Any) -> dict[str, Any]:
+        import numpy as np
+        from ase import units
+        from ase.data import atomic_numbers
+        from ase.geometry import find_mic
+
+        def vector(fields: list[str]) -> list[float]:
+            scale = 1.0
+            if len(fields) == 4:
+                scale = {"[angstrom]": 1.0, "[bohr]": units.Bohr}[fields[0].lower()]
+                fields = fields[1:]
+            if len(fields) != 3:
+                raise ValueError
+            return [float(x.upper().replace("D", "E")) * scale for x in fields]
+
+        def conflict(reason: str) -> None:
+            raise TrajectorySourceError(
+                "cp2k_input_geometry_conflict", f"CP2K single-point input conflicts with XYZ segment: {reason}",
+                path=segment.input_path, step=frame.native_step,
+            )
+
+        if self.unsupported:
+            return dict(status="unverified", reason="nonliteral_or_indirect_geometry")
+        try:
+            cell = np.asarray([vector(self.cell[key]) for key in "ABC"])
+            if not np.isfinite(cell).all() or np.linalg.det(cell) <= 0:
+                raise ValueError
+        except (KeyError, ValueError):
+            return dict(status="unverified", reason="explicit_cell_vectors_required")
+        if not np.allclose(cell, frame.cell, atol=2e-6, rtol=0):
+            conflict("cell vectors")
+        periodic = " ".join(self.cell.get("PERIODIC", [])).upper()
+        if periodic in {"X", "Y", "Z", "XY", "XZ", "YZ", "XYZ", "NONE"}:
+            if tuple(axis in periodic for axis in "XYZ") != tuple(segment.pbc):
+                conflict("periodicity")
+        else:
+            return dict(status="partial", checked=["cell"], reason="explicit_periodicity_required")
+        # Custom KIND labels, scaled positions or external coordinates must not
+        # be interpreted as the generator's ordered elemental Cartesian rows.
+        partial = dict(status="partial", checked=["cell", "periodicity"], reason="literal_cartesian_sites_required")
+        if not self.coords or any(row[0] not in atomic_numbers or len(row) != 4 for row in self.coords):
+            return partial
+        try:
+            positions = np.asarray([vector(row[1:]) for row in self.coords])
+        except ValueError:
+            return partial
+        if not np.isfinite(positions).all():
+            return partial
+        if tuple(row[0] for row in self.coords) != frame.symbols:
+            conflict("atom order or count")
+        minimum_image: Callable[[np.ndarray, np.ndarray, tuple[bool, bool, bool]], tuple[np.ndarray, np.ndarray]] = find_mic
+        _, distances = minimum_image(positions - frame.positions, cell, segment.pbc)
+        if np.any(distances > 3e-5):
+            conflict("positions")
+        return dict(status="matched", checked=["cell", "periodicity", "ordered_positions"],
+                    maximum_displacement_angstrom=float(max(distances)))
+
+
+def input_evidence(path, *, geometry=None):
     with path.open("rb") as stream:
         raw = stream.read(1024 * 1024 + 1)
     if len(raw) > 1024 * 1024:
@@ -43,6 +132,8 @@ def input_evidence(path):
             sections.pop()
         elif name.startswith("&"):
             sections.append(name[1:])
+            if geometry is not None:
+                geometry.section(name[1:], args)
             if sections == ["MOTION", "MD", "THERMOSTAT"]:
                 if thermostat is not None:
                     raise ValueError("ambiguous CP2K input with multiple MD THERMOSTAT sections")
@@ -53,6 +144,8 @@ def input_evidence(path):
                 sections[:2] == ["MOTION", "CONSTRAINT"] and sections[-1] == "RESTRAINT"
             ):
                 bias.add("/".join(sections[1:]))
+        elif geometry is not None and sections[:2] == ["FORCE_EVAL", "SUBSYS"]:
+            geometry.record(sections, tokens)
         elif sections == ["MOTION", "FREE_ENERGY", "METADYN"] and name == "USE_PLUMED":
             _set(values, name, args)
         elif sections[:3] == ["MOTION", "MD", "THERMOSTAT"]:
@@ -135,7 +228,7 @@ def thermostat_matches(kind, reported):
     return reported.casefold().replace("_", "-") in aliases[kind]
 
 
-def crosscheck_input(segment, evidence, frame):
+def crosscheck_input(segment, evidence, frame, geometry):
     if evidence["status"] != "literal_keywords":
         return
     expected_mode = _MODE.get(evidence["run_type"])
@@ -146,3 +239,6 @@ def crosscheck_input(segment, evidence, frame):
             path=segment.input_path,
             step=frame.native_step,
         )
+    if expected_mode == "single_point":
+        evidence["static_geometry_review"] = geometry.review(segment, frame)
+        evidence["output_identity"] = "see_static_geometry_review_not_proof_of_execution"

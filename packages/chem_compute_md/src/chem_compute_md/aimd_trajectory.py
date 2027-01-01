@@ -85,6 +85,8 @@ def _current_parser(source, audit):
     # Older CP2K audits inferred the active thermostat from a parameter
     # subsection. Refresh only stores containing that ambiguous declaration.
     cp2k = audit.get("companions", {}).get("cp2k_input", {})
+    if cp2k.get("run_type") in {"ENERGY", "ENERGY_FORCE"} and "static_geometry_review" not in cp2k:
+        return False
     thermostat = cp2k.get("sampling_declarations", {}).get("thermostat")
     return thermostat is None or "kind_source" in thermostat
 

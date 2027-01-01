@@ -97,3 +97,65 @@ def test_cp2k_conflicting_cell_units_or_duplicate_components(tmp_path, original,
     result = ingest_aimd_trajectory(tmp_path / "cp.db", [spec])
     assert result["frame_count"] == 0 and result["status"] == "failed"
     assert "CP2K cell" in result["error"]["message"]
+
+
+def test_single_point_xyz_must_agree_with_literal_input(tmp_path):
+    from chem_compute_md.aimd_local_input import Protocol, render
+    from packages.chem_compute_core.tests._mcp_test_helpers import skill_example
+
+    payload = skill_example("chem-md-real-compute-runbook", "md_engine_aimd_run",
+                            case="local-aimd-prepare", reference="cases.md")
+    cell = [[6, 0, 0], [2, 5, 0], [0, 0, 4]]
+    payload["protocol"]["geometry"]["cell_angstrom"] = cell
+    # Render only; no potential, executable or execution receipt.
+    text, _ = render(Protocol.model_validate(payload["protocol"]))
+    source = tmp_path / "cp.inp"
+    (tmp_path / "pos.xyz").write_text("2\ni=0, time=0, E=-2\nH 2 5 0\nH 0.74 0 0\n")
+    (tmp_path / "cp.out").write_text(
+        " GLOBAL| Run type ENERGY_FORCE\n *** SCF run converged in 8 steps ***\n"
+        " ENERGY| Total FORCE_EVAL ( QS ) energy [hartree] -2\n"
+        " ATOMIC FORCES in [a.u.]\n 1 1 H 0.01 0 0\n 2 1 H -0.01 0 0\n SUM OF ATOMIC FORCES\n"
+    )
+    spec = dict(format="cp2k_xyz", path="pos.xyz", fixed_cell_angstrom=cell,
+                log_path="cp.out", input_path="cp.inp", expected_last_step=0, source_kind="synthetic")
+
+    async def run():
+        async with _router(tmp_path) as client:
+            async def ingest(store, **extras):
+                return (await _call(client, tmp_path, "ingest", store_path=store, execute=True,
+                                    segments=[spec], **extras))["result"]
+
+            async def review(store):
+                data = _ok(await _call(client, tmp_path, "inspect", store_path=store))
+                return data["segments"]["items"][0]["companions"]["cp2k_input"]["static_geometry_review"]
+
+            source.write_text(text)
+            assert (await ingest("ok.db"))["frame_count"] == 1
+            assert (await review("ok.db"))["status"] == "matched"
+            frame = _ok(await _call(client, tmp_path, "frame", store_path="ok.db", step=0))
+            assert frame["thermo"]["potential_ev"] == pytest.approx(-2 * units.Hartree)
+            assert frame["forces_ev_per_angstrom"][0][0] == pytest.approx(0.01 * units.Hartree / units.Bohr)
+            with sqlite3.connect(tmp_path / "ok.db") as db:
+                db.execute("UPDATE segments SET audit=json_remove(audit, '$.companions.cp2k_input.static_geometry_review')")
+            db.close()
+            assert (await ingest("ok.db"))["parser_refresh_from_segment"] == 0
+            assert (await ingest("ok.db", replace_changed_suffix=True))["normalized_source_frames_read"] == 1
+            for i, (before, after, reason) in enumerate([
+                ("B 2 5 0", "B 3 5 0", "cell vectors"),
+                ("PERIODIC XYZ", "PERIODIC XZ", "periodicity"),
+                ("H 0 0 0", "H 0 0 1", "positions"),
+                ("H 0 0 0", "O 0 0 0", "atom order"),
+            ]):
+                source.write_text(text.replace(before, after))
+                bad = await ingest(f"bad{i}.db")
+                assert bad["frame_count"] == 0 and bad["error"]["code"] == "cp2k_input_geometry_conflict"
+                assert reason in bad["error"]["message"]
+            source.write_text("&EXT_RESTART\n RESTART_FILE_NAME older.restart\n&END EXT_RESTART\n"
+                              + text.replace("H 0 0 0", "H 0 0 1"))
+            assert (await ingest("indirect.db"))["frame_count"] == 1
+            assert (await review("indirect.db"))["status"] == "unverified"
+            source.write_text(text.replace("A 6 0 0", f"A [bohr] {6 / units.Bohr} 0 0"))
+            assert (await ingest("bohr.db"))["frame_count"] == 1
+            assert (await review("bohr.db"))["status"] == "matched"
+
+    asyncio.run(run())
