@@ -153,8 +153,28 @@ def _gas_workload_handoff(scope: JsonDict, engine: str | None) -> JsonDict | Non
     }
 
 
+def _pyscf_reported_conditions(raw: bytes) -> JsonDict:
+    """Inventory only, never a fragment, success receipt or proof of a gas phase."""
+    text = raw.decode("utf-8", errors="replace").replace("\r\n", "\n")
+    result: JsonDict = {"environment": None}
+    if len(re.findall(r"^PySCF version ", text, re.M)) != 1:
+        return {**result, "reason": "pyscf_single_record_required"}
+    for key, prefix, pattern, convert in (
+        ("charge", "[INPUT] charge = ", r"([+-]?\d{1,6})", int),
+        ("spin", "[INPUT] spin (= nelec alpha-beta = 2S) = ", r"([+-]?\d{1,6})", int),
+        ("temperature_k", "temperature ", r"(\d{1,8}(?:\.\d+)?) \[K\]", float),
+        ("pressure_pa", "pressure ", r"(\d{1,14}(?:\.\d+)?) \[Pa\]", float),
+        ("method", "method = ", r"([a-zA-Z0-9_-]{1,32})", str),
+        ("basis", "basis = ", r"([a-zA-Z0-9_+*(),.-]{1,64})", str),
+    ):
+        rows = re.findall("^" + re.escape(prefix) + r"(.*)$", text, re.M)
+        match = re.fullmatch(pattern, rows[0]) if len(rows) == 1 else None
+        result[key] = convert(match[1]) if match else None
+    return result
+
+
 def _local_molecular_preview(request: AutonomousResearchRequest, plan: AutonomousResearchPlan) -> JsonDict | None:
-    """Resolve existing local Gaussian or ORCA logs, never an executable project step."""
+    """Resolve existing molecular logs, never an executable project step."""
     from chem_compute_campaign.research_goal_classification import (
         _ambient_population_review,
         _imaginary_mode_review,
@@ -279,6 +299,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                              durable_store=app.durable_store, protection_snapshot=app.protection_snapshot)
     routes: JsonDict = {}
     solvent_logs = []
+    conditions: JsonDict = {}
     for label, path in sources.items():
         if not isinstance(path, str) or not path.lower().endswith((".log", ".out")):
             if not batch or stability or reuse or irc:
@@ -295,7 +316,14 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                         if re.search(rb"(?m)^method = ddCOSMORHF\r?$", header):
                             solvent_logs.append(label)
                         stream.seek(0)
-                        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                        if population:
+                            raw = stream.read(16 * 1024 * 1024 + 1)
+                            if len(raw) > 16 * 1024 * 1024:
+                                return None
+                            digest = hashlib.sha256(raw).hexdigest()
+                            conditions[label] = _pyscf_reported_conditions(raw)
+                        else:
+                            digest = hashlib.file_digest(stream, "sha256").hexdigest()
                         routes[label] = dict(engine="pyscf", path=path, expected_sha256=digest)
                         continue
         except (ValueError, OSError):
@@ -401,8 +429,8 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         if any(r["engine"] == "pyscf" for r in routes.values()):
             if not all(r["engine"] == "pyscf" for r in routes.values()):
                 return None
-            if solvent_logs:
-                if population or not solvent_inventory or len(solvent_logs) != (2 if compare_media else len(routes)):
+            if solvent_logs and not population:
+                if not solvent_inventory or len(solvent_logs) != (2 if compare_media else len(routes)):
                     return None
                 try:
                     with files.open_binary(scope["source_path"]) as stream:
@@ -433,17 +461,37 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
             handoff = {
                 "server": "visualization", "tool": "visualization_molecular_analysis",
                 "independent_sources": routes, "comparison_performed": False,
-                "gas_template": {"operation": "reaction_free_energies", "engine": "pyscf",
-                                 "parameters": {"ensemble_only": True, "environment": "gas"}},
-                "next_action": (
-                    "先核实两份 PySCF 记录是否为气相闭壳层 RHF 极小值。仅此时用 gas_template,"
-                    "按独立来源的 path 与 expected_sha256 绑定原始 pyscf_fragment、exit_code、简并度,"
-                    "补齐 species、方法基组和热化学条件。该入口不读取水相 RRHO。" + guidance
-                ),
             }
             if population:
-                handoff["next_action"] += "换温度时可核实原表后显式选择 recompute_rrho_at_temperature=true。"
-            elif "source_path" in scope:
+                handoff["reported_conditions"] = conditions
+                guidance = (
+                    "按来源核对 reported_conditions 与原始输入。空值表示未确认,不默认气相、中性或具体室温。"
+                    "打印值不是目标条件,也不证明极小值或任务成功。" + guidance
+                )
+                fields = ("charge", "spin", "temperature_k", "pressure_pa", "method", "basis")
+                missing = [key for key in fields if any(v.get(key) is None for v in conditions.values())]
+                conflicting = [key for key in fields if len({v.get(key) for v in conditions.values()}) > 1
+                               and key not in missing]
+                handoff.update(missing_or_ambiguous=["environment", *missing], differing_conditions=conflicting)
+                if (solvent_logs or missing or set(conflicting) - {"temperature_k"}
+                        or any(v["spin"] != 0 or v["method"] != "RHF" for v in conditions.values())):
+                    handoff["next_action"] = ("先找同一电子态与模型的完整频率、热化学记录和输入回执;"
+                                              "单点不产生布居。" + guidance)
+                    return handoff
+            handoff["gas_template"] = {
+                "operation": "reaction_free_energies", "engine": "pyscf",
+                "parameters": {"ensemble_only": True},
+            }
+            handoff["next_action"] = (
+                "先核实两份 PySCF 记录是否为气相闭壳层 RHF 极小值。仅此时用 gas_template,"
+                "按独立来源的 path 与 expected_sha256 绑定原始 pyscf_fragment、exit_code、简并度,"
+                "补齐 species、方法基组和热化学条件。该入口不读取水相 RRHO。" + guidance
+            )
+            if population:
+                handoff["next_action"] += "确认气相后才填 environment=gas。换温度时可核实原表后显式选择 recompute_rrho_at_temperature=true。"
+            else:
+                handoff["gas_template"]["parameters"]["environment"] = "gas"
+            if not population and "source_path" in scope:
                 handoff["next_action"] += (
                     "若确认固定几何的 RHF/ddCOSMO 近似,用 geometry_template 复核起点,再给 "
                     "parameters.single_point_review={selection,electronic_model},核对基组和介电常数。"

@@ -9167,6 +9167,31 @@ def test_discover_molecular_research_without_engine(analysis):
     assert not found("红外遥控器失灵怎么办")
 
 
+def test_pyscf_anonymous_population_inventories_each_log_without_defaulting_conditions(analysis):
+    from pathlib import Path
+
+    root, call = analysis
+    folder = Path(__file__).parent / "fixtures" / "pyscf"
+    (root / "a.log").write_bytes((folder / "cis.txt").read_bytes())
+    second = (folder / "trans.txt").read_text()
+
+    def inventory(text):
+        (root / "b.log").write_text(text)
+        plan = call(tool="chem_compute_research_orchestrate", research_question="常温下构象占比怎么算?",
+                    available_resources=dict(local_outputs={"a": "a.log", "b": "b.log"}))
+        result = plan["analysis_handoff"]
+        assert not result["comparison_performed"] and "gas_template" not in result
+        assert result["reported_conditions"]["a"]["temperature_k"] == 298.15
+        return result
+
+    partial = inventory(second.replace("[INPUT] charge = 0", "").replace("temperature 298.1500 [K]", ""))
+    assert partial["missing_or_ambiguous"] == ["environment", "charge", "temperature_k"]
+    assert partial["reported_conditions"]["b"]["charge"] is None
+    assert inventory(second.replace("charge = 0", "charge = 2"))["differing_conditions"] == ["charge"]
+    solvent = inventory((folder / "trans-ddcosmo.txt").read_text())
+    assert solvent["reported_conditions"]["b"]["method"] == "ddCOSMORHF"
+
+
 def test_pyscf_gas_rrho_uses_native_final_geometry_and_modes(analysis):
     """PySCF 2.15.1 formic acid excerpts; host paths and iterative SCF chatter removed."""
     from pathlib import Path
@@ -9234,8 +9259,13 @@ def test_pyscf_gas_rrho_uses_native_final_geometry_and_modes(analysis):
     assert inventory["independent_sources"] == handoff["independent_sources"]
     assert "recompute_rrho_at_temperature" in inventory["next_action"]
     template = inventory["gas_template"]
-    assert "temperature_k" not in template["parameters"]
-    template["parameters"].update(params)
+    assert template["parameters"] == {"ensemble_only": True}
+    assert inventory["reported_conditions"]["cis"] == dict(
+        charge=0, spin=0, pressure_pa=101325, temperature_k=298.15, method="RHF", basis="6-31g*", environment=None)
+    assert inventory["missing_or_ambiguous"] == ["environment"]
+    template["parameters"].update({k: v for k, v in params.items() if k != "environment"})
+    assert call(**template)["status"] == "blocked"
+    template["parameters"]["environment"] = "gas"
     result = call(**template)
     assert result["status"] == "complete" and not result["scientifically_qualified"], result
     first, second = result["conformers"]
