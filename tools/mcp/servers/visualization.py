@@ -55,11 +55,14 @@ def tools() -> list[ToolSpec]:
                 "candidate's review_sources entry plus input_path from artifacts and the returned log path or task_id. "
                 "Inspect child_inventory and unverified_representative_jobs. No scheduler lookup or thermal "
                 "qualification. Missing logs do not authorize resubmission. "
+                "PySCF: only reaction_free_energies with ensemble_only=true, gas RHF, native gradient, "
+                "normal mode and RRHO logs. Each conformer needs path, expected_sha256, exit_code, "
+                "degeneracy and pyscf_fragment (final atom, unit=Angstrom, charge, spin). "
                 "Use capabilities first for supported operations and explicit parameters."),
             input_schema=object_schema({
                 "operation": {"type": "string", "enum": OPERATIONS},
                 "project_root": {"type": "string"}, "path": {"type": "string"},
-                "source_path": {"type": "string"}, "engine": {"type": "string", "enum": ["gaussian", "orca"]},
+                "source_path": {"type": "string"}, "engine": {"type": "string", "enum": ["gaussian", "orca", "pyscf"]},
                 "task_id": {"type": "string"},
                 "segment_index": {"type": "integer", "minimum": 0},
                 "output_path": {"type": "string"}, "output_stem": {"type": "string"},
@@ -150,6 +153,14 @@ def visualization_molecular_analysis(arguments: JsonDict) -> JsonDict:
         files = ProjectFileStore(application.project_root, application.authority_context["evidence_root"],
             durable_store=application.durable_store, protection_snapshot=application.protection_snapshot)
         key = (str(application.project_root), str(application.authority_context["evidence_root"]))
+        if arguments.get("engine") == "pyscf":
+            from chem_compute_campaign.pyscf_ensemble import ensemble_reader
+
+            if arguments["operation"] != "reaction_free_energies":
+                raise ValueError("pyscf_gas_rhf_rrho_ensemble_only")
+            # The input bindings belong only to this call, never to a cached service.
+            reader = ensemble_reader(arguments["parameters"])
+            return ProjectAnalysisService(files, readers={"pyscf": reader}).execute(arguments)
         service = _ANALYSIS_SERVICES.get(key)
         if service is None:
             service = ProjectAnalysisService(files, readers=build_analysis_readers(),

@@ -9004,3 +9004,68 @@ def test_gaussian_offset_scan_binds_evaluated_interior_geometry_through_mcp(anal
         path.write_text(bad)
         rejected = call(**args)
         assert rejected["status"] == "blocked" and "data" not in rejected, rejected
+
+
+def test_pyscf_gas_rrho_uses_native_final_geometry_and_modes(analysis):
+    """PySCF 2.15.1 formic acid excerpts; host paths and iterative SCF chatter removed."""
+    from pathlib import Path
+
+    root, call = analysis
+    members = []
+    for name, xyz in (
+        ("trans", [(-0.024607810479, 0.061427649202), (1.294716992866, -0.031508365766),
+                   (-0.630434753624, 1.076353448545), (-0.472366974436, -0.924860791220),
+                   (1.662692545673, 0.848588059238)]),
+        ("cis", [(-0.009921945764, 0.042533564155), (1.316820098298, -0.020388654619),
+                 (-0.602601966409, 1.058020583924), (-0.497434662169, -0.932054156970),
+                 (1.623138476043, -0.918111336490)]),
+    ):
+        log = root / (name + ".log")
+        raw = (Path(__file__).parent / "fixtures" / "pyscf" / (name + ".txt")).read_bytes()
+        log.write_bytes(raw)
+        atoms = [[s, [x, y, 0]] for s, (x, y) in zip("COOHH", xyz, strict=True)]
+        members.append(dict(path=log.name, expected_sha256=hashlib.sha256(raw).hexdigest(),
+                            exit_code=0, degeneracy=1,
+                            pyscf_fragment=dict(atom=atoms, unit="Angstrom", charge=0, spin=0)))
+    spec = dict(smiles="C(O)=O", charge=0, multiplicity=1, atomnos=[6, 8, 8, 1, 1],
+                rmsd_angstrom=0.1, role="minimum", conformers=members)
+    params = dict(temperature_k=298.15, method="RHF", basis="6-31g*", environment="gas",
+                  ensemble_only=True, reference="1atm", target="1atm", species=dict(formic=spec))
+
+    def review(**changes):
+        return call(operation="reaction_free_energies", engine="pyscf", parameters={**params, **changes})
+
+    result = review()
+    assert result["status"] == "complete" and not result["scientifically_qualified"], result
+    first, second = result["conformers"]
+    assert first["weight"] + second["weight"] == pytest.approx(1)
+    assert first["relative_g_kj_mol"] == 0
+    # Native dump_thermo rounds each total to 1e-5 Eh. Compare with full precision.
+    assert second["relative_g_kj_mol"] == pytest.approx(24.53408246, abs=0.027)
+    assert second["segment"]["printed_input_check"] == "matched"
+    assert min(second["frequencies_cm1"]) == pytest.approx(517.2204)
+    members.append(members[0])
+    duplicate = review()
+    assert duplicate["ensembles"]["formic"]["used"] == 2
+    assert duplicate["conformers"][-1]["reason"] == "duplicate_optimized_geometry"
+    members.pop()
+    assert review(temperature_k=310)["status"] == "blocked"
+    assert review(basis="6-31g")["status"] == "blocked"
+    members[1]["pyscf_fragment"] = members[0]["pyscf_fragment"]
+    assert review()["conformers"][1]["reason"] == "pyscf_input_geometry_mismatch"
+    members[1]["pyscf_fragment"] = dict(atom=atoms, unit="Angstrom", charge=0, spin=0)
+    log.write_bytes(raw + b"\n")
+    assert review()["conformers"][1]["reason"] == "stationary_source_revision_mismatch"
+    text = raw.decode()
+    for invalid in (
+        text.replace("101325.00", "100000.00"),
+        text.replace("alpha-beta = 2S) = 0", "alpha-beta = 2S) = 2"),
+        text.replace("method = RHF", "method = UHF"),
+        text.split("unit = Eh/Bohr")[0],
+        text.split("Mode ")[0] + "temperature " + text.split("temperature ")[1],
+    ):
+        assert invalid != text
+        log.write_text(invalid)
+        members[1]["expected_sha256"] = hashlib.sha256(log.read_bytes()).hexdigest()
+        result = review()
+        assert result["status"] == "partial" and "weight" not in result["conformers"][1], result
