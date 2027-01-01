@@ -358,7 +358,7 @@ H₂ 的热力学差，不是平衡吸附等温线。
 
 先查 `chem_compute_project_free_energy` 的完整 schema。选用 `che_profile.pathways` 时，`states` 各行采用同一温度、方法和参考态，`reference_state` 与 `reference_ref` 一致。写明 `net_formula`、整数 `charge`、占用的位点池 `sites`（体相为 `{}`）、收敛记录 `converged`、极小值虚频数 `imaginary_modes` 和可追溯证据。三项有符号能量均用 eV，零修正必须有依据。每步 `stoichiometry` 中反应物为负，产物为正，可用分数系数。各态的 `counts` 从共同原点累计，程序按计量求差得到本步净消耗的 H⁺ 与电子，负数表示释放。请勿在能量中重复加入目标电位和 pH 的位移。
 
-若提供 `method_version`、`energy_reference`，各态需使用一致的非空字符串。共用位点池的 `support_id`、`system_ref` 也要一致。出现 `reaction_reference_mismatch` 时从同一方法和体系取得可比数据。缺少标识不能证明体系相同。
+若提供 `method_version`、`energy_reference`，各态需使用一致的非空字符串。共用位点池的 `support_id`、`system_ref` 也要一致。核对所选能量来源（含 `summary`、`selected_frame`）里的这些标识；历史 `attempts` 不参与比较。若所选帧的 `reference_state` 与本行冲突，查 `unavailable_states`，换回同一参考态的数据再算。出现 `reaction_reference_mismatch` 时从同一方法和体系取得可比数据。缺少标识不能证明体系相同。
 
 下面是两电子还原的合成对照。以 Pt 代表同一裸位点，O₂、OOH*、H₂O₂ 均计入该位点，4.92 和 3.52 eV 为本例给定的端点。缺少 O* 与水的组合态，解离分支应保持未决。
 

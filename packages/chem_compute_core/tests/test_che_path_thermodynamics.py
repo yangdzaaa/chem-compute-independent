@@ -215,6 +215,37 @@ def test_conflicting_identity_excludes_only_affected_paths(invoke, field):
     assert direct["limiting_potential_v"] == pytest.approx(0.70)
 
 
+@pytest.mark.parametrize(("source", "field"), [
+    ("energy_source", "support_id"), ("energy_source", "system_ref"),
+    ("selected_frame", "energy_reference"), ("summary", "method_version"),
+])
+def test_selected_source_cannot_hide_an_incompatible_reaction_context(invoke, source, field):
+    doc = peroxide()
+    first, middle, last = doc["states"]
+    first[field] = last[field] = "common"
+    middle["source"] = {source: {field: "foreign"}, "attempts": [{field: "foreign"}]}
+    profile = invoke(FREE, doc)["che_profile"]
+    stepwise, _, direct = profile["series"][0]["pathways"]
+    assert stepwise["status"] == "unresolved" and stepwise["limiting_potential_v"] is None
+    assert all(step["blockers"] == [f"reaction_reference_mismatch:{field}"] for step in stepwise["steps"])
+    assert direct["limiting_potential_v"] == pytest.approx(0.70)
+    assert "document" not in profile
+    middle["source"][source][field] = "common"
+    recovered = invoke(FREE, doc)["che_profile"]
+    assert recovered["series"][0]["pathways"][0]["limiting_potential_v"] == pytest.approx(0.70)
+    assert recovered["document"]
+
+
+def test_selected_frame_reference_state_must_match_signed_row(invoke):
+    doc = peroxide()
+    doc["states"][1]["selected_frame"] = {"reference_state": "foreign"}
+    result = invoke(FREE, doc)
+    assert result["unavailable_states"] == {"OOH*": "periodic_energy_source_mismatch:reference_state"}
+    stepwise, _, direct = result["che_profile"]["series"][0]["pathways"]
+    assert stepwise["status"] == "unresolved" and stepwise["limiting_potential_v"] is None
+    assert direct["limiting_potential_v"] == pytest.approx(0.70)
+
+
 def test_missing_states_and_missing_reservoir_counts_are_distinct(invoke):
     doc = peroxide()
     doc["che_profile"]["counts"]["O*+H2O"] = dict(electrons=2, protons=2)

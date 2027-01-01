@@ -184,7 +184,7 @@ def check_energy_context(rows: Iterable[Mapping[str, object]], *, require_gibbs:
 
     def check_source(source: object) -> None:
         if isinstance(source, Mapping):
-            for layer in energy_source_layers(source):
+            for layer in reaction_source_layers(source):
                 for field in ("energy_reference", "method_version"):
                     if field in layer:
                         check(field, layer[field])
@@ -214,14 +214,18 @@ def check_energy_context(rows: Iterable[Mapping[str, object]], *, require_gibbs:
             for pool in pools:
                 if seen.setdefault(("support_formula", pool), ratio) != ratio:
                     raise ValueError("reaction_reference_mismatch:support_formula")
+        # The selected source may be the only place a slab identity is recorded.
+        # Compare it within its site pool, not against gas or unrelated pools.
+        for layer in reaction_source_layers(row):
             for field in ("support_id", "system_ref"):
-                identity = row.get(field)
-                if isinstance(identity, str) and seen.setdefault((field + "_formula", identity), ratio) != ratio:
-                    raise ValueError("reaction_reference_mismatch:support_formula")
-        for field in ("support_id", "system_ref"):
-            if field in row:
+                if field not in layer:
+                    continue
+                identity = layer[field]
                 for pool in pools:
-                    check(field, row[field], pool)
+                    check(field, identity, pool)
+                if (ratio is not None and isinstance(identity, str)
+                        and seen.setdefault((field + "_formula", identity), ratio) != ratio):
+                    raise ValueError("reaction_reference_mismatch:support_formula")
     if require_gibbs and len(static) > 1:
         check_static_series(static)
 

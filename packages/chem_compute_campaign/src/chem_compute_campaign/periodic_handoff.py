@@ -1381,7 +1381,7 @@ def check_energy_flags(record: dict[str, object]) -> None:
 def _check_energy_source(record: Mapping[str, object]) -> None:
     """A separately identified frame cannot silently replace a signed electronic input."""
     selected: dict[str, object] = {}
-    for layer in energy_source_layers(record)[1:]:
+    for layer in reaction_source_layers(record)[1:]:
         if layer.get("energy_unit", "eV") != "eV" or layer.get("unit", "eV") != "eV":
             raise ValueError("free_energy_comparability_or_unit_mismatch")
         for key in ("method_profile", "method_version", "state_id", "system_ref", "energy_reference",
