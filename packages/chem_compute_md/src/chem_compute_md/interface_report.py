@@ -162,6 +162,49 @@ def _order_file(
     )
 
 
+def _molecule_file(
+    request: Record, frames: list[Record], rows: list[Record], names: list[str], stem: str,
+) -> tuple[str, bytes]:
+    """Export one declared bonded group alongside its unchanged periodic parent frames."""
+    from ase import Atoms
+    from ase.io import write
+
+    from .msd_sites import expand_blocks
+
+    ids = request["particle_ids"]
+    first = frames[0].get("whole_molecules", [])
+    group = next((i for i, mol in enumerate(first) if mol["particle_ids"] == ids), None)
+    if group is None:
+        raise ValueError("snapshot_molecule_ids must match one complete ordered molecular group")
+    if request["molecules"]:
+        definition = request["molecules"][group]
+    else:
+        definition, = expand_blocks(request["blocks"], len(names), anchor=ids[0])
+    filename = stem + "-molecule.extxyz"
+    stream = io.StringIO()
+    for frame, row, ref in zip(frames, rows, request["sources"], strict=True):
+        mol = frame["whole_molecules"][group]
+        if mol["particle_ids"] != ids or ref["topology_sha256"] != row["topology_sha256"]:
+            raise ValueError("snapshot molecular identity mismatch")
+        info = dict(
+            md_step=frame["step"], md_time_ps=frame["time_ps"], scope="isolated_molecule",
+            **{k: v for k, v in ref.items() if k != "time_ps" and v is not None},
+        )
+        atoms = Atoms(
+            [names[i] for i in ids], positions=np.asarray(mol["positions_nm"]) * 10,
+            pbc=False, info=info,
+        )
+        atoms.new_array("topology_index", np.asarray(ids, dtype=np.int64))
+        write(stream, atoms, format="extxyz", write_results=False)
+        row["isolated_molecule"] = dict(
+            file=filename, file_frame=row["file_frame"], particle_ids=ids,
+            segment_sha256=ref["segment_sha256"], definition=definition,
+            unit="Angstrom", pbc=False,
+            scope="Single bonded image, not the periodic system or a restart. No environment, charge or spin assigned.",
+        )
+    return filename, stream.getvalue().encode()
+
+
 def _snapshots(
     raw: Record,
     condition: int,
@@ -277,6 +320,8 @@ def _snapshots(
                 )
                 index[-1]["static_geometry"] = geometry
         files.append((filename, stream.getvalue().encode()))
+        if topology and "molecule_export" in topology:
+            files.append(_molecule_file(topology["molecule_export"], frames, index, names, stem))
     return files, index
 
 

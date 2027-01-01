@@ -336,6 +336,10 @@ OpenMM 8.6 的 [DCDReporter](https://github.com/openmm/openmm/blob/master/wrappe
 
 查看 `slab_exchange.initial/final` 和 `changes[].entered/left` 中的全局粒子 ID 组。前 100 个发生变化的相邻观测区间附带 `turnover_frames`，检查 omitted_intervals；把选中一对原样传给同一工具的 `extract_turnover`（去掉 slab_exchange），按 particle_ids 在 indexed_snapshots[].whole_molecules 取完整结构。首尾截断，跨帧或抽稀漏掉的再进出未知；相同端点不证明连续停留。仅报告观测时间夹区，不推断精确跃迁时刻、驻留寿命或收敛性。
 
+**导出进出薄层的完整水结构。** 沿用上一步的分子图与原轨迹，取 `changes[i].turnover_frames` 作为 `extract_turnover`，把该事件 `entered` 或 `left` 的一组完整、有序全局 ID 原样填入 `profile_report.snapshot_molecule_ids`（例如 `[0,1,2]`，不要只填氧）。入口仍是 `md_analysis_interface`，`project_root` 下用相对文件路径，`execute=true`，`profile_report` 填新 destination、label、`export_snapshots=true` 和按已核拓扑逐项明确的 `snapshot_elements`。一次导出一个已声明的分子，保留所选的一帧或前后两帧。工具核验来源与分子完整性，不代替核对所选 ID 是否属于目标事件。
+
+`manifest.json` 的 `conditions[].snapshot_index[].isolated_molecule` 指向非周期 `*-molecule.extxyz`（Å），保留选中分子图与质量；文件内按 topology_index、源段和帧、步号、ps、轨迹及拓扑散列回查。按键还原单帧分子，不是连续轨迹，不含溶液环境、净电荷或自旋。另存的周期快照及可选静态几何仍是整盒原坐标，不要按未还原的跨盒坐标算键长。无需执行量化或动力学。
+
 **把换水前后帧交给量化。** XTC/TRR 首次发生同时进出时，把单个副本的 `rdf.turnover_frames`（依次为前、后；也可只取其中一项，保留数组）原样传给 `detail=msd` 的 `extract_turnover`，替代整数 `extract`。保留相同文件、拓扑、seed、时钟和绑定，配合 `molecules` 和 `shell.nearest_water`。按去重后的 joined_frame 回查，并核对来源片段、局部帧、时间和文件散列；若被窗口或 stride 排除，恢复原 discard_ps 和 stride=1，不改用邻帧。整数 `extract` 始终表示当前窗口采样后的索引，可重复，不会沿用旧窗口的时刻。核对事件示例氧与候选水的 particle_ids；最近原子选中的水未必是发生交换的水。
 
 **体相 RDF 与配位数。** 对等间隔 XTC/TRR，直接给 `md_analysis_interface` 两个零基原子组、从零起的半径边界（nm），不用准备表面和分层。下例是 1 个示意离子和 3 个水氧位点，实际索引由拓扑确定。

@@ -288,3 +288,72 @@ def test_long_site_permutation_written_once_per_run():
     np.testing.assert_array_equal(reverse[forward], np.arange(130))
     assert reverse[:65].tolist() == list(range(1, 130, 2))
     assert "source_to_label_atom_index" not in index[0]["static_geometry"]
+
+
+def test_export_event_molecule(tmp_path, router):
+    md = pytest.importorskip("mdtraj")
+    io = pytest.importorskip("ase.io")
+    _fixture(tmp_path)
+    xyz = np.zeros((4, 4, 3))
+    xyz[:, 1:, 0] = np.array([1.99, 0.02, 0.09, 0.18])[:, None]
+    xyz[:, 2, 0] += 0.1
+    xyz[:, 3, 1] += 0.1
+    path = tmp_path / "slab.xtc"
+    with md.open(str(path), "w") as f:
+        f.write(
+            xyz % 2,
+            time=np.arange(4) * 0.25,
+            step=np.arange(4),
+            box=np.tile(np.eye(3) * 2, (4, 1, 1)),
+        )
+    args = dict(
+        paths=[str(path)],
+        topology=str(tmp_path / "sites.gro"),
+        detail="msd",
+        discard_ps=0,
+        stride=1,
+        block_frames=4,
+        msd_block_max_lag_frames=2,
+        molecules=[dict(bonds=[[1, 2], [1, 3]], masses_da=[16, 16, 16])],
+    )
+    slab = dict(axis="x", bounds_nm=[0, 0.125], basis="molecule_marker", atom_indices=[1])
+    source = router(args | dict(slab_exchange=slab))
+    event = source["slab_exchange"]["changes"][0]
+    pick = args | dict(extract_turnover=event["turnover_frames"])
+    ids = event["entered"][0]
+    reply = router(pick, "event", mapping=ELEMENTS, snapshot_molecule_ids=ids)
+    rows, box, _ = _read(tmp_path / "event", reply)
+    isolated = rows[0]["isolated_molecule"]
+    assert isolated["definition"] == args["molecules"][0]
+    assert isolated["particle_ids"] == ids == [1, 2, 3]
+    assert isolated["segment_sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+    fragments = io.read(tmp_path / "event" / isolated["file"], index=":")
+    for frag, ref in zip(fragments, event["turnover_frames"], strict=True):
+        assert not frag.pbc.any() and frag.arrays["topology_index"].tolist() == ids
+        assert frag.info["md_time_ps"] == ref["time_ps"]
+        assert frag.info["segment_sha256"] == ref["segment_sha256"]
+        assert frag.info["source_frame"] == ref["source_frame"]
+        assert frag.get_distance(0, 1) == pytest.approx(1, abs=1e-5)
+    assert box[0].get_distance(1, 2) > 18
+    router(pick, "partial", mapping=ELEMENTS, error=True, snapshot_molecule_ids=[1, 2])
+    router(pick, "mixed", mapping=ELEMENTS, error=True, snapshot_molecule_ids=[0, 2, 3])
+    router(
+        args | dict(extract=[0]),
+        "unpinned",
+        mapping=ELEMENTS,
+        error=True,
+        snapshot_molecule_ids=ids,
+    )
+
+
+def test_find_event_export(router):
+    from mcp_router_catalog import chem_compute_list_tools
+
+    def found(query):
+        rows = chem_compute_list_tools(dict(server="md-analysis", query=query))["tools"]
+        return any(row["name"] == TOOL for row in rows)
+
+    assert found("把进过这层的水拿出来做后续计算")
+    assert found("提取进入选区的水分子结构")
+    assert not found("把进过这层的访客列出来")
+    assert not found("导出后续计算的能带")

@@ -338,7 +338,7 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="md_analysis_interface",
-            description="轨迹抽帧: 离子近邻、完整水分子与量化候选 (shell.nearest_water, PySCF). Read ordered local trajectories with coordinates and periodic box on every record. XTC/TRR or native formats. LAMMPS full and bulk MSD uses xu, xsu or complete image flags without nearest-image aliasing. Only plain wrapped Cartesian restart overlaps can match periodic images, counted in lammps_type_evidence.periodic_restart_frames. Right-handed triclinic or changing cell, one surface layer, normal a cross b. Zero-based indices and frames. Atomic C/N density, SEM, survival, laboratory and nonaffine MSD (detail=msd for bulk tracer atoms without a surface), optional RDF, orientation, fit and H bonds. discard_ps is absolute start time.",
+            description="轨迹抽帧: 标记进过固定选区的水分子、薄层进出区间, 导出周期盒与整分子结构。离子近邻、完整水分子与量化候选 (shell.nearest_water, PySCF). Read ordered local trajectories with coordinates and periodic box on every record. XTC/TRR or native formats. LAMMPS full and bulk MSD uses xu, xsu or complete image flags without nearest-image aliasing. Only plain wrapped Cartesian restart overlaps can match periodic images, counted in lammps_type_evidence.periodic_restart_frames. Right-handed triclinic or changing cell, one surface layer, normal a cross b. Zero-based indices and frames. Atomic C/N density, SEM, survival, laboratory and nonaffine MSD (detail=msd for bulk tracer atoms without a surface), optional RDF, orientation, fit and H bonds. discard_ps is absolute start time.",
             input_schema=object_schema(
                 {
                     "project_root": {"type":"string","minLength":1},
@@ -348,6 +348,7 @@ def tools() -> list[ToolSpec]:
                         "label":{"type":"string","minLength":1,"maxLength":80},
                         "save_resume_state":{"type":"boolean","default":False,"description":"For successful XTC/TRR streaming analyses, save the full packed checkpoint (32 MiB before compression) in the report and return resume_file instead of inline state."},
                         "export_snapshots":{"type":"boolean","default":False},
+                        "snapshot_molecule_ids":{**indices,"uniqueItems":True,"description":"With export_snapshots and extract_turnover, additionally write a nonperiodic whole molecule extxyz (angstrom). Copy one complete group of ordered particle IDs from slab_exchange changes entered or left. Periodic snapshot and static_geometry_format still cover the entire box."},
                         "static_geometry_format":{"enum":["vasp","cp2k","qe"],"description":"With export_snapshots, also publish one geometry per selected frame (max 128 per run). Not an input deck or computed label."},
                         "vasp_species_order":{"type":"array","items":{"type":"string","minLength":1},"minItems":1,"maxItems":118,"uniqueItems":True,"description":"Required for VASP only, group sites stably in this species order and record both permutations."},
                         "snapshot_elements":{"type":"array","minItems":1,"items":object_schema({
@@ -1367,6 +1368,12 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
             raise ValueError("interface destination_already_exists") from exc
         comparison["msd_comparison"] = motion
         comparison["export_snapshots"] = (report or {}).get("export_snapshots", False)
+        molecule_ids = (report or {}).get("snapshot_molecule_ids")
+        if molecule_ids is not None and (
+            not comparison["export_snapshots"] or saved or not options.get("extract_turnover")
+            or not (options.get("molecules") or options.get("molecule_blocks"))
+        ):
+            raise ValueError("snapshot_molecule_ids requires fresh molecular extract_turnover and export_snapshots")
         comparison["static_geometry_format"] = (report or {}).get("static_geometry_format")
         comparison["vasp_species_order"] = (report or {}).get("vasp_species_order")
         if (report or {}).get("snapshot_elements") and (
@@ -1458,6 +1465,11 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
 
         snapshot_identity = _identity(options["topology"])
         data = snapshot_topology(options["topology"], snapshot_identity, report.get("snapshot_elements"))
+        if molecule_ids is not None:
+            data["molecule_export"] = dict(
+                particle_ids=molecule_ids, sources=options["extract_turnover"],
+                molecules=options.get("molecules"), blocks=options.get("molecule_blocks"),
+            )
         comparison["snapshot_topology_data"] = data
         if (
             options.get("detail") in ("rdf", "msd") and "native" not in options and data["elements"]
