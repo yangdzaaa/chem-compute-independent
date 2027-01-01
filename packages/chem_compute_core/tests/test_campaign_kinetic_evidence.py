@@ -1521,6 +1521,9 @@ def test_batch_net_amounts_from_sampled_liquid_inventory(run):
         "full": [start, sample, refill, end], "missing": [start, sample, refill, "final,600,,3"],
         "duplicate": [start, sample, sample, refill, end], "reversed": [start, refill, sample, end],
         "terminal": [start, sample, refill, "sample,600,1,3", end], "volume": [start, sample, end],
+        "post": [start, sample, refill, "sample,600,1,3", "final,600,8,3"],
+        "mixed": [start, sample, refill, "sample,600,1,2", "final,600,8,3"],
+        "unknown": [start, sample, "refill,200,1,", "sample,600,1,3", "final,600,8,3"],
     }
     sheet.write_text(header + "".join(
         f"{key},cell,HCOO-,{event},-0.4,RHE,0,600,0,600,10,q-{key}\n"
@@ -1547,3 +1550,13 @@ def test_batch_net_amounts_from_sampled_liquid_inventory(run):
     run(dict(data, unit="mol"), "liquid_inventory_requires_batch_umol")
     data["flow_table"]["condition_id"] = "terminal"
     run(data, "invalid_or_duplicate_liquid_event")
+    data["flow_table"]["liquid_inventory"] = "final_after_sample"
+    run(data, "unexplained_liquid_volume_change")
+    for condition, reason in [("full", "terminal_sample_required"), ("mixed", "concentration_mismatch"),
+                              ("unknown", "missing_or_invalid_liquid_measurement")]:
+        data["flow_table"]["condition_id"] = condition
+        run(data, reason)
+    data["flow_table"]["condition_id"] = "post"
+    post = run(data)
+    assert post["flow_table"]["liquid_inventory"] == "final_after_sample"
+    assert post["faradaic"]["efficiency_fractions"] == result["faradaic"]["efficiency_fractions"]
