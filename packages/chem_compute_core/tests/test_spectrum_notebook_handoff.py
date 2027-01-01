@@ -245,6 +245,19 @@ def test_selected_dipole_receipt_preserves_area_without_promoting_to_full_ir(tmp
         xyz = np.array([atom[1] for atom in task["geometry"]["atom"]])
         assert task["geometry"]["unit"] == "Bohr"
         np.testing.assert_allclose(xyz, mol.atom_coords() + task["signed_step_bohr_sqrt_u"]*modes["norm_mode"][0])
+    # A reviewed vibration is not a claim about a single bond.
+    mode = dict(mode_1based=2, wavenumber_cm1=freq[1], log_sha256=pins["r.json"])
+    requested = dict(mode=mode, steps_bohr_sqrt_u=[.001, .002])
+    explicit = replay(dict(plan, plan_dipoles=requested))
+    assert not explicit["bond_assigned"] and "bond" not in explicit["receipt_template"]
+    assert not explicit["executed"] and len(explicit["missing"]) == 4
+    np.testing.assert_allclose(explicit["receipt_template"]["q"], modes["norm_mode"][1])
+    for conflict in (dict(mode_1based=1), dict(mode_1based=0), dict(log_sha256=pins["q.npy"]),
+                     dict(wavenumber_cm1=freq[1]*.95)):
+        with pytest.raises(ValueError):
+            replay(dict(plan, plan_dipoles=dict(requested, mode={**mode, **conflict})))
+    with pytest.raises(ValueError, match="not both"):
+        replay(dict(plan, plan_dipoles=dict(requested, bond=[0, 1])))
     template["values"][1]["minus_D"] = [0, 0, 0]  # zero dipole is not a missing value
     Path("partial.json").write_text(json.dumps(template))
     plan["sha256"]["partial.json"] = hashlib.sha256(Path("partial.json").read_bytes()).hexdigest()
@@ -287,6 +300,7 @@ def test_experimental_ir_csv_retains_overlapping_candidates_and_raw_positions(tm
         assert discover("红外实验表和计算峰怎么对比?")[0]["name"] == overlay["name"]
         assert discover("SMILES: CCO 怎么获得红外峰?")[0]["name"] == "chem_compute_research_orchestrate"
         assert not discover("室温下怎么修红外遥控器?")
+        assert discover("有没有比 OH 伸缩更合适的识别峰?")[0]["name"] == "spectroscopy_broaden_ir"
 
         def compare(**overrides):
             args = dict(project_root=str(root), experimental_csv=source.name, tolerance=2)

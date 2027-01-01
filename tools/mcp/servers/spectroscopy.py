@@ -28,6 +28,7 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             "spectroscopy_broaden_ir",
+            "用相同线宽预览 OH 伸缩与指纹区的候选识别峰;缺强度时仅示峰位。 "
             "Generate Gaussian-broadened IR data on x_min + i*step through x_max inclusive "
             "when aligned. Peak intensities are heights, not integrated areas. "
             "Omitting intensity uses height 1 for a position preview, not predicted IR strength. "

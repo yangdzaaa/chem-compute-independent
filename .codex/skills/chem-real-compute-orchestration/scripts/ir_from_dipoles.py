@@ -37,8 +37,19 @@ def strength(sample):
     return step, intensity
 
 
-def plan_dipoles(request, state, coords, masses, freq, modes, directions, dipoles, inputs):
-    """Read-only task fragments for an isolated stretch on a reviewed zero-based bond."""
+def select_mode(request, coords, masses, freq, modes, log_sha256):
+    """A reviewed fingerprint mode need not be assignable to an isolated bond."""
+    if "mode" in request:
+        check("bond" not in request, "choose a mode or bond, not both")
+        selected = request["mode"]
+        index = selected["mode_1based"]
+        check(selected["log_sha256"] == log_sha256, "selected mode geometry source mismatch")
+        check(type(index) is int and 1 <= index <= len(freq), "invalid selected mode")
+        k = index - 1
+        check(abs(float(array(selected["wavenumber_cm1"], ())) - freq[k]) < 1e-4
+              and (abs(freq - freq[k]) < .001).sum() == 1,
+              "check raw wavenumber, mode order or degeneracy")
+        return k, {}, dict(selection="reviewed_vibration", bond_assigned=False)
     i, j = request["bond"]
     check(i != j and all(type(k) is int and 0 <= k < len(masses) for k in (i, j)), "check bond indices")
     axis = coords[j] - coords[i]
@@ -50,6 +61,12 @@ def plan_dipoles(request, state, coords, masses, freq, modes, directions, dipole
     runner = np.delete(projection, k).max(initial=0)
     check(projection[k] >= .85 and runner <= .5 and (abs(freq - freq[k]) < .001).sum() == 1,
           "mixed_or_degenerate_stretch")
+    return k, dict(bond=[i, j]), dict(projection=float(projection[k]), runner_up=float(runner))
+
+
+def plan_dipoles(request, state, coords, masses, freq, modes, directions, dipoles, inputs, log):
+    """Only preview signed dipole tasks, in the original Cartesian frame."""
+    k, bond, evidence = select_mode(request, coords, masses, freq, modes, inputs[log])
     q = directions[k]
     check(min(np.linalg.norm(modes[k] - q), np.linalg.norm(modes[k] + q)) < 1e-6,
           "archived direction mismatch")
@@ -77,10 +94,9 @@ def plan_dipoles(request, state, coords, masses, freq, modes, directions, dipole
                 tasks.append(dict(signed_step_bohr_sqrt_u=float(sign*step), field=key,
                                   geometry=dict(atom=atom, charge=state["charge"], spin=state["spin"], unit="Bohr")))
         values.append(entry)
-    return dict(executed=False, quantity="fixed_geometry_dipole_Debye", projection=float(projection[k]),
-                runner_up=float(runner), missing=tasks,
+    return dict(executed=False, quantity="fixed_geometry_dipole_Debye", missing=tasks, **evidence,
                 receipt_template=dict(inputs=inputs, mode_1based=k+1, wavenumber_cm1=float(freq[k]),
-                                      bond=[i, j], q=q.tolist(), values=values))
+                                      q=q.tolist(), values=values, **bond))
 
 
 def replay(spec):
@@ -143,7 +159,7 @@ def replay(spec):
         directions = array(np.load(io.BytesIO(read(source)), allow_pickle=False), (len(freq), n, 3))
         if planning:
             plan = plan_dipoles(spec["plan_dipoles"], state, coords, masses, freq, modes["norm_mode"],
-                                directions, dipoles, inputs)
+                                directions, dipoles, inputs, log)
             return dict(model=model, sha256=spec["sha256"], **plan)
         index = dipoles["mode_1based"]
         check(type(index) is int and 1 <= index <= len(freq), "invalid selected mode")
