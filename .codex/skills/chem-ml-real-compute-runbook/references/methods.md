@@ -65,6 +65,17 @@ claims but keep vector errors. Retain competing geometries if signs disagree,
 the normals differ, or height and endpoint evidence conflict. Recheck the
 original geometry, label and state on `not_evaluated` or `geometry_only`.
 
+A single initial candidate with competing heights can return `partial`
+without a rank or a same-frame force comparison. Inspect
+`physical_agreement[].review_branches` by model and reported geometry hash.
+For ranked pools, `comparisons[].dft_review.candidate_ids` adds physical
+conflicts outside the consensus top K for manual review. This does not
+change K, discard other candidates, schedule work or expand the budget.
+Only compare a DFT reference with the matching geometry, not multiple
+different endpoints under one initial ID. Check
+`dft_check.missed_by_all_models` and `consensus_top_k_recall` for shared
+ranking failures. They are retrospective, not a calibrated probability.
+
 For held-out force calibration, keep all parent, material, sample, rotation
 and source identifiers through splitting. Declare the held-out metals before
 fitting. Verify that the training set excludes them. Examine independent

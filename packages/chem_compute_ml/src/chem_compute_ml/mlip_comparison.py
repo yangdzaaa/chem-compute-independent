@@ -287,6 +287,7 @@ def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:
         if conflict:
             issues.append(dict(comparison_group=group, reason="mixed_electronic_conditions", field=conflict))
             continue
+        disputed = set()
         for candidate, results in candidates.items():
             if len(results) > 1:
                 try:
@@ -299,6 +300,18 @@ def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:
                 else:
                     if group in energy_conflicts:
                         detail["advice"] = "retain_alternatives_for_dft"
+                    if detail["advice"] == "retain_alternatives_for_dft":
+                        disputed.add(candidate)
+                        # One initial ID may have multiple relaxed endpoints. Preserve
+                        # branch identities, even when they cannot share force labels.
+                        detail["review_branches"] = [
+                            dict(model=model, weight_ref=item["weight_ref"],
+                                 geometry_sha256=item["source"].get("geometry_sha256"),
+                                 height_A=item["source"].get(
+                                     "height_A", item["source"].get("adsorption", {}).get("com_height_A")
+                                 ))
+                            for model, item in sorted(results.items())
+                        ]
                     diagnostics.append(dict(comparison_group=group, candidate_id=candidate, **detail))
         if group in energy_conflicts:
             issues.append(dict(comparison_group=group, reason=energy_conflicts[group]))
@@ -400,6 +413,12 @@ def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:
                     for model in model_results
                 },
                 "consensus_top_k_candidate_ids_including_boundary_ties": consensus_top_k,
+                "dft_review": dict(
+                    candidate_ids=sorted(set(consensus_top_k) | disputed),
+                    additional_disputed_ids=sorted(disputed.difference(consensus_top_k)),
+                    scope="Consensus plus physical conflicts before DFT. Review all disputed branches; "
+                          "not a rejection rule, a budget increase or an execution request.",
+                ),
                 "top_k": top_k,
                 "candidates": candidate_summaries,
             }
@@ -450,7 +469,9 @@ def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:
         "status": "ok"
         if (standalone or comparisons) and not unassigned_rows and not issues and not limited
         else "partial"
-        if audits or comparisons or any(d["force_comparison"] == "raw" for d in diagnostics)
+        if audits or comparisons or any(
+            d["force_comparison"] == "raw" or d["height_span_A"] is not None for d in diagnostics
+        )
         else "blocked",
         "comparison_group_count": len(comparisons),
         "comparisons": comparisons,
@@ -721,9 +742,19 @@ def _check_reference(comparison, candidates, rows, tolerance):
             if squared
             else None,
         )
+    consensus = set(comparison["consensus_top_k_candidate_ids_including_boundary_ties"])
+    missed_by_all = sorted(best.intersection(*(model["missed_dft_top_k"] for model in models.values())))
     return dict(
         status="compared",
         decision_state_verified=state_verified,
+        consensus_top_k_recall=len(best & consensus) / len(best),
+        missed_by_consensus=sorted(best - consensus),
+        missed_by_all_models=missed_by_all,
+        consensus_advice=(
+            "shared_top_k_miss_retain_alternatives" if missed_by_all and len(models) > 1
+            else "consensus_missed_dft_top_k" if best - consensus
+            else "observed_recall_only_not_calibrated"
+        ),
         decision_weight=None,
         settings_hash=settings,
         energy_kind=kind,
@@ -790,6 +821,8 @@ def _agreement(rows, arguments):
     )
 
     heights = [r.get("height_A", r.get("adsorption", {}).get("com_height_A")) for r in rows]
+    if any(h is not None and (type(h) not in (int, float) or not math.isfinite(h)) for h in heights):
+        raise ValueError("invalid_height_A")
     span = float(np.ptp(heights)) if None not in heights else None
 
     def consistent(key):

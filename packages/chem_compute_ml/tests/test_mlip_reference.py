@@ -53,6 +53,18 @@ def inputs():
     return dict(result_rows=rows, dft_rows=refs, top_k=1)
 
 
+def test_shared_rank_error_is_not_calibrated_agreement():
+    args = inputs()
+    for row in args["result_rows"]:
+        row["energy_ev"] = -float(row["candidate_id"]) * (2 if row["model"] == "B" else 1)
+    comparison = mlip_compare_model_agreement(args)["comparisons"][0]
+    assert comparison["pairwise_spearman"][0]["rho"] == pytest.approx(1)
+    check = comparison["dft_check"]
+    assert check["missed_by_all_models"] == check["missed_by_consensus"] == ["0"]
+    assert check["consensus_top_k_recall"] == 0 and check["decision_weight"] is None
+    assert check["consensus_advice"] == "shared_top_k_miss_retain_alternatives"
+
+
 def test_reference_offset_invariance(monkeypatch):
     args = inputs()
     result = mlip_compare_model_agreement(args)

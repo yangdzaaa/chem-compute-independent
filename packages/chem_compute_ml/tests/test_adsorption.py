@@ -307,6 +307,18 @@ def test_model_disagreement():
     assert d["advice"] == "retain_alternatives_for_dft"
     assert d["height_span_A"] == pytest.approx(1.3)
     assert d["direction"][0]["excluded"] == 1
+    split = [dict(r, geometry_sha256=r["model"] * 64) for r in rows if r["candidate_id"] == "1"]
+    near = [dict(r, height_A=2.36, site="top") for r in rows if r["candidate_id"] == "0"]
+    single = mlip_compare_model_agreement(dict(result_rows=split, height_tolerance_A=.2))
+    assert single["status"] == "partial" and not single["comparisons"]
+    diagnosis = single["physical_agreement"][0]
+    assert [r["height_A"] for r in diagnosis["review_branches"]] == [2.35, 2.42, 3.65]
+    assert "direction" not in diagnosis
+    report = mlip_compare_model_agreement(dict(result_rows=near + split, height_tolerance_A=.2, top_k=1))
+    group = report["comparisons"][0]
+    assert group["consensus_top_k_candidate_ids_including_boundary_ties"] == ["0"]
+    assert group["dft_review"]["candidate_ids"] == ["0", "1"]
+    assert group["dft_review"]["additional_disputed_ids"] == ["1"]
     rows[0]["geometry_sha256"] = "different"
     assert (
         "direction"
