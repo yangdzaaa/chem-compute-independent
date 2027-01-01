@@ -245,7 +245,8 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                 }
             return _gas_workload_handoff(scope, requested)
         allowed.add("source_path")
-    solvent_inventory = reuse and "source_path" in scope and len(sources) <= 2
+    compare_media = reuse and "source_path" in scope and len(sources) == 4 and _water_order_review(question)
+    solvent_inventory = reuse and "source_path" in scope and (len(sources) <= 2 or compare_media)
     allowed_engines = ("gaussian", "orca", "pyscf") if water_pair or solvent_inventory else ("gaussian", "orca")
     if (set(scope) - allowed
             or (conflicts and (not batch or "engine" in scope))
@@ -386,7 +387,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
             if not all(r["engine"] == "pyscf" for r in routes.values()):
                 return None
             if solvent_logs:
-                if not solvent_inventory or len(solvent_logs) != len(routes):
+                if not solvent_inventory or len(solvent_logs) != (2 if compare_media else len(routes)):
                     return None
                 try:
                     with files.open_binary(scope["source_path"]) as stream:
@@ -406,7 +407,9 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                     "next_action": (
                         "在 geometry_template 补齐核实的 smiles、charge、multiplicity、rmsd_angstrom 和必要的 atom_maps。"
                         "读取 single_point_review 的匹配候选;不按文件名或先后认领。核实来源、电子模型及实际 exit_code 后"
-                        "才用 review_template 替换 single_point_review 并复读。未匹配不代表没运行。" + guidance
+                        "才用 review_template 替换 single_point_review 并复读。未匹配不代表没运行。"
+                        + ("两种介质都按同一 selection 的第二项减第一项,检查 gas_comparison。" if compare_media else "")
+                        + guidance
                     ),
                 }
             if not water_pair:

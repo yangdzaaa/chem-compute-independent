@@ -10604,3 +10604,49 @@ def test_research_pyscf_water_missing_single_point_reuses_one_receipt(analysis):
     policy["sources"] = {a: receipts[0]}
     request["parameters"].update(charge=1, multiplicity=2)
     assert call(**request)["blockers"] == ["smiles_charge_or_multiplicity_mismatch"]
+
+
+def test_research_formic_gas_and_ddcosmo_gaps_share_frames_and_sign(analysis):
+    """Archived gas RRHO logs supply only their SCF energies in this comparison."""
+    from pathlib import Path
+
+    root, call = analysis
+    xyz = root / "both-media.xyz"
+    for name in ("trans", "cis", "cis-ddcosmo", "trans-ddcosmo"):
+        raw = (Path(__file__).parent / "fixtures" / "pyscf" / (name + ".txt")).read_bytes()
+        (root / (name + ".log")).write_bytes(raw)
+    with xyz.open("w") as stream:
+        for name in ("trans", "cis"):
+            print(5, name, sep="\n", file=stream)
+            for line in (root / (name + ".log")).read_text().splitlines():
+                if " AA " in line and " Bohr " in line:
+                    print(*line.split()[2:6], file=stream)
+    logs = dict(a="cis-ddcosmo.log", b="trans.log", c="cis.log", d="trans-ddcosmo.log")
+    plan = call(tool="chem_compute_research_orchestrate", research_question="气相还是水里哪个构象更稳定?",
+                available_resources=dict(source_path=xyz.name, local_outputs=logs), execute=True)
+    assert not plan["side_effects_executed"] and not plan["plan"]["steps"]
+    args = plan["analysis_handoff"]["geometry_template"]
+    args["parameters"].update(smiles="C(O)=O", charge=0, multiplicity=1, rmsd_angstrom=.1, symmetry_aware=True)
+    proposed = call(**args)["single_point_review"]
+    assert "gas_comparison" not in proposed
+    policy = args["parameters"]["single_point_review"] = proposed["review_template"]
+    gas = policy["gas_sources"]
+    for source in (*policy["sources"].values(), *gas.values()):
+        source["exit_code"] = 0
+    for sign in (1, -1):
+        report = call(**args)["single_point_review"]
+        assert all("run_template" not in row for row in report["observations"])
+        gaps = report["gas_comparison"]
+        assert gaps["gas_second_minus_first_kj_mol"] == pytest.approx(sign * 25.648858)
+        assert gaps["solvent_second_minus_first_kj_mol"] == pytest.approx(sign * 9.811042)
+        assert gaps["solvent_minus_gas_gap_kj_mol"] == pytest.approx(sign * -15.837815)
+        assert not gaps["population_inferred"]
+        policy["selection"]["frame_indices"].reverse()
+    a, b = gas
+    gas[a], gas[b] = gas[b], gas[a]
+    assert call(**args)["blockers"] == ["pyscf_input_geometry_mismatch"]
+    gas[a], gas[b] = gas[b], gas[a]
+    path = root / gas[a]["path"]
+    path.write_text(path.read_text().replace("basis = 6-31g*", "basis = sto-3g"))
+    gas[a]["expected_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+    assert call(**args)["blockers"] == ["pyscf_printed_gas_rhf_model_required"]

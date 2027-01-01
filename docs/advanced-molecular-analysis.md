@@ -273,3 +273,12 @@ Windows 程序、DLL 与真实数值验收待用户提供后端后执行。
 按打印的原子行、Å 坐标和电子态查找匹配，不自动旋转或猜同元素对应。
 `review_template` 仅建议来源；需核实项目归属、模型和运行回执，并逐项补入真实 `exit_code`
 后才能替换原 `single_point_review` 复核。没有退出证据不等于计算失败或需要重算。
+
+若已有同一对几何的两份气相 RHF 日志和两份 ddCOSMO 日志，研究入口可将四份
+`local_outputs` 与同一双帧 `source_path` 交给上述流程。核实 `review_template` 的
+`gas_sources`（气相）和 `sources`（溶剂）分别对应同样两个候选，并补齐四份退出回执。
+`gas_comparison` 的两个差值均为 `selection.frame_indices` 的第二项减第一项，
+`solvent_minus_gas_gap_kj_mol` 为溶剂差值减气相差值。只读同方法、基组、电子态和
+几何上的收敛电子能；各自的 SCF 收敛阈值见 `observations` 及其 `gas_point`。
+即便气相日志另含 Gibbs 能，也不与溶剂电子能相减。各相丰度还需相应的极小值、
+热修正、构象覆盖与简并度，并明确温度和标准态。

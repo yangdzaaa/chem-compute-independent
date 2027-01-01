@@ -667,7 +667,9 @@ def _water_order_review(goal: str) -> bool:
     return bool(
         re.search(r"构象|\bconformers?\b", goal)
         and re.search(r"水溶液|水相|水中|水里|\b(?:water|aqueous)\b", goal)
-        and re.search(r"稳定(?:性)?(?:顺序|次序|排序)|\bstability (?:order|ranking)\b", goal)
+        and (re.search(r"稳定(?:性)?(?:顺序|次序|排序)|\bstability (?:order|ranking)\b", goal)
+             or (re.search(r"气相|\bgas[- ]phase\b", goal)
+                 and re.search(r"更稳定|最稳定|稳定性|\b(?:more stable|stability)\b", goal)))
         and not _new_quantum_run_requested(goal)
     )
 
