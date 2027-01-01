@@ -2211,6 +2211,7 @@ def _task_history_event(values: JsonDict, event_id: str, project: Path) -> JsonD
 
 def _task_history_records(
     values: JsonDict, event_ids: set[str], project: Path, *, retained_only: bool = False,
+    include_submissions: bool = False,
 ) -> Iterator[JsonDict]:
     """Resolve requested revisions in one forward replay of the native history."""
     key = _task_authority_key(values)
@@ -2264,7 +2265,10 @@ def _task_history_records(
                 raise ValueError("task_authority_event_identity_invalid")
         elif isinstance(payload.get("record"), dict):
             reconstructed = deepcopy(_checked_task_payload(key, payload)["record"])
-        if reconstructed.get("event_id") in event_ids:
+        if reconstructed.get("event_id") in event_ids or (
+            include_submissions and reconstructed.get("action") == "submit"
+            and reconstructed.get("status") == "submitted" and reconstructed.get("job_ids")
+        ):
             yield _task_record_for_project(reconstructed, project)
             if retained_only:
                 event_ids.remove(reconstructed["event_id"])

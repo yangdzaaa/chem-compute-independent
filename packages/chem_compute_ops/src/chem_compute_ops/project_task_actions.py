@@ -118,6 +118,32 @@ def scheduler_uses_utc(record: dict[str, Any]) -> bool:
     return bool(identity.get("submission_received_at_utc") or identity.get("submit_time_clock") == "UTC")
 
 
+def _submission_stamp(arguments: dict[str, Any], record: dict[str, Any], clock: str) -> int | None:
+    """Never substitute a monitor check, adoption or download for a submission."""
+    jobs = list(map(str, record.get("job_ids") or []))
+    if not jobs:
+        return None
+    if clock == "scheduler_submit":
+        identity = record.get("scheduler_identity") or {}
+        stamp = identity.get("submit_time")
+        if (jobs == [str(identity.get("job_id"))] and valid_submit_time(stamp)
+                and scheduler_uses_utc(record) and not _store.scheduler_identity_rejection(record)):
+            return _store._result_instant_ns(stamp + "Z")
+        return None
+    if not record.get("calculation_id") or not _task_authority_available(arguments):
+        return None
+    # Limit history replay to this page and the requested batch. Later edits
+    # and polling cannot redate an accepted submission or turn intent into one.
+    request = dict(arguments, task_id=record["task_id"])
+    project = Path(configured_authorization_context(arguments)["project_root"])
+    for event in _store._task_history_records(request, set(), project, include_submissions=True):
+        if event["recorded_at_ns"] > record["recorded_at_ns"]:
+            break
+        if event.get("calculation_id") == record["calculation_id"]:
+            return event["recorded_at_ns"]
+    return None
+
+
 def scheduler_accounting_format(fields: str) -> str:
     """Request optional columns only when the target's sacct advertises them."""
     requested = " ".join(SLURM_ACCOUNTING_IDENTITY)
@@ -440,8 +466,19 @@ class _ProjectTaskActions:
         criteria = arguments.get("review_filter")
         if criteria is not None and (view != "results" or "task_id" in arguments
                                      or "record_ref" in arguments or not isinstance(criteria, dict)
-                                     or not criteria or set(criteria) - {"findings", "labels", "task_family", "stage"}):
+                                     or not criteria or set(criteria) - {"findings", "labels", "task_family", "stage", "submission_window"}):
             return self.blocked("review_filter_requires_results_page")
+        window = (criteria or {}).get("submission_window")
+        missing_times = []
+        if "submission_window" in (criteria or {}):
+            try:
+                if not isinstance(window, dict) or set(window) != {"start", "end", "clock"}:
+                    raise ValueError
+                start, end = (_store._result_instant_ns(window[k]) for k in ("start", "end"))
+                if not 0 <= start < end < 2**63 or window["clock"] not in ("first_submit_record", "scheduler_submit"):
+                    raise ValueError
+            except (ValueError, TypeError, KeyError):
+                return self.blocked("invalid_submission_window")
         if "labels" in arguments and view != "annotate":
             return self.blocked("labels_require_annotation")
         read_view = view in {"summary", "results", "full"}
@@ -494,6 +531,14 @@ class _ProjectTaskActions:
                         or any(review["labels"].get(k) not in choices
                                for k, choices in criteria.get("labels", {}).items())):
                     return None
+                if window:
+                    stamp = _submission_stamp(arguments, record, window["clock"])
+                    if stamp is None:
+                        missing_times.append(record["task_id"])
+                        return None
+                    if not start <= stamp < end:
+                        return None
+                    review["submission_time_ns"] = stamp
             return project_fields(row)
 
         with project_authorization_scope(
@@ -510,6 +555,8 @@ class _ProjectTaskActions:
                 "task_ids": [row["task_id"] for row in result["tasks"]],
                 "live_state_verified": False, "side_effects_executed": False,
             }
+            if window:
+                result["selection"].update(submission_window=window, unverified_submission_time_task_ids=missing_times)
         scope = {k: arguments[k] for k in (
             "review_filter", "job_ids", "target", "result_window", "result_refs",
             "project_root", "task_id", "task_ids", "record_ref", "engine", "cursor", "limit", "fields"

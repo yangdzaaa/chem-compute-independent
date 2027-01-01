@@ -56,7 +56,7 @@ def project_task_tools(executor: Any, *, facade: Any=None) -> Any:
         ToolSpec(
             "chem_compute_project_tasks",
             "恢复中断作业、接着做上次的批次: 分页核对已有结果和待处理任务。"
-            "result_window 只查回收和分析事件, 不代表整批。"
+            "按提交或入队时间查 review_filter.submission_window, 同批用已绑定 labels。result_window 只查回收和分析事件。"
             "Read a task card, project page, ordered task_ids or current Slurm job_ids. Use next_call when present. "
             "Use results for stored metrics, result_window for dated collection/analysis events, full for inputs.",
             object_schema(
@@ -129,6 +129,19 @@ def project_task_tools(executor: Any, *, facade: Any=None) -> Any:
                                        "Check review.collection.empty for verified zero-byte files; inspect the job output rather than retrying an unchanged source. "
                                        "For partial collection check review.collection.expected_names against the original scope before retrying.",
                         "properties": {
+                            "submission_window": {
+                                "type": "object", "additionalProperties": False, "required": ["clock", "start", "end"],
+                                "description": "ISO 8601 with offset, start inclusive, end exclusive. first_submit_record: "
+                                               "first retained submitted event for the current calculation (project receipt, "
+                                               "not dispatch). scheduler_submit: bound UTC Slurm SubmitTime, possibly requeued. "
+                                               "Combine with labels.batch_id only if recorded. See selection.unverified_submission_time_task_ids "
+                                               "for missing evidence on each page. Returns current cards, not historical events.",
+                                "properties": {
+                                    "clock": {"type": "string", "enum": ["first_submit_record", "scheduler_submit"]},
+                                    "start": {"type": "string", "maxLength": 40},
+                                    "end": {"type": "string", "maxLength": 40},
+                                },
+                            },
                             **{k: {"type": "array", "minItems": 1, "maxItems": 100,
                                    "items": {"type": "string", "minLength": 1}}
                                for k in ("task_family", "findings", "stage")},

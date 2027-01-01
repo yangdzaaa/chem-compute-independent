@@ -166,3 +166,81 @@ def test_native_projection_agrees_with_mcp_without_rejoining_latest_job(project,
         assert row["job_ids"] == ["124"] and row["stage"] == "running"
         assert "logs" not in row and "missing_fields" not in row
         assert compare(**query, if_task_version=first["task_version"])["not_modified"]
+
+
+def test_submission_window_keeps_current_cards_and_distinguishes_queue_and_results(project, monkeypatch):
+    from datetime import datetime
+    from types import SimpleNamespace
+
+    from chem_compute_ops import project_task_events
+
+    server, base, _ = project
+    tools = server.build_tools("compute")
+    root = base["project_root"]
+    window = dict(start="2035-06-04T00:00:00+08:00", end="2035-06-11T00:00:00+08:00")
+    start, end = (int(datetime.fromisoformat(s).timestamp()) * 10**9 for s in window.values())
+    monkeypatch.setattr(project_task_events, "time", SimpleNamespace(time_ns=lambda: now))
+
+    def tasks(**kw):
+        result = server.invoke_mcp_tool("compute", "chem_compute_project_tasks", tools,
+                                        dict(project_root=root, **kw), execution_mode="assist")
+        assert result["call_status"] == "ok", result.get("error")
+        return result["payload"]
+
+    for i, name in enumerate(("older", "uncollected", "offline", "another", "undated", "later")):
+        args = dict(base, task_id=name, remote_workdir=base["remote_root"] + "/" + name)
+        job = str(401 + i)
+        now = {"older": start - 10**12, "uncollected": start, "later": end}.get(name, start + 60 * 10**9)
+        # Receipt at local midnight, but scheduler SubmitTime one second earlier.
+        submitted = {"older": "2035-06-03T15:43:19", "uncollected": "2035-06-03T15:59:59",
+                     "later": "2035-06-10T15:59:59"}.get(name, "2035-06-03T16:01:00")
+        if name == "undated":
+            save_task_event(args, action="status", result=dict(status="running", job_id=job))
+        else:
+            save_task_event(args, action="submit", result=dict(
+                status="submitted", job_id=job,
+                scheduler_identity=dict(job_id=job, submit_time=submitted, submit_time_clock="UTC"),
+            ))
+        if name == "older":
+            now = start + 10
+            save_task_event(args, action="collect", result=dict(status="collected"))
+            save_task_event(args, action="analyze", result=dict(status="ok"))
+        now = end + 1000
+        assert tasks(task_id=name, view="annotate", note="batch",
+                     labels={"batch_id": "B" if name == "another" else "A"})["status"] == "recorded"
+        if name == "offline":
+            save_task_event(args, action="status", result=dict(status="unknown", job_ids=[job],
+                                                               blockers=["remote_unreachable"]))
+        if name == "uncollected":
+            save_task_event(args, action="status", result=dict(status="completed", job_ids=[job],
+                                                               scheduler_terminal_confirmed=True))
+
+    def selected(clock):
+        query = dict(view="results", limit=2, fields=["review", "next_call"],
+                     review_filter={"labels": {"batch_id": ["A"]}, "submission_window": dict(window, clock=clock)})
+        cards, missing = {}, []
+        while True:
+            page = tasks(**query)
+            assert page["status"] == "ok", page
+            missing.extend(page["selection"]["unverified_submission_time_task_ids"])
+            for row in page["tasks"]:
+                assert row["task_id"] not in cards
+                cards[row["task_id"]] = row
+            if not page["has_more"]:
+                break
+            query["cursor"] = page["next_cursor"]
+        assert missing == ["undated"]
+        return cards
+
+    received = selected("first_submit_record")
+    assert set(received) == {"uncollected", "offline"}
+    assert received["uncollected"]["review"]["submission_time_ns"] == start
+    assert received["uncollected"]["next_action"] == "collect"
+    assert received["offline"]["next_action"] == "monitor"
+    assert received["offline"]["blockers"] == ["remote_unreachable"]
+    assert set(selected("scheduler_submit")) == {"offline", "later"}
+    events = tasks(view="results", result_window=window)["tasks"]
+    assert [event["last_action"] for event in events] == ["analyze", "collect"]
+    assert all(event["task_id"] == "older" and event["historical"] for event in events)
+    invalid = dict(window, clock="scheduler_submit", end=window["start"])
+    assert tasks(view="results", review_filter={"submission_window": invalid})["status"] == "blocked"
