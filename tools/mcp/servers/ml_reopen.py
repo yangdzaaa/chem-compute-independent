@@ -39,6 +39,15 @@ class SavedRegression(BaseModel):
     expected_file_sha256: str = Field(pattern="^[0-9a-f]{64}$")
 
 
+class EmtRefit(BaseModel):
+    """Refit a fixed-split mixed RF from its saved training and checked feedback receipts."""
+
+    model_config = SavedRegression.model_config
+    operation: Literal["grouped_regression_v1"]
+    before: SavedRegression
+    emt_feedback: SavedRegression
+
+
 class SavedSparseLayer(SavedRegression):
     """One exported forest in a saved sparse_multiobjective_v1 panel."""
 
@@ -115,7 +124,7 @@ def previous_sparse_panel(project: Path, locator: JsonDict) -> JsonDict:
 
 def read_feedback(project: Path, source: SavedRegression) -> JsonDict:
     stored = _read_project_json(project, source)
-    if "receipt" in stored:
+    if "receipt" in stored or "result" in stored:
         stored = _receipt(stored, operation="predict_grouped_v1")
     return dict(
         plan=stored["candidate_table"]["follow_up"] if "candidate_table" in stored else stored["plan"],

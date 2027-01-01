@@ -208,6 +208,23 @@ def test_emt_receipt_feedback_by_sample_not_result_order(workflow: tuple[Path, I
         assert labels[key] == response["prescreen_receipt"]["candidate_scores"][0]["score"]
     record = dict(plan=returned["receipt"]["candidate_table"]["follow_up"], feedback=result)
     original = _save(project / "original-round.json", record)
+    direct = dict(operation="grouped_regression_v1", before=body["arguments"]["request"]["artifact"],
+                  emt_feedback=_save(project / "accepted.json", returned))
+    refit = ml(direct)
+    assert refit.get("training_executed"), str(refit)[:500]
+    updated = refit["receipt"]
+    assert updated["artifact_sha256"] == again["artifact_sha256"]
+    assert updated["feedback_round"]["error_direction"] == "higher"
+    assert updated["budget_guidance"]["model_driven_expansion"] == "pause_no_fixed_test_improvement"
+    pool = updated["remaining_pool"]
+    assert pool["new_calculations"] == 0 and not pool["automatic_budget_granted"]
+    expected = sorted((row["prediction"], row["sample_id"]) for row in again["candidates"])
+    assert [(row["prediction"], row["sample_id"]) for row in pool["prediction_order"]] == expected
+    assert len(expected) == 11 and not {first, second}.intersection(k for _, k in expected)
+    wrong = dict(result, csv_preview=dict(changed, content=changed["content"] + " "))
+    corrupted = _save(project / "bad-preview.json", dict(record, feedback=wrong))
+    refused = ml(dict(direct, emt_feedback=corrupted))
+    assert not refused["training_executed"] and "csv_digest_mismatch" in refused["message"]
     _check_round(ml, project, body["arguments"]["request"]["artifact"], record, again)
     # A smaller budget: only one of the two previously admitted labels is wanted.
     archive = dict(

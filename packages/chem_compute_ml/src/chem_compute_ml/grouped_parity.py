@@ -558,7 +558,9 @@ def _feedback_link(current: JsonDict, previous: JsonDict) -> JsonDict:
     )
 
 
-def _mixed_feedback_link(current: JsonDict, previous: JsonDict, saved: JsonDict) -> JsonDict:
+def check_mixed_update(
+    new: JsonDict, audit: JsonDict, previous: JsonDict, saved: JsonDict,
+) -> None:
     """A mixed table promotes rows in place. Require the same measured and unmeasured identities."""
     plan, evidence = saved["plan"], saved["evidence"]
     keys = ("plan_sha256", "artifact_sha256", "calculator", "reference", "results_file_sha256",
@@ -570,10 +572,10 @@ def _mixed_feedback_link(current: JsonDict, previous: JsonDict, saved: JsonDict)
         or plan["plan_sha256"] != evidence["plan_sha256"]
         or not plan["artifact_sha256"] == evidence["artifact_sha256"] == previous["artifact_sha256"]
         or not plan["pool_sha256"] == evidence["original_file_sha256"] == previous["table_audit"]["file_sha256"]
-        or evidence["updated_file_sha256"] != current["table_audit"]["file_sha256"]
+        or evidence["updated_file_sha256"] != audit["file_sha256"]
     ):
         raise ValueError("mixed_feedback_plan_or_evidence_mismatch")
-    old, new = previous["request"], current["request"]
+    old = previous["request"]
     observations = evidence["observations"]
     chosen = {row["sample_id"]: row for row in plan["selected"]}
     if (
@@ -584,8 +586,6 @@ def _mixed_feedback_link(current: JsonDict, previous: JsonDict, saved: JsonDict)
         or digest(dict(new, rows=old["rows"], candidates=old["candidates"])) != previous["request_sha256"]
         or [r for r in new["rows"] if r["sample_id"] not in chosen] != old["rows"]
         or [r for r in old["candidates"] if r["sample_id"] not in chosen] != new["candidates"]
-        or any(previous["dataset_version"]["partitions"][split] != current["dataset_version"]["partitions"][split]
-               for split in ("calibration", "test"))
     ):
         raise ValueError("mixed_feedback_requires_only_selected_training_additions")
     candidates = {row["sample_id"]: row["values"] for row in old["candidates"]}
@@ -605,9 +605,18 @@ def _mixed_feedback_link(current: JsonDict, previous: JsonDict, saved: JsonDict)
             or any(row[k] != source[k] for k in ("species", "rotation_group", "material_class"))
         ):
             raise ValueError("mixed_feedback_label_or_source_mismatch:" + key)
-    reused = sorted(key for key in chosen if "reused_from" in observations[key])
+
+
+def _mixed_feedback_link(current: JsonDict, previous: JsonDict, saved: JsonDict) -> JsonDict:
+    check_mixed_update(current["request"], current["table_audit"], previous, saved)
+    if any(previous["dataset_version"]["partitions"][split] != current["dataset_version"]["partitions"][split]
+           for split in ("calibration", "test")):
+        raise ValueError("mixed_feedback_requires_only_selected_training_additions")
+    plan, observations = saved["plan"], saved["evidence"]["observations"]
+    chosen = sorted(observations)
+    reused = [key for key in chosen if "reused_from" in observations[key]]
     return dict(
-        completed=sorted(chosen), plan_sha256=plan["plan_sha256"], evidence_file_sha256=saved["file_sha256"],
+        completed=chosen, plan_sha256=plan["plan_sha256"], evidence_file_sha256=saved["file_sha256"],
         previous_artifact_sha256=previous["artifact_sha256"], current_artifact_sha256=current["artifact_sha256"],
         training_rows_before=previous["dataset_version"]["partitions"]["train"]["count"],
         training_rows_after=current["dataset_version"]["partitions"]["train"]["count"],

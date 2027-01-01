@@ -83,6 +83,7 @@ from servers.ml_queue_admission import tools as queue_admission_tools
 from servers.ml_queued_candidate_check import tools as queued_candidate_check_tools
 from servers.ml_reopen import (
     ElectronicTable,
+    EmtRefit,
     GroupedParity,
     SavedElectronic,
     SavedJointRegression,
@@ -311,6 +312,9 @@ def tools() -> list[ToolSpec]:
                 " 区间复核: optional interval_spec selects v2 interval rows and recomputes full holdout "
                 "coverage/widths under explicit nominal level, tolerance, method and unit. "
                 "Returned calibration evidence binds these counts, without certifying uncertainty."
+                " For grouped_regression_v1 with fixed-test mixed ASE EMT RF, supply only before and emt_feedback"
+                " (pinned original training and accepted prediction results) to refit and rerank without new calculations."
+                " See feedback_round, budget_guidance and remaining_pool.prediction_order."
                 " For grouped_regression_v1, rows can be a project CSV reference (csv_path, "
                 "expected_file_sha256, optional other_targets and descriptor_tables keyed by sample_id) instead of inline rows. Include sample_id, "
                 "parent_id, material_id and named feature and target columns. Preserve source_sha256 "
@@ -675,7 +679,7 @@ def _evaluation_schema() -> JsonDict:
     props = schema["properties"]
     variants = [props["request"]]
     for model in (
-        GroupedRegression, MatrixRegression, StudyRegression, PredictGrouped, FeatureExplanation, GroupedParity, ElectronicTable, VaspTrajectoryLabels,
+        GroupedRegression, EmtRefit, MatrixRegression, StudyRegression, PredictGrouped, FeatureExplanation, GroupedParity, ElectronicTable, VaspTrajectoryLabels,
         MultiobjectiveFit, MultiobjectivePredict, SparseMultiobjective, AdsorptionTable,
     ):
         regression = _dataset_schema("request", model)
@@ -1068,6 +1072,17 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                         operation, mode, receipt=receipt,
                         prediction_executed=receipt.get("cache_status") not in ("hit", "coalesced"),
                         independent_validation=False,
+                    )
+                if operation == "grouped_regression_v1" and "emt_feedback" in raw:
+                    from servers.ml_emt_feedback import refit_emt
+
+                    if "sissopp_inspection" in arguments:
+                        raise ValueError("emt_refit_does_not_support_sissopp")
+                    receipt = refit_emt(project, EmtRefit.model_validate(raw))
+                    return _preview_result(
+                        operation, mode, receipt=receipt, training_executed=True, training_backend_available=True,
+                        evaluation_executed=True, prediction_executed=bool(receipt["candidates"]),
+                        metric_origin="grouped_out_of_fold", independent_validation=False,
                     )
                 if operation == "sparse_multiobjective_v1":
                     parent = previous_sparse_panel(project, raw["previous_panel"]) if "previous_panel" in raw else None

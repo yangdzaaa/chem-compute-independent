@@ -738,7 +738,7 @@ def _follow_up(options: FollowUp, records: list[JsonDict], artifact: JsonDict) -
     return dict(options=options.model_dump(), eligible=eligible)
 
 
-def _shortlist(report: JsonDict, audit: JsonDict) -> JsonDict:
+def _shortlist(report: JsonDict, audit: JsonDict, *, show_order: bool = False) -> JsonDict:
     plan = audit["follow_up"]
     options = plan["options"]
     objective, budget = options["objective"], options["budget"]
@@ -763,8 +763,9 @@ def _shortlist(report: JsonDict, audit: JsonDict) -> JsonDict:
         if not math.isfinite(score):
             raise ValueError("follow_up_nonfinite_score")
         ranks.append((score, key, value))
+    ranks.sort()
     status, keys = family_review(
-        report["model_driven_expansion"], budget, (key for _, key, _ in sorted(ranks)), families,
+        report["model_driven_expansion"], budget, (key for _, key, _ in ranks), families,
     )
     values = {key: value for _, key, value in ranks}
     selected = []
@@ -784,6 +785,11 @@ def _shortlist(report: JsonDict, audit: JsonDict) -> JsonDict:
         scope=f"One job per unseen connected family. Objective score then ID. {criterion} "
               "Independent checks required. Not a reservation, submission or validated ranking.",
     )
+    if show_order:
+        result["prediction_order"] = [
+            dict(sample_id=k, prediction=value, domain=domains[k], parent_id=rows[k]["parent_id"])
+            for _, k, value in ranks
+        ]
     audit["training_context_summary"].update(
         excluded_by_context=skipped,
         selected={row["sample_id"]: rows[row["sample_id"]]["training_context"] for row in selected},

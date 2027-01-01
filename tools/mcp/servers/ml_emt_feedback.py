@@ -2,21 +2,32 @@
 
 import csv
 import io
+from collections.abc import Callable
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
 from typing import Literal
 
 from chem_compute_core.runtime_support import JsonDict
-from chem_compute_ml.grouped_csv import CandidateCsv, GroupedCsv, expand_csv
-from chem_compute_ml.grouped_regression import GroupedRegression
+from chem_compute_ml.grouped_csv import (
+    CandidateCsv,
+    FollowUp,
+    GroupedCsv,
+    _shortlist,
+    expand_csv,
+    expand_pool,
+)
+from chem_compute_ml.grouped_parity import check_mixed_update, grouped_parity
+from chem_compute_ml.grouped_regression import GroupedRegression, grouped_regression
 from chem_compute_ml.matrix_regression import digest
 
 from servers.ml_data import _check_dataset_paths
 from servers.ml_reopen import (
+    EmtRefit,
     SavedRegression,
     _read_project_json,
     _receipt,
+    _validated_training,
     parity_report,
     read_feedback,
     read_table,
@@ -234,3 +245,56 @@ def emt_feedback(
         origin_authenticated=False, files_written=False, retrained=False,
         scope="ASE EMT per-cell potential energies only. Receipt integrity, not issuer authentication or DFT.",
     )
+
+
+def refit_emt(project: Path, source: EmtRefit) -> JsonDict:
+    """Consume the accepted preview in memory, never reissue a calculator or acquire more labels."""
+    from chem_compute_ml.portable_forest import predict
+
+    from servers.vasp_modeling_tools import _emt_identity
+
+    previous = _receipt(_read_project_json(project, source.before), operation="grouped_regression_v1")
+    _validated_training(previous, previous["artifact_sha256"])
+    raw = previous["request"]
+    saved = read_feedback(project, source.emt_feedback)
+    plan, evidence = saved["plan"], saved["evidence"]
+    if (not raw.get("coverage") or not raw.get("compare_baselines") or raw.get("tuning")
+            or previous["artifact"]["format"] != "grouped_rf_json_v1"
+            or previous["artifact"].get("matrix_spec") or previous.get("label_provenance")
+            or evidence["reference"] != _REFERENCE or evidence["calculator"] != _emt_identity()):
+        raise ValueError("emt_refit_requires_same_method_and_fixed_split_forest")
+    preview = evidence["csv_preview"]
+    if not isinstance(preview.get("content"), str):
+        raise ValueError("emt_refit_requires_csv_preview")
+    content = preview["content"].encode()
+    table = GroupedCsv(csv_path="in_memory.csv", **preview["rows"])
+    if table.descriptor_tables or table.other_targets or table.expected_file_sha256 != evidence["updated_file_sha256"]:
+        raise ValueError("emt_refit_requires_single_verified_preview")
+    expanded, audit = expand_csv({k: v for k, v in raw.items() if k != "candidates"}, table, content)
+    batch = GroupedRegression.model_validate(expanded)
+    check_mixed_update(batch.model_dump(mode="json"), audit, previous, saved)
+    options = FollowUp.model_validate({k: plan[k] for k in FollowUp.model_fields if k in plan})
+    receipt = dict(grouped_regression(expanded), table_audit=audit)
+    report = grouped_parity(
+        receipt, digest(receipt), "independent_test", {}, None,
+        comparison=(previous, source.before.expected_file_sha256), feedback_round=True, feedback=saved,
+    )
+    receipt.update(feedback_round=report["feedback_round"], budget_guidance=report["budget_guidance"])
+    # Show the updated order under the original constraints. Budget is not renewed.
+    order = []
+    if batch.candidates:
+        pool = CandidateCsv(
+            csv_path=table.csv_path, expected_file_sha256=table.expected_file_sha256,
+            target=batch.target, from_training_table=True, follow_up=options.model_copy(update={"budget": 0}),
+        )
+        prediction, records = expand_pool(dict(
+            operation="predict_grouped_v1", artifact=receipt["artifact"], expected_sha256=receipt["artifact_sha256"],
+        ), batch, pool, content, receipt)
+        infer: Callable[[JsonDict], JsonDict] = predict
+        order = _shortlist(infer(prediction), records, show_order=True)["prediction_order"]
+    receipt["remaining_pool"] = dict(
+        objective=options.objective, prediction_order=order, remaining_candidates=len(batch.candidates),
+        excluded_count=len(batch.candidates) - len(order), new_calculations=0, automatic_budget_granted=False,
+        scope="Predictions under prior eligibility filters, before family selection. No new plan or charges.",
+    )
+    return receipt
