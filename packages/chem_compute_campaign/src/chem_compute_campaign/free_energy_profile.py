@@ -12,7 +12,11 @@ from chem_compute_core.electrochemistry import (
     ElectrochemicalReservoirConvention,
     electrochemical_reservoir_corrections,
 )
-from chem_compute_core.energy_evidence import energy_source_layers, same_evidence_value
+from chem_compute_core.energy_evidence import (
+    energy_evidence_issue,
+    energy_source_layers,
+    same_evidence_value,
+)
 from chem_compute_core.reaction_bookkeeping import (
     ReactionBookkeepingSpec,
     ReactionReservoir,
@@ -27,6 +31,7 @@ from .free_energy_checks import (
     check_static_series,
     check_trajectory,
     formula_counts,
+    reaction_identity_issue,
     signed_energy_kind,
     support_composition,
     support_ratio,
@@ -244,6 +249,55 @@ class CHEProfile(_ProfileInput):
         if len(self.counts) < 2 and not self.coverage_series:
             raise ValueError("che_profile_requires_two_states")
         return self
+
+
+def reference_impacts(states: list[dict[str, Any]], profile: dict[str, Any]) -> list[dict[str, Any]]:
+    """Reconcile copies of a selected static reference before dropping failed states."""
+    from .periodic_handoff import _outcar_digest
+
+    users: dict[tuple[str, str | None], dict[str, None]] = {}
+    failures: dict[tuple[str, str | None], str] = {}
+    for state in states:
+        sources = state.get("static_sources")
+        if not isinstance(sources, dict):
+            continue
+        refs = sources.get("references")
+        for point in [sources.get("support"), *(refs.values() if isinstance(refs, dict) else ())]:
+            if not isinstance(point, dict):
+                continue
+            digest, frame = point.get("artifact_sha256"), point.get("frame_id")
+            if not _outcar_digest(digest) or (frame is not None and not isinstance(frame, str)):
+                continue
+            key = (digest, frame)
+            users.setdefault(key, {})[state["state_id"]] = None
+            # State-specific formula, thermal and method checks stay local.
+            # Only the selected source, not its retry history, can veto copies.
+            issue = reaction_identity_issue(point) or energy_evidence_issue(point)
+            if issue in {
+                "reference_acceptance_withdrawn", "reference_not_current",
+                "reference_integrity_failed", "reference_not_accepted",
+                "electronic_not_converged", "incomplete_static_output",
+            }:
+                failures.setdefault(key, issue)
+
+    if not failures:
+        return []
+    config = CHEProfile.model_validate(profile)
+    impacts = []
+    for key, issue in failures.items():
+        used = users[key]
+        affected = set(used)
+        if config.support_zero and config.support_zero.from_state in used:
+            affected.add(config.support_zero.state_id)
+        impacts.append(dict(
+            artifact_sha256=key[0], frame_id=key[1], issue=issue, states=list(used),
+            affected_steps=[
+                dict(path_id=path.path_id, step_id=step.step_id)
+                for path in config.pathways for step in path.steps
+                if not affected.isdisjoint(step.stoichiometry)
+            ],
+        ))
+    return impacts
 
 
 def state_issue(state: dict[str, Any], *, pathway_reference: str | None) -> str | None:

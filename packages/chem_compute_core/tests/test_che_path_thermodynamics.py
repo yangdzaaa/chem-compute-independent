@@ -712,3 +712,53 @@ def test_window_response_bounds_mixed_directions_and_she(invoke):
     assert cycle["switches_v"] == pytest.approx([0.7 - offset])
     assert cycle["feasible_window_v"] == pytest.approx([0.7 - offset] * 2)
     assert back["bound"] == "lower" and back["feasible_window_v"] == pytest.approx([0.7 - offset, 1])
+
+
+def test_shared_reference_withdrawal_follows_frame_not_gas_name(invoke):
+    from hashlib import sha256
+
+    doc = skill_example("chem-electrocatalysis", FREE, case="adsorption-backfill")
+    template = doc["states"].pop()
+    doc["reference_stoichiometry"] = {}
+    profile = doc["che_profile"] = dict(
+        basis="cumulative_from_common_reference", reference_ref="CHE",
+        reference=dict(scale="RHE", potential_v=0, ph=0),
+        conditions=[dict(scale="RHE", potential_v=0.15, ph=0)],
+        counts={}, pathways=[], plot_path_id="C",
+    )
+    for surface in "ABC":
+        names = [f"{surface}-{i}" for i in range(3)]
+        for i, name in enumerate(names):
+            row = deepcopy(template)
+            src = row["static_sources"]
+            row.update(state_id=name, system_ref=surface, sites={surface: 1}, converged=True)
+            src["adsorbed"].update(state_id=name, system_ref=surface, artifact_sha256=sha256(name.encode()).hexdigest())
+            src["support"].update(system_ref=surface, artifact_sha256=sha256(surface.encode()).hexdigest())
+            frame = "shared" if i == 0 and surface != "C" else "other"
+            src["references"]["H2"]["frame_id"] = frame
+            row["evidence"][:2] = [src["adsorbed"]["artifact_sha256"], src["support"]["artifact_sha256"], frame]
+            doc["states"].append(row)
+            doc["reference_stoichiometry"][name] = {"H2": -0.5}
+            profile["counts"][name] = dict(electrons=1, protons=1)
+        profile["pathways"].append(dict(path_id=surface, steps=[
+            dict(step_id=f"hop{i}", stoichiometry={names[i]: -1, names[i + 1]: 1}) for i in range(2)
+        ]))
+    point = doc["states"][0]["static_sources"]["references"]["H2"]
+    point["attempts"] = [dict(acceptance_withdrawn=True)]
+    clean = invoke(FREE, doc)
+    assert clean["status"] == "ok"
+    point["source"] = dict(acceptance_withdrawn=True)
+    result = invoke(FREE, doc)
+    assert result["status"] == "partial"
+    assert set(result["unavailable_states"]) == {"A-0", "B-0"}
+    assert len(result["rows"]) == len(result["state_checks"]) == 7
+    impact, = result["reference_impacts"]
+    assert impact["frame_id"] == "shared"
+    assert impact["affected_steps"] == [dict(path_id=k, step_id="hop0") for k in "AB"]
+    a, b, c = result["che_profile"]["series"][0]["pathways"]
+    for path in (a, b):
+        assert path["status"] == "unresolved" and "net_delta_g_ev" not in path
+        assert "delta_g_ev" not in path["steps"][0]
+        assert path["steps"][1]["delta_g_ev"] == pytest.approx(0)
+    assert c["status"] == "resolved"
+    assert result["che_profile"]["document"] == clean["che_profile"]["document"]

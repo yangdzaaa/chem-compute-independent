@@ -360,6 +360,8 @@ H₂ 的热力学差，不是平衡吸附等温线。
 
 若提供 `method_version`、`energy_reference`，各态需使用一致的非空字符串。共用位点池的 `support_id`、`system_ref` 也要一致。核对所选能量来源（含 `summary`、`selected_frame`）里的这些标识；历史 `attempts` 不参与比较。若所选帧的 `reference_state` 与本行冲突，查 `unavailable_states`，换回同一参考态的数据再算。出现 `reaction_reference_mismatch` 时从同一方法和体系取得可比数据。缺少标识不能证明体系相同。
 
+多个表面共用静态参照时，给每条路径独立的 `path_id`。同一参照文件的不同帧要标出 `frame_id`，不能只靠 H₂ 这样的名称判断复用。若已选气相或裸表面参照被明确撤销，检查返回的 `reference_impacts`：同一 `artifact_sha256`、同一帧的引用合并列出，`states` 对应受影响的态，`affected_steps` 按路径和步骤定位。另查 `unavailable_states` 和各步 `state_issues`。独立步骤仍可读；有缺口的路径不能沿用总反应能或限制电位。历史 `attempts` 不是本次采用的参照。该检查仅对本次提交的记录生效，不会在线查询其它项目的撤销状态。
+
 下面是两电子还原的合成对照。以 Pt 代表同一裸位点，O₂、OOH*、H₂O₂ 均计入该位点，4.92 和 3.52 eV 为本例给定的端点。缺少 O* 与水的组合态，解离分支应保持未决。
 
 **Fixture:** 合成反应路径示例，不是项目实测数据。已有带账本的覆盖度图只需更换条件时，改查 coverage-replot-potential。

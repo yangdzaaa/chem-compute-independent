@@ -1873,7 +1873,7 @@ class _ProjectVaspActions:
     def free_energy(self, arguments):
         from chem_compute_campaign.free_energy_archive import StaticArchive
         from chem_compute_campaign.free_energy_checks import check_elements, check_trajectory
-        from chem_compute_campaign.free_energy_profile import state_issue
+        from chem_compute_campaign.free_energy_profile import reference_impacts, state_issue
         from chem_compute_campaign.periodic_handoff import check_static_sources
         from chem_compute_vasp.calculation_analysis import free_energy_components
 
@@ -1947,6 +1947,7 @@ class _ProjectVaspActions:
             raise ValueError("vasp_sources_require_project_root")
         archive = StaticArchive(arguments, read_archive) if "vasp_sources" in arguments else None
         pathways = bool(arguments.get("che_profile", {}).get("pathways"))
+        bound_states = []
         unavailable = {}
         checks = {}
         rows = []
@@ -1967,6 +1968,7 @@ class _ProjectVaspActions:
                         raise ValueError(f"{name}:{exc}") from exc
                     unavailable[name] = str(exc)
                     continue
+            bound_states.append(state)
             issue = state_issue(
                 state, pathway_reference=arguments["che_profile"]["reference_ref"] if pathways else None
             )
@@ -2000,9 +2002,18 @@ class _ProjectVaspActions:
             rows.append(row)
             checks[name] = {"identity": "graph_preserved" if health else "not_evaluated",
                             "element_balance": "balanced" if formula else "not_evaluated"}
-        if result is None:
+        impacts = reference_impacts(bound_states, arguments["che_profile"]) if pathways else []
+        for impact in impacts:
+            for name in impact["states"]:
+                unavailable.setdefault(name, impact["issue"])
+                checks.pop(name, None)
+        if not checks or result is None:
             return {"status": "blocked", "unavailable_states": unavailable,
+                    **({"reference_impacts": impacts} if impacts else {}),
                     "blockers": ["no_usable_free_energy_states"]}
+        if impacts:
+            result["reference_impacts"] = impacts
+            rows = [row for row in rows if row["state_id"] in checks]
         result["rows"] = rows
         result["state_checks"] = checks
         if unavailable:
