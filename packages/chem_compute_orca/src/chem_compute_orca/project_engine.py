@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import os
 import re
 from pathlib import Path
@@ -46,14 +47,69 @@ def _external_geometry(container: dict[str, Any], content: bytes) -> dict[str, A
     return geometry
 
 
-def _evaluated_trial(raw: bytes, parsed: dict[str, Any]) -> dict[str, Any]:
-    """Match each energy to the printed frame in the same SCF interval."""
-    from .irc import ANGSTROM_TABLE, printed_frame
-    from .results import final_energy_records
+def _partial_table(tail: str, symbols: list[str]) -> int | None:
+    """Recognize only a cut at EOF, not a damaged row or a second section."""
+    from .inputs import NUMBER, printed_number
+
+    lines = tail.splitlines()
+    if len(lines) < 2 or not re.fullmatch(r"-{3,}", lines[1].strip()):
+        return None
+    rows = lines[2:]
+    if not rows or len(rows) > len(symbols):
+        return None
+    for index, line in enumerate(rows):
+        fields = line.split()
+        if not fields or fields[0].capitalize() != symbols[index]:
+            return None
+        if any(not re.fullmatch(NUMBER, v) or not math.isfinite(printed_number(v)) for v in fields[1:]):
+            return None
+        if len(fields) != 4:
+            if len(fields) < 4 and index == len(rows) - 1 and not tail.endswith(("\n", "\r")):
+                return index
+            return None
+    return len(rows) if len(rows) < len(symbols) else None
+
+
+def _trial_source(
+    raw: bytes, parsed: dict[str, Any], output: Path, symbols: list[str],
+) -> tuple[str, dict[str, Any], dict[str, Any] | None]:
+    from .irc import ANGSTROM_TABLE
 
     if hashlib.sha256(raw).hexdigest() != parsed.get("source_sha256"):
         raise ValueError("orca_recovery_log_revision_mismatch")
     text = raw.decode("utf-8", errors="replace")
+    headers = list(ANGSTROM_TABLE.finditer(text))
+    if (len(headers) < 2 or len(headers) == len(parsed["cclib"].get("data", {}).get("atomcoords", []))
+            or parsed.get("foreign_engine_output") or parsed.get("normal_termination")):
+        return text, parsed, None
+    last = headers[-1]
+    count = _partial_table(text[last.end():], symbols)
+    if count is None:
+        return text, parsed, None
+    prefix = text[:last.start()]
+    if parsed["cclib"]["status"] != "ok":
+        # A row interrupted midway can prevent cclib from returning ANY
+        # trajectory. Replace only its enrichment, keeping the full-file
+        # state, job boundaries, revision and termination evidence.
+        suffix = text[last.start():].encode()
+        if not raw.endswith(suffix):
+            raise ValueError("orca_recovery_frame_sequence_unverified")
+        bounded = parse_output(output, raw=raw[:-len(suffix)])
+        if not bounded["source_unchanged"] or bounded.get("normal_termination"):
+            raise ValueError("orca_recovery_frame_sequence_unverified")
+        if bounded["current_segment"]["segment_count"] != 1:
+            raise ValueError("orca_final_geometry_requires_single_job_output")
+        parsed = {**parsed, "cclib": bounded["cclib"]}
+    excluded = dict(geometry_line=prefix.count("\n") + 1, complete_rows=count, expected_rows=len(symbols),
+                    reason="incomplete_cartesian_table_at_eof")
+    return prefix, parsed, excluded
+
+
+def _evaluated_trial(text: str, parsed: dict[str, Any]) -> dict[str, Any]:
+    """Match each energy to the printed frame in the same SCF interval."""
+    from .irc import ANGSTROM_TABLE, printed_frame
+    from .results import final_energy_records
+
     data = parsed["cclib"]["data"]
     frames = data["atomcoords"]
     headers = list(ANGSTROM_TABLE.finditer(text))
@@ -342,8 +398,7 @@ class OrcaProjectEngine(NativeProjectEngine):
             raise ValueError("orca_final_geometry_requires_single_job_output")
         if parsed.get("results_after_termination"):
             raise ValueError("ambiguous_restart_after_termination")
-        data = parsed["cclib"].get("data", {})
-        if not parsed["source_unchanged"] or not data.get("atomcoords"):
+        if not parsed["source_unchanged"]:
             raise ValueError("orca_complete_final_geometry_unavailable")
         from ase.data import chemical_symbols
 
@@ -358,16 +413,26 @@ class OrcaProjectEngine(NativeProjectEngine):
             if external
             else adapter.read_structure(name, inputs[name])
         )
+        trial_text, excluded = None, None
+        if (container["optimization_requested"] and not parsed.get("optimization_converged")
+                and (parsed.get("normal_termination") is False or parsed.get("optimization_failed")
+                     or parsed.get("error_markers"))):
+            trial_text, parsed, excluded = _trial_source(
+                source_bytes if source_bytes is not None else output.read_bytes(), parsed, output, original["symbols"]
+            )
+        data = parsed["cclib"].get("data", {})
+        if not data.get("atomcoords"):
+            raise ValueError("orca_complete_final_geometry_unavailable")
         binding = input_binding(parsed, container, original)
         if binding["blockers"]:
             raise ValueError(",".join(binding["blockers"]))
         if binding["status"] != "verified":
             raise ValueError("orca_final_geometry_input_binding_unverified")
         index = len(data["atomcoords"]) - 1
-        if (container["optimization_requested"] and not parsed.get("optimization_converged")
-                and (parsed.get("normal_termination") is False or parsed.get("optimization_failed")
-                     or parsed.get("error_markers"))):
-            observed = _evaluated_trial(source_bytes if source_bytes is not None else output.read_bytes(), parsed)
+        if trial_text is not None:
+            observed = _evaluated_trial(trial_text, parsed)
+            if excluded:
+                observed["excluded_partial_orientation"] = excluded
             index = observed["frame_index"]
             if recovery_report is not None:
                 recovery_report.update(observed, keywords=container["keywords"], charge=container["charge"],

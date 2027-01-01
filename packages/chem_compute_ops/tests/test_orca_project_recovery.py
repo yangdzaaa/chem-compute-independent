@@ -128,7 +128,8 @@ def test_orca_project_recovers_a_collected_final_geometry(
     assert replay["input_identity"] == recovered["input_identity"]
 
 
-@pytest.mark.parametrize("outcome", ["scf", "only_failure", "limit", "normal"])
+@pytest.mark.parametrize("outcome", ["scf", "only_failure", "limit", "normal", "cut", "mid_row",
+                                     "wrong_element", "overflow", "damaged_inside", "wrong_charge"])
 def test_interrupted_orca_recovery_reports_only_evaluated_trial(application, outcome):
     from packages.chem_compute_ops.tests.test_project_application import collect_fixture_outputs
 
@@ -137,6 +138,8 @@ def test_interrupted_orca_recovery_reports_only_evaluated_trial(application, out
         "! HF STO-3G Opt\n%maxcore 256\n%geom Constraints { B 0 1 0.74 C } end end\n"
         "* xyz 0 1\nH 0 0 0\nH 0 0 .8\n*\n"
     )
+    if outcome == "mid_row":
+        inp = inp.replace(" Opt", " TightSCF Opt").replace("xyz 0 1", "xyz 1 2")
     (root / "inputs/hydrogen.inp").write_text(inp)
     prepared = app.call(
         "prepare",
@@ -170,8 +173,21 @@ def test_interrupted_orca_recovery_reports_only_evaluated_trial(application, out
         text += frame("1.5") + failed
     elif outcome == "limit":
         text += "*** MAXIMUM NUMBER OF OPTIMIZATION CYCLES REACHED ***\n" + normal
-    else:
+    elif outcome == "normal":
         text += "THE OPTIMIZATION HAS CONVERGED\n" + normal
+    else:
+        text += frame("1.5").split(" H 0 0 1.5")[0]
+        if outcome == "mid_row":
+            text = text.replace("Charge .... 0", "Charge .... 1").replace("Mult .... 1", "Mult .... 2")
+            text += " H 0 0 "
+        elif outcome == "wrong_charge":
+            text = text.replace("Charge .... 0", "Charge .... 1") + " H 0 0"
+        elif outcome == "wrong_element":
+            text += " He 0 0 "
+        elif outcome == "overflow":
+            text += " H 0 0 *****"
+        elif outcome == "damaged_inside":
+            text += " H 0 0\n" + frame("1.6") + failed
     fixture = collect_fixture_outputs(app, runtime, {"hydrogen.out": text.encode()}, "parent")
     args = dict(task_id="parent", new_task_id="child", recovery_mode="final_geometry")
     if outcome == "scf":
@@ -179,6 +195,12 @@ def test_interrupted_orca_recovery_reports_only_evaluated_trial(application, out
         assert explicit["status"] == "blocked", explicit
     preview = app.call("recover", dict(args, execute=False))
     assert app.task("child") is None
+    if outcome in ("wrong_element", "overflow", "damaged_inside", "wrong_charge"):
+        assert preview["status"] == "blocked", preview
+        assert "recovery_report" not in preview
+        if outcome == "wrong_charge":
+            assert "orca_printed_charge_input_mismatch" in str(preview["blockers"])
+        return
     if outcome == "only_failure":
         assert preview["blockers"] == ["orca_recovery_no_scf_evaluated_geometry"], preview
         assert app.call("recover", dict(args, execute=True))["blockers"] == preview["blockers"]
@@ -196,6 +218,14 @@ def test_interrupted_orca_recovery_reports_only_evaluated_trial(application, out
         assert text.splitlines()[report["energy_line"] - 1] == "FINAL SINGLE POINT ENERGY -1.08"
         assert text.splitlines()[report["geometry_line"] - 1].startswith("CARTESIAN")
         assert report["source_sha256"] == fixture["output_identity"]["hydrogen.out"]["sha256"]
+        if outcome in ("cut", "mid_row"):
+            discarded = report["excluded_partial_orientation"]
+            assert discarded["reason"] == "incomplete_cartesian_table_at_eof"
+            assert discarded["complete_rows"] == 1 and discarded["expected_rows"] == 2
+            assert text.splitlines()[discarded["geometry_line"] - 1].startswith("CARTESIAN COORDINATES")
+            assert report["frame_count"] == 2 and report["discarded_frame_count"] == 0
+            if outcome == "mid_row":
+                assert (report["charge"], report["multiplicity"]) == (1, 2)
         if outcome == "scf":
             assert report["excluded_last_frame"] == dict(frame_index=2, reason="scf_not_converged")
         else:
