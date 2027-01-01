@@ -165,7 +165,10 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     stability = identity or _vibration_stability_review(question)
     scan = next((k for k in ("scan_barrier", "scan_minimum") if k in plan.research_task_kinds), None)
     reuse = "conformer_reuse" in plan.research_task_kinds
-    kind = ("conformer_reuse" if reuse else "quantum_output_analysis" if stability else
+    irc = "transition_state_irc" in plan.research_task_kinds and re.search(
+        r"连[接的到着]|通向|端点|两端|终点|哪.+产物|\b(?:connects?|endpoints?|leads? to)\b", question,
+    )
+    kind = ("transition_state_irc" if irc else "conformer_reuse" if reuse else "quantum_output_analysis" if stability else
             scan or "spectroscopy")
     if (request.steps or request.recipe_id or request.materials or plan.steps or plan.blockers
             or kind not in plan.research_task_kinds
@@ -175,11 +178,13 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     sources = scope.get("local_outputs", {"log": scope.get("log_path")})
     if not isinstance(sources, dict) or not 1 <= len(sources) <= 100:
         return None
+    if irc and set(sources) != {"forward", "reverse", "reactant", "product"}:
+        return None
     batch = len(sources) > 1
     if (scan and batch) or (stability and len(sources) != 2):
         return None
     # A single-log question with several supplied files remains ambiguous.
-    if batch and not reuse and not re.search(
+    if batch and not irc and not reuse and not re.search(
         r"分别|逐个|逐份|逐一|各自|这些|多份|一批|批量|所有|比较|对比|[两二三四五六七八九十0-9][份个]|"
         r"\b(?:each|these|both|compare|separately|logs|outputs|files)\b", question,
     ):
@@ -218,7 +223,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
             or scope.get("backend", "local") != "local"
             or ("log_path" in scope) == ("local_outputs" in scope)):
         return None
-    if not reuse and not stability and not scan and not re.search(r"红外|(?<![a-z0-9_])(?:infrared|ir)(?![a-z0-9_])", question):
+    if not irc and not reuse and not stability and not scan and not re.search(r"红外|(?<![a-z0-9_])(?:infrared|ir)(?![a-z0-9_])", question):
         return None
     if not stability and re.search(r"自由能|gibbs|free energy", question):
         return None
@@ -235,7 +240,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     routes: JsonDict = {}
     for label, path in sources.items():
         if not isinstance(path, str) or not path.lower().endswith((".log", ".out")):
-            if not batch or stability or reuse:
+            if not batch or stability or reuse or irc:
                 return None
             routes[label] = {"reason": "local_ir_log_path_required"}
             continue
@@ -243,14 +248,14 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
             with files.open_binary(path) as stream:
                 engine = _quantum_stream_engine(stream)
         except (ValueError, OSError):
-            if stability or reuse:
+            if stability or reuse or irc:
                 return None
             if not batch:
                 raise
             routes[label] = {"reason": "local_ir_log_unreadable"}
             continue
         if engine not in {"gaussian", "orca"} or (requested and requested != engine):
-            if not batch or stability or reuse:
+            if not batch or stability or reuse or irc:
                 return None
             routes[label] = {"reason": "ir_engine_conflict" if engine else "ir_engine_unidentified"}
             continue
@@ -267,11 +272,29 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                     "未核实扫描轴或未夹住峰时不报越峰高度。不拼接往返支,不认定过渡态或自由能垒。"
                 )
             return route
-        if stability or reuse:
+        if stability or reuse or irc:
             routes[label] = dict(engine=engine, path=path, include_evidence=True,
                                  level="SCF" if engine == "gaussian" else "FINAL")
         else:
             routes[label] = _ir_handoff(engine, path)
+    if irc:
+        if len({r["engine"] for r in routes.values()}) != 1 or len({Path(p) for p in sources.values()}) != 4:
+            return None
+        return {
+            "server": "visualization", "tool": "visualization_molecular_analysis",
+            "independent_sources": routes, "comparison_performed": False,
+            "summary_request": {"operation": "output_summaries", "parameters": {
+                "sources": [routes["reactant"], routes["product"]], "qst2_review": {},
+            }},
+            "path_sources": {role: {"path": sources[role]} for role in ("forward", "reverse")},
+            "next_action": (
+                "先用 summary_request 读取候选端点的 qst2_review.frames,固定两端 source。若连接改变,"
+                "在 qst2_review 按反应物零基编号核实 broken_bonds、formed_bonds,复查同元素映射后"
+                "明确 product_atom_mapping。用返回的 irc_endpoint_template 补入 path_sources 及各自"
+                "经核实的 atom_map、共同 electronic_model、bond_scale 与 max_rmsd_angstrom。"
+                "不预设正反支归属。仅 IRC 末帧不能代替优化及频率,匹配也不证明起点就是该过渡态。"
+            ),
+        }
     if reuse:
         return {
             "server": "visualization", "tool": "visualization_molecular_analysis",
@@ -467,6 +490,7 @@ def _orchestrate_captured_research(arguments: JsonDict) -> JsonDict:
             engine = analysis_preview["import_request"]["engine"]
             identity = engine
         review = ("conformer-reuse" if "conformer_reuse" in plan.research_task_kinds else
+                  "irc-endpoints" if "path_sources" in analysis_preview else
                   "stability" if "summary_request" in analysis_preview else
                   "scan-barrier" if "scan_barrier" in plan.research_task_kinds else
                   "scan-minimum" if "trajectory_template" in analysis_preview else "ir")

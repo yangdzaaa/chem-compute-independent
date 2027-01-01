@@ -488,7 +488,23 @@ def _conformer_identity(service, rows, qst2=None):
         if sorted(frames[0][0]) != sorted(frames[1][0]):
             raise ValueError("composition_changed")
         if qst2 is not None:
-            return _qst2_pair(review, frames, graphs, qst2)
+            pair = _qst2_pair(review, frames, graphs, qst2)
+            if pair["status"] == "candidate" and rows[0]["engine"] == rows[1]["engine"]:
+                # The renderer reorders the product, but the IRC reader reopens
+                # its native log. Only the expected graph is in reactant order.
+                order = qst2["product_atom_mapping"]
+                inverse = {j: i for i, j in enumerate(order)}
+                pair["irc_endpoint_template"] = dict(
+                    engine=rows[0]["engine"], operation="irc_endpoints", parameters=dict(
+                        atomnos=a["atomnos"], charge=a["state"][0], multiplicity=a["state"][1],
+                        sources=dict(reactant=dict(a["source"], atom_map=list(range(len(order)))),
+                                     product=dict(b["source"], atom_map=order)),
+                        expected_bonds=dict(reactant=a["bonds"], product=sorted(
+                            sorted([inverse[i], inverse[j]]) for i, j in b["bonds"]
+                        )),
+                    ),
+                )
+            return pair
         mapping = nx.vf2pp_isomorphism(*graphs, node_label="element")
         if mapping is not None:
             order = [mapping[i] for i in range(len(mapping))]

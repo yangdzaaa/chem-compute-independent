@@ -93,6 +93,12 @@ NMR 和 TDDFT 分别检查屏蔽张量和激发能数量，缺失时查看 cclib
 再交 `gaussian_render_qst2`。不要再次重排产物行。只得到输入候选，未证明存在该路径或过渡态。
 
 `irc_endpoints` 用同一引擎的两份单向路径输出与两份独立的优化频率输出核对端点。
+若四份日志已在项目内，可在研究入口问“这个过渡态到底连的是哪两个产物？”，用
+`available_resources.local_outputs` 按下面四个角色给出路径。按 `analysis_handoff.summary_request`
+复核候选极小值；上面涉及断成键的映射确认后，同一引擎的 `qst2_review.irc_endpoint_template`
+已携带两端来源、原子对应和统一编号的键表。将 `path_sources` 合入其 `parameters.sources`，
+为两支分别补齐经核实的原子映射、共同模型和几何判据，不按方向预设归属。
+该模板不要求生成 QST2 输入；没有确认映射时勿强选，可直接按下述接口复核。
 传入 `engine`，并在 `parameters` 内提供以下字段。
 
 - `sources` 按 `forward`、`reverse`、`reactant`、`product` 分别提供项目相对

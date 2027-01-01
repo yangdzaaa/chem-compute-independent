@@ -10352,3 +10352,65 @@ def test_qst2_from_rotated_reordered_optimization_outputs(analysis):
     assert np.allclose(xyz[0][-1], [1.68, .85, 0]) and np.allclose(xyz[1][-1], [-.17, 2.04, 0])
     b.write_text(b.read_text().replace("-168.1", "-168.2"))
     assert "render_template" not in inspect(**changes, product_atom_mapping=order)["qst2_review"]
+
+
+def test_research_irc_assignment_from_reviewed_reordered_minima(analysis):
+    """Synthetic bidirectional H transfer; the forward branch ends at the reactant."""
+    root, call = analysis
+    left, right = (1.68, .85), (-.17, 2.04)
+
+    def frame(h):
+        log = _formamide_endpoint(h)
+        return log[log.index(" Standard orientation:"):log.index(" SCF Done:")]
+
+    def path(direction, last):
+        marker = f"in {direction.upper()} path direction.\n"
+        return (
+            "#p HF/def2-SVP IRC\nCharge = 0 Multiplicity = 1\n" + frame((.55, 1.25))
+            + "Point Number 1 " + marker + frame((.60, 1.24) if last == left else (.5, 1.26))
+            + "Point Number 2 " + marker + frame(last) + "Reaction path calculation complete.\n"
+            " SCF Done: E(RHF) = -168.1\nNormal termination of Gaussian 16\n"
+        )
+
+    logs = {r: root / ("pair-" + r + ".log") for r in ("product", "reactant", "forward", "reverse")}
+    logs["forward"].write_text(path("forward", left))
+    logs["reverse"].write_text(path("reverse", right))
+    for role, h in (("reactant", left), ("product", right)):
+        opt = _formamide_endpoint(h, reorder=role == "product").replace(" Opt", " Opt Freq", 1)
+        logs[role].write_text(opt.replace(" Normal termination", " Frequencies -- 100 200 300\n"*4 + " Normal termination"))
+
+    resources = {"local_outputs": {role: p.name for role, p in logs.items()}}
+    request = dict(tool="chem_compute_research_orchestrate", research_question="这个过渡态到底连的是哪两个产物?",
+                   available_resources=resources)
+    preview = call(**request)
+    assert preview["planning_status"] == "ready" and not preview["plan"]["steps"], preview
+    route = preview["analysis_handoff"]
+    summary = route["summary_request"]
+    frames = call(**summary)["qst2_review"]["frames"]
+    for spec, frame_data in zip(summary["parameters"]["sources"], frames, strict=True):
+        spec.update(frame_data["source"])
+    edits = summary["parameters"]["qst2_review"]
+    edits.update(broken_bonds=[[1, 5]], formed_bonds=[[2, 5]])
+    ambiguous = call(**summary)["qst2_review"]
+    assert len(ambiguous["possible_product_atom_mappings"]) == 2 and "irc_endpoint_template" not in ambiguous
+    edits["product_atom_mapping"] = [5, 4, 3, 2, 1, 0]
+    check = call(**summary)["qst2_review"]["irc_endpoint_template"]
+    p = check["parameters"]
+    p.update(max_rmsd_angstrom=.10, bond_scale=1.2,
+             electronic_model=dict(method="HF", basis="def2-SVP", environment="gas"))
+    for role, spec in route["path_sources"].items():
+        p["sources"][role] = dict(spec, atom_map=list(range(6)))
+    matched = call(**check)
+    assert matched.get("assignment") == {"forward": "reactant", "reverse": "product"}, matched
+    assert not matched["scientifically_qualified"]
+    product = p["sources"]["product"]
+    product["atom_map"] = [5, 4, 3, 2, 0, 1]
+    assert call(**check)["blockers"] == ["reverse_endpoint_not_unique"]
+    product["atom_map"] = edits["product_atom_mapping"]
+    logs["reverse"].write_text(path("reverse", left))
+    assert call(**check)["blockers"] == ["same_or_indistinguishable_endpoints"]
+    logs["reverse"].write_text(path("reverse", right))
+    logs["product"].write_text(logs["product"].read_text().replace("Optimization completed.\nStationary point found.", ""))
+    assert call(**check)["blockers"] == ["product_stationary_point_missing"]
+    resources["local_outputs"].pop("product")
+    assert "analysis_handoff" not in call(**request)
