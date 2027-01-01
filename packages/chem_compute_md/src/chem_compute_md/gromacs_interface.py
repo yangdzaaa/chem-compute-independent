@@ -252,7 +252,12 @@ def project_handoff(
         from .gromacs_thermo import collected_inputs
 
         rows, changed = collected_inputs(
-            workflow["replicas"], collected, exits, bound, verified=True
+            workflow["replicas"],
+            collected,
+            exits,
+            bound,
+            verified=True,
+            exclusions=result["interface_exclusions"],
         )
         result["thermo_results"] = rows
         if changed:

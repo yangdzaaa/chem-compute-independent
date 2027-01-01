@@ -1366,6 +1366,7 @@ def _gromacs_collect(arguments: JsonDict, *, plan: JsonDict, run_id: str) -> Jso
 
             thermo_results, changed = collected_inputs(
                 plan["pipeline"]["replicas"], collected, outputs, bound,
+                exclusions=interface.get("interface_exclusions", []),
                 verified=execution.get("status") == "completed" and "gromacs_artifact_manifest_incomplete" not in blockers,
             )
             if changed:

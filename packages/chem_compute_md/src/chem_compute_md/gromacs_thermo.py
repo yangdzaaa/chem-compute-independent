@@ -198,7 +198,9 @@ def compare_seeds(
             skipped.append(
                 dict(
                     seed=seed,
-                    reason="unavailable_seed" if entry["status"] != "ok" else "missing_term",
+                    reason=entry.get("reason", "unavailable_seed")
+                    if entry["status"] != "ok"
+                    else "missing_term",
                     missing_terms=entry["missing_terms"],
                 )
             )
@@ -256,10 +258,12 @@ def collected_inputs(
     bound: dict[tuple[int, str], list[str]],
     *,
     verified: bool,
+    exclusions: list[JsonDict],
 ) -> tuple[list[JsonDict], bool]:
     """Use the same per-seed production receipt for engine and project collections."""
     results = []
     changed = False
+    unavailable = {entry["seed"]: entry["reason"] for entry in exclusions}
     for replica in replicas:
         if not (thermo := replica.get("thermo_plan")):
             continue
@@ -277,6 +281,8 @@ def collected_inputs(
         ):
             if collected[thermo["source_mdp"]] != thermo["source_mdp_sha256"]:
                 changed = True
+            elif seed in unavailable:
+                row["reason"] = unavailable[seed]
             else:
                 row.update(
                     status="ok",

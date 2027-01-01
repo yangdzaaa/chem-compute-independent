@@ -174,6 +174,23 @@ def test_production_thermo_collection(tmp_path, monkeypatch):
         assert "gmx energy" not in row["bash"]
         subprocess.run(["bash", "-ec", row["bash"]], cwd=work, check=True)
 
+    # Even an intact EDR and its XVGs cannot repair conflicting seed evidence.
+    receipt = work / "r9_nvt.sha256"
+    original = receipt.read_bytes()
+    receipt.write_bytes((work / "r7_nvt.sha256").read_bytes())
+    crossed = gromacs_runtime.md_engine_gromacs_run(args)
+    assert crossed["interface_exclusions"] == [
+        dict(seed=9, reason="unverified_seed_or_production_mdp")
+    ]
+    assert crossed["thermo_results"][1]["status"] == "unavailable"
+    assert "thermo_inputs" not in crossed["thermo_results"][1]
+    assert _project_collect(args, work)["thermo_results"] == crossed["thermo_results"]
+    assert crossed["thermo_results"][0] == results[0]
+    checked = compare(crossed["thermo_results"])["result"]
+    assert checked["excluded_seeds"][0]["reason"] == "unverified_seed_or_production_mdp"
+    assert [row["seed"] for row in checked["gromacs_runs"]] == [7]
+    receipt.write_bytes(original)
+
     # A failed seed may still have files: do not offer those as measured outputs.
     result_file = work / "heat.replicas.tsv"
     passed = result_file.read_text()

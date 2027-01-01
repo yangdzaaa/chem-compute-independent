@@ -653,6 +653,7 @@ def tools() -> list[ToolSpec]:
                         "seed":{"type":"integer","minimum":1},
                         "status":{"enum":["ok","unavailable"]},
                         "missing_terms":{"type":"array","items":{"enum":energy_terms}},
+                        "reason":{"enum":["unverified_input_gro","unverified_seed_or_production_mdp","unverified_production_tpr","unverified_trajectory","incomplete_seed"]},
                         "thermo_inputs":seed_energy,
                     },required=["seed","status","missing_terms"]),"description":"Copy GROMACS collect thermo_results unchanged, with local project path and column Temperature, Pressure, Density or Volume. Compare native seed traces, reporting exclusions. No pooling."},
                     "thermo_window_origin":{"enum":["absolute","first_retained"],"description":"Only with thermo_window_ps. Default absolute; first_retained measures ps from each run's first archived selected observation, not an equilibration estimate."},
