@@ -80,7 +80,27 @@ See the executable [request examples](../packages/chem_compute_core/tests/test_c
   Optional `exports` include cp2k SUBSYS, qe geometry cards (ibrav=0), plumed
   distances, or isolated xtb, crest and pyscf inputs with explicit `charge` and
   `spin` (2S). Supply all method settings separately.
-  For local single points use the exported XYZ as `input.xyz`, followed by
+  For an isolated PySCF single point, keep the handoff and the selected
+  `required_followups` entry. In the same session, discover and call
+  `local-runtime.local_run_python_env` via `chem_compute_call_tool` with an
+  authorized, fresh absolute workdir and a registered environment containing
+  PySCF. MCP does not install it. Use an isolated environment without user
+  configuration and trusted library code, not a project script. Pass the serialized
+  `entry.fragments.pyscf` and the explicit model as data in `args`, never as
+  source text. Arguments can appear in process receipts. Do not substitute
+  this route for a requested Gaussian or ORCA calculation.
+  For the closed-shell RKS example in
+  [the MCP integration test](../packages/chem_compute_core/tests/test_external_handoff.py),
+  build a PySCF molecule with `parse_arg=False` and `verbose=4`, write a new
+  log exclusively, check SCF convergence, and return its SHA-256, PySCF
+  version and energy in stdout. On successful execution, set
+  `handoff.output_files.pyscf` from the artifact path, log `sha256`,
+  `entry.fragment_sha256.pyscf` as `fragment_sha256`, and actual `exit_code`.
+  Repeat the handoff and compare `observations.pyscf` against the requested
+  model and energy. A matched printed input checks geometry, charge and spin;
+  terse logs lack that check. Neither establishes a minimum or a free energy.
+
+  For local xTB or CREST single points use the exported XYZ as `input.xyz`, followed by
   the returned args and `--sp`. Pass `single_points` keyed by xtb or crest
   with input_sha256, exit_code, stdout and stderr. The parser checks the
   supplied digest against the selected geometry and reports total energy in
