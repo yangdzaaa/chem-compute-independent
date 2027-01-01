@@ -267,6 +267,7 @@ def water_candidates(frames, request, sources, atoms):
     """Describe one isolated center + H2O per frame; no electronic state inference."""
     from ase.data import atomic_numbers
 
+    pair = []
     declared = request.get("symbols")
     if declared is not None and (
         len(declared) != atoms or not all(atomic_numbers.get(s) for s in declared)
@@ -294,6 +295,11 @@ def water_candidates(frames, request, sources, atoms):
             if g is not central
             and sorted(elements[i] for i in g["particle_ids"]) == ["H", "H", "O"]
         ]
+        if len(frames) == 2:
+            pair.append({
+                tuple(sorted(g["particle_ids"])): next(i for i in g["particle_ids"] if elements[i] == "O")
+                for g in waters
+            })
         if not waters:
             candidate.update(status="no_water_in_radius")
             continue
@@ -341,3 +347,56 @@ def water_candidates(frames, request, sources, atoms):
             exports=["pyscf"],
             **{k: request[k] for k in required},
         )
+
+    return pair
+
+
+def water_shell_change(frames, pair, sources, binding, vectors):
+    """Compare two shell memberships from a single extraction, not nearest-site rankings."""
+    order = sorted(range(2), key=lambda i: frames[i]["time_ps"])
+    a, b = (frames[i] for i in order)
+    center = a["shell"]["center"]
+    change = dict(
+        center=center, radius_nm=a["shell"]["radius_nm"], topology_sha256=sources[0],
+        frames=[
+            dict(
+                **{k: f[k] for k in ("seed", "source_segment", "source_frame", "joined_frame", "step", "time_ps")},
+                segment_sha256=sources[1 + f["source_segment"]],
+            )
+            for f in (a, b)
+        ],
+    )
+    if len(pair) != 2:
+        return dict(change, status="needs_symbols")
+    if a["time_ps"] == b["time_ps"]:
+        return dict(change, status="same_observation")
+    if a["seed"] != b["seed"] or (a["source_segment"] != b["source_segment"] and not binding):
+        return dict(change, status="unverified_continuity",
+                    scope="Matching atom numbers alone cannot establish identity across trajectories.")
+    if binding:
+        change["trajectory_sha256"] = binding["trajectory_sha256"]
+    before, after = (pair[i] for i in order)
+    waters = before | after
+    keys = sorted(waters)
+    change.update(
+        status="observed", entered=[], left=[], retained=[],
+        element_source="verified_openmm" if "symbols" in a["shell"] else "caller_declared",
+        scope="Membership by any atom within radius; identity by fixed topology particle IDs. "
+              "Minimum-image center-O distances include outside endpoints. "
+              "Two observations, not continuous residence, hydrogen bonds or independent samples.",
+    )
+    if not keys:
+        return change
+    oxygen = [waters[k] for k in keys]
+
+    def distances(frame):
+        xyz = np.asarray(frame["xyz_nm"])
+        return np.linalg.norm(vectors(xyz[oxygen] - xyz[center], np.asarray(frame["cell_nm"])), axis=1)
+
+    for key, start, end in zip(keys, distances(a), distances(b), strict=True):
+        group = "entered" if key not in before else "left" if key not in after else "retained"
+        change[group].append(dict(
+            particle_ids=list(key), oxygen_id=waters[key],
+            before_nm=float(start), after_nm=float(end), delta_nm=float(end - start),
+        ))
+    return change

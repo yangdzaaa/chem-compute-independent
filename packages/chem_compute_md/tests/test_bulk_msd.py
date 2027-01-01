@@ -406,6 +406,29 @@ def test_snapshot_shell_keeps_complete_bonded_images_and_original_ids(tmp_path):
     done = select(0.2, symbols=elements, charge=1, spin=0, equilibrated_after_ps=0)
     assert done["handoff"]["frames"] == [pending["frame"]]
     assert done["element_source"] == "caller_declared"
+    def compare(frames, radius=0.2, **options):
+        selected = analyze_segments(
+            **(args | dict(extract=frames)),
+            shell=dict(center=3, radius_nm=radius, nearest_water=options),
+            resume_state=run["resume_state"],
+        )
+        assert selected["new_frames"] == 0
+        return selected["water_shell_change"]
+
+    assert compare([0, 2])["status"] == "needs_symbols"
+    assert compare([0, 0], symbols=elements)["status"] == "same_observation"
+    # H enters/leaves the shell; oxygen stays outside it on both observations.
+    change = compare([2, 0], symbols=elements)
+    assert [f["source_frame"] for f in change["frames"]] == [0, 2]
+    assert change["entered"] == change["retained"] == []
+    left, = change["left"]
+    assert left["oxygen_id"] == 0 and left["particle_ids"] == [0, 1, 2]
+    assert left["before_nm"] == pytest.approx(np.linalg.norm(o - ion))
+    assert left["before_nm"] > left["after_nm"] > 0.2
+    assert left["delta_nm"] == left["after_nm"] - left["before_nm"]
+    assert compare([2, 4], symbols=elements)["entered"][0]["particle_ids"] == [0, 1, 2]
+    assert compare([0, 2], 0.3, symbols=elements)["retained"] == [left]
+
     with pytest.raises(ValueError, match="complete molecular partition"):
         analyze_segments(**(args | dict(molecules=[WATER])), shell=dict(center=0, radius_nm=0.2))
     with pytest.raises(ValueError, match="half the minimum"):
@@ -463,3 +486,27 @@ def test_nearest_water_uses_closest_site_and_topology_not_input_group_order():
     )
     with pytest.raises(ValueError, match="conflict"):
         water_candidates([frame], options | dict(symbols=["O"] * 8), sources, 8)
+
+def test_water_change_requires_common_source_for_particle_identity():
+    from chem_compute_md.interface import _vectors
+    from chem_compute_md.solvent_shell import water_shell_change
+
+    frames = [
+        dict(
+            seed=17, time_ps=i * 0.02, step=i * 10, source_segment=i, source_frame=0,
+            joined_frame=i, shell=dict(center=3, radius_nm=0.25),
+            xyz_nm=[[1.9, 0, 0], [1.8, 0, 0], [1.9, 0.1, 0], [0.1, 0, 0]],
+            cell_nm=np.eye(3) * 2,
+        )
+        for i in range(2)
+    ]
+    pair = [{(0, 1, 2): 0}] * 2
+    sources = {0: "a" * 64, 1: "b" * 64, 2: "c" * 64}
+    result = water_shell_change(frames, pair, sources, None, _vectors)
+    assert result["status"] == "unverified_continuity" and "retained" not in result
+    binding = dict(trajectory_sha256="d" * 64, status="verified")
+    linked = water_shell_change(frames, pair, sources, binding, _vectors)
+    assert linked["retained"][0]["before_nm"] == pytest.approx(0.2)
+    assert linked["trajectory_sha256"] == binding["trajectory_sha256"]
+    frames[1]["seed"] += 1
+    assert water_shell_change(frames, pair, sources, binding, _vectors)["status"] == "unverified_continuity"

@@ -393,6 +393,8 @@ OpenMM 8.6 的 [DCDReporter](https://github.com/openmm/openmm/blob/master/wrappe
 
 例如在双水快照旁**人为添加** Na⁺ 测试位点 6，若选出 `[0,1,2,6]`（O,H,H,Na），以该帧时间和 `center=6,neighbors=[0,1,2]`、`cutoff_angstrom=2.5`、`length_unit="nm"` 交接；即使只接触 0 和 2，也要保留 1。仅对这个明确设为 Na⁺·H₂O 的孤立簇用 `charge=1,spin=0`、非周期边界。未知总电荷或 2S 时先保留几何，不猜测。截断簇不含外部溶剂与周期环境，衍生坐标不能当原始含盐轨迹。
 
+**比较两帧水合壳。** 以 `extract_turnover` 或整数 `extract` 取两帧，给 `shell.nearest_water` 和可靠元素表（无需电荷、自旋）。同一副本的 `water_shell_change` 按时间排序，用整颗水的粒子 ID 区分 `entered`、`left`、`retained`，不按最近水排名或几何置换重配。成员以任一原子入半径为准；`oxygen_id` 对应的中心–O 最小镜像距离是另一观测量，含壳外端点，`before_nm`、`after_nm`、`delta_nm`（后减前）均为 nm。固定拓扑顺序是前提；不同来源片段未经同一轨迹绑定时返回 `unverified_continuity`，不按号认作同一水。两端在壳内不意味着一直未离开，也不代表氢键未变。
+
 **只取最近一整个水做量化候选。** 用 `chem_compute_list_tools` 短词 `轨迹 离子 水分子 量化` 定位 `md_analysis_interface`。在上述分子 MSD 抽帧的 `shell` 内显式加 `"nearest_water":{}`；不加时仍只返回整壳。只从半径内已声明为连通整分子且元素恰为 H₂O 的组中选取，排除中心分子。按中心原子到水中**任一原子**的最小周期距离排序，并非固定按氧；精确等距选最小全局原子编号较小的分子。中心分子也完整保留。没有水返回 `no_water_in_radius`，不自动扩大半径。
 
 读 `indexed_snapshots[].shell.nearest_water`。无已核实 OpenMM 元素时需在请求中按**整个拓扑顺序**声明 `symbols`，不能从原子名或距离猜测；`caller_declared` 不等于文件认证。仅对上述人工 Na⁺ 例，可设 `"nearest_water":{"symbols":["O","H","H","O","H","H","Na"],"charge":1,"spin":0,"equilibrated_after_ps":0.4}`。缺净电荷、2S 或指定窗口时 `needs_input` 列出待补项；帧早于指定起点返回 `before_window`。保留原始壳和坐标，不补电子态。候选不证明已平衡。

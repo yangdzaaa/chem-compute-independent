@@ -385,7 +385,7 @@ def tools() -> list[ToolSpec]:
                             "charge": {"type":"integer","description":"Total charge of the isolated center + one water."},
                             "spin": {"type":"integer","minimum":0,"description":"2S of that cluster, not multiplicity."},
                             "equilibrated_after_ps": {"type":"number","description":"User-declared start of the retained window in ps."},
-                        }) | {"description":"Molecular MSD extracts only. Closest complete H2O by nearest atom within radius; exact ties by lowest first particle ID. Copy shell.nearest_water.handoff to md_interface for an isolated PySCF candidate. Never executes it."},
+                        }) | {"description":"Molecular MSD extracts only. Two frames also return water_shell_change: all H2O entering, leaving or retained by particle ID and center-O distance changes (nm). Closest complete H2O by nearest atom within radius; exact ties by lowest first particle ID. Copy shell.nearest_water.handoff to md_interface for an isolated PySCF candidate. Never executes it."},
                         "center":{"type":"integer","minimum":0,"description":"Zero-based center. Any atom within radius includes its whole molecule. For XTC/TRR detail=msd with extract and a complete molecular partition, indexed_snapshots[].shell is a finite cluster including the center molecule, in topology order (nm). Otherwise requires a surface atom, complete molecules and stride=1. Density mode reports exchange between saved observations and time-weighted C/N shell exposure."},"radius_nm":{"type":"number","exclusiveMinimum":0}},required=["center","radius_nm"]),
                     "replicas": {
                         "type": "array", "maxItems": 63,

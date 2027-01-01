@@ -1661,9 +1661,14 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
                 for frame in result["indexed_snapshots"]:
                     frame["shell"] = snapshot_shell(frame, crop, _vectors)
                 if water_request is not None:
-                    from .solvent_shell import water_candidates
+                    from .solvent_shell import water_candidates, water_shell_change
 
-                    water_candidates(result["indexed_snapshots"], water_request, source_hashes, top.n_atoms)
+                    snapshots = result["indexed_snapshots"]
+                    pair = water_candidates(snapshots, water_request, source_hashes, top.n_atoms)
+                    if len(snapshots) == 2:
+                        result["water_shell_change"] = water_shell_change(
+                            snapshots, pair, source_hashes, result.get(binding_key), _vectors
+                        )
         verify_sources()
         return result
     if options.pop("growing", False):
