@@ -778,6 +778,35 @@ def test_result_window_reopens_prior_day_across_sites_after_later_edits(retained
     page = invoke("tasks", query)
     assert page["has_more"] and page["live_state_verified"] is False
     rows = page["tasks"] + invoke("tasks", dict(query, cursor=page["next_cursor"]))["tasks"]
+    from chem_compute_ops import project_task_store
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return datetime.fromisoformat(now).astimezone(tz)
+
+    monkeypatch.setattr(project_task_store, "datetime", Clock)
+    now = "2035-06-01T16:30Z"  # June 2 in Shanghai; June 1 in UTC.
+    relative = dict(query, result_window=dict(day="yesterday", timezone="Asia/Shanghai"))
+    yesterday = invoke("tasks", relative)
+    assert yesterday["timezone"] == "Asia/Shanghai"
+    assert yesterday["resolved_result_window"] == query["result_window"]
+    assert yesterday["tasks"] == page["tasks"]
+    assert yesterday["next_cursor"] == page["next_cursor"]
+    now = "2035-06-02T00:30Z"  # UTC June 1 includes only the later local analysis.
+    utc = invoke("tasks", dict(query, result_window=dict(day="yesterday", timezone="UTC")))
+    assert [row["engine"] for row in utc["tasks"]] == ["gaussian"]
+    assert invoke("tasks", relative)["tasks"] == yesterday["tasks"]
+    invalid = invoke("tasks", dict(query, result_window=dict(day="yesterday", timezone="unknown/zone")))
+    assert invalid["status"] == "blocked"
+    now = "2025-03-10T12:00Z"
+    dst = invoke("tasks", dict(query, result_window=dict(day="yesterday", timezone="America/New_York")))
+    assert dst["resolved_result_window"] == {
+        "start": "2025-03-09T00:00:00-05:00", "end": "2025-03-10T00:00:00-04:00",
+    }
+    # Replaying the exact resolved bounds survives a change of calendar day.
+    pinned = dict(query, result_window=yesterday["resolved_result_window"], cursor=yesterday["next_cursor"])
+    assert invoke("tasks", pinned)["tasks"] == rows[1:]
     assert len(rows) == 2 and all(r["historical"] and r["next_action"] == "review" for r in rows)
     by_target = {row["target"]: row for row in rows}
     saved = by_target[other["target"]]

@@ -15,7 +15,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -2001,6 +2001,20 @@ def _result_instant_ns(value: object) -> int:
 def result_event_page(arguments: JsonDict) -> JsonDict:
     """A later edit, monitor check or new allocation must not redate a result."""
     window = arguments["result_window"]
+    resolved = {}
+    if set(window) == {"day", "timezone"} and window["day"] == "yesterday":
+        from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+
+        try:
+            zone = ZoneInfo(window["timezone"])
+        except (ValueError, TypeError, ZoneInfoNotFoundError) as exc:
+            raise ValueError("result_window_requires_iana_timezone") from exc
+        # Calendar boundaries in the user's zone, not the server's last 24 hours.
+        today = datetime.now(zone).replace(hour=0, minute=0, second=0, microsecond=0, fold=0)
+        window = {"start": (today - timedelta(days=1)).isoformat(), "end": today.isoformat()}
+        resolved = {"resolved_result_window": window, "timezone": zone.key}
+    elif set(window) != {"start", "end"}:
+        raise ValueError("result_window_bounds_invalid")
     start, end = (_result_instant_ns(window[key]) for key in ("start", "end"))
     limit = arguments.get("limit", 20)
     if not 0 <= start < end < 2**63 or not 1 <= limit <= 100:
@@ -2030,7 +2044,7 @@ def result_event_page(arguments: JsonDict) -> JsonDict:
     if len(keys) > limit:
         entity, stamp, _ = page[-1]
         cursor = base64.urlsafe_b64encode(json.dumps(["result-events-v1", scope, stamp, entity]).encode()).decode()
-    return {"records": records, "has_more": bool(cursor), "next_cursor": cursor}
+    return {"records": records, "has_more": bool(cursor), "next_cursor": cursor, **resolved}
 
 
 def result_output_key(record: JsonDict) -> str | None:

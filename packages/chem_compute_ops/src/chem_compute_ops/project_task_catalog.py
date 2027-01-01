@@ -56,7 +56,7 @@ def project_task_tools(executor: Any, *, facade: Any=None) -> Any:
         ToolSpec(
             "chem_compute_project_tasks",
             "VASP 没收敛是否值得续算: recovery_children。"
-            "计算中断后补哪些文件用 vasp_evidence 分查结构、力、能量和电子检查点。"
+            "计算中断后补哪些文件用 vasp_evidence 分查结构、力、能量和电子检查点。昨天收回的结果查 result_window。"
             "按日期核对项目记录中导入的本地 VASP 目录: 用 vasp_adsorption_run 查缺件和吸附能对照参数。"
             "项目计算进度与待处理任务: 只读翻完各页, 区分补收、诊断和待核结果。"
             "排队是否重复提交: 按 target 分站核对作业号、目录和重排记录; 先查状态和等待原因, 不自动撤单或重投。"
@@ -142,9 +142,18 @@ def project_task_tools(executor: Any, *, facade: Any=None) -> Any:
                                        "Do not combine with other selectors.",
                     },
                     "result_window": {
-                        "type": "object", "additionalProperties": False, "required": ["start", "end"],
-                        "properties": {key: {"type": "string", "maxLength": 40} for key in ("start", "end")},
+                        "type": "object", "additionalProperties": False,
+                        "oneOf": [{"required": ["start", "end"]}, {"required": ["day", "timezone"]}],
+                        "properties": {
+                            **{key: {"type": "string", "maxLength": 40} for key in ("start", "end")},
+                            "day": {"type": "string", "enum": ["yesterday"]},
+                            "timezone": {"type": "string", "minLength": 1, "maxLength": 128},
+                        },
                         "description": "For view=results, page through retained collect/analyze events across sites. "
+                                       "For yesterday use day=yesterday and the user's IANA timezone (ask if unknown), "
+                                       "then reuse resolved_result_window with the cursor. Check last_action and "
+                                       "output_origin: analysis alone does not prove transfer. Reopen unique task_ids "
+                                       "in results for current status. For explicit windows use "
                                        "ISO 8601 start inclusive, end exclusive; specify UTC offsets. Event times, "
                                        "not scheduler finish times. Includes unsuccessful attempts. Use limit/cursor "
                                        "only, no task selectors. For local VASP imports select engine=vasp rows with "
