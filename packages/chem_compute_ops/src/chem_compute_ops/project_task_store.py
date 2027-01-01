@@ -2149,6 +2149,15 @@ def submission_reserved(arguments: JsonDict) -> bool:
     return reservation.is_symlink() or reservation.exists()
 
 
+def current_submission_snapshot(arguments: JsonDict, record: JsonDict) -> JsonDict:
+    """A submit reservation can outlive the worker before the intent event exists."""
+    if (not record.get("job_ids") and not record.get("local_run_id") and not record.get("submission_uncertain")
+            and record.get("lifecycle_stage") == "prepared"
+            and submission_reserved({**arguments, "task_id": record["task_id"]})):
+        return {**record, "submission_uncertain": True}
+    return record
+
+
 def recovery_children(arguments: JsonDict, parent: JsonDict) -> JsonDict:
     """Bound direct recovery links only. This is not a queue check or a submission lock."""
     result = {"scope": "indexed_direct_recoveries", "live_state_verified": False, "children": []}
@@ -2171,7 +2180,7 @@ def recovery_children(arguments: JsonDict, parent: JsonDict) -> JsonDict:
         pin = lineage.get("parent_allocation_sha256")
         if pin and pin != allocation:
             continue
-        card = task_recovery_card(child)
+        card = task_recovery_card(current_submission_snapshot(arguments, child))
         attempt = child.get("last_observation_attempt") or {}
         unknown = (card["next_action"] == "reconcile"
                    or attempt.get("status") in {"unknown", "blocked", "error"}

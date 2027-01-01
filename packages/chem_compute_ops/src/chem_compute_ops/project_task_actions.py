@@ -512,6 +512,8 @@ class _ProjectTaskActions:
 
         def project_record(record, *, single=False, historical=False):
             revisions.append(record.get("event_id"))
+            if not historical and view in {"summary", "results"}:
+                record = _store.current_submission_snapshot(arguments, record)
             if view == "results" or "result_refs" in arguments:
                 row = recorded_result_card(record, include_next_call=include_call and not historical)
                 if compare:

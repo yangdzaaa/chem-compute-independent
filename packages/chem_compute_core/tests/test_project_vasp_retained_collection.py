@@ -1577,6 +1577,21 @@ def test_geometry_preview_separates_unverified_job_and_unbound_endpoint(retained
             scheduler_identity_verified=state != "unknown",
             blockers=["remote_unreachable"] if state == "unknown" else [],
         ))
+    from chem_compute_ops.project_task_tracking import SUBMIT_NOT_DISPATCHED
+
+    for number in ("305", "306", "307", "308"):
+        child = dict(case.arguments, task_id="child-" + number, remote_workdir="/validation/" + number)
+        lineage = dict(parent_task_id="job-203", recovery_mode="final_geometry",
+                       parent_calculation_id=parent["calculation_id"], parent_allocation_sha256=collection_allocation_digest(parent))
+        case.tasks.save_task_event(child, action="recover_inputs", result=dict(status="prepared", lineage=lineage))
+        if number == "306":
+            # The submit worker disappeared between reserving and recording intent.
+            marker = case.tasks.task_directory(child)[0] / "submit-reservation"
+            marker.write_bytes(SUBMIT_NOT_DISPATCHED)
+        if number in {"307", "308"}:
+            case.tasks.save_task_event(child, action="submit_intent", result=dict(status="started", submission_uncertain=True))
+        if number == "308":
+            case.tasks.save_task_event(child, action="submit", result=dict(status="submitted", job_id=number, submission_uncertain=False))
     tools = case.server.build_tools("compute")
     reopened = call("project_tasks", **query, if_task_version=before["task_version"])
     plan = call("project_recover", project_root=root, task_id="job-203", new_task_id="explicit-branch",
@@ -1588,8 +1603,18 @@ def test_geometry_preview_separates_unverified_job_and_unbound_endpoint(retained
     linked = by_parent["job-203"]
     assert linked["status"] == "review_existing" and not linked["live_state_verified"]
     assert {c["task_id"]: c["recorded_stage"] for c in linked["children"]} == {
-        "child-301": "running", "child-302": "unknown",
+        "child-301": "running", "child-302": "unknown", "child-305": "prepared",
+        "child-306": "unknown", "child-307": "unknown", "child-308": "submitted",
     }
+    children = {c["task_id"]: c for c in linked["children"]}
+    assert children["child-305"]["next_action"] == "submit"
+    assert children["child-308"]["job_ids"] == ["308"]
+    for key in ("child-306", "child-307"):
+        assert children[key]["next_action"] == "reconcile" and not children[key]["job_ids"]
+    for view in ("summary", "results"):
+        row = call("project_tasks", project_root=root, task_id="child-306", view=view)["task"]
+        assert row["next_action"] == "reconcile" and row.get("submission_state") != "submit_ready"
+    assert marker.read_bytes() == SUBMIT_NOT_DISPATCHED
     assert plan["status"] == "planned" and not plan["submission_performed"]
     assert plan["recovery_children"] == linked and not case.calls
     cards = call("list_tools", server="compute", detail="index", query="上次没收敛的这些 VASP\uff0c哪些现在值得续算\uff1f")
