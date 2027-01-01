@@ -15,11 +15,16 @@ def test_adsorption_panel_by_surface(workflow: tuple[Path, Invoke, Invoke, Invok
     root, ml, _, route = workflow
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "chem_compute_core/tests"))
     fixture = import_module("test_electronic_adsorption")
+    # The original one-atom fixture uses identical energies for every species.
+    # Vary C so the descriptor is not an exact copy of the target.
+    def xml(symbols, energy, density):
+        return fixture.xml(symbols, energy + (0.1 * density**2 if "C" in symbols else 0), density)
+
     pins = {}
     for species in "CON":
         folder = root / species
         folder.mkdir()
-        data = _replicated_metal_inputs(folder, species, fixture.inputs, fixture.xml)
+        data = _replicated_metal_inputs(folder, species, fixture.inputs, xml)
         if species == "O":
             data["dos_batch"]["samples"] = [row for row in reversed(data["dos_batch"]["samples"]) if row["id"] != "2-b"]
             del data["dataset"]["files"]["2-b"]
@@ -39,6 +44,14 @@ def test_adsorption_panel_by_surface(workflow: tuple[Path, Invoke, Invoke, Invok
     assert missing["reaction_context"]["facet"] == "100"
     assert "O" in result["observations"]["Co"] and "O" not in result["observations"]["Co-b"]
     assert "species_or_source_mismatch" in ml(dict(request, studies=dict(pins, O=pins["N"])))["message"]
+    single = ml(dict(request, studies={k: pins[k] for k in "CO"}, objectives={"O": "minimize"}))["receipt"]
+    response = ml(single["sparse_request"])
+    assert "receipt" in response, str(response)[:500]
+    fit = response["receipt"]
+    assert fit["fitted_layers"] == ["O"]
+    assert fit["needs_labels"] == [dict(sample_id="Co-b", missing_layers=["O"])]
+    assert len(set(fit["folds"].values())) == 4
+    assert all(fit["folds"][m] == fit["folds"][m + "-b"] for m in ("Co", "Ni", "Cu", "Fe"))
     # Swap references between two facets of the same metal. Each study
     # separately still has a one-to-one clean reference and balanced atoms.
     files = data["dataset"]["files"]
@@ -52,3 +65,20 @@ def test_adsorption_panel_by_surface(workflow: tuple[Path, Invoke, Invoke, Invok
     assert "surface_mismatch" in ml(dict(request, studies=dict(pins, N=pin)))["message"]
     pins["O"]["expected_file_sha256"] = "0" * 64
     assert "file_digest_mismatch" in ml(request)["message"]
+
+
+def test_adsorption_isomer_contact(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools/mcp"))
+    contact = import_module("servers.ml_adsorption_panel")._hydrogen_contact
+    # H across a periodic boundary, identical atom order in both isomers.
+    obs = dict(sample_id="test", atoms=[2, 3, 4])
+    source = dict(symbols=["Fe", "N", "O", "H"],
+                  lattice_angstrom=[[4, 0, 0], [0, 4, 0], [0, 0, 4]],
+                  fractional=[[0, 0, 0], [.5, .9, .5], [.8, .9, .5], [.8, .15, .5]])
+    assert contact("NOH", obs, source, obs, 1.2)["contact"] == "O"
+    with pytest.raises(ValueError, match="contact_mismatch"):
+        contact("NHO", obs, source, obs, 1.2)
+    source["fractional"][-1][0] = .5
+    assert contact("NHO", obs, source, obs, 1.2)["contact"] == "N"
+    with pytest.raises(ValueError, match="contact_mismatch"):
+        contact("NHO", obs, source, obs, 2.0)

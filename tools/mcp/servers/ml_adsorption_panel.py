@@ -16,13 +16,41 @@ from servers.ml_reopen import SavedElectronic, _checked_bytes, _one_electronic, 
 class AdsorptionPanel(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     operation: Literal["adsorption_panel_v1"]
-    studies: dict[ExactIdentifier, SavedElectronic] = Field(min_length=3, max_length=12)
+    studies: dict[ExactIdentifier, SavedElectronic] = Field(min_length=2, max_length=12)
     facets: dict[ExactIdentifier, ExactIdentifier] = Field(min_length=1, max_length=128)
     descriptors: list[ExactIdentifier] = Field(min_length=1)
-    objectives: dict[ExactIdentifier, Literal["minimize", "maximize"]] = Field(min_length=2, max_length=8)
+    objectives: dict[ExactIdentifier, Literal["minimize", "maximize"]] = Field(min_length=1, max_length=8)
     evidence_kind: Literal["synthetic", "replay"]
     seed: int = Field(ge=0, le=4294967295)
+    hydrogen_contact_max_angstrom: float | None = Field(
+        default=None, gt=0, allow_inf_nan=False,
+        description="For NOH (H on O) and NHO (H on N): require exactly that H contact by MIC. "
+                    "Required to distinguish both in one panel; not a bond-order determination.",
+    )
     completion: SparseCompletion | None = None
+
+
+_H_CONTACT = {"NOH": "O", "NHO": "N"}
+
+
+def _hydrogen_contact(key: str, obs: JsonDict, ads: JsonDict, metadata: JsonDict, cutoff: float) -> JsonDict:
+    """Use the declared adsorbate indices, not symbol order, task names or the gas reference."""
+    from ase import Atoms
+
+    error = f"adsorption_panel_hydrogen_contact_mismatch:{key}:{obs['sample_id']}"
+    indices = obs["atoms"]
+    if (indices != metadata["atoms"] or len(indices) != 3
+            or any(type(i) is not int or not 1 <= i <= len(ads["symbols"]) for i in indices)):
+        raise ValueError(error)
+    atoms = {ads["symbols"][i - 1]: i for i in indices}
+    if atoms.keys() != {"N", "O", "H"}:
+        raise ValueError(error)
+    geometry = Atoms("NOH", scaled_positions=[ads["fractional"][atoms[k] - 1] for k in "NOH"],
+                     cell=ads["lattice_angstrom"], pbc=True)
+    distances = {k: float(geometry.get_distance(2, i, mic=True)) for i, k in enumerate("NO")}
+    if not all(d > 0 for d in distances.values()) or {k for k, d in distances.items() if d <= cutoff} != {_H_CONTACT[key]}:
+        raise ValueError(error)
+    return dict(atoms_1based=atoms, mic_angstrom=distances, max_angstrom=cutoff, contact=_H_CONTACT[key])
 
 
 def adsorption_panel(project: Path, raw: JsonDict) -> JsonDict:
@@ -42,14 +70,17 @@ def adsorption_panel(project: Path, raw: JsonDict) -> JsonDict:
     clean_owners: dict[str, str] = {}
     clean_values: dict[str, float] = {}
     titles: dict[str, str] = {}
-    compositions = set()
+    compositions: dict[str, str] = {}
+    if _H_CONTACT.keys() <= spec.studies.keys() and spec.hydrogen_contact_max_angstrom is None:
+        raise ValueError("adsorption_panel_NOH_NHO_requires_hydrogen_contact_max_angstrom")
     common = None
     remaining = 64 * 1024 * 1024
     for key, source in sorted(spec.studies.items()):
         composition = Formula(key, strict=True).count()
-        if not composition or not composition.keys() <= set("CHON") or digest(composition) in compositions:
+        prior = compositions.setdefault(digest(composition), key)
+        if (not composition or not composition.keys() <= set("CHON")
+                or (prior != key and {prior, key} != _H_CONTACT.keys())):
             raise ValueError("adsorption_panel_requires_distinct_CHON_formulas")
-        compositions.add(digest(composition))
         content, kind = _checked_bytes(project, source)
         remaining -= len(content)
         if remaining < 0:
@@ -97,6 +128,10 @@ def adsorption_panel(project: Path, raw: JsonDict) -> JsonDict:
                 raise ValueError(f"adsorption_panel_ambiguous_surface:{key}:{sid}")
             entries[key] = dict(sample_id=sample, task_id=obs["task_id"], source_sha256=obs["source_sha256"],
                                 label=label["label"])
+            if key in _H_CONTACT and spec.hydrogen_contact_max_angstrom is not None:
+                entries[key]["hydrogen_contact"] = _hydrogen_contact(
+                    key, obs, ads, request["dataset"]["sample_metadata"][sample], spec.hydrogen_contact_max_angstrom,
+                )
             studies[key] = dict(**audit, reference=label["reference"], settings_hash=label["settings_hash"])
     if spec.facets.keys() != surfaces.keys() or not common:
         raise ValueError("adsorption_panel_surface_set_mismatch")
@@ -145,6 +180,8 @@ def adsorption_panel(project: Path, raw: JsonDict) -> JsonDict:
     return dict(
         evidence_kind=spec.evidence_kind, studies=studies, surfaces=surfaces, conditions=common,
         observations=records, missing=missing, sparse_request=panel,
-        scope="Declared facets, one row per substrate and species. Metal-grouped CV only; no independent test. "
+        scope="Declared species and facets; hydrogen_contact when present checks distances only; "
+              "compare reference hashes before interpreting differences. One row per substrate and species. "
+              "Metal-grouped CV only; no independent test. "
               "Missing descriptors excluded. Review source tasks before calculation. No XML reread or training.",
     )
