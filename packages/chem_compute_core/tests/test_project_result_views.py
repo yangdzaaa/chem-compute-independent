@@ -549,6 +549,32 @@ def test_project_handoff_by_scheduler_numbers(project, monkeypatch):
         query_text = "这批排队到底该不该催\uff0c哪些重复了\uff1f"
         found = call_mcp_tool(process, "chem_compute_list_tools", dict(query=query_text, detail="index"), 10)
         assert name in {tool["name"] for tool in found["tools"]}
+
+        def discover(text, number, **scope):
+            return call_mcp_tool(process, "chem_compute_list_tools", dict(query=text, detail="index", **scope), number)
+
+        question = "51_3、51、999 哪些收回了\uff0c还缺什么\uff1f"
+        handoff = discover(question, 11)["next_call"]
+        assert handoff["tool"] == name
+        assert handoff["arguments"]["job_ids"] == ["51_3", "51", "999"]
+        resumed = call_mcp_tool(process, name, handoff["arguments"], 12)
+        assert resumed["ambiguous_job_ids"] == ["51"] and resumed["missing_job_ids"] == ["999"]
+        assert resumed["tasks"][0]["metrics"]["energy_ev"] == -4.25
+        second = discover("作业号 00051 51_3 72+0\uff0c帮我取回结果", 13, server="compute")
+        assert second["next_call"]["arguments"]["job_ids"] == ["00051", "51_3", "72+0"]
+        for number, text in enumerate((
+            "温度 300、400、500 K 哪些收回了\uff0c还缺什么\uff1f",
+            "原子编号 51、99 哪些收回了\uff0c还缺什么\uff1f",
+            "订单 51、99 哪些收回了\uff0c还缺什么\uff1f",
+            "作业号 51 99 取回结果 unknown_parameter",
+            "作业号 51 99 在 300 K 下还缺什么",
+            "51、99", "作业号 51、99 取消并重投", "作业号 51、99 300度还缺什么",
+        ), 14):
+            assert discover(text, number).get("next_call", {}).get("tool") != name
+        assert not discover(question, 22, search_servers=["vasp"])["tools"]
+        assert not discover(question, 23, stage="submit")["tools"]
+        bare = discover("401、405、999 哪些收回了\uff0c还缺什么\uff1f", 24, stage="monitor")
+        assert bare["next_call"]["arguments"]["job_ids"] == ["401", "405", "999"]
     finally:
         process.terminate()
         process.wait(timeout=10)

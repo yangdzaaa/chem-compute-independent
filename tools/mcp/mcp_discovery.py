@@ -999,6 +999,38 @@ def _mcp_discovery_view(
     )
 
 
+_JOB_NUMBER = r"[0-9]{1,20}(?:[_+][0-9]{1,20})?"
+_JOB_LIST = re.compile(rf"{_JOB_NUMBER}(?:(?:\s*[,、\uff0c和及]\s*|\s+){_JOB_NUMBER})*")
+
+
+def _collection_job_ids(query: str) -> list[str]:
+    """Recognize one list in a collection question, not arbitrary numeric search terms."""
+    match = _JOB_LIST.search(query)
+    if not match:
+        return []
+    left = query[:match.start()].rstrip(" :\uff1a")
+    right = query[match.end():].lstrip(" ,、\uff0c")
+    intent = re.sub(r"(?i)\bslurm\s*(?=作业)", "", left) + right
+    if not re.fullmatch(r"[\u4e00-\u9fff\s,\uff0c?\uff1f。]+", intent):
+        return []  # Preserve other identifiers, parameter names, units and extra numbers.
+    if not re.search(r"取回|收回|收齐|补收|回收|还缺|缺文件", intent):
+        return []
+    ids = list(dict.fromkeys(re.findall(_JOB_NUMBER, match[0])))
+    explicit = re.search(r"作业(?:号|编号)?$", left) or re.match(r"(?:这(?:几|批|些)个?)?作业", right)
+    if re.match(r"(?:号?原子|度|摄氏|开尔文|号?订单|号?样品)", right):
+        return []
+    # Without a job label require both a batch receipt question and missing
+    # output context. A list of atom indices or a bare number isn't enough.
+    if not explicit and not (
+        not left and len(ids) > 1 and re.fullmatch(
+            r"(?:哪些|哪几个|哪几项)(?:已经|已)?(?:收回|收齐|取回)了?[, \uff0c]*(?:还)?缺(?:什么|哪些|啥)(?:文件|输出)?[?\uff1f。]?",
+            right,
+        )
+    ):
+        return []
+    return ids
+
+
 def _question_text(terms: list[str]) -> str:
     # Chinese prose often pads an inline engine name with spaces. Keep keyword
     # lists as AND searches and every identifier mandatory.
@@ -1091,6 +1123,9 @@ def _matching_descriptions(
             matches.append(name)
         elif all(term in text or term in inputs[name] for term in terms):
             parameter_matches.append(name)
+    if (not matches and not parameter_matches and "chem_compute_project_tasks" in names
+            and "job_ids" in inputs["chem_compute_project_tasks"] and query and _collection_job_ids(query)):
+        return (("chem_compute_project_tasks", 0),)
     if not matches and not parameter_matches and (question := _question_text(terms)):
         return _question_matches(question, names, descriptions, inputs)
     return tuple((name, 0) for name in matches + parameter_matches)
@@ -1462,7 +1497,18 @@ def chem_compute_list_tools(arguments: JsonDict, *, catalog: Callable) -> JsonDi
     result.update(execution_mode=execution_mode.value, detail=detail)
     # The SDK moves the request's execution mode into the invocation context.
     # Pin it again so continuations and restart calls survive a different default.
-    return _discover(dict(arguments, execution_mode=execution_mode.value), result, execution_mode, catalog, stage)
+    page = _discover(dict(arguments, execution_mode=execution_mode.value), result, execution_mode, catalog, stage)
+    # Attach the read suggestion to this query only, never to a cached tool schema.
+    if (page.get("status") in {"ok", "partial"} and not page.get("next_call")
+            and any(item["name"] == "chem_compute_project_tasks"
+                    for item in [*page["tools"], *page.get("reused_tools", [])])
+            and (jobs := _collection_job_ids(arguments.get("query") or ""))):
+        page["next_call"] = {
+            "tool": "chem_compute_project_tasks",
+            "arguments": {"view": "results", "job_ids": jobs,
+                          "fields": ["target", "next_call", "review.collection", "metrics", "recovery_children"]},
+        }
+    return page
 
 
 def _discover(
