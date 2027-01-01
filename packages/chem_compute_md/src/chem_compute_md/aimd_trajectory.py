@@ -83,6 +83,8 @@ def _current_parser(source, audit):
     ):
         return False
     pwscf = audit.get("companions", {}).get("pwscf", {})
+    if source.get("qe_upf_paths") and "qe_upf_review" not in pwscf:
+        return False
     if pwscf.get("input_calculation") == "scf" and "kpoint_review" not in pwscf:
         return False
     if pwscf.get("input_occupations") == "smearing" and "qe_smearing" not in pwscf:
@@ -343,6 +345,8 @@ def read_aimd_frame(connection: sqlite3.Connection, step: int) -> dict:
     source = json.loads(segment["spec"])
     audit = json.loads(segment["audit"])
     pwscf = audit.get("companions", {}).get("pwscf", {})
+    if pwscf:
+        frame["qe_upf_review"] = pwscf.get("qe_upf_review", {"check": "unbound"})
     if "kpoint_review" in pwscf:
         frame["qe_kpoint_review"] = pwscf["kpoint_review"]
     smearing = pwscf.get("qe_smearing")
@@ -724,6 +728,10 @@ def _append(connection, index: int, segment: Segment, *, prior_audit=None, meter
             path=segment.path,
             step=observed_last,
         )
+    if segment.qe_upf_paths:
+        from .aimd_engine_run import qe_upf_review
+
+        companions["pwscf"]["qe_upf_review"] = qe_upf_review(segment)
     return dict(
         source_frames=rows,
         added_frames=added,
@@ -1035,10 +1043,7 @@ def ingest_aimd_trajectory(
         raise ValueError("segment window start must be nonnegative")
     if any(segment.allow_partial_tail for segment in sources[:-1]):
         raise ValueError("only the final segment can remain open")
-    sources = [
-        segment.model_copy(update={key: path.resolve() for key, path in segment.paths().items()})
-        for segment in sources
-    ]
+    sources = [segment.resolved(Path.resolve) for segment in sources]
     for segment in sources:
         for path in segment.paths().values():
             if store_path == path or (

@@ -252,3 +252,27 @@ def inspect_engine_run(engine, input_path, output_path, dependencies, expected_v
         ),
         evidence_scope="input_and_log_inspection_without_execution",
     )
+
+
+def qe_upf_review(segment):
+    """Replay native inspection on the explicit copies inside the segment fingerprint guard."""
+    inspection = inspect_engine_run(
+        "qe", segment.input_path, segment.path, segment.qe_upf_paths, None, log_mode="full"
+    )
+    log = inspection["log"]
+    names = inspection["input"]["pseudopotentials"]
+    checks = log.get("qe_pseudopotential_checks", {})
+    species = {
+        label: checks.get(label, "unverified") if name in segment.qe_upf_paths else "unbound"
+        for label, name in names.items()
+    }
+    conflicts = [item for item in inspection["blockers"] if item.startswith("qe_input_output_pseudopotential_")]
+    matched = species and all(value == "matched" for value in species.values())
+    return dict(
+        check="conflict" if conflicts else "matched" if matched else "unverified",
+        by_species=species,
+        conflicts=conflicts,
+        declared=names,
+        reported=log["reported_pseudopotential_filenames"],
+        printed_md5=log.get("printed_md5", {}),
+    )

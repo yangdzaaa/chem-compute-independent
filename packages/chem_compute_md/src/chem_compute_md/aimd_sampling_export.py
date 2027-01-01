@@ -1300,6 +1300,7 @@ class DFTLabel(BaseModel):
     forces_ev_per_angstrom: list[list[float]]
     energy_ev: float
     energy_kind: str = Field(min_length=1)
+    qe_upf_review: dict | None = Field(default=None, exclude_if=lambda value: value is None)
     qe_kpoint_review: dict | None = Field(default=None, exclude_if=lambda value: value is None)
     qe_smearing: dict | None = Field(default=None, exclude_if=lambda value: value is None)
     source_to_label_atom_index: list[StrictInt]
@@ -1332,7 +1333,12 @@ def aimd_dft_label_from_store(
     return aimd_dft_label_from_frame(frame, frame_id, energy_kind, source_to_label_atom_index)
 
 
-def _check_qe_label_grid(review):
+def _check_qe_label(review, upf):
+    if upf and upf.get("check") == "conflict":
+        raise ValueError(
+            "PWscf pseudopotential conflict; inspect qe_upf_review and verify the paired input, "
+            "stdout and explicit UPF copies"
+        )
     if review and review.get("check") == "off_grid":
         raise ValueError(
             "PWscf off_grid: printed k point "
@@ -1358,7 +1364,7 @@ def aimd_dft_label_from_frame(frame, frame_id, energy_kind, source_to_label_atom
         mode == "unknown" and source["source_kind"] == "native_output"
     ):
         raise ValueError("DFT label requires verified single-point output")
-    _check_qe_label_grid(frame.get("qe_kpoint_review"))
+    _check_qe_label(frame.get("qe_kpoint_review"), frame.get("qe_upf_review"))
     if frame.get("qe_smearing", {}).get("check") == "conflict":
         raise ValueError("PWscf input/output smearing conflict; inspect the frame and verify the paired files")
     energy = frame["thermo"].get(energy_kind)
@@ -1384,6 +1390,7 @@ def aimd_dft_label_from_frame(frame, frame_id, energy_kind, source_to_label_atom
         forces_ev_per_angstrom=frame["forces_ev_per_angstrom"],
         energy_ev=energy,
         energy_kind=energy_kind,
+        qe_upf_review=frame.get("qe_upf_review"),
         qe_kpoint_review=frame.get("qe_kpoint_review"),
         qe_smearing=frame.get("qe_smearing"),
         source_to_label_atom_index=source_to_label_atom_index,
@@ -1393,7 +1400,7 @@ def aimd_dft_label_from_frame(frame, frame_id, energy_kind, source_to_label_atom
 
 
 def _accept_label(frame, label, method_ref, energy_kind):
-    _check_qe_label_grid(label.qe_kpoint_review)
+    _check_qe_label(label.qe_kpoint_review, label.qe_upf_review)
     if label.scf_status != "converged":
         raise ValueError("label SCF convergence required")
     if label.method_ref != method_ref or label.energy_kind != energy_kind:

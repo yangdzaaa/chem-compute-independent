@@ -1048,10 +1048,7 @@ def _execute(operation, paths, store):
     )
 
     if isinstance(operation, Ingest):
-        segments = []
-        for segment in operation.segments:
-            resolved = {key: paths.file(value) for key, value in segment.paths().items()}
-            segments.append(segment.model_copy(update=resolved).model_dump())
+        segments = [segment.resolved(paths.file).model_dump() for segment in operation.segments]
         existed = store.exists()
         result, _ = _summary_metadata(
             ingest_aimd_trajectory(

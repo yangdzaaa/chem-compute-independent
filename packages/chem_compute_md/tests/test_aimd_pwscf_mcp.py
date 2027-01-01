@@ -1045,6 +1045,30 @@ def test_scf_replay_checks_printed_points_and_native_pseudo_digests(tmp_path):
             await replay("qe.db")
             frame, label = await frame_label("qe.db")
             assert frame["qe_kpoint_review"] == _ok(label)["qe_kpoint_review"] == result["log"]["kpoint_review"]
+            assert _ok(label)["qe_upf_review"] == {"check": "unbound"}
+            # The map is literal declaration -> staged copy, not a search in pseudo_dir.
+            staged = tmp_path / "staged-O"
+            staged.write_bytes(b"O")
+            segment["qe_upf_paths"] = {"O.upf": staged.name, "H.upf": "H.upf"}
+            await replay("bound.db")
+            bound, candidate = await frame_label("bound.db")
+            report = bound["qe_upf_review"]
+            assert report["check"] == "unverified"  # H has no native digest
+            assert report["by_species"] == result["log"]["qe_pseudopotential_checks"]
+            assert _ok(candidate)["qe_upf_review"] == report
+            assert _ok(candidate)["artifact_refs"]["qe_upf:O.upf"]["sha256"] == hashlib.sha256(b"O").hexdigest()
+            staged.write_bytes(b"another O")
+            stale = await _call(client, tmp_path, "label", store_path="bound.db", label_step=0,
+                                frame_id="a" * 64, source_to_label_atom_index=[0, 1], energy_kind="potential_ev")
+            assert stale["status"] == "blocked"
+            await replay("conflict.db")
+            conflict, invalid = await frame_label("conflict.db")
+            assert conflict["thermo"] == frame["thermo"]
+            assert conflict["qe_upf_review"]["by_species"]["O"] == "conflict"
+            assert "pseudopotential conflict" in invalid["result"]["message"]
+            # The previous, unbound cache does not acquire a dependency on a neighboring file.
+            assert _ok((await frame_label("qe.db"))[1])["qe_upf_review"]["check"] == "unbound"
+            del segment["qe_upf_paths"]
             for grid, index in (("3 1 1 0 0 0", 2), ("2 1 1 1 0 0", 1)):
                 inp.write_text(deck.replace("2 1 1 0 0 0", grid))
                 bad = await check()

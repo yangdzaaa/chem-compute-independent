@@ -27,6 +27,16 @@ class Segment(BaseModel):
         default=None,
         description="Optional original CP2K input or explicit-cell PWscf input.",
     )
+    qe_upf_paths: dict[str, Path] = Field(
+        default_factory=dict,
+        max_length=32,
+        exclude_if=lambda value: not value,
+        description=(
+            "Optional PWscf literal UPF references to project-local copies, as in "
+            "inspect_engine_run.artifacts. Bind SHA-256 receipts and recheck native SCF "
+            "checksums when printed. No automatic search."
+        ),
+    )
     qe_xml_path: Path | None = Field(
         default=None,
         description="Closed PWscf fixed-cell MD data-file-schema.xml with evaluated ionic steps.",
@@ -128,6 +138,8 @@ class Segment(BaseModel):
                 raise ValueError("MLMD requires closed, self-contained extxyz with global clocks")
         if self.input_path is not None and self.format not in {"cp2k_xyz", "qe_pw_output"}:
             raise ValueError("input_path is supported for CP2K and PWscf sources")
+        if self.qe_upf_paths and (self.format != "qe_pw_output" or self.input_path is None):
+            raise ValueError("PWscf UPF copies require a paired QE input and output")
         if self.qe_xml_path is not None and (
             self.format != "qe_pw_output"
             or self.input_path is None
@@ -209,7 +221,17 @@ class Segment(BaseModel):
             else "vasp"
         )
 
+    def resolved(self, resolve) -> Segment:
+        updates = {key: resolve(path) for key, path in self._file_fields().items()}
+        if self.qe_upf_paths:
+            updates["qe_upf_paths"] = {name: resolve(path) for name, path in self.qe_upf_paths.items()}
+        return self.model_copy(update=updates)
+
     def paths(self) -> dict[str, Path]:
+        # Names from the QE deck are identifiers only, never paths to open.
+        return self._file_fields() | {f"qe_upf:{name}": path for name, path in self.qe_upf_paths.items()}
+
+    def _file_fields(self) -> dict[str, Path]:
         return {
             name: path
             for name in (
