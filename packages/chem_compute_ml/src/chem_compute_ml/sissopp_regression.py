@@ -16,6 +16,7 @@ from chem_compute_ml.symbolic_regression import DIMENSIONLESS, _formula, _units,
 SISSOPP_VERSION = "1.2.6"
 SISSOPP_COMMIT = "fafd8a11e04241c5f1361dee5876ae3f84defcab"
 _OPERATORS = {"+": "add", "-": "sub", "*": "mult", "/": "div"}
+_BINARY = {ast.Add: "+", ast.Sub: "-", ast.Mult: "*", ast.Div: "/"}
 _BASE_UNITS = ("eV", "Angstrom", "second", "kelvin")
 MAX_REPORT_BYTES = 2 * 1024 * 1024
 
@@ -44,7 +45,7 @@ def _header(name, dimension):
     return name + (" (" + "*".join(terms) + ")" if terms else "")
 
 
-def _read_model(output, symbols, labels, fit_intercept):
+def _read_model(output, symbols, labels, options):
     import numpy as np
 
     if not 0 < len(output) <= MAX_REPORT_BYTES:
@@ -59,15 +60,22 @@ def _read_model(output, symbols, labels, fit_intercept):
             raise ValueError("invalid_sissopp_expression")
         coeff_line = lines.index("# Coefficients") + 2
         task, *coeffs, empty = [part.strip() for part in lines[coeff_line].split(",")]
-        if task != "# all" or empty or len(coeffs) != 1 + fit_intercept:
+        if task != "# all" or empty or len(coeffs) != 1 + options.fit_intercept:
             raise ValueError("invalid_sissopp_coefficients")
         slope = float(coeffs[0])
         tree = ["product", ["constant", slope], _formula(expr, symbols)]
         expression = f"{slope:.17g} * ({expr})"
-        complexity = 2 + sum(isinstance(node, (ast.Name, ast.BinOp)) for node in ast.walk(
-            ast.parse(expr, mode="eval")
-        ))
-        if fit_intercept:
+        # Check the descriptor, not the fitted slope and intercept wrapper.
+        nodes = list(ast.walk(ast.parse(expr, mode="eval")))
+        operators = [_BINARY[type(node.op)] for node in nodes if isinstance(node, ast.BinOp)]
+        if any(op not in options.operators for op in operators):
+            raise ValueError("sissopp_descriptor_operator_mismatch")
+        # A binary rung can at most double the previous number of leaves.
+        # This necessary bound does not assume associativity or verify search.
+        if len(operators) > 2**options.max_rung - 1:
+            raise ValueError("sissopp_descriptor_exceeds_rung_capacity")
+        complexity = 2 + sum(isinstance(node, (ast.Name, ast.BinOp)) for node in nodes)
+        if options.fit_intercept:
             offset = float(coeffs[1])
             tree = ["sum", ["constant", offset], tree]
             expression = f"{offset:.17g} + {expression}"
@@ -123,10 +131,10 @@ def _native_inputs(options, columns, target, values, labels):
     return symbols, settings, files
 
 
-def _verify_model(output, symbols, labels, fit_intercept, values, columns, target):
+def _verify_model(output, symbols, labels, options, values, columns, target):
     import numpy as np
 
-    formula, expression, complexity, native, digest = _read_model(output, symbols, labels, fit_intercept)
+    formula, expression, complexity, native, digest = _read_model(output, symbols, labels, options)
     predictions = evaluate_formula(formula, values, columns, target)
     if not np.allclose(native, predictions, rtol=1e-10, atol=1e-12):
         raise ValueError("sissopp_formula_native_prediction_mismatch")
@@ -195,7 +203,7 @@ def inspect_inputs(batch, inspection, rows, selected, values, labels, dataset_ve
     if report_bytes is None or hashlib.sha256(report_bytes).hexdigest() != report.expected_file_sha256:
         raise ValueError("sissopp_report_digest_mismatch")
     formula, expression, complexity, predictions, digest = _verify_model(
-        report_bytes, symbols, labels, batch.sissopp.fit_intercept, values, columns, batch.target,
+        report_bytes, symbols, labels, batch.sissopp, values, columns, batch.target,
     )
     baseline = float(np.median(labels))
     result.update(
@@ -257,7 +265,7 @@ class SissoppRegressor:
                     output = stream.read(MAX_REPORT_BYTES + 1)
                 try:
                     formula, expression, complexity, predictions, digest = _verify_model(
-                        output, symbols, labels, self.options.fit_intercept, values, self.selected, self.target,
+                        output, symbols, labels, self.options, values, self.selected, self.target,
                     )
                 except ValueError as exc:
                     if str(exc).startswith(("symbolic_addition_dimension", "symbolic_target_dimension")):

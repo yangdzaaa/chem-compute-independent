@@ -163,6 +163,17 @@ def test_synthetic_report_replay_rejects_misbound_or_inconsistent_formula(
     stored["receipt"]["withheld"]["predictions"][1]["prediction"] += 1
     changed = ml(dict(query, **_save(root / "drift.json", stored)))
     assert "saved_formula_test_prediction_mismatch:r11" in changed["message"]
+    # Use each alternative preview's own pin. The product is numerically
+    # correct but cannot belong to either of these declared search spaces.
+    conflicts: list[tuple[JsonDict, str]] = [
+        (dict(operators=["+"]), "descriptor_operator_mismatch"),
+        (dict(max_rung=0), "descriptor_exceeds_rung_capacity"),
+    ]
+    for settings, reason in conflicts:
+        other = dict(request, sissopp={**request["sissopp"], **settings})
+        pin = _inspect(root, route, other)["receipt"]["input_sha256"]
+        invalid = dict(report, expected_input_sha256=pin, export_formula=True)
+        assert reason in _inspect(root, route, other, report=invalid)["message"]
     assert "sissopp_input_digest_mismatch" in _inspect(root, route, request, partition=0, report=report)["message"]
     path.write_text(text + "\n")
     assert "sissopp_report_digest_mismatch" in _inspect(root, route, request, report=report)["message"]
@@ -293,14 +304,19 @@ def test_checked_final_formula_reopens_against_reordered_csv(
     linear = _request(root)
     linear.update(features=[dict(name="u", source="fixture", unit="1")],
                   target=dict(name="response", source="fixture", unit="1"), select_k=1)
-    linear["sissopp"]["fit_intercept"] = True
+    linear["sissopp"].update(fit_intercept=True, operators=["+"])
     path = Path(linear["rows"]["csv_path"])
     text = ["sample_id,parent_id,material_id,rotation_group,species,element,split,u,response"]
     for i, split in enumerate(["train"] * 8 + ["calibration"] * 2 + ["test"] * 2):
         text.append(f"l{i},p{i//2},m{i},rot{i},Fe,Fe,{split},{i},{.625 - 1.25*i}")
     path.write_text("\n".join(text))
     linear["rows"]["expected_file_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
-    out = reopen(linear, "x0", "-1.25, 0.625", "u,sample_id,u_unit\n3.5,a,1\n-2,b,1\n")
+    # The slope multiplies the descriptor but is not a search operator.
+    candidates = "u,sample_id,u_unit\n3.5,a,1\n-2,b,1\n"
+    summed = reopen(linear, "(x0+x0)", "-0.625, 0.625", candidates)
+    path.write_text("\n".join(text))
+    out = reopen(linear, "x0", "-1.25, 0.625", candidates)
+    assert summed["result"]["predictions"] == out["result"]["predictions"]
     assert [r["prediction"] for r in out["result"]["predictions"]] == [.625 - 1.25 * 3.5, .625 + 2.5]
 
     assert out["test"]["overall"]["model"]["row_mae"] == 0
