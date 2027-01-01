@@ -130,3 +130,33 @@ def test_budget_through_stdio_and_new_session(tmp_path, budgeted):
     assert result["snapshot"]["bridge"]["ranked_candidate_refs"] == ["candidate.b", "candidate.c"]
     replay = rpc(RESTORE, {k: result[k] for k in ("snapshot", "snapshot_sha256")})
     assert replay["snapshot"] == result["snapshot"]
+
+
+@pytest.mark.parametrize("linked", [True, False])
+def test_verified_validation_group_scope_survives_round_replay(tmp_path, budgeted, linked):
+    from test_ml_prediction_evaluation_mcp import FIXTURE, _training
+
+    # Alternating shared structure and reaction IDs connect all four observations.
+    request, _, submission = FIXTURE["_case"](tmp_path, linked=linked)
+    training = _training(request, submission)
+    training.update(benchmark_metric_targets={"rmse": 0.6}, metric_directions={"rmse": "lower_is_better"})
+    budgeted["evaluation_request"] = training
+    budgeted["request"]["benchmark_payload"]["metrics"] = training["metric_results"]
+    result = _call(tmp_path, RANK, budgeted)["result"]
+    snapshot = result["snapshot"]
+    replay = {"snapshot": snapshot, "snapshot_sha256": result["snapshot_sha256"]}
+    restored = _call(tmp_path, RESTORE, replay)["result"]["snapshot"]
+    assert restored["bridge"]["ranked_candidate_refs"] == ["candidate.b", "candidate.a"]
+    decision = restored["bridge"]["round_decision"]
+    assert decision["stop_reason"] is None
+    metrics = restored["request"]["training_preview"]["metric_evidence"]
+    rmse = next(item for item in metrics if item["metric_name"] == "rmse")
+    assert rmse["observed_value"] == 0.5
+    assert rmse["meets_target"] is (None if linked else True)
+    if linked:
+        assert decision["validation_scope"] == rmse["validation_scope"] == "single_group_descriptive_only"
+        rmse["meets_target"] = True
+        forged = {"snapshot": restored, "snapshot_sha256": durable_state_payload_sha256(restored)}
+        assert _call(tmp_path, RESTORE, forged)["result"]["status"] == "BLOCK"
+    else:
+        assert "validation_scope" not in decision

@@ -3,18 +3,26 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from typing import Any
+from typing import Any, Literal
 
 from chem_compute_core.contracts import ClaimEligibility, DomainRef, EvidenceLevel, EvidenceRecord
 from chem_compute_core.execution_mode import ExecutionMode
-from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    ValidationInfo,
+    field_validator,
+    model_validator,
+)
 
 from chem_compute_ml.dataset_ops import validate_frozen_dataset_snapshot
 from chem_compute_ml.electrochemical_dataset import TARGET_COLUMN
 from chem_compute_ml.input_objects import MlInputObjectPreview
 from chem_compute_ml.prediction_evaluation import (
     MlPredictionEvaluationReceipt,
-    validate_ml_prediction_evaluation_receipt,
+    validate_prediction_with_support,
 )
 from chem_compute_ml.target_units import prediction_unit, target_unit
 from chem_compute_ml.task_families import (
@@ -166,6 +174,9 @@ class MlMetricEvidence(BaseModel):
     target_value: float | None = None
     direction: str | None = None
     meets_target: bool | None = None
+    validation_scope: Literal["single_group_descriptive_only"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     source_ref: str
     deterministic: bool = True
 
@@ -226,6 +237,7 @@ class MlTrainingPreparationRequest(BaseModel):
 
 
 class MlTrainingEvaluationPreviewRequest(BaseModel):
+    _single_group: bool = PrivateAttr(default=False)
     request_id: str
     input_preview: MlInputObjectPreview
     model_family: str
@@ -257,7 +269,7 @@ class MlTrainingEvaluationPreviewRequest(BaseModel):
                 "ML training package requires one metric result for each requested metric"
             )
         if self.prediction_evaluation is not None:
-            _validate_prediction_evaluation(
+            self._single_group = _validate_prediction_evaluation(
                 self.prediction_evaluation,
                 target_spec=self.input_preview.target_spec,
                 model_unit=_training_unit(self),
@@ -460,7 +472,7 @@ class MlTrainingEvaluationPreview(BaseModel):
         if set(self.forbidden_side_effects) != FORBIDDEN_SIDE_EFFECTS:
             raise MlForbiddenSideEffectError("forbidden_side_effects boundary changed")
         if self.prediction_evaluation is not None:
-            _validate_prediction_evaluation(
+            single_group = _validate_prediction_evaluation(
                 self.prediction_evaluation,
                 target_spec=self.metric_evidence_record.metadata,
                 model_unit=self.model_output_contract.target_unit,
@@ -484,6 +496,8 @@ class MlTrainingEvaluationPreview(BaseModel):
                 or {item.metric_name for item in self.metric_evidence} != set(self.metrics)
                 or any(
                     item.split_name != "validation"
+                    or single_group != (item.validation_scope is not None)
+                    or (single_group and item.meets_target is not None)
                     or item.observed_value != self.metric_results.get(item.metric_name)
                     or item.source_ref != self.prediction_evaluation.receipt_sha256
                     for item in self.metric_evidence
@@ -689,8 +703,10 @@ def _validate_prediction_evaluation(
     training_profile_ref: str,
     model_artifact_ref: str,
     metric_results: dict[str, float],
-) -> None:
-    receipt = validate_ml_prediction_evaluation_receipt(receipt, training_target=(target_spec, model_unit))
+) -> bool:
+    receipt, single_group = validate_prediction_with_support(
+        receipt, training_target=(target_spec, model_unit)
+    )
     request = receipt.request
     if (
         request.split_name != "validation"
@@ -702,6 +718,7 @@ def _validate_prediction_evaluation(
         raise ValueError(
             "prediction evaluation does not match validation preview context or metrics"
         )
+    return single_group
 
 
 def _validate_training_dataset(preview: MlInputObjectPreview) -> None:
@@ -733,7 +750,8 @@ def _build_metric_evidence(
                 observed_value=request.metric_results[metric_name],
                 target_value=target_value,
                 direction=direction,
-                meets_target=_meets_target(
+                validation_scope="single_group_descriptive_only" if request._single_group else None,
+                meets_target=None if request._single_group else _meets_target(
                     observed_value=request.metric_results[metric_name],
                     target_value=target_value,
                     direction=direction,

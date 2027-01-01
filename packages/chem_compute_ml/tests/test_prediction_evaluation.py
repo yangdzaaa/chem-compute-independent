@@ -37,14 +37,17 @@ def _artifact(path, artifact_id, role, run_id):
     }
 
 
-def _case(tmp_path, *, split="validation", targets=(3, -0.5, 2, 7)):
+def _case(tmp_path, *, split="validation", targets=(3, -0.5, 2, 7), linked=False):
     submission_case = HELPERS["explicit_input_payload"](tmp_path)
     old = ml.DatasetSnapshot.model_validate_json(json.dumps(submission_case["dataset_snapshot"]))
     path = tmp_path / "submission_case.csv"
     path.write_text(
         "structure_group,reaction_group,feature,target,split\n"
         "s1,r1,1,2,train\ns2,r2,2,3,train\n"
-        + "".join(f"结构{i},r{i},3,{v},validation\n" for i, v in enumerate(targets, 3))
+        + "".join(
+            f"结构{(i + 2) // 2 if linked else i},r{(i + 3) // 2 if linked else i},3,{v},validation\n"
+            for i, v in enumerate(targets, 3)
+        )
         + "test,rx-test,4,5,test\n",
         encoding="utf-8",
     )

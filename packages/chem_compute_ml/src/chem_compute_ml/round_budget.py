@@ -129,6 +129,9 @@ class RoundDecision(_Model):
     new_parent_refs: tuple[Ref, ...]
     skipped: dict[str, int]
     stop_reason: str | None
+    validation_scope: Literal["single_group_descriptive_only"] | None = Field(
+        default=None, exclude_if=lambda value: value is None
+    )
     evidence_origin: Literal["caller_reported"] = "caller_reported"
 
 

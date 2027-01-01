@@ -135,5 +135,6 @@
 - 将 b 的 `acquisition` 和 `uncertainty` 都设为 0，给 `objective` 添加 `"max_uncertainty":0`，仅 b 入选，成本 4。恢复原例后仅删除 b 的 `uncertainty`，应仅选 c，成本 3。若将原例的 `score_field` 改为 `uncertainty`，须先恢复独立的分数列才能排名。
 - 例中 b、c、a 距目标 1.2 eV 分别为 0.8、1.2、2.2 eV。选 b 和 c 共 7 核分钟，二者同属母体 b。母体名额已用完，a 不入选。只产生建议，不锁定预算或提交。
 - 单独给 b 增加 `"eligible": false`、`"status": "failed"` 或 `"blockers": ["failed"]`，只选 c，计划成本为 3。查看 `snapshot.bridge.eligibility_exclusions` 的逐项原因和 `round_decision.skipped` 的分类计数。排除项不占成本或母体名额。全部不合格时本例停止，成本为 0。修复原始输入后重新导入和排序，不能沿用已失效的回执。
+- 传入验证集预测回执时，若冻结表按分组列连接后只有一组（如同一轨迹的相邻帧），`metric_evidence` 和预算 `round_decision` 会标注 `validation_scope=single_group_descriptive_only`，保留实测值和阈值，但 `meets_target=null`。仍可在预算内选样；不要把预算耗尽或同轨迹低误差解释为独立达标。未标注本身也不能证明独立。
 - 可选 `baseline` 含同口径的 `metric`、`value`、`direction`（`minimize` 或 `maximize`）及 `evidence_ref`。评估指标未优于基线，或至少两轮有序前列与当前及独立复核完全一致时，读取 `snapshot.bridge.round_decision.stop_reason`，停止派发。成本、基线和独立复核由调用方提供，需自行核实证据可比性。没有复核时省略 `stability`。
 - 恢复时先用 `ml_train_validate_ranking` 重放原快照及摘要，刷新费用、在途与失效名单后再重新排名。重放历史预算不能证明当前仍有余额。分组原则见 [GroupKFold](https://scikit-learn.org/stable/modules/generated/sklearn.model_selection.GroupKFold.html)，成本建模可参考 [BoTorch](https://botorch.org/docs/tutorials/cost_aware_bayesian_optimization/)。这里采用确定性预算筛选，不估算成本模型。

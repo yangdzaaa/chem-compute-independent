@@ -211,13 +211,13 @@ def evaluate_ml_prediction_artifact(
     separators and ensure_ascii=True, as in electrochemical label provenance.
     All metrics are single-target and unweighted. No serialized model is loaded.
     """
-    return _evaluate_artifact(request, None)
+    return _evaluate_artifact(request, None)[0]
 
 
 def _evaluate_artifact(
     request: MlPredictionEvaluationRequest,
     training_target: tuple[Mapping[str, object], str | None] | None,
-) -> MlPredictionEvaluationReceipt:
+) -> tuple[MlPredictionEvaluationReceipt, bool]:
     _validate_native_interval_spec(request)
     request = MlPredictionEvaluationRequest.model_validate_json(request.model_dump_json())
     interval_spec = request.interval_spec
@@ -403,9 +403,10 @@ def _evaluate_artifact(
             target_unit=interval_spec.target_unit,
             within_declared_tolerance=error <= interval_spec.max_absolute_coverage_error,
         ).model_dump(mode="json")
-    return MlPredictionEvaluationReceipt.model_validate_json(
+    receipt = MlPredictionEvaluationReceipt.model_validate_json(
         json.dumps({**content, "receipt_sha256": _stable_hash(content)}, allow_nan=False)
     )
+    return receipt, _single_holdout_group(snapshot, rows, request.split_name)
 
 
 def _regression_metrics(errors: Sequence[float], metric_names: Iterable[str]) -> dict[str, float]:
@@ -435,14 +436,57 @@ def validate_ml_prediction_evaluation_receipt(
     training_target: tuple[Mapping[str, object], str | None] | None = None,
 ) -> MlPredictionEvaluationReceipt:
     """Reread dataset/model/predictions and compare the entire derived receipt."""
+    return validate_prediction_with_support(receipt, training_target=training_target)[0]
+
+
+def _single_holdout_group(
+    snapshot: DatasetSnapshot, rows: list[dict[str, str]], split: str,
+) -> bool:
+    """Follow the same shared members as freeze, including transitive links.
+
+    This parser also runs without the optional numerical ML dependencies.
+    No declared groups is unknown, never proof of independence.
+    """
+    if not snapshot.group_columns:
+        return False
+    parent: dict[int, int] = {}
+
+    def root(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for column in snapshot.group_columns:
+        owners: dict[str, int] = {}
+        for i, row in enumerate(rows):
+            if row[snapshot.split_strategy.split_column].strip() != split:
+                continue
+            parent.setdefault(i, i)
+            members = (
+                snapshot.label_provenance[i].structure_identity_refs
+                if snapshot.label_provenance and column == "structure_identity_refs"
+                else (row[column],)
+            )
+            for member in members:
+                parent[root(i)] = root(owners.setdefault(member.strip(), i))
+    return sum(i == p for i, p in parent.items()) == 1
+
+
+def validate_prediction_with_support(
+    receipt: MlPredictionEvaluationReceipt,
+    *,
+    training_target: tuple[Mapping[str, object], str | None] | None = None,
+) -> tuple[MlPredictionEvaluationReceipt, bool]:
+    """Derive single-group support on replay without changing portable receipt hashes."""
     _validate_native_interval_spec(receipt.request)
     if receipt.interval_coverage is not None:
         MlPredictionIntervalCoverage.model_validate(receipt.interval_coverage)
     receipt = MlPredictionEvaluationReceipt.model_validate_json(receipt.model_dump_json())
-    current = _evaluate_artifact(receipt.request, training_target)
+    current, single_group = _evaluate_artifact(receipt.request, training_target)
     if current != receipt:
         raise ValueError("prediction evaluation receipt derived content drift")
-    return current
+    return current, single_group
 
 
 def _validate_native_interval_spec(request: MlPredictionEvaluationRequest) -> None:

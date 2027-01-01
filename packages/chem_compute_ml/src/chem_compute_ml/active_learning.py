@@ -512,6 +512,8 @@ def _derive_bridge(request: MlActiveLearningBridgeRequest) -> MlActiveLearningBr
             uncertainty_field=criterion.uncertainty_field,
             eligibility_exclusions=withheld, held_parents=held_parents, model_unit=unit,
         )
+        if scope := preview.metric_evidence[0].validation_scope:
+            decision = decision.model_copy(update={"validation_scope": scope})
     ranked = [str(item["candidate_ref"]) for item in ranked_records if item.get("candidate_ref")]
     stopped = decision.stop_reason if decision else None
     gate = _bridge_quality_gate(request, ranked, ranked_records, stopped)
