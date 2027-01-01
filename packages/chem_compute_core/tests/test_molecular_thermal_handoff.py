@@ -10414,3 +10414,54 @@ def test_research_irc_assignment_from_reviewed_reordered_minima(analysis):
     assert call(**check)["blockers"] == ["product_stationary_point_missing"]
     resources["local_outputs"].pop("product")
     assert "analysis_handoff" not in call(**request)
+
+
+def test_research_bidirectional_gaussian_irc_requires_reviewed_job_and_minima(analysis):
+    from pathlib import Path
+
+    from packages.chem_compute_gaussian.tests.test_linked_irc_gate import linked
+
+    root, call = analysis
+    folder = root / "linked-irc"
+    folder.mkdir()
+    case = linked.__wrapped__(folder)
+    path = Path(case["path"])
+    original = path.read_text()
+    relative = path.relative_to(root).as_posix()
+    question = dict(tool="chem_compute_research_orchestrate",
+                    research_question="有一份包含两个方向的 IRC 日志,它连接目标两端了吗?")
+    preview = call(**question, available_resources={"log_path": relative})
+    assert preview["planning_status"] == "ready" and not preview["plan"]["steps"], preview
+    request = preview["analysis_handoff"]["path_request"]
+    # Two possible IRC jobs: even a perfectly matching final one must not be selected silently.
+    path.write_text(original.replace("1.85", "1.55") + original)
+    review = call(**request)
+    assert review["status"] == "select_segment" and "path_sources" not in review, review
+    assert [c["segment_index"] for c in review["path_candidates"]] == [1, 3]
+    request["segment_index"] = 3
+    request["parameters"]["expected_sha256"] = review["sha256"]
+    observed = call(**request)
+    assert observed["status"] == "path_only" and not observed["scientifically_qualified"], observed
+    assert "assignment" not in observed and observed["origin_rmsd_angstrom"] < 1e-8
+    params = case["irc"]
+    sources = params.pop("minima")
+    for spec in sources.values():
+        spec["path"] = Path(spec["path"]).relative_to(root).as_posix()
+    files = {"irc": relative, **{role: spec["path"] for role, spec in sources.items()}}
+    route = call(**question, available_resources={"local_outputs": files})["analysis_handoff"]
+    assert "summary_request" in route and route["path_request"]["source_path"] == relative
+    for role, x in (("forward", 1.08), ("reverse", 1.85)):
+        assert observed["branches"][role]["last_angstrom"][2][0] == pytest.approx(x)
+        sources[role] = dict(observed["path_sources"][role], atom_map=[0, 1, 2])
+    params.update(sources=sources, atomnos=[6, 7, 1], charge=0, multiplicity=1)
+    check = dict(operation="irc_endpoints", engine="gaussian", parameters=params)
+    assert call(**check)["assignment"] == params["expected_assignment"]
+    sources["forward"]["segment_index"] = 1
+    assert call(**check)["blockers"] == ["bidirectional_irc_segment_mismatch"]
+    del sources["forward"]["segment_index"]
+    assert call(**check)["blockers"] == ["bidirectional_irc_segment_index_required"]
+    path.write_text(original.split(" Initial command:")[1])
+    assert call(**request)["reason"] == "irc_source_revision_mismatch"
+    assert call(**route["path_request"])["status"] == "path_only"
+    path.write_text(path.read_text().replace("Calculation of REVERSE path complete.", ""))
+    assert call(**route["path_request"])["status"] == "blocked"

@@ -617,16 +617,19 @@ class ProjectAnalysisService:
                 evidence.update(path=path, sha256=digest, reader=version)
             return self._finish(request, analyze_fragments(engine,request["parameters"],evidence))
         if operation == "irc_endpoints":
-            if "prepare" in (request.get("parameters") or {}):
-                from chem_compute_ops.molecular_irc_jobs import prepare_irc_jobs
-
-                return prepare_irc_jobs(self, request)
-            from .molecular_irc_jobs import check_irc_request
+            from .molecular_irc_jobs import check_irc_request, review_bidirectional
 
             engine = request["engine"]
             version, reader = self.readers[engine]
 
             parameters = request.get("parameters") or {}
+            if "review_bidirectional" in parameters:
+                return self._finish(request, review_bidirectional(self, request, reader))
+            if "prepare" in parameters:
+                from chem_compute_ops.molecular_irc_jobs import prepare_irc_jobs
+
+                return prepare_irc_jobs(self, request)
+
             snapshots: dict[str, tuple[bytes, str]] = {}
 
             def snapshot(path: str) -> tuple[bytes, str]:
@@ -650,6 +653,13 @@ class ProjectAnalysisService:
                 raw, digest = snapshot(spec["path"])
                 extra = {"irc_source": snapshot} if engine == "orca" and role in {"forward", "reverse"} else {}
                 record = reader(spec["path"], raw, segment_index=spec.get("segment_index"), irc_role=role, **extra)
+                if engine == "gaussian" and record.get("path_direction") and record["segment"]["segment_count"] > 1:
+                    if spec.get("segment_index") is None:
+                        raise ValueError("bidirectional_irc_segment_index_required")
+                    other = parameters["sources"]["reverse" if role == "forward" else "forward"]
+                    if (Path(other["path"]) == Path(spec["path"]) and other.get("segment_index") is not None
+                            and other["segment_index"] != spec["segment_index"]):
+                        raise ValueError("bidirectional_irc_segment_mismatch")
                 return {**record, "path": spec["path"], "sha256": digest, "reader": version}
 
             result = check_irc_request(request, parameters, read)

@@ -92,7 +92,16 @@ NMR 和 TDDFT 分别检查屏蔽张量和激发能数量，缺失时查看 cclib
 使用 `render_template.arguments`，补充核实过的 Å 单位 QST2 路线、资源和新输出路径，
 再交 `gaussian_render_qst2`。不要再次重排产物行。只得到输入候选，未证明存在该路径或过渡态。
 
-`irc_endpoints` 用同一引擎的两份单向路径输出与两份独立的优化频率输出核对端点。
+`irc_endpoints` 用同一引擎的两份单向路径输出（或一份 Gaussian 双向路径）与两份独立的优化频率输出核对端点。
+
+只有一份双向 Gaussian 日志，可在研究入口用 `available_resources.log_path` 问“它的 IRC 连接目标两端了吗？”，
+执行 `analysis_handoff.path_request`（`engine=gaussian`，`source_path`，`parameters.review_bidirectional=true`）。
+有多段作业时，检查 `path_candidates`（最多列出 100 个带路径点标记的段）的路线和行号，
+确认后用顶层 `segment_index` 和 `parameters.expected_sha256` 复读指定段，不默认最后一段。
+`path_only` 只表示读到两支路径：`branches` 的首末帧按原始原子顺序，未验证目标、极小值或过渡态。
+将返回的 `path_sources` 作为下面两个方向的来源，并补齐其余条件；已有两份目标日志时，
+研究入口也可将三份文件按 `irc`、`reactant`、`product` 传入 `local_outputs`。
+
 若四份日志已在项目内，可在研究入口问“这个过渡态到底连的是哪两个产物？”，用
 `available_resources.local_outputs` 按下面四个角色给出路径。按 `analysis_handoff.summary_request`
 复核候选极小值；上面涉及断成键的映射确认后，同一引擎的 `qst2_review.irc_endpoint_template`

@@ -178,7 +178,8 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     sources = scope.get("local_outputs", {"log": scope.get("log_path")})
     if not isinstance(sources, dict) or not 1 <= len(sources) <= 100:
         return None
-    if irc and set(sources) != {"forward", "reverse", "reactant", "product"}:
+    shared_irc = irc and (len(sources) == 1 or set(sources) == {"irc", "reactant", "product"})
+    if irc and not shared_irc and set(sources) != {"forward", "reverse", "reactant", "product"}:
         return None
     batch = len(sources) > 1
     if (scan and batch) or (stability and len(sources) != 2):
@@ -278,8 +279,30 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         else:
             routes[label] = _ir_handoff(engine, path)
     if irc:
-        if len({r["engine"] for r in routes.values()}) != 1 or len({Path(p) for p in sources.values()}) != 4:
+        if len({r["engine"] for r in routes.values()}) != 1 or len({Path(p) for p in sources.values()}) != len(sources):
             return None
+        if shared_irc:
+            if next(iter(routes.values()))["engine"] != "gaussian":
+                return None
+            handoff: JsonDict = {
+                "server": "visualization", "tool": "visualization_molecular_analysis",
+                "independent_sources": routes, "comparison_performed": False,
+                "path_request": {"operation": "irc_endpoints", "engine": "gaussian",
+                                 "source_path": sources["irc"] if batch else next(iter(sources.values())),
+                                 "parameters": {"review_bidirectional": True}},
+                "next_action": (
+                    "先调 path_request。多作业需核对 path_candidates 行号和路线,指定 segment_index 并用 "
+                    "parameters.expected_sha256 固定原日志。path_only 仅为两支末帧,不是极小值。"
+                    "用返回的 path_sources 核实两支 atom_map,在 irc_endpoints 加入独立优化频率的"
+                    "两端、预期键表、共同模型及几何判据后再匹配;不要预设方向或宣称已验证过渡态。"
+                ),
+            }
+            if batch:
+                handoff["summary_request"] = {"operation": "output_summaries", "parameters": {
+                    "sources": [routes["reactant"], routes["product"]], "qst2_review": {},
+                }}
+                handoff["next_action"] += "用 summary_request 核查目标端点;确认断成键与映射后可沿用 irc_endpoint_template。"
+            return handoff
         return {
             "server": "visualization", "tool": "visualization_molecular_analysis",
             "independent_sources": routes, "comparison_performed": False,
@@ -490,7 +513,7 @@ def _orchestrate_captured_research(arguments: JsonDict) -> JsonDict:
             engine = analysis_preview["import_request"]["engine"]
             identity = engine
         review = ("conformer-reuse" if "conformer_reuse" in plan.research_task_kinds else
-                  "irc-endpoints" if "path_sources" in analysis_preview else
+                  "irc-endpoints" if "path_sources" in analysis_preview or "path_request" in analysis_preview else
                   "stability" if "summary_request" in analysis_preview else
                   "scan-barrier" if "scan_barrier" in plan.research_task_kinds else
                   "scan-minimum" if "trajectory_template" in analysis_preview else "ir")

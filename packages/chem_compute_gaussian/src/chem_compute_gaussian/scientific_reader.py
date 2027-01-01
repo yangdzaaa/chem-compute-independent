@@ -432,6 +432,19 @@ def read_scientific(
             summary.consume(block)
         return summary.result()
     text = raw.decode("utf-8", errors="replace")
+    if irc_role == "path_inventory":
+        from .family_evidence import IRC_POINT, IRC_STEP
+        from .irc import _route_text
+
+        bounds = segment_boundaries(text)
+        candidates = []
+        for index in range(len(bounds[0])):
+            block, _, scope = selected_segment(text, index, include_previous=False, _bounds=bounds)
+            if IRC_POINT.search(block) or IRC_STEP.search(block):
+                candidates.append({**scope, "route": _route_text(block)[:512]})
+                if len(candidates) == 100:
+                    break
+        return {"segment_count": len(bounds[0]), "path_candidates": candidates}
     previous = None
     parser: type[Gaussian] | type[FChk]
     if Path(path).suffix.lower() in {".fchk", ".fch"}:

@@ -354,6 +354,45 @@ def _task_log(service: Any, engine: str, spec: dict[str, Any]) -> dict[str, Any]
     return {**spec, "path": path, "segment_index": segment, "expected_sha256": digest}
 
 
+def review_bidirectional(service, request, reader):
+    """Expose printed path endpoints without treating them as stationary points."""
+    path, params = request.get("source_path"), request["parameters"]
+    if (not path or request["engine"] != "gaussian" or params["review_bidirectional"] is not True
+            or set(params) - {"review_bidirectional", "expected_sha256"}):
+        raise ValueError("separate_gaussian_path_review_required")
+    raw, digest = service._source(path)
+    result = dict(status="blocked", scientifically_qualified=False, path=path, sha256=digest)
+    if "expected_sha256" in params and params["expected_sha256"] != digest:
+        return dict(result, reason="irc_source_revision_mismatch")
+    index = request.get("segment_index")
+    if index is None:
+        inventory = reader(path, raw, irc_role="path_inventory")
+        if inventory["segment_count"] != 1:
+            return dict(result, status="select_segment", **inventory,
+                        next_action="review_routes_and_lines_then_set_segment_index_and_parameters_expected_sha256")
+        index = 0
+    branches, sources = {}, {}
+    try:
+        for role in ROLES[:2]:
+            data = reader(path, raw, segment_index=index, irc_role=role)
+            if data.get("path_direction") != role:
+                raise ValueError("both_directions_in_same_segment_required")
+            numbers = data["frames"][0][0]
+            xyz = mapped_frames(data, list(range(len(numbers))), numbers, role)
+            branches[role] = dict(points=data["points"], first_angstrom=xyz[0].tolist(),
+                                  last_angstrom=xyz[-1].tolist(), atomnos=numbers)
+            sources[role] = dict(path=path, segment_index=index, expected_sha256=digest,
+                                 expected_segment_sha256=data["segment"]["segment_sha256"])
+        if branches["forward"]["atomnos"] != branches["reverse"]["atomnos"]:
+            raise ValueError("irc_atom_order_mismatch")
+    except ValueError as exc:
+        return dict(result, reason=str(exc))
+    return dict(result, status="path_only", path_sources=sources, branches=branches,
+                segment=data["segment"], state=data["state"], route=data["route"],
+                origin_rmsd_angstrom=_rmsd(numbers, *(b["first_angstrom"] for b in branches.values())),
+                next_action="verify_atom_maps_and_compare_with_two_independent_optimized_frequency_minima")
+
+
 def check_irc_request(
     request: dict[str, Any], parameters: dict[str, Any], read: PathReader,
 ) -> dict[str, Any]:
