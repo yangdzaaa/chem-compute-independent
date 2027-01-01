@@ -567,3 +567,53 @@ E0、仅符合含 PV 能量的值不能替代。核查摘要关联的任务身�
 核查来源和分区后，若有可用帧，可将整个 `revision_request` 作为 `ml_train_mlp` 的 `request`，
 提供项目根和已有的证据输出目录；续加时另带 `previous` 指向数据集回执。
 这不会运行训练，不证明离子优化完成，也不等同静态单点重标。
+
+## 评估模型对未见金属的预测效果：新金属留一元素交叉验证（限单金属，非合金）
+
+先按 [ML05](decisions.md) 核对外推对象。这里用同一吸附物、同一能量参考的单金属表面，按基底元素轮流留出，**每折重新训练**，不是评分已有模型。合金按配方留出时，组分可能仍在训练集中；不能只标主元素。要验证未见元素，须从完整组成核查训练集不含目标元素，不能直接套用本例。
+
+两个模板沿用 [grouped-csv](../SKILL.md)。将项目根、项目内 CSV 绝对路径和独立保留的文件 SHA-256 换成实值，按真实方法修改列声明。首例表头：
+
+`sample_id,material_id,parent_id,rotation_group,source_sha256,element,width,delta_E`
+
+从原记录追溯材料、母体、旋转组、逐样本来源摘要和元素符号。来源摘要不能用整表摘要代替。相关构型共用相应组标识，不按行编造独立性。至少两个类别，每类至少两个独立来源组；同源组跨类别或标签不全时，先回查数据，无法确认就报告证据不足。
+
+**Fragment:** 单金属留一元素：按真实来源填写 element、material_id、parent_id、rotation_group、source_sha256；合金和同金属换面不适用。仅内部交叉验证，不证明泛化能力。
+```json mcp=ml_train_evaluate_predictions case=unseen-metal
+{
+  "server":"ml-train", "tool":"ml_train_evaluate_predictions", "execution_mode":"assist",
+  "arguments":{
+    "project_root":"<project_root>",
+    "request":{
+      "operation":"grouped_regression_v1", "leave_out_by":"element",
+      "rows":{"csv_path":"<absolute project CSV>", "expected_file_sha256":"<CSV SHA-256>"},
+      "features":[{"name":"width","unit":"eV","source":"synthetic"}],
+      "target":{"name":"delta_E","unit":"eV","source":"synthetic"},
+      "trees":12, "seed":7
+    }
+  }
+}
+```
+
+## 同种金属的新晶面：按晶面族分组评估模型对未见晶面的预测误差
+
+保留上例表头，另加 `material_class` 列。固定金属和晶相，用结构来源核实且合并对称等价面的晶面族作类别，如 `fcc-111`、`fcc-100`。只留新母体不保证留出整个晶面族；若同一母体跨族，不能拆开同源组凑折数。
+
+**Fragment:** 同金属未见晶面按真实晶面族填 material_class，保留材料、母体、旋转组和来源摘要；缺少可核查的晶面分组则证据不足，不是留元素。
+```json mcp=ml_train_evaluate_predictions case=unseen-facet
+{
+  "server":"ml-train", "tool":"ml_train_evaluate_predictions", "execution_mode":"assist",
+  "arguments":{
+    "project_root":"<project_root>",
+    "request":{
+      "operation":"grouped_regression_v1", "leave_out_by":"material_class",
+      "rows":{"csv_path":"<absolute project CSV>", "expected_file_sha256":"<CSV SHA-256>"},
+      "features":[{"name":"width","unit":"eV","source":"synthetic"}],
+      "target":{"name":"delta_E","unit":"eV","source":"synthetic"},
+      "trees":12, "seed":7
+    }
+  }
+}
+```
+
+两例都检查 `receipt.folds` 的 `held_out`、训练和测试组数、MAE 与训练中位数基线，再比较类别等权的 `macro_mae` 和 `macro_baseline_mae`。结果仅描述这些声明分组的内部交叉验证，既不验证原始结构，也不能代替独立盲测。
