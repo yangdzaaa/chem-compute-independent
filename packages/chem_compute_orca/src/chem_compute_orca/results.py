@@ -67,7 +67,7 @@ def _state_conflicts(parsed: dict[str, Any], expected: dict[str, Any]) -> list[s
     return issues
 
 
-PARSER_CONTRACT = "orca.native-output.v21"
+PARSER_CONTRACT = "orca.native-output.v22"
 
 _GAUSSIAN_MARKERS = re.compile(
     r"(?m)^[ \t]*(?:Normal termination of Gaussian\b|SCF Done:[ \t]+E\([^)\r\n]+\)[ \t]*=)"
@@ -616,6 +616,9 @@ class _Parser(Protocol):
 def _cclib(text: str) -> dict[str, Any]:
     from cclib.parser.orcaparser import ORCA
 
+    # Match normal text-file reading for cclib's blank-line table delimiters.
+    # Keep segmentation, line numbers and source hashes on the original bytes.
+    text = text.replace("\r\n", "\n")
     print_limits = re.findall(r"\*Only the first (\d+) virtual orbitals were printed", text)
     try:
         reader: Callable[..., _Parser] = ORCA

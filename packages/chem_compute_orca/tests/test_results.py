@@ -612,3 +612,36 @@ def test_printed_input_binding_detects_a_different_basis_charge_or_geometry():
         "orca_initial_coordinates_input_mismatch"
         in input_binding(parsed, expected, geometry)["blockers"]
     )
+
+
+def test_crlf_geometry_enrichment_preserves_exact_file_and_segment_identity(tmp_path):
+    text = (
+        "INPUT FILE\n=================\nNAME = hydrogen.inp\n"
+        "| 1> ! HF STO-3G Opt\n| 2> * xyz 0 1\n| 3> H 0 0 0\n| 4> H 0 0 .8\n"
+        "| 5> *\n| 6> ****END OF INPUT****\n===================\n"
+        " Total Charge Charge .... 0\n Multiplicity Mult .... 1\n"
+    )
+    for distance in (".8", ".74"):
+        text += (
+            "CARTESIAN COORDINATES (ANGSTROEM)\n------------------\n H 0 0 0\n"
+            f" H 0 0 {distance}\n\n *** SCF CONVERGED AFTER 5 CYCLES ***\n"
+            "Total Energy       : -1.08 Eh\nLast Energy change : 0.0 Tolerance : 0.001\n\n"
+            "FINAL SINGLE POINT ENERGY -1.08\n"
+        )
+    text += "THE OPTIMIZATION HAS CONVERGED\n****ORCA TERMINATED NORMALLY****\n"
+    path = tmp_path / "hydrogen.out"
+    summaries = []
+    for newline in ("\n", "\r\n"):
+        raw = text.replace("\n", newline).encode()
+        path.write_bytes(raw)
+        result = parse_output(path)
+        assert result["normal_termination"] and result["optimization_converged"]
+        assert result["cclib"]["status"] == "ok"
+        doc = read_scientific(path.name, raw)
+        assert doc["data"]["atomcoords"] == result["cclib"]["data"]["atomcoords"]
+        assert doc["data"]["atomcoords"][-1][1][2] == .74
+        assert doc["source"]["segment_sha256"] == result["source_sha256"] == sha256(raw).hexdigest()
+        assert path.read_bytes() == raw
+        summaries.append(doc["source"])
+    assert summaries[0]["segment_sha256"] != summaries[1]["segment_sha256"]
+    assert summaries[0]["end_line"] == summaries[1]["end_line"] == len(text.splitlines())

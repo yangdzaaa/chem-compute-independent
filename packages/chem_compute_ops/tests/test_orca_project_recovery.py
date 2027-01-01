@@ -128,12 +128,14 @@ def test_orca_project_recovers_a_collected_final_geometry(
     assert replay["input_identity"] == recovered["input_identity"]
 
 
-@pytest.mark.parametrize("outcome", ["scf", "only_failure", "limit", "normal", "cut", "mid_row",
+@pytest.mark.parametrize("outcome", ["scf", "only_failure", "limit", "normal", "cut", "mid_row", "cut_crlf", "mid_row_crlf",
                                      "wrong_element", "overflow", "damaged_inside", "wrong_charge"])
 def test_interrupted_orca_recovery_reports_only_evaluated_trial(application, outcome):
     from packages.chem_compute_ops.tests.test_project_application import collect_fixture_outputs
 
     app, runtime, root, _ = application
+    crlf = outcome.endswith("_crlf")
+    outcome = outcome.removesuffix("_crlf")
     inp = (
         "! HF STO-3G Opt\n%maxcore 256\n%geom Constraints { B 0 1 0.74 C } end end\n"
         "* xyz 0 1\nH 0 0 0\nH 0 0 .8\n*\n"
@@ -188,6 +190,8 @@ def test_interrupted_orca_recovery_reports_only_evaluated_trial(application, out
             text += " H 0 0 *****"
         elif outcome == "damaged_inside":
             text += " H 0 0\n" + frame("1.6") + failed
+    if crlf:
+        text = text.replace("\n", "\r\n")
     fixture = collect_fixture_outputs(app, runtime, {"hydrogen.out": text.encode()}, "parent")
     args = dict(task_id="parent", new_task_id="child", recovery_mode="final_geometry")
     if outcome == "scf":
