@@ -1,5 +1,7 @@
 """Read a supplied Cantera temperature comparison without reloading its mechanism."""
 
+import csv
+import io
 import math
 from typing import Annotated, Literal
 
@@ -248,7 +250,8 @@ def rate_plot(data):
             style=PlotSeriesStyle(marker=markers[i % len(markers)]),
             source=PlotSource(
                 engine=result.engine, output_origin="caller_supplied_prediction",
-                source_ref=dict(species=name, prediction_sha256=identity),
+                source_ref=dict(species=name, prediction_sha256=identity,
+                                series_sha256=digest([identity, name, context, sources])),
                 analysis_input_identity=dict(isotherms=context), point_sources=sources,
                 data_note=(
                     "Recorded molar share of listed net gas products, not conversion or yield." if shares else
@@ -260,6 +263,10 @@ def rate_plot(data):
     title = f"{result.mechanism.rsplit('/', 1)[-1]} | {endpoint}"
     if omitted:
         title += f" | {omitted} missing or unresolved"
+    feed_label = ", ".join(f"{k} {v:.4g}" for k, v in sorted(feed.items()))
+    if len(feed_label) > 47:
+        feed_label = "composition " + digest(feed)[:12] + " (see data)"
+    title += f"\nFeed (mol/mol): {feed_label} | {result.standard_state.gas_pressure_pa:g} Pa"
     label = "Net gas rate"
     if shares:
         basis = " + ".join(sorted(recorded))
@@ -277,3 +284,65 @@ def rate_plot(data):
         **(dict(selectivity_basis=result.selectivity_basis, denominator_species=sorted(recorded),
                 conversion_unavailable="fixed_reservoirs_without_inlet_and_outlet_flows") if shares else {}),
     )
+
+
+def rate_csv(document: ScientificPlot) -> str:
+    """Export recorded points, not a refit or a rescaled presentation of rates."""
+    from .kinetic_sweep_artifact import _cell
+
+    if not document.datasets or not all(series.points for series in document.datasets):
+        raise ValueError("expected_cantera_temperature_comparison")
+    first = document.datasets[0].source
+    context = first.analysis_input_identity["isotherms"]
+    prediction = first.source_ref["prediction_sha256"]
+    shares = "denominator_species" in context
+    unit = "fraction" if shares else "kmol m^-2 s^-1"
+    state = _StandardState.model_validate(context["standard_state"])
+    if (document.figure_id != f"cantera-{prediction[:16]}" + ("-shares" if shares else "")
+            or context["rate_units"] != "kmol_m^-2_s^-1"
+            or document.x_axis.unit != "K" or document.y_axis.unit != unit):
+        raise ValueError("expected_cantera_temperature_comparison")
+    common = dict(
+        endpoint_kind=context["endpoint_kind"], transient_horizon_s=context["transient_horizon_s"],
+        observation_time_s=context["transient_horizon_s"] if context["endpoint_kind"] == "transient" else None,
+        horizon_evidence=context["horizon_evidence"], sampling=context["sampling"],
+        pressure_pa=state.gas_pressure_pa, feed_mole_fractions={k: v for k, v in state.gas_composition.items() if v},
+        feed_evidence=context["feed_evidence"], initial_coverages=context["initial_coverages"],
+        rate_units=context["rate_units"], selectivity_basis=context.get("selectivity_basis"),
+        denominator_species=context.get("denominator_species"), mechanism=context["mechanism"],
+        mechanism_file_sha256=context["mechanism_file_sha256"], cantera_version=context["cantera_version"],
+        prediction_sha256=prediction, figure_identity=document.identity(),
+    )
+    rows = []
+    for dataset in document.datasets:
+        source = dataset.source
+        name = source.source_ref["species"]
+        points = source.point_sources
+        # Earlier plots retain the prediction digest and per-point source, but no series digest.
+        checksum = source.source_ref.get("series_sha256")
+        if (source.engine != "Cantera" or source.source_ref["prediction_sha256"] != prediction
+                or source.analysis_input_identity["isotherms"] != context
+                or (checksum is not None and checksum != digest([prediction, name, context, points]))
+                or (dataset.style.x_scale, dataset.style.y_scale, dataset.style.x_offset, dataset.style.y_offset)
+                != (1, 1, 0, 0)
+                or points.keys() != {p.point_id for p in dataset.points}):
+            raise ValueError("inconsistent_cantera_plot_source")
+        for point in dataset.points:
+            if point.point_id is None:
+                raise ValueError("missing_cantera_plot_point_id")
+            raw = points[point.point_id]
+            expected = raw["recorded_share" if shares else "raw_rate"] if raw.get("plotted") else None
+            if point.x != raw["temperature_k"] or point.y != expected:
+                raise ValueError("inconsistent_cantera_plot_point")
+            rows.append(dict(
+                species=name, temperature_k=point.x, plotted_value=point.y, plotted_unit=unit,
+                raw_rate=raw.get("raw_rate"), gas_flux_resolution=raw.get("gas_flux_resolution"),
+                gas_flux_status=raw.get("gas_flux_status"), recorded_share=raw.get("recorded_share"),
+                listed_net_rate_sum=raw.get("listed_net_rate_sum"), status=raw["status"],
+                reason=raw.get("reason"), steady=raw.get("steady"), **common,
+            ))
+    output = io.StringIO(newline="")
+    writer = csv.DictWriter(output, fieldnames=list(rows[0]))
+    writer.writeheader()
+    writer.writerows({key: _cell(value) for key, value in row.items()} for row in rows)
+    return output.getvalue()

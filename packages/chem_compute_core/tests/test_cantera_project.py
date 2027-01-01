@@ -1,5 +1,7 @@
 """Run a project-local, self-contained surface mechanism through the public MCP."""
 
+import csv
+import json
 from hashlib import sha256
 from itertools import count
 from pathlib import Path
@@ -84,6 +86,32 @@ def test_project_mechanism_matches_public_cantera_and_requires_local_data(tmp_pa
             audit = series["source"]["point_sources"][point["point_id"]]
             assert audit["element_balance_error"] == row["element_balance_error"]
             assert audit["listed_net_rate_sum"] == pytest.approx(sum(rates.values()))
+        # The graph and its table retain the observation time and full denominator
+        # even though only CO is displayed and the project mechanism has changed.
+        def export(stem, **options):
+            args = dict(project_root=str(project), path=stem + ".plot.json", **options)
+            return call_mcp_tool(server, "chem_compute_call_tool", dict(
+                server="visualization", tool="visualization_scientific_plot", arguments=args,
+            ), next(ids))["result"]
+
+        document = plot["document"]
+        assert f"Transient at {surface['time_s']:g} s" in document["title"] and "Feed" in document["title"]
+        saved = export("shares", operation="save", document=document)
+        table = export("shares", operation="export", output_stem="shares", format="csv")
+        assert table["source_revision"] == saved["sha256"] and table["figure_identity"] == plot["figure_identity"]
+        with (project / "shares.csv").open(newline="") as stream:
+            for record, point in zip(csv.DictReader(stream), series["points"], strict=True):
+                assert float(record["observation_time_s"]) == surface["time_s"]
+                assert record["rate_units"] == "kmol_m^-2_s^-1" and record["plotted_unit"] == "fraction"
+                assert json.loads(record["denominator_species"]) == ["CO", "CO2"]
+                assert float(record["plotted_value"]) == point["y"]
+                assert float(record["raw_rate"]) / float(record["listed_net_rate_sum"]) == pytest.approx(point["y"])
+                assert json.loads(record["feed_mole_fractions"]) == pytest.approx(surface["gas_mole_fractions"])
+        context = series["source"]["analysis_input_identity"]["isotherms"]
+        context["transient_horizon_s"] *= 10
+        export("changed", operation="save", document=document)
+        invalid = export("changed", operation="export", output_stem="changed", format="csv")
+        assert invalid["status"] == "blocked" and not (project / "changed.csv").exists()
         result["temperature_comparison"]["conditions"][0]["selectivity"]["CO"] = 1
         call(request, error="inconsistent_cantera_recorded_selectivity")
         result["temperature_comparison"]["conditions"][0]["selectivity"]["CO"] = series["points"][0]["y"]
