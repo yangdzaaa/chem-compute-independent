@@ -58,9 +58,9 @@ def followup_model(settings: Row, supported: Iterable[str]) -> Row | None:
     return model
 
 
-def validated_followup(
+def validated_followup_record(
     request: Row, read_source: Callable[[str], tuple[bytes, str]], reader: Callable[..., Row],
-) -> tuple[Row, dict[str, str]]:
+) -> Row:
     """Apply the engine's full continuation checks in memory, without project writes."""
     engine, params = request["engine"], request["parameters"]
     pin = params["optimization_source"]
@@ -101,8 +101,15 @@ def validated_followup(
     record = reader(path, raw, segment_index=selected, irc_role="optimization", irc_prepare=params)
     record["sha256"] = digest
     verify_thermal_source(pin, record, "optimization")
-    inputs = record["inputs"]
-    if params.get("followup_kind") == "single_point":
+    return record
+
+
+def validated_followup(
+    request: Row, read_source: Callable[[str], tuple[bytes, str]], reader: Callable[..., Row],
+) -> tuple[Row, dict[str, str]]:
+    record = validated_followup_record(request, read_source, reader)
+    inputs: dict[str, str] = record["inputs"]
+    if request["parameters"].get("followup_kind") == "single_point":
         inputs = {"single_point": inputs["single_point"]}
     return record["optimized_candidate"], inputs
 

@@ -167,7 +167,7 @@ def _review_optimization(
     service: Any, request: dict[str, Any], spec: Any, row: dict[str, Any], geometries: dict[str, bytes],
 ) -> dict[str, Any]:
     """Energy acceptance alone says nothing about convergence or the requested state."""
-    from chem_compute_core.molecular_followup import validated_followup
+    from chem_compute_core.molecular_followup import validated_followup_record
     from chem_compute_core.molecular_irc import continuation_seed, verify_thermal_source
 
     review: dict[str, Any] = {"status": "blocked", "convergence": "unverified"}
@@ -194,15 +194,22 @@ def _review_optimization(
         row["io"] = {**row.get("io", {}), "optimization_review_bytes": len(raw)}
         if digest != pin["expected_sha256"]:
             raise ValueError("optimization_source_revision_mismatch")
-        observed = reader(pin["path"], raw, segment_index=pin["segment_index"], irc_role="optimization")
-        verify_thermal_source(pin, {**observed, "sha256": digest}, "optimization")
-        review.update(convergence="confirmed", charge=observed["state"][0], multiplicity=observed["state"][1])
         followup = {key: value for key, value in options.items() if key != "geometry_review"}
         proposal = {
             "engine": engine, "operation": "conformer_inputs", "output_stem": request.get("output_stem"),
             "parameters": {**followup, "optimization_source": pin},
         }
-        candidate, _ = validated_followup(proposal, lambda _: (raw, digest), reader)
+        try:
+            observed = validated_followup_record(proposal, lambda _: (raw, digest), reader)
+        except (OSError, KeyError, ValueError, TypeError, IndexError, OverflowError):
+            # A blocked deck (e.g. wrong requested spin) is not evidence of
+            # failed convergence. Only then run the independent geometry review.
+            observed = reader(pin["path"], raw, segment_index=pin["segment_index"], irc_role="optimization")
+            verify_thermal_source(pin, {**observed, "sha256": digest}, "optimization")
+            review.update(convergence="confirmed", charge=observed["state"][0], multiplicity=observed["state"][1])
+            raise
+        review.update(convergence="confirmed", charge=observed["state"][0], multiplicity=observed["state"][1])
+        candidate = observed["optimized_candidate"]
         if "geometry_review" in options:
             # Use the same snapshot, precision and child atom order as the verified deck.
             lines = continuation_seed(observed, "optimization", followup)["coordinates"].splitlines()

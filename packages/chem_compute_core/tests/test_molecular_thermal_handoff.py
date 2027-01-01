@@ -7631,3 +7631,67 @@ def test_single_export_pins_moved_archive_not_same_name_replacement(analysis):
     header, row, *_ = book["Spectra"].values
     assert json.loads(row[header.index("request")])["fwhm"] == 25
     book.close()
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_ready_optimization_review_parses_once_and_rechecks_replacement(
+    tmp_path, monkeypatch, engine
+):
+    from chem_compute_campaign.project_analysis import build_analysis_readers
+    from chem_compute_ops.project_analysis import ProjectAnalysisService
+    from chem_compute_ops.project_application import ProjectApplication
+    from chem_compute_ops.project_file_store import ProjectFileStore
+
+    root = tmp_path / "project"
+    root.mkdir()
+    evidence = tmp_path / "evidence"
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(evidence))
+    application = ProjectApplication(str(root))
+    files = ProjectFileStore(root, evidence, durable_store=application.durable_store)
+    version, reader = build_analysis_readers()[engine]
+    reviews = []
+
+    def instrument(path, raw, **options):
+        if options.get("irc_role") == "optimization":
+            reviews.append((path, hashlib.sha256(raw).hexdigest(), "irc_prepare" in options))
+        return reader(path, raw, **options)
+
+    service = ProjectAnalysisService(files, readers={engine: (version, instrument)})
+    text = _outputs(engine, "7" * 64)[0][0]
+    settings = _example(engine, "optimized_inputs")["parameters"]
+    settings.pop("optimization_source")
+    settings.update(charge=0, multiplicity=2)
+    source = _example(engine, "thermal_sources")["parameters"]["sources"][0]
+    files_to_review = []
+    for name, distance in (("a", "0.97"), ("b", "0.98")):
+        folder = root / name
+        folder.mkdir()
+        path = folder / "same.out"
+        path.write_text(text.replace("0.97", distance))
+        files_to_review.append(
+            dict(
+                source,
+                path=f"{name}/same.out",
+                expected_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+            )
+        )
+    args = dict(
+        operation="output_summaries",
+        output_stem="review",
+        parameters=dict(
+            sources=files_to_review,
+            detail="compact",
+            optimization_review={engine: settings},
+        ),
+    )
+    first = service.execute(args)["result"]
+    assert first["optimization_counts"] == {"ready": 2, "blocked": 0}
+    assert reviews == [(s["path"], s["expected_sha256"], True) for s in files_to_review]
+    assert len({row["optimization"]["candidate_id"] for row in first["rows"]}) == 2
+    reviews.clear()
+    path.write_text(text.replace("0.97", "0.99"))
+    accepted, stale = service.execute(args)["result"]["rows"]
+    assert accepted["optimization"] == first["rows"][0]["optimization"]
+    assert stale["reason"] == "reviewed_source_revision_mismatch"
+    assert "followup_request" not in stale["optimization"]
+    assert reviews == [("a/same.out", files_to_review[0]["expected_sha256"], True)]
