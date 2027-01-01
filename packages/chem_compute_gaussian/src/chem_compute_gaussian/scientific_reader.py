@@ -28,7 +28,7 @@ from chem_compute_gaussian.toolkit import (
 if TYPE_CHECKING:
     from chem_compute_core.molecular_log_evidence import LogObservations
 
-VERSION = "gaussian.scientific-reader.v52"
+VERSION = "gaussian.scientific-reader.v53"
 
 _NORMAL_END = re.compile(r"(?im)^[ \t]*Normal termination of Gaussian\b[^\r\n]*")
 _LOG_LINE = re.compile(r"[^\r\n]*(?:\r\n|\n|\r)|[^\r\n]+\Z")
@@ -117,7 +117,9 @@ def _internal_parent(
     previous: str, segment: str, selected: int, tag: str | None,
 ) -> dict[str, Any]:
     """Use only after endpoint_record verified the generated frequency and parent geometry."""
-    from .irc import checkpoint_links
+    from .irc import before_internal_link, checkpoint_links
+
+    previous = before_internal_link(previous)
 
     inherited = _candidate_title(previous)
     if inherited and tag and inherited != tag:
@@ -416,7 +418,9 @@ def read_scientific(
         if source["segment_count"] != 1:
             raise ValueError("multiple_jobs_in_review_window")
     else:
-        segment, previous, scope = selected_segment(text, segment_index, include_previous=bool(irc_role))
+        segment, previous, scope = selected_segment(
+            text, segment_index, include_previous=bool(irc_role), trim_next_entry=True,
+        )
         selected = int(scope["segment_index"])
         source = {**scope}
         if irc_role:

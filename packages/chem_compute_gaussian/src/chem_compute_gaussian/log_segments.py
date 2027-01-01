@@ -16,6 +16,7 @@ _LINK_ENTRY = (
     r"(?:\(Enter[ \t]+|Entering Link[ \t]+\d+[ \t]*=[ \t]*)"
     r"(?:[^\r\n]*[/\\])?(l\d+\.exe)(?=[) \t\r\n]|$)"
 )
+INTERNAL_LINK_ENTRY = re.compile(r"(?im)^[ \t]*\(Enter[ \t]+(?:[^()\r\n]*[/\\])?l1\.exe\)\s*\Z")
 ENTER_LINK = re.compile(r"^[ \t]*" + _LINK_ENTRY, re.I | re.M)
 # A concatenated restart can be missing the banner and end before its first
 # energy. Its Link entry or molecular specification still invalidates the total.

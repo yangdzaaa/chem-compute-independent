@@ -9537,3 +9537,48 @@ def test_gaussian_final_opt_step_recovery_keeps_complete_frequency_candidate(ana
     (job,) = prepared["candidates"]
     assert job["output"] == 4 and set(job["artifacts"]) == {"frequency"}
     assert job["optimization_source"]["path"] == sources[3]["path"]
+
+
+def test_gaussian_archive_explicit_opt_segment_ends_before_internal_link(analysis):
+    from pathlib import Path
+
+    from chem_compute_gaussian.scientific_reader import read_scientific
+
+    root, call = analysis
+    original = (Path(__file__).parent / "fixtures/reference_state_calibration/h2_thermo_41472.log").read_bytes()
+    split = original.index(b" Link1:  Proceeding to internal job step")
+    start = original.rindex(b" (Enter ", 0, split)
+    opt, entry, freq = original[:start], original[start:split], original[split:]
+    assert entry.strip().endswith(b"/l1.exe)")
+    path = root / "historical-h2.log"
+    source = dict(engine="gaussian", level="SCF", path=path.name, segment_index=0)
+
+    def review():
+        payload = call(operation="output_summaries", parameters=dict(
+            sources=[source], include_thermal_sources=True))
+        return payload["rows"][0]
+
+    # An execution marker alone is still a possible restart, including on an append poll.
+    path.write_bytes(opt + entry)
+    assert review()["reason"] == "ambiguous_restart_after_termination"
+    with path.open("ab") as stream:
+        stream.write(freq)
+    row = review()
+    assert row["status"] == "available", row.get("reason")
+    sha = hashlib.sha256(opt).hexdigest()
+    assert row["reviewed_segment"]["end_byte_exclusive"] == start
+    assert row["thermal_source"]["expected_segment_sha256"] == sha
+    assert row["thermal_source"]["expected_sha256"] == hashlib.sha256(original).hexdigest()
+    parent = call(operation="import", engine="gaussian", source_path=path.name, segment_index=0)
+    assert parent["document"]["source"]["end_line"] == len(opt.splitlines())
+    assert "freeenergy" not in parent["document"]["data"]
+    for role, index in (("optimization", 0), ("stationary", 1)):
+        record = read_scientific(path.name, original, segment_index=index, irc_role=role)
+        segment = record["segment"] if index == 0 else record["internal_optimization"]["segment"]
+        assert segment["segment_sha256"] == sha
+
+    for extra in (b" SCF Done: E(RHF) = -99.0\n", entry, b" (Enter l101.exe)\n"):
+        path.write_bytes(opt + extra + entry + freq)
+        assert review()["reason"] == "ambiguous_restart_after_termination"
+        rejected = call(operation="import", engine="gaussian", source_path=path.name, segment_index=0)
+        assert "ambiguous_restart_after_termination" in rejected["blockers"]

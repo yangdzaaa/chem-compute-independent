@@ -563,7 +563,8 @@ def snapshot(files, cache, reader, version, spec, refresh):
                     row["progress_scope"] = "latest_segment_only"
                     starts = state["starts"]
                     stream.seek(starts[selected])
-                    stop = starts[selected + 1]
+                    next_start = starts[selected + 1]
+                    stop = state.get("historical_ends", {}).get(str(next_start), next_start)
                 window = [stream.tell(), stop]
                 if state.get("review_window") == window:
                     result = state["review"]

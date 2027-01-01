@@ -33,7 +33,7 @@ from .log_metadata import (
     join_route_lines,
     parse_log_metadata,
 )
-from .log_segments import RESULT_LINE
+from .log_segments import INTERNAL_LINK_ENTRY, RESULT_LINE
 from .state_values import STATE_LINE, PrintedState
 
 _RESULT_AFTER_END = re.compile(RESULT_LINE.pattern, re.M)
@@ -221,7 +221,7 @@ def _route_text(segment):
 
 def before_internal_link(previous: str) -> str:
     """Drop only the Link 1 executable line preceding a verified Link1 banner."""
-    return re.sub(r"(?im)^[ \t]*\(Enter[ \t]+(?:[^()\r\n]*[/\\])?l1\.exe\)\s*\Z", "", previous)
+    return INTERNAL_LINK_ENTRY.sub("", previous)
 
 
 def _internal_optimization(previous, route, record):

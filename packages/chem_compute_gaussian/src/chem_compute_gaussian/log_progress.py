@@ -12,7 +12,7 @@ from .family_evidence import (
     irc_progress_line,
 )
 from .geometry_convergence import GaussianGeometryScanner
-from .log_segments import RESULT_LINE, GaussianLogBoundary
+from .log_segments import INTERNAL_LINK_ENTRY, RESULT_LINE, GaussianLogBoundary
 from .toolkit import frequency_values
 
 
@@ -42,6 +42,11 @@ def advance(state, raw):
     for data in raw.splitlines(keepends=True):
         line = data.decode(errors="replace")
         if boundary.consume_line(line):
+            # Only a verified internal Link1 banner assigns the preceding
+            # l1.exe line to the transition. Until then it is restart evidence.
+            entry = state.pop("pending_internal_entry", None)
+            if entry is not None and line.lstrip().casefold().startswith("link1:"):
+                state.setdefault("historical_ends", {})[str(offset)] = entry
             geometry = GaussianGeometryScanner(start_line=boundary.line_number)
             scan = FamilyEvidenceScanner()
             electronic = ElectronicSummary()
@@ -51,6 +56,10 @@ def advance(state, raw):
             state.pop("irc_accepted", None)
             state["start"] = offset
             state.setdefault("starts", [0]).append(offset)
+        if p["termination"] == "normal" and INTERNAL_LINK_ENTRY.fullmatch(line):
+            state["pending_internal_entry"] = offset
+        elif line.strip():
+            state.pop("pending_internal_entry", None)
         offset += len(data)
         geometry.consume(line)
         lower = line.strip().lower()
