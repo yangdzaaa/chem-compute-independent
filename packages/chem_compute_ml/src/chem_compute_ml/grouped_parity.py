@@ -23,6 +23,7 @@ from chem_compute_ml.feature_explanation_statistics import (
 )
 from chem_compute_ml.grouped_regression import (
     _dataset_version,
+    _group_error,
     reporting_atomic_numbers,
     select_training_columns,
     training_element_states,
@@ -126,6 +127,42 @@ def _interval_summary(points: list[JsonDict], prefix: str = "") -> JsonDict:
     return summary
 
 
+def _legacy_test_rows(receipt: JsonDict, batch: Any, plan: Any, x: Any, y: Any) -> list[JsonDict]:
+    """Old under-calibrated exports retained final predictions for *all* input rows."""
+    import numpy as np
+
+    checks = receipt["export_check"]
+    formats = {"random_forest": "grouped_rf_json_v1", "pysr": "grouped_pysr_formula_v1", "sissopp": "grouped_sissopp_formula_v1"}
+    artifact = receipt.get("artifact")
+    train = x[plan.train]
+    low, high = train.min(axis=0), train.max(axis=0)
+    median = float(np.median(y[plan.train]))
+    if (
+        not isinstance(artifact, dict) or digest(artifact) != receipt.get("artifact_sha256")
+        or not batch.export_model or batch.model_family not in formats or artifact.get("format") != formats[batch.model_family]
+        or any(artifact.get(k) != receipt[k] for k in ("dataset_version", "request_sha256", "selected_features", "training_bounds"))
+        or artifact["features"] != receipt["request"]["features"] or artifact["target"] != receipt["request"]["target"]
+        or artifact["training_bounds"] != [low.tolist(), high.tolist()] or artifact["training_median"] != median
+        or not isinstance(checks, list) or len(checks) != len(batch.rows)
+        or any(not isinstance(r, dict) or set(r) != {"sample_id", "prediction"}
+               or r["sample_id"] != sample.sample_id or not finite_number(r["prediction"])
+               for r, sample in zip(checks, batch.rows, strict=True))
+    ):
+        raise ValueError("saved_regression_export_check_mismatch")
+    groups = components(batch.rows)
+    rows = []
+    for i in plan.held:
+        sample = batch.rows[i]
+        rows.append(dict(
+            sample_id=sample.sample_id, split="test", group=groups[i], label=sample.label,
+            prediction=checks[i]["prediction"], baseline_prediction=median, element=sample.element, species=sample.species,
+            outside_features=[batch.features[j].name for j in np.flatnonzero((x[i] < low) | (x[i] > high))],
+        ))
+    if _group_error(rows) != receipt.get("test_group_validation"):
+        raise ValueError("saved_regression_export_check_group_mismatch")
+    return rows
+
+
 def _replay_formula(receipt: JsonDict, batch: Any, plan: Any, x: Any, y: Any, stored: Any) -> list[JsonDict]:
     """Recompute the frozen final equation, never a fit or an out-of-fold estimate."""
     import numpy as np
@@ -217,6 +254,13 @@ def _points(
     records = (
         calibration.get("tests", receipt.get("test_predictions")) if test else receipt.get("predictions")
     )
+    legacy = (
+        test and "test_transfer" not in receipt and "test_predictions" not in receipt
+        and "tests" not in calibration and calibration.get("status") == "insufficient_calibration_groups"
+        and "export_check" in receipt and "partition" not in receipt
+    )
+    if legacy:
+        records = _legacy_test_rows(receipt, batch, plans[0], x, y)
     if formula:
         records = _replay_formula(receipt, batch, plans[0], x, y, records)
     if not isinstance(records, list) or not all(isinstance(row, dict) for row in records):
@@ -298,6 +342,8 @@ def _points(
                     for j in outside if j in selected_columns
                 ],
             ))
+            if legacy and not formula:
+                points[-1]["prediction_origin"] = "export_check"
             if evidence := sample.label_evidence:
                 points[-1].update(
                     observation_id=evidence.observation_id, label_artifact_sha256=evidence.artifact_sha256,
@@ -466,6 +512,7 @@ def _pair(
         row.update(
             comparison_request_index=partner["request_index"], comparison_fold=b,
             comparison_prediction=partner["prediction"],
+            **({"comparison_prediction_origin": partner["prediction_origin"]} if "prediction_origin" in partner else {}),
             comparison_training_median=partner["training_median"],
             comparison_prediction_minus_label=partner["prediction_minus_label"],
             comparison_absolute_error=partner["absolute_error"],

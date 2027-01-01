@@ -368,3 +368,34 @@ def test_two_group_saved_predictions_are_descriptive_not_an_explanation(tmp_path
                           regression_receipt=fit, expected_regression_receipt_sha256=digest(fit),
                           source_kind="synthetic", permutation_repeats=0, bootstrap_repeats=0, ablate=False))
         assert "insufficient_training_groups" in explain["message"]
+
+
+def test_legacy_export_check_is_not_an_interval_or_an_oof_prediction(tmp_path: Path) -> None:
+    batch = dict(_transfer(), export_model=True)
+    path = tmp_path / "previous.json"
+    with _server(tmp_path) as ml:
+        original = ml(batch)["receipt"]
+        expected = {r["sample_id"]: r["prediction"] for r in original["test_predictions"]}
+
+        def plot(receipt: JsonDict) -> JsonDict:
+            return ml(dict(operation="grouped_parity_v1", scope="independent_test", export_format="csv",
+                           **_save(path, receipt)))
+
+        # Modern partial results must not silently switch evidence sources.
+        del original["test_predictions"]
+        assert "missing_evaluation_rows" in plot(original)["message"]
+        del original["test_transfer"]  # legacy under-calibrated export, no dedicated test records
+        report = plot(original)["receipt"]
+        rows = list(csv.DictReader(io.StringIO(report["export"]["content"])))
+        assert len(rows) == len(expected)
+        assert {row["sample_id"]: float(row["prediction"]) for row in rows} == expected
+        assert all(r["prediction_origin"] == "export_check" and r["fold"] == "test" for r in rows)
+        assert not report["refitted"] and not report["inference_executed"]
+        assert report["intervals"]["status"] == "insufficient_calibration_groups"
+        assert "interval_lower" not in rows[0]
+        assert "missing_evaluation_rows" in plot(dict(original, test_predictions=None))["message"]
+        altered = deepcopy(original)
+        altered["export_check"][-1]["prediction"] += 1
+        assert "export_check_group_mismatch" in plot(altered)["message"]
+        original["export_check"].pop(0)
+        assert "export_check_mismatch" in plot(original)["message"]
