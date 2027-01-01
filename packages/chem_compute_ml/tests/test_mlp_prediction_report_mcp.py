@@ -58,7 +58,7 @@ def _score(path: Path, text: str, epsilon: float, columns: str) -> JsonDict:
         if columns == "MACE":
             # Exercise the MACE column convention with analytic predictions, not neural inference.
             atoms.info.update(MACE_energy=atoms.get_potential_energy(), MACE_stress=atoms.get_stress(voigt=False))
-            atoms.new_array("MACE_forces", atoms.get_forces())
+            atoms.new_array("MACE_forces", atoms.get_forces(apply_constraint=False))
             atoms.calc = None
         else:
             atoms.get_potential_energy()
@@ -300,6 +300,8 @@ def test_force_peak_is_not_worst_frame_rmse_and_review_table_reopens_geometry(tm
 
     labels = _labels()
     mapped = labels[-1]
+    labels[1]["cartesian_move_mask"] = [[False] * 3] * 2
+    mapped["cartesian_move_mask"] = [[False] * 3, [True, False, False], [True] * 3]
     mapped.update(frame_id="=1+1", label_to_geometry=[2, 0, 1], force_species=["Ar"] * 3)
     reference = np.asarray(mapped["forces"])
     mapped["forces"] = reference[[2, 0, 1]].tolist()
@@ -331,6 +333,11 @@ def test_force_peak_is_not_worst_frame_rmse_and_review_table_reopens_geometry(tm
         assert worst["force_rmse_ev_per_angstrom"]["frame_id"] == labels[1]["frame_id"]
         maximum = worst["max_force_vector_error_ev_per_angstrom"]
         assert maximum["frame_id"] == mapped["frame_id"] and maximum["value"] == pytest.approx(3.)
+        movable = worst["max_movable_force_vector_error_ev_per_angstrom"]
+        assert movable["frame_id"] == mapped["frame_id"] and movable["value"] == pytest.approx(1.)
+        assert movable["peak_atom"]["stored_force_index"] == 2
+        np.testing.assert_allclose(movable["peak_atom"]["movable_error_ev_per_angstrom"], [1, 0, 0])
+        assert all(report["movable_force_scope"][k] == 1 for k in ("evaluated", "all_fixed", "unrecorded"))
         atom = maximum["peak_atom"]
         assert atom["geometry_atom_index"] == 1 and atom["stored_force_index"] == 2
         np.testing.assert_allclose(atom["error_ev_per_angstrom"], [1, 2, 2], atol=1e-8)

@@ -569,6 +569,13 @@ and prediction minus reference in eV/Å. Indices are zero-based: `geometry_atom_
 is the atom in the original dataset geometry, `stored_force_index` is the
 corresponding row of its stored force array. Where available,
 `upstream_label_atom_index` records the original AIMD label order.
+For constrained structures also check `movable_force_scope` and
+`largest_absolute_errors.max_movable_force_vector_error_ev_per_angstrom`.
+This peak uses only recorded free Cartesian axes; check
+`peak_atom.movable_error_ev_per_angstrom` alongside its raw vector.
+Unrecorded and fully frozen frames have no movable peak. The raw extrema
+remain available (also in the CSV). These are already labelled held-out
+cases for review, not new training points or proof of model independence.
 Pass that role's `geometry_request` unchanged to `mlp_read_receipt` to retrieve
 the distinct extreme frames by identity, not by page offsets.
 

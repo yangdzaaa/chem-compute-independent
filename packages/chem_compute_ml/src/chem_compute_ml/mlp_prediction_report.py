@@ -264,6 +264,20 @@ def saved_prediction_report(
     return report
 
 
+def _peak_atom(frame: MlpLabeledFrame, j: int, forces: Any, predicted: Any) -> JsonDict:
+    order = frame.label_to_geometry
+    upstream = frame.source.upstream_source_to_label_atom_index
+    if upstream is not None and sorted(upstream) != list(range(len(frame.geometry.species))):
+        raise MlpError("invalid_upstream_atom_mapping", frame.frame_id)
+    return dict(
+        geometry_atom_index=j, stored_force_index=order.index(j) if order else j,
+        upstream_label_atom_index=upstream[j] if upstream else None,
+        element=frame.geometry.species[j], position_angstrom=list(frame.geometry.positions_angstrom[j]),
+        reference_ev_per_angstrom=forces[j].tolist(), prediction_ev_per_angstrom=predicted[j].tolist(),
+        error_ev_per_angstrom=(predicted[j] - forces[j]).tolist(),
+    )
+
+
 def _measure(
     rows: list[tuple[MlpLabeledFrame, Any]], predictions: JsonDict, source: JsonDict, items: list[JsonDict],
 ) -> JsonDict:
@@ -282,23 +296,27 @@ def _measure(
         residual = predicted - forces
         norms = np.linalg.norm(residual, axis=1)
         index = int(norms.argmax())
-        order = frame.label_to_geometry
-        upstream = frame.source.upstream_source_to_label_atom_index
-        if upstream is not None and sorted(upstream) != list(range(len(atoms))):
-            raise MlpError("invalid_upstream_atom_mapping", frame.frame_id)
         record.update(
             reference_ev_per_atom=energy / len(atoms),
             prediction_ev_per_atom=record["energy_ev"] / len(atoms),
             max_force_vector_error_ev_per_angstrom=float(norms[index]),
-            peak_atom=dict(
-                geometry_atom_index=index, stored_force_index=order.index(index) if order else index,
-                upstream_label_atom_index=upstream[index] if upstream else None,
-                element=frame.geometry.species[index], position_angstrom=atoms.positions[index].tolist(),
-                reference_ev_per_angstrom=forces[index].tolist(),
-                prediction_ev_per_angstrom=predicted[index].tolist(),
-                error_ev_per_angstrom=residual[index].tolist(),
-            ),
+            peak_atom=_peak_atom(frame, index, forces, predicted),
         )
+        if frame.cartesian_move_mask is not None:
+            mask = np.asarray(frame.cartesian_move_mask)
+            record["movable_cartesian_components"] = int(mask.sum())
+            record["peak_atom"]["cartesian_move_mask"] = mask[index].tolist()
+            if mask.any():
+                active = np.where(mask, residual, 0.)
+                sizes = np.linalg.norm(active, axis=1)
+                j = int(np.argmax(np.where(mask.any(axis=1), sizes, -1.)))
+                record.update(
+                    max_movable_force_vector_error_ev_per_angstrom=float(sizes[j]),
+                    movable_peak_atom=dict(
+                        _peak_atom(frame, j, forces, predicted), cartesian_move_mask=mask[j].tolist(),
+                        movable_error_ev_per_angstrom=active[j].tolist(),
+                    ),
+                )
         for key in ("forces_ev_per_angstrom", "energy_ev", "stress_ev_per_angstrom3"):
             record.pop(key)
         if not all(
@@ -341,11 +359,17 @@ def compact_errors(report: JsonDict, split: str) -> None:
     report["metrics"] = {split: {"overall": report["metrics"][split]["overall"]}}
     records = report.pop("records")
     worst = {}
+    report["movable_force_scope"] = dict(
+        evaluated=sum(bool(r.get("movable_cartesian_components")) for r in records),
+        all_fixed=sum(r.get("movable_cartesian_components") == 0 for r in records),
+        unrecorded=sum("movable_cartesian_components" not in r for r in records),
+        note="Explicit dataset Cartesian masks only. Raw peaks retained. Already labelled holdout; review only.",
+    )
     for metric in (
         "energy_error_ev_per_atom", "force_rmse_ev_per_angstrom", "stress_rmse_ev_per_angstrom3",
-        "max_force_vector_error_ev_per_angstrom",
+        "max_force_vector_error_ev_per_angstrom", "max_movable_force_vector_error_ev_per_angstrom",
     ):
-        available = [(i, row) for i, row in enumerate(records) if row[metric] is not None]
+        available = [(i, row) for i, row in enumerate(records) if row.get(metric) is not None]
         if available:
             index, row = max(available, key=lambda pair: abs(pair[1][metric]))
             worst[metric] = dict(
@@ -354,6 +378,8 @@ def compact_errors(report: JsonDict, split: str) -> None:
             )
             if metric == "max_force_vector_error_ev_per_angstrom":
                 worst[metric]["peak_atom"] = row["peak_atom"]
+            if metric == "max_movable_force_vector_error_ev_per_angstrom":
+                worst[metric]["peak_atom"] = row["movable_peak_atom"]
             if "prediction_location" in row:
                 worst[metric]["prediction_location"] = row["prediction_location"]
     report["largest_absolute_errors"] = worst
