@@ -112,7 +112,7 @@ def _relaxation(run: Any) -> JsonDict:
     return dict(start=initial.frac_coords, mask=mask, peak=peak, limit=limit)
 
 
-def _read_evidence(path: Path, *, relaxation: bool) -> JsonDict:
+def _read_evidence(path: Path, *, relaxation: bool, expected_poscar: bytes | None = None) -> JsonDict:
     from chem_compute_vasp.electronic_adsorption import energy_fields
     from chem_compute_vasp.electronic_bands import read_band_run
     from chem_compute_vasp.electronic_compatibility import method_evidence
@@ -131,6 +131,14 @@ def _read_evidence(path: Path, *, relaxation: bool) -> JsonDict:
         raise _RunIssue("electronic_step_required")
     _same_step(run.initial_structure, run.ionic_steps[0].get("structure"))
     _same_step(run.final_structure, run.ionic_steps[-1].get("structure"))
+    if expected_poscar is not None:
+        from pymatgen.io.vasp.inputs import Poscar
+
+        if run.incar.get("NSW", 0) != 0 or run.parameters.get("ICHARG", 0) >= 10:
+            raise _RunIssue("self_consistent_static_step_required")
+        expected = Poscar.from_str(expected_poscar.decode("utf-8")).structure
+        _same_step(expected, run.initial_structure)
+        _same_step(expected, run.final_structure)
     # No spectral features here. Mark DOS as absent explicitly; retain all
     # non-spectral method and convergence checks from electronic_adsorption.
     run.tdos = None

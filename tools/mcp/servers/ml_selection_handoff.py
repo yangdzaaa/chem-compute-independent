@@ -11,6 +11,7 @@ from chem_compute_ml.matrix_regression import digest
 from pydantic import BaseModel, ConfigDict, Field
 
 from servers.authorization import AuthorizationTicketRootPolicyError, assert_no_reparse_path
+from servers.ml_adsorption_table import StaticEnergy, _read_evidence, _RunIssue
 from servers.ml_data import _check_dataset_paths, sha256_file
 from servers.ml_reopen import SavedRegression
 
@@ -73,10 +74,19 @@ class _PreviewSettings(BaseModel):
     parameter_reasons: dict[str, str] = Field(default_factory=dict)
 
 
+class StaticResults(BaseModel):
+    """Pinned project-local vasprun.xml references keyed by selected sample ID."""
+
+    model_config = SelectionSource.model_config
+    evidence_kind: Literal["replay", "synthetic"]
+    samples: dict[str, StaticEnergy] = Field(min_length=1, max_length=32)
+
+
 class StreamSelection(_PreviewSettings):
     """Preview only the current stream page's pinned family selection."""
 
     expected_plan_sha256: str = Field(pattern="^[0-9a-f]{64}$")
+    static_results: StaticResults | None = None
 
 
 class SelectionStructures(_PreviewSettings):
@@ -265,9 +275,81 @@ def stream_selected_structures(project: Path, page: JsonDict, options: StreamSel
         raise ValueError("stream_requires_nonempty_follow_up")
     if options.expected_plan_sha256 != plan["plan_sha256"]:
         raise ValueError("selected_structure_plan_mismatch")
-    settings = options.model_dump(exclude={"workdir", "expected_plan_sha256"}, exclude_unset=True)
+    settings = options.model_dump(exclude={"workdir", "expected_plan_sha256", "static_results"}, exclude_unset=True)
     bound = dict(plan, pool_sha256=page["pool_sha256"], model_sha256=page["model_sha256"])
     return _poscar_preview(project, bound, options.workdir, settings, "stream")
+
+
+def stream_static_observations(
+    project: Path, binding: JsonDict, options: StreamSelection, results: StaticResults,
+) -> JsonDict:
+    """Review same-geometry single points, never relabel a low-fidelity model in place."""
+    from chem_compute_vasp.electronic_descriptors import unchanged, verified_file
+
+    items = binding["items"]
+    blocked = dict(binding["blocked"])
+    if options.task_family != "static" or not results.samples.keys() <= items.keys() | blocked.keys():
+        raise ValueError("stream_static_requires_selected_static_tasks")
+    observations = {}
+    remaining = 512_000_000
+    for key, item in items.items():
+        ref = results.samples.get(key)
+        if not ref or ref.task_id != item["selection"]["task_id"]:
+            blocked[key] = "missing_static_result" if not ref else "static_task_mismatch"
+            continue
+        try:
+            xml = project / ref.path
+            if xml.suffix.lower() != ".xml" or xml.name.upper().startswith("POTCAR"):
+                raise _SelectionIssue("static_xml_required")
+            _check_dataset_paths(project, {str(xml)})
+            size = xml.stat().st_size
+            if not 0 < size <= min(remaining, 128_000_000):
+                raise _SelectionIssue("static_xml_size_limit")
+            remaining -= size
+            try:
+                pin = verified_file(project, ref.model_dump(), size)
+            except ValueError as exc:
+                raise _SelectionIssue("static_xml_digest_mismatch") from exc
+            source = item["canonical_call"]["arguments"]["structure_path"]
+            _check_dataset_paths(project, {source})
+            with Path(source).open("rb") as file:
+                poscar = file.read(8_000_001)
+            if sha256(poscar).hexdigest() != item["structure_sha256"]:
+                raise _SelectionIssue("structure_digest_mismatch")
+            try:
+                run = _read_evidence(xml, relaxation=False, expected_poscar=poscar)
+                unchanged([pin])
+            except _RunIssue as exc:
+                raise _SelectionIssue(str(exc)) from exc
+            except ImportError as exc:
+                raise _SelectionIssue("static_xml_parser_unavailable") from exc
+            except Exception as exc:
+                raise _SelectionIssue("static_xml_unusable") from exc
+            if not run["electronic_converged"] or not run["ionic_converged"] or run["total_ev"] is None:
+                raise _SelectionIssue("static_energy_or_convergence_missing")
+            if run["method_issues"] or run["electrons"] is None:
+                raise _SelectionIssue("static_method_unverified")
+            if run["method"]["kpoints"] != ["Gamma", options.kpoints, [0, 0, 0]]:
+                raise _SelectionIssue("static_kpoints_mismatch")
+            context = {k: run[k] for k in ("method", "potential_titles", "corrections", "electrons")}
+            observations[key] = dict(
+                sample_id=key, task_id=ref.task_id, structure_sha256=item["structure_sha256"],
+                candidate_source_sha256=item["selection"]["source_sha256"],
+                xml_sha256=ref.source_sha256, total_ev=run["total_ev"],
+                settings_hash=digest(context), context=context,
+            )
+        except _SelectionIssue as exc:
+            blocked[key] = str(exc)
+        except (OSError, AuthorizationTicketRootPolicyError):
+            blocked[key] = "static_source_unavailable"
+    report = dict(
+        handoff_sha256=binding["handoff_sha256"], evidence_kind=results.evidence_kind,
+        target=dict(name="total_energy", unit="eV/cell", source="vasp.final_energy.v1"),
+        observations=observations, blocked=blocked, training_performed=False, review_only=True,
+        scope="Vasprun.final_energy on selected fixed geometry. Declared task IDs, not authenticated runs. "
+              "Check actual method and references before separate training. Never substitute for ASE EMT.",
+    )
+    return dict(report, report_sha256=digest(report))
 
 
 def _poscar_preview(

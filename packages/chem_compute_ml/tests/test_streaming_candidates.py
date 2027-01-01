@@ -1093,3 +1093,49 @@ def test_preview_only_pinned_selected_poscars_across_pages(tmp_path, fitted, mon
         options["expected_plan_sha256"] = run(third)["follow_up"]["plan_sha256"]
         missing = run(dict(third, selection_structures=options))["selection_structures"]
         assert not missing["items"] and "z" in missing["blocked"]
+
+
+def test_stream_static_review_keeps_only_matching_single_points(tmp_path, fitted, monkeypatch):
+    pytest.importorskip("pymatgen.io.vasp.inputs")
+    root = Path(__file__).resolve().parents[3]
+    monkeypatch.syspath_prepend(str(root / "tools/mcp"))
+    monkeypatch.syspath_prepend(str(root / "packages/chem_compute_core/tests"))
+    from chem_compute_core.execution_mode import execution_mode_scope
+    from servers.ml_data import ml_data_stream_candidates as run
+    from test_electronic_adsorption import xml
+
+    rows, refs = [], {}
+    for key, scale in [("b", 3), ("a", 4)]:
+        path = tmp_path / f"{key}.poscar"
+        path.write_text(f"Fe\n{scale}\n1 0 0\n0 1 0\n0 0 1\nFe\n1\nDirect\n0 0 0\n")
+        rows.append(candidate(key) | dict(
+            poscar_path=path.name, structure_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+        ))
+        result = tmp_path / f"{key}.xml"
+        text = xml(["Fe"], -scale, 1)
+        for vector in ("4 0 0", "0 4 0", "0 0 4"):
+            text = text.replace(vector, vector.replace("4", str(scale)))
+        result.write_text(text)
+        refs[key] = dict(task_id="t"+key, path=result.name, source_sha256=hashlib.sha256(result.read_bytes()).hexdigest())
+
+    args = dict(project_root=str(tmp_path), request=write_pool(tmp_path, rows, fitted))
+    with execution_mode_scope("assist"):
+        first = run(args)
+        args["request"]["follow_up"] = dict(budget=2, expected_ranking_file_sha256=first["ranking_file_sha256"])
+        plan = run(args)["follow_up"]
+        args["selection_structures"] = dict(
+            task_family="static", periodic_boundary_flags=[True]*3, kpoints=[1]*3,
+            workdir=str(tmp_path), expected_plan_sha256=plan["plan_sha256"],
+            static_results=dict(evidence_kind="synthetic", samples=refs),
+        )
+        pair = run(args)["static_observations"]
+        assert not pair["training_performed"] and pair["review_only"]
+        assert {k: v["total_ev"] for k, v in pair["observations"].items()} == {"a": -4, "b": -3}
+        result = tmp_path / refs["a"]["path"]
+        result.write_text(result.read_text().replace('name="NSW">0', 'name="NSW">1'))
+        refs["a"]["source_sha256"] = hashlib.sha256(result.read_bytes()).hexdigest()
+        partial = run(args)["static_observations"]
+        assert partial["blocked"] == {"a": "single_static_step_required"}
+        assert list(partial["observations"]) == ["b"]
+        refs["a"] = dict(refs["b"], task_id="ta")
+        assert run(args)["static_observations"]["blocked"] == {"a": "energy_step_geometry_mismatch"}

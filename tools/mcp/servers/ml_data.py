@@ -46,6 +46,7 @@ def tools() -> list[ToolSpec]:
 
     stream = _dataset_schema("request", StreamingRequest)
     handoff = _dataset_schema("selection_structures", StreamSelection)
+    stream["$defs"].update(handoff["$defs"])
     stream["properties"]["selection_structures"] = handoff["properties"]["selection_structures"]
 
     return [
@@ -64,6 +65,8 @@ def tools() -> list[ToolSpec]:
                 "Replay next_call unchanged for more families within the remaining review budget. "
                 "With row poscar_path and structure_sha256, replay the same review with top-level "
                 "selection_structures.expected_plan_sha256 for selected-only input previews. "
+                "Optional selection_structures.static_results checks pinned static XML by sample, task, geometry "
+                "and mesh, returning separate observations and per-item issues. "
                 "No training or dispatch. Repeat a partial request to continue. "
                 "Use absolute paths and the artifact_sha256 from grouped_regression_v1."
             ),
@@ -221,7 +224,11 @@ def ml_data_stream_candidates(arguments: JsonDict) -> JsonDict:
         configured_execution_mode,
     )
 
-    from servers.ml_selection_handoff import StreamSelection, stream_selected_structures
+    from servers.ml_selection_handoff import (
+        StreamSelection,
+        stream_selected_structures,
+        stream_static_observations,
+    )
 
     mode = active_execution_mode() or configured_execution_mode()
     result: JsonDict = dict(
@@ -255,6 +262,10 @@ def ml_data_stream_candidates(arguments: JsonDict) -> JsonDict:
         page: JsonDict = screen_file(request)
         if selection:
             page["selection_structures"] = stream_selected_structures(project, page, selection)
+            if selection.static_results:
+                page["static_observations"] = stream_static_observations(
+                    project, page["selection_structures"], selection, selection.static_results,
+                )
         review = page.get("follow_up")
         if review and (
             review["status"] in ("review_only", "no_eligible_family")

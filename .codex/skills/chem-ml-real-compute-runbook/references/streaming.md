@@ -90,3 +90,13 @@
 ```
 
 按体系指定周期性、任务和采样参数，不照搬示例。只读本页入选项的结构；按 `selection_structures.items[sample_id]` 核对 `selection`、`structure_sha256`、`canonical_call` 与 `preview_call`，不根据行号猜文件。检查 `blocked`，缺件、元素或摘要不符的项没有调用，不会自动递补。换序或更换源文件后须重新筛选并固定新计划；换页用该页自己的摘要。只返回预览参数，不写计算输入或提交，不证明描述符和结构对应，也不把筛选模型的能量当作 DFT 标签。
+
+### 补算返回后逐项核对静态总能
+
+保持上述静态预览参数不变，在 `selection_structures` 内加以下字段。样本键取本页入选 ID，任务 ID 取其 `selection.task_id`，路径相对项目根目录，摘要取实际 XML 字节。合成演练须用 `synthetic`，不可作为真实标签。
+
+```json
+{"static_results":{"evidence_kind":"replay","samples":{"Cu28":{"task_id":"Cu28","path":"Cu28/vasprun.xml","source_sha256":"替换为文件摘要"}}}}
+```
+
+查顶层 `static_observations.observations` 和 `blocked`。单项缺失、弛豫、几何或 Γ 网格不符不影响其他项，不填零。只核对固定构型单点（晶胞、元素顺序、位置、收敛与方法信息）；任务来源仍是声明，不能证明作业身份或全部 INCAR 设置与预览一致。复核各项 `context`、`settings_hash`、参考态及收敛精度后再决定是否用于单独的同口径训练；`total_ev` 为每胞总能，不是吸附能、每原子能或 EMT 标签。此操作不写回、不训练、不提交。
