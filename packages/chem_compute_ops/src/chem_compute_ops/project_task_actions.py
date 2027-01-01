@@ -3,13 +3,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import uuid
+from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from chem_compute_core.file_output import publish_new_bytes, write_new_bytes
+from chem_compute_core.file_output import PinnedOutputDirectory, publish_new_bytes, write_new_bytes
 from chem_compute_core.result_fields import select_result_fields
 from chem_compute_core.runtime_support import quote_linux
 from chem_compute_core.slurm_queue import (
@@ -22,6 +24,7 @@ from chem_compute_ops import project_task_store as _store
 from chem_compute_ops._file_lock import project_file_lock
 from chem_compute_ops.project_authorization import (
     AuthorizationTicketRootPolicyError,
+    assert_no_reparse_path,
     authorization_record_execution,
     configured_authorization_context,
     issue_project_operation_ticket,
@@ -1801,7 +1804,12 @@ class _ProjectTaskActions:
         remote_potential = None
         for name in names:
             if Path(name).name != name:
-                continue
+                # The sealed NEB inputs include NN/POSCAR. A top-level-only
+                # retry would silently discard both endpoints and all images.
+                if not _store._valid_input_name(name):
+                    continue
+                assert_no_reparse_path(project, original / name)
+                assert_no_reparse_path(project, destination / name)
             path = _store.bundle_input_path(original, name, plan.get("selected_structure"))
             if path.is_symlink():
                 return self.blocked("recovery_input_symlink_forbidden")
@@ -1916,6 +1924,18 @@ class _ProjectTaskActions:
             if path.exists():
                 if path.is_symlink() or path.read_bytes() != data:
                     return self.blocked("recovery_destination_content_mismatch")
+            elif path.parent != destination and os.name == "posix":
+                # Pin both the child bundle and each image directory so that
+                # a replaced image directory cannot redirect publication.
+                with PinnedOutputDirectory(destination) as bundle:
+                    with suppress(FileExistsError):
+                        os.mkdir(path.parent.name, dir_fd=bundle.fd)
+                    bundle.verify()
+                    with PinnedOutputDirectory(path.parent) as image:
+                        publish_new_bytes(Path(path.name), data, parent_fd=image.fd,
+                                          on_staged=lambda *_: image.verify())
+                        image.verify()
+                    bundle.verify()
             else:
                 write_new_bytes(path, data)
         receipt = save_task_event(
@@ -1923,6 +1943,8 @@ class _ProjectTaskActions:
                 "status": "inputs_recovered", "job_ids": [],
                 "input_identity": recovered_identity,
                 "lineage": {"parent_task_id": record["task_id"],
+                            **({"parent_task_record_ref": task_record_ref(record)}
+                               if record.get("project_root_sha256") and record.get("event_id") else {}),
                             "parent_calculation_id": _calculation_id(record),
                             "parent_input_revision": record.get("input_revision"),
                             "recovery_mode": "original", "parent_input_identity": record["input_identity"],
