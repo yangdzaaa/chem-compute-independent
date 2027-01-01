@@ -38,15 +38,25 @@ def binding(window: JsonDict, states: Sequence[Sequence[float]], components: Seq
     return hashlib.sha256(json.dumps(fields, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
 
-def handoff(pipeline: JsonDict, collected: dict[str, str], stdout: str) -> JsonDict:
+def handoff(
+    pipeline: JsonDict,
+    collected: dict[str, str],
+    stdout: str,
+    bound: dict[tuple[int, str], list[str]],
+    exclusions: list[JsonDict],
+) -> JsonDict:
     observed = re.findall(
         r"^DHDL_INPUT ([0-9]+) ([0-9a-f]{64}) ([0-9a-f]{64})$", stdout, re.MULTILINE
     )
-    return from_receipts(pipeline, collected, observed)
+    return from_receipts(pipeline, collected, observed, bound, exclusions)
 
 
 def from_receipts(
-    pipeline: JsonDict, collected: dict[str, str], observed: Sequence[tuple[str, str, str]]
+    pipeline: JsonDict,
+    collected: dict[str, str],
+    observed: Sequence[tuple[str, str, str]],
+    bound: dict[tuple[int, str], list[str]],
+    exclusions: list[JsonDict],
 ) -> JsonDict:
     source = pipeline["alchemical_output"]
     unavailable = dict(
@@ -60,6 +70,8 @@ def from_receipts(
     if not 2 <= len(states) <= 128 or len({tuple(s) for s in states}) != len(states):
         return unavailable
     rows = []
+    unavailable_seeds = {entry["seed"]: entry["reason"] for entry in exclusions}
+    skipped: list[JsonDict] = []
     empty = hashlib.sha256(b"").hexdigest()
     for replica in pipeline["replicas"]:
         seed = replica["seed"]
@@ -67,13 +79,25 @@ def from_receipts(
         mdp = source["source_mdp_sha256"]
         path = replica["dhdl_path"]
         xvg = collected.get(path)
+        if seed in unavailable_seeds:
+            skipped.append(dict(seed=seed, reason=unavailable_seeds[seed]))
+            continue
+        if not xvg or xvg == empty or bound.get((seed, path)) != [xvg]:
+            skipped.append(dict(seed=seed, reason="unverified_dhdl_file"))
+            continue
         if (
             not tpr
-            or not xvg
-            or empty in (tpr, xvg)
+            or tpr == empty
             or [(a, b) for key, a, b in observed if key == str(seed)] != [(tpr, mdp)]
         ):
-            return unavailable
+            skipped.append(dict(seed=seed, reason="unverified_dhdl_inputs"))
+            continue
+        if any(
+            name not in collected or bound.get((seed, name)) != [collected[name]]
+            for name in replica["production_artifacts"]
+        ):
+            skipped.append(dict(seed=seed, reason="unverified_production_files"))
+            continue
         item: JsonDict = dict(
             path=path,
             state_index=source["state_index"],
@@ -82,8 +106,13 @@ def from_receipts(
         )
         item["production_binding_sha256"] = binding(item, states, components)
         rows.append(item)
+    if not rows:
+        return dict(unavailable, dhdl_exclusions=skipped)
+    inputs: JsonDict = dict(gromacs_lambda_states=states, gromacs_dhdl_windows=rows)
+    if skipped:
+        inputs["excluded_seeds"] = skipped
     return dict(
-        dhdl_inputs=dict(gromacs_lambda_states=states, gromacs_dhdl_windows=rows),
+        dhdl_inputs=inputs,
         dhdl_handoff_note="One sampled state only. Transfer each XVG, preserve its digest and prepend its local project subdirectory. Combine windows on the same schedule; supply temperature and choose method. A seed is provenance, not proof of independence.",
     )
 
@@ -92,6 +121,7 @@ def combine_collections(entries: list[JsonDict]) -> JsonDict:
     """Resolve one measured seed per collected state. Never infer independence."""
     states = entries[0]["dhdl_inputs"]["gromacs_lambda_states"]
     windows = []
+    skipped: list[JsonDict] = []
     seen = set()
     for entry in entries:
         inputs = entry["dhdl_inputs"]
@@ -100,6 +130,13 @@ def combine_collections(entries: list[JsonDict]) -> JsonDict:
         members = inputs["gromacs_dhdl_windows"]
         if len({r["state_index"] for r in members}) != 1:
             raise ValueError("each DHDL collection must be a single sampled state")
+        excluded = inputs.get("excluded_seeds", [])
+        if excluded:
+            if "seed" not in entry:
+                raise ValueError("partial DHDL collection: explicitly choose an available seed")
+            if {r["seed"] for r in excluded}.intersection(r["production"]["seed"] for r in members):
+                raise ValueError("a DHDL seed cannot be both available and excluded")
+            skipped.extend(dict(state_index=members[0]["state_index"], **row) for row in excluded)
         if "seed" in entry:
             members = [r for r in members if r["production"]["seed"] == entry["seed"]]
         if len(members) != 1:
@@ -115,4 +152,4 @@ def combine_collections(entries: list[JsonDict]) -> JsonDict:
         if Path(row["path"]).name != row["path"] or "/" in row["path"] or "\\" in row["path"]:
             raise ValueError("use the original collected DHDL filename and separate workdir")
         windows.append(dict(row, path=str(Path(entry["workdir"]) / row["path"])))
-    return dict(gromacs_lambda_states=states, gromacs_dhdl_windows=windows)
+    return dict(gromacs_lambda_states=states, gromacs_dhdl_windows=windows, dhdl_exclusions=skipped)

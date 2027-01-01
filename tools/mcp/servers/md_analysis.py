@@ -854,6 +854,11 @@ def tools() -> list[ToolSpec]:
                         "seed":{"type":"integer","minimum":1},
                         "dhdl_inputs":object_schema({
                             "gromacs_lambda_states":lambda_grid,
+                            "excluded_seeds":{"type":"array","minItems":1,"maxItems":64,
+                                "items":object_schema({
+                                    "seed":{"type":"integer","minimum":1},
+                                    "reason":{"enum":["incomplete_seed","unverified_input_gro","unverified_seed_or_production_mdp","unverified_production_tpr","unverified_trajectory","unverified_dhdl_file","unverified_dhdl_inputs","unverified_production_files"]},
+                                },required=["seed","reason"])},
                             "gromacs_dhdl_windows":{"type":"array","minItems":1,"maxItems":64,
                                 "items":object_schema({
                                     "path":{"type":"string","minLength":1},
@@ -864,7 +869,7 @@ def tools() -> list[ToolSpec]:
                                 }, required=["path","state_index","expected_sha256","production_binding_sha256","production"])},
                         },required=["gromacs_lambda_states","gromacs_dhdl_windows"]),
                     },required=["workdir","dhdl_inputs"]),
-                    "description":"Copy workdir and dhdl_inputs per collected state under project_root. Choose seed when multiple are available. All schedules must match in native order. Use explicit windows instead for repeated independent MBAR states or cuts.",
+                    "description":"Copy workdir and dhdl_inputs per collected state under project_root. Choose seed when multiple are available or excluded_seeds is present. All schedules must match in native order. Use explicit windows instead for repeated independent MBAR states or cuts.",
                 },
                 "gromacs_unsampled_target_indices": {
                     "type": "array", "uniqueItems": True, "maxItems": 126,
@@ -1923,12 +1928,15 @@ def md_analysis_free_energy(arguments: JsonDict) -> JsonDict:
     try:
         if bool(report) != options.pop("execute", False) or (report and not project):
             raise ValueError("dhdl_report requires project_root and execute=true; no other writes supported")
+        dhdl_exclusions = []
         if "gromacs_dhdl_collections" in options:
             from chem_compute_md.gromacs_dhdl_handoff import combine_collections
 
             if not project or {"gromacs_lambda_states","gromacs_dhdl_windows"}.intersection(options):
                 raise ValueError("use project_root and either collected DHDL inputs or explicit windows")
-            options.update(combine_collections(options.pop("gromacs_dhdl_collections")))
+            assembled = combine_collections(options.pop("gromacs_dhdl_collections"))
+            dhdl_exclusions = assembled.pop("dhdl_exclusions")
+            options.update(assembled)
         if project:
             if "gromacs_lambda_states" not in options:
                 raise ValueError("DHDL project reports require native GROMACS lambda states")
@@ -1950,6 +1958,8 @@ def md_analysis_free_energy(arguments: JsonDict) -> JsonDict:
                     raise ValueError("DHDL destination_already_exists") from exc
         if "gromacs_lambda_states" in options:
             result = estimate_gromacs_dhdl(options)
+            if dhdl_exclusions:
+                result["dhdl_exclusions"] = dhdl_exclusions
             if report and destination is not None:
                 from chem_compute_md.dhdl_report import write_dhdl_report
 

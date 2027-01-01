@@ -195,3 +195,91 @@ def test_collect_native_windows_and_read_schedule(tmp_path, monkeypatch):
     assert bad["status"] == "blocked" and "binding" in str(bad)
     xvg.write_text(xvg.read_text() + "\n")
     assert call("ti")["status"] == "blocked"
+
+
+def test_partial_dhdl_collections_require_explicit_survivor(tmp_path, monkeypatch):
+    import json
+
+    from packages.chem_compute_md.tests.test_gromacs_thermo_pipeline import STUB
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools" / "mcp"))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "evidence"))
+    from mcp_router_call import chem_compute_call_tool
+
+    def local(**kwargs):
+        assert kwargs["tool_id"] == "md-gromacs-collect"
+        done = subprocess.run(
+            ["bash", "-ec", shlex.split(kwargs["remote_command"])[-1]],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return dict(status="completed", stdout=done.stdout, stderr=done.stderr, exit_code=0)
+
+    monkeypatch.setattr(gromacs_runtime, "run_remote_process", local)
+    states = [[0], [1]]
+    entries = []
+    for i in range(2):
+        work = tmp_path / "project" / f"state-{i}"
+        work.mkdir(parents=True)
+        args = request(tmp_path, work)
+        args.update(operation="collect", execute=True, execution_mode="assist", deffnm="fixed")
+        args["pipeline"]["mdp"]["production"] += (
+            f"\nref-t=300\nfree-energy=yes\nfep-lambdas=0 1\ninit-lambda-state={i}\nnstdhdl=10\n"
+        )
+        plan, blockers = _gromacs_run_plan(args, run_id="fixture")
+        assert not blockers
+        for name in args["expected_input_identity"]:
+            (work / name).write_text("input\n")
+        stub = STUB.replace("-o) file=", '-dhdl) cp native.xvg "$2" ;;\n            -o) file=')
+        for replica in plan["pipeline"]["replicas"]:
+            _write(work / "native.xvg", i, states, np.zeros((2, 11)), times=np.arange(11) / 50)
+            subprocess.run(["bash", "-ec", stub + replica["bash"]], cwd=work, check=True)
+        (work / "fixed.replicas.tsv").write_text("seed\texit_code\n7\t0\n9\t69\n")
+        failed = gromacs_runtime.md_engine_gromacs_run(args)
+        assert failed["status"] == "BLOCK" and not failed["collection_performed"]
+        project = _project_collect(args, work)
+        fragment = failed["dhdl_inputs"]
+        assert fragment == project["dhdl_inputs"]
+        assert fragment["excluded_seeds"] == [dict(seed=9, reason="incomplete_seed")]
+        assert [w["production"]["seed"] for w in fragment["gromacs_dhdl_windows"]] == [7]
+        entries.append(dict(workdir=project["workdir"], dhdl_inputs=fragment))
+
+        (work / "fixed.replicas.tsv").write_text("seed\texit_code\n7\t0\n9\t0\n")
+        (work / "r9_production.dhdl.xvg").write_text("changed\n")
+        changed = gromacs_runtime.md_engine_gromacs_run(args)
+        assert "gromacs_production_artifact_mismatch" in changed["blockers"]
+        assert changed["dhdl_inputs"] == _project_collect(args, work)["dhdl_inputs"]
+        assert changed["dhdl_inputs"]["excluded_seeds"] == [
+            dict(seed=9, reason="unverified_dhdl_file")
+        ]
+
+    def estimate(**options):
+        return chem_compute_call_tool(
+            dict(
+                server="md-analysis",
+                tool="md_analysis_free_energy",
+                arguments=dict(
+                    project_root=str(tmp_path),
+                    gromacs_dhdl_collections=entries,
+                    temperature_k=300,
+                    method="ti",
+                    **options,
+                ),
+            )
+        )
+
+    assert estimate()["status"] == "blocked"
+    for entry in entries:
+        entry["seed"] = 9
+    assert estimate()["status"] == "blocked"
+    for entry in entries:
+        entry["seed"] = 7
+    result = estimate(execute=True, dhdl_report=dict(destination="surviving", compact=True))
+    assert result["status"] == "ok", str(result)[:400]
+    assert result["result"]["delta_kj_mol"] == pytest.approx(1.5)
+    excluded = [dict(state_index=i, seed=9, reason="incomplete_seed") for i in range(2)]
+    assert result["result"]["dhdl_exclusions"] == excluded
+    saved = json.loads((tmp_path / "surviving" / "analysis.json").read_text())
+    assert saved["result"]["dhdl_exclusions"] == excluded

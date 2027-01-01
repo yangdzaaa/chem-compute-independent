@@ -210,14 +210,9 @@ def project_handoff(
     if workflow.get("alchemical_output"):
         from .gromacs_dhdl_handoff import from_receipts
 
-        if result["interface_exclusions"] or any(
-            collected.get(replica["dhdl_path"]) is None
-            or bound.get((replica["seed"], replica["dhdl_path"]))
-            != [collected[replica["dhdl_path"]]]
-            for replica in workflow["replicas"]
-        ):
-            stamps = []
-        result.update(from_receipts(workflow, collected, stamps))
+        result.update(
+            from_receipts(workflow, collected, stamps, bound, result["interface_exclusions"])
+        )
         if "dhdl_inputs" in result:
             result["dhdl_handoff_note"] = (
                 "One sampled state only. XVG paths are relative to this collected workdir. "

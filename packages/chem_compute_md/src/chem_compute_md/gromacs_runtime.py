@@ -1362,6 +1362,16 @@ def _gromacs_collect(arguments: JsonDict, *, plan: JsonDict, run_id: str) -> Jso
                 template, arguments["pipeline"], observed_stamps,
                 collected, outputs, bound, plan["input_digests"][template["topology"]],
             )
+            if plan["pipeline"].get("alchemical_output"):
+                from .gromacs_dhdl_handoff import handoff
+
+                dhdl = handoff(
+                    plan["pipeline"],
+                    collected,
+                    str(execution.get("stdout") or ""),
+                    bound,
+                    interface["interface_exclusions"],
+                )
         if any("thermo_plan" in replica for replica in plan["pipeline"]["replicas"]):
             from .gromacs_thermo import collected_inputs
 
@@ -1380,25 +1390,20 @@ def _gromacs_collect(arguments: JsonDict, *, plan: JsonDict, run_id: str) -> Jso
                     blockers.append("gromacs_current_production_mdp_mismatch")
                     status = "BLOCK"
                     break
-        if status == "ok":
-            if plan["pipeline"].get("alchemical_output") and not interface["interface_exclusions"]:
-                from .gromacs_dhdl_handoff import handoff
+        if status == "ok" and arguments["pipeline"].get("collect_current"):
+            from .gromacs_interface import current_handoff
 
-                dhdl = handoff(plan["pipeline"], collected, str(execution.get("stdout") or ""))
-            if arguments["pipeline"].get("collect_current"):
-                from .gromacs_interface import current_handoff
-
-                rows, skipped = current_handoff(
-                    plan["pipeline"],
-                    observed_stamps,
-                    collected,
-                    bound,
-                    interface["interface_exclusions"],
-                )
-                interface["current_exclusions"] = skipped
-                by_seed = {item["seed"]: item for item in rows}
-                for row in replica_results:
-                    row.update(by_seed.get(row["seed"], {}))
+            rows, skipped = current_handoff(
+                plan["pipeline"],
+                observed_stamps,
+                collected,
+                bound,
+                interface["interface_exclusions"],
+            )
+            interface["current_exclusions"] = skipped
+            by_seed = {item["seed"]: item for item in rows}
+            for row in replica_results:
+                row.update(by_seed.get(row["seed"], {}))
     if project_record is not None:
         _record_gromacs_project_event(
             arguments,

@@ -254,6 +254,7 @@ def write_dhdl_report(
                 "temperature_k",
                 "delta_kj_mol",
                 "native_endpoints",
+                "dhdl_exclusions",
                 "scientific_qualification_passed",
                 "limitations",
             )
