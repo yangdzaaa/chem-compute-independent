@@ -99,7 +99,7 @@ from chem_compute_ml.mlp_relaxation_seed import (
 
 VERSION = "chem.compute.ml.mlp-workflow.v1"
 OPERATION_REVISION = 14
-AIMD_IMPORT_REVISION = 17
+AIMD_IMPORT_REVISION = 18
 GENERATION_COMPARISON_REVISION = 3
 MAX_ARTIFACT_BYTES = 24_000_000
 MAX_CACHED_INSPECTION_BYTES = 1_048_576
@@ -1342,8 +1342,8 @@ def _reference_context(frame):
     # Dataset revisions enforce a common label lineage across all active shards.
     source = frame["source"]
     return {field: source.get(field) for field in (
-        "energy_kind", "energy_reference", "method_ref", "electronic_state",
-    )}
+        "energy_kind", "energy_reference", "method_ref", "electronic_state", "qe_smearing_contract",
+    ) if field != "qe_smearing_contract" or field in source}
 
 
 def _dataset_slice(
@@ -1788,6 +1788,8 @@ def run_mlp_workflow(arguments, *, project: Path):
             request_data["ase_label_revision"] = 8 if any(
                 b"source_trajectory_id" in sources[ref] for ref in ase_files
             ) else 7
+        if any(b"qe_smearing" in sources[ref] or b"qe_degauss_ry" in sources[ref] for ref in ase_files):
+            request_data["ase_label_revision"] = 9
         if isinstance(operation, EvaluateOperation) and operation.previous_evaluation:
             request_data["generation_comparison_revision"] = GENERATION_COMPARISON_REVISION
         if isinstance(operation, ScoreOperation):

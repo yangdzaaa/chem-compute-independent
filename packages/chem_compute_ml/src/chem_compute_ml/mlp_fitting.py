@@ -24,6 +24,7 @@ from chem_compute_ml.mlp_fitting_data import (
     MlpInput,
     MlpLabeledFrame,
     Name,
+    QeSmearingContract,
     canonical_labels,
     check_dataset,
     composition,
@@ -104,6 +105,9 @@ class PotentialArtifact(MlpInput):
     energy_reference: Name
     energy_kind: Literal["total_energy", "free_energy", "sigma_zero_energy"]
     upstream_energy_kind: Name | None = Field(default=None, exclude_if=lambda value: value is None)
+    qe_smearing_contract: QeSmearingContract | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
     electronic_state: MlpElectronicState | None = Field(
         default=None, exclude_if=lambda value: value is None
     )
@@ -756,6 +760,7 @@ def fit_mlp(
             energy_reference=lineage[1],
             energy_kind=lineage[2],
             upstream_energy_kind=lineage[3],
+            qe_smearing_contract=train[0][0].source.qe_smearing_contract,
             electronic_state=train[0][0].source.electronic_state,
             atomic_reference_ev=references,
             seen_groups=sorted(groups),

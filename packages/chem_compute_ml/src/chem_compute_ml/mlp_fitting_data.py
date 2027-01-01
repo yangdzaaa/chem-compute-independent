@@ -19,6 +19,7 @@ from pydantic import (
     StrictBool,
     StringConstraints,
     field_validator,
+    model_validator,
 )
 
 from chem_compute_ml.candidate_eligibility import is_identifier, verified_identifier
@@ -85,6 +86,13 @@ class MlpGeometry(MlpInput):
         )
 
 
+class QeSmearingContract(MlpInput):
+    """Input width in Ry, never inferred from the method name or rounded output."""
+
+    kind: Literal["gaussian"]
+    degauss_ry: Annotated[FiniteFloat, Field(strict=True, gt=0)]
+
+
 class MlpLabelSource(MlpInput):
     evidence_kind: Literal["synthetic", "replay", "native"]
     source_ref: GroupName
@@ -99,6 +107,9 @@ class MlpLabelSource(MlpInput):
         default=None, exclude_if=lambda value: value is None
     )
     origin_trajectory_ref: GroupName | None = Field(default=None, exclude_if=lambda value: value is None)
+    qe_smearing_contract: QeSmearingContract | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+    )
     upstream_oszicar_sha256: SHA256 | None = Field(default=None, exclude_if=lambda value: value is None)
     upstream_log_sha256: SHA256 | None = Field(default=None, exclude_if=lambda value: value is None)
     upstream_energy_kind: Name | None = Field(default=None, exclude_if=lambda value: value is None)
@@ -110,6 +121,12 @@ class MlpLabelSource(MlpInput):
         max_length=128,
         exclude_if=lambda value: value is None,
     )
+
+    @model_validator(mode="after")
+    def _qe_energy_channel(self):
+        if self.qe_smearing_contract is not None and self.energy_kind != "free_energy":
+            raise ValueError("qe_smearing_requires_free_energy")
+        return self
 
     @field_validator("electronic_converged", mode="before")
     @classmethod
@@ -409,6 +426,28 @@ def check_extxyz_state(info: Mapping[str, object], source: MlpLabelSource) -> No
             raise MlpError("extxyz_electronic_state_mismatch", key)
 
 
+def _extxyz_qe_smearing(info, source):
+    """Read both members of the declared QE pair or neither. Never impute a width."""
+    if "qe_smearing" not in info and "qe_degauss_ry" not in info:
+        if source.qe_smearing_contract is not None:
+            raise MlpError("extxyz_qe_smearing_missing")
+        return None
+    import numpy as np
+
+    kind = str(info.get("qe_smearing", "")).casefold()
+    width = info.get("qe_degauss_ry")
+    if (kind not in ("gauss", "gaussian") or isinstance(width, bool)
+            or not isinstance(width, (float, int, np.floating, np.integer))
+            or not np.isfinite(width) or width <= 0):
+        raise MlpError("invalid_extxyz_qe_smearing")
+    if source.energy_kind != "free_energy":
+        raise MlpError("qe_smearing_requires_free_energy")
+    contract = QeSmearingContract(kind="gaussian", degauss_ry=float(width))
+    if source.qe_smearing_contract is not None and source.qe_smearing_contract != contract:
+        raise MlpError("extxyz_qe_smearing_mismatch")
+    return contract.model_dump()
+
+
 def _check_extxyz_provenance(info, binding):
     check_label_binding(info, binding.model_dump())
     # Legacy blind pages (and writers retaining only their required join key)
@@ -516,6 +555,8 @@ def labeled_frames_from_extxyz(
                 "stress_sign": "tensile_positive",
             }
         metadata_row = binding.model_dump()
+        if smearing := _extxyz_qe_smearing(atoms.info, binding.source):
+            metadata_row["source"]["qe_smearing_contract"] = smearing
         # A trajectory split into separate ASE files no longer shares a file
         # digest. Preserve its declared mother alongside each segment ID.
         if "source_trajectory_id" in atoms.info:
@@ -680,6 +721,8 @@ def mace_label_extxyz(entries, *, omit_labels=False):
             atoms.info["label_digest"] = f"sha256:{entry['label_sha256']}"
             images.append(atoms)
             continue
+        if smearing := frame.source.qe_smearing_contract:
+            atoms.info.update(qe_smearing=smearing.kind, qe_degauss_ry=smearing.degauss_ry)
         atoms.info.update(
             REF_energy=energy,
             config_weight=frame.sample_weight,
@@ -739,13 +782,17 @@ def check_dataset(frames, *, require_train=True, geometries_in_order=None):
 
 def label_lineage(source):
     state = source.electronic_state
-    return (
+    base = (
         source.method_ref,
         source.energy_reference,
         source.energy_kind,
         source.upstream_energy_kind,
         None if state is None else (state.charge, state.multiplicity, state.magnetic_state),
     )
+    # Keep legacy digests stable for frames without a declared width.
+    if contract := source.qe_smearing_contract:
+        return (*base, (contract.kind, contract.degauss_ry))
+    return base
 
 
 def frame_groups(frame: MlpLabeledFrame) -> Iterator[tuple[str, str]]:
