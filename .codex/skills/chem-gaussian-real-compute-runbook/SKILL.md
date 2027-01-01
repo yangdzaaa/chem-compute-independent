@@ -127,6 +127,8 @@ description: Use for Gaussian molecular inputs, job execution, monitoring, scans
 
 要取峰两侧的优化起点，核对扫描原子后传给 `trajectory` 的 `parameters.coordinate`（从零开始的 2/3/4 个索引；只有单个打印坐标时可省略）。`scan_peak_review.brackets` 在同一方向上找严格离散峰，沿两侧下降到首个不再降低的点或本段端点；转向不算峰，正反程分别保留，不合并成同一构象。分别取 `before.frame_index`、`after.frame_index`，不要拿从 1 起的 `scan_point` 当下标。对原导入文件做 `export_data`（`format=xyz`、不同的 .extxyz 输出、`parameters.frame_index` 和含已核实 smiles、rmsd_angstrom 的 `parameters.optimization_candidate`），用各自的 `candidate_preview_template` 预览并按原研究条件准备无约束 Opt。缺表且中断时，只用 `completed_prefix` 内已完成点的末次 SCF，保留 `normal_termination=false`，不推断余下走势。离散峰不是过渡态，峰两侧也可能优化到同一极小值。
 
+**峰两侧改用 ORCA 优化**：在导出的 `candidate_preview_template` 上填目标 `engine=orca` 和不同的 `output_stem`，核实预览里的结构、电荷与多重度，传回 `selection`、`review_only=false` 和 ORCA 的 `keywords`（普通 Opt，不是 OptTS）、资源后再写输入；写出不代表运行。拿到日志后在 `output_summaries.parameters.sources` 逐项传 `engine=orca`、`level=FINAL`、实际日志路径与写入时的 `candidate_id`，不要按到达顺序配对。按 [ORCA 优化复核](../chem-orca/SKILL.md) 设置 `optimization_review.orca`，带上明确立体化学的 SMILES、预期电荷和多重度；用 `geometry_review` 检查两侧是否收敛到同一几何。若两侧本是不同异构体，按各自分子图分开复核，不混作同一物种的构象。
+
 驻点验收把构型、频率模式、热化学温压与标准态绑定到同一计算步骤。另见 [ORCA 专项](../chem-orca/SKILL.md)和[分子分析](../chem-scientific-analysis/SKILL.md)。
 
 先按问题查[判断与复算](references/decisions.md)。GQ01–06 处理电子态、基组、重启和优化，GQ07–10 判断扫描、鞍点和频率，GQ11–17 复核热化学、激发态和多层模型。[审阅笔记索引](references/expert.md)另列入门示例。

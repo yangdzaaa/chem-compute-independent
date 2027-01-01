@@ -9242,3 +9242,99 @@ def test_gaussian_scan_peak_candidates_and_interrupted_return(analysis):
             assert "0 1\n" in deck and str(axis[point-1]) in deck and "ModRedundant" not in deck
     path.write_text(partial.replace("point 2 out", "point 3 out"))
     assert call(**args)["status"] == "blocked"
+
+
+def test_gaussian_scan_peak_to_orca_optimization_review(analysis):
+    """Synthetic E-1,2-difluoroethene scan and ORCA logs, not a physical energy profile."""
+    root, call = analysis
+    smiles = "F/C=C/F"
+
+    def xyz(d, flip=1):
+        return [(-d - 0.67, 1.16, 0), (-d, 0, 0), (d, 0, 0), (d + 0.67, -1.16 * flip, 0),
+                (-d - 0.54, -0.935, 0), (d + 0.54, 0.935 * flip, 0)]
+
+    numbers = [9, 6, 6, 9, 1, 1]
+    rows = ["#p HF/def2SVP Opt=ModRedundant", "", "scan fixture", "", "Charge = 0 Multiplicity = 1"]
+    for i, (d, e) in enumerate([(0.64, -275.111), (0.66, -275.1), (0.68, -275.112)], 1):
+        rows.extend([" Standard orientation:", " -----", " Center Atomic Atomic Coordinates (Angstroms)",
+                     " Number Number Type X Y Z", " -----"])
+        for j, (n, (x, y, z)) in enumerate(zip(numbers, xyz(d), strict=True), 1):
+            rows.append(f" {j} {n} 0 {x} {y} {z}")
+        rows.extend([" -----", f" SCF Done: E(RHF) = {e:.8f} A.U.", f" Step number 1 on scan point {i} out of 3",
+                     " Optimization completed."])
+    rows.extend([" Summary of Optimized Potential Surface Scan", " 1 2 3",
+                 " Eigenvalues -- -275.11100 -275.10000 -275.11200", " R1 1.28 1.32 1.36",
+                 " Normal termination of Gaussian 16", ""])
+    (root / "e.log").write_text("\n".join(rows))
+    saved = call(operation="import", engine="gaussian", source_path="e.log", output_path="e.json",
+                 parameters={"relaxed_scan": True})
+    assert "path" in saved, saved
+    view = call(operation="trajectory", path=saved["path"], parameters={"coordinate": [1, 2]})
+    (bracket,) = view["scan_peak_review"]["brackets"]
+    assert [bracket[key]["scan_point"] for key in ("before", "peak", "after")] == [1, 2, 3]
+    opts = _example("orca", "optimized_inputs")["parameters"]
+    del opts["optimization_source"]
+    opts.update(smiles=smiles, charge=0, multiplicity=1, geometry_review={"rmsd_angstrom": 0.01})
+
+    def geometry(flip):
+        return "".join(f" {el} {x} {y} {z}\n" for el, (x, y, z) in zip("FCCFHH", xyz(0.665, flip), strict=True))
+
+    sources = []
+    for side in ("before", "after"):
+        params = dict(
+            frame_index=bracket[side]["frame_index"], optimization_candidate=dict(smiles=smiles, rmsd_angstrom=0.001)
+        )
+        transfer = call(
+            operation="export_data", path=saved["path"], format="xyz", output_path=side + ".extxyz", parameters=params
+        )
+        assert "candidate_preview_template" in transfer, transfer
+        plan = dict(transfer["candidate_preview_template"], engine="orca", output_stem=side)
+        preview = call(**plan)
+        assert "selection" in preview, preview
+        plan["parameters"].update(
+            review_only=False, selection=preview["selection"], keywords="HF def2-SVP Opt", nprocs=1, maxcore_mb=512
+        )
+        jobs = call(**plan)
+        assert "candidates" in jobs, jobs
+        (job,) = jobs["candidates"]
+        deck = (root / job["artifact"]["path"]).read_text()
+        assert deck.startswith("! HF def2-SVP Opt\n")
+        assert ("C -0.640000" if side == "before" else "C -0.680000") in deck
+        assert job["candidate_id"] in deck and "* xyz 0 1" in deck and "Scan" not in deck
+        # Both starting guesses collapse to the same E geometry. Only the adversarial
+        # isomer record moves the terminal F and H to the opposite side of the bond.
+        opt = (
+            f"! HF def2-SVP Opt\n# {job['candidate_id']}\nTotal Charge Charge .... 0\nMultiplicity Mult .... 1\n"
+            f"CARTESIAN COORDINATES (ANGSTROEM)\n------------------\n{geometry(1)}\n"
+            " *** SCF CONVERGED AFTER 5 CYCLES ***\n Expectation value of <S**2> : 0.0000\n"
+            "THE OPTIMIZATION HAS CONVERGED\nFINAL ENERGY EVALUATION AT THE STATIONARY POINT\n"
+            "FINAL SINGLE POINT ENERGY -275.12\nOPTIMIZATION RUN DONE\n****ORCA TERMINATED NORMALLY****\n"
+        )
+        logs = {side: opt}
+        if side == "after":
+            logs.update(
+                isomer=opt.replace(geometry(1), geometry(-1)),
+                spin=opt.replace("Mult .... 1", "Mult .... 3").replace("0.0000", "2.0000"),
+                charge=opt.replace("Charge .... 0", "Charge .... 2"),
+                swapped=opt.replace(job["candidate_id"], sources[0]["candidate_id"]),
+            )
+        for name, text in logs.items():
+            (root / (name + ".out")).write_text(text)
+            sources.append(dict(engine="orca", level="FINAL", candidate_id=job["candidate_id"], path=name + ".out"))
+    summary = call(
+        operation="output_summaries",
+        output_stem="opt-next",
+        parameters=dict(sources=sources, detail="compact", optimization_review={"orca": opts}),
+    )
+    assert summary["optimization_counts"] == dict(ready=2, blocked=4)
+    assert summary["geometry_review"]["orca"]["representative_outputs"] == [1]
+    assert sources[0]["candidate_id"] != sources[1]["candidate_id"]
+    rows = summary["rows"]
+    assert [r["status"] for r in rows[2:5]] == ["available"] * 3
+    assert [r["optimization"]["reason"] for r in rows[2:]] == [
+        "candidate_stereochemistry_changed",
+        "optimization_electronic_state_mismatch",
+        "optimization_electronic_state_mismatch",
+        "candidate_title_missing_or_mismatched",
+    ]
+    assert all("followup_request" not in r["optimization"] for r in rows[2:])
