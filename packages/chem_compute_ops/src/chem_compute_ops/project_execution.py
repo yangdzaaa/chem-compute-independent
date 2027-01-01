@@ -70,6 +70,14 @@ from chem_compute_ops.task_record_storage import (
 )
 
 
+def _restart_counters(row: JsonDict) -> set[str]:
+    """Use the controller and accounting spellings, excluding Slurm placeholders."""
+    return {
+        value.lstrip("0") or "0" for key in ("restarts", "Restarts", "RestartCnt")
+        if re.fullmatch("[0-9]+", value := str(row.get(key))) and value not in {"4294967294", "4294967295"}
+    }
+
+
 def _allocation_start(row: JsonDict) -> str | None:
     """Pending StartTime is a forecast. Missing timestamps are not identities."""
     stamp = row.get("StartTime")
@@ -661,15 +669,14 @@ class ProjectExecutionRuntime:
             )
             # Requeue can preserve both the job ID and SubmitTime. A changed
             # counter calls for accounting reconciliation, not automatic adoption.
-            old_counter = expected.get("restarts")
+            old_counters = _restart_counters(expected)
             prior_job = prior_jobs.get(str(job)) or {}
-            if (old_counter is None and previous.get("scheduler_identity_verified")
+            if (not old_counters and previous.get("scheduler_identity_verified")
                     and prior_job.get("SubmitTime") == expected.get("submit_time")
                     and prior_job.get("WorkDir") == row.get("WorkDir")):
-                old_counter = prior_job.get("Restarts")
-            counter = str(row.get("Restarts"))
-            if (matches_job and re.fullmatch("[0-9]+", str(old_counter)) and re.fullmatch("[0-9]+", counter)
-                    and counter.lstrip("0") != str(old_counter).lstrip("0")):
+                old_counters = _restart_counters(prior_job)
+            counters = _restart_counters(row)
+            if matches_job and counters and len(counters | old_counters) > 1:
                 restart_conflict = True
                 resources.pop(str(job), None)
                 errors[str(job)] = {"failure_class": "scheduler_restart_identity_mismatch"}

@@ -130,3 +130,29 @@ def test_pending_estimates_are_not_observed_allocations(application):
     final = app.call("tasks")["tasks"][0]["scheduler"]
     assert final["elapsed"] == elapsed and final["end_time"] == end + "Z"
     assert final["reason"] == reason and final["allocated"]["tres"] == allocated
+
+
+def test_controller_restart_spelling_and_missing_counter(application):
+    app, runtime, *_ = application
+    prepare_gaussian(app)
+    key = {"task_id": "water"}
+    args, _ = app.hydrate(key)
+    stamp = "2026-01-01T12:00:00"
+    path = args["remote_workdir"]
+    save_task_event(args, action="submit", result={
+        "status": "submitted", "job_id": "77",
+        "scheduler_identity": {"owner": "fixture", "workdir": path, "submit_time": stamp, "restarts": "0"},
+    })
+
+    def executor(**values):
+        assert values["tool_id"] == "slurm-scontrol:77"
+        return dict(status="completed", exit_code=0, stdout=(
+            f"JobId=77 JobState=RUNNING UserId=fixture(100) WorkDir={path} SubmitTime={stamp} {counter}"
+        ))
+
+    runtime.executor = executor
+    for counter in ("Restarts=4294967294", "RestartCnt=4294967295", "RestartCnt=00"):
+        assert app.call("status", key)["status"] == "running", counter
+    counter = "RestartCnt=1"
+    assert app.call("status", key)["next_action"] == "reconcile"
+    assert "cancel" not in app.call("tasks")["tasks"][0]["available_actions"]
