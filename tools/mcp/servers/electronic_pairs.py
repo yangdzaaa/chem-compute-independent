@@ -9,6 +9,7 @@ from urllib.parse import quote
 
 from servers.electronic_dataset import bond_key, local_potential_definition
 
+MAPPING_ANALYSIS_ATOM_LIMIT = 512
 PAIR_DUPLICATE_REL_TOL = 1e-10
 PAIR_DUPLICATE_ABS_TOL = 1e-8
 
@@ -100,12 +101,14 @@ def mapping_analysis(ads, clean, ids, before, shifts, pair, surface, *, clean_su
     from scipy.sparse import csr_matrix
     from scipy.sparse.csgraph import connected_components
 
-    options = pair["mapping_analysis"]
+    # Even without a coordination request, a complete same-species assignment
+    # no farther for *any* row makes an individual site attribution conditional.
+    options = pair.get("mapping_analysis", {"ambiguity_angstrom": 0.0})
     tolerance = options["ambiguity_angstrom"]
-    cutoff = options["neighbor_cutoff_angstrom"]
-    if not math.isfinite(tolerance) or tolerance < 0 or not 0 < cutoff <= 10:
+    cutoff = options.get("neighbor_cutoff_angstrom")
+    if not math.isfinite(tolerance) or tolerance < 0 or (cutoff is not None and not 0 < cutoff <= 10):
         raise ValueError("invalid_mapping_analysis")
-    if len(ids) > 512:
+    if len(ids) > MAPPING_ANALYSIS_ATOM_LIMIT:
         raise ValueError("mapping_analysis_atom_limit")
     targets = np.asarray(ids) - 1
     symbols = np.asarray(clean["symbols"])
@@ -123,6 +126,8 @@ def mapping_analysis(ads, clean, ids, before, shifts, pair, surface, *, clean_su
         (clean, before, clean_surface if clean_surface is not None else surface),
         (ads, [ids[i - 1] for i in before], surface),
     ):
+        if cutoff is None:
+            break
         structure = Structure(source["lattice_angstrom"], source["symbols"], source["fractional"])
         neighbors = (
             structure.get_all_neighbors(cutoff, sites=[structure[i - 1] for i in indices])
@@ -157,7 +162,8 @@ def mapping_analysis(ads, clean, ids, before, shifts, pair, surface, *, clean_su
             if len(members := np.flatnonzero(classes == label)) > 1
         ],
         "site_membership_invariant": not bool(feasible[selected][:, ~selected].any()),
-        "coordination": dict(zip(("clean", "adsorbed"), environments, strict=True)),
+        **({"coordination": dict(zip(("clean", "adsorbed"), environments, strict=True))}
+           if cutoff is not None else {"scope": "automatic_no_larger_displacement_per_atom"}),
     }
 
 
@@ -363,7 +369,7 @@ def one(
         mapping_analysis(
             ads, clean, ids, before, shifts, pair, config.get("surface"), clean_surface=options.get("surface"),
         )
-        if "mapping_analysis" in pair else None
+        if "mapping_analysis" in pair or (before and len(ids) <= MAPPING_ANALYSIS_ATOM_LIMIT) else None
     )
     areas = cell_geometry(ads, clean, pair.get("allow_rigid_rotation", False))
     rotated = not np.allclose(ads["lattice_angstrom"], clean["lattice_angstrom"], atol=1e-5, rtol=0)
@@ -605,7 +611,7 @@ def one(
                 or (name.startswith(("dos." + prefix, *site_windows)) and ".total." not in name)
             )
             if site_scoped and not change["reason"]:
-                change.update(delta=None, reason="ambiguous_site_membership")
+                change.update(declared_mapping_delta=change["delta"], delta=None, reason="ambiguous_site_membership")
     if geometry and geometry["status"] == "ambiguous" and "up" in ads["spin_channels"]:
         for name, change in changes.items():
             if not change["reason"] and spin_dependent(name, change["source_component"]):
@@ -626,7 +632,9 @@ def one(
            if "adsorbed_origin_shift_fractional" in pair else {}),
         shifts_angstrom=shifts,
         images=images,
-        **({"mapping_analysis": geometry} if geometry is not None else {}),
+        **({"mapping_analysis": geometry} if geometry is not None else (
+            {"mapping_analysis": {"status": "not_checked_atom_limit"}} if before else {}
+        )),
         charge_residual_e=checks,
         changes=changes,
         available_features=[

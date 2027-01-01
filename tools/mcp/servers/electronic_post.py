@@ -602,6 +602,12 @@ def dataset_schema():
                     "site": identity,
                     "clean_to_adsorbed": {
                         "type": "array",
+                        "description": (
+                            "One-based adsorbed row for each clean atom. For selected sites (up to 512 substrate "
+                            "atoms), check for competing complete same-species mappings with no larger shift per "
+                            "atom. See declared_mapping_delta when site membership is ambiguous. Supply "
+                            "mapping_analysis to widen the ambiguity tolerance and include coordination."
+                        ),
                         "items": {"type": "integer", "minimum": 1},
                         "uniqueItems": True,
                         "minItems": 1,

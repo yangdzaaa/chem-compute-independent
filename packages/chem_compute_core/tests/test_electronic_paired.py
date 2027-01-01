@@ -976,6 +976,21 @@ def test_reconstructed_site_and_projected_shells_through_mcp(tmp_path):
         assert rotated["projection_frame_status"]["orbital_axes"] == "mismatch"
         assert rotated["changes"]["pdos_window.1.metal.px.unpolarized.states"]["reason"] == "orbital_frame_rotated"
         assert rotated["changes"]["pdos_window.1.metal.p.unpolarized.states"] == changes["pdos_window.1.metal.p.unpolarized.states"]
+        # Omitting optional neighbor analysis does not resolve a competing
+        # full same-element assignment. Keep the declared comparison visible.
+        del spec["pair"]["mapping_analysis"]
+        for selection in selections[1:]:
+            selection["atoms"] = [1]
+        conditional, _ = read(8)
+        assert conditional["clean_to_adsorbed"] == [2, 1]
+        assert not conditional["mapping_analysis"]["site_membership_invariant"]
+        assert "coordination" not in conditional["mapping_analysis"]
+        name = "pdos_window.1.metal.p.unpolarized.states"
+        value = conditional["changes"][name]
+        assert value["declared_mapping_delta"] == pytest.approx(value["adsorbed"] - value["clean"])
+        assert value["reason"] == "ambiguous_site_membership" and value["delta"] is None
+        assert name not in conditional["available_features"]
+        assert conditional["changes"]["pdos_window.1.cell.total.unpolarized.states"]["delta"] == pytest.approx(0)
     finally:
         server.kill()
         server.wait()
