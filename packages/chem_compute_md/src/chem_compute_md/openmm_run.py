@@ -915,6 +915,7 @@ def run_openmm(arguments):
         str(topology),
         cutoff_nm=protocol.cutoff_nm,
         prepare_run=arguments.get("execute") is True,
+        legacy_gro_verification=arguments.get("execute") is True and max_segments == 0,
         charge_audit=arguments.get("charge_audit"),
     )
     if topology_info["particles"] * protocol.segment_steps // protocol.output_stride > 2_000_000:
@@ -1073,6 +1074,8 @@ def run_openmm(arguments):
     )
     if max_segments == 0:
         result["verification_only"] = True
+        if "legacy_gro_input" in topology_info:
+            result["legacy_gro_input"] = topology_info["legacy_gro_input"]
     if grid is not None and complete:
         result["analysis_inputs"] = _analysis_inputs(grid, runs)
     if complete and not umbrellas and all(

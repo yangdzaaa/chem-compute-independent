@@ -328,6 +328,7 @@ def _inspect_topology(
     cutoff_nm=None,
     *,
     prepare_run=False,
+    legacy_gro_verification=False,
     verify_packmol_positions=False,
     charge_audit=None,
 ):
@@ -355,6 +356,14 @@ def _inspect_topology(
             raise ValueError("Packmol molecule and coordinate checks require GRO/TOP")
         return _inspect_amber(coordinate_path, top_path, cutoff_nm, prepare_run, charge_audit)
     gro = GromacsGroFile(coordinate)
+    frames = gro.getNumFrames()
+    if frames != 1 and not (frames > 1 and legacy_gro_verification):
+        raise ValueError(
+            f"expected a single-frame GRO, found {frames} frames. Extract one chosen frame "
+            "and its cell to a new file (e.g. mdtraj.load(path)[index].save_gro(new_path), "
+            "zero-based; loads all frames). Recheck atom order and names against TOP. "
+            "For existing checkpoints use max_segments=0 with the original inputs to verify only."
+        )
     positions = gro.getPositions(asNumpy=True).value_in_unit(unit.nanometer)
     if not np.isfinite(positions).all():
         raise ValueError("nonfinite position in GRO coordinates")
@@ -526,6 +535,14 @@ def _inspect_topology(
         forces=[type(f).__name__ for f in system.getForces()],
         energy_evaluated=False,
     )
+    if frames > 1:
+        observed["legacy_gro_input"] = dict(
+            frame_count=frames,
+            coordinate_frame_zero_based=0,
+            cell_frame_zero_based=0,
+            scope="Verification only. Earlier OpenMM preparation used frame 0 and its box. "
+            "The simulation state is loaded from the recorded checkpoint, not the last GRO frame.",
+        )
     if placements is not None:
         observed["packing_placement"] = dict(
             status="geometric_regions_checked",

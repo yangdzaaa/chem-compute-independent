@@ -160,7 +160,7 @@ def tools() -> list[ToolSpec]:
         ToolSpec(
             name="md_engine_openmm_run",
             description=(
-                "Run or resume local OpenMM EM/NVT/NPT/production from GRO/TOP or AMBER "
+                "Run or resume local OpenMM EM/NVT/NPT/production from single-frame GRO/TOP or AMBER "
                 "INPCRD/RST7 with PRMTOP/PARM7. Preview checks topology and protocol. "
                 "Execute commits seed-specific TRR, thermo and checkpoint segments below "
                 "CHEM_COMPUTE_EVIDENCE_ROOT. Optional orthorhombic distance umbrella windows "

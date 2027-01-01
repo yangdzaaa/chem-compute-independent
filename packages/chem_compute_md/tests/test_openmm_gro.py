@@ -121,3 +121,61 @@ def test_final_gro_stdio(tmp_path):
     frame = md.load(path)
     np.testing.assert_allclose(frame.unitcell_vectors[0], box, atol=1e-6)
     np.testing.assert_allclose(frame.xyz[0], xyz, atol=0.000501)
+
+
+def test_multiframe_gro_never_starts_and_old_checkpoints_are_read_only(tmp_path, monkeypatch):
+    pytest.importorskip("openmm")
+    md = pytest.importorskip("mdtraj")
+    from openmm import app, unit
+    from packages.chem_compute_md.tests.test_openmm_msd import ENGINE, _inputs
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools" / "mcp"))
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(tmp_path))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    monkeypatch.setenv("OPENMM_CPU_THREADS", "1")
+    from mcp_router_call import chem_compute_call_tool
+
+    args = _inputs(tmp_path) | dict(seeds=[11], max_segments=2)
+    source = Path(args["coordinate"])
+    output = Path(args["output_dir"])
+    first = source.read_text()
+    source.write_text(first + first.replace("   0.500", "   0.600").replace(" 2 2 2", " 3 3 3"))
+
+    def engine(**updates):
+        reply = chem_compute_call_tool(
+            dict(server="md-engine", tool=ENGINE, arguments=args | updates)
+        )
+        return reply["result"]
+
+    for params in (dict(execute=False), dict(execute=True), dict(export_final_gro=True)):
+        reply = engine(**params)
+        assert reply["status"] == "BLOCK" and "found 2 frames" in reply["diagnostic"]
+        assert not output.exists()
+    selected = tmp_path / "second.gro"
+    md.load(str(source))[1].save_gro(str(selected))
+    preview = engine(execute=False, coordinate=str(selected))
+    assert preview["status"] == "planned"
+    np.testing.assert_allclose(preview["topology"]["cell_nm"], 3 * np.eye(3))
+    parsed = app.GromacsGroFile(str(selected))
+    assert parsed.getPositions()[0][2].value_in_unit(unit.nanometer) == pytest.approx(0.6)
+
+    # Recreate the historical behavior: the GRO loader still has both
+    # frames, but the preparer did not inspect their count.
+    with monkeypatch.context() as legacy:
+        legacy.setattr(app.GromacsGroFile, "getNumFrames", lambda self: 1)
+        old = engine()
+    assert old["status"] == "ok", str(old)[:350]
+
+    def snapshot():
+        return {p: p.stat().st_mtime_ns for p in output.rglob("*")}
+
+    before = snapshot()
+    replay = engine(max_segments=0)
+    assert replay["status"] == "ok" and replay["verification_only"]
+    assert not replay["execution_performed"] and not replay["files_written"]
+    assert replay["legacy_gro_input"]["frame_count"] == 2
+    assert replay["legacy_gro_input"]["coordinate_frame_zero_based"] == 0
+    assert replay["legacy_gro_input"]["cell_frame_zero_based"] == 0
+    assert replay["thermo_inputs"] == old["thermo_inputs"]
+    assert engine()["status"] == "BLOCK"
+    assert snapshot() == before
