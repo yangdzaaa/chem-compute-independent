@@ -47,7 +47,15 @@ def test_stdio_merge_two_saved_receipts_into_reviewable_channel(tmp_path):
             return dict(task_family="periodic_review", task_id=key, handoff=handoff, gate_status="PASS")
 
         report = saddle()
+        report.update(image_ids=["00", "01", "02"], relative_energies_ev=[0, 0.8, 0.04],
+                      reaction_coordinates_angstrom=[0, 0.5, 1.0])
         neb = parent("saddle", dict(neb_qualification=report, system_ref="fixture-h"))
+        electronic = deepcopy(neb)
+        del electronic["handoff"]["neb_qualification"]["harmonic_barriers"]
+        failed = call(items=[electronic], detail_ids=["saddle"])["details"]["saddle"]
+        assert failed["status"] == "BLOCK" and failed["caveats"] == [
+            "harmonic_correction_unavailable:initial_transition_final_frequencies_required"
+        ]
         signed = parent("minima", table)
         baseline = call(items=[neb, signed])
         assert baseline["status"] == "ok" and not baseline["failed"]
@@ -59,6 +67,10 @@ def test_stdio_merge_two_saved_receipts_into_reviewable_channel(tmp_path):
         missing = inspect({})["kinetic_channel"]
         assert missing["status"] == "needs_mapping" and "direction" in missing["missing"]
         assert missing["observation"]["forward_barrier_ev"] == pytest.approx(0.83)
+        path = missing["observation"]["electronic_path"]
+        assert path["checked"] and path["transition_coordinate_angstrom"] == 0.5
+        assert [path[key + "_image_id"] for key in ("initial", "transition", "final")] == ["00", "01", "02"]
+        assert path["forward_barrier_ev"] == 0.8 and path["reverse_barrier_ev"] == 0.76
         assert "item_patch" not in missing
         jobs = []
         for direction in ("forward", "reverse"):
@@ -71,6 +83,7 @@ def test_stdio_merge_two_saved_receipts_into_reviewable_channel(tmp_path):
             assert draft["reference"]["reaction_free_energy_ev"] == pytest.approx(
                 0.04 if direction == "forward" else -0.04
             )
+            assert draft["reference"]["reactant"] == ("H*" if direction == "forward" else "H_bridge*")
             item = draft["item_patch"]
             assert "gate_status" not in item
             fragment = item.pop("handoff")

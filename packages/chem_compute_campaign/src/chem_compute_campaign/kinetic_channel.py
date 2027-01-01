@@ -114,9 +114,20 @@ def recorded_channel(
     if not {"forward", "reverse", "states"} <= harmonic.keys():
         return dict(status="unavailable", reason="directional_thermal_evidence_not_recorded")
     barriers, downhill = _checked_neb_barriers(report)
+    images = report.get("image_ids")
+    coordinates = report.get("reaction_coordinates_angstrom")
+    peak = report["transition_image_id"]
     observed = dict(
         task_id=anchor, qualification_id=proof["qualification_id"], system_ref=system,
         temperature_k=proof["temperature_k"], method_profile=proof["method_profile"],
+        electronic_path=dict(
+            checked=proof["electronic_path_checked"],
+            energy_convention=report.get("energy_convention"),
+            initial_image_id=images[0] if images else None, final_image_id=images[-1] if images else None,
+            transition_image_id=peak,
+            transition_coordinate_angstrom=coordinates[images.index(peak)] if coordinates else None,
+            forward_barrier_ev=report["forward_barrier_ev"], reverse_barrier_ev=report["reverse_barrier_ev"],
+        ),
         forward_barrier_ev=barriers[0], reverse_barrier_ev=barriers[1],
         reaction_free_energy_ev=barriers[0] - barriers[1], downhill_verified=downhill,
         scope="source_direction_harmonic_free_energy", constant_potential_verified=False,
@@ -214,6 +225,7 @@ def recorded_channel(
             raise ValueError("negative_free_energy_barrier")
         audit[hop.ts] = dict(
             direction=hop.direction, qualification_id=channel["qualification_id"],
+            reactant=next(iter(resolved_step["reactants"])), product=next(iter(resolved_step["products"])),
             reaction_free_energy_ev=delta, forward_barrier_ev=forward, reverse_barrier_ev=forward - delta,
             reverse_barrier_adjustment_ev=channel["reverse_barrier_adjustment_ev"],
         )

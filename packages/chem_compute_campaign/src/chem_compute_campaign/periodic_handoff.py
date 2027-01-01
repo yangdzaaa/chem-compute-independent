@@ -556,6 +556,14 @@ def _check_neb_source(report: Mapping[str, object]) -> None:
     if "energy_convention" in report and report["energy_convention"] not in ("toten", "sigma_to_zero"):
         raise ValueError("neb_energy_convention_invalid")
     _check_periodic_flags(report)
+    harmonic = report.get("harmonic_barriers")
+    if not isinstance(harmonic, dict):
+        raise ValueError("harmonic_correction_unavailable:initial_transition_final_frequencies_required")
+    if harmonic.get("status") != "review" or harmonic.get("blockers"):
+        reason = harmonic.get("blockers") or harmonic.get("reason", "missing")
+        raise ValueError(f"harmonic_correction_unavailable:{reason}")
+    if not isinstance(report.get("endpoint_comparison"), dict):
+        raise ValueError("endpoint_review_failed:initial_final_free_energy_comparison_required")
 
 
 def _check_neb_extensions(h: Mapping[str, object], comparison: Mapping[str, object]) -> bool:
@@ -997,9 +1005,6 @@ def bind_neb(data):
         path_checked = _check_neb_image_path(r)
         path_review = _neb_path_review(r, binding)
         h = r["harmonic_barriers"]
-        if h["status"] != "review" or h.get("blockers"):
-            reason = h.get("blockers") or h.get("reason", "missing")
-            raise ValueError(f"harmonic_correction_unavailable:{reason}")
         comparison = r["endpoint_comparison"]
         verify_downhill = binding.get("require_verified_downhill", False)
         if type(verify_downhill) is not bool:
@@ -1587,9 +1592,11 @@ def review_periodic(data: object) -> dict[str, object]:
             set(data) - {"neb_qualification", "system_ref", "status", "band_diagnostics"}
             or not isinstance(report, dict)
             or not _neb_gate_open(report)
-            or report["harmonic_barriers"]["status"] != "review"
-            or report["harmonic_barriers"].get("blockers")
-            or not _finite_number(report["harmonic_barriers"]["temperature_k"])
+        ):
+            raise ValueError("reviewable_system_bound_NEB_receipt_required")
+        _check_neb_source(report)
+        if (
+            not _finite_number(report["harmonic_barriers"].get("temperature_k"))
             or report["harmonic_barriers"]["temperature_k"] <= 0
             or report["endpoint_comparison"]["status"] != "review"
             or report["endpoint_comparison"].get("blockers")
@@ -1600,15 +1607,13 @@ def review_periodic(data: object) -> dict[str, object]:
             or not data["system_ref"].strip()
         ):
             raise ValueError("reviewable_system_bound_NEB_receipt_required")
-        _check_neb_source(report)
         harmonic = report["harmonic_barriers"]
         if any(key in harmonic for key in ("states", "forward", "reverse")):
             _checked_neb_barriers(report)
         else:
             _neb_primary_context(report, harmonic)
             _check_neb_extensions(harmonic, report["endpoint_comparison"])
-        if any(k in report for k in _NEB_PATH_FIELDS):
-            _check_neb_image_path(report)
+        path_checked = any(k in report for k in _NEB_PATH_FIELDS) and _check_neb_image_path(report)
         path_review = _neb_path_review(report, data)
         if all(k in report for k in ("reaction_energy_ev", "forward_barrier_ev", "reverse_barrier_ev")):
             delta = report["reaction_energy_ev"]
@@ -1619,6 +1624,7 @@ def review_periodic(data: object) -> dict[str, object]:
         return dict(
             kind="observation",
             type="neb_qualification",
+            electronic_path_checked=path_checked,
             path_review=path_review,
             qualification_id=report["qualification_id"],
             system_ref=data["system_ref"],

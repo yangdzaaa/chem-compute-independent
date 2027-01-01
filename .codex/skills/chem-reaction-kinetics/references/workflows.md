@@ -2074,13 +2074,23 @@ For a discrete NEB maximum, check both electronic barriers before applying therm
 
 Inspect a saved `periodic_review` NEB task with `kinetic_channel:{}` for the
 thermal barriers **in the source direction** and missing mapping fields.
+Compare `observation.electronic_path` (source images, peak coordinate in Å,
+electronic barriers in eV) with the harmonic barriers in `observation`.
+`checked` means the discrete maximum and both barriers matched the image
+energies, not that projected forces or downhill relaxations were verified.
+When only the electronic path is available, keep it for path review.
+For rates, obtain `vasp_neb_qualify_barrier` with `harmonic_correction`
+for both minima and the saddle plus `endpoint_comparison`; never assume
+zero corrections. Supply the complete inner result as `neb_qualification`.
 For the signed baseline names, set only `reference_from_task_id` inside
 `kinetic_channel`. Read `reference_options.states` (up to 12), then
 `state_offset:next_offset` when more remain. The preview describes the
 stored rows, not verified connectivity. Use the adsorption free-energy
 receipt in the same snapshot. Identify the source endpoints yourself: equal energy or
 a similar name is not evidence of connectivity. Direction reverses the
-network channel, not the source labels. Use a justified tolerance in eV.
+network channel, not the source labels. Check `reference.reactant` and
+`reference.product` for the mapped single hop: the forward activation free
+energy is relative to that reactant. Use a justified tolerance in eV.
 
 **Recorded:** 同一快照的 NEB 与双端点自由能表。替换批次、令牌、任务、方向、基准态和容差；只读生成通道片段，不会求解。将 item_patch 合入完整的开放网络后，通过 handoff.steady_review 指定产物、不同初态和扰动步长，读 degree_of_rate_control。只有数值时直接准备开放网络，勿虚构快照；见 KIN11。
 
