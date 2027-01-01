@@ -219,7 +219,12 @@ def topology_check(
     coordinate, topology, recipe=None, cutoff_nm=None, *, verify_packmol_positions=False
 ):
     observed, _ = _inspect_topology(
-        coordinate, topology, recipe, cutoff_nm, verify_packmol_positions=verify_packmol_positions
+        coordinate,
+        topology,
+        recipe,
+        cutoff_nm,
+        prepare_run=cutoff_nm is not None,
+        verify_packmol_positions=verify_packmol_positions,
     )
     return observed
 
@@ -319,6 +324,12 @@ def _packing_contacts(
         scope="Independent orthorhombic periodic GRO check. Only intermolecular pairs involving mobile molecules. "
         "Exact coincidences rejected. Not evidence of solver precision, periodic packing or equilibration.",
     )
+
+
+_SYSTEM_SCOPE = (
+    "Resolved OpenMM base System XML; excludes added umbrella, barostat, "
+    "integrator and dynamic state (positions, velocities, time)."
+)
 
 
 def _inspect_topology(
@@ -526,9 +537,10 @@ def _inspect_topology(
         max_cutoff_nm=float(limit),
         constraints=system.getNumConstraints(),
         cutoff_nm=cutoff_nm,
+        nonbonded_method="CutoffPeriodic" if prepare_run else "NoCutoff",
+        fingerprint_scope=_SYSTEM_SCOPE,
         particles=system.getNumParticles(),
         system_sha256=hashlib.sha256(xml.encode()).hexdigest(),
-        fingerprint_scope="Resolved System XML before adding the barostat and integrator",
         molecule_counts=counts,
         molecule_charges_e=charges,
         net_charge_e=charge,
@@ -678,6 +690,8 @@ def _inspect_amber(coordinate, topology, cutoff_nm, prepare_run, charge_audit):
         topology_sources=[dict(path=str(topology.resolve()), sha256=digests[topology])],
         max_cutoff_nm=float(cutoff_limit),
         cutoff_nm=cutoff_nm,
+        nonbonded_method="CutoffPeriodic" if prepare_run else "NoCutoff",
+        fingerprint_scope=_SYSTEM_SCOPE,
         volume_nm3=float(np.linalg.det(box)),
         cell_nm=box.tolist(),
         particles=system.getNumParticles(),

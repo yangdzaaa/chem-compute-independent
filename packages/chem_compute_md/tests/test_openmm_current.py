@@ -108,3 +108,60 @@ def test_recorded_openmm_current(tmp_path, monkeypatch):
     path.write_bytes(path.read_bytes() + b"\n")
     bad = analyze()
     assert bad["status"] != "ok" and "digest" in str(bad)
+
+
+def test_preflight_matches_openmm_base_system(tmp_path, monkeypatch):
+    pytest.importorskip("openmm")
+    pytest.importorskip("mdtraj")
+    monkeypatch.setenv("OPENMM_CPU_THREADS", "1")
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(tmp_path))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools" / "mcp"))
+    from mcp_router_call import chem_compute_call_tool
+
+    args = _inputs(tmp_path)
+    args.update(max_segments=2, seeds=[11])
+    args["protocol"].update(production_ensemble="nvt", record_current=True)
+
+    def call(tool, **arguments):
+        return chem_compute_call_tool(dict(server="md-engine", tool=tool, arguments=arguments))[
+            "result"
+        ]
+
+    def check(**updates):
+        return call(
+            "md_system_preflight",
+            system_asset_ref="cell",
+            topology_ref=args["topology"],
+            coordinate_ref=args["coordinate"],
+            force_field_ref="ff",
+            backend_profile_ref="gmx",
+            box_ref="box",
+            parameters=dict(openmm_check=True, **updates),
+        )["openmm"]
+
+    legacy = check()
+    assert legacy["nonbonded_method"] == "NoCutoff"
+    assert (
+        legacy["system_sha256"]
+        == _inspect_topology(args["coordinate"], args["topology"])[0]["system_sha256"]
+    )
+    hashes = {legacy["system_sha256"]}
+    for cutoff in (0.8, 0.6):
+        args["protocol"]["cutoff_nm"] = cutoff
+        output = tmp_path / f"run-{cutoff}"
+        args["output_dir"] = str(output)
+        preview = call(ENGINE, **(args | dict(execute=False)))["topology"]
+        assert preview["nonbonded_method"] == "CutoffPeriodic"
+        digest = preview["system_sha256"]
+        assert digest == check(cutoff_nm=cutoff)["system_sha256"]
+        assert not output.exists()
+        real = call(ENGINE, **args)["replicas"][0]["input_identity"]
+        assert digest == real["base_system_sha256"]
+        reopened = call(ENGINE, **(args | dict(max_segments=0)))
+        assert not reopened["execution_performed"]
+        assert reopened["base_system_sha256"] == digest
+        assert reopened["base_system_scope"] == preview["fingerprint_scope"]
+        assert reopened["replicas"][0]["input_identity"] == real
+        hashes.add(digest)
+    assert len(hashes) == 3

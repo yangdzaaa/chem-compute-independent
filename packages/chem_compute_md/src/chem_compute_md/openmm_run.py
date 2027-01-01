@@ -914,7 +914,7 @@ def run_openmm(arguments):
         str(coordinate),
         str(topology),
         cutoff_nm=protocol.cutoff_nm,
-        prepare_run=arguments.get("execute") is True,
+        prepare_run=True,
         legacy_gro_verification=arguments.get("execute") is True and max_segments == 0,
         charge_audit=arguments.get("charge_audit"),
     )
@@ -1069,6 +1069,8 @@ def run_openmm(arguments):
         qualification_boundary="Local OpenMM trajectory and checkpoint evidence; equilibration and sampling quality unassessed",
         scientific_qualification_passed=False,
         initial_velocities=initialization,
+        base_system_sha256=topology_info["system_sha256"],
+        base_system_scope=topology_info["fingerprint_scope"],
         topology_sources=topology_info["topology_sources"],
         replicas=runs,
     )
