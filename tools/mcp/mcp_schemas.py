@@ -415,7 +415,11 @@ _DISCOVERY_HINTS = {
         "workload_review。先核对原始输出。"
     ),
     "chem_compute_project_status": (
-        "挂掉的 VASP 作业是否属于同类问题: 用 task_ids 或 status_scope=project 查看 repeated_signals。"
+        "Slurm 作业被取消: 谁取消、谁撤单看 cancellation.requester_uid, 非实名。"
+        "按 task_ids 查, node_filter 筛节点, exit_utc 为退出时间。旧观测用 page_token。"
+        "挂掉的 VASP 同类问题对照 repeated_signals。"
+        "项目任务记录用 status_scope=project。作业账号 scheduler_login 不代表请求人。"
+        "旧观测须保留原查询范围, 未记录 UID 时请求人未知。"
         "对照失败阶段、首发信号与节点。共同症状不能证明故障原因相同。"
     ),
     "chem_compute_project_tasks": (

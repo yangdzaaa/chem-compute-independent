@@ -392,8 +392,24 @@ def test_project_allocation_overview_is_bound_across_pages(local_commands, tmp_p
     args = dict(project_root=str(tmp_path), target="default", remote_root="/calc", include_progress=False,
                 limit=2, expected_jobs={str(i): f"/calc/{i}" for i in range(1, 36)})
 
+    def discover(query):
+        result = server.invoke_mcp_tool("compute", "chem_compute_list_tools", tools,
+                                        dict(query=query, detail="index"))
+        return result["payload"]["tools"]
+
+    card, = discover("有一项被取消了\uff0c能看出来谁取消的吗\uff1f")
+    assert card["name"] == "chem_compute_project_status" and card["call_with"] == "direct"
+    assert all(field in card["description"] for field in (
+        "cancellation.requester_uid", "node_filter", "exit_utc", "page_token",
+    ))
+    for question in ("谁撤销了这个任务\uff1f", "Slurm 记录里能看到谁撤单吗\uff1f", "能查出取消作业的账号吗\uff1f"):
+        assert discover(question) == [card]
+    for question in ("刚才是谁取消了会议\uff1f", "航班被取消了怎么办\uff1f", "能帮我取消订单吗\uff1f"):
+        assert not discover(question)
+    assert not transport
+
     def invoke(**extra):
-        result = server.invoke_mcp_tool("compute", "chem_compute_project_status", tools, {**args, **extra})
+        result = server.invoke_mcp_tool("compute", card["name"], tools, {**args, **extra})
         assert result["call_status"] == "ok", result.get("error")
         return result["payload"]
 
