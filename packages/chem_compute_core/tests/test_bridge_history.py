@@ -698,3 +698,65 @@ def test_final_geometry_cost():
     assert recovery["avoided_core_hours"] is None
     lineage["source_artifact"]["sha256"] = old
     assert matrix(tasks=tasks, efficiency={})["status"] == "BLOCK"
+
+
+def test_restart_finds_archive_handoff_without_known_job_ids(tmp_path, monkeypatch):
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(tmp_path))
+    monkeypatch.delenv("CHEM_COMPUTE_TASK_AUTHORITY_DSN", raising=False)
+    inputs = [dict(rel=f"Cu_FCC111/{i:05d}_NO3") for i in range(1079)]
+    receipts, allocations = [], []
+    expected = {}
+    for i, entry in enumerate(inputs):
+        rel = entry["rel"]
+        if i % 5 == 0:
+            expected[rel] = ("missing_submission_receipt", None)
+            continue
+        jid = str(5000 - i)
+        receipts.append(dict(job_id=jid, workdir=rel, target="fixture"))
+        if i % 5 == 1:
+            expected[rel] = ("missing_allocation", jid)
+            continue
+        state = {2: "PENDING", 3: "NODE_FAIL", 4: "COMPLETED"}[i % 5]
+        allocations.append(dict(JobId=jid, WorkDir="/archive/" + rel, JobState=state,
+                                ElapsedRaw=900, AllocCPUS=4))
+        if state != "COMPLETED":
+            expected[rel] = ("waiting" if state == "PENDING" else "failed", jid)
+    inputs.extend([dict(rel="Ag_FCC111/01_NO"), dict(rel="Cu_FCC111/00_clean")])
+    process = start_mcp_server("compute")
+    try:
+        _discover_history(process)
+        archive = dict(inputs=inputs, receipts=receipts + receipts[:5], allocations=allocations,
+                       remote_root="/archive", save_snapshot=True)
+        saved = call_mcp_tool(process, TOOL, dict(efficiency=dict(history=archive)), 3)["efficiency"]["history"]
+    finally:
+        process.terminate()
+        process.communicate(timeout=10)
+    process = start_mcp_server("compute")
+    try:
+        _discover_history(process)
+        query = dict(snapshot_ref=saved["snapshot_ref"], group_filter={"metal": "Cu"}, group_limit=0,
+                     handoff_limit=200)
+        seen = {}
+        for page in range(5):
+            reply = call_mcp_tool(process, TOOL, dict(efficiency=dict(history=query)), page + 3)
+            history = reply["efficiency"]["history"]
+            assert history["snapshot_io"]["written_bytes"] == 0
+            assert history["current_status"] is None and history["dft_core_hours"]["sum"] == 431
+            assert history["handoff_counts"] == dict(missing_submission_receipt=216,
+                                                     missing_allocation=216, waiting=216, failed=216)
+            for row in history["handoff"]:
+                assert row["workdir"] not in seen
+                seen[row["workdir"]] = row["reason"], row.get("job_id")
+            cursor = history["next_handoff_cursor"]
+            if not cursor:
+                break
+            query["handoff_cursor"] = cursor
+        assert cursor is None and seen == expected
+        other = dict(query, group_filter={"metal": "Ag"})
+        assert call_mcp_tool(process, TOOL, dict(efficiency=dict(history=other)), 10)["reason"] == (
+            "historical_handoff_cursor_changed"
+        )
+    finally:
+        process.terminate()
+        process.communicate(timeout=10)

@@ -18,10 +18,12 @@ from .result_cost import (
     DIMENSIONS,
     FAILED_STATES,
     _accounting_epoch,
+    _accounting_state,
     _cost_lower_bound,
     _identity_mismatch,
     _number,
     _outcomes,
+    _scheduler_observation,
     _stats,
     check_distinct_allocations,
     observed_attempt,
@@ -253,6 +255,7 @@ class HistoricalSnapshot:
             details=details,
             report_boundary=_report_boundary(ids, details),
             **changes,
+            **self.handoff_page(token, manifest, spec),
             **_observation_age(manifest["metadata"], spec),
             **(
                 {"matching_group_count": total, "matching_totals": _group_totals(matching)}
@@ -264,6 +267,71 @@ class HistoricalSnapshot:
                 read_bytes=self.store.bytes_read, written_bytes=self.store.bytes_written
             ),
         )
+
+    def handoff_page(self, token, manifest, spec):
+        """Discover exceptions from the saved archive, not from a live scheduler."""
+        if "handoff_limit" not in spec and "handoff_cursor" not in spec:
+            return {}
+        limit = spec.get("handoff_limit", 100)
+        if type(limit) is not int or not 1 <= limit <= 500:
+            raise ValueError("invalid_historical_handoff_limit")
+        filters = spec.get("group_filter") or {}
+        scope = _digest(_encode(["handoff.v1", token, filters], sort_keys=True))
+        cursor = spec.get("handoff_cursor")
+        offset = 0
+        if cursor is not None:
+            if not isinstance(cursor, str) or not re.fullmatch(r"[0-9a-f]{64}:[1-9][0-9]{0,11}", cursor):
+                raise ValueError("invalid_historical_handoff_cursor")
+            prefix, start = cursor.split(":")
+            if prefix != scope:
+                raise ValueError("historical_handoff_cursor_changed")
+            offset = int(start)
+
+        # Older snapshots also have the original records. Do not infer IDs
+        # from the order of groups, or treat a missing receipt as no execution.
+        records = self.source(manifest)
+        fields = tuple(manifest["group_by"])
+        labels, _, references = _input_manifest(records["inputs"], fields)
+        submitted = defaultdict(list)
+        for jid, receipt in records["receipts"].items():
+            submitted[receipt["workdir"]].append(jid)
+        counts = Counter()
+        rows = []
+        total = 0
+        for rel in sorted(labels.keys() - references):
+            for jid in sorted(submitted[rel]) or [None]:
+                allocation = _scheduler_observation(records["allocations"].get(jid))
+                group = dict(zip(fields, labels[rel], strict=True))
+                if allocation and allocation.get("hardware") and "hardware" in group:
+                    group["hardware"] = str(allocation["hardware"])
+                if any(group[key] != value for key, value in filters.items()):
+                    continue
+                state = _accounting_state(allocation) if allocation else None
+                if jid is None:
+                    reason = "missing_submission_receipt"
+                elif not allocation:
+                    reason = "missing_allocation"
+                elif state in {"PENDING", "QUEUED", "SUBMITTED", "REQUEUED", "REQUEUE_HOLD", "REQUEUE_FED"}:
+                    reason = "waiting"
+                elif state in FAILED_STATES:
+                    reason = "cancelled" if state in {"CANCELED", "CANCELLED"} else "failed"
+                elif state == "UNKNOWN":
+                    reason = "unknown"
+                else:
+                    continue
+                if offset <= total < offset + limit:
+                    row = dict(workdir=rel, reason=reason)
+                    if jid is not None:
+                        snapshot = records["snapshot"].get(jid) or {}
+                        row.update(job_id=jid, allocation_state=state, historical_state=snapshot.get("state"))
+                    rows.append(row)
+                counts[reason] += 1
+                total += 1
+        if offset and offset >= total:
+            raise ValueError("invalid_historical_handoff_cursor")
+        end = offset + limit
+        return dict(handoff=rows, handoff_counts=dict(counts),
+                    next_handoff_cursor=f"{scope}:{end}" if end < total else None)
 
     def change_page(self, token, current, spec):
         comparison = spec.get("compare_to_ref")
@@ -419,9 +487,10 @@ def history(spec):
         "change_limit",
         "repair_records",
         "group_filter",
+        "handoff_cursor",
     }
     if token is None and spec.get("save_snapshot") is not True:
-        if spec.keys() & ({"snapshot_ref", "changes", "snapshot_metadata"} | comparison_keys):
+        if spec.keys() & ({"snapshot_ref", "changes", "snapshot_metadata", "handoff_limit"} | comparison_keys):
             raise ValueError("historical_snapshot_ref_required")
         return _historical_report(spec)
     saved = HistoricalSnapshot()
@@ -446,7 +515,7 @@ def history(spec):
             shard = saved.repair_records(manifest, spec["repair_records"])
             return dict(saved.page(token, manifest, spec), repaired_shard=shard)
         if "changes" in spec or "snapshot_metadata" in spec:
-            if spec.get("group_cursor") is not None or spec.get("change_cursor") is not None:
+            if any(spec.get(key) is not None for key in ("group_cursor", "change_cursor", "handoff_cursor")):
                 raise ValueError("historical_snapshot_revision_cannot_page")
             changes = spec.get("changes", [])
             metadata = spec.get("snapshot_metadata", {})

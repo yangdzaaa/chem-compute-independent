@@ -1643,6 +1643,19 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
                                     },
                                     "description": "Restore the original archive rows to a damaged record shard.",
                                 },
+                                "handoff_limit": {
+                                    "type": "integer", "minimum": 1, "maximum": 500,
+                                    "description": (
+                                        "Discover waiting, failed, cancelled, unknown and missing-receipt "
+                                        "rows in a saved archive, scoped by group_filter. Historical only. "
+                                        "Missing submission evidence does not prove a job never ran. "
+                                        "Pass returned job_id values to detail_ids to inspect receipts."
+                                    ),
+                                },
+                                "handoff_cursor": {
+                                    "type": "string",
+                                    "description": "Returned next_handoff_cursor for the same snapshot and filter.",
+                                },
                                 "change_limit": {"type": "integer", "minimum": 1, "maximum": 500},
                                 "change_cursor": {"type": "string"},
                                 "snapshot_metadata": {

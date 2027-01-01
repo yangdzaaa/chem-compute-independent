@@ -2163,6 +2163,15 @@ To retract scientific acceptance on an attempt, set `acceptance_withdrawn=true` 
 }
 ```
 
+When reopening an archive without job numbers, use `efficiency.history` with
+`snapshot_ref`, `group_limit: 0`, and `handoff_limit: 100`. Keep the same
+`group_filter` and pass `next_handoff_cursor` as `handoff_cursor` until null.
+The `handoff` rows identify relative input directories and available job IDs;
+pass those IDs to `detail_ids` for original receipts. The counts cover the
+selection, not each page. These are historical attempts, not live job states.
+A failed attempt may have been retried. No submission receipt means the
+submission is unverified, not that the input was never run.
+
 ```json mcp=chem_compute_campaign_evidence_matrix case=historical-snapshot-read
 {
   "efficiency": {
