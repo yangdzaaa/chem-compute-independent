@@ -553,10 +553,13 @@ def compare_frame(row):
     raw_available = ml["force_basis"] == "raw"
     result["raw_forces_available"] = raw_available
     if partial and row["mask_basis"] == "direct":
-        active_ml, active_dft = _project_direct(mask, cell, mapped, b)
+        # Project the residual itself so exact zero virtual work is preserved
+        # even when both input forces have a shared nonzero free component.
+        active_ml, active_dft, active_error = _project_direct(mask, cell, mapped, b, mapped - b)
         result["active_projection"] = "orthogonal_cartesian_displacement_subspace"
     else:
         active_ml, active_dft = mapped * mask, b * mask
+        active_error = active_ml - active_dft
         result["active_projection"] = "cartesian_mask"
     _check_active_vectors("ml", ml, mapped, active_ml, order)
     _check_active_vectors("dft", dft, b, active_dft, None)
@@ -567,15 +570,28 @@ def compare_frame(row):
         result["groups"][key]["active"] = _group_metrics(
             active_ml[indices], active_dft[indices], normal, threshold
         )
+        # Legacy component_rmse averages the projected Cartesian vectors over
+        # 3N. For constrained groups normalize by the allowed subspace rank.
+        # _project_direct already checked independence of each selected basis.
+        dof = int(mask[indices].sum())
+        result["groups"][key]["active"].update(
+            dof=dof,
+            dof_rmse=float(np.linalg.norm(active_error[indices]) / sqrt(dof)) if dof else None,
+        )
     error_limit = row.get("force_error_limit_ev_per_angstrom")
     if error_limit is not None:
         if type(error_limit) not in (float, int) or not isfinite(error_limit) or error_limit < 0:
             raise ValueError("invalid_force_error_limit")
-        residual = mapped - b if raw_available else active_ml - active_dft
+        active_hits = np.linalg.norm(active_error, axis=1) > error_limit
+        hits = np.linalg.norm(mapped - b, axis=1) > error_limit if raw_available else active_hits
         result["force_outliers"] = dict(
             basis=ml["force_basis"],
             limit_ev_per_angstrom=error_limit,
-            dft_indices=np.flatnonzero(np.linalg.norm(residual, axis=1) > error_limit).tolist(),
+            dft_indices=np.flatnonzero(hits).tolist(),
+            active_dft_indices=np.flatnonzero(active_hits).tolist(),
+            raw_only_dft_indices=np.flatnonzero(hits & ~active_hits).tolist() if raw_available else None,
+            active_dof=result["groups"]["all"]["active"]["dof"],
+            active_dof_rmse=result["groups"]["all"]["active"]["dof_rmse"],
         )
     rigid_groups = row.get("rigid_groups", {})
     if not isinstance(rigid_groups, dict):

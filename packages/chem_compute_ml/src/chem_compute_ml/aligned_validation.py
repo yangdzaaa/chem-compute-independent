@@ -1070,6 +1070,13 @@ def summarize(aligned, rows, compact):
             and all(report["status"] == "aligned" for _, report in items),
         ))
     aligned["summary"] = dict(
+        active_force_outlier_candidates=[
+            dict(comparison_group=g, candidate_id=k)
+            for g, k in sorted({
+                (r["comparison_group"], r["candidate_id"]) for r in reports
+                if r.get("force_outliers", {}).get("active_dft_indices")
+            })
+        ],
         retain_candidates=[
             dict(comparison_group=g, candidate_id=k)
             for g, k in sorted(
@@ -1085,6 +1092,7 @@ def summarize(aligned, rows, compact):
                     # Opposing residuals can cancel in the net normal force.
                     # This is a post-reference review, never a pre-DFT selection rule.
                     if r.get("force_outliers", {}).get("dft_indices")
+                    or r.get("force_outliers", {}).get("active_dft_indices")
                     or r.get("endpoint_review_reasons") or r.get("height_review")
                     in ("state_unverified", "retain_alternatives", "near_zero_or_constrained",
                         "raw_forces_unavailable")

@@ -34,7 +34,11 @@ def test_forbidden_active_components_are_local_to_the_frame(side, flags):
     good = deepcopy(bad)
     for s in ("ml", "dft"):
         good[s]["force_basis"] = "raw"
-    rejected, raw, active = validate_predictions(dict(frames=[bad, good, sample()]))["frames"]
+    # Keep the allowed subspace identical, not just the projected zeros.
+    projected = sample()
+    projected["mask_basis"] = "cartesian"
+    projected["ml"]["active_mask"][1] = projected["dft"]["active_mask"][0] = flags
+    rejected, raw, active = validate_predictions(dict(frames=[bad, good, projected]))["frames"]
     assert rejected["status"] == "not_evaluated"
     assert rejected["reason"] == f"{side}_active_force_outside_allowed_subspace"
     assert "groups" not in rejected
@@ -43,8 +47,37 @@ def test_forbidden_active_components_are_local_to_the_frame(side, flags):
     assert active["groups"]["all"]["active"] == raw["groups"]["all"]["active"]
     assert set(active["rigid"]) == set(active["rigid_groups"]["n"]) == {"active"}
     assert "component_rmse" not in active["groups"]["all"]
+    assert active["groups"]["all"]["active"]["dof"] == 6 + sum(flags)
     assert active["force_outliers"]["basis"] == "active"
+    assert active["force_outliers"]["raw_only_dft_indices"] is None
     assert active["height_review"] == "retain_alternatives"
+
+
+def test_projected_outliers_use_free_dof_and_do_not_erase_raw_errors():
+    args = batch()
+    for row in args["aligned_frames"]:
+        # N moves only along the skew b vector (1,3,0); Cu and O are fixed.
+        row.update(mask_basis="direct", force_error_limit_ev_per_angstrom=.2)
+        row["dft"].update(active_mask=[[0]*3, [0, 1, 0], [0]*3],
+                          forces_ev_per_angstrom=[[0]*3, [1, 0, 1], [0]*3])
+        n = [4.1, -.7, 1] if row["candidate_id"] == "1" else [4, -1, 1]
+        row["ml"].update(active_mask=[[0]*3, [0]*3, [0, 1, 0]],
+                         forces_ev_per_angstrom=[[0]*3, [5, 0, 0], n])
+    result = mlip_compare_model_agreement(dict(args, compact=True))["aligned"]
+    assert len(result["summary"]["retain_candidates"]) == 3
+    assert result["summary"]["active_force_outlier_candidates"] == [
+        dict(comparison_group="CuNO", candidate_id="1")
+    ]
+    for record in result["frames"]:
+        out = record["force_outliers"]
+        assert out["dft_indices"] == [0, 1] and out["active_dof"] == 1
+        if record["candidate_id"] == "1":
+            assert out["active_dft_indices"] == [1] and out["raw_only_dft_indices"] == [0]
+            assert out["active_dof_rmse"] == pytest.approx(np.sqrt(.1))
+        else:
+            assert not out["active_dft_indices"] and out["active_dof_rmse"] == 0
+    fixed = compare_frame(args["aligned_frames"][0])["groups"]["second"]["active"]
+    assert fixed["dof"] == 0 and fixed["dof_rmse"] is None
 
 
 def test_active_validation_cannot_dilute_or_trigger_raw_calibration():
