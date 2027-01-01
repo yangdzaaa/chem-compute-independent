@@ -389,7 +389,9 @@ OpenMM 8.6 的 [DCDReporter](https://github.com/openmm/openmm/blob/master/wrappe
 
 **跨引擎比较同一体系的位移。** 对 OpenMM TRR 和 GROMACS XTC 各自沿用原 `interface_inputs` 的拓扑、步时钟、存帧间隔和绑定，分别用同一分子图、质量及漂移约定做 `detail="msd"`。各条件独立保存；不要把续算或不同系综当独立副本。用带标签及摘要的 `saved_profiles` 和 `"msd_comparison":{"basis":"lab","component":"total","shared_lags_only":true}` 读回。先核对 `conditions[].runs[]` 的 `trajectory_source`、`validated_step_clock` 和 `msd_sampling`；检查弃帧、抽稀后的时间/步数及实际入块范围，旧档缺字段时回看原轨迹。再看 `profile_report.msd_common_lags` 的精确滞后交集与各条件 nm² 值。例如每 2 步 × 1 fs 和每 10 步 × 2 fs 存帧时，0.02 ps 滞后分别跨 10 帧和 1 帧，不能按行号对齐。这里不是比较绝对时间；不跨条件平均或插值，`fit_ps` 仍在各条件内部拟合。`matches_reference_selection` 只核对选区描述，不证明力场、温压控制或采样等价。
 
-**能否把两组扩散结果当作独立对照？** 先看各条件 `shared_geometry`（相同采样几何摘要）和 `shared_source_with`（MSD 回执中有共同的已核对轨迹段）。例如同一种子的 10 ps 进度和续算后的 20 ps 全程，整体摘要会改变，但共用前一段，不能作两次重复。共用文件未必选中相同帧；两列都空也不能证明独立，尤其是旧简档没有分段摘要、重分段或共用初始构型时。逐个核对种子、初始化、平衡和时窗。用同一物理滞后窗比较各副本斜率，再移动窗口复查斜率及双对数指数。三维总 MSD 的斜率（nm²/ps）乘 0.01 再除以 6 是 cm²/s 候选值；重叠时间原点不是独立重复。
+**能否把两组扩散结果当作独立对照？** 先看各条件 `shared_geometry`（相同采样几何摘要）和 `shared_source_with`（MSD 回执中有共同的已核对轨迹段或相同的首个完整采样块）。例如同一种子的 10 ps 进度和续算后的 20 ps 全程，整体摘要会改变，但共用前一段，不能作两次重复。共用文件未必选中相同帧；两列都空也不能证明独立，尤其是旧简档没有分段摘要、重分段或共用初始构型时。逐个核对种子、初始化、平衡和时窗。用同一物理滞后窗比较各副本斜率，再移动窗口复查斜率及双对数指数。三维总 MSD 的斜率（nm²/ps）乘 0.01 再除以 6 是 cm²/s 候选值；重叠时间原点不是独立重复。
+
+**同源截短副本。** XTC/TRR 的有方向分块 MSD 会记录首个完整块全部采样坐标与晶胞的链式摘要。即使文件重分段、截短后换了名字和种子，也可识别相同前缀。副本间发现首块相同或已核对轨迹段复用时，`msd_comparison.status="shared_replica_samples"`，用 `shared_seed_pairs` 定位；保留各自曲线和诊断，不给副本均值、独立 SEM 或合并拟合交接。导出 CSV 看 `comparison_status`。未记录该摘要的旧简档、起始位置或抽稀不同的截取、任意中间重叠不一定能检出；须回看原始文件与续算记录。
 
 等间隔密度轨迹可用 `msd_block_max_lag_frames=1` 生成 `block_msd`。省略不均匀时间网格参数，声明 `block_frames` 大于所需滞后。每块内的时间原点单独统计，跨段保留尚未凑满的块。实验室 MSD 含变盒仿射运动，去仿射 MSD 累积到达晶胞中的最短镜像位移。查看 `image_sampling` 的近半盒跳跃和 `adjacent_block_dependence` 的相邻块相关。后者少于八对或序列恒定时留空，误差仍依赖块独立假设。扩散状态为未评估。启用 `rdf_edges_nm` 或 `orientation` 后，用 `observable_segment_page={"offset":0,"limit":1}` 从相邻检查点回查该段 RDF、累计配位或取向均值。RDF 使用逐帧逆体积，取向以该层命中次数归一。
 

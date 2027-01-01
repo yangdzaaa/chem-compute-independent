@@ -60,6 +60,7 @@ def msd_files(conditions: list[Record]) -> list[tuple[str, bytes]]:
             "log_log_unavailable",
             "log_log_point",
             "shared_lag",
+            "comparison_status",
             *counts,
         ]
     )
@@ -123,6 +124,7 @@ def msd_files(conditions: list[Record]) -> list[tuple[str, bytes]]:
                         if review.get("log_log_exponent") is not None
                         else None,
                         t in motion["shared_lag_ps"] if motion.get("shared_lags_only") else None,
+                        motion["status"],
                         *(curve[key][k] if key in curve else None for key in counts),
                     ]
                 )
@@ -186,7 +188,9 @@ def msd_files(conditions: list[Record]) -> list[tuple[str, bytes]]:
                 )
         support = motion.get("fit_lag_ps")
         title = f"{motion['basis']} {motion['component']} MSD"
-        if motion.get("shared_lags_only"):
+        if motion["status"] == "shared_replica_samples":
+            title += " (shared samples; runs only)"
+        elif motion.get("shared_lags_only"):
             title += " (shared lags only for mean)"
         if motion.get("mobile_selection") == "explicit":
             title += f" ({len(motion['mobile_atom_indices'])} tracer atoms)"

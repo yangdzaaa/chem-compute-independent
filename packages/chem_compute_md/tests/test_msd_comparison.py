@@ -410,3 +410,53 @@ def test_saved_conditions_keep_distinct_clocks_and_compare_only_physical_lags(tm
     assert not condition_lags([a, b])["conditions"][1]["matches_reference_selection"]
     motion["lag_ps"] = [t + 1e-10 for t in motion["lag_ps"]]
     assert condition_lags([a, b]) == dict(status="no_shared_lags", lag_ps=[])
+
+
+def test_truncated_copy_is_not_a_second_msd_replicate(tmp_path):
+    from chem_compute_md.interface import analyze_segments
+    from chem_compute_md.interface_report import compare_profiles
+    from chem_compute_md.msd_comparison import compare_msd
+
+    _inputs(tmp_path)
+    source = tmp_path / "walk-a.trr"
+    truncated = tmp_path / "prefix.trr"
+    md = pytest.importorskip("mdtraj")
+    with md.open(str(source)) as reader:
+        truncated.write_bytes(source.read_bytes()[: reader.offsets[60]])
+    options = dict(
+        detail="msd",
+        topology=str(tmp_path / "top.gro"),
+        discard_ps=0,
+        stride=1,
+        block_frames=5,
+        msd_block_max_lag_frames=4,
+        msd_directional=dict(mobile_atoms=[1, 2], fit_ps=[0.25, 1]),
+    )
+    first = analyze_segments([str(source)], seed=11, chunk_frames=2, **options)
+    second = analyze_segments([str(truncated)], seed=19, chunk_frames=20, **options)
+    assert first["sampled_geometry_sha256"] != second["sampled_geometry_sha256"]
+    settings = dict(basis="lab", component="total")
+    report = compare_profiles(
+        [dict(detail="msd", replicas=[first, second])],
+        [dict(label="Copied")],
+        tmp_path / "report",
+        msd_comparison=settings,
+    )
+    result = report["conditions"][0]["msd_comparison"]
+    assert result["status"] == "shared_replica_samples"
+    assert len(result["replicas"]) == 2 and len(result["shared_seed_pairs"]) == 1
+    assert all("fit" in row for row in result["replicas"])
+    assert not {"slope_replica_sem_nm2_ps", "sem_nm2", "fit_handoff", "msd_nm2"} & result.keys()
+    plot = json.loads((tmp_path / "report/msd-0.plot.json").read_text())
+    assert [row["label"] for row in plot["datasets"]] == ["Seed 11", "Seed 19"]
+    with (tmp_path / "report/msd.csv").open() as stream:
+        table = list(csv.DictReader(stream))
+    assert {r["comparison_status"] for r in table} == {"shared_replica_samples"}
+    assert {r["series"] for r in table} == {"run"}
+
+    control = analyze_segments([str(tmp_path / "walk-b.trr")], seed=20, **options)
+    assert compare_msd([first, control], **settings)["sem_kind"] == "replica"
+    # Archived runs can share a verified file even with different retained geometry.
+    for run in (first, control):
+        run["verified_segments_sha256"] = ["f" * 64]
+    assert compare_msd([first, control], **settings)["status"] == "shared_replica_samples"

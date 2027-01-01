@@ -1557,7 +1557,15 @@ def density(
             continue
         cell = box[take].astype(float)
         coords = xyz[take]
-        fingerprint = sampled_geometry_digest(fingerprint, coords, cell)
+        # Save one exact prefix of the existing geometry chain, independent
+        # of chunking, filenames and restart boundaries. No extra frame reads.
+        if lag is not None and selected < width <= selected + len(coords):
+            cut = width - selected
+            fingerprint = sampled_geometry_digest(fingerprint, coords[:cut], cell[:cut])
+            msd_state["first_block_geometry_sha256"] = fingerprint
+            fingerprint = sampled_geometry_digest(fingerprint, coords[cut:], cell[cut:])
+        else:
+            fingerprint = sampled_geometry_digest(fingerprint, coords, cell)
         if not np.isfinite(cell).all() or np.any(np.linalg.det(cell) <= 0):
             raise ValueError("invalid trajectory or cell")
         if lag is not None:
@@ -1974,6 +1982,8 @@ def density(
         from chem_compute_md.msd_sites import record_sites
 
         record_sites(result["block_msd"], options, stride, direction, tracers, centers)
+        if prefix := msd_state.get("first_block_geometry_sha256"):
+            result["block_msd"]["first_block_geometry_sha256"] = prefix
         if step_clock and "step_interval" in cadence:
             from chem_compute_md.online import step_time
 

@@ -606,7 +606,7 @@ def compare_profiles(
     if motion_only and not msd_comparison:
         msd_comparison = dict(basis="nonaffine", component="total")
     rows: list[Record] = []
-    segment_sets: dict[str, set[str]] = {}
+    sample_sets: dict[str, set[str]] = {}
     files: list[tuple[str, Any]] = []
     traces: list[tuple[str, Record]] = []
     for i, label in enumerate(labels):
@@ -681,13 +681,13 @@ def compare_profiles(
                     meta["alignment"] = describe(run)
                     traces.append((label, run))
             if msd_comparison:
-                from .msd_comparison import compare_msd
+                from .msd_comparison import compare_msd, observation_keys
 
                 row["msd_comparison"] = compare_msd(profile["replicas"], **msd_comparison)
-                segment_sets[label] = {
+                sample_sets[label] = {
                     digest
                     for run in profile["replicas"]
-                    for digest in run.get("verified_segments_sha256", [])
+                    for digest in observation_keys(run)
                 }
                 row["shared_source_with"] = []
             if export_snapshots:
@@ -702,7 +702,7 @@ def compare_profiles(
         row["source"] = sources[i]
         row["shared_geometry"] = []
         for prior in rows:
-            if msd_comparison and segment_sets[label] & segment_sets[prior["label"]]:
+            if msd_comparison and sample_sets[label] & sample_sets[prior["label"]]:
                 row["shared_source_with"].append(prior["label"])
                 prior["shared_source_with"].append(label)
             fingerprints = {r.get("sampled_geometry_sha256") for r in prior["runs"]} - {None}
@@ -787,8 +787,9 @@ def compare_profiles(
         )
     if msd_comparison:
         summary["interpretation"] += (
-            " shared_source_with flags common verified trajectory segments, not necessarily "
-            "identical selected frames. Missing or distinct segment hashes do not prove independence."
+            " shared_source_with flags common verified trajectory segments or identical first "
+            "MSD blocks, not necessarily identical overall windows. Missing or distinct hashes "
+            "do not prove independence."
         )
     if destination is not None:
         if save_resume_state:

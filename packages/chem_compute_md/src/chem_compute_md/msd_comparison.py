@@ -122,6 +122,18 @@ def _mean_fit(curve: Record, dimensions: int, fit_ps: list[float]) -> Record:
     return info
 
 
+def observation_keys(run: Record) -> set[str]:
+    """Positive evidence of reuse only. A different digest cannot prove independence."""
+    segments = run.get("verified_segments_sha256", [])
+    binding = run.get("openmm_binding") or run.get("gromacs_binding")
+    if binding and binding.get("status") in ("verified", "verified_prefix"):
+        segments = binding["segments_sha256"][: binding["verified_segments"]]
+    keys = set(segments)
+    if prefix := run.get("block_msd", {}).get("first_block_geometry_sha256"):
+        keys.add("first_block:" + prefix)
+    return keys
+
+
 def condition_lags(rows: list[Record]) -> Record:
     """Align already computed condition curves without pooling seeds across conditions."""
     motions = [row["msd_comparison"] for row in rows]
@@ -271,6 +283,25 @@ def compare_msd(
         for m in members
     ):
         return dict(result, status="different_drift_reference")
+    if not region and len(runs) > 1:
+        evidence = [observation_keys(run) for run in runs]
+        overlaps = [
+            [members[j]["seed"], members[i]["seed"]]
+            for i, keys in enumerate(evidence)
+            for j in range(i)
+            if keys & evidence[j]
+        ]
+        if overlaps:
+            result["scope"] += (
+                " Shared verified trajectory segment or identical first sampled MSD block. "
+                "Individual curves only; do not treat these seeds as independent."
+            )
+            return dict(
+                result,
+                status="shared_replica_samples",
+                shared_seed_pairs=overlaps,
+                weighting="individual curves only; no replica aggregate",
+            )
     if not lags:
         return dict(result, status="no_shared_lags")
     if not same_grid and not shared_lags_only:
