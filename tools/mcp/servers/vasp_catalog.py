@@ -1811,7 +1811,7 @@ def output_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="vasp_parse_dos",
-            description="按吸附物与原始表面位点查看投影态密度、可编辑图和 CSV。Read hash-bound vasprun.xml DOS/PDOS curves with explicit E-E_F, raw spin channels and states/eV/cell units; no scientific qualification.",
+            description="按吸附物与原始位点查看投影态密度、可编辑图和 CSV。Read hash-bound vasprun.xml DOS/PDOS curves with explicit E-E_F, raw spin channels and states/eV/cell units; no scientific qualification.",
             input_schema=object_schema(
                 {
                     "path": {"type": "string"},

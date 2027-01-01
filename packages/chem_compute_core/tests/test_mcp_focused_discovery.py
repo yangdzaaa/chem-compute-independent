@@ -1157,11 +1157,24 @@ def test_chinese_question_discovery_stdio(tmp_path):
         assert names(water, server="md-analysis", detail="input") == interface
         args = dict(query=energy, search_servers=["vasp", "ml-train"], detail="index")
         first = search(**args, limit=1)
-        second = search(**first["next_call"]["arguments"])
-        assert first["tools"] + second["tools"] == search(**args)["tools"]
-        assert [first["tools"][0]["name"], second["tools"][0]["name"]] == [
-            "ml_train_evaluate_predictions", "vasp_parse_dos",
-        ]
+        ordered = first["tools"][:]
+        page = first
+        while page.get("next_call"):
+            page = search(**page["next_call"]["arguments"])
+            assert page["catalog_version"] == first["catalog_version"] and len(page["tools"]) == 1
+            ordered += page["tools"]
+            assert len(ordered) <= first["match_count"]
+        assert ordered == search(**args)["tools"]
+        ranked = [t["name"] for t in ordered]
+        assert ranked[:2] == ["ml_train_evaluate_predictions", "vasp_real_adsorption_qualify"]
+        assert "vasp_parse_dos" not in ranked
+        assert len(ranked) == len(set(ranked)) == first["match_count"]
+
+        imports = "昨天导进来的那几个 VASP 任务,有哪些能拿来比吸附能,哪些要补文件"
+        assert names(imports)[0] == "chem_compute_project_tasks"
+        ask_minimum = "只给一个甲醇的结构 SMILES: CO,能不能验证优化后是不是极小值,再看到振动峰?"
+        assert names(ask_minimum)[0] == "chem_compute_research_orchestrate"
+        assert names(ask_minimum + "unknown_parameter") == []
 
         # Search compact cards, then reopen only the selected public schemas.
         # A related parser is not the tool for building a new surface.
@@ -1185,6 +1198,8 @@ def test_chinese_question_discovery_stdio(tmp_path):
         ]:
             page = search(query=question_text, detail="index")
             assert page["match_count"] <= 3
+            if routes is surface:
+                assert page["tools"][0]["name"] in surface
             cards = {row["name"]: row for row in page["tools"]}
             for tool, (hint, fields) in routes.items():
                 card = cards[tool]

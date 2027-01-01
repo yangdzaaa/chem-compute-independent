@@ -410,6 +410,9 @@ def mcp_sdk_tool(server: str, tool: ToolSpec) -> mcp_types.Tool:
 # Catalog copy, not tool aliases or execution routes. Keep the first step visible
 # in the compact 160-character index as well as the detailed discovery view.
 _DISCOVERY_HINTS = {
+    "chem_compute_research_orchestrate": (
+        "SMILES 初始构象与低能构象筛选、优化后极小值复核和振动峰: 先核实分子身份及计算条件。"
+    ),
     "visualization_molecular_analysis": (
         "构象复用与溶剂变化重算核对: conformer_inputs, parameters.review_only=true, "
         "workload_review。先核对原始输出。"
@@ -429,7 +432,7 @@ _DISCOVERY_HINTS = {
         "结果没收齐时接着收取或断点补收: 先查任务卡, 按 next_call 原范围继续。"
     ),
     "structure_build_defect": (
-        "表面空位: 按 site_index 去掉指定原子, 保留挖掉原子前的 POSCAR 和 builder_receipt。"
+        "构建表面空位: 按 site_index 去掉表面的指定原子, 保留挖掉原子前的 POSCAR 和 builder_receipt。"
     ),
     "structure_build_adsorption_sites": (
         "表面放置吸附物分子。放在空位上时用原始结构和回执填 placement.vacancy_source, "
