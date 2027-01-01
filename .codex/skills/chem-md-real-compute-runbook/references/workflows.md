@@ -1414,6 +1414,8 @@ GROMACS 恢复时按当前种子和阶段核对输入与检查点清单。遇到
 
 平衡复核在 Bash 中直接向 `gmx energy` 输入物理量和结束标记。若返回 `*_UNSTABLE`，先检查 XVG 时间是否有限且严格递增，再复核尾段样本数、均值和漂移。若提取命令失败，先查 EDR 和所选物理量，再用原种子的 `resume` 复核，不重跑已完成的生产段。
 
+以下只演示含水周期盒的连续步号、全体系 TRR 和单个 λ 窗输出；要求 GROMACS 可识别 `Water` 组。示例温压耦合、截断和极短步数不构成生产协议。按力场、盒尺寸和系综重审参数；未定义 A/B 态差异或未采齐窗口时，不能据此报告自由能变化。预检不会执行 grompp 或验证检查点接续。
+
 ```json mcp=md_system_preflight case=gromacs_contiguous_trr
 {
   "system_asset_ref": "periodic fixture",
@@ -1428,10 +1430,10 @@ GROMACS 恢复时按当前种子和阶段核对输入与检查点清单。遇到
       "require_contiguous_time": true,
       "production_max_hours": 0.5,
       "mdp": {
-        "em": "integrator=steep\nnsteps=30\nemtol=100",
-        "nvt": "integrator=md\nnsteps=100\ndt=0.002\ntcoupl=v-rescale\ngen-vel=yes",
-        "npt": "integrator=md\nnsteps=100\ndt=0.002\ninit-step=100\ntcoupl=v-rescale\npcoupl=C-rescale\ncontinuation=yes",
-        "production": "integrator=md\nnsteps=103\ndt=0.002\ninit-step=200\ntcoupl=v-rescale\npcoupl=C-rescale\ncontinuation=yes\nnstxout-compressed=10\ncompressed-x-grps=Solvent\nnstxout=10\nfree-energy=yes\nfep-lambdas=0 0.5 1\ninit-lambda-state=1\ncalc-lambda-neighbors=-1\nnstdhdl=10"
+        "em": "integrator=steep\nnsteps=30\nemtol=100\nrcoulomb=0.8\nrvdw=0.8\nrlist=0.8\ncoulombtype=PME",
+        "nvt": "integrator=md\nnsteps=100\ndt=0.002\ntcoupl=v-rescale\ngen-vel=yes\nrcoulomb=0.8\nrvdw=0.8\nrlist=0.8\ncoulombtype=PME\ntc-grps=System\ntau-t=1\nref-t=300",
+        "npt": "integrator=md\nnsteps=100\ndt=0.002\ninit-step=100\ntcoupl=v-rescale\npcoupl=C-rescale\ncontinuation=yes\nrcoulomb=0.8\nrvdw=0.8\nrlist=0.8\ncoulombtype=PME\ntc-grps=System\ntau-t=1\nref-t=300\ntau-p=5\nref-p=1\ncompressibility=4.5e-5",
+        "production": "integrator=md\nnsteps=103\ndt=0.002\ninit-step=200\ntcoupl=v-rescale\npcoupl=C-rescale\ncontinuation=yes\nnstxout-compressed=10\ncompressed-x-grps=Water\nnstxout=10\nfree-energy=yes\nfep-lambdas=0 0.5 1\ninit-lambda-state=1\ncalc-lambda-neighbors=-1\nnstdhdl=10\nrcoulomb=0.8\nrvdw=0.8\nrlist=0.8\ncoulombtype=PME\ntc-grps=System\ntau-t=1\nref-t=300\ntau-p=5\nref-p=1\ncompressibility=4.5e-5"
       }
     }
   }

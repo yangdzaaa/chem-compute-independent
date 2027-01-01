@@ -561,7 +561,6 @@ def test_openmm_aliases_to_grompp(tmp_path, monkeypatch):
     pytest.importorskip("openmm")
     pytest.importorskip("mdtraj")
     from openmm import app, unit
-    from packages.chem_compute_md.tests.test_gromacs_pipeline_submit import request
 
     monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(tmp_path))
     monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
@@ -584,8 +583,9 @@ def test_openmm_aliases_to_grompp(tmp_path, monkeypatch):
         + "[ settles ]\n1 1 0.1 0.1633\n[ exclusions ]\n1 2 3\n2 1 3\n3 1 2\n[ system ]"
         + text.split("[ system ]")[1]
     )
-    plan = request(tmp_path, tmp_path / "run")["pipeline"]
-    plan["mdp"]["em"] += "\nrcoulomb=.8\nrvdw=.8\nrlist=.8\ncoulombtype=PME\n"
+    plan = skill_example(
+        "chem-md-real-compute-runbook", "md_system_preflight", case="gromacs_contiguous_trr"
+    )["parameters"]["gromacs_pipeline"]
 
     def preflight(path):
         return call(
@@ -597,9 +597,7 @@ def test_openmm_aliases_to_grompp(tmp_path, monkeypatch):
                 backend_profile_ref="gmx",
                 box_ref="water-box",
                 force_field_ref="water-top",
-                parameters=dict(
-                    openmm_check=True, gromacs_pipeline=dict(mdp=plan["mdp"], seeds=[7])
-                ),
+                parameters=dict(openmm_check=True, gromacs_pipeline=plan),
             ),
         )
 
@@ -627,10 +625,10 @@ def test_openmm_aliases_to_grompp(tmp_path, monkeypatch):
     assert "-maxwarn" not in first
     if shutil.which("gmx"):
         shutil.copyfile(final, tmp_path / final.name)
-        (tmp_path / "r7_em.mdp").write_text(plan["mdp"]["em"])
+        (tmp_path / "r17_em.mdp").write_text(plan["mdp"]["em"])
         subprocess.run(shlex.split(first), cwd=tmp_path, check=True, timeout=30)
         subprocess.run(
-            ["gmx", "editconf", "-f", "r7_em.tpr", "-o", "from_tpr.gro"],
+            ["gmx", "editconf", "-f", "r17_em.tpr", "-o", "from_tpr.gro"],
             cwd=tmp_path,
             check=True,
             timeout=30,
@@ -647,3 +645,29 @@ def test_openmm_aliases_to_grompp(tmp_path, monkeypatch):
             parsed.getPeriodicBoxVectors().value_in_unit(unit.nanometer),
             atol=0.000006,
         )
+        # Parse the three dynamics decks independently against this same geometry,
+        # without simulating any prior stage or claiming checkpoint continuity.
+        for stage in ("nvt", "npt", "production"):
+            mdp = plan["mdp"][stage]
+            if stage == "nvt":
+                mdp += "\ngen-seed = 17"
+            (tmp_path / f"{stage}.mdp").write_text(mdp + "\n")
+            subprocess.run(
+                [
+                    "gmx",
+                    "grompp",
+                    "-f",
+                    f"{stage}.mdp",
+                    "-c",
+                    final.name,
+                    "-p",
+                    top.name,
+                    "-o",
+                    f"{stage}.tpr",
+                    "-po",
+                    f"{stage}.processed.mdp",
+                ],
+                cwd=tmp_path,
+                check=True,
+                timeout=30,
+            )
