@@ -532,7 +532,14 @@ def _analysis_values(record: Any, previous: Any, result: dict[str, Any], *, acti
     # Keep this with the output identity even if a blocked retry replaces
     # the last operation receipt, and clear it on a new allocation.
     pending = incomplete_collection_names(previous) if same_calculation else set()
-    collecting = action == "collect" or (action == "analyze" and result.get("collect_executed") is True)
+    # A combined VASP transfer + parse records output_collected and a nested
+    # receipt instead of collect_executed. A local reparse is not a transfer.
+    vasp = result.get("vasp_collection")
+    combined = (result.get("output_collected") is True and record.get("output_origin") == "collected"
+                and isinstance(vasp, dict) and vasp.get("collection_status") == "completed"
+                and isinstance(vasp.get("transfer_summary"), dict)
+                and vasp["transfer_summary"].get("scope") == "received_payload_this_call")
+    collecting = action == "collect" or (action == "analyze" and (result.get("collect_executed") is True or combined))
     # The latest operation may be a blocked retry, not the receipt for the
     # visible files. Keep the user's scope with those files, never merge bytes
     # from another attempt or treat absent optional outputs as verified.

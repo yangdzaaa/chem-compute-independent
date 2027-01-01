@@ -964,6 +964,40 @@ def _vasp_iteration_observed(row, record, scheduler):
     return any(type(progress.get(key)) is int and progress[key] > 0 for key in ("ionic_steps", "electronic_steps"))
 
 
+def _project_dispatch(row, record, identity, context, scheduler, bind):
+    """Reuse a single current project's dispatch, not a task status or an adopted job."""
+    operations = record.get("operation_results")
+    submit = operations.get("submit") if isinstance(operations, dict) else None
+    if (not isinstance(submit, dict) or submit.get("status") != "submitted"
+            or record.get("submission_uncertain") is not False or context.get("backend") != "remote"
+            or not all(_text(context.get(k)) for k in ("target", "remote_workdir"))
+            or not _text(record.get("calculation_id")) or not _text(submit.get("job_id"))
+            or record.get("job_ids") != [submit["job_id"]]):
+        return
+    original = submit.get("scheduler_identity") or {}
+    if (not isinstance(original, dict) or _identity_mismatch(row, context, submit, original, identity, scheduler)
+            or _different_attempt(original, identity) or _different_attempt(original, scheduler)):
+        return
+    if not row.get("job_id"):
+        bind("job_id", submit["job_id"])
+    for key in ("target", "remote_workdir", "engine"):
+        bind(key, context.get(key))
+    bind("submitted", True)
+    bind("scheduler_accepted", True)
+
+    # Only the retained manifest covers a verified complete scope. It says
+    # nothing about how many bytes crossed the wire or scientific acceptance.
+    retained = record.get("retained_vasp_collection")
+    if (context.get("engine") == "vasp" and isinstance(retained, dict)
+            and retained.get("version") == "chem.compute.retained-vasp-collection.v1"
+            and retained.get("artifacts") and not record.get("incomplete_collection")
+            and not _identity_mismatch(row, retained)
+            and all(record.get(k) and retained.get(k) == record[k]
+                    for k in ("task_id", "calculation_id", "project_root_sha256"))
+            and all(retained.get(k) == context[k] for k in ("target", "remote_workdir"))):
+        row["_collection_status"] = "collected"
+
+
 def observed_attempt(task):
     """Join explicit project and allocation receipts, never scheduler steps or inferred labels."""
     row = dict(task)
@@ -1015,6 +1049,7 @@ def observed_attempt(task):
         context = record.get("context") or {}
         if not isinstance(identity, dict) or not isinstance(context, dict):
             raise ValueError("invalid_task_record")
+        _project_dispatch(row, record, identity, context, scheduler or {}, bind)
         if scheduler:
             jobs = record.get("job_ids")
             if jobs and (not isinstance(jobs, list) or str(scheduler.get("JobId")) not in map(str, jobs)):

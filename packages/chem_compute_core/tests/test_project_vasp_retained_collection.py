@@ -987,6 +987,14 @@ def test_collect_resumes_xml_with_actual_transfer_receipts(
         "fields": ["operation_results.analyze.vasp_collection.transfers"],
     })
     assert replay["payload"]["task"]["operation_results"]["analyze"]["vasp_collection"]["transfers"] == interrupted["transfers"]
+    current, = case.server.invoke_mcp_tool("compute", "chem_compute_project_tasks", tools, {
+        "project_root": str(case.project), "job_ids": ["431"], "view": "full",
+    })["payload"]["tasks"]
+    assert not current.get("incomplete_collection")
+    matrix = case.server.invoke_mcp_tool("compute", "chem_compute_campaign_evidence_matrix", tools, {
+        "tasks": [dict(task_record=current, system_id=current["task_id"], attempt=1)], "efficiency": {"closed": True},
+    })["payload"]["efficiency"]
+    assert matrix["first_dispatch_evidence"]["collected"] == 1 and matrix["P_first"]["pending"] == 1
     assert parsed == ["vasp_diagnose_convergence", "vasp_parse_vasprun"] and len(sent) == (6 if changed else 5)
 
 
@@ -1248,3 +1256,30 @@ def test_mixed_job_collection_rechecks_restart_before_transfer(retained_case):
     assert {job: row["next_action"] for job, row in lookup().items()} == {
         "401": "analyze", "402": "monitor", "403": "reconcile", "404": "review", "405": "analyze",
     }
+
+    # Use the reopened task records directly, without constructing separate
+    # scheduler or collection receipts or interpreting lifecycle status.
+    records = invoke("chem_compute_project_tasks", dict(
+        project_root=str(case.project), target=case.arguments["target"], job_ids=list(keys), view="full",
+    ))["tasks"]
+
+    def efficiency():
+        return invoke("chem_compute_campaign_evidence_matrix", dict(
+            tasks=[dict(system_id=r["task_id"], attempt=1, task_record=r) for r in records],
+            efficiency={"closed": True},
+        ))["efficiency"]
+
+    report = efficiency()
+    assert report["first_scheduler_acceptance"]["yes"] == 5
+    assert report["first_dispatch_evidence"] == {
+        "n": 5, "collected": 2, "partial_collection_only": 0, "vasp_iteration_observed": 0,
+    }
+    assert report["P_first"]["pending"] == 5 and report["unique_valid"] == 0
+    by_job = {record["job_ids"][0]: record for record in records}
+    by_job["401"]["retained_vasp_collection"] = by_job["405"]["retained_vasp_collection"]
+    by_job["402"]["submission_uncertain"] = True
+    by_job["404"]["operation_results"]["submit"]["job_id"] = "999"
+    report = efficiency()
+    assert report["first_scheduler_acceptance"]["yes"] == 3
+    assert report["first_dispatch_evidence"]["collected"] == 1
+    assert case.calls.count("transfer") == 2 and "parser" not in case.calls

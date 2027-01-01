@@ -1578,7 +1578,10 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
                     "description": (
                         "Attempts keyed by system_id and attempt in tasks with optional "
                         "analysis_receipt (matching task_id) and scheduler_receipt (matching job_id "
-                        "and remote_workdir). first_dispatch_evidence counts positive evidence only: "
+                        "and remote_workdir). Pass a project_tasks view=full row as task_record with "
+                        "your system_id and attempt: a matched single remote submit and its complete retained "
+                        "VASP collection count without copying receipts. Supply scheduler_receipt for usage. "
+                        "first_dispatch_evidence counts positive evidence only: "
                         "VASP iterations from a scheduler-bound task_record.last_observation.progress "
                         "or job-bound trajectory analysis, and collected vs partial native collection_receipt. "
                         "RUNNING alone is not engine progress. Missing evidence is not failure. "
