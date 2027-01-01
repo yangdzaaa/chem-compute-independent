@@ -296,10 +296,26 @@ def test_checked_final_formula_reopens_against_reordered_csv(
     exported = list(csv.DictReader(io.StringIO(product["result"]["candidate_table"]["export"]["content"])))
     assert [float(r["prediction"]) for r in exported] == [10.3125, 137.5]
     assert {r["unit"] for r in exported} == {"unit:eV"}
-    pool.write_text(pool.read_text().replace("eV/Å", "Ha/bohr"))
     query = product["query"]
+    short = dict(query)
+    features = short.pop("features")
+    restored = ml(short)["receipt"]
+    assert restored["predictions"] == product["result"]["predictions"]
+    assert restored["candidate_table"]["export"] == product["result"]["candidate_table"]["export"]
+    aliases = restored["candidate_table"]["formula_columns"]
+    assert aliases["x0"] == dict(features[2], request_index=2, used_in_formula=True)
+    assert aliases["x1"] == dict(features[1], request_index=1, used_in_formula=True)
+    mismatch = ml(dict(query, features=features[::-1]))
+    assert "candidate_csv_feature_or_target_mismatch" in mismatch["message"]
+    source = pool.read_text()
+    for field, role in (("force", "formula_and_domain"), ("constant", "domain_only")):
+        pool.write_text(source.replace(field + ",", "other,", 1))
+        updated = dict(short["candidates"], expected_file_sha256=hashlib.sha256(pool.read_bytes()).hexdigest())
+        assert f"missing_column:{field}:required_for_{role}" in ml(dict(short, candidates=updated))["message"]
+    pool.write_text(source.replace("eV/Å", "Ha/bohr"))
     query["candidates"]["expected_file_sha256"] = hashlib.sha256(pool.read_bytes()).hexdigest()
     assert "grouped_csv_unit_mismatch:force_unit" in ml(query)["message"]
+    assert "grouped_csv_unit_mismatch:force_unit" in ml(short)["message"]
 
     linear = _request(root)
     linear.update(features=[dict(name="u", source="fixture", unit="1")],

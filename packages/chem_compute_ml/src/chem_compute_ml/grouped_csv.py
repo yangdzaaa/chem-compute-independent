@@ -116,6 +116,7 @@ def _number(raw: str, field: str, line: int) -> float:
 
 def _parse(
     features: list[Column], table: CsvReference, content: bytes, targets: list[Column],
+    formula_inputs: set[str] | None = None,
 ) -> tuple[list[JsonDict], JsonDict]:
     """Read every row. Do not impute labels, infer identities or drop failed observations."""
     if len(content) > MAX_TABLE_BYTES:
@@ -154,7 +155,16 @@ def _parse(
         if mixed:
             required = required | {"split", *units}
         if missing := (required | set(names) | set(recipes)) - keys:
-            raise ValueError(f"grouped_csv_missing_column:{min(missing)}")
+            field = min(missing)
+            if formula_inputs is not None and field != "sample_id":
+                owner = field
+                if field in units:
+                    owner = field.removesuffix("_unit")
+                elif field in recipes:
+                    owner = field.removesuffix("_recipe_sha256")
+                purpose = "formula_and_domain" if owner in formula_inputs else "domain_only"
+                raise ValueError(f"grouped_csv_missing_column:{field}:required_for_{purpose}")
+            raise ValueError(f"grouped_csv_missing_column:{field}")
         if extra := keys - metadata - QUALIFICATION_FIELDS - set(units) - set(names) - set(declared) - set(recipes):
             raise ValueError(f"grouped_csv_undeclared_column:{min(extra)}")
         for row in stream:
@@ -203,11 +213,12 @@ def _parse(
 
 def _joined_rows(
     features: list[Column], table: JoinedCsv, content: TableInput, targets: list[Column],
+    formula_inputs: set[str] | None = None,
 ) -> tuple[list[JsonDict], JsonDict]:
     """Join by literal sample keys, never file order. Keep the primary table's groups and split."""
     primary = content(table) if callable(content) else content
     if not table.descriptor_tables:
-        return _parse(features, table, primary, targets)
+        return _parse(features, table, primary, targets, formula_inputs)
     if not callable(content):
         raise ValueError("descriptor_table_reader_required")
     aliases = [name for src in table.descriptor_tables for name in src.columns]
@@ -217,7 +228,7 @@ def _joined_rows(
     if set(a.casefold() for a in aliases) & {c.name.casefold() for c in targets}:
         raise ValueError("grouped_csv_ambiguous_column_role")
     base = [col for col in features if col.name not in aliases]
-    rows, audit = _parse(base, table, primary, targets)
+    rows, audit = _parse(base, table, primary, targets, formula_inputs)
     ids = [row["sample_id"] for row in rows]
     if len(set(ids)) != len(ids):
         raise ValueError("descriptor_duplicate_primary_sample")
@@ -232,7 +243,10 @@ def _joined_rows(
             raise ValueError("descriptor_table_source_mismatch:" + src.source)
         physical = [c.model_copy(update={"name": src.columns[c.name]}) for c in selected]
         try:
-            observations, checked = _parse(physical, src, content(src), [])
+            needed = None if formula_inputs is None else {
+                physical_name for name, physical_name in src.columns.items() if name in formula_inputs
+            }
+            observations, checked = _parse(physical, src, content(src), [], needed)
         except ValueError as exc:
             raise ValueError(f"descriptor_table:{src.source}:{exc}") from exc
         index: dict[str, tuple[int, JsonDict]] = {}
@@ -321,6 +335,28 @@ def check_training_table(
     return checked
 
 
+def _formula_columns(batch: GroupedRegression, artifact: JsonDict) -> JsonDict:
+    """Project the frozen symbol order; no substitution or evaluation of expression text."""
+    if (
+        artifact.get("format") not in ("grouped_sissopp_formula_v1", "grouped_pysr_formula_v1")
+        or artifact.get("matrix_spec") is not None
+    ):
+        return {}
+    columns = {c.name: dict(request_index=i, **c.model_dump()) for i, c in enumerate(batch.features)}
+    selected = artifact["selected_features"]
+    if not selected or any(name not in columns for name in selected):
+        raise ValueError("invalid_native_selected_features")
+    used = set()
+    pending = [artifact["symbolic"]["formula"]]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, list) and node:
+            if node[0] == "column" and len(node) == 2 and type(node[1]) is int:
+                used.add(node[1])
+            pending.extend(node[1:])
+    return {f"x{i}": dict(columns[name], used_in_formula=i in used) for i, name in enumerate(selected)}
+
+
 def expand_pool(
     request: JsonDict, batch: GroupedRegression, table: CandidateCsv, content: TableInput, receipt: JsonDict,
     resolve_poscar: Callable[[str, str], JsonDict] | None = None,
@@ -330,7 +366,8 @@ def expand_pool(
         raise ValueError("candidate_csv_prediction_only")
     if table.review_only and (not table.review_sample_ids or request.get("page_size") is not None):
         raise ValueError("candidate_csv_review_only_requires_ids_instead_of_paging")
-    if table.from_training_table and "features" not in request:
+    aliases = _formula_columns(batch, receipt["artifact"])
+    if (table.from_training_table or aliases) and "features" not in request:
         request = dict(request, features=receipt["request"]["features"])
     if table.target != batch.target or TypeAdapter(list[Column]).validate_python(request["features"]) != batch.features:
         raise ValueError("candidate_csv_feature_or_target_mismatch")
@@ -350,7 +387,8 @@ def expand_pool(
         if "descriptor_tables" in checked:
             audit["descriptor_tables"] = checked["descriptor_tables"]
     else:
-        samples, audit = _joined_rows(batch.features, table, content, [])
+        needed = {c["name"] for c in aliases.values() if c["used_in_formula"]} if aliases else None
+        samples, audit = _joined_rows(batch.features, table, content, [], needed)
         origins = [_PoolOrigin.model_validate({k: v for k, v in row.items() if k != "values"}) for row in samples]
         links: dict[str, str] = {}
         for origin in origins:
@@ -377,6 +415,8 @@ def expand_pool(
                     structures[origin.sample_id] = structure
                 links[origin.poscar_sha256] = structure["structure_fingerprint"]
         records = _family_records(batch, list(origins), geometry=links)
+    if aliases:
+        audit["formula_columns"] = aliases
     if sources := audit.get("descriptor_tables"):
         # Equal numeric vectors do not make resolved structures or source
         # bindings interchangeable between cached predictions or pages.

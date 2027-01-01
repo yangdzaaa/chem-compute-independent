@@ -298,7 +298,7 @@ def tools() -> list[ToolSpec]:
             name="ml_train_evaluate_predictions",
             description=(
                 "已有模型 predict_grouped_v1: artifact={receipt_path,expected_file_sha256}。稀疏多目标加 layer。"
-                "分组留出 grouped_parity_v1。预测需 expected_sha256、features、candidates。 "
+                "分组留出 grouped_parity_v1。预测需 expected_sha256、features、candidates。归档公式配具名带单位 CSV 可省 features。 "
                 "预测两行或整表均可重开模型不重训。对已保存的随机森林仅在指定 local_sample_ids 时计算局部解释。"
                 "已保存模型的候选预测与结构复核按样本核对 predictions 和 domain。最差样本请查留组误差。 "
                 "For transferred predictions and frozen CSV, recompute explicit holdout MAE/RMSE. "
@@ -400,6 +400,8 @@ def tools() -> list[ToolSpec]:
                 " read a project-local JSON training receipt (up to 32 MiB, grouped random forest or checked SISSO++/PySR formula)."
                 " With that receipt candidates may be {csv_path, expected_file_sha256, target} plus "
                 "the original features. Include sample_id and a <name>_unit column per descriptor. "
+                "For a saved tabular formula only, omit features to reuse the full original order. See"
+                " candidate_table.formula_columns for xN aliases. Keep domain-only columns in the CSV. "
                 "Set candidates.from_training_table=true to reread the original mixed CSV and restore"
                 " its feature order. Optional candidates.export_format=csv exports this page with source"
                 " records, target units and descriptor support under candidate_table.export. "
