@@ -543,3 +543,43 @@ def test_fixed_temperature_and_fixed_rhe_probe_different_series_on_one_grid():
     assert [r["index"] for r in table if r["local_order"]] == ["4"]
     rows[4].pop("temperature_evidence")
     assert inspect(**thermal)["local_activation_ev"]["reason"] == "temperature_evidence_unavailable"
+
+
+@pytest.mark.parametrize("native,display,ph,sign", [("RHE", "SHE", 2., 1), ("SHE", "RHE", 5., -1)])
+def test_local_activation_round_trip_requires_exact_native_voltages(native, display, ph, sign):
+    from chem_compute_campaign.kinetic_sweep_artifact import sweep_csv
+    from chem_compute_campaign.kinetic_sweep_report import RecordedSweep, recorded_sweep
+    from chem_compute_core.electrochemistry import nernst_ev_per_ph
+
+    metric = "reservoir_production_per_site_s"
+    rows = []
+    for i, t in enumerate([298., 350., 425.]):
+        voltage = .1 + sign * nernst_ev_per_ph(t) * ph
+        rows.append(dict(
+            index=i, temperature_k=t, temperature_evidence="fixture", potential_scale=native,
+            potential_v=voltage, ph=ph, status="evaluated", prediction={
+                "steady_window": "within_tolerance", "flux_resolution_per_site_s": {"B": 1e-9},
+                metric: {"B": math.exp(-.1 * electron_volt / (t * Boltzmann))},
+            },
+        ))
+    page = dict(type="open_condition_sweep", offset=0, attempted_conditions=3, total_conditions=3,
+                grid_sha256="a"*64, normalization="per_reference_site", conditions=rows,
+                condition_context=dict(potential_scale=native, time_s=20))
+    record = dict(result=dict(status="ok", required_followups=[page]), parents={})
+
+    def read(scale):
+        options = RecordedSweep(axis="temperature_k", species="B", metric=metric, potential_scale=scale,
+                                local_activation_indices=[0, 1, 2], include_table=True)
+        return recorded_sweep(options, "scan", {"scan"}, {"scan": record})
+
+    assert read(native)["local_activation_ev"]["reason"] == "other_conditions_differ"
+    report = read(display)
+    response = report["local_activation_ev"]
+    assert len({p["potential_v"] for p in response["points"]}) > 1
+    assert response["value"] == pytest.approx(.1)
+    exported = list(csv.DictReader(io.StringIO(sweep_csv(report, "test"))))
+    for row, raw in zip(exported, rows, strict=True):
+        shift = sign * nernst_ev_per_ph(raw["temperature_k"]) * ph
+        assert float(row["round_trip_potential_v"]) + shift == float(row["native_potential_v"]) == raw["potential_v"]
+    rows[1]["potential_v"] = math.nextafter(rows[1]["potential_v"], math.inf)
+    assert read(display)["local_activation_ev"]["reason"] == "other_conditions_differ"

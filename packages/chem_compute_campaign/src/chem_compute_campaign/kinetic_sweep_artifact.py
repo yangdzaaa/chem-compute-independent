@@ -122,6 +122,8 @@ def sweep_csv(report: dict[str, Any], token: str) -> str:
         fields.extend(["flux_resolution_per_site_s", "review_status", key + "_point", value_column, *sides])
         shared[key + "_indices"] = [point["index"] for point in response["points"]]
         shared[key + "_reason"] = response.get("reason")
+        if "round_trip_potential_v" in response:
+            shared["round_trip_potential_v"] = response["round_trip_potential_v"]
     references = {}
     if response and "reference_ts" in response:
         shared.update(reference_ts=response["reference_ts"], barrier_basis=response["barrier_basis"])

@@ -231,6 +231,13 @@ def _identity(page: dict[str, Any], record: dict[str, Any]) -> str:
     return sha256(json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()).hexdigest()
 
 
+def _scale_shift(source: str, temperature_k: float, ph: float) -> float:
+    """Convert SHE to RHE or vice versa using the sample's own temperature."""
+    sign = 1 if source == "SHE" else -1
+    shift: float = nernst_ev_per_ph(temperature_k) * ph
+    return sign * shift
+
+
 def _observation(raw: dict[str, Any], options: RecordedSweep) -> dict[str, Any]:
     # Summary and full solver responses have different extra fields. Compare
     # the requested observation, never entire network or solver diagnostics.
@@ -240,11 +247,10 @@ def _observation(raw: dict[str, Any], options: RecordedSweep) -> dict[str, Any]:
     if options.potential_scale and native != options.potential_scale:
         if native not in ("SHE", "RHE") or row["ph"] is None or row["potential_v"] is None:
             raise ValueError("sweep_scale_conversion_requires_SHE_or_RHE_and_ph")
-        sign = 1 if native == "SHE" else -1
         row.update(
             native_potential_scale=native, native_potential_v=row["potential_v"],
             potential_scale=options.potential_scale,
-            potential_v=row["potential_v"] + sign * nernst_ev_per_ph(row["temperature_k"]) * row["ph"],
+            potential_v=row["potential_v"] + _scale_shift(native, row["temperature_k"], row["ph"]),
         )
     prediction = raw.get("prediction", {})
     if raw["index"] in (options.local_order_indices or options.local_activation_indices or []):
@@ -492,15 +498,15 @@ def recorded_sweep(
         if reference_ts:
             response.update(reference_ts=reference_ts, barrier_basis="network_input_before_potential_and_coverage")
             record = records[anchor]
-            if source := base.get("control_source"):
+            if binding := base.get("control_source"):
                 # Joined review pages share one input grid, not necessarily the
                 # same offset or baseline task ID. Read that grid only once.
-                parent = source["baseline_task_id"]
+                parent = binding["baseline_task_id"]
                 owner = records.get(parent, {})
                 network = _page(owner)
-                if (network and record["parents"] == {parent: source["baseline_digest"]}
-                        and network["grid_sha256"] == source["baseline_grid_sha256"]
-                        and _identity(network, owner) == source.get("baseline_source_sha256")):
+                if (network and record["parents"] == {parent: binding["baseline_digest"]}
+                        and network["grid_sha256"] == binding["baseline_grid_sha256"]
+                        and _identity(network, owner) == binding.get("baseline_source_sha256")):
                     record = owner
                     response["reference_task_id"] = parent
             handoff = record.get("item", {}).get("handoff", {})
@@ -551,12 +557,26 @@ def _local_response(options: RecordedSweep, rows: dict[int, dict[str, Any]]) -> 
     if thermal and not all(p.get("temperature_evidence") for p in points):
         return dict(out, reason="temperature_evidence_unavailable")
     fixed = {
-        (None if thermal else p["temperature_k"], p["potential_v"], p["potential_scale"], p["ph"],
+        (None if thermal else p["temperature_k"], p["potential_scale"], p["ph"],
          tuple(sorted((key, value) for key, value in (p["reservoir"] or {}).get("activities", {}).items()
                       if key != options.activity_species))) for p in points
     }
     if len(fixed) != 1:
         return dict(out, reason="other_conditions_differ")
+    if len({p["potential_v"] for p in points}) != 1:
+        # A single setpoint converted to a temperature-dependent scale and
+        # back can differ in its last bits. Do not merge nearby setpoints by
+        # tolerance: require exact replay of each stored native voltage.
+        if not thermal or not all("native_potential_v" in p for p in points):
+            return dict(out, reason="other_conditions_differ")
+        offsets = [_scale_shift(p["potential_scale"], p["temperature_k"], p["ph"]) for p in points]
+        for i in (1, 0, 2):
+            voltage = points[i]["potential_v"]
+            if all(voltage + shift == p["native_potential_v"] for p, shift in zip(points, offsets, strict=True)):
+                out["round_trip_potential_v"] = voltage
+                break
+        else:
+            return dict(out, reason="other_conditions_differ")
     a, b, c = [p[options.axis] for p in points]
     if not 0 < a < b < c:
         axis = "temperatures" if thermal else "activities"
