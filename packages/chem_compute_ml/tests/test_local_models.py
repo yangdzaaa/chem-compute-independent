@@ -1072,3 +1072,57 @@ def test_joint_score_only_matches_identical_geometry_and_input():
     assert joint_score_agreement(models, options)["blockers"] == [
         "joint_input_changed_between_models"
     ]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_score_projects_oblique_plane_and_axis_together(local_models, monkeypatch, reverse):
+    import chem_compute_ml.local_runtime as runtime
+    import numpy as np
+    from ase import Atoms
+    from ase.calculators.emt import EMT
+    from ase.constraints import FixAtoms, FixCartesian, FixedPlane
+    from ase.io import write
+    from chem_compute_ml.mlip_runtime import mlip_score_structure
+
+    from chem_compute_ml import local_worker
+
+    source = local_models / "planes.traj"
+    frames = []
+    for z in (1.8, 2.0):
+        atoms = Atoms("Cu2", positions=[[0, 0, 0], [0.4, 0.3, z]], cell=[8, 8, 12], pbc=True)
+        locks = [FixCartesian(1, mask=[True, False, False]), FixedPlane(1, [1, 0, 1])]
+        atoms.set_constraint([FixAtoms([0]), *(locks[::-1] if reverse else locks)])
+        frames.append(atoms)
+    write(source, frames)
+
+    def worker(command, **kwargs):
+        result = local_worker._run_payload(json.loads(kwargs["input_text"]))
+        return subprocess.CompletedProcess(command, 0, json.dumps(result), "")
+
+    monkeypatch.setattr(local_worker, "_calculator", lambda _: (EMT(), "fixture"))
+    monkeypatch.setattr(local_worker, "_package_version", lambda _: "fixture")
+    monkeypatch.setattr(local_worker, "runtime_resources", lambda: {"torch_num_threads": 1})
+    monkeypatch.setattr(runtime, "run_local_process", worker)
+    request = dict(
+        execution_site="local", structure=str(source), weight_ref="chgnet-0.3.0",
+        adsorption={"adsorbate_indices": [1]}, dry_run=False, checkpoint=True,
+    )
+    partial = mlip_score_structure(dict(request, all_frames=True, max_new_frames=1))
+    assert partial["status"] == "partial", partial
+    batch = mlip_score_structure(dict(request, all_frames=True))
+    assert batch["status"] == "ok", batch
+    assert batch["new_frames"] == batch["reused_frames"] == 1
+    for i, row in enumerate(batch["records"]):
+        single = mlip_score_structure(dict(request, frame_range={"offset": i, "limit": 1}))
+        assert single["reused_frames"] == 1
+        assert row["candidate_id"] == single["records"][0]["candidate_id"] == f"frame-{i}"
+        for key in ("energy_ev", "force_metrics", "weight_ref", "weights_sha256", "evaluated_threads"):
+            assert row[key] == single["records"][0][key]
+        assert row["evaluated_threads"] == 1
+        raw = row["force_metrics"]["raw"]["net"]
+        assert abs(raw[2]) > 0.1
+        # dx = 0 and dx + dz = 0 leave only the y component.
+        active = row["force_metrics"]["active"]
+        np.testing.assert_allclose(active["net"], [0, raw[1], 0], atol=1e-12)
+        assert active["normal"] == pytest.approx(0, abs=1e-12)
+        assert row["active_force_max_ev_per_angstrom"] == pytest.approx(abs(raw[1]))

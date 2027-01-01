@@ -756,7 +756,7 @@ def optimizer_constraints(atoms):
 
     if not any(isinstance(c, FixScaled) for c in atoms.constraints) and (
         len(atoms.constraints) <= 1
-        or not all(isinstance(c, (FixAtoms, FixCartesian)) for c in atoms.constraints)
+        or not all(isinstance(c, (FixAtoms, FixCartesian, FixedLine, FixedPlane)) for c in atoms.constraints)
     ):
         return atoms.constraints
 
@@ -764,6 +764,10 @@ def optimizer_constraints(atoms):
 
     # Each row describes the intersection of Direct and Cartesian constraints.
     # Factor each distinct set of frozen axes once, not once per atom or step.
+    # Oblique planes and lines need the same joint projection. Sequential
+    # projections can restore motion that an earlier constraint forbade.
+    directions = []
+    memberships = []
     frozen = np.zeros((len(atoms), 6), dtype=bool)
     constraints = []
     for c in atoms.constraints:
@@ -773,21 +777,31 @@ def optimizer_constraints(atoms):
             frozen[c.get_indices(), :3] |= c.mask
         elif isinstance(c, FixCartesian):
             frozen[c.get_indices(), 3:] |= c.mask
+        elif isinstance(c, (FixedPlane, FixedLine)):
+            # A line forbids both directions in its orthogonal complement.
+            normals = (np.linalg.qr(c.dir[:, None], mode="complete")[0][:, 1:].T
+                       if isinstance(c, FixedLine) else c.dir[None, :])
+            members = np.zeros((len(atoms), len(normals)), dtype=bool)
+            members[c.get_indices()] = True
+            memberships.append(members)
+            directions.append(normals)
         else:
             constraints.append(c)
-    axes = np.vstack([atoms.cell.complete().reciprocal(), np.eye(3)])
+    if memberships:
+        frozen = np.column_stack([frozen, *memberships])
+    axes = np.vstack([atoms.cell.complete().reciprocal(), np.eye(3), *directions])
     for flags in np.unique(frozen, axis=0):
         if not flags.any():
             continue
         indices = np.flatnonzero(np.all(frozen == flags, axis=1))
-        if not flags[:3].any():
+        if not flags[:3].any() and not flags[6:].any():
             constraints.append(
-                FixAtoms(indices=indices) if flags[3:].all() else FixCartesian(indices, mask=flags[3:])
+                FixAtoms(indices=indices) if flags[3:6].all() else FixCartesian(indices, mask=flags[3:6])
             )
             continue
         normals = axes[flags]
         normals /= np.linalg.norm(normals, axis=1, keepdims=True)
-        _, values, basis = np.linalg.svd(normals, full_matrices=True)
+        _, values, basis = np.linalg.svd(normals, full_matrices=len(normals) < 3)
         rank = np.count_nonzero(values > values[0] * max(normals.shape) * np.finfo(float).eps)
         if rank == 3:
             constraints.append(FixAtoms(indices=indices))

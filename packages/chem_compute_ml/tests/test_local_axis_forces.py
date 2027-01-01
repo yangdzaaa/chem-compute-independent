@@ -101,3 +101,21 @@ def test_fitted_endpoint_retains_initial_convergence(monkeypatch, mode, steps, t
     assert result["converged"] is expected and result["completed_steps"] == 0
     assert result["final_active_fmax_ev_per_angstrom"] == 0.02
     assert result["frames"][0]["geometry"] == settings["geometry"].model_dump(mode="json")
+
+
+@pytest.mark.parametrize("direction, expected", [([1, 1, 0], [0, 0, 0]), ([0, 1, 1], [0, 3, 3])])
+def test_line_and_plane_intersection_matches_displacement(direction, expected):
+    from ase.constraints import FixedLine, FixedPlane
+
+    atoms = _pair()
+    atoms.set_constraint([FixedLine([0, 1], direction), FixedPlane(1, [1, 0, 0])])
+    atoms.set_constraint(local_worker.optimizer_constraints(atoms))
+    initial = atoms.positions.copy()
+    force = np.array([[1., 2., 4.], [1., 2., 4.]])
+    atoms.set_positions(initial + force)
+    for constraint in atoms.constraints:
+        constraint.adjust_forces(atoms, force)
+    np.testing.assert_allclose(force[1], expected, atol=1e-12)
+    line = np.asarray(direction)
+    np.testing.assert_allclose(force[0], line * (line @ [1., 2., 4.]) / (line @ line), atol=1e-12)
+    np.testing.assert_allclose(atoms.positions - initial, force, atol=1e-12)
