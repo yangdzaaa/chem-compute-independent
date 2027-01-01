@@ -309,3 +309,45 @@ def test_generated_recovery_respects_tilted_vacuum_and_legacy_roundoff(monkeypat
         assert check == compare_geometry_text(initial, base + rows, spec)
         assert check["surface_contact"]["final_min_distance_angstrom"] == pytest.approx(distance)
         assert check["blockers"] == blockers
+
+
+def test_generated_bottom_layer_policy_matches_wrapped_surface(tmp_path):
+    from types import SimpleNamespace
+
+    remote = load_mcp_module("vaspkit_remote")
+    policy = {"groups": [{
+        "name": "slab", "role": "support", "indices": [0, 1, 2],
+        "constraint": "bottom_layers", "layer_count": 1,
+    }]}
+    script = remote.recovery_script(
+        {"remote_root": "/owned/project"}, {"selective_dynamics_policy": policy}, {},
+        old="/owned/project/old", new="/owned/project/new",
+    )
+    config = json.loads(shlex.split(script.splitlines()[1])[2])
+    program = script.split("<<'PY'\n", 1)[1].rsplit("print(json.dumps(recover_on_cluster", 1)[0]
+    namespace = {}
+    exec(compile(program, "<remote-recovery>", "exec"), namespace)
+    namespace["zip"] = namespace["_recovery_zip"]
+    legacy_math = SimpleNamespace(**{k: v for k, v in vars(namespace["math"]).items() if k != "sumprod"})
+    namespace["math"] = namespace["_recovery_math"](legacy_math)
+    # The lower layer straddles the periodic cut and is not the lowest
+    # Cartesian z row. An equally spaced cell has no identifiable bottom.
+    poscar = tmp_path / "POSCAR"
+    for heights, fixed in [([".99", ".01", ".15"], [0, 1]), (["0", ".33333333", ".66666667"], None)]:
+        header = "Cu\n1\n3 0 3\n0 4 0\n-6 0 14\nCu\n3\n"
+        rows = [f"{x} 0 {h}" for x, h in zip((0.0, 0.4, 0.8), heights, strict=True)]
+        poscar.write_text(header + "Direct\n" + "\n".join(rows) + "\n")
+        structure = namespace["parse_poscar"](poscar)
+        check = namespace["resolve_selective_dynamics_policy"](structure, config["policy"])
+        assert check == remote.resolve_selective_dynamics_policy(structure, policy)
+        if fixed is not None:
+            assert check["expected_fixed_indices"] == fixed
+            generated = tmp_path / "fixed"
+            readback = namespace["vaspkit_constraint_readback"]
+            for selected, expected in [([0, 1], None), ([1, 2], "vaspkit_constraint_mask_mismatch")]:
+                generated.write_text(header + "Selective dynamics\nDirect\n" + "".join(
+                    row + (" F F F\n" if i in selected else " T T T\n") for i, row in enumerate(rows)
+                ))
+                assert readback(structure, namespace["parse_poscar"](generated), check["expected_flags"]) == expected
+        else:
+            assert check["blockers"] == ["selective_dynamics_layer_detection_failed"]

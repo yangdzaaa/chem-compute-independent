@@ -13,7 +13,9 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
+from typing import Any
 
+from chem_compute_core.project_structure_surface import periodic_normal_gap, surface_frame
 from chem_compute_vasp.calculation_analysis import (
     OUTCAR_METHOD_ARRAYS,
     _atom_index,
@@ -418,6 +420,18 @@ def _recovery_zip(*iterables, strict=False):
         yield row
 
 
+def _recovery_math(module: Any) -> Any:
+    """Support the three-component slab projection on Python before 3.12."""
+    if hasattr(module, "sumprod"):
+        return module
+    from types import SimpleNamespace
+
+    def sumprod(left: list[float], right: list[float]) -> float:
+        return math.fsum(a * b for a, b in zip(left, right, strict=True))
+
+    return SimpleNamespace(**vars(module), sumprod=sumprod)
+
+
 def _collected_geometry_check(source, record, config):
     """Check the exact parent bytes locally when the job already has a collected endpoint."""
     from servers.authorization import assert_no_reparse_path
@@ -497,6 +511,7 @@ def recovery_script(source, arguments, record, *, old, new):
         config["collected_geometry"] = _collected_geometry_check(source, record, config)
     helpers = remote_python_functions(
         _recovery_zip,
+        _recovery_math,
         _read_single_vasp,
         _read_endpoint,
         _atom_index,
@@ -529,6 +544,8 @@ def recovery_script(source, arguments, record, *, old, new):
         strip_poscar_velocity_block,
         parse_poscar,
         structure.normalize_selective_dynamics_policy,
+        surface_frame,
+        periodic_normal_gap,
         structure.infer_slab_layers,
         resolve_selective_dynamics_policy,
         vasp.poscar_geometry_matches,
@@ -554,6 +571,8 @@ def recovery_script(source, arguments, record, *, old, new):
         f"OUTCAR_METHOD_ARRAYS = {tuple(sorted(OUTCAR_METHOD_ARRAYS))!r}",
         helpers,
         "if sys.version_info < (3, 10): zip = _recovery_zip",
+        "ScientificEditError = ValueError",
+        "math = _recovery_math(math)",
         "print(json.dumps(recover_on_cluster(json.loads(sys.argv[1])), allow_nan=False))",
         "PY",
     ])
