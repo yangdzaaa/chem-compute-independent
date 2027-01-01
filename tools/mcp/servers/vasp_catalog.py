@@ -2061,6 +2061,8 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
             "分段续跑时按用户顺序核对交接结构。可按离子步提取候选结构。Review relaxation progress, restart artifacts, force windows and declared contacts. "
             "compact=true locates NELM contacts, failed SCF steps and recent active force and atom motion. "
             "Use ionic_iterations to inspect specific completed OUTCAR force tables. "
+            "Without OUTCAR, step_review.oszicar locates the last segment's printed electronic N "
+            "and footer lines; counts do not establish convergence or justify an ALGO change. "
             "Optional step_forecast checks an upper bound against separate local trajectories "
             "at the current ionic step. Advice does not modify or cancel jobs.",
             input_schema=object_schema({
@@ -2086,7 +2088,7 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
                 "ionic_iterations": {
                     "type": "array", "minItems": 1, "maxItems": 24, "uniqueItems": True,
                     "items": {"type": "integer", "minimum": 1},
-                    "description": "Printed ionic steps within the latest uninterrupted force window; not frame offsets.",
+                    "description": "Printed ionic steps in the latest force window, or latest OSZICAR segment without OUTCAR.",
                 },
                 "include_static_recommendation": {
                     "type": "boolean",

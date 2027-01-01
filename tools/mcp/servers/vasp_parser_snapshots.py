@@ -23,7 +23,12 @@ from chem_compute_core.transport_observation import (
     TransportPathStatus,
 )
 from chem_compute_vasp.dos import parse_vasp_dos
-from chem_compute_vasp.live_log import OszicarSteps, current_outcar_version, observe_log
+from chem_compute_vasp.live_log import (
+    OszicarLocations,
+    OszicarSteps,
+    current_outcar_version,
+    observe_log,
+)
 from chem_compute_vasp.oszicar_electronic import (
     OSZICAR_ELECTRONIC_CONTRACT,
     parse_oszicar_electronic_history,
@@ -450,7 +455,9 @@ def live_observation_page(arguments: JsonDict) -> JsonDict:
     }
 
 
-def vasp_parse_oszicar(arguments: JsonDict, *, cycle_ends_only: bool = False) -> JsonDict:
+def vasp_parse_oszicar(
+    arguments: JsonDict, *, cycle_ends_only: bool = False, locations: OszicarLocations | None = None,
+) -> JsonDict:
     if arguments.get("incremental"):
         return live_parser_result(arguments, "OSZICAR")
     raw_path = str(arguments["path"])
@@ -471,9 +478,14 @@ def vasp_parse_oszicar(arguments: JsonDict, *, cycle_ends_only: bool = False) ->
         return blocker
     assert path is not None
     history = OszicarSteps()
+
+    def consume(text: str) -> None:
+        history.consume(text.splitlines(keepends=locations is not None), locations=locations)
+
     try:
         electronic_history = scan_oszicar_history(
-            path, lambda text: history.consume(text.splitlines()), cycle_ends_only=cycle_ends_only
+            path, consume, cycle_ends_only=cycle_ends_only,
+            source_info=locations.source if locations else None,
         )
     except ValueError as exc:
         if str(exc) != "log_line_exceeds_buffer_limit":

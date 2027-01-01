@@ -110,7 +110,8 @@ def scan_cycle_ends(path: Path, consume: Callable[[str], None]) -> dict[str, Any
 
 
 def scan_oszicar_history(
-    path: Path, consume: Callable[[str], None], *, cycle_ends_only: bool = False
+    path: Path, consume: Callable[[str], None], *, cycle_ends_only: bool = False,
+    source_info: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Read the local ionic summary and form its electronic source receipt together.
 
@@ -120,6 +121,8 @@ def scan_oszicar_history(
     """
     path = local_reference_path(str(path))
     source = scan_text_log(path, consume, buffer_bytes=131_072)
+    if source_info is not None:
+        source_info.update(source)
     if not source["source_unchanged"]:
         return {"reason": "artifact_hash_mismatch_or_source_changed"}
     artifact = ArtifactReceipt(

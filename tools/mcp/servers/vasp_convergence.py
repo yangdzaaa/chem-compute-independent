@@ -15,6 +15,7 @@ from chem_compute_vasp.calculation_analysis import (
 from chem_compute_vasp.diagnostic_trends import summarize_output_trends
 from chem_compute_vasp.execution_settings import OutcarSettings, within_print_resolution
 from chem_compute_vasp.input_validation import int_or_none as int_or_none
+from chem_compute_vasp.live_log import OszicarLocations
 from chem_compute_vasp.terminal_energy import (
     oszicar_conflicts,
     oszicar_matches,
@@ -427,8 +428,10 @@ def vasp_diagnose_convergence(arguments: JsonDict, *, observe_outcar: Callable[[
     runbook_path = Path(
         str(arguments.get("runbook") or (Path(workdir) / "runbook.md" if workdir else ""))
     )
+    trace = arguments.get("_oszicar_trace")
+    locations = OszicarLocations() if isinstance(trace, dict) and not outcar_path.is_file() else None
     oszicar = vasp_parse_oszicar(
-        {"path": str(oszicar_path)}, cycle_ends_only=arguments.get("_compact_recovery") is True,
+        {"path": str(oszicar_path)}, locations=locations, cycle_ends_only=arguments.get("_compact_recovery") is True,
     ) if oszicar_path.is_file() else None
     duplicate_keys: set[str] = set()
     input_path = Path(workdir) / "INCAR" if workdir else None
@@ -440,6 +443,9 @@ def vasp_diagnose_convergence(arguments: JsonDict, *, observe_outcar: Callable[[
         collector.update(values=incar, sha256=hashlib.sha256(raw_input).hexdigest())
     if not incar and arguments.get("incar_text"):
         incar = incar_values(str(arguments["incar_text"]), conflicts=duplicate_keys)
+    if locations and oszicar is not None and isinstance(trace, dict):
+        # Private recovery handoff; INCAR is a declaration, not the executed setting.
+        trace.update(locations=locations, nelm_conflict="NELM" in duplicate_keys)
     normalized_task_type = normalize_profile(optional_string(arguments.get("task_type")) or "")
     inferred_frequency = (
         normalize_incar_value(incar["IBRION"])

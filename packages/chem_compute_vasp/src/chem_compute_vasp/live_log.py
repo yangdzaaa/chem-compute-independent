@@ -11,6 +11,7 @@ import stat
 from collections.abc import Iterable
 from contextlib import contextmanager
 from copy import deepcopy
+from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -38,6 +39,42 @@ _MARKERS = re.compile(
 )
 
 
+@dataclass
+class OszicarLocations:
+    """Optional footer index for a recovery report when no force log was collected."""
+
+    source: dict[str, Any] = field(default_factory=dict)
+    rows: list[dict[str, Any]] = field(default_factory=list)
+    line: int = 0
+    segment: int = 1
+    pending: int = 0
+    last_n: int | None = None
+    electronic_line: int | None = None
+    partial_line: int | None = None
+    unclosed_groups: int = 0
+
+    def electronic(self, n: int | None) -> None:
+        if n == 1 and self.pending:
+            # A restarted SCF sequence without an ionic footer has no reliable step number.
+            self.unclosed_groups += 1
+            self.pending = 0
+        self.pending += 1
+        self.electronic_line = self.line
+        self.last_n = n
+
+    def footer(self, step: int, valid: bool) -> None:
+        if self.rows and step <= self.rows[-1]["ionic_iteration"]:
+            self.segment += 1
+            self.rows.clear()
+        self.rows.append({
+            "ionic_iteration": step, "footer_line": self.line,
+            "electronic_line": self.electronic_line, "observed_electronic_rows": self.pending,
+            "printed_n": self.last_n if self.electronic_line == self.line - 1 and valid else None,
+        })
+        self.pending = 0
+        self.last_n = self.electronic_line = None
+
+
 class OszicarSteps:
     """Use identical record and numeric parsing for live and collected outputs."""
 
@@ -51,8 +88,14 @@ class OszicarSteps:
         self.last: dict | None = None
         self.segment = 1
 
-    def consume(self, lines: Iterable[str]) -> None:
+    def consume(self, lines: Iterable[str], *, locations: OszicarLocations | None = None) -> None:
         for line in lines:
+            if locations is not None:
+                locations.line += 1
+                if not line.endswith("\n"):
+                    # Keep legacy raw parsing intact but never close a cycle on a partial line.
+                    locations.partial_line = locations.line
+                    locations = None
             step = re.match(r"^\s*(\d+)\s+(?:T=\s*\S+\s+E=\s*\S+\s+)?F\s*=", line)
             if step:
                 index = int(step[1])
@@ -81,6 +124,8 @@ class OszicarSteps:
                 self.last_completed_iteration = self.last["iteration"] if self.last else None
                 if self.first is None:
                     self.first = self.steps[-1]
+                if locations is not None:
+                    locations.footer(index, self.steps[-1]["free_energy"] is not None)
                 self.pending = 0
                 if self.live:
                     del self.steps[:-_HISTORY]
@@ -96,6 +141,8 @@ class OszicarSteps:
                     } if all(map(math.isfinite, (energy, delta_e, delta_eps))) else None)
                 else:
                     self.last = None
+                if locations is not None:
+                    locations.electronic(self.last["iteration"] if self.last else None)
 
     def result(self) -> dict:
         result = {

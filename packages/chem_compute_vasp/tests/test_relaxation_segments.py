@@ -346,3 +346,62 @@ def test_recovery_preview_and_new_inputs_keep_the_parent_record_without_rereadin
             assert "charge_density_review" not in record
             assert active["ICHARG"] == "2" and active["ISTART"] == "0"
     assert old == {p.name: p.read_bytes() for p in (tmp_path / "archived").iterdir()}
+
+
+def test_only_oszicar_locates_contacts_and_separates_restart_and_pending(tmp_path):
+    from .test_relaxation_handoff import SCF
+
+    run_files(tmp_path, [.3, .1, .05], stop="", pending=SCF)
+    args = dict(workdir=str(tmp_path), compact=True, ionic_iterations=[1, 2, 3])
+    assert "oszicar" not in _call(**args)["step_review"]
+    (tmp_path / "OUTCAR").unlink()
+    log = tmp_path / "OSZICAR"
+    log.write_text(log.read_text() + " 4 F= -1.")
+    result = _call(**args)
+    review = result["step_review"]
+    assert review["frames"] == [] and review["nelm_contacts"] is None
+    rows = review["oszicar"]
+    assert rows["source_sha256"] == hashlib.sha256(log.read_bytes()).hexdigest()
+    assert rows["observed_contacts"]["inclusive_ranges"] == [[1, 3]]
+    assert rows["scf_convergence"] == "not_assessed_from_counts"
+    assert rows["closed_footers"] == 3 and rows["incomplete_line"] == 13
+    assert rows["pending"]["electronic_line"] == 12 and rows["pending"]["at_configured_nelm"]
+    assert [r["footer_line"] for r in rows["rows"]] == [4, 7, 10]
+    assert all("ALGO =" not in rec for rec in result["recommendations"])
+    with log.open("a") as stream:
+        stream.write("5 E0= -1.5 d E = -1\n")
+        stream.write(SCF + SCF.splitlines()[0] + "\n 1 F= -2 E0= -2 d E = -1\n")
+        stream.write("CGA: 2 -2 -1 -1 4 1\n 2 F= -2 E0= -2 d E = -1\n 3 F= -2 E0= -2 d E = -1\n")
+    restarted = _call(**args)["step_review"]["oszicar"]
+    assert restarted["segment"] == 2 and restarted["pending"] is None
+    assert restarted["unclosed_groups_before_electronic_resets_in_file"] == 1
+    assert restarted["observed_contacts"]["inclusive_ranges"] == [[2, 2]]
+    one, two, missing = restarted["rows"]
+    assert one["observed_electronic_rows"] == 1 and not one["at_configured_nelm"]
+    assert two["electronic_line"] == 18 and two["printed_n"] == 2
+    assert two["observed_electronic_rows"] == 1 and two["at_configured_nelm"]
+    assert missing["printed_n"] is missing["at_configured_nelm"] is None
+    assert restarted["unknown_contact_count"] == 1
+    for text in ("NSW=10\n", "NELM=2; NELM=3\n"):
+        (tmp_path / "INCAR").write_text(text)
+        limited = _call(**args)["step_review"]["oszicar"]
+        assert limited["configured_nelm"] is limited["observed_contacts"] is None
+        assert limited["rows"][1]["printed_n"] == 2
+        assert limited["rows"][1]["at_configured_nelm"] is None
+
+
+def test_oszicar_only_short_report_without_upstream_header_is_bounded(tmp_path):
+    (tmp_path / "INCAR").write_text("NELM=2\n")
+    body = "".join(
+        f"DAV: {1+i%2} -2 -1 -1 4 1\n {i} F= -2 E0= -2 d E = -1\n" for i in range(1, 102)
+    )
+    (tmp_path / "OSZICAR").write_text(body + "DAV: 1 -2")
+    report = _call(workdir=str(tmp_path), compact=True)
+    index = report["step_review"]["oszicar"]
+    assert index["observed_contacts"] == {
+        "count": 51, "inclusive_ranges": [[i, i] for i in range(55, 102, 2)], "earlier_ranges": 27,
+    }
+    assert index["incomplete_line"] == 203 and index["pending"] is None
+    assert [r["ionic_iteration"] for r in index["rows"]] == list(range(97, 102))
+    assert index["rows"][-1]["footer_line"] == 202
+    assert not report["restart_eligible"]

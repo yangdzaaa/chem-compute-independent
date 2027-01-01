@@ -9,6 +9,7 @@ from chem_compute_core.text_hygiene import write_text_lf
 from chem_compute_ops.remote_observation import complete_remote_receipt
 from chem_compute_vasp.input_validation import existing_names as existing_names
 from chem_compute_vasp.input_validation import normalize_task_family as normalize_task_family
+from chem_compute_vasp.live_log import OszicarLocations
 from chem_mcp_shared import (
     JsonDict,
     normalize_remote_target,
@@ -828,6 +829,41 @@ def _iteration_ranges(rows: list[JsonDict]) -> JsonDict:
     return {"count": len(rows), "inclusive_ranges": ranges[-24:], "earlier_ranges": max(0, len(ranges) - 24)}
 
 
+def _oszicar_review(
+    locations: OszicarLocations, steps: list[int] | None, configured: int | None,
+) -> JsonDict:
+    if not locations.source.get("source_unchanged"):
+        return {"status": "unavailable", "reason": "stable_oszicar_scan_required"}
+    limit = configured if configured and configured > 0 else None
+    rows = locations.rows
+    selected = [r for r in rows if r["ionic_iteration"] in steps] if steps else rows[-5:]
+
+    def contact(n: int | None) -> bool | None:
+        return n == limit if limit and n and 0 < n <= limit else None
+
+    contacts = [r for r in rows if contact(r["printed_n"])]
+    return {
+        "scope": "oszicar_since_last_footer_number_reset",
+        "source_sha256": locations.source["source_sha256"],
+        "segment": locations.segment, "configured_nelm": limit,
+        "closed_footers": len(rows),
+        "unknown_contact_count": sum(contact(r["printed_n"]) is None for r in rows),
+        "observed_contacts": _iteration_ranges(contacts) if limit else None,
+        "selection": "requested" if steps else "last_five_footers",
+        "rows": [dict(r, at_configured_nelm=contact(r["printed_n"])) for r in selected],
+        "outside_segment_or_missing": sorted(set(steps or []) - {r["ionic_iteration"] for r in selected}),
+        "pending": {
+            "observed_electronic_rows": locations.pending,
+            "electronic_line": locations.electronic_line,
+            "printed_n": locations.last_n,
+            "at_configured_nelm": contact(locations.last_n),
+        } if locations.pending else None,
+        "incomplete_line": locations.partial_line,
+        "unclosed_groups_before_electronic_resets_in_file": locations.unclosed_groups,
+        "scf_convergence": "not_assessed_from_counts",
+    }
+
+
 def _step_review(diagnosis: JsonDict, steps: list[int] | None, workdir: Path) -> JsonDict:
     health = diagnosis.get("trajectory_health") or {}
     segment = health["segments"][-1] if health.get("current_segment_has_frames") else {}
@@ -969,11 +1005,13 @@ def vasp_recovery_advice(
     from servers.vasp_convergence import vasp_diagnose_convergence
 
     source: JsonDict = {}
+    trace: JsonDict = {}
     shared_iterations = ionic_iterations
     locate = compact or any((candidate_iteration, previous_workdir, ionic_iterations, candidate_manifest_path))
     options = {
         "workdir": str(workdir), "capture_restart_frame": True,
         "_static_input_collector": source if include_static_recommendation and remote_file_metadata is None else None,
+        "_oszicar_trace": trace if locate else None,
         "_locate_force_frames": locate, "_candidate_iteration": candidate_iteration, "_compact_recovery": compact,
         "bonds": bonds or [], "adsorbate_indices_1based": adsorbate_indices_1based or [],
     }
@@ -1167,6 +1205,11 @@ def vasp_recovery_advice(
         if isinstance(resolved, int) and resolved not in (ionic_iterations or []):
             ionic_iterations = [*(ionic_iterations or []), resolved]
         review = _step_review(diagnosis, ionic_iterations, workdir)
+        if trace:
+            review["oszicar"] = _oszicar_review(
+                trace["locations"], shared_iterations,
+                None if trace["nelm_conflict"] else limits["configured_nelm"],
+            )
         brief = projection if compact else _compact_diagnosis(diagnosis)
         recent = brief["trajectory_health"]["recent_force_frames"]
         review["atom_mapping"] = map_review_atoms(

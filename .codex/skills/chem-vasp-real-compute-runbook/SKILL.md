@@ -425,6 +425,8 @@ ISIF 3–8 允许晶胞形状或体积变化，监控按末态晶胞核对冻结
 
 用户问“结构优化是不是卡住、哪些步触顶、哪个原子在动”时，先对原工作目录用上面的只读短报。看 `step_review.nelm_contacts` 和 `explicit_scf_failures` 的 `inclusive_ranges`（闭区间，最多最近 24 段）。前者为空值时不能给触顶率。默认 `step_review.frames` 单列最近五个明确电子失败步，不限于最后五个力表。要看指定步可传 `ionic_iterations=[2,10]`（最多 24 个 OUTCAR 印出的离子步号）；`outside_window_or_missing` 不跨断点补齐。按 `force_table_line` 定位原文件中的力表表头，原子序号均从 1 起。缺 POSCAR 时按 `step_review.follow_up` 补同次计算的原始输入路径，不用末态代替初始约束，也不把原始最大力当活动力。只看日志不能断言作业仍在运行。
 
+只有 OSZICAR、没有 OUTCAR 时，同一短报另看 `step_review.oszicar`。默认列最后五个换行结束的离子记录，也可用 `ionic_iterations` 指定最后一段的步号。按 `electronic_line`、`footer_line` 回原文件；`printed_n` 是末行打印的 N，不是实际读到的 `observed_electronic_rows`。只有明确且无冲突的 INCAR NELM 才给 `at_configured_nelm`。触顶区间不含 `pending`，`incomplete_line` 不闭合新步。离子步号回退或重复时另起一段。缺失的电子记录不补零，不能据此断言收敛、认定卡住或改 ALGO。
+
 分两段续跑时，请用户明确前后工作目录，不按文件日期排序。例如两段都检查第 2 步：
 
 ```json mcp=vasp_recovery_advice case=relax_continuation
