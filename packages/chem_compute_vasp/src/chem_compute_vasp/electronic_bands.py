@@ -296,7 +296,11 @@ def preview(run, request):
             incar["LWAVE"] = True
             outputs.append("WAVECAR")
     flags = periodic_flags(request.get("periodic_boundary_flags"))
+    grid = None
     if target == "bands":
+        policy = "static.reciprocal_line.v1"
+        if {"mesh", "centering", "shift"} & request.keys():
+            raise ValueError("line_mode_requires_path_without_mesh_or_shift")
         info, errors = read_line_path(request["kpath"], flags)
         endpoints = info.get("line_path")
         kp = Kpoints.from_str(request["kpath"])
@@ -309,9 +313,23 @@ def preview(run, request):
         incar.update(ISMEAR=0, LORBIT=11)
         outputs.append("PROCAR")
     else:
+        if "kpath" in request:
+            raise ValueError("band_path_requires_line_mode")
+        center = request.get("centering", "Gamma")
+        shift = request.get("shift", [0, 0, 0])
+        mesh = request["mesh"]
+        if center not in ("Gamma", "Monkhorst", "Monkhorst-Pack"):
+            raise ValueError("unsupported_mesh_centering")
+        if len(mesh) != 3 or any(type(n) is not int or n < 1 for n in mesh):
+            raise ValueError("mesh_must_contain_three_positive_integers")
+        if len(shift) != 3 or any(type(x) not in (int, float) or not math.isfinite(x) for x in shift):
+            raise ValueError("shift_must_contain_three_finite_numbers")
         if flags is not None:
-            limits.extend(grid_problems(flags, request["mesh"], [0, 0, 0]))
-        kp = Kpoints.gamma_automatic(request["mesh"])
+            limits.extend(grid_problems(flags, mesh, shift))
+        build = Kpoints.gamma_automatic if center == "Gamma" else Kpoints.monkhorst_automatic
+        kp = build(tuple(mesh), tuple(shift))
+        grid = {"centering": kp.style.name, "mesh": list(mesh), "shift": list(shift)}
+        policy = "static.regular_grid.v1" if center != "Gamma" or any(shift) else "static.gamma.v1"
         if target == "dos":
             incar.update(LORBIT=11, NEDOS=request["nedos"])
             outputs.append("DOSCAR")
@@ -319,6 +337,7 @@ def preview(run, request):
         "target": target,
         **({"periodic_boundary_flags": flags} if flags is not None else {}),
         "blockers": limits,
+        **({"kpoints": grid} if grid is not None else {}),
         "requires_matching_chgcar": target == "bands",
         "expected_artifacts": outputs,
         "potcar_titles": list(getattr(run, "potcar_symbols", [])),
@@ -339,9 +358,7 @@ def preview(run, request):
         },
         "submitted": False,
         "mode": "preview",
-        "policy": "static.aimd_frame.v1" if aimd else (
-            "static.reciprocal_line.v1" if target == "bands" else "static.gamma.v1"
-        ),
+        "policy": "static.aimd_frame.v1" if aimd else policy,
     }
 
 
@@ -987,7 +1004,7 @@ def batch(root, options, *, cache=None):
 
             version = "analysis_optics.v8" if kind == "optics" else "analysis.v7"
             if kind == "bands":
-                version = "analysis_bands.v14"
+                version = "analysis_bands.v15" if "next" in item else "analysis_bands.v14"
             elif item.get("kind") == "dfpt":
                 version = "analysis_static_response.v3"
             elif item.get("kind") in {"gw", "bse"}:

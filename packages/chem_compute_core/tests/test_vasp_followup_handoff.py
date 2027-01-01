@@ -150,7 +150,13 @@ def test_reuse_relaxation_static_and_postprocessing_through_compute(tmp_path):
         assert "charge_candidate" not in observed
         scf = plan()
         assert scf["mesh"] == [1, 4, 4]
+        # Copy the complete readback, not only divisions. Vacuum is the first axis.
+        grid = dict(mesh=[1, 4, 6], centering="Monkhorst", shift=[0, .5, 0])
+        scf.update(grid)
+        vacuum = prepare(observed, dict(scf, shift=[.5, 0, 0]), "03_计算/scf", write=True)
+        assert "vacuum_axis_a_requires_one_point_zero_shift" in vacuum["blockers"]
         ready = prepare(observed, scf, "03_计算/scf")
+        assert ready["kpoints_verified"] and ready["arguments"]["expected_kpoints"] == grid
         assert not ready["blockers"] and not static.exists()
         final.write_bytes(selected.replace(b"0.5 0.5", b"1.5 0.5"))
         stale = prepare(observed, scf, "03_计算/scf", write=True)
@@ -166,6 +172,14 @@ def test_reuse_relaxation_static_and_postprocessing_through_compute(tmp_path):
         assert written["written"] and written["structure_identity"]["matches_xml_geometry"]
         assert (static / "POSCAR").read_bytes() == selected
         assert written["input_sha256"] == ready["input_sha256"]
+        def grid_readback(folder):
+            checked = call(dict(server="vasp", tool="vasp_validate_input_set", arguments=dict(
+                workdir=str(folder), periodic_boundary_flags=[False, True, True], expected_kpoints=grid,
+            )))
+            assert checked["status"] == "ok", checked["problems"]
+            return checked["input_settings"]["kpoints"]
+
+        assert grid_readback(static) == grid
         task = dict(written["project_prepare"], project_root=str(root), task_id="scf-geometry")
         project = call_mcp_tool(server, "chem_compute_project_prepare", task, next(ids))
         assert project["status"] == "planned" and not project["execute_requested"]
@@ -195,6 +209,10 @@ def test_reuse_relaxation_static_and_postprocessing_through_compute(tmp_path):
         assert not dos["blockers"] and dos["project_prepare"]["task_family"] == "dos"
         assert not (root / "03_计算/dos").exists()
 
+        selected_dos = dict(plan(static, "dos", "POSCAR"), **grid_readback(static))
+        mesh_dos = prepare(result, selected_dos, "03_计算/dos-mp", write=True)
+        assert mesh_dos["written"] and grid_readback(root / "03_计算/dos-mp") == grid
+
         # Use the same collected static artifacts for a separate line-mode band calculation.
         band = skill_example(skill, "vasp_recommend_task_settings", case="scf_to_bands")
         band["arguments"].update(workdir=str(static), points_per_segment=24)
@@ -211,6 +229,8 @@ def test_reuse_relaxation_static_and_postprocessing_through_compute(tmp_path):
         bands = "03_计算/bands"
         assert "matching_chgcar_missing" in prepare(result, source, bands)["blockers"]
         bound = dict(source, charge=result["charge_candidate"])
+        mixed = prepare(result, dict(bound, **grid), bands, write=True)
+        assert "invalid_followup:line_mode_requires_path_without_mesh_or_shift" in mixed["blockers"]
         ready = prepare(result, bound, bands)
         assert ready["kpoints_verified"] and not ready["blockers"] and not (root / bands).exists()
         prepared = prepare(result, bound, bands, write=True)

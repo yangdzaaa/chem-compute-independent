@@ -382,6 +382,14 @@ def analysis_schema():
                     "minItems": 3,
                     "maxItems": 3,
                 },
+                "centering": {
+                    "type": "string", "enum": ["Gamma", "Monkhorst", "Monkhorst-Pack"],
+                    "description": "SCF/DOS regular grid; defaults to Gamma. Use input_settings.kpoints from vasp_validate_input_set.",
+                },
+                "shift": {
+                    "type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3,
+                    "description": "Explicit fifth KPOINTS line in mesh units, not the intrinsic even-grid MP offset. Defaults to zero.",
+                },
                 "periodic_boundary_flags": {
                     "type": "array", "items": {"type": "boolean"}, "minItems": 3, "maxItems": 3,
                     "description": "Physical periodic axes a, b, c. Do not infer from the VASP supercell.",
@@ -1789,7 +1797,11 @@ def prepare_followup(root, record, *, handoff=False, write=False):
             line_path=path_info["line_path"],
         )
     else:
-        args.update(kpoints_strategy="gamma", kpoints=request["mesh"])
+        grid = preview["kpoints"]
+        args.update(
+            kpoints_strategy=grid["centering"].lower(), kpoints=grid["mesh"],
+            shift=grid["shift"], expected_kpoints=grid,
+        )
     compiled = vasp_input_bundle_compile(args)
     result.update(
         arguments=args,
@@ -1816,6 +1828,7 @@ def prepare_followup(root, record, *, handoff=False, write=False):
             same = (
                 expected.style == observed.style
                 and expected.num_kpts == observed.num_kpts
+                and (band or np.array_equal(expected.kpts_shift, observed.kpts_shift))
                 and len(expected.kpts) == len(observed.kpts)
                 and np.allclose(expected.kpts, observed.kpts, atol=1e-12, rtol=0)
             )

@@ -556,6 +556,8 @@ Inspect current schemas for operation-specific resource and write limits.
 2. 合并 `compile_source_parameters`，把 `workdir` 设为项目内新的输入目录，调用 `vasp_input_bundle_compile`。这是模板，须复核母任务 ENCUT、自旋、U 和其他方法设置，保留 `ICHARG=11`、`LCHARG=.FALSE.`，补齐逐项中文依据再写。不要手动把 CHGCAR 塞进这一目录。
 3. 给 `project_prepare` 补上 `project_root`、新 `task_id` 和上一步的 `source_directory`，用 `chem_compute_project_prepare` 预览。保留母文件的 `input_paths` 和 `scientific_spec`。摘要或几何变化须重新核对来源。确认后才在独立任务目录执行本地准备，复核 `input_identity.CHGCAR.sha256`，不自动提交。没有同源证据时不要绑定。需要跨目录引用自洽 XML 时保留其摘要，并用共同项目根做路径检查。
 
+**沿用明确选择的规则网格**：对静态 SCF 或自洽 DOS，将核过的 `vasp_validate_input_set.input_settings.kpoints` 三项一起合入 `sample.next`，例如 `"mesh":[4,6,1],"centering":"Monkhorst","shift":[0.5,0,0]`。保留 `structure` 摘要和物理周期方向；真空轴取一个点且偏移为零。`shift` 是 KPOINTS 第五行的显式偏移，不含偶数 Monkhorst-Pack 网格自身偏移。仅给 mesh 时仍默认 Gamma、零偏移。若按目标间距推荐，使用推荐所得 mesh；此入口写明确 KPOINTS，不把母任务 INCAR 的 KSPACING 当重复生效的设置。检查 `preview.kpoints`、`preparation.kpoints_verified`，写后用 `expected_kpoints` 回读网格。能带线模式只给 `kpath`，不要混传规则网格。
+
 先用 `electronic_prepare_followup` 预览。母任务是已收敛的弛豫时，选 `next.target=scf`，给定已核对的 `mesh`、`potcar` 和新目录。核对最终几何、元素顺序、约束、磁矩和 U 参数。只有初始结构记载选择性约束时按相同原子顺序继承，位置仍取末态。从建模记录传入 `next.periodic_boundary_flags`，分子、链、单层的非周期方向网格取 1。拿到自洽输出后，可选 `target=dos`（重新自洽，给定 `mesh` 和 `nedos`）或 `target=bands`（下例固定密度）。将 `vasp_kpoints_plan` 的 `content` 原样传入 `kpath`。替换下例路径与 SHA-256，核实 XML 和 CHGCAR 来自同一自洽任务。几何和电子数相符并不能证明同源。
 
 ```json mcp=electronic_prepare_followup case=band_from_scf
