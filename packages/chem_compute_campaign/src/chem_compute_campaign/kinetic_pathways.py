@@ -128,6 +128,13 @@ def path_report(
     common_frame = check_minima(rows, origin, selected | {zero_state})
     zero = origin["delta_g_ev"]
     routes = [_path(path, rows, transitions, zero, source) for path in paths]
+    for route in routes:
+        issues = {name: table["unavailable_states"][name] for name in route.get("missing_states", [])
+                  if name in table.get("unavailable_states", {})}
+        if issues:
+            route.update(reason="unavailable_minima", state_issues=issues, reference_impacts=[
+                impact for impact in table.get("reference_impacts", []) if not issues.keys().isdisjoint(impact["states"])
+            ])
     status = "ok" if all(p["status"] == "mapped" for p in routes) else "partial"
     if not any(p.get("levels") for p in routes):
         status = "unavailable"
@@ -165,7 +172,8 @@ def path_artifact(task: Row, project: Path) -> tuple[Any, Row]:
         raise ValueError("no_recorded_surface_path_with_minima")
     context = {k: v for k, v in report.items() if k != "pathways"}
     context["unavailable_paths"] = [p for p in paths if not p.get("levels")]
-    context.update(snapshot_token=reply["snapshot_token"], solver_invocations=reply["solver_invocations"])
+    context.update(snapshot_token=reply["snapshot_token"], solver_invocations=reply["solver_invocations"],
+                   evidence_scope="historical_snapshot_only")
     datasets = []
     for j, path in enumerate(available):
         points: list[PlotPoint] = []
@@ -197,7 +205,7 @@ def path_artifact(task: Row, project: Path) -> tuple[Any, Row]:
     if len(ticks) > 15:
         ticks = {float(i): str(i//2) for i in range(0, count, 2*math.ceil(count/24))}
     document = ScientificPlot(
-        figure_id="surface-paths", title=f"Surface paths at {context['temperature_k']:g} K",
+        figure_id="surface-paths", title=f"Recorded surface paths at {context['temperature_k']:g} K · {reply['snapshot_token'][:10]}",
         x_axis=PlotAxis(label="Path position", tick_labels=ticks, minor_ticks=0),
         y_axis=PlotAxis(label=f"Free energy from {context['zero_state']}", unit="eV"), datasets=datasets,
     )

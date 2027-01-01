@@ -2181,6 +2181,15 @@ If no NEBs are available, inspect `task_id:"minima"` directly, passing only
 `"transition_states":[null,null]` for three minima. The source table retains
 unknown legs with blank barriers, endpoint differences and missing-state reasons.
 
+If a reference is withdrawn, refresh the named CHE pathways with
+`chem_compute_project_free_energy`. Replace the `minima` parent in
+`bridge_batch.changes` with that **whole** receipt, including
+`unavailable_states` and `reference_impacts`. Use the **returned**
+`snapshot_token` for inspection and exports. Older tokens are historical
+snapshots, not a check of current references. Affected paths have no
+levels or kinetic fragment; independent paths can still use the retained
+rows. If the common zero was lost, explicitly select a valid new zero.
+
 Reuse the same `task` in `visualization_scientific_plot` with `operation:"save"`,
 `project_root` and `path:"paths.plot.json"` (no document). Repeat with
 `format:"csv",path:"paths.csv"` for the per-path source table. Match

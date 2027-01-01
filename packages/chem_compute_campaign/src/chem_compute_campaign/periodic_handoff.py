@@ -8,7 +8,7 @@ from io import StringIO
 from itertools import pairwise
 from pathlib import PurePath
 from sys import float_info
-from typing import Protocol, TypeGuard
+from typing import Any, Protocol, TypeGuard
 
 import numpy as np
 from ase.io import read
@@ -398,6 +398,8 @@ def _bind_signed_state(
     network = request["species"]
     if not isinstance(network, dict):
         raise ValueError("periodic_species_or_reference_mismatch")
+    if network.keys() & receipt.get("unavailable_states", {}).keys():
+        raise ValueError("unavailable_periodic_species_in_network")
     if subset:
         # Keep the original signed receipt intact. Omitted alternatives may
         # not re-enter this network as hand-entered species of the same name.
@@ -1622,6 +1624,34 @@ def _relaxation_observation(data: dict[str, object]) -> dict[str, object]:
     )
 
 
+def _check_omitted_states(data: dict[str, Any]) -> None:
+    """Partial describes coverage of a CHE table, never acceptance of an individual source."""
+    profile = data.get("che_profile")
+    missing = data.get("unavailable_states")
+    impacts = data.get("reference_impacts", [])
+    if (data.get("status") != "partial" or not isinstance(profile, dict)
+            or profile.get("pathway_model") != "fixed_charge_che.v1"
+            or not isinstance(missing, dict) or not missing or not isinstance(impacts, list)
+            or not all(isinstance(k, str) and k and isinstance(v, str) and v for k, v in missing.items())
+            or not isinstance(data.get("rows"), list) or not data["rows"]
+            or any(k in data for k in ("neb_qualification", "energy_kind", "scientific_assessment", "stage"))):
+        raise ValueError("invalid_partial_free_energy_receipt")
+    failed = set()
+    for impact in impacts:
+        if (not isinstance(impact, dict) or not _outcar_digest(impact.get("artifact_sha256"))
+                or not isinstance(impact.get("states"), list) or not impact["states"]
+                or not set(impact["states"]) <= missing.keys()):
+            raise ValueError("invalid_reference_impact")
+        failed.add((impact["artifact_sha256"], impact.get("frame_id")))
+    for row in data["rows"]:
+        sources = row.get("static_sources")
+        if row["state_id"] in missing or not isinstance(sources, dict):
+            raise ValueError("unavailable_periodic_state_in_receipt")
+        for point in (sources["support"], sources["adsorbed"], *sources["references"].values()):
+            if (point["artifact_sha256"], point.get("frame_id")) in failed:
+                raise ValueError("unavailable_reference_frame_in_receipt")
+
+
 def review_periodic(data: object) -> dict[str, object]:
     """Preserve the source qualification ceiling for existing static observations."""
     from .free_energy_checks import check_elements, check_trajectory
@@ -1635,10 +1665,14 @@ def review_periodic(data: object) -> dict[str, object]:
         return _relaxation_observation(data)
     # Only an independently verified raw number can outlive its original species assignment.
     source = data
+    partial_table = "rows" in data and ("unavailable_states" in data or "reference_impacts" in data)
+    if partial_table:
+        _check_omitted_states(data)
     raw_only = ((data.get("energy_kind") in ("total_energy", "e_0_energy") or "energy_sigma0_ev" in data)
                 and not {"scientific_assessment", "neb_qualification", "rows", "delta_static_ev"}.intersection(data))
-    _check_periodic_flags(data, observation_only=raw_only)
-    if data.get("status") not in (None, "accepted", "ok"):
+    flags = {k: v for k, v in data.items() if k != "status"} if partial_table else data
+    _check_periodic_flags(flags, observation_only=raw_only)
+    if flags.get("status") not in (None, "accepted", "ok"):
         raise ValueError("source_not_accepted:" + str(data["status"]))
     if "neb_qualification" in data:
         report = data["neb_qualification"]
@@ -1715,7 +1749,7 @@ def review_periodic(data: object) -> dict[str, object]:
         )
     if "rows" in data:
         if (
-            data["status"] != "ok"
+            (not partial_table and data["status"] != "ok")
             or data["unit"] != "eV"
             or not data["rows"]
             or not data["method_profile"]
@@ -1755,7 +1789,8 @@ def review_periodic(data: object) -> dict[str, object]:
             if "static_sources" in row:
                 check_static_sources(row)
             values[name] = row
-        return dict(kind="observation", states=values, scientific_qualification_passed=False)
+        return dict(kind="observation", states=values, scientific_qualification_passed=False,
+                    **{k: data[k] for k in ("unavailable_states", "reference_impacts") if k in data})
     summary = data.get("summary", data)
     if (
         summary["completed"] is not True

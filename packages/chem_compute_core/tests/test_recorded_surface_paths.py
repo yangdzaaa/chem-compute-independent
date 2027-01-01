@@ -3,7 +3,7 @@
 import csv
 import json
 from copy import deepcopy
-from itertools import count
+from itertools import count, pairwise
 
 import numpy as np
 import pytest
@@ -442,3 +442,89 @@ def compare_closed(call, scope, routes):
     rejected = call(TOOL, dict(task=dict(scope, since_token=result["snapshot_token"], changes=invalid, detail_ids=list(errors))))
     for name, issue in errors.items():
         assert issue in str(rejected["details"][name]["caveats"])
+
+
+def test_withdrawn_frame_removes_only_linked_routes_and_predictions(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    env = dict(CHEM_COMPUTE_PROJECT_ROOT=str(project), CHEM_COMPUTE_EVIDENCE_ROOT=str(tmp_path / "data"))
+    with start_mcp_server("compute", env_overrides=env) as process:
+        initialize_mcp(process)
+        ids = count(2)
+
+        def call(tool, /, **args):
+            return call_mcp_tool(process, tool, args, next(ids))
+
+        scope = skill_example("chem-reaction-kinetics", TOOL, case="recorded-surface-paths")["task"]
+        page = scope.pop("snapshot_page")
+        scope.pop("since_token")
+        q = minima()
+        q["che_profile"]["pathways"] = [
+            dict(path_id=path["path_id"], steps=[
+                dict(step_id=f"step{i}", stoichiometry={a: -1, b: 1})
+                for i, (a, b) in enumerate(pairwise(path["states"]))
+            ]) for path in page["inspect"]["kinetic_channel"]["pathways"]
+        ]
+        for state in q["states"]:
+            state["converged"] = True
+            frame = "other" if state["state_id"] == "H_bridge*" else "retained"
+            point = state["static_sources"]["references"]["H2"]
+            point["frame_id"] = frame
+            state["evidence"].append(frame)
+            if frame == "other":
+                withdrawn = point
+
+        def table():
+            return call("chem_compute_project_free_energy", **q)
+
+        inputs = dict(minima=table(), first=source("A", "e"), second=source("B", "d"), direct=source("C", "a", .6, .08))
+        items = [dict(task_id=k, task_family="periodic_review", gate_status="PASS",
+                      system_ref="fixture-h", handoff=v) for k, v in inputs.items()]
+        first = call(TOOL, task=dict(scope, items=items))
+        view = call(TOOL, task=dict(scope, since_token=first["snapshot_token"], snapshot_page=page))
+        jobs = []
+        for path in view["kinetic_channel"]["pathways"][:2]:
+            patch = path["kinetic_fragment"]["item_patch"]
+            initial = dict.fromkeys(patch["handoff"]["periodic_state"]["selected_species"], 0)
+            initial["H*"] = 1
+            patch["handoff"].update(model="closed", initial=initial, time_s=.002)
+            jobs.append(dict(patch, task_id="closed-" + path["path_id"], gate_status="PASS"))
+        details = [job["task_id"] for job in jobs]
+        prior = call(TOOL, task=dict(scope, since_token=first["snapshot_token"], changes=jobs, detail_ids=details))
+        assert not prior["failed"]
+        withdrawn["acceptance_withdrawn"] = True
+        updated = table()
+        assert updated["status"] == "partial"
+        items[0]["handoff"] = updated
+        after = call(TOOL, task=dict(scope, since_token=prior["snapshot_token"], changes=items[:1], detail_ids=details))
+        assert after["details"]["closed-via"]["status"] == "BLOCK"
+        assert not after["details"]["closed-via"]["required_followups"]
+        direct = after["details"]["closed-direct"]["required_followups"][0]
+        assert direct["coverage"] == prior["details"]["closed-direct"]["required_followups"][0]["coverage"]
+        task = dict(scope, since_token=after["snapshot_token"], snapshot_page=page)
+        report = call(TOOL, task=task)
+        assert report["solver_invocations"] == 0
+        via, direct, back = report["kinetic_channel"]["pathways"]
+        assert direct["status"] == "mapped" and direct["levels"][1]["relative_g_ev"] == pytest.approx(.63)
+        for path in (via, back):
+            assert "levels" not in path and "kinetic_fragment" not in path
+            assert path["state_issues"] == {"H_bridge*": "reference_acceptance_withdrawn"}
+
+        for suffix in ("plot.json", "csv"):
+            args = dict(operation="save", project_root=str(project), task=task, path="new." + suffix)
+            if suffix == "csv":
+                args["format"] = "csv"
+            saved = call("chem_compute_call_tool", server="visualization", tool="visualization_scientific_plot",
+                         arguments=args)["result"]
+            assert saved["status"] == "saved"
+        with (project / "new.csv").open(newline="") as stream:
+            rows = list(csv.DictReader(stream))
+        assert len(rows) == 5
+        assert all(row["snapshot_token"] == after["snapshot_token"] for row in rows)
+        for row in (rows[0], rows[-1]):
+            assert row["relative_g_ev"] == row["forward_barrier_ev"] == ""
+            assert json.loads(row["reference_impacts"])[0]["frame_id"] == "other"
+        assert float(rows[2]["relative_g_ev"]) == pytest.approx(.63)
+        document = json.loads((project / "new.plot.json").read_text())
+        dataset, = document["datasets"]
+        assert dataset["label"] == "direct"
