@@ -13,7 +13,7 @@ from chem_mcp_shared import JsonDict
 from servers.structure_poscar import _parse_poscar_bytes
 from servers.structure_source_artifacts import stable_json_hash
 
-from .structure_surface_identity import complete_source_indices
+from .structure_surface_identity import complete_source_indices, placement_frame
 
 
 def _check_candidate_lineage(candidate: JsonDict, digest: str, masks: list[list[bool]]) -> None:
@@ -63,7 +63,6 @@ def _check_candidate_lineage(candidate: JsonDict, digest: str, masks: list[list[
 def _directed_site(candidate: JsonDict, source: JsonDict, mapping: list[int]) -> JsonDict | None:
     """Reconstruct the original anchor in source order, before any endpoint motion."""
     import numpy as np
-    from chem_compute_core.project_structure_surface import site_centroid, surface_frame
 
     receipt = candidate["builder_receipt"]
     params = receipt["operation_parameters"]
@@ -107,13 +106,33 @@ def _directed_site(candidate: JsonDict, source: JsonDict, mapping: list[int]) ->
         or pose["height_angstrom"] != params["height"]
     ):
         raise ValueError("candidate_placement_mapping_mismatch")
-    normal, _ = surface_frame(source["lattice"])
-    anchor = site_centroid(
+    frame = placement_frame(
         [source["cartesian"][i] for i in substrate],
         source["lattice"],
-        sites,
-        origin=candidate["surface_layer_analysis"]["slab_projection_origin_angstrom"],
+        placement,
+        params["height"],
+        candidate["surface_layer_analysis"]["slab_projection_origin_angstrom"],
     )
+    normal, anchor = frame["surface_normal"], frame["site_centroid"]
+    local = {}
+    if "local_frame" in placement or "local_frame" in pose:
+        saved = pose.get("local_frame")
+        if (
+            "local_frame" not in placement
+            or not isinstance(saved, dict)
+            or saved.keys() != frame.keys()
+            or any(
+                np.shape(saved[k]) != (3,) or not np.allclose(saved[k], v, atol=1e-7, rtol=0)
+                for k, v in frame.items()
+            )
+        ):
+            raise ValueError("candidate_placement_local_frame_mismatch")
+        local = dict(
+            reference_local_frame=frame,
+            frame_indices=[
+                mapping[substrate[i]] for i in placement["local_frame"]["frame_indices"]
+            ],
+        )
     target = np.asarray(anchor) + np.asarray(normal) * params["height"]
     direction = placement["direction"]
     for field, reported, expected in (
@@ -129,6 +148,7 @@ def _directed_site(candidate: JsonDict, source: JsonDict, mapping: list[int]) ->
         if np.shape(reported) != (3,) or not np.allclose(reported, expected, atol=1e-7, rtol=0):
             raise ValueError("candidate_placement_mismatch:" + field)
     return {
+        **local,
         "bare_sha256": receipt["parent_refs"][0],
         "adsorbate_sha256": receipt["parent_refs"][1],
         "site_type": params["site_type"],
@@ -163,7 +183,9 @@ def _site_motion(
         slip = local_displacements([relative[-1] - center], cell, periodic)[0]
     except ValueError as exc:
         return {"status": "unavailable", "reason": str(exc)}
-    normal = np.asarray(surface_frame(cell)[0])
+    normal = np.asarray(
+        site.get("reference_local_frame", {}).get("surface_normal", surface_frame(cell)[0])
+    )
     height = float(slip @ normal)
     return {
         "status": "measured",
@@ -175,6 +197,38 @@ def _site_motion(
         "binding_relative_displacement_angstrom": slip.tolist(),
         "height_change_angstrom": height,
         "tangential_slip_angstrom": float(np.linalg.norm(slip - height * normal)),
+    }
+
+
+def _local_heights(structure: JsonDict, site: JsonDict, guest: list[int]) -> JsonDict:
+    """Use the original facet normal, following the motion of its binding site."""
+    import numpy as np
+    from ase.data import atomic_masses, atomic_numbers
+    from chem_compute_core.project_structure_surface import local_displacements
+
+    frame = site["reference_local_frame"]
+    motion = site.get("motion")
+    if motion and motion["status"] != "measured":
+        return {"status": "unavailable", "reason": motion["reason"]}
+    center = np.asarray(frame["site_centroid"])
+    if motion:
+        center += motion["anchor_displacement_angstrom"]
+    try:
+        xyz = np.asarray(structure["cartesian"])[guest]
+        anchor = xyz[guest.index(site["binding_index"])]
+        cell = structure["lattice"]
+        offsets = local_displacements(xyz - anchor, cell, [True] * 3)
+        offsets += local_displacements([anchor - center], cell, [True] * 3)[0]
+    except ValueError as exc:
+        return {"status": "unavailable", "reason": str(exc)}
+    heights = offsets @ frame["surface_normal"]
+    weights = [atomic_masses[atomic_numbers[structure["atom_symbols"][i]]] for i in guest]
+    return {
+        "status": "measured",
+        "basis": "reference_facet_normal_at_current_site",
+        "min_height_angstrom": float(heights.min()),
+        "binding_height_angstrom": float(heights[guest.index(site["binding_index"])]),
+        "center_of_mass_height_angstrom": float(np.average(heights, weights=weights)),
     }
 
 
@@ -351,6 +405,8 @@ def bind_candidate(arguments: JsonDict, structure: JsonDict, reference: bytes | 
     site = _directed_site(candidate, source, mapping)
     if site and reference is not None:
         site["motion"] = _site_motion(source, structure, mapping, site)
+    if site and "reference_local_frame" in site:
+        site["local_heights"] = _local_heights(structure, site, roles["adsorbate"])
     result["_directed_site"] = site
     for key, expected in (
         ("adsorbate_indices", roles["adsorbate"]),

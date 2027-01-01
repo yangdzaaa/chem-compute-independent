@@ -61,7 +61,7 @@ ASE 默认生成原胞。此例应得到四个 Cu、三条 3.60 Å 的正交基�
 {"server":"structure","tool":"structure_build_adsorption_sites","arguments":{"slab_path":"/project/POSCAR","adsorbate_path":"/project/CO.xyz","output_dir":"/project/bridge","placement":{"site_indices":[1,2],"molecule_index":0,"molecule_axis":[1,0,0],"direction":"surface_normal"},"height":1.8,"freeze_policy":{"mode":"bottom_layers","layer_count":1}}}
 ```
 
-两个输入分别从 0 编号。`placement` 与 `site_types` 互斥。按 1、2、3 或 4 个不同底物原子指定顶位、桥位、三重或四重空位。程序按最大真空间隙展开层，选择相对首原子的面内最近镜像，取几何中心，再沿朝向 c 的 a×b 单位法向把结合原子抬高 `height` Å。分子围绕它刚性旋转，目标也可为非零笛卡尔向量。单一轴不能指定全部扭转自由度，等距镜像、多台阶或重构表面须检查实际坐标。没有 `placement` 的自动位点仅供初筛。
+两个输入分别从 0 编号。`placement` 与 `site_types` 互斥。按 1、2、3 或 4 个不同底物原子指定顶位、桥位、三重或四重空位。程序按最大真空间隙展开层，选择相对首原子的面内最近镜像，取几何中心，再沿朝向 c 的 a×b 单位法向把结合原子抬高 `height` Å。曲面或台阶用 [placement.local_frame](references/interface-poses.md) 改沿局部外法向。分子围绕它刚性旋转，目标也可为非零笛卡尔向量。单一轴不能指定全部扭转自由度，等距镜像、多台阶或重构表面须检查实际坐标。没有 `placement` 的自动位点仅供初筛。
 
 确认 `constraint_verification.status=verified`，核对 `placement.binding_poscar_index`、`atom_identity_map` 和 POSCAR 哈希。按输出编号把 `adsorbate_indices`、`substrate_indices`（对应 `slab_indices`）、全冻结原子和键对交给 `structure_adsorption_preflight`。示例 C、O 分别是 5、4，冻结 0、3。高度和真空沿法向检查，面内重复长度是同一原子到自身镜像的距离。出现跨层、太近、真空不明或键长异常时先检查晶胞、单帧分子、方向及源索引，修正后另用空目录生成。部分冻结要逐分量检查，POSCAR 的 F 表示冻结晶格分量。转 ExtXYZ 时仅等价的活动子空间可无损转换，有损项须复核后显式确认。候选可交给本机 MLIP 打分，结果不能证明 VASP 收敛或位点稳定。
 

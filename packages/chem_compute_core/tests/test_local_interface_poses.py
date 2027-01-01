@@ -331,3 +331,98 @@ def test_normal_and_azimuth_are_covariant_under_rigid_rotation():
         rtol=0,
         atol=1e-11,
     )
+
+
+def test_step_local_frame_from_skill_and_source_order_after_oxygen_exchange(tmp_path):
+    from _mcp_test_helpers import skill_example
+    from ase.io import read, write
+    from test_modeling_offline_handoffs import _router
+
+    args = skill_example(
+        "chem-scientific-modeling",
+        "structure_build_adsorption_sites",
+        case="local_facet",
+        reference="interface-poses.md",
+    )["arguments"]
+    for key in ("slab_path", "adsorbate_path", "output_dir"):
+        args[key] = str(tmp_path / Path(args[key]).name)
+    Path(args["slab_path"]).write_text(
+        "synthetic step\n1\n12 0 0\n0 16 0\n0 0 24\nMg O\n3 1\nCartesian\n"
+        "3 5 6\n5.8 5 6\n3 2.6 4.2\n3 5 4\n"
+    )
+    Path(args["adsorbate_path"]).write_text("2\nOH\nO 0 0 0\nH 0 0 1.06\n")
+    with _router(tmp_path) as run:
+        built = run("structure_build_adsorption_sites", args)
+        path = built["candidates"][0]["path"]
+        guest = read(path, format="vasp")
+        assert guest.positions[4] == pytest.approx([4.4, 3.8, 7.6])
+        perm = [0, 1, 2, 4, 3, 5]
+        guest.positions += [12.1, 0, 0.2]
+        guest.positions[4:] += [0.4, -0.18, 0.24]
+        guest.wrap()
+        final = tmp_path / "CONTCAR"
+        write(final, guest[perm], format="vasp")
+        result = run(
+            "structure_adsorption_preflight",
+            dict(
+                structure_path=str(final),
+                candidate_manifest_path=built["manifest_path"],
+                reference=dict(path=path, target_indices=perm),
+                adsorption=dict(
+                    ranges={pair: [0.4, 1.45] for pair in ("H-O", "H-Mg", "Mg-O", "Mg-Mg", "O-O")}
+                ),
+            ),
+        )
+    site = result["directed_site"]
+    assert site["binding_index"] == 3 and site["frame_indices"] == [0, 1, 2]
+    assert result["adsorption"]["normal"] == pytest.approx([0, -0.6, 0.8])
+    assert site["local_heights"]["binding_height_angstrom"] == pytest.approx(2.3)
+    assert site["motion"]["tangential_slip_angstrom"] == pytest.approx(0.4)
+    assert site["motion"]["height_change_angstrom"] == pytest.approx(0.3)
+
+
+def test_sidewall_clearance_uses_local_height_and_still_detects_periodic_contacts(tmp_path):
+    server = import_structure_server()
+    slab = tmp_path / "POSCAR"
+    slab.write_text(
+        "arc\n1\n12 0 0\n0 16 0\n0 0 24\nC\n5\nCartesian\n"
+        "11.3 9.85 6.23463313527\n0.7 9.85 6.23463313527\n11.3 9.85 7.76\n"
+        "11.3 8.76 8.85\n0 0.2 6.23463313527\n"
+    )
+    guest = tmp_path / "CH.xyz"
+    guest.write_text("2\nCH\nC 0 0 0\nH 0 0 1.06\n")
+
+    def review(name, height=2):
+        placement = dict(
+            site_indices=[0, 1],
+            molecule_index=0,
+            molecule_axis=[0, 0, 1],
+            direction="surface_normal",
+        )
+        if name != "plane":
+            placement["local_frame"] = dict(frame_indices=[0, 1, 2], outward_hint=[0, 1, 0])
+        built = server.structure_build_adsorption_sites(
+            dict(
+                slab_path=str(slab),
+                adsorbate_path=str(guest),
+                output_dir=str(tmp_path / name),
+                height=height,
+                placement=placement,
+            )
+        )
+        return server.structure_adsorption_preflight(
+            dict(
+                structure_path=built["candidates"][0]["path"],
+                candidate_manifest_path=built["manifest_path"],
+            )
+        )
+
+    assert "directed_site" in review(
+        "plane"
+    )  # POSCAR rounds the lowest layer below the original cut.
+    side = review("side")
+    assert not side["problems"] and side["height_summary"]["min_height_above_slab"] < 0
+    assert side["directed_site"]["local_heights"]["min_height_angstrom"] == pytest.approx(2)
+    collision = review("clash", 6)
+    assert collision["nearest_adsorbate_slab_distance"] == pytest.approx(0.35)
+    assert "adsorbate_slab_distance_too_short" in collision["problems"]

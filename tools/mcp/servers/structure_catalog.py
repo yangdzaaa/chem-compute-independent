@@ -625,12 +625,33 @@ def geometry_tools(_handlers) -> list[ToolSpec]:
                         "type": "number",
                         "exclusiveMinimum": 0,
                         "default": 1.8,
-                        "description": "Angstrom. With placement, binding atom above site centroid along the c-positive surface normal.",
+                        "description": "Angstrom. With placement, binding atom above site centroid along the local normal if local_frame is set, otherwise the c-positive surface normal.",
                     },
                     "placement": {
                         "type": "object",
                         "description": "Explicit site and rigid orientation. Omit site_types. Indices are zero-based in each original input.",
                         "properties": {
+                            "local_frame": {
+                                "type": "object",
+                                "description": "Optional curved wall or step on a periodic POSCAR. Three slab rows define origin (a site atom), tangent and facet; outward_hint selects the normal sign.",
+                                "properties": {
+                                    "frame_indices": {
+                                        "type": "array",
+                                        "minItems": 3,
+                                        "maxItems": 3,
+                                        "uniqueItems": True,
+                                        "items": {"type": "integer", "minimum": 0},
+                                    },
+                                    "outward_hint": {
+                                        "type": "array",
+                                        "minItems": 3,
+                                        "maxItems": 3,
+                                        "items": {"type": "number"},
+                                    },
+                                },
+                                "required": ["frame_indices", "outward_hint"],
+                                "additionalProperties": False,
+                            },
                             "site_indices": {
                                 "type": "array",
                                 "minItems": 1,
@@ -661,7 +682,7 @@ def geometry_tools(_handlers) -> list[ToolSpec]:
                                         "items": {"type": "number"},
                                     },
                                 ],
-                                "description": "Target Cartesian vector or c-positive surface normal.",
+                                "description": "Target Cartesian vector or selected surface normal.",
                             },
                         },
                         "required": [

@@ -13,6 +13,42 @@ from chem_compute_core.project_structure_surface import (
 from chem_mcp_shared import JsonDict
 
 
+def placement_frame(
+    positions: list,
+    cell: list,
+    placement: JsonDict,
+    height: float,
+    origin: float,
+) -> JsonDict:
+    """Build and replay the same site from ordered source rows, not element labels."""
+    import numpy as np
+    from chem_compute_core.project_structure_surface import (
+        local_displacements,
+        local_site_frame,
+        site_centroid,
+    )
+
+    sites = placement["site_indices"]
+    if "local_frame" not in placement:
+        # POSCAR rounding can put a bottom-layer coordinate just below the
+        # stored cut. Keep it on the same side within the replay tolerance.
+        return dict(
+            surface_normal=surface_frame(cell)[0],
+            site_centroid=site_centroid(positions, cell, sites, origin=origin - 1e-7),
+        )
+    spec = placement["local_frame"]
+    if not isinstance(spec, dict) or set(spec) != {"frame_indices", "outward_hint"}:
+        raise ValueError("candidate_placement_local_frame_required")
+    frame = local_site_frame(
+        positions, cell, [True] * 3, spec["frame_indices"], sites, spec["outward_hint"]
+    )
+    displacement = height * np.asarray(frame["surface_normal"])
+    nearest = local_displacements([displacement], cell, [True] * 3)[0]
+    if not np.allclose(nearest, displacement, rtol=1e-10, atol=1e-10):
+        raise ValueError("local_site_height_crosses_periodic_boundary")
+    return frame
+
+
 def normalize_adsorption_freeze_policy(raw_policy: object) -> JsonDict:
     if raw_policy is None:
         return {"mode": "preserve"}

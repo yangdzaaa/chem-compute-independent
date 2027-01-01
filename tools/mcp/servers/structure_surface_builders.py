@@ -14,7 +14,6 @@ from chem_compute_core.file_output import write_new_text
 from chem_compute_core.project_cif_io import CIF_ORDER_BLOCKER, CIF_SYMMETRY_CONFLICT
 from chem_compute_core.project_structure_surface import (
     DEFAULT_LAYER_TOLERANCE_ANGSTROM,
-    site_centroid,
     surface_frame,
 )
 from chem_mcp_shared import JsonDict
@@ -37,6 +36,7 @@ from servers.structure_surface_identity import (
     adsorption_poscar_identity_map,
     infer_slab_layers,
     normalize_adsorption_freeze_policy,
+    placement_frame,
     verify_adsorption_poscar_roundtrip,
 )
 from servers.structure_values import safe_name
@@ -60,13 +60,14 @@ def _directed_pose(
     binding = placement.get("molecule_index")
     if type(binding) is not int or not 0 <= binding < len(adsorbates):
         raise ValueError("placement.molecule_index is outside the adsorbate")
-    normal = surface["surface_normal"]
-    anchor = site_centroid(
+    frame = placement_frame(
         slab["cartesian"],
         slab["lattice"],
-        indices,
-        origin=surface["slab_projection_origin_angstrom"],
+        placement,
+        height,
+        surface["slab_projection_origin_angstrom"],
     )
+    normal, anchor = frame["surface_normal"], frame["site_centroid"]
     symbols, positions = zip(*adsorbates, strict=True)
     molecule = Atoms(list(symbols), positions=positions)
     direction = placement.get("direction")
@@ -86,6 +87,7 @@ def _directed_pose(
             "version": "chem.structure.directed_placement.v1",
             "source_site_indices": indices,
             "index_base": 0,
+            **({"local_frame": frame} if "local_frame" in placement else {}),
             "site_centroid_angstrom": anchor,
             "binding_position_angstrom": target.tolist(),
             "height_reference": "binding_atom_above_site_centroid",

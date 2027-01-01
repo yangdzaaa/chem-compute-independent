@@ -242,10 +242,14 @@ def structure_adsorption_preflight(arguments: JsonDict) -> JsonDict:
         if groups_available
         else {"min_height_above_slab": None, "max_slab_z": None, "min_adsorbate_z": None}
     )
-    if (
-        height_summary["min_height_above_slab"] is not None
-        and height_summary["min_height_above_slab"] < thresholds["min_adsorbate_height"]
-    ):
+    height = height_summary["min_height_above_slab"]
+    local = (arguments.get("_directed_site") or {}).get("local_heights")
+    if local and "candidate_manifest_path" in arguments:
+        height_summary["screening_basis"] = "directed_site.local_heights"
+        height = local.get("min_height_angstrom")
+        if height is None:
+            review_reasons.append("local_site_height_unavailable")
+    if height is not None and height < thresholds["min_adsorbate_height"]:
         problems.append("adsorbate_too_close_to_slab")
     nearest_distance = (
         nearest_adsorbate_slab_distance(measured, adsorbate_indices, slab_indices)
@@ -357,6 +361,11 @@ def structure_adsorption_preflight(arguments: JsonDict) -> JsonDict:
             # Use positions directly: displaying another image is not an ionic move.
             atoms.positions[:] = measured["cartesian"]
             policy = {**arguments["adsorption"], "adsorbate_indices": adsorbate_indices}
+            if local and "candidate_manifest_path" in arguments:
+                site = arguments["_directed_site"]
+                policy.setdefault("normal", site["reference_local_frame"]["surface_normal"])
+                if not policy.get("layers"):
+                    policy.setdefault("surface_indices", site["substrate_indices"])
             _validate_contacts(policy, slab_set)
             if reference_bytes is not None:
                 from chem_compute_ml.adsorption import compare_reference

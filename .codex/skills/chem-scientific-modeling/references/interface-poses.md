@@ -1,6 +1,16 @@
 # 曲面和台阶上的局部位姿
 
-先检查原始结构的晶胞、周期方向、层约束和原子顺序。管壁侧面、缺陷边缘或台阶不能直接用全局 z 高度描述。工作区结构候选的 `adsorbate` 操作可选 `height_reference="local_site"`。当前 `structure_build_adsorption_sites.placement` 沿晶面正法向放置，适合平面桥位等情形。局部位姿用下列通用候选接口预览和导出。
+先检查原始结构的晶胞、周期方向、层约束和原子顺序。管壁侧面、缺陷边缘或台阶不能直接用全局 z 高度描述。工作区结构候选的 `adsorbate` 操作可选 `height_reference="local_site"`。对于三维周期 POSCAR，可在现有定向吸附 MCP 指定局部法向。非三维周期结构或需控制完整方位角时，使用下方工作区候选接口。
+
+## 曲面和氧化物台阶 · 局部吸附位姿，配对导出裸态和吸附态
+
+以裸态 POSCAR 为保留的母体，将吸附态写入新目录。此合成例假定 0、1 是桥位两端，2 在相邻阶面，分子沿 +z；三个编号均为**裸态零基行号**，按实际几何替换。检查 `outward_hint` 与局部法向的符号，例如管壁朝 +y 时用 [0,1,0]。不传 `local_frame` 仍沿朝 c 的晶面法向抬高，单改分子 `direction` 不改变结合原子位置。
+
+```json mcp=structure_build_adsorption_sites case=local_facet
+{"server":"structure","tool":"structure_build_adsorption_sites","arguments":{"slab_path":"/project/POSCAR.bare","adsorbate_path":"/project/OH.xyz","output_dir":"/project/step-pair","placement":{"site_indices":[0,1],"local_frame":{"frame_indices":[0,1,2],"outward_hint":[0,0,1]},"molecule_index":0,"molecule_axis":[0,0,1],"direction":"surface_normal"},"height":2.0}}
+```
+
+首个框架原子必须属于结合位点，另两个依次定切向和切平面。用下方 `structure_adsorption_preflight` 对照清单和输出 POSCAR，核对 `directed_site.bare_sha256`、`frame_indices` 和 `atom_identity_map` 的母体、分子来源，不能按元素猜氧原子归属。`directed_site.local_heights` 沿初始局部法向、以当前位点中心为零测结合原子、质心和最低原子高度（Å）。局部模式的高度筛查取该最低值，`height_summary.min_height_above_slab` 仍是全局对照。最短跨组距离、周期镜像及真空需另查。给出完整初末映射时 `motion` 扣除位点平移，但不消除局部表面转动。刚体初猜和几何诊断不等于位点或能量验收。
 
 ## 从裸态生成一组可复核的初始几何
 
