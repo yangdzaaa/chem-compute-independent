@@ -178,6 +178,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     from chem_compute_campaign.research_goal_classification import (
         _ambient_population_review,
         _imaginary_mode_review,
+        _molecular_output_inventory,
         _optimized_conformer_review,
         _peak_shift_inventory,
         _vibration_stability_review,
@@ -186,6 +187,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
 
     question = request.research_question.casefold()
     imaginary = _imaginary_mode_review(question) and "spectroscopy" in plan.research_task_kinds
+    inventory = _molecular_output_inventory(question) and "quantum_output_analysis" in plan.research_task_kinds
     identity = _optimized_conformer_review(question)
     stability = identity or _vibration_stability_review(question)
     scan = next((k for k in ("scan_barrier", "scan_minimum") if k in plan.research_task_kinds), None)
@@ -193,7 +195,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     irc = "transition_state_irc" in plan.research_task_kinds and re.search(
         r"连[接的到着]|通向|端点|两端|终点|哪.+产物|\b(?:connects?|endpoints?|leads? to)\b", question,
     )
-    kind = ("transition_state_irc" if irc else "conformer_reuse" if reuse else "quantum_output_analysis" if stability else
+    kind = ("transition_state_irc" if irc else "conformer_reuse" if reuse else "quantum_output_analysis" if stability or inventory else
             scan or "spectroscopy")
     if (request.steps or request.recipe_id or request.materials or plan.steps or plan.blockers
             or kind not in plan.research_task_kinds
@@ -211,7 +213,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         return None
     # A single-log question with several supplied files remains ambiguous.
     if batch and not irc and not reuse and not re.search(
-        r"分别|逐个|逐份|逐一|各自|这些|多份|一批|批量|所有|比较|对比|[两二三四五六七八九十0-9][份个]|"
+        r"分别|逐个|逐份|逐一|各自|这些|多份|一批|批量|所有|哪些文件|比较|对比|[两二三四五六七八九十0-9][份个]|"
         r"\b(?:each|these|both|compare|separately|logs|outputs|files)\b", question,
     ):
         return None
@@ -281,7 +283,9 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
             or ("log_path" in scope) == ("local_outputs" in scope)):
         return None
     unspecified_shift = False
-    if not imaginary and not irc and not reuse and not stability and not scan and not re.search(r"红外|(?<![a-z0-9_])(?:infrared|ir)(?![a-z0-9_])", question):
+    if not any((inventory, imaginary, irc, reuse, stability, scan)) and not re.search(
+        r"红外|(?<![a-z0-9_])(?:infrared|ir)(?![a-z0-9_])", question,
+    ):
         if not batch or not _peak_shift_inventory(question):
             return None
         unspecified_shift = True
@@ -304,7 +308,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         if not isinstance(path, str) or not path.lower().endswith((".log", ".out")):
             if not batch or stability or reuse or irc:
                 return None
-            routes[label] = {"reason": "local_ir_log_path_required"}
+            routes[label] = {"reason": "local_log_path_required" if inventory else "local_ir_log_path_required"}
             continue
         try:
             with files.open_binary(path) as stream:
@@ -331,12 +335,13 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                 return None
             if not batch:
                 raise
-            routes[label] = {"reason": "local_ir_log_unreadable"}
+            routes[label] = {"reason": "local_log_unreadable" if inventory else "local_ir_log_unreadable"}
             continue
         if engine not in {"gaussian", "orca"} or (requested and requested != engine):
             if not batch or stability or reuse or irc:
                 return None
-            routes[label] = {"reason": "ir_engine_conflict" if engine else "ir_engine_unidentified"}
+            prefix = "" if inventory else "ir_"
+            routes[label] = {"reason": prefix + ("engine_conflict" if engine else "engine_unidentified")}
             continue
         if imaginary:
             source = dict(engine=engine, path=path, include_evidence=True,
@@ -368,13 +373,33 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                     "未核实扫描轴或未夹住峰时不报越峰高度。不拼接往返支,不认定过渡态或自由能垒。"
                 )
             return route
-        if stability or reuse or irc:
+        if stability or reuse or irc or inventory:
             routes[label] = dict(engine=engine, path=path, include_evidence=True,
                                  level="SCF" if engine == "gaussian" else "FINAL")
         elif unspecified_shift:
             routes[label] = {"import_request": {"operation": "import", "engine": engine, "source_path": path}}
         else:
             routes[label] = _ir_handoff(engine, path)
+    if inventory:
+        recognized = [r for r in routes.values() if "engine" in r]
+        if not recognized:
+            return None
+        return {
+            "server": "visualization", "tool": "visualization_molecular_analysis",
+            "independent_sources": routes, "comparison_performed": False, "inventory_only": True,
+            "summary_request": {"operation": "output_summaries", "parameters": {
+                "sources": recognized, "include_thermal_sources": True, "detail": "compact",
+            }},
+            "next_action": (
+                "执行 summary_request,按 path 对回 independent_sources。标有 reason 的文件另查原件。"
+                "默认仅当前段,多段按 segment_index 另查。核对 route、终止和收敛;未结束先查在途任务或完整日志。"
+                "thermal_source 仅固定来源,不代表热化学已通过。"
+                "优化看 optimization_converged;频率看 evidence.vibrations 和 thermochemistry,缺温度先找原表。"
+                "单点查 energy_selection;Gaussian SCF 仅参考能,相关方法按原段和哈希指定实际 level 复读。"
+                "核实目标、物种、电子态、几何、模型和条件后再配对,不按文件名拼接。"
+                "有原选择和回执再用 conformer_inputs 的只读 workload_review 核算缺项,不自动重算。"
+            ),
+        }
     if irc:
         if len({r["engine"] for r in routes.values()}) != 1 or len({Path(p) for p in sources.values()}) != len(sources):
             return None
@@ -715,6 +740,7 @@ def _orchestrate_captured_research(arguments: JsonDict) -> JsonDict:
         review = ("conformer-reuse" if "conformer_reuse" in plan.research_task_kinds else
                   "irc-endpoints" if "path_sources" in analysis_preview or "path_request" in analysis_preview else
                   "imaginary-mode" if analysis_preview.get("summary_request", {}).get("parameters", {}).get("imaginary_review") else
+                  "output-inventory" if analysis_preview.get("inventory_only") else
                   "stability" if "summary_request" in analysis_preview else
                   "scan-barrier" if "scan_barrier" in plan.research_task_kinds else
                   "peak-inventory" if analysis_preview.get("spectrum_kind_confirmed") is False else

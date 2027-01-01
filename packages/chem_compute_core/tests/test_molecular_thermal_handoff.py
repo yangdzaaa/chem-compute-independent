@@ -9148,6 +9148,47 @@ def test_gaussian_offset_scan_binds_evaluated_interior_geometry_through_mcp(anal
         assert rejected["status"] == "blocked" and "data" not in rejected, rejected
 
 
+def test_research_mixed_output_inventory_keeps_independent_sources(analysis):
+    """Synthetic OH jobs, damaged files and an unrelated archived Gaussian H2 Opt/Freq."""
+    from pathlib import Path
+
+    root, call = analysis
+    gaussian, _, _ = _outputs("gaussian", "candidate-1")
+    orca, _, end = _outputs("orca", "candidate-2")
+    archive = Path(__file__).parent / "fixtures/reference_state_calibration/h2_thermo_41472.log"
+    logs = {}
+    for label, text in {
+        "a": gaussian[0], "b": orca[1], "c": gaussian[2], "d": " * O R C A *\n" + orca[0].replace(end, ""),
+        "e": archive.read_text(), "f": "unidentified",
+    }.items():
+        logs[label] = f"old-{label}.log"
+        (root / logs[label]).write_text(text)
+    logs["g"] = "not-arrived.out"
+    ambiguous = call(tool="chem_compute_research_orchestrate", research_question="这份分子计算日志还能复用吗?",
+                     available_resources=dict(local_outputs=logs))
+    assert "analysis_handoff" not in ambiguous
+    plan = call(tool="chem_compute_research_orchestrate", execute=True,
+                research_question="我有一批以前的分子计算,哪个文件能复用?", available_resources=dict(local_outputs=logs))
+    assert not plan["side_effects_executed"] and not plan["plan"]["steps"]
+    handoff = plan["analysis_handoff"]
+    assert handoff["inventory_only"] and not handoff["comparison_performed"]
+    sources = handoff["independent_sources"]
+    assert sources["f"]["reason"] == "engine_unidentified"
+    assert sources["g"]["reason"] == "local_log_unreadable"
+    rows = {row["path"]: row for row in call(**handoff["summary_request"])["rows"]}
+    opt, freq, sp, partial, h2 = (rows[logs[key]] for key in "abcde")
+    assert opt["engine"] == "gaussian" and opt["optimization_converged"]
+    assert opt["evidence"]["vibrations"]["status"] == "unavailable"
+    assert freq["engine"] == "orca" and freq["evidence"]["vibrations"]["frequency_count"] == 1
+    assert freq["evidence"]["thermochemistry"]["status"] == "partial"
+    assert partial["reason"] == "normal_termination_pending" and "thermal_source" not in partial
+    assert h2["segment"] == 1 and h2["evidence"]["geometry"]["state"] == [0, 1]
+    assert sp["energy_selection"]["kind"] == "scf_reference" and sp["energy_hartree"] == -75
+    correlated = dict(**sp["thermal_source"], engine="gaussian", level="MP2")
+    row, = call(operation="output_summaries", parameters=dict(sources=[correlated]))["rows"]
+    assert row["energy_hartree"] == -75.2 and row["sha256"] == sp["sha256"]
+
+
 def test_discover_molecular_research_without_engine(analysis):
     _, call = analysis
 

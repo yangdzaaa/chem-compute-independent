@@ -731,6 +731,17 @@ def _vibration_stability_review(goal: str) -> bool:
     )
 
 
+def _molecular_output_inventory(goal: str) -> bool:
+    """Inspect old molecular outputs before deciding on a calculation or comparison."""
+    return bool(
+        re.search(r"分子计算|量化计算|量子化学|分子量化|\b(?:gaussian|orca|molecular calculations?)\b", goal)
+        and re.search(r"以前|已有|原来|之前|旧|文件|日志|输出|\b(?:existing|previous|files?|logs?|outputs?)\b", goal)
+        and re.search(r"复用|沿用|重用|还能用|\breus(?:e|able)\b", goal)
+        and not re.search(r"分子动力学|高分子|构象|水相|溶剂|\b(?:vasp|md|conformers?|solvent)\b", goal)
+        and not _new_quantum_run_requested(goal)
+    )
+
+
 def _quantum_output_request(goal: str) -> tuple[list[str] | None, list[str]]:
     """Recognize output inspection, without interpreting a path or choosing physics."""
     engines = [
@@ -742,7 +753,7 @@ def _quantum_output_request(goal: str) -> tuple[list[str] | None, list[str]]:
         )
         if any(_goal_has_term(goal, term) for term in terms)
     ]
-    if _vibration_stability_review(goal) or _optimized_conformer_review(goal):
+    if _vibration_stability_review(goal) or _optimized_conformer_review(goal) or _molecular_output_inventory(goal):
         return engines, []
     if _gas_conformer_stability(goal) and re.search(
         r"日志|输出|已有.{0,10}结果|\b(?:logs?|outputs?|existing results?)\b", goal
