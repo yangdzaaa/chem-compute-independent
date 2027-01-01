@@ -465,6 +465,7 @@ def quantum_failure_diagnosis(
         "schema_version": f"chem.compute.{engine}.failure-diagnosis.v1",
         "job_id": job["job_id"],
         "raw_state": job.get("raw_state"),
+        **({"cancellation": job["cancellation"]} if job.get("cancellation") else {}),
         "log_binding": "task_directory_only",
         "log_observation": reason,
         "expected_log_count": len(names),

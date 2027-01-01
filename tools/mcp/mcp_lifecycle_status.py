@@ -111,6 +111,8 @@ def _job_scheduler(
         "status": status,
         "identity": identity,
         "scheduler_state": row.get("raw_state"),
+        **({"cancellation": row["cancellation"]}
+           if identity == "matched" and status == "cancelled" and row.get("cancellation") else {}),
         "dependency_status": current.get("dependency_status") if identity == "matched" else None,
         "dependency": _slurm_value(current.get("dependency")) if identity == "matched" else None,
         "scheduler_terminal_confirmed": status != "unknown"

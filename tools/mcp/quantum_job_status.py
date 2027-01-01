@@ -10,6 +10,7 @@ from chem_compute_ops.remote_observation import (
     allocation_conflicts,
     annotate_slurm_exits,
     complete_remote_receipt,
+    slurm_timestamp,
 )
 
 SCHEMA = "chem.compute.scheduler-observation.v1"
@@ -70,6 +71,32 @@ def _checked_detail(row: dict[str, Any], evidence: dict[str, Any], job: str) -> 
     return controller
 
 
+def _cancellation(primary, account):
+    """Only a complete allocation State can identify a requesting UID, never a person."""
+    unknown = {"requester_uid": None, "reason_confirmed": False}
+    allocation = primary
+    if isinstance(account, dict):
+        primary_state = primary.get("JobState") or primary.get("State")
+        account_state = account.get("JobState") or account.get("State")
+        if primary_state not in (None, "CANCELLED") and primary_state != account_state:
+            return unknown
+    if isinstance(account, dict) and primary.get("detail_source") != "sacct":
+        # A controller often returns bare CANCELLED. Do not borrow the actor
+        # from another run of the same job number, or from a batch step.
+        if (allocation_conflicts(primary, account) or not primary.get("WorkDir")
+                or primary["WorkDir"] != account.get("WorkDir")
+                or not all(slurm_timestamp(row.get(key)) for row in (primary, account)
+                           for key in ("SubmitTime", "StartTime"))):
+            return unknown
+        allocation = account
+    state = str(allocation.get("JobState") or allocation.get("State") or "")
+    match = re.fullmatch(r"CANCELLED by ([0-9]{1,10})", state)
+    if not match:
+        return unknown
+    source = "sacct" if allocation is account or allocation.get("detail_source") == "sacct" else "job_detail"
+    return {**unknown, "requester_uid": match[1], "source": source, "reported_state": state}
+
+
 def scheduler_observation(scheduler: dict[str, Any], job_ids: list[str]) -> dict[str, Any]:
     """Only unique requested allocations and successful per-source reads count."""
     result = scheduler.get("result")
@@ -122,6 +149,7 @@ def scheduler_observation(scheduler: dict[str, Any], job_ids: list[str]) -> dict
             account = (data.get("accounting_by_job") or {}).get(job)
             if not isinstance(primary, dict):
                 continue
+            allocation = primary
             conflicts = []
             if allocation_job_id(primary) != job:
                 conflicts.append({
@@ -204,6 +232,7 @@ def scheduler_observation(scheduler: dict[str, Any], job_ids: list[str]) -> dict
                 continue
             source_kind = "fixture" if evidence[source].get("status") == "fixture" else "remote"
             primary = _checked_detail(primary, evidence, job)
+            allocation, account = primary, primary.get("accounting")
         if primary.get("exit_code_sources"):
             item["exit_code_sources"] = primary["exit_code_sources"]
         if (
@@ -301,6 +330,8 @@ def scheduler_observation(scheduler: dict[str, Any], job_ids: list[str]) -> dict
             if status != "unknown"
             else "scheduler_state_or_exit_unconfirmed",
         )
+        if status == "cancelled":
+            item["cancellation"] = _cancellation(allocation, account)
         if primary.get("WorkDir"):
             item["workdir"] = str(primary["WorkDir"])
     for item in observations:

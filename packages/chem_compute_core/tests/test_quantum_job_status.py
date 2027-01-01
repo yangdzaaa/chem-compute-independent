@@ -695,3 +695,30 @@ def test_vasp_framed_snapshot_preserves_completed_allocation(monkeypatch):
     # include_sacct must be accepted by the real delegated tool schema.
     schema = server.build_tools("remote-cluster")["remote_gaussian_status"].input_schema
     assert not server.validate_mcp_arguments(schema, {"job_ids": ["123"], "include_sacct": True})
+
+
+@pytest.mark.parametrize("state,code", [
+    ("CANCELLED", "scheduler_cancelled"), ("PREEMPTED", "scheduler_preempted"),
+    ("TIMEOUT", "scheduler_time_limit"),
+])
+def test_diagnosis_only_attributes_cancellation_from_bound_allocation(state, code):
+    binding = dict(WorkDir="/calc/123", StartTime="2026-01-01T00:01:00", SubmitTime="2026-01-01T00:00:00")
+    primary = row(state=state, UserId="lab(234)", **binding)
+    account = row(state="CANCELLED by 876" if state == "CANCELLED" else state, **binding,
+                  steps=[dict(JobId="123.batch", State="CANCELLED by 999")])
+    observation = scheduler_observation(vasp(primary, account), ["123"])
+    diagnosis = quantum_failure_diagnosis(engine="vasp", observation=observation, arguments={},
+                                          remote_root="/calc", run_remote=lambda **kw: pytest.fail("remote"))
+    assert diagnosis["log_observation"] == "task_directory_unavailable"
+    assert diagnosis["observations"][0]["code"] == code
+    if state != "CANCELLED":
+        assert "cancellation" not in diagnosis
+        return
+    assert diagnosis["cancellation"]["requester_uid"] == "876"
+    assert not diagnosis["cancellation"]["reason_confirmed"]
+    assert primary["JobState"] == "CANCELLED" and account["JobState"] == "CANCELLED by 876"
+    for other in (None, dict(account, JobState="CANCELLED"), dict(account, StartTime="2026-01-01T00:02:00")):
+        entry, = scheduler_observation(vasp(primary, other), ["123"])["jobs"]
+        assert entry["cancellation"]["requester_uid"] is None
+    conflict = vasp(dict(primary, JobState="CANCELLED by 222"), account)
+    assert scheduler_observation(conflict, ["123"])["jobs"][0]["cancellation"]["requester_uid"] is None

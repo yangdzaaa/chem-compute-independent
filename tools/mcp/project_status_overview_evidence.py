@@ -121,7 +121,7 @@ def allocation_summary(rows, target):
     def brief(row):
         return {"target": row.get("site", target), **{key: row[key] for key in (
             "job_id", "status", "scheduler_state", "allocated_nodes", "scheduler_login",
-            "exit_utc", "scheduler_limit_utc", "observed_at",
+            "exit_utc", "scheduler_limit_utc", "observed_at", "cancellation",
         ) if row.get(key) is not None}}
 
     return dict(scope="observed_allocations_all_pages", active_count=len(active),

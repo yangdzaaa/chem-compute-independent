@@ -1408,6 +1408,7 @@ def _changed_fields(row):
                 "allocation_status",
                 "allocation_epoch",
                 "scheduler_login",
+                "cancellation",
                 "allocated_nodes",
                 "scheduler_limit_utc",
                 "exit_utc",

@@ -411,6 +411,8 @@ def test_project_allocation_overview_is_bound_across_pages(local_commands, tmp_p
     assert latest["job_id"] == "34" and latest["status"] == "cancelled"
     assert latest["exit_utc"] == "2025-01-01T01:05:00.000000+00:00"
     assert latest["scheduler_login"] == "lab" and latest["allocated_nodes"] == "n6"
+    assert latest["cancellation"] == dict(requester_uid="875", source="sacct",
+                                          reported_state="CANCELLED by 875", reason_confirmed=False)
     assert not summary["release_prediction_available"]
     second = invoke(offset=first["next_offset"], page_token=first["page_token"])
     assert second["freshness"] == "cached_observation"
@@ -433,11 +435,19 @@ def test_project_allocation_overview_is_bound_across_pages(local_commands, tmp_p
     assert exited["node_observation"]["latest_observed_exit"] == latest
     assert exited["allocation_summary"]["active_count"] == 2
     assert [row["job_id"] for row in exited["jobs"]] == ["34"]
+    assert exited["jobs"][0]["cancellation"] == latest["cancellation"]
+    assert not any("cancellation" in row for row in shared["jobs"])
     assert not node("n3")["jobs"] and not node("n8")["jobs"]
     assert len(transport) == 1 and "JobIDRaw,End" in transport[0]
     assert not exited["node_observation"]["cluster_availability_verified"]
     assert "next_observation" not in exited  # original unfiltered cursor must not lose the node
+    env["HISTORY"] = env["HISTORY"].replace("33|a|COMPLETED|0:0", "33|a|CANCELLED|0:15")
     filtered = invoke(node_filter="n03", limit=1)
+    assert filtered["counts"]["cancelled"] == 2
+    bare = filtered["node_observation"]["latest_observed_exit"]
+    assert bare["job_id"] == "33" and bare["scheduler_login"] == "lab"
+    assert bare["cancellation"]["requester_uid"] is None
+    assert node("n03")["node_observation"]["latest_observed_exit"]["status"] == "completed"
     page = server.invoke_mcp_tool("compute", "chem_compute_project_status", tools, {
         "project_root": str(tmp_path), "page_cursor": filtered["next_page_cursor"],
     })["payload"]
