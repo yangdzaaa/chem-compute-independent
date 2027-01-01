@@ -119,3 +119,76 @@ def _check_mixed_preview(project: Path, route: Invoke, query: JsonDict, plan: Js
     assert "selected_structure_plan_mismatch" in route(body)["message"]
     del opts["expected_plan_sha256"]
     assert "mixed_csv_requires_expected_plan_sha256" in route(body)["message"]
+
+
+def test_emt_receipt_feedback_by_sample_not_result_order(workflow: tuple[Path, Invoke, Invoke, Invoke]) -> None:
+    from ase.build import bulk
+    from ase.calculators.emt import EMT
+    from ase.io import write
+
+    project, ml, _, route = workflow
+    profile = route(dict(server="vasp", tool="vasp_modeling_profile", arguments={}))["local_emt"]
+    request: JsonDict = dict(
+        operation="grouped_regression_v1", seed=31, trees=64, folds=5, coverage=.8,
+        compare_baselines=True, export_model=True, features=[dict(name="a", unit="Angstrom", source="fcc")],
+        target=dict(name="energy", unit="eV", source="ASE_EMT"),
+        rows=dict(csv_path=str(project / "bulk.csv"), include_candidates=True),
+    )
+    rows: list[JsonDict] = []
+    for i in range(65):
+        a = round(3.3+i/100, 3)
+        atoms = bulk("Cu", "fcc", a=a)
+        atoms.calc = EMT()
+        key = f"Cu{i}"
+        path = project / f"{key}.poscar"
+        write(path, atoms, format="vasp", direct=True)
+        split = ("train", "calibration", "test", "candidate", "train")[i % 5]
+        rows.append(dict(
+            sample_id=key, parent_id=key, material_id=key, task_id=key, rotation_group=key, element="Cu", species="Cu",
+            source_sha256=digest([key, a]), structure_sha256=sha256(path.read_bytes()).hexdigest(), poscar_path=path.name,
+            reference="ASE_EMT_neutral_periodic_no_medium_v1", settings_hash=digest(profile),
+            split=split, a=a, a_unit="Angstrom", energy_unit="eV",
+            energy="" if split == "candidate" else atoms.get_potential_energy(),
+        ))
+
+    def prepare() -> JsonDict:
+        _write(request, rows)
+        fit = ml(request)
+        query = dict(
+            operation="predict_grouped_v1", artifact=_save(project / "emt-fit.json", fit),
+            expected_sha256=fit["receipt"]["artifact_sha256"],
+            candidates=dict(csv_path=request["rows"]["csv_path"], expected_file_sha256=request["rows"]["expected_file_sha256"],
+                            target=request["target"], from_training_table=True, follow_up=dict(objective="minimize", budget=2)),
+        )
+        plan = ml(query)["receipt"]["candidate_table"]["follow_up"]
+        options = dict(task_family="static", kpoints=[8]*3, periodic_boundary_flags=[True]*3, samples="mixed_csv",
+                       expected_plan_sha256=plan["plan_sha256"], workdir=str(project), emt_feedback="prepare")
+        return dict(server="ml-train", tool="ml_train_evaluate_predictions",
+                    arguments=dict(project_root=str(project), request=query, selection_structures=options))
+
+    body = prepare()
+    calls = route(body)["receipt"]["emt_feedback"]["calls"]
+    first, second = calls
+    complete = {key: route(call) for key, call in reversed(list(calls.items()))}
+
+    def submit(data: JsonDict) -> JsonDict:
+        body["arguments"]["selection_structures"]["emt_feedback"] = _save(project / "emt.json", data)
+        return route(body)
+
+    assert "exact_selected_results" in submit({first: complete[first]})["message"]
+    assert "receipt_mismatch" in submit({first: complete[second], second: complete[first]})["message"]
+    assert "successful_local" in submit({**complete, first: dict(complete[first], backend="local_mlip")})["message"]
+    assert "receipt_mismatch" in submit({**complete, first: dict(complete[first], ranking=[])})["message"]
+    result = submit(complete)["receipt"]["emt_feedback"]
+    assert not result["files_written"] and not result["retrained"]
+    changed = result["csv_preview"]
+    path = project / "next.csv"
+    path.write_bytes(changed["content"].encode())
+    again = ml(dict(request, rows=dict(changed["rows"], csv_path=str(path))))["receipt"]
+    labels = {r["sample_id"]: r["label"] for r in again["request"]["rows"]}
+    assert len(labels) == 54 and again["test_group_validation"]["groups"] == 13
+    for key, response in complete.items():
+        assert labels[key] == response["prescreen_receipt"]["candidate_scores"][0]["score"]
+    for row in rows:
+        row["reference"] = "aqueous"
+    assert "matching_neutral_periodic" in route(prepare())["message"]

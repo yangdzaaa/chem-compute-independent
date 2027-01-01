@@ -12,6 +12,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from servers.authorization import AuthorizationTicketRootPolicyError, assert_no_reparse_path
 from servers.ml_data import _check_dataset_paths, sha256_file
+from servers.ml_reopen import SavedRegression
 
 
 class DosRequestRef(BaseModel):
@@ -44,6 +45,9 @@ class SelectionStructures(BaseModel):
     additional_sources: list[SelectionSource] = Field(
         default_factory=list,
         description="Further project-local DOS workdirs with samples. Multibatch previews rehash selected XML.",
+    )
+    emt_feedback: Literal["prepare"] | SavedRegression | None = Field(
+        default=None, description="Mixed CSV only. Prepare local EMT calls or check pinned results by sample ID.",
     )
     task_family: Literal["static", "relax"]
     periodic_boundary_flags: list[bool] = Field(min_length=3, max_length=3)
@@ -261,7 +265,7 @@ def selected_structures(
     if options.expected_plan_sha256 and options.expected_plan_sha256 != plan_sha:
         raise ValueError("selected_structure_plan_mismatch")
     settings = options.model_dump(
-        exclude={"workdir", "samples", "expected_plan_sha256", "additional_sources"}, exclude_unset=True,
+        exclude={"workdir", "samples", "expected_plan_sha256", "additional_sources", "emt_feedback"}, exclude_unset=True,
     )
     if options.samples == "mixed_csv":
         return _mixed_preview(project, plan, options, settings)

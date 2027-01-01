@@ -467,6 +467,9 @@ def tools() -> list[ToolSpec]:
                 " For candidates.follow_up set selection_structures.samples=mixed_csv, workdir and"
                 " expected_plan_sha256 from candidate_table.follow_up, with relative poscar_path and"
                 " exact POSCAR structure_sha256 in the original training CSV."
+                " For matching neutral periodic ASE_EMT energy labels only, selection_structures.emt_feedback"
+                " accepts prepare or a pinned sample-ID map of successful local EMT screen results."
+                " Check emt_feedback.csv_preview; no execution or writing by this tool."
                 " Include additional_sources for other DOS workdirs; multiple batches rehash only selected XML."
                 " For same-pool matrix or joint feedback, add feedback.next_round={} to carry holds and"
                 " unallocated budget forward. Reuse receipt.next_round.parameters with the original rows"
@@ -1034,7 +1037,17 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                             plan = receipt.get("acquisition" if grouped else "plan")
                             if not plan:
                                 raise ValueError("selected_structures_require_acquisition")
-                        receipt = dict(receipt, selection_structures=selected_structures(project, raw, plan, options))
+                        binding = selected_structures(project, raw, plan, options)
+                        receipt = dict(receipt, selection_structures=binding)
+                        if options.emt_feedback is not None:
+                            from servers.ml_emt_feedback import emt_feedback
+
+                            if (options.samples != "mixed_csv" or options.task_family != "static"
+                                    or not all(options.periodic_boundary_flags) or options.incar_overrides):
+                                raise ValueError("emt_feedback_requires_periodic_static_mixed_csv_without_overrides")
+                            receipt["emt_feedback"] = emt_feedback(
+                                project, arguments["request"], raw["artifact"], binding, options.emt_feedback,
+                            )
                     return _preview_result(
                         operation, mode, receipt=receipt,
                         prediction_executed=receipt.get("cache_status") not in ("hit", "coalesced"),
