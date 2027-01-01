@@ -15,7 +15,7 @@ description: Route Chem Compute research questions by intent, coordinate MCP job
 | --- | --- | --- |
 | 作业为什么还在排队？能接着跑吗？ | [chem-real-compute-orchestration](../chem-real-compute-orchestration/SKILL.md) | 仅查状态不加载引擎指南，不提交或重跑。 |
 | 切出（111）晶面，把 CO 放到桥位 | [chem-scientific-modeling](../chem-scientific-modeling/SKILL.md) | 只建模不启动优化。 |
-| 水分子的哪条红外带最强？ | [从振动模式到红外强度](references/workflows.md#从振动模式到红外强度) | 先查已有 IR 强度，缺失时用偶极导数计算；等高示意不能比较峰强。 |
+| 水分子的哪条红外带最强？为什么谱峰都一样高？ | [从振动模式到红外强度](references/workflows.md#从振动模式到红外强度) | 先查已有 IR 强度，缺失时用偶极导数计算；等高示意不能比较峰强。 |
 | 小分子优化后是极小值吗，有哪些振动模式？ | [优化到谐频](references/workflows.md#优化到谐频) | 核对终态梯度和同一几何的振动模式；只有频率不能推断 IR 强度。 |
 | 这个孤立分子在给定几何下的单点能是多少？ | [本地分子单点](references/workflows.md#local-molecular-single-point) | 沿用指定方法和引擎。未指定引擎时可核对已安装的 PySCF，不默认改用它。 |
 | 从 chk 续算，扫二面角再看虚频 | [chem-gaussian-real-compute-runbook](../chem-gaussian-real-compute-runbook/SKILL.md) | 按 chk、gjf 或 Link1 等线索识别。 |

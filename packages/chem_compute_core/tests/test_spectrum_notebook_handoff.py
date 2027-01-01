@@ -135,3 +135,53 @@ def test_stretch_comparison_maps_rotated_isotopologue_and_does_not_match_by_orde
         assert result["xy"] and result["right_spectrum"]["xy"]
         assert result["stretch_review"]["status"] == "unassigned"
         assert "delta_frequency_cm1" not in result["stretch_review"]
+
+
+def test_replay_ir_skill_pairs_dipoles_with_signed_modes(tmp_path, monkeypatch):
+    import hashlib
+    import runpy
+    from pathlib import Path
+
+    pytest.importorskip("pyscf")
+    import numpy as np
+    from pyscf import gto
+    from pyscf.data.nist import BOHR
+    from pyscf.hessian.thermo import harmonic_analysis
+
+    skill = Path(__file__).resolve().parents[3] / ".codex/skills/chem-real-compute-orchestration"
+    replay = runpy.run_path(str(skill / "scripts/ir_from_dipoles.py"))["replay"]
+    monkeypatch.chdir(tmp_path)
+    # Synthetic two-body spring, no electronic calculation.
+    atoms = [["H", [0, 0, 0]], ["F", [0, 0, 1]]]
+    mol = gto.M(atom=atoms, basis="sto-3g", verbose=0, parse_arg=False)
+    h = np.zeros((2, 2, 3, 3))
+    h[:, :, 2, 2] = [[1, -1], [-1, 1]]
+    modes = harmonic_analysis(mol, h, mass=np.array([1., 19.]), imaginary_freq=False)
+    model = dict(method="synthetic", basis="spring", charge=0, spin=0)
+    freq = modes["freq_wavenumber"].tolist()
+    log = dict(**model, initial=dict(atom=atoms), final_A=mol.atom_coords(unit="Angstrom").tolist(),
+               frequencies_cm1=freq, converged=True, masses=[1, 19])
+    Path("opt.log").write_text(json.dumps(log))
+    np.save("h.npy", h)
+    hashes = {p: hashlib.sha256(Path(p).read_bytes()).hexdigest() for p in ("opt.log", "h.npy")}
+    row = dict(mode_1based=1, wavenumber_cm1=freq[0], q=(-modes["norm_mode"][0]).tolist(),
+               values=[dict(step_bohr_sqrt_u=t, plus_D=[0, 0, t*BOHR], minus_D=[0, 0, -t*BOHR])
+                       for t in (.002, .001)])
+
+    def check():
+        data = json.dumps(dict(inputs=hashes, rows=[row])).encode()
+        Path("ir.json").write_bytes(data)
+        return replay(dict(log="opt.log", hessian="h.npy", dipoles="ir.json", model=model,
+                           sha256={**hashes, "ir.json": hashlib.sha256(data).hexdigest()}))
+
+    assert check()["lines"][0]["km_mol"] == pytest.approx(42.255)
+    assert check()["peaks"] == [dict(frequency=freq[0], intensity=1)]
+    row["values"].pop()
+    with pytest.raises(ValueError, match="two distinct"):
+        check()
+    row["q"][0][2] += 1
+    with pytest.raises(ValueError, match="identity"):
+        check()
+    Path("opt.log").write_text("different geometry")
+    with pytest.raises(ValueError, match="digest mismatch"):
+        check()

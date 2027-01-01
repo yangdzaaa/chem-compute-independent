@@ -120,6 +120,16 @@ prepare an explicit revision. Do not substitute a sibling POSCAR.
 2. 用中心差分求导，分母为 `2 * h * BOHR`（`pyscf.data.nist.BOHR` 为 Å/Bohr）。三个分量的导数平方和单位为 D²/(Å²·u)。例中比较 h=0.002 与 0.001。弱峰需看绝对误差，步长敏感时先检查 SCF 精度。可用 [ASE Infrared](https://docs.ase-lib.org/_modules/ase/vibrations/infrared.html) 独立对笛卡尔力和偶极作差分核对模式及强度，输入力为 eV/Å，偶极为 eÅ；其 `intensity_prefactor("km/mol")` 可换算积分强度。这不是独立电子结构方法或实验验证。
 3. `spectroscopy_broaden_ir` 接收峰高。用相同半高全宽时，可除以最大非零强度，按模式一一传 `frequency` 和 `intensity`，显式保留零强度，纵轴标为相对强度。全零时不归一化。宽度不同则不能直接用积分强度代峰高。区分离散强度与重叠后曲线峰高，说明模型、质量、未缩放谐频和展宽设置。
 
+**复用已存的 PySCF 正负位移偶极，不再算电子结构。** 仅有优化结构和波数（即使还有 Hessian）不能求红外强度。先查原始积分强度、带单位的偶极导数或以下成对偶极。都没有时，可只传不带 intensity 的峰位给 `spectroscopy_broaden_ir`，注明 `missing_intensity_unit_height_preview` 是等高示意；不要将真实强度和占位值混画。若需补算，只补缺的偶极响应，保留每次 SCF 收敛与计算条件证据。
+
+已有下列三件套时，用 [ir_from_dipoles.py](../scripts/ir_from_dipoles.py) 复核。不是任意引擎日志解析器。先查原始回执，确认同一孤立分子、同级同态同原子序、无约束收敛末帧、同质量、固定坐标轴，且所有位移 SCF 成功。文件摘要绑定不能替代这些核查。
+
+- 末行是 JSON 的优化记录：`method,basis,charge,spin,converged,initial.atom,final_A,masses,frequencies_cm1`。初始 atom 仅用于原子数；末帧坐标 Å、质量 u、波数未缩放。
+- PySCF 数值 `.npy` Hessian，形状 (N,N,3,3)，单位 Eh/Bohr²。
+- 偶极 JSON：`inputs` 为以上两文件原文件名到 SHA256 的映射；`rows` 每模式包含 `mode_1based,wavenumber_cm1,q`（原始 norm_mode）及 `values` 数组。每项含 `step_bohr_sqrt_u,plus_D,minus_D`，后两者各三分量；至少两个不同正步长。脚本重算导数而不采信缓存强度。
+
+把已核三文件原样置于授权干净工作目录；用现有 `local_run_python_env` 选有 PySCF 的环境，code 只传已审核的上述 Skill 脚本全文，不加载项目代码。args 仅一个 JSON 字符串，字段 `log,hessian,dipoles` 取三个本地文件名，`sha256` 为三文件名到原回执摘要的映射，`model` 为原方法记录中的 `method,basis,charge,spin`。检查退出码与 stdout 未截断，失败按提示复核缺项、模式混合或步长敏感性，不按排序凑对。保留返回的 `lines`（cm⁻¹、km/mol）和来源，直接将 `peaks` 传入 `spectroscopy_broaden_ir`，统一半高宽、覆盖所有峰位；`spectroscopy_export_xy` 导出的是相对曲线，另记展宽与单位，不是实测吸光度。
+
 ## Preserve Research Intent Before Project Tasks
 
 Match the operation before selecting an engine. Keep explicit exclusions in the
