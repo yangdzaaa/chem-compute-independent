@@ -287,7 +287,16 @@ def test_electrode_layers(tmp_path, mixed):
     deck = tmp_path / "packmol.inp"
     deck.write_text(plan["input"])
     with deck.open() as source:
-        subprocess.run(["packmol"], stdin=source, cwd=tmp_path, timeout=15, check=True)
+        # Packmol.jl 100.4.0 can start coincident ions with multiple threads
+        # even for a fixed seed. Pin the fixture only, not the user's environment.
+        subprocess.run(
+            ["packmol"],
+            stdin=source,
+            cwd=tmp_path,
+            timeout=15,
+            check=True,
+            env={**os.environ, "JULIA_NUM_THREADS": "1"},
+        )
     packed = [
         (line[12:16].strip(), float(line[46:54]) / 10)
         for line in (tmp_path / "packed.pdb").read_text().splitlines()

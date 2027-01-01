@@ -1139,7 +1139,7 @@ OpenMM 本地双种子调用共用解析后的输入，每个种子独立构造�
 
 转为周期结构起点时，调用 `structure_convert_with_ase`，把已核验的 `final_frame.path` 传给 `input_path`，指定 `input_format="extxyz"`、`frame=0`、`output_format="vasp"`，用尚不存在的 POSCAR 绝对路径作为 `output_path`。回读并逐项对照元素顺序、晶胞和笛卡尔坐标。混合体系正式建模前还需核对元素分组、赝势顺序及原子映射，重新设置约束、电荷和自旋。
 
-- 在 `parameters.packmol.components` 中，固定电极使用 `fixed=true`、`count=1` 和已定位的 PDB。流动组分可指定 `z_nm=[lo,hi]`，按接触留边前的区域几何体积取整。对照区域浓度 `region_mol_L` 和整盒浓度 `nominal_mol_L`。Packmol 盒为正交盒。固定块或分层装箱时请保留 `conversion_argv` 的 `-noc`，避免 editconf 重新居中。已有倾斜 GRO 可单独配合 TOP 和 `parameters.cutoff_nm` 核验最低盒高、约束和力场类型。查看 `atom_blocks` 的零基起点和不含终点的索引范围。
+- 在 `parameters.packmol.components` 中，固定电极使用 `fixed=true`、`count=1` 和已定位的 PDB。流动组分可指定 `z_nm=[lo,hi]`，按接触留边前的区域几何体积取整。对照区域浓度 `region_mol_L` 和整盒浓度 `nominal_mol_L`。Packmol 盒为正交盒。记录版本和线程数；Packmol.jl 100.4.0 多线程混盐装箱若报 NaN，可保留同一种子和几何约束，在空目录备齐模板后用 `JULIA_NUM_THREADS=1 packmol < packmol.inp` 重试，仍需复核坐标与最小间距。固定块或分层装箱时请保留 `conversion_argv` 的 `-noc`，避免 editconf 重新居中。已有倾斜 GRO 可单独配合 TOP 和 `parameters.cutoff_nm` 核验最低盒高、约束和力场类型。查看 `atom_blocks` 的零基起点和不含终点的索引范围。
 
 #### 比较已保存的生产时序报告
 
