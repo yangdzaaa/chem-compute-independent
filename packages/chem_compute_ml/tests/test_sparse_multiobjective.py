@@ -541,6 +541,28 @@ def test_sparse_static_preview_skips_claimed_work_and_matches_pinned_slab(panel,
     assert first["anchor_site"] == other["anchor_site"]
     assert first["anchor_site"]["kind"] == "ontop"
     assert [first["anchor_site"]["site_id"]] == first["candidate"]["metadata"]["site_ids"]
+    from _mcp_router_helpers import load_chem_mcp_server
+
+    opts = panel["completion_preview"]
+    opts["adsorbates"].append(guest.model_dump(mode="json"))
+    opts["emt_screen"] = []
+    pending, missing = call(panel)["receipt"]["items"]
+    assert missing["status"] == "missing_substrate" and "preview_call" not in pending
+    command = pending["screening_call"]
+    assert command["arguments"]["top_k"] == 1
+    scores = load_chem_mcp_server().chem_compute_call_tool(dict(**command, execution_mode="assist"))["result"]
+    opts["adsorbates"].reverse()
+    opts["emt_screen"] = [_save(tmp_path / "poses.json", scores)]
+    picked = call(panel)["receipt"]["items"][0]
+    assert picked["receipt_checked"] and "screening_call" not in picked
+    assert picked["completion_key"] == first["completion_key"]
+    assert picked["selected_candidate_id"] == scores["ranking"][0]["candidate_id"]
+    assert sorted(p["status"] for p in picked["poses"]) == ["alternative", "selected"]
+    expected = next(v for v in (first, other) if v["candidate"]["candidate_id"] == picked["selected_candidate_id"])
+    assert picked["preview_call"] == expected["preview_call"]
+    opts["emt_screen"] = [_save(tmp_path / "misranked.json", dict(scores, ranking=scores["ranking"][::-1]))]
+    assert "receipt_mismatch" in call(panel)["message"]
+    opts["emt_screen"] = []
     panel["completion_preview"]["existing"] = {first["completion_key"]: "in_flight", second["completion_key"]: "receipt"}
     skipped = call(panel)["receipt"]["items"]
     assert [r["status"] for r in skipped] == ["in_flight", "receipt"]

@@ -75,7 +75,8 @@ def _call(project: Path, key: str, item: JsonDict, plan: str) -> JsonDict:
     ))
 
 
-def _energy(key: str, call: JsonDict, data: JsonDict, version: str) -> JsonDict:
+def checked_emt_scores(key: str, call: JsonDict, data: JsonDict, version: str) -> JsonDict:
+    """Replay a pinned, unoptimized screening handoff against the original manifest, not supplied ranks."""
     from chem_compute_vasp.modeling.screening import (
         CandidateScreeningReceipt,
         StructureScreeningRequest,
@@ -92,24 +93,32 @@ def _energy(key: str, call: JsonDict, data: JsonDict, version: str) -> JsonDict:
     result = CandidateScreeningReceipt.model_validate(data["prescreen_receipt"])
     if not result.created_at <= datetime.now(UTC) < result.expires_at:
         raise ValueError("emt_screening_receipt_not_current:" + key)
-    score = result.candidate_scores[0]
+    scores = {score.candidate_id: score.score for score in result.candidate_scores}
+    if scores.keys() != {entry.candidate_id for entry in request.manifest.candidates}:
+        raise ValueError("emt_screening_receipt_mismatch:" + key)
     expected = CandidateScreeningReceipt.issue(
-        manifest=request.manifest, request=request, score_values={key: score.score},
+        manifest=request.manifest, request=request, score_values=scores,
         backend_version=version, created_at=result.created_at,
     )
     output_ref = screening_output_ref(expected)
     preview = build_vasp_candidate_prepare_preview(manifest=request.manifest, receipt=expected, output_ref=output_ref)
     checks = dict(
         input_sha256=expected.manifest_sha256, manifest_sha256=expected.manifest_sha256,
-        manifest_id=expected.manifest_id, prescreen_output_sha256=expected.output_sha256,
+        manifest_id=expected.manifest_id, prescreen_output_sha256=expected.output_sha256, top_k=request.top_k,
         prescreen_receipt=expected.model_dump(mode="json"), prescreen_output_ref=output_ref.model_dump(mode="json"),
         vasp_prepare_preview=preview.model_dump(mode="json"), output_sha256=preview.output_sha256,
-        ranking=[dict(candidate_id=key, rank=1, score=score.score, unit="eV", structure_sha256=score.structure_sha256)],
+        ranking=[dict(candidate_id=s.candidate_id, rank=s.rank, score=s.score, unit="eV",
+                      structure_sha256=s.structure_sha256) for s in expected.candidate_scores],
     )
     if digest({k: data.get(k) for k in checks}) != digest(checks):
         raise ValueError("emt_screening_receipt_mismatch:" + key)
-    return dict(energy_ev=score.score, snapshot_sha256=score.structure_sha256,
-                manifest_sha256=result.manifest_sha256, receipt_sha256=result.output_sha256)
+    return dict(ranking=checks["ranking"], manifest_sha256=result.manifest_sha256, receipt_sha256=result.output_sha256)
+
+
+def _energy(key: str, call: JsonDict, data: JsonDict, version: str) -> JsonDict:
+    checked = checked_emt_scores(key, call, data, version)
+    score, = checked.pop("ranking")
+    return dict(energy_ev=score["score"], snapshot_sha256=score["structure_sha256"], **checked)
 
 
 def _update(

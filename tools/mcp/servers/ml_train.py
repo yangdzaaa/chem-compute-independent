@@ -536,6 +536,10 @@ def tools() -> list[ToolSpec]:
                 "Use LocalStructureSnapshot arrays: pin slab.content_sha256 as subject.source_sha256 before planning, "
                 "guest.structure_id=Eads-<ordered symbols> matching target.name, guest atom 0 as anchor. "
                 "Map known completion keys to in_flight or receipt in existing ({} if none)."
+                " Optional completion_preview.emt_screen=[] groups alternative guest snapshots of the same ID "
+                "per missing label. Review each screening_call separately. Replay with emt_screen set to a list of "
+                "{receipt_path,expected_file_sha256} for the saved local results to obtain one static preview "
+                "per screened slot. No EMT score becomes a label."
                 " Optional energy_contrast compares left minus right in eV when both energy_kind and each"
                 " paired observation reaction_context match. Supply degeneracy_ev before evaluation;"
                 " omit objectives to disable ranks. For a raw-unit linear comparison only set"
@@ -742,7 +746,9 @@ def _evaluation_schema() -> JsonDict:
             fields["feature_matrix"] = {"oneOf": [fields["feature_matrix"], SavedElectronic.model_json_schema()]}
         if model is SparseMultiobjective:
             body["properties"]["previous_panel"] = SavedRegression.model_json_schema()
-            body["properties"]["completion_preview"] = SparsePreview.model_json_schema()
+            preview = _dataset_schema("completion_preview", SparsePreview)
+            regression["$defs"].update(preview["$defs"])
+            body["properties"]["completion_preview"] = preview["properties"]["completion_preview"]
         if model is PredictGrouped:
             fields = body["properties"]
             fields["feature_matrices"] = {"oneOf": [
