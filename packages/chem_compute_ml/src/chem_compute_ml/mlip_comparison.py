@@ -254,6 +254,17 @@ def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:
             models = [model for model in models if model not in mixed]
         if not candidates:
             continue
+        # As for aligned frames, renaming one checkpoint cannot give it
+        # another vote. Reject the group rather than arbitrarily choosing a copy.
+        owners = {}
+        for results in candidates.values():
+            for model, item in results.items():
+                digest = item["source"].get("weights_sha256")
+                if isinstance(digest, str) and re.fullmatch("[0-9a-fA-F]{64}", digest):
+                    owners.setdefault(digest.lower(), set()).add(model)
+        if any(len(names) > 1 for names in owners.values()):
+            issues.append(dict(comparison_group=group, reason="duplicate_weight_alias"))
+            continue
         compositions = {
             tuple(sorted(item["source"]["geometry"]["species"]))
             for row in candidates.values()

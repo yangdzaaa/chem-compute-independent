@@ -171,6 +171,23 @@ def test_species_order_contradiction_invalidates_stale_digest(changed):
         assert result["issues"][0]["reason"] == "ordered_species_mismatch"
 
 
+def test_duplicate_checkpoint_cannot_break_a_consensus_tie():
+    args = inputs()
+    rows = args["result_rows"]
+    for row in rows:
+        row["weights_sha256"] = row["model"].lower() * 64
+    original = mlip_compare_model_agreement(args)["comparisons"][0]
+    assert original["consensus_top_k_candidate_ids_including_boundary_ties"] == ["0", "1", "2"]
+    rows.extend([
+        dict(row, model="C", model_ref="copy", weights_sha256="A" * 64)
+        for row in rows if row["model"] == "A"
+    ])
+    result = mlip_compare_model_agreement(args)
+    assert result["status"] == "blocked"
+    assert result["issues"][0]["reason"] == "duplicate_weight_alias"
+    assert not result["comparisons"] and not result["physical_agreement"]
+
+
 def test_identical_weight_aliases_across_score_sources():
     rows = inputs()["result_rows"]
     duplicate = dict(rows[0])
