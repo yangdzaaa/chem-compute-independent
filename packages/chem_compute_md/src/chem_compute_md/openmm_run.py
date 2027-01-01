@@ -5,6 +5,8 @@ import hashlib
 import json
 import math
 import os
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from itertools import pairwise
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -345,6 +347,36 @@ def _equilibrate(sim, barostat, positions, protocol, seed):
     }
 
 
+@contextmanager
+def _trr_writer(md: Any, path: Path) -> Iterator[Callable[..., None]]:
+    """Write coordinates in native nm and ps, including in non-ASCII workdirs."""
+    try:
+        writer = md.open(str(path), "w")
+    except UnicodeEncodeError:
+        if str(path).isascii():
+            raise
+        try:
+            from MDAnalysis.lib.formats.libmdaxdr import TRRFile  # type: ignore[import-untyped]
+        except ImportError as exc:
+            raise ValueError(
+                "MDTraj could not open this TRR path. Install MDAnalysis for "
+                "non-ASCII output paths and resume with the same inputs."
+            ) from exc
+
+        # Use the same private staging directory and the same raw XDR layout:
+        # coordinates and box only, no velocity or force arrays.
+        with TRRFile(str(path), "w") as raw:
+
+            def write(positions: Any, *, time: Any, step: Any, box: Any) -> None:
+                for x, t, s, cell in zip(positions, time, step, box, strict=True):
+                    raw.write(x, None, None, cell, int(s), float(t), 0.0, len(x))
+
+            yield write
+    else:
+        with writer:
+            yield writer.write
+
+
 def _write_segment(directory, sim, protocol, barostat, stop, fixed_cell=None, charges=None):
     import mdtraj as md
     import numpy as np
@@ -364,7 +396,7 @@ def _write_segment(directory, sim, protocol, barostat, stop, fixed_cell=None, ch
     steps = np.empty(capacity, dtype=np.int32)
     saved = 0
     with (
-        md.open(str(directory / "trajectory.trr"), "w") as trajectory,
+        _trr_writer(md, directory / "trajectory.trr") as write_frames,
         (directory / "thermo.tsv").open("w") as thermo,
     ):
         thermo.write("\t".join(FIELDS + (CURRENT_FIELDS if charges is not None else [])) + "\n")
@@ -394,7 +426,7 @@ def _write_segment(directory, sim, protocol, barostat, stop, fixed_cell=None, ch
             if saved == capacity or step == stop:
                 if not all(np.isfinite(v[:saved]).all() for v in (positions, cells, times)):
                     raise ValueError("OpenMM output exceeds TRR single precision range")
-                trajectory.write(
+                write_frames(
                     positions[:saved],
                     time=times[:saved],
                     step=steps[:saved],
@@ -557,10 +589,11 @@ def _export_final_frame(seed_dir, numbers, run, sim, protocol, *, gro_source=Non
     from openmm import unit
 
     from chem_compute_md.online import check_trr_records
+    from chem_compute_md.trajectory_stream import _open_xdr
 
     last = run["segments"][-1]
     records = check_trr_records(last["path"], sim.system.getNumParticles())
-    with md.open(last["path"], "r") as reader:
+    with _open_xdr(md, last["path"]) as reader:
         if len(reader) != records or records != protocol.segment_steps // protocol.output_stride:
             raise ValueError("unexpected final TRR frame count")
         reader.seek(len(reader) - 1)

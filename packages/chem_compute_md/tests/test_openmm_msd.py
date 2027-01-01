@@ -427,7 +427,8 @@ def test_virtual_site_offsets_do_not_compact_particle_indices():
             list(expand_blocks([block | dict(virtual_sites_local=offsets)], 9))
 
 
-def test_native_gromacs_water_names(tmp_path, monkeypatch):
+@pytest.mark.parametrize("unicode_path", [False, True])
+def test_native_gromacs_water_names(tmp_path, monkeypatch, unicode_path):
     pytest.importorskip("openmm")
     md = pytest.importorskip("mdtraj")
     monkeypatch.setenv("OPENMM_CPU_THREADS", "1")
@@ -467,6 +468,14 @@ def test_native_gromacs_water_names(tmp_path, monkeypatch):
         engine(execute=False)["topology"]["system_sha256"]
         == normalized["topology"]["system_sha256"]
     )
+    if unicode_path:
+        pytest.importorskip("MDAnalysis")
+        target = tmp_path / "03_计算" / "水"
+        target.parent.mkdir()
+        args["output_dir"] = str(target)
+        started = engine(max_segments=1)
+        assert started["status"] == "partial"
+        assert started["replicas"][0]["new_segments"] == 1
     done = engine()
     assert done["status"] == "ok", str(done)[:500]
     export = done["replicas"][0]["final_gro"]
@@ -479,6 +488,24 @@ def test_native_gromacs_water_names(tmp_path, monkeypatch):
     result = chem_compute_call_tool(
         dict(server="md-analysis", tool="md_analysis_interface", arguments=inputs)
     )["result"]
+    paths = inputs["paths"]
+    if unicode_path:
+        from chem_compute_md.online import check_trr_records
+        from MDAnalysis.lib.formats.libmdaxdr import TRRFile
+
+        assert done["replicas"][0]["reused_segments"] == 1
+        replay = engine(max_segments=0, export_final_gro=False)
+        assert not replay["execution_performed"]
+        assert replay["analysis_inputs"] == inputs
+        ascii_paths = []
+        for i, path in enumerate(paths):
+            assert check_trr_records(path, 6) == 4
+            with TRRFile(path, "r") as source:
+                assert all(frame.hasx and not frame.hasv and not frame.hasf for frame in source)
+            copy = tmp_path / f"segment-{i}.trr"
+            copy.write_bytes(Path(path).read_bytes())
+            ascii_paths.append(str(copy))
+        paths = ascii_paths
     np.testing.assert_allclose(
-        result["block_msd"]["nonaffine_msd_nm2"], _reference(md, inputs["paths"]), atol=1e-14
+        result["block_msd"]["nonaffine_msd_nm2"], _reference(md, paths), atol=1e-14
     )

@@ -179,3 +179,23 @@ def test_multiframe_gro_never_starts_and_old_checkpoints_are_read_only(tmp_path,
     assert replay["thermo_inputs"] == old["thermo_inputs"]
     assert engine()["status"] == "BLOCK"
     assert snapshot() == before
+
+
+def test_unicode_trr_matches_ascii_coordinate_records(tmp_path):
+    md = pytest.importorskip("mdtraj")
+    pytest.importorskip("MDAnalysis")
+    from chem_compute_md.openmm_run import _trr_writer
+
+    xyz = np.random.default_rng(23).random((5, 6, 3)).astype("f")
+    steps = np.arange(5, dtype=np.int32) * 3 + 21
+    times = (steps * 0.001).astype("f")
+    cells = np.tile(
+        np.array([[2.3, 0, 0], [0.21, 2.4, 0], [-0.27, 0.33, 2.5]], dtype="f"), (5, 1, 1)
+    )
+    cells[:, 2, 2] += times
+    ascii_path, localized = tmp_path / "plain.trr", tmp_path / "轨迹.trr"
+    for path in (ascii_path, localized):
+        with _trr_writer(md, path) as write:
+            for batch in (slice(0, 3), slice(3, None)):
+                write(xyz[batch], time=times[batch], step=steps[batch], box=cells[batch])
+    assert localized.read_bytes() == ascii_path.read_bytes()
