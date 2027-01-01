@@ -1337,3 +1337,48 @@ def test_pair_group_skill_example_stdio(tmp_path):
     finally:
         server.kill()
         server.wait()
+
+
+def test_site_pair_uses_each_dos_frame_and_checks_declared_structure(tmp_path):
+    from copy import deepcopy
+    from xml.etree import ElementTree as ET
+
+    args = paired_inputs(tmp_path)
+    config = args["dataset"]
+    config.pop("study")
+    config.update(components=["occupied"], dos_windows=[dict(reference="fermi", window_ev=[-1, 0])])
+    samples = args["dos_batch"]["samples"]
+    for item, role in zip(samples, ["clean", "adsorbed", "stale", "missing"], strict=True):
+        spec = config["files"][item["id"]]
+        energy = spec.pop("energy")
+        spec["pair"].update(clean=energy["clean"], material_id=energy["material_id"])
+        source = energy["clean"] if role == "clean" else item
+        path = tmp_path / source["path"]
+        root = ET.parse(path).getroot()
+        calculation = root.find("calculation")
+        if role == "missing":
+            item.pop("evidence")
+            calculation.remove(calculation.find("structure"))
+        elif role == "stale":
+            calculation.find("structure/varray/v").text = ".2 0 0"
+        else:
+            tail = deepcopy(calculation)
+            tail.remove(tail.find("dos"))
+            root.insert(list(root).index(calculation) + 1, tail)
+            tail.find("structure/varray/v").text = ".2 0 0"
+            root.find("structure[@name='finalpos']/varray/v").text = ".2 0 0"
+        path.write_bytes(ET.tostring(root))
+        source["source_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+
+    result = load_mcp_module("servers.electronic_post").sumo_band_dos_render(args)
+    assert len(result["sources"]) == 4
+    pairs = result["paired_changes"]
+    assert pairs["errors"] == {
+        "3": "adsorbed_structure_evidence_mismatch",
+        "4": "adsorbed_dos_structure_unavailable",
+    }
+    for key, role in (("1", "clean"), ("2", "adsorbed")):
+        record = pairs["records"][key]
+        assert record["dos_calculations_1based"] == {"clean": 1, "adsorbed": 1}
+        assert record["dos_frame_issues"] == {role: "dos_not_final_calculation"}
+        assert record["changes"]["pdos_window.1.metal.s.unpolarized.states"]["delta"] == -1

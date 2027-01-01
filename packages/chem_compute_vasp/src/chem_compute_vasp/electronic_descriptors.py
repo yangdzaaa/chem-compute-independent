@@ -249,7 +249,14 @@ def site_dos_curves(root, sample, options, *, verified=None):
     if hasattr(run, "dos_calculation"):
         frame = info["dos_frame"] = {"calculation_1based": run.dos_calculation}
         if run.dos_structure is not None:
+            from copy import copy
+
+            # Convergence of a later calculation does not describe this spectrum.
+            spectrum = copy(run)
+            spectrum.ionic_steps = run.ionic_steps[:run.dos_calculation]
             frame.update(
+                electronic_converged=bool(spectrum.converged_electronic),
+                is_last_calculation=run.dos_calculation == len(run.ionic_steps),
                 fractional=run.dos_structure.frac_coords.tolist(),
                 lattice_angstrom=run.dos_structure.lattice.matrix.tolist(),
             )
@@ -397,7 +404,7 @@ def compare_doscar_xml(root, request, structure, table, options, *, cache):
             raise ValueError("doscar_comparison_xml_invalid") from exc
         return json.dumps([info, rows], allow_nan=False)
 
-    key = ["doscar_xml.v5", reference, selectors]
+    key = ["doscar_xml.v6", reference, selectors]
     info, rows = json.loads(cache.get(key, compute) if cache else compute())
     unchanged([verified])
     if len(info["symbols"]) != table["ion_count"]:
@@ -1145,7 +1152,7 @@ def dos_batch(root: Path, options: dict, *, reuse=None, cache=None) -> dict[str,
                             return source, by_selection
 
                         source, records = cache.selections(
-                            ["dos_curves.v11", physical_key, context], recipe["selections"], read_missing
+                            ["dos_curves.v12", physical_key, context], recipe["selections"], read_missing
                         )
                         return json.dumps(summarize_dos(source, records, recipe), allow_nan=False)
                     return cached_rows(
@@ -1156,7 +1163,7 @@ def dos_batch(root: Path, options: dict, *, reuse=None, cache=None) -> dict[str,
                     )
 
                 info, records = json.loads(
-                    cache.get(["dos.v19", physical_key, recipe], compute) if cache else compute()
+                    cache.get(["dos.v20", physical_key, recipe], compute) if cache else compute()
                 )
                 unchanged([verified])
                 if cache:

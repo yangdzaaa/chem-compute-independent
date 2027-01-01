@@ -1837,6 +1837,7 @@ def material_dataset(root, batch, config, *, cache=None, clean_run=False):
             feature_source,
             material_dataset,
             survey,
+            base.get("source_checks", {}),
             {
                 key: dict(zip(units, reasons, strict=True))
                 for key, reasons in zip(matrix["samples"], missing, strict=True)

@@ -276,8 +276,16 @@ def paired_bond_set(clean, adsorbed, ids, images, geometry, orbital_mismatch):
     }
 
 
+def spectrum_geometry(source, role):
+    """Never substitute finalpos or a later SCF result for the DOS calculation."""
+    frame = source.get("dos_frame", {})
+    if "fractional" not in frame:
+        raise ValueError(role + "_dos_structure_unavailable")
+    return {**source, "fractional": frame["fractional"], "lattice_angstrom": frame["lattice_angstrom"]}
+
+
 def one(
-    root, batch, config, cache, ads, row, audit, units, components, render, ads_survey, ads_missing
+    root, batch, config, cache, ads, row, audit, units, components, render, ads_survey, ads_missing, ads_structure
 ):
     import numpy as np
 
@@ -301,6 +309,9 @@ def one(
         raise ValueError("adsorbed_site_conflict")
     if "static_evidence" in audit["issues"]:
         raise ValueError("adsorbed_static_evidence_unverified")
+    if ads_structure and ads_structure.get("status") != "matched":
+        raise ValueError("adsorbed_structure_evidence_mismatch")
+    ads = spectrum_geometry(ads, "adsorbed")
     ids = pair["clean_to_adsorbed"]
     site = pair["site"]
     if sorted(ids) != sorted(set(range(1, len(ads["symbols"]) + 1)) - set(meta["atoms"])):
@@ -363,7 +374,16 @@ def one(
     )
     if not result["sources"]:
         raise ValueError(result["errors"][0]["reason"])
-    clean = result["sources"][0]
+    data = result["dataset"]
+    clean_structure = data["source_checks"].get(cid, {}).get("structure", {})
+    if "structure" in pair and clean_structure.get("status") != "matched":
+        raise ValueError("clean_structure_evidence_mismatch")
+    clean = spectrum_geometry(result["sources"][0], "clean")
+    unaligned = {
+        role: src["dos_energy_alignment"]["reason"]
+        for role, src in (("clean", clean), ("adsorbed", ads))
+        if src["dos_energy_alignment"]["status"] != "matched"
+    }
     shifts, images = mapping(ads, clean, meta["atoms"], pair)
     geometry = (
         mapping_analysis(
@@ -380,7 +400,8 @@ def one(
     surface_reason = surface_pair_reason(clean, ads, clean_surface, ads_surface, ids, images)
     normalize = config.get("cell_dos_normalization", "per_cell")
     if any(
-        s["method_issues"] or not s["electronic_converged"] or not s["ionic_converged"]
+        s["method_issues"] or not s["dos_frame"]["electronic_converged"]
+        or (s["dos_frame"]["is_last_calculation"] and not s["ionic_converged"])
         for s in (ads, clean)
     ):
         raise ValueError("method_or_convergence_unconfirmed")
@@ -390,12 +411,9 @@ def one(
         or any(ads["potential_titles"].get(el) != t for el, t in clean["potential_titles"].items())
     ):
         raise ValueError("pair_method_mismatch")
-    data = result["dataset"]
     old = data["sources"][cid]
     if "static_evidence" in old["issues"]:
         raise ValueError("clean_static_evidence_unverified")
-    if "structure" in pair and data["source_checks"][cid]["structure"]["status"] != "matched":
-        raise ValueError("clean_structure_evidence_mismatch")
     clean_static, ads_static = old.get("static_evidence"), audit.get("static_evidence")
     if bool(clean_static) != bool(ads_static):
         raise ValueError("incomplete_pair_static_evidence")
@@ -403,7 +421,7 @@ def one(
     vacuum_conflict = potential_types[0] != potential_types[1]
     if clean_static:
         vacuum_conflict |= clean_static["local_potential"] != ads_static["local_potential"]
-    axis_check = spin_alignment(
+    axis_check = "unobserved" if unaligned else spin_alignment(
         old.get("moments_mu_b"),
         audit.get("moments_mu_b"),
         ids,
@@ -589,6 +607,10 @@ def one(
                 change.update(delta=None, reason="spin_channel_sign_alignment_unverified")
     for name, change in changes.items():
         component = change["source_component"]
+        if unaligned and not change["reason"] and (
+            component not in {"dos", "occupied"} or change.get("reference") != "fermi"
+        ):
+            change.update(delta=None, reason="dos_companion_frame_unverified")
         if spin_dependent(name, component):
             if not change["reason"] and frame_status["spin_axis"] in {"mismatch", "one_side_undeclared"}:
                 change.update(delta=None, reason="spin_axis_incompatible")
@@ -616,8 +638,9 @@ def one(
         for name, change in changes.items():
             if not change["reason"] and spin_dependent(name, change["source_component"]):
                 change.update(delta=None, reason="ambiguous_spin_mapping")
-    clean_structure = data["source_checks"].get(cid, {}).get("structure", {})
     return dict(
+        dos_calculations_1based={k: s["dos_frame"]["calculation_1based"] for k, s in (("clean", clean), ("adsorbed", ads))},
+        dos_frame_issues=unaligned,
         material_id=material_id,
         parent_id=meta["parent_id"],
         facet=pair["facet"],
@@ -750,7 +773,7 @@ def window_changes(
 
 
 def compare(
-    root, batch, config, cache, sources, rows, audit, units, components, render, survey, missing
+    root, batch, config, cache, sources, rows, audit, units, components, render, survey, source_checks, missing
 ):
     records = {}
     errors = {}
@@ -809,6 +832,7 @@ def compare(
                 render,
                 (survey or {}).get("records", {}).get(key, {}),
                 missing[key],
+                source_checks.get(key, {}).get("structure"),
             )
             records[key] = record
             if writer is None:
@@ -1042,6 +1066,8 @@ def training_handoff(paired, analysis, options, config, batch):
         if math.fsum((terms[0], -terms[1], -terms[2])) != label.get("label"):
             blockers.append(f"{key}:pair_energy_mismatch")
             continue
+        if pair["dos_frame_issues"]:
+            blockers.append(f"{key}:pair_energy_frame_unverified")
         if pair["clean_structure_status"] != "matched":
             blockers.append(f"{key}:clean_structure_evidence_required")
         contexts.add((pair["facet"], tuple(pair["adsorbate"]), pair["site"]))
