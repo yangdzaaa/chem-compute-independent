@@ -223,3 +223,61 @@ def test_proton_transfer_is_not_an_intact_oh_or_proof_of_a_reaction(tmp_path):
 def test_empty_batch_without_parent_evidence_cannot_pass():
     result = import_structure_server().structure_adsorption_batch_preflight({"structure_paths": []})
     assert result["status"] == "invalid" and not result["geometry_ready_paths"]
+
+
+def test_same_bidentate_endpoint_different_initial_contacts(tmp_path):
+    # OCO reaches either Cu neighbor of site 0, depending on the starting azimuth.
+    slab = tmp_path / "POSCAR.bare"
+    slab.write_text(
+        "L\n1\n14 0 0\n1 14 0\n2 0 24\nCu\n4\nSelective dynamics\nCartesian\n"
+        "3 3 4 T T T\n5.4 3 4 T T T\n3 5.4 4 T T T\n2 2 2 F F F\n"
+    )
+    xyz = tmp_path / "oco.xyz"
+    xyz.write_text("3\nOCO\nO 0 0 0\nC 1.2 0 .55\nO 2.4 0 0\n")
+    key = "structure_adsorption_batch_preflight"
+    args = _example(key, "paired_oco_endpoints", tmp_path)
+    args = json.loads(json.dumps(args).replace("/project/", str(tmp_path) + "/"))
+    with _router(tmp_path) as run:
+        built = run("structure_build_adsorption_sites", dict(
+            slab_path=str(slab), adsorbate_path=str(xyz), output_dir=str(tmp_path / "poses"),
+            height=1.8, placement=dict(
+                site_indices=[0], local_frame=dict(frame_indices=[0, 1, 2], outward_hint=[0, 0, 1]),
+                molecule_index=0, molecule_axis=[0, 0, 1], molecule_tangent=[1, 0, 0],
+                direction="surface_normal", azimuth_angles_deg=[0, 90],
+            ),
+        ))
+        paths = args["structure_paths"]
+        indices = list(range(7))
+        target = read(built["candidates"][1]["path"], format="vasp")
+        target.positions[4:, 2] += .03
+        for p in paths:
+            write(p, target, format="vasp", direct=True)
+        refs = args["reference"]["paths_by_structure"]
+        assert list(refs) == paths[::-1]
+        kept, moved = run(key, args)["results"]
+        assert kept["source_poscar_sha256"] == moved["source_poscar_sha256"]
+        for row, path in zip((kept, moved), paths, strict=True):
+            assert row["reference_path"] == refs[path]
+            endpoint = row["endpoint_identity"]
+            assert endpoint["reference_sha256"] == sha256(Path(refs[path]).read_bytes()).hexdigest()
+            assert row["adsorbate_indices"] == [4, 5, 6]
+            assert row["adsorption"]["fragment_contacts"][0]["denticity"] == 2
+        assert kept["endpoint_identity"]["retain_original_label"] is True
+        assert moved["endpoint_identity"]["retain_original_label"] is False
+        assert "site_migration" in moved["endpoint_identity"]["events"]
+        explicit = dict(paths_by_structure=refs, target_indices=indices)
+        assert run(key, dict(args, reference=explicit))["results"] == [kept, moved]
+        for extra in ({"path": refs[paths[0]]}, {"target_indices": indices}):
+            conflict = run(key, dict(args, reference={**args["reference"], **extra}))
+            assert len(conflict["invalid_paths"]) == 2
+        first = refs.pop(paths[0])
+        missing = run(key, args)
+        assert missing["invalid_paths"] == [paths[0]]
+        assert "endpoint_reference_path_missing" in str(missing["results"][0]["problems"])
+        assert missing["results"][1] == moved
+        Path(first).write_bytes(Path(first).read_bytes() + b"\n")
+        refs[paths[0]] = first
+        stale = run(key, args)
+        assert stale["invalid_paths"] == [paths[0]]
+        assert "candidate_manifest_requires_unique_poscar_match" in str(stale["results"][0]["problems"])
+        assert stale["results"][1] == moved

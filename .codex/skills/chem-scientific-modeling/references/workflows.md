@@ -106,6 +106,16 @@ SD 吸附物的 `mapped_adsorbate.source_ctab_atoms` 按输入顺序列出同位
 
 先看 `endpoint_identity.mapped_components` 和 `reference_comparison.events` 的断键与成键，再看接触边和 `orientation_change_deg`。跨胞倾斜 30°、N–Cu 接触不变时，仍可能有周期边界复核提示。翻转 180°、N–Cu 换成 O–Cu 且 N–O 保留时是 `anchor_switch`。N–O 断开后两端分别接触 Cu 时，`dissociation` 和 `anchor_switch` 可同时出现，此时轴夹角不再表示完整分子的转动。若只有 Cu–Cu 配位改变，按 `possible_reconstruction` 另存候选。已知结构可保留，不能把原标签直接用于这些变化后的构型。
 
+## 从多个双齿初态批量复核各自的末态
+
+同一候选清单中，两个 OCO 分别沿不同方向吸附。按任务记录用 `reference.paths_by_structure` 将每条末态路径原样对应到它自己的初始 POSCAR，不能按文件顺序、能量或末态相似性推断。只有确认所有行序未改时用 `same_order:true`；统一重排时改传 `target_indices`，映射不同则分批。不要混用共享 `reference.path`。配对由调用方声明，工具核对初始文件摘要、清单与分组，不证明计算来源。
+
+```json mcp=structure_adsorption_batch_preflight case=paired_oco_endpoints
+{"server":"structure","tool":"structure_adsorption_batch_preflight","arguments":{"structure_paths":["/project/CONTCAR.second","/project/CONTCAR.move"],"candidate_manifest_path":"/project/poses/adsorption_candidates.json","reference":{"paths_by_structure":{"/project/CONTCAR.move":"/project/poses/POSCAR.ads_00_top","/project/CONTCAR.second":"/project/poses/POSCAR.ads_01_top"},"same_order":true},"adsorption":{"ranges":{"Cu-Cu":[0.5,1.35],"Cu-O":[0.55,1.2],"C-Cu":[0.6,1.1],"O-O":[0.45,1.25],"C-O":[0.65,1.17]}}}}
+```
+
+逐行核对 `results[].reference_path`、`endpoint_identity.reference_sha256` 和 `reference_comparison.initial`、`final` 的 `fragment_contacts`。同一片段初末齿数都为 2 且 `endpoint_identity.retain_original_label=true` 才列入原双齿保留组。齿数不变也可能换位，按 `events` 分列迁移、锚点变化与失去接触。单列缺文件、映射不明和几何复核项；不要把 `geometry_ready_paths` 当作保留清单。
+
 ## 双齿吸附物的末态复核：一个锚点离开表面、单齿位姿与脱附
 
 以下示例用三行 Cu 和 O、C、O 三行吸附物，底层第 2 行全冻结。两端分别接触第 0、1 行 Cu。使用实际体系的物种、位点和结合方式确定接触范围。示例的 `ranges` 为距离与 ASE 共价半径和之比。局部修正用 `pair_ranges`，键由升序的两个零基行号拼成，如 `"1-5"`。每条 `required_contacts` 按吸附物、底物的顺序填写。

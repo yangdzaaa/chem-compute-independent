@@ -519,7 +519,21 @@ def geometry_tools(_handlers) -> list[ToolSpec]:
                             "independent geometry diagnostics, not energy or identity evidence."
                         ),
                     },
-                    "reference": {"type":"object","description":"Shared reference path and target_indices (zero-based), optional clean_slab=true."},
+                    "reference": {
+                        "type": "object",
+                        "description": (
+                            "Shared reference path and target_indices (zero-based), optional clean_slab=true. "
+                            "Alternatively with candidate_manifest_path and adsorption, paths_by_structure "
+                            "maps each exact structure_paths string to its initial POSCAR path. Specify "
+                            "same_order=true only for unchanged row order, or a shared target_indices. "
+                            "No fallback to shared path. Check each result's reference_path, endpoint_identity "
+                            "and adsorption.fragment_contacts; geometry grouping cannot transfer labels."
+                        ),
+                        "properties": {
+                            "paths_by_structure": {"type": "object", "additionalProperties": {"type": "string"}},
+                            "same_order": {"type": "boolean"},
+                        },
+                    },
                     "parent_review": {"type":"object","description":"Read-only parent evidence {parents:[{task_id,numerically_accepted,identity_valid,identity_review,original_species_status,retain_original_label,reconstruction,endpoint_identity}],cases:[{task_id,parent_task_id}]}. Optional endpoint_identity from preflight can veto but never grant acceptance. Require explicit numerical and identity acceptance. Unconfirmed species or raw donor ratios alone cannot qualify. Use empty structure_paths and adsorbate_indices to classify children only."},
                     "structure_paths": {"type": "array", "items": {"type": "string"}},
                     "potcar_path": {"type": "string"},

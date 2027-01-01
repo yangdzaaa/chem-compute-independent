@@ -149,6 +149,26 @@ def _contact_evidence(detail: JsonDict, policy: JsonDict) -> None:
     ]
 
 
+def _endpoint_reference(arguments: JsonDict, atom_count: int) -> JsonDict:
+    """Bind by the caller's exact path, before resolving paths or grouping identical geometries."""
+    reference = arguments["reference"]
+    paths = reference["paths_by_structure"]
+    if not arguments.get("candidate_manifest_path") or not isinstance(arguments.get("adsorption"), dict):
+        raise ValueError("endpoint_references_require_manifest_and_adsorption")
+    if not isinstance(paths, dict) or set(reference) - {"paths_by_structure", "same_order", "target_indices"}:
+        raise ValueError("invalid_endpoint_reference_map")
+    path = paths.get(arguments["structure_path"])
+    if not isinstance(path, str) or not path.strip():
+        raise ValueError("endpoint_reference_path_missing")
+    if reference.get("same_order") is True and "target_indices" not in reference:
+        mapping = list(range(atom_count))
+    elif "same_order" not in reference and isinstance(reference.get("target_indices"), list):
+        mapping = reference["target_indices"]
+    else:
+        raise ValueError("endpoint_reference_requires_same_order_or_target_indices")
+    return {"path": path, "target_indices": mapping}
+
+
 def structure_adsorption_preflight(arguments: JsonDict) -> JsonDict:
     structure_path = Path(str(arguments["structure_path"])).resolve()
     source = None
@@ -177,6 +197,8 @@ def structure_adsorption_preflight(arguments: JsonDict) -> JsonDict:
     reference_bytes = None
     try:
         if "reference" in arguments:
+            if "paths_by_structure" in arguments["reference"]:
+                arguments = dict(arguments, reference=_endpoint_reference(arguments, atom_count))
             reference_bytes = Path(arguments["reference"]["path"]).read_bytes()
         if "candidate_manifest_path" in arguments:
             arguments = bind_candidate(arguments, structure, reference_bytes)
@@ -388,6 +410,8 @@ def structure_adsorption_preflight(arguments: JsonDict) -> JsonDict:
         "warnings": warnings,
         "review_reasons": list(dict.fromkeys(review_reasons)),
     }
+    if reference_bytes is not None:
+        result["reference_path"] = arguments["reference"]["path"]
     if "adsorption" in arguments and groups_available and not unassigned_indices:
         from ase.io import read
         from chem_compute_ml.adsorption import describe
