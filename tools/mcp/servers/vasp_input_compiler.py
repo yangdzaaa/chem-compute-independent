@@ -128,7 +128,7 @@ def observed_kpoints_mesh(content: str) -> JsonDict:
     return {"mesh": list(parsed.kpts[0]), "centering": parsed.style.name, "shift": list(parsed.kpts_shift)}
 
 
-def verify_kpoints_expectation(content: str, expected: JsonDict, *, provider: str) -> JsonDict:
+def verify_kpoints_expectation(content: str | JsonDict, expected: JsonDict, *, provider: str) -> JsonDict:
     """Compare generated mesh, centering and shift, independently of process exit status."""
     mesh = expected.get("mesh") if isinstance(expected, dict) else None
     shift = expected.get("shift", [0, 0, 0]) if isinstance(expected, dict) else None
@@ -152,7 +152,7 @@ def verify_kpoints_expectation(content: str, expected: JsonDict, *, provider: st
         raise ValueError("expected_kpoints_invalid")
     actual = None
     try:
-        actual = observed_kpoints_mesh(content)
+        actual = content if isinstance(content, dict) else observed_kpoints_mesh(content)
         matches = actual == {
             "mesh": mesh,
             "centering": centers[center],
@@ -291,7 +291,18 @@ def _plan_input_providers(arguments, matrix, workdir, family):
         # Preserve the default Gamma-only mesh. VASPKIT documents 0 as one point.
         kspacing = 0
     native_tasks: dict[str, tuple[list[str], list[str]]] = {}
-    if kspacing is not None:
+    if strategy_id == "kspacing":
+        if {"kpoints", "shift", "vaspkit_kspacing", "vaspkit_incar_template"} & arguments.keys():
+            raise _InputCompilationBlocked({
+                "status": "BLOCK", "blockers": ["incar_kspacing_conflicting_request"], "files_written": False,
+            })
+        if (workdir / "KPOINTS").exists() or (workdir / "KPOINTS").is_symlink():
+            raise _InputCompilationBlocked({
+                "status": "BLOCK", "blockers": ["incar_kspacing_requires_absent_kpoints"],
+                "message": "已有 KPOINTS 将覆盖 KSPACING。原文件未改。请改用新目录。", "files_written": False,
+            })
+        kpoints_plan = {"provider": "INCAR", "strategy": strategy_id}
+    elif kspacing is not None:
         if (
             isinstance(kspacing, bool)
             or not isinstance(kspacing, (float, int))
@@ -695,6 +706,7 @@ def _readback_compiled_inputs(
     input_summary = (
         vasp_validate_input_set({
             "workdir": str(workdir),
+            "require_kspacing": "KPOINTS" not in planned,
             **{key: arguments[key] for key in (
                 "periodic_boundary_flags", "expected_kpoints", "expected_collinear_moments_mu_b",
             )
@@ -863,6 +875,8 @@ def _validate_and_publish_inputs(
     if write:
         try:
             assert_no_reparse_path(Path(workdir_path.anchor), workdir_path)
+            if "KPOINTS" not in files and ((workdir / "KPOINTS").exists() or (workdir / "KPOINTS").is_symlink()):
+                raise FileExistsError
             publication = _publish_vasp_compiled_inputs(workdir, planned)
         except FileExistsError:
             raise _InputCompilationBlocked(
@@ -987,7 +1001,7 @@ def _compile_input_bundle(arguments: JsonDict, *, batch_child: bool = False) -> 
                 use_teacher_template=use_teacher_template,
             )
         ),
-        "KPOINTS": kpoints_plan["content"],
+        **({"KPOINTS": kpoints_plan["content"]} if "content" in kpoints_plan else {}),
         "runbook.md": runbook_text,
     }
     incar_annotations = "planned" if incar_template else "rendered"
@@ -1084,8 +1098,28 @@ def _compile_input_bundle(arguments: JsonDict, *, batch_child: bool = False) -> 
         missing_incar_parameter_reasons = list(
             missing_task_parameter_reasons(tags, parameter_reasons)
         )
-    sampling = planned_kspacing_review(tags, kpoints_plan)
-    if sampling:
+    native_spacing = kpoints_plan["provider"] == "INCAR"
+    if native_spacing:
+        from servers.vasp_input_checks import native_spacing_review
+
+        sampling, verification, errors = native_spacing_review(
+            planned, workdir, arguments.get("expected_kpoints"),
+        )
+        if sampling:
+            kpoints_plan.update(sampling)
+            from chem_compute_vasp.periodic_sampling import grid_problems
+
+            flags = periodic_flags(arguments.get("periodic_boundary_flags"))
+            if flags:
+                errors.extend(grid_problems(flags, sampling["mesh"], sampling["shift"]))
+        if verification:
+            kpoints_plan["verification"] = verification
+        kpoints_plan["status"] = "invalid" if errors else "ok"
+        if errors:
+            return {"status": "BLOCK", "blockers": errors, "kpoints_plan": kpoints_plan, "files_written": False}
+    else:
+        sampling = planned_kspacing_review(tags, kpoints_plan)
+    if sampling and not native_spacing:
         incar_annotation_warnings.append(sampling["message"])
     if missing_incar_parameter_reasons:
         incar_annotation_warnings.append(
@@ -1137,7 +1171,7 @@ def _compile_input_bundle(arguments: JsonDict, *, batch_child: bool = False) -> 
         "profile": profile,
         **({"method_defaults": method_defaults} if method_defaults else {}),
         **({"displacement_review": review} if review else {}),
-        "required_inputs": matrix["required_inputs"],
+        "required_inputs": [name for name in matrix["required_inputs"] if not native_spacing or name != "KPOINTS"],
         "expected_outputs": ["OUTCAR", "OSZICAR"] if native_frequency else matrix["expected_outputs"],
         "files": {
             name: {
@@ -1164,7 +1198,8 @@ def _compile_input_bundle(arguments: JsonDict, *, batch_child: bool = False) -> 
         "deferred_inputs": ["POTCAR"] if defer_potcar else [],
         "local_potcar_read": False if defer_potcar else None,
         "kpoints_plan": kpoints_plan,
-        **({"sampling_review": sampling, "warnings": [sampling["code"]]} if sampling else {}),
+        **({"sampling_review": sampling} if sampling else {}),
+        **({"warnings": [sampling["code"]]} if sampling and not native_spacing else {}),
         **(
             {"selective_dynamics_policy": selective_policy_summary}
             if selective_policy_summary is not None

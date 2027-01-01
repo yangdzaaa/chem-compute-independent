@@ -399,6 +399,10 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                     },
                     "periodic_boundary_flags": _periodic_boundary_schema(),
                     "expected_collinear_moments_mu_b": _expected_moments_schema(),
+                    "require_kspacing": {
+                        "type": "boolean",
+                        "description": "Local only: require explicit INCAR KSPACING and absent KPOINTS. Mesh is a prediction.",
+                    },
                     "expected_kpoints": {
                         "type": "object",
                         "description": "Verify an automatic Gamma or Monkhorst mesh, centering and shift using the same expectation as vasp_input_bundle_compile.",
@@ -2354,7 +2358,7 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
                         "type": "string",
                         "description": "Local library of <potential>/POTCAR files. Assemble in POSCAR order using the declared potential_family and optional potential_mapping.",
                     },
-                    "kpoints_strategy": {"type": "string"},
+                    "kpoints_strategy": {"type": "string", "description": "Use kspacing with explicit incar_overrides.KSPACING (1/Angstrom) for local generation without KPOINTS. Omit kpoints, shift and vaspkit_kspacing."},
                     "periodic_boundary_flags": _periodic_boundary_schema(),
                     "expected_collinear_moments_mu_b": _expected_moments_schema(),
                     "shift": {

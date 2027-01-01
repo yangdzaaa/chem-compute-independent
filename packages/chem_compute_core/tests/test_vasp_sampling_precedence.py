@@ -197,3 +197,61 @@ def test_split_project_preparation_preserves_sampling_and_blocks_mismatches(tmp_
     invalid = prepare(dict(args, preflight_arguments=dict(sampling, kpoints_strategy="gamma-only")))
     assert "invalid_kpoints" in invalid["blockers"]
     assert not (dest / "KPOINTS").exists() and not (dest / "INCAR").exists()
+
+
+def test_native_spacing_pins_absence_and_never_overwrites_old_mesh(tmp_path, monkeypatch):
+    root = tmp_path / "project"
+    root.mkdir()
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(root))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "evidence"))
+    # Reciprocal lengths including 2 pi: .25133, 1.5708, 1.25664 per Angstrom.
+    (root / "POSCAR").write_text("Al\n1\n0 0 25\n4 0 0\n0 5 0\nAl\n1\nDirect\n0 0 0\n")
+    (root / "POTCAR").write_text("TITEL = PAW_PBE Al 01Jan2000\nVRHFIN = Al: s2p1\nEnd of Dataset\n")
+    dest = root / "03_计算" / "spacing"
+    tool = "vasp_input_bundle_compile"
+    check = "vasp_validate_input_set"
+    flags = [False, True, True]
+    args = dict(
+        workdir=str(dest), poscar_path=str(root / "POSCAR"), potcar_path=str(root / "POTCAR"),
+        task_family="static", periodic_boundary_flags=flags, kpoints_strategy="kspacing",
+        incar_overrides={"KSPACING": "0.30", "KGAMMA": ".FALSE."},
+    )
+    expected = {"centering": "Monkhorst", "mesh": [1, 6, 5], "shift": [0, 0, 0]}
+    preview = call(tool, **args, expected_kpoints=expected)
+    assert preview["status"] == "preview" and not dest.exists()
+    assert "KPOINTS" not in preview["files"] and "KPOINTS" not in preview["required_inputs"]
+    assert preview["sampling_review"]["scope"] == "predicted_initial_mesh"
+    for change, problem in (
+        ({"incar_overrides": {}}, "incar_kspacing_positive_number_required"),
+        ({"incar_overrides": {"KSPACING": "0"}}, "reciprocal_spacing_must_be_positive_finite"),
+        ({"incar_overrides": {"KSPACING": ".3", "KGAMMA": "wrong"}}, "incar_kgamma_invalid"),
+        ({"kpoints": [1, 6, 5]}, "incar_kspacing_conflicting_request"),
+        ({"expected_kpoints": {"mesh": [1, 6, 5]}}, "kpoints_expectation_mismatch"),
+        ({"incar_overrides": {"KSPACING": ".2"}}, "vacuum_axis_a_requires_one_point_zero_shift"),
+    ):
+        bad = call(tool, **dict(args, **change), write=True)
+        assert problem in bad["blockers"] and not dest.exists()
+    assert bad["kpoints_plan"]["mesh"] == [2, 8, 7]
+    assert bad["kpoints_plan"]["kgamma_default"]
+    args.update(write=True, parameter_reasons={
+        key: "验证原生网格预测。" for key in preview["missing_incar_parameter_reasons"]
+    })
+    result = call(tool, **args)
+    assert result["status"] == "compiled" and not (dest / "KPOINTS").exists()
+    assert result["input_summary"]["status"] == "ok"
+    manifest = result["submit_handoff"]["input_bundle_summary"]["input_identity_manifest"]
+    assert manifest["require_kspacing"] and manifest["file_hashes"]["KPOINTS"] is None
+    read = dict(workdir=str(dest), periodic_boundary_flags=flags, expected_kpoints=expected)
+    observed = call(check, **read, require_kspacing=True, expected_manifest=manifest)
+    assert observed["status"] == "ok" and observed["input_settings"]["kpoints"] == expected
+    assert observed["input_settings"]["sampling_review"] == preview["sampling_review"]
+    # Even an identical regular mesh disables automatic regeneration after cell changes.
+    stale = b"prior\n0\nMonkhorst\n1 6 5\n0 0 0\n"
+    (dest / "KPOINTS").write_bytes(stale)
+    assert _CODE in call(check, **read)["warnings"]
+    assert "incar_kspacing_no_longer_verified" in call(check, **read, expected_manifest=manifest)["problems"]
+    conflict = "incar_kspacing_requires_absent_kpoints"
+    assert conflict in call(check, **read, require_kspacing=True)["problems"]
+    for write in (False, True):
+        assert conflict in call(tool, **dict(args, write=write))["blockers"]
+        assert (dest / "KPOINTS").read_bytes() == stale

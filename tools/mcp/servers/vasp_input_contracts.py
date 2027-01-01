@@ -224,6 +224,7 @@ def build_vasp_input_bundle_submit_handoff(
     manifest = build_vasp_input_file_manifest(workdir, planned_bytes=planned_input_bytes)
     identity_manifest = build_vasp_input_identity_manifest(
         file_manifest=manifest,
+        require_kspacing=bool((input_summary or {}).get("input_manifest", {}).get("require_kspacing")),
         task_family=family,
         poscar_path=poscar_path or (workdir / "POSCAR"),
         potcar_path=potcar_path or (workdir / "POTCAR"),
@@ -363,6 +364,7 @@ def build_vasp_input_identity_manifest(
     potcar_path: Path,
     potential_family: str | None = None,
     potential_mapping: object = None,
+    require_kspacing: bool = False,
     parsed_inputs: tuple[JsonDict | None, JsonDict] | None = None,
 ) -> JsonDict:
     from servers.vasp_input_checks import normalize_potential_family, normalize_potential_mapping
@@ -423,6 +425,10 @@ def build_vasp_input_identity_manifest(
             ]
             if expected_mapping != actual_mapping:
                 body["blockers"].append("potential_mapping_mismatch")
+    if require_kspacing:
+        body["require_kspacing"] = True
+        if file_hashes["KPOINTS"]:
+            body["blockers"].append("incar_kspacing_requires_absent_kpoints")
     body["blockers"] = sorted(set(body["blockers"]))
     body["manifest_sha256"] = "sha256:" + stable_json_hash(body)
     return body
@@ -451,6 +457,8 @@ def validate_vasp_input_identity_manifest(
         expected_hash = optional_string(expected_hashes.get(name))
         if expected_hash and expected_hash != optional_string(actual_hashes.get(name)):
             blockers.append(f"{name.lower()}_hash_mismatch")
+    if expected_manifest.get("require_kspacing") and not actual_manifest.get("require_kspacing"):
+        blockers.append("incar_kspacing_no_longer_verified")
     expected_structure = optional_string(expected_manifest.get("structure_identity_sha256"))
     if expected_structure and expected_structure != optional_string(
         actual_manifest.get("structure_identity_sha256")

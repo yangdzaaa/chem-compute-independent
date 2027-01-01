@@ -80,6 +80,51 @@ def _constraint_counts(structure: JsonDict | None) -> JsonDict | None:
     }
 
 
+def native_spacing_review(raw: dict[str, bytes], workdir: Path, expected: JsonDict | None):
+    """Predict the primary mesh from the exact input bytes, not observed OUTCAR data."""
+    from chem_compute_vasp.periodic_sampling import sampling_mesh
+
+    from servers.vasp_audit_utils import parse_poscar
+    from servers.vasp_input_compiler import verify_kpoints_expectation
+
+    incar_text = re.sub(r"\\[ \t]*\r?\n", " ", raw["INCAR"].decode("utf-8", "replace"))
+    tags = incar_values(incar_text)
+    for name in ("KSPACING", "KGAMMA"):
+        if sum(name in incar_values(entry) for line in incar_text.splitlines()
+               for entry in re.split(r"[#!]", line, maxsplit=1)[0].split(";")) > 1:
+            return None, None, [f"incar_{name.lower()}_ambiguous"]
+    value = tags.get("KSPACING", "")
+    if not re.fullmatch(r"[+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eEdD][+-]?[0-9]+)?", value):
+        return None, None, ["incar_kspacing_positive_number_required"]
+    spacing = float(value.lower().replace("d", "e"))
+    gamma = tags.get("KGAMMA", "T").upper()
+    if gamma not in {"T", "TRUE", ".TRUE.", "F", "FALSE", ".FALSE."}:
+        return None, None, ["incar_kgamma_invalid"]
+    poscar = parse_poscar(workdir / "POSCAR", text=raw.get("POSCAR", b"").decode("utf-8", "replace"), inline=True)
+    if not poscar.get("parseable"):
+        return None, None, ["incar_kspacing_requires_valid_poscar"]
+    try:
+        # VASP Wiki KSPACING: ceil(2π |b_i| / spacing) on ALL axes, even vacuum.
+        lengths = boundary_geometry(poscar["lattice"], poscar["fractional"], None)["reciprocal_lengths_inv_angstrom"]
+        mesh, _ = sampling_mesh([True] * 3, [1] * 3, lengths, spacing)
+    except ValueError as exc:
+        return None, None, [str(exc)]
+    center = "Gamma" if gamma.strip(".").startswith("T") else "Monkhorst"
+    grid = {"mesh": mesh, "centering": center, "shift": [0.0] * 3}
+    review = {
+        "effective_source": "INCAR.KSPACING", "scope": "predicted_initial_mesh",
+        "kspacing_inv_angstrom": spacing, "kgamma": center == "Gamma", "kgamma_default": "KGAMMA" not in tags,
+        "mode": center, **grid,
+    }
+    if expected is None:
+        return review, None, []
+    try:
+        check = verify_kpoints_expectation(grid, expected, provider="incar_kspacing_prediction")
+    except ValueError:
+        return review, None, ["expected_kpoints_invalid"]
+    return review, check, list(check["blockers"])
+
+
 def vasp_validate_input_set(arguments: JsonDict) -> JsonDict:
     from servers.vasp_audit_utils import parse_poscar
     from servers.vasp_campaign_paths import snapshot_remote_single_vasp_workdir
@@ -211,6 +256,17 @@ def vasp_validate_input_set(arguments: JsonDict) -> JsonDict:
         sampling = kspacing_review(incar, {**grid, "mode": rows[2].strip() if len(rows) >= 3 else None})
         if sampling:
             warnings.append(sampling["code"])
+    remote = arguments.get("remote_file_metadata") is not None
+    absent = "KPOINTS" not in raw and not files["KPOINTS"].exists() and not files["KPOINTS"].is_symlink()
+    native_spacing = not remote and absent and incar is not None and "KSPACING" in incar
+    if arguments.get("require_kspacing") and not native_spacing:
+        problems.append("incar_kspacing_requires_absent_kpoints" if not absent else "incar_kspacing_unverified")
+    if native_spacing:
+        missing.remove("KPOINTS")
+        sampling, comparison, errors = native_spacing_review(raw, workdir, arguments.get("expected_kpoints"))
+        problems.extend(errors)
+        if sampling:
+            grid = {key: sampling[key] for key in ("mesh", "centering", "shift")}
     if flags is not None and not all(flags) and not (grid and grid.get("coordinate_system") == "reciprocal"):
         if grid is None or not grid.get("mesh") or not grid.get("shift"):
             problems.append("periodic_boundary_requires_verifiable_mesh")
@@ -307,6 +363,7 @@ def vasp_validate_input_set(arguments: JsonDict) -> JsonDict:
             workdir, planned_bytes=raw, remote_file_metadata=remote_file_metadata
         ),
         parsed_inputs=(poscar, potcar),
+        require_kspacing=native_spacing,
         task_family=optional_string(arguments.get("task_family")) or "unspecified",
         poscar_path=files["POSCAR"],
         potcar_path=files["POTCAR"],
@@ -340,7 +397,7 @@ def vasp_validate_input_set(arguments: JsonDict) -> JsonDict:
         "MAGMOM", "LDIPOL", "IDIPOL", "NFREE", "NEDOS", "LORBIT",
         "ENCUT", "EDIFF", "EDIFFG", "NELM", "NSW", "IBRION", "ISIF", "ISMEAR", "SIGMA",
         "ISPIN", "LNONCOLLINEAR", "LSORBIT", "LDAU", "GGA", "METAGGA", "IVDW", "NELECT",
-        "ALGO", "PREC", "POTIM", "KPAR", "NCORE", "ISTART", "ICHARG", "LCHARG", "LWAVE", "KSPACING",
+        "ALGO", "PREC", "POTIM", "KPAR", "NCORE", "ISTART", "ICHARG", "LCHARG", "LWAVE", "KSPACING", "KGAMMA",
     }
     return {
         "status": "ok" if not problems else "invalid",
