@@ -1,4 +1,4 @@
-"""Cross-check explicitly selected early/late/whole flow_review receipts without integrating again."""
+"""Cross-check explicitly selected batch flow_review receipts without integrating again."""
 
 import csv
 import hashlib
@@ -20,7 +20,7 @@ def receipt(path):
     if "required_followups" in data:
         require(data["status"] == "ok", "need successful flow_review receipt")
         data, = data["required_followups"]
-    require(data["type"] == "batch_net_amounts" and data["unit"] == "umol", "need batch liquid results")
+    require(data["type"] == "batch_net_amounts", "need batch liquid results")
     return data
 
 
@@ -31,6 +31,7 @@ def check(liquid, current, early, late, whole):
     windows, identities, ids, inventories, amounts, charges = [], [], [], [], [], []
     for path in (early, late, whole):
         result = receipt(path)
+        require(result["unit"] == "umol", "need umol liquid results")
         table, fe = result["flow_table"], result["faradaic"]
         trace, source = table["current_trace"], fe["source"]
         require((table["sha256"], trace["sha256"]) == hashes, "archive CSV digest mismatch")
@@ -84,10 +85,70 @@ def check(liquid, current, early, late, whole):
                 scope="recorded_liquid_and_saved_charges_only_not_independent_replicates")
 
 
+def current_record(path):
+    result = receipt(path)
+    table, fe = result["flow_table"], result["faradaic"]
+    require(fe["status"] in ("review", "evaluated") and "window_mean_current" in fe,
+            "need measured window currents")
+    src, mean = fe["source"], fe["window_mean_current"]
+    trace = table.get("current_trace")
+    require(trace and src["condition_id"] == table["condition_id"], "need matching batch and current trace")
+    start, end = src["collection_window_s"]
+    require(start < end and [start, end] == src["charge_window_s"] and end - start == mean["duration_s"],
+            "unmatched collection and current windows")
+    require(abs(trace["signed_charge_c"]) == src["absolute_charge_c"] > 0 and
+            math.isclose(mean["total_magnitude_a"] * (end - start), src["absolute_charge_c"]),
+            "inconsistent total charge")
+    measured = fe["net_amounts_mol"]
+    require(set(mean["partial_magnitude_a"]) == {k for k, n in measured.items() if n >= 0},
+            "partial currents must match measured net production")
+    return dict(condition_id=table["condition_id"], boundary=result["boundary"], window_s=[start, end],
+                potential_v=table["potential_v"], potential_scale=table["potential_scale"],
+                polarity=trace["polarity"], charge_source=src["charge_source"],
+                table_sha256=table["sha256"], trace_sha256=trace["sha256"],
+                electron_equivalents=src["electron_equivalents"], warnings=fe["warnings"],
+                missing_products=sorted(set(result["products"]) - measured.keys()),
+                net_consumed_products=fe["net_consumed_products"],
+                charge_gap_c=fe["charge_minus_signed_products_c"], current=mean)
+
+
+def compare_currents(first, second):
+    left, right = current_record(first), current_record(second)
+    for key in ("boundary", "window_s", "potential_scale", "polarity", "electron_equivalents"):
+        require(left[key] == right[key], f"unmatched {key}")
+    require(left["condition_id"] != right["condition_id"] and left["charge_source"] != right["charge_source"],
+            "select distinct conditions and charge records")
+    a, b = left["current"], right["current"]
+    same_coverage = left["missing_products"] == right["missing_products"]
+
+    def delta(unit, area_a=1., area_b=1.):
+        x, y = a["partial_magnitude_" + unit], b["partial_magnitude_" + unit]
+        return dict(total=b["total_magnitude_" + unit] - a["total_magnitude_" + unit],
+                    products={k: y[k] - x[k] if k in x and k in y else None for k in left["electron_equivalents"]},
+                    signed_gap=(b["signed_charge_gap_per_s_a"] / area_b - a["signed_charge_gap_per_s_a"] / area_a
+                                if same_coverage else None))
+
+    diff = dict(mean_a=delta("a"), charge_gap_c=right["charge_gap_c"] - left["charge_gap_c"] if same_coverage else None)
+    if not same_coverage:
+        diff["gap_unavailable"] = "different_measured_product_sets"
+    area_a, area_b = a.get("electrode_area"), b.get("electrode_area")
+    if not area_a or not area_b or area_a["basis"] != area_b["basis"]:
+        diff["density_unavailable"] = "missing_area_or_different_bases"
+    else:
+        require(area_a["cm2"] > 0 and area_b["cm2"] > 0, "need positive electrode areas")
+        diff["mean_a_per_cm2"] = delta("a_per_cm2", area_a["cm2"], area_b["cm2"])
+    return dict(first=left, second=right, second_minus_first=diff,
+                scope="window_mean_magnitudes_only_no_assignment_of_charge_gap_or_cause")
+
+
 if __name__ == "__main__":
-    if len(sys.argv) != 6:
-        sys.exit("Expected liquid.csv current.csv early.json late.json whole.json")
     try:
-        print(json.dumps(check(*sys.argv[1:]), ensure_ascii=False, allow_nan=False, indent=2))
+        if len(sys.argv) == 4 and sys.argv[1] == "--currents":
+            output = compare_currents(*sys.argv[2:])
+        elif len(sys.argv) == 6:
+            output = check(*sys.argv[1:])
+        else:
+            sys.exit("Expected liquid.csv current.csv early.json late.json whole.json OR --currents first.json second.json")
+        print(json.dumps(output, ensure_ascii=False, allow_nan=False, indent=2))
     except (ValueError, TypeError, KeyError, IndexError, AttributeError, OSError, csv.Error, OverflowError) as exc:
         sys.exit(f"Cannot compare archived windows: {exc}")
