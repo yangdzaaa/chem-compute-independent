@@ -718,9 +718,14 @@ class _ProjectTaskActions:
             from chem_compute_ops.research_plan_store import ResearchPlanStore, objective_card
 
             store = ResearchPlanStore(arguments["project_root"])
+            objectives = {item["objective_ref"]: item for item in store.list_objectives()}
             cards = []
             for entry in bound[:4]:
-                record = latest_task({**arguments, "task_id": entry["task_id"]})
+                # Keep the session count, order and task cards on one verified
+                # page. Legacy compact entries still resolve their pinned event.
+                values = {**arguments, "task_id": entry["task_id"]}
+                directory, project = task_directory(values)
+                record = _store._latest_from_payload(values, directory, project, entry)
                 if record is None or record.get("codex_thread_id") != session_id:
                     continue
                 card = task_recovery_card(record)
@@ -745,16 +750,22 @@ class _ProjectTaskActions:
                     if key in card
                 })
                 if card.get("objective_ref"):
-                    objective = store.read_objective(card["objective_ref"])
+                    objective = objectives.get(card["objective_ref"])
                     if objective:
                         cards[-1]["objective_context"] = objective_card(objective, project_root=store.project_root)
                 cards[-1]["unexpanded_task_count"] = max(0, page["total"] - 4)
             represented = {card.get("objective_ref") for card in cards}
-            for objective in store.list_objectives():
+            for objective in objectives.values():
                 if objective["objective_ref"] not in represented and session_id in objective.get("codex_thread_ids", []):
+                    # A session page is not a census of an objective. Older
+                    # evidence also cannot establish a current execution state.
+                    unexpanded = page["total"] > len(bound) or any(
+                        branch.get("task_evidence") for branch in objective["branch_states"].values()
+                    )
                     cards.append({"objective_ref": objective["objective_ref"],
                                   "objective_context": objective_card(objective, project_root=store.project_root),
-                                  "stage": "no_current_task", "next_action": "observe_existing_jobs"})
+                                  "stage": "tasks_not_expanded" if unexpanded else "no_current_task",
+                                  "next_action": "observe_existing_jobs"})
                     if not available:
                         cards[-1]["task_lookup_status"] = "execution_store_unavailable"
         if not cards:

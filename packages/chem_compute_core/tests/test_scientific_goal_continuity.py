@@ -520,3 +520,62 @@ def test_compact_retains_captured_goal_before_any_task(project):
     )
     assert first["objective_ref"] in response["hookSpecificOutput"]["additionalContext"]
     assert "no_current_task" in response["hookSpecificOutput"]["additionalContext"]
+
+
+def test_compact_does_not_report_older_batch_as_absent(project, monkeypatch):
+    from chem_compute_ops.project_task_store import save_task_event, task_integrations_scope
+    from chem_compute_ops.sqlite_durable_state_store import SqliteDurableStateStore
+    from project_background import sdk_monitor_thread_binding
+    from project_host import mcp_task_integrations
+
+    server, args, _ = project
+    session = "batch-reopen"
+    root = args["project_root"]
+    store = ResearchPlanStore(root)
+    older, newer = [
+        store.capture_objective(goal, scope_manifest=manifest_a(), session_id=session)["objective_ref"]
+        for goal in ("first batch", "second batch")
+    ]
+    with sdk_monitor_thread_binding(session), task_integrations_scope(mcp_task_integrations()):
+        for i in range(6):
+            save_task_event(
+                {**args, "task_id": f"task-{i}", "objective_ref": newer if i else older,
+                 "branch_ref": "stability", "research_question_ref": "question.stability"},
+                action="status",
+                result={"status": "running", "job_id": str(110 + i), "logs": {"text": "z" * 32_768}},
+            )
+
+        other = Path(root).parent / "other"
+        other.mkdir()
+        save_task_event(
+            {**args, "project_root": str(other), "task_id": "task-0"},
+            action="status", result={"status": "failed", "job_id": "995"},
+        )
+    tool = server.build_tools("compute")["chem_compute_project_tasks"]
+    reads = []
+    original = ResearchPlanStore.read_objective
+
+    def tracked(self, ref):
+        reads.append(ref)
+        return original(self, ref)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ResearchPlanStore, "read_objective", tracked)
+        patch.setattr(SqliteDurableStateStore, "read", lambda *_: pytest.fail("redundant current lookup"))
+        compact = tool.handler({"project_root": root, "view": "compact", "session_id": session})
+    assert sorted(reads) == sorted([older, newer])
+    context = compact["hookSpecificOutput"]["additionalContext"]
+    assert "z" * 1024 not in context
+    cards = json.loads(context.removeprefix("Chem Compute 持久任务恢复 "))
+    assert [c["task_id"] for c in cards if "task_id" in c] == [f"task-{i}" for i in (5, 4, 3, 2)]
+    (hidden,) = [c for c in cards if c["objective_ref"] == older]
+    assert hidden["stage"] == "tasks_not_expanded"
+    details = dict(hidden["objective_context"]["details"])
+    assert details.pop("tool") == "chem_compute_research_list_plans"
+    results = server.chem_compute_research_list_plans(details)
+    assert [(t["task_id"], t["stage"]) for t in results["tasks"]] == [("task-0", "running")]
+    second = tool.handler({"project_root": str(other), "view": "compact", "session_id": session})
+    (other_card,) = json.loads(second["hookSpecificOutput"]["additionalContext"].removeprefix(
+        "Chem Compute 持久任务恢复 "
+    ))
+    assert other_card["task_id"] == "task-0" and other_card["job_ids"] == ["995"]
