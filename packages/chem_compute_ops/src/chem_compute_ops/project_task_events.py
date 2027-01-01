@@ -940,6 +940,15 @@ def _save_task_event_locked(
     meaningful = _history_values(record, previous, arguments, result, action=action, thread_id=thread_id)
     # A first database event is self-contained, including an imported legacy task.
     old = previous if (previous_payload or {}).get("record") else {}
+    attempt = record.get("last_observation_attempt") or {}
+    # A transport failure is not a successful identity check. Keep the
+    # prior rejection separate from the blockers of this specific query.
+    if (
+        same_attempt and attempt.get("retained_previous")
+        and not tasks.scheduler_identity_rejection(record)
+        and (rejection := tasks.scheduler_identity_rejection(previous))
+    ):
+        attempt["retained_identity_rejection"] = rejection
     receipt = tasks._persist_task_authority(
         arguments, record, retain_history=meaningful,
         history_payload=task_event(record, old) if meaningful else None,

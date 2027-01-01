@@ -36,6 +36,7 @@ from chem_compute_ops.project_task_store import (
     project_task_call,
     read_task_authority_scope,
     read_task_record,
+    scheduler_identity_rejection,
     selected_latest_tasks,
     submission_reserved,
     task_integrations,
@@ -810,6 +811,15 @@ class ProjectApplication:
                     if action in actions:
                         actions.remove(action)
                     action_reasons[action] = reason
+            if scheduler_identity_rejection(full):
+                identity_verified = False
+                query_status = "unverified"
+                if "reconcile" not in actions:
+                    actions.append("reconcile")
+                for action in ("cancel", "collect", "recover", "analyze"):
+                    if action in actions:
+                        actions.remove(action)
+                    action_reasons[action] = "最新查询无法匹配本次作业。请先核对项目目录和提交记录。"
             scheduler = {"cluster": context.get("target"), "job_id": first_job,
                 **scheduler_member_fields(jobs, observed),
                 "state": raw_job.get("JobState") or observed.get("status") or "Not provided",

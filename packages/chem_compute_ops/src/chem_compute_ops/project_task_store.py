@@ -1138,6 +1138,23 @@ def collection_stage(record: JsonDict, stage: str, *, pending: bool) -> str:
     return stage
 
 
+def scheduler_identity_rejection(record: JsonDict) -> str | None:
+    """A positive mismatch supersedes retained state; a failed connection does not."""
+    attempt = record.get("last_observation_attempt") or {}
+    if not record.get("job_ids") or (record.get("context") or {}).get("backend") == "local":
+        return None
+    if attempt.get("status") not in {"unknown", "blocked", "error"}:
+        return None
+    rejections = (
+        "scheduler_job_identity_mismatch", "scheduler_allocation_identity_mismatch", "scheduler_job_duplicate",
+    )
+    for code in rejections:
+        if code in (attempt.get("blockers") or []):
+            return code
+    retained = attempt.get("retained_identity_rejection")
+    return retained if retained in rejections else None
+
+
 def task_recovery_card(record: JsonDict) -> JsonDict:
     """Project a short, read-only continuation from an existing task event."""
     return _recovery_card(record, _bound_analysis(record))
@@ -1229,6 +1246,9 @@ def _recovery_card(record: JsonDict, analysis: JsonDict | None) -> JsonDict:
         for key in ("engine", "target", "remote_root", "lease_id")
         if context.get(key)
     }
+    if rejection := scheduler_identity_rejection(record):
+        next_action = "reconcile"
+        failure_codes = sorted({*failure_codes, rejection})
     # A later project lease supersedes the original plan for continuation.
     # A path alone cannot establish the identity of the lease it now refers to.
     if preparation.get("lease_id") and not (context.get("lease_id") or context.get("project_lease_path")):
