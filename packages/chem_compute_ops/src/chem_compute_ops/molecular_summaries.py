@@ -397,7 +397,9 @@ FollowupWriter = Callable[[str, bytes], dict[str, Any]]
 
 
 @contextmanager
-def staged_followup_outputs(service: Any, *, purpose: str = "optimization_followup") -> Iterator[FollowupWriter]:
+def staged_followup_outputs(
+    service: Any, *, purpose: str = "optimization_followup", receipts: list[dict[str, Any]] | None = None,
+) -> Iterator[FollowupWriter]:
     # Detect pre-existing conflicts across the whole selection. The normal
     # revision-aware writer still checks each file against concurrent changes.
     pending: dict[str, tuple[bytes, dict[str, Any]]] = {}
@@ -420,6 +422,8 @@ def staged_followup_outputs(service: Any, *, purpose: str = "optimization_follow
     yield reserve
     for path, (contents, receipt) in pending.items():
         receipt.update(service._binary(path, contents))
+        if receipts is not None:
+            receipts.append(receipt)
 
 
 def representative_selections(summary: dict[str, Any], digest: str) -> dict[str, Any]:

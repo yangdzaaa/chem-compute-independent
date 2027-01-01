@@ -47,7 +47,38 @@ class ProjectAnalysisService:
         self._cancelled.set()
         return {"status": "cancellation_requested"}
 
-    def conformer_inputs(self,request,writers):
+    def conformer_inputs(self, request, writers):
+        from chem_compute_core.stage_response import build_stage_response
+
+        # Count only acknowledged saves, including any before a later I/O failure.
+        # These are input decks, not evidence of a running or completed engine.
+        receipts: list[dict[str, Any]] = []
+        try:
+            response = self._conformer_inputs(request, writers, receipts)
+        except (ValueError, OSError, KeyError, TypeError, IndexError) as exc:
+            response = {"status": "blocked", "blockers": [str(exc)],
+                        "error_code": getattr(exc, "code", type(exc).__name__)}
+        result = response.get("result", response)
+        written = any(item.get("reused") is False for item in receipts)
+        preview = result.get("review_only") is True and result["status"] != "blocked"
+        if result["status"] == "blocked":
+            stage = "blocked"
+        elif written:
+            stage = "inputs_written"
+        elif receipts and all(item.get("reused") is True for item in receipts):
+            stage = "inputs_reused"
+        else:
+            stage = "plan_created"
+        response["stage_response"] = build_stage_response(
+            source_mode="preview" if preview else "real.local", backend="local.file",
+            stage=stage, files_written=written, input_hash=result.get("source_sha256"),
+            blockers=result.get("blockers", []) + [
+                row["reason"] for row in result.get("candidates", []) if row.get("status") == "blocked"
+            ],
+        )
+        return response
+
+    def _conformer_inputs(self, request, writers, receipts):
         from chem_compute_core.molecular_candidates import candidates, frozen_coordinates
 
         from .molecular_summaries import staged_followup_outputs
@@ -70,14 +101,14 @@ class ProjectAnalysisService:
         if "single_point_selection" in params:
             from .molecular_summaries import selected_single_points
 
-            with staged_followup_outputs(self) as save:
+            with staged_followup_outputs(self, receipts=receipts) as save:
                 return selected_single_points(self, request, save)
         if "optimization_selection" in params or "optimization_source" in params:
             from chem_compute_core.molecular_followup import followup_inputs
 
             from .molecular_summaries import selected_followups
 
-            with staged_followup_outputs(self) as save:
+            with staged_followup_outputs(self, receipts=receipts) as save:
                 if "optimization_selection" in params:
                     return selected_followups(self, request, save)
                 version, reader = self.readers[engine]
@@ -139,7 +170,7 @@ class ProjectAnalysisService:
             metadata["template_source"] = {"path": spec["path"], "expected_sha256": revision}
         rejected = 0
         occupied: set[str] = set()
-        with staged_followup_outputs(self, purpose="conformer_input") as reserve:
+        with staged_followup_outputs(self, purpose="conformer_input", receipts=receipts) as reserve:
             for row in rows:
                 if row.get("status") == "blocked":
                     rejected += 1
