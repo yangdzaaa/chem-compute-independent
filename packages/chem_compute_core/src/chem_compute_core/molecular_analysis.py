@@ -553,6 +553,50 @@ def _internal_coordinate(atoms: Any, coordinate: list[int]) -> float | None:
         return None
 
 
+def _scan_brackets(rows, coordinate):
+    """Walk downhill within one traverse, never across a reversal or a missing coordinate."""
+    from itertools import pairwise
+
+    axis = [r["coordinate"] for r in rows]
+    dihedral = bool(coordinate and len(coordinate) == 4)
+    if not coordinate:
+        printed = [r.get("printed_scan_coordinates", {}) for r in rows]
+        if len(printed[0]) != 1 or any(item.keys() != printed[0].keys() for item in printed):
+            return {"status": "specify_coordinate_atoms", "brackets": []}
+        label = next(iter(printed[0]))
+        axis = [item[label] for item in printed]
+        dihedral = label.startswith("D")
+    else:
+        label = "measured"
+    directions = []
+    for a, b in pairwise(axis):
+        delta = b - a if a is not None and b is not None else 0
+        if dihedral:
+            delta = (delta + 180) % 360 - 180
+            if abs(delta) == 180:
+                delta = 0
+        directions.append(1 if delta > 1e-8 else -1 if delta < -1e-8 else 0)
+
+    def sample(i):
+        return {k: rows[i][k] for k in ("frame_index", "scan_point", "energy_hartree")} | {"axis": axis[i]}
+
+    energy = [r["energy_hartree"] for r in rows]
+    brackets = []
+    for i in range(1, len(rows) - 1):
+        direction = directions[i]
+        if (not direction or directions[i-1] != direction
+                or energy[i] <= max(energy[i-1], energy[i+1])):
+            continue
+        left = right = i
+        while left and directions[left-1] == direction and energy[left-1] < energy[left]:
+            left -= 1
+        while right < len(directions) and directions[right] == direction and energy[right+1] < energy[right]:
+            right += 1
+        brackets.append(dict(peak=sample(i), before=sample(left), after=sample(right),
+                             direction="increasing" if direction > 0 else "decreasing"))
+    return dict(status="sampled_only_not_transition_state_or_minima", axis=label, brackets=brackets)
+
+
 def trajectory(document: dict[str, Any], *, coordinate: list[int] | None = None,
     contact_groups: list[list[int]] | None = None, contact_cutoff_angstrom: float | None = None,
     reference_energy_ev: float | None = None) -> dict[str, Any]:
@@ -605,6 +649,8 @@ def trajectory(document: dict[str, Any], *, coordinate: list[int] | None = None,
             rows[-1]["contacts"] = [{"atoms": [left[i], right[j]], "distance_angstrom": float(distance)}
                                     for (i, j), distance in sorted(pairs.items())]
     return {"frames": rows, "atomnos": data.get("atomnos"), "analysis_id": document["analysis_id"],
+        **({"scan_peak_review": _scan_brackets(rows, coordinate)}
+           if scan and document["engine"] == "gaussian" else {}),
         "energy_alignment": "one_to_one" if aligned else "unavailable; SCF/geometry counts differ",
         "reference_energy_ev": reference, "coordinate_atoms": coordinate,
         "coordinate_unit": "angstrom" if coordinate and len(coordinate) == 2 else "degree" if coordinate else None,

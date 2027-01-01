@@ -28,7 +28,7 @@ from chem_compute_gaussian.toolkit import (
 if TYPE_CHECKING:
     from chem_compute_core.molecular_log_evidence import LogObservations
 
-VERSION = "gaussian.scientific-reader.v50"
+VERSION = "gaussian.scientific-reader.v51"
 
 _NORMAL_END = re.compile(r"(?im)^[ \t]*Normal termination of Gaussian\b[^\r\n]*")
 _LOG_LINE = re.compile(r"[^\r\n]*(?:\r\n|\n|\r)|[^\r\n]+\Z")
@@ -316,14 +316,30 @@ def _relaxed_scan(segment: str, source: dict[str, Any]) -> dict[str, Any]:
     from .irc import printed_orientations
     from .log_metadata import finite_number
 
+    completions = list(re.finditer(r"(?im)^[ \t]*Optimization completed\b", segment))
+    ends = [m.start() for m in completions]
+    digest = hashlib.sha256(segment.encode()).hexdigest()
+    partial = not _NORMAL_END.search(segment) and not re.search(
+        r"(?i)summary of (?:optimized potential surface|the potential surface) scan", segment)
+    if partial and ends:
+        # Ignore any unfinished cycle, including a truncated orientation.
+        # A contradictory inventory or damaged summary is not a prefix.
+        progress = parse_gaussian_text(segment)["family_evidence"].get("scan_progress")
+        if (not progress or not progress["sequence_consistent"] or progress["completed_prefix"] != len(ends)
+                or progress["current_point"] not in (len(ends), len(ends) + 1)):
+            raise ValueError("gaussian_scan_prefix_unverified")
+        segment = segment[:completions[-1].end()]
+        source.update(completed_prefix=len(ends), expected_points=progress["expected_points"])
     state = read_state(segment, None, include_scan=True)
     if state["blockers"]:
         raise ValueError(state["blockers"][0])
     table = state.get("scan_table")
-    if not table or table["format"] != "optimized":
+    if partial and state.get("scan_prefix"):
+        points = [dict(point=i, converged=True) for i in range(1, len(ends)+1)]
+    elif not partial and table and table["format"] == "optimized":
+        points = table["points"]
+    else:
         raise ValueError("one_optimized_gaussian_scan_required")
-    points = table["points"]
-    ends = [m.start() for m in re.finditer(r"(?im)^[ \t]*Optimization completed\b", segment)]
     if len(ends) != len(points):
         raise ValueError("gaussian_scan_completion_count_mismatch")
     record, headers = printed_orientations(segment, "scan")
@@ -337,6 +353,8 @@ def _relaxed_scan(segment: str, source: dict[str, Any]) -> dict[str, Any]:
         if last < 0 or offsets[last] <= previous:
             raise ValueError("gaussian_scan_point_scf_missing")
         match = re.match(rf"\s*E\([^)]+\)\s*=\s*({NUMBER})(?=\s|$)", energies[last][1])
+        if partial and match:
+            point["energy_hartree"] = finite_number(match[1])
         # Gaussian's optimized scan summary normally prints five decimal places.
         if not match or abs(finite_number(match[1]) - point["energy_hartree"]) > 5.0001e-6:
             raise ValueError("gaussian_scan_point_energy_mismatch")
@@ -355,9 +373,9 @@ def _relaxed_scan(segment: str, source: dict[str, Any]) -> dict[str, Any]:
                 relaxed_scan_points=[dict(p, constraints=[]) for p in points],
                 scanenergies=[convertor(p["energy_hartree"], "hartree", "eV") for p in points],
                 lowest_sampled_points=[p["point"] for p in points if p["energy_hartree"] == minimum])
-    source.update(relaxed_scan=True, segment_sha256=state["segment"]["segment_sha256"],
-                  normal_termination=True, route=state["route"], offset_hartree=table["offset_hartree"],
-                  energy_label="optimized_scan_summary_checked_against_scf",
+    source.update(relaxed_scan=True, segment_sha256=digest,
+                  normal_termination=not partial, route=state["route"], offset_hartree=None if partial else table["offset_hartree"],
+                  energy_label="completed_prefix_final_scf_only" if partial else "optimized_scan_summary_checked_against_scf",
                   geometry="evaluated_step_final_not_unconstrained_stationary",
                   custom_isotopes=bool(re.search(r"(?i)\bReadIsotopes\b|\bIso\s*=|\bIsotope\s*=", segment)))
     return dict(data=data, source=source, parser_version=VERSION)

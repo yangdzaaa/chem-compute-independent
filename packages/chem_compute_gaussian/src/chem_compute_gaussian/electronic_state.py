@@ -113,7 +113,15 @@ def read_state(
                   optimization_converged=False if opt_failed else None,
                   scf_converged=False if failed else True if scf and energy is not None else None,
                   blockers=issues)
-    if (not normal and not recoverable) or parsed.get("results_after_termination"):
+    # Only the scan geometry reader can request a prefix ending exactly at
+    # a completed point. Never qualify this as an electronic endpoint.
+    progress = result["scan_progress"]
+    prefix = bool(include_scan and not normal and not parsed["error_termination"] and progress
+                  and progress["sequence_consistent"] and not parsed["family_evidence"]["scan_summary"]
+                  and progress["completed_prefix"] == progress["current_point"]
+                  and re.search(r"(?i)\bOpt\b", parsed.get("route") or "")
+                  and segment.lower().endswith("optimization completed"))
+    if (not normal and not recoverable and not prefix) or parsed.get("results_after_termination"):
         issues.append("incomplete_or_failed_job")
         return result
     if issues:
@@ -129,7 +137,7 @@ def read_state(
     if restart and result.get("checkpoint"):
         result.setdefault("restart_file", result["checkpoint"])
     record = (printed_orientations(segment, "boundary_observation")[0]
-              if recoverable else _observe(segment, "boundary_observation"))
+              if recoverable or prefix else _observe(segment, "boundary_observation"))
     internal = previous is not None and bool(re.search(
         r"(?i)\bGeom=AllCheck\s+Guess=TCheck\s+SCRF=Check\s+GenChk\b", route,
     ))
@@ -188,7 +196,9 @@ def read_state(
         issues.append("optimization_completion_missing")
     family = parsed["family_evidence"]
     scan = family.get("scan_summary") or family.get("scan_pending") or re.search(r"(?i)\bscan\b", route)
-    if scan and not recoverable:
+    if prefix:
+        result.update(recovery_only=True, scan_prefix=True)
+    elif scan and not recoverable:
         issues.extend(family_blockers("scan", parsed, {}))
         if not issues:
             table = family["scan_segments"][-1]
@@ -220,10 +230,10 @@ def read_state(
         evaluated_frame=record.get("evaluated_frame"),
         state=record["state"], frames=record["frames"], s2=spin.get("s2_after"),
         s2_before=spin.get("s2_before"), local=_spin_table(tail),
-        optimization_converged=False if recoverable else True if internal or parsed["optimization_completed"] else None,
+        optimization_converged=False if recoverable or prefix else True if internal or parsed["optimization_completed"] else None,
         frequency_count=parsed["frequency_count"], imaginary_count=parsed["imaginary_frequency_count"],
         frequency_invalid=bool(parsed["invalid_frequency_count"]),
-        role="interrupted_optimization" if recoverable else "scan_endpoint" if scan else "frequency" if frequency
+        role="interrupted_optimization" if recoverable or prefix else "scan_endpoint" if scan else "frequency" if frequency
         else "optimization" if optimization else "single_point",
     )
     return result

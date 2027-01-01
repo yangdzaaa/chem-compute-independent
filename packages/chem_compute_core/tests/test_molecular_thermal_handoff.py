@@ -9180,3 +9180,65 @@ def test_pyscf_gas_rrho_uses_native_final_geometry_and_modes(analysis):
         members[1]["expected_sha256"] = hashlib.sha256(log.read_bytes()).hexdigest()
         result = review()
         assert result["status"] == "partial" and "weight" not in result["conformers"][1], result
+
+
+def test_gaussian_scan_peak_candidates_and_interrupted_return(analysis):
+    """Synthetic H2 parser fixture with a turnaround, not a barrier or a TS."""
+    from ase.io import read
+
+    root, call = analysis
+    path = root / "out-and-back.log"
+    rows = ["#p HF/STO-3G Opt=ModRedundant", "", "scan fixture", "", "Charge = 0 Multiplicity = 1"]
+    axis = [0.69, 0.71, 0.73, 0.75, 0.77, 0.75, 0.73, 0.71, 0.69]
+    values = [-1.11, -1.05, -1.13, -1.10, -1.01, -1.10, -1.12, -1.04, -1.14]
+    for i, (r, e) in enumerate(zip(axis, values, strict=True), 1):
+        for step, (distance, energy) in enumerate([(0.6, -1.5), (r, e)], 1):
+            rows.extend([
+                " Standard orientation:", " -----", " Center Atomic Atomic Coordinates (Angstroms)",
+                " Number Number Type X Y Z", " -----", " 1 1 0 0 0 0", f" 2 1 0 0 0 {distance:.5f}", " -----",
+                f" SCF Done: E(RHF) = {energy:.8f} A.U.", f" Step number {step} on scan point {i} out of 9",
+            ])
+        rows.append(" Optimization completed.")
+    partial = "\n".join([*rows[:-1], " Standard orientation:", " ----"])
+    rows.extend([" Summary of Optimized Potential Surface Scan", " 1 2 3 4 5 6 7 8 9",
+                 " Eigenvalues -- " + " ".join(map(str, values)), " R1 " + " ".join(map(str, axis)),
+                 " Normal termination of Gaussian 16", ""])
+    args = dict(operation="import", engine="gaussian", source_path=path.name, parameters={"relaxed_scan": True})
+    for label, text in (("full", "\n".join(rows)), ("partial", partial)):
+        path.write_text(text)
+        saved = call(**args, output_path=label+".json")
+        assert "path" in saved, saved
+        view = call(operation="trajectory", path=saved["path"], parameters={"coordinate": [0, 1]})
+        assert "scan_peak_review" in view, view
+        review = view["scan_peak_review"]
+        assert review["status"] == "sampled_only_not_transition_state_or_minima"
+        brackets = review["brackets"]
+        if label == "full":
+            assert [(b["peak"]["scan_point"], b["direction"]) for b in brackets] == [(2,"increasing"),(8,"decreasing")]
+            assert call(operation="trajectory", path=saved["path"])["scan_peak_review"]["brackets"] == brackets
+        else:
+            assert len(view["frames"]) == 8 and view["scan_source"]["normal_termination"] is False
+            assert view["scan_source"]["completed_prefix"] == 8
+            assert [b["peak"]["scan_point"] for b in brackets] == [2]
+        for side, point in (("before", 1), ("after", 3)):
+            sample = brackets[0][side]
+            assert sample["scan_point"] == point and sample["frame_index"] == point-1
+            chosen = call(operation="export_data", path=saved["path"], output_path=f"{label}-{side}.extxyz",
+                          format="xyz", parameters=dict(frame_index=sample["frame_index"],
+                          optimization_candidate=dict(smiles="[H][H]", rmsd_angstrom=0.001)))
+            assert "path" in chosen, chosen
+            assert chosen["frame_origins"][0]["scan_sample"]["scan_point"] == point
+            assert read(root / chosen["path"]).get_distance(0, 1) == pytest.approx(axis[point-1])
+            if label == "partial":
+                assert chosen["frame_origins"][0]["scan_sample"]["normal_termination"] is False
+            plan = dict(chosen["candidate_preview_template"], engine="gaussian", output_stem=f"{label}-{side}")
+            preview = call(**plan)
+            assert preview["review_only"] and "selection" in preview
+            plan["parameters"].update(selection=preview["selection"], review_only=False,
+                                      route="# HF/STO-3G Opt", nprocshared=1, memory="512MB")
+            prepared = call(**plan)
+            assert "candidates" in prepared, prepared
+            deck = (root / prepared["candidates"][0]["artifact"]["path"]).read_text()
+            assert "0 1\n" in deck and str(axis[point-1]) in deck and "ModRedundant" not in deck
+    path.write_text(partial.replace("point 2 out", "point 3 out"))
+    assert call(**args)["status"] == "blocked"

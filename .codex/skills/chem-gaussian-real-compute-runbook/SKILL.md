@@ -125,6 +125,8 @@ description: Use for Gaussian molecular inputs, job execution, monitoring, scans
 扫描先核对点号、坐标、偏置和逐点优化证据。
 要提取最低采样点的实际结构，用 `visualization_molecular_analysis` 的 `import`（`engine=gaussian`、`source_path`、`output_path`、`parameters={"relaxed_scan":true}`）再对保存的路径调用 `trajectory`。表中 `raw_hartree` 加 `scan_source.offset_hartree` 才是 `energy_hartree`；`relative_energy_ev` 以首点为零。逐点核对收敛、末次 SCF 和对应坐标失败时只查原表，不拿末帧代替。用 `lowest_sampled` 标记的各帧的 `frame_index` 作 `export_data` 的参数；它们是解除约束再优化的候选，不是已证实的自由极小值。
 
+要取峰两侧的优化起点，核对扫描原子后传给 `trajectory` 的 `parameters.coordinate`（从零开始的 2/3/4 个索引；只有单个打印坐标时可省略）。`scan_peak_review.brackets` 在同一方向上找严格离散峰，沿两侧下降到首个不再降低的点或本段端点；转向不算峰，正反程分别保留，不合并成同一构象。分别取 `before.frame_index`、`after.frame_index`，不要拿从 1 起的 `scan_point` 当下标。对原导入文件做 `export_data`（`format=xyz`、不同的 .extxyz 输出、`parameters.frame_index` 和含已核实 smiles、rmsd_angstrom 的 `parameters.optimization_candidate`），用各自的 `candidate_preview_template` 预览并按原研究条件准备无约束 Opt。缺表且中断时，只用 `completed_prefix` 内已完成点的末次 SCF，保留 `normal_termination=false`，不推断余下走势。离散峰不是过渡态，峰两侧也可能优化到同一极小值。
+
 驻点验收把构型、频率模式、热化学温压与标准态绑定到同一计算步骤。另见 [ORCA 专项](../chem-orca/SKILL.md)和[分子分析](../chem-scientific-analysis/SKILL.md)。
 
 先按问题查[判断与复算](references/decisions.md)。GQ01–06 处理电子态、基组、重启和优化，GQ07–10 判断扫描、鞍点和频率，GQ11–17 复核热化学、激发态和多层模型。[审阅笔记索引](references/expert.md)另列入门示例。

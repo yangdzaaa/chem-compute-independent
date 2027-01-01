@@ -1641,6 +1641,11 @@ def optimization_frame(
             scan_sample={k: sampled[k] for k in ("scan_point", "constraints", "energy_hartree", "lowest_sampled")},
             analysis_id=current["analysis_id"],
         )
+        if "completed_prefix" in current["source"]:
+            origins[0]["matches_printed_final"] = None
+            origins[0]["scan_sample"].update({key: current["source"][key] for key in (
+                "completed_prefix", "expected_points", "normal_termination", "energy_label",
+            )})
     return content, origins, settings
 
 
