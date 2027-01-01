@@ -1191,6 +1191,9 @@ def reaction_batch(engine, version, p, source, reader, *, resolve_task=None):
     def read(spec, role):
         path = spec["path"]
         raw, digest = snapshot(path)
+        # Report a stale pinned SP before diagnosing a different file's geometry.
+        if role == "single_point" and spec.get("expected_sha256", digest) != digest:
+            raise ValueError("single_point_source_revision_mismatch")
         segment = spec.get("segment_index")
         kind = (
             role

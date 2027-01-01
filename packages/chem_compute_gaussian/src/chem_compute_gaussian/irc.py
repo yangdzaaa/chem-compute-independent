@@ -405,6 +405,17 @@ def endpoint_record(segment, role, *, family_evidence=None, previous=None, therm
             or re.search(r"ONIOM|Optimization completed", segment, re.I)
         ):
             raise ValueError("independent_molecular_single_point_required")
+        # A post-SCF orientation can repeat the structure in another
+        # coordinate system. It must not substitute a different geometry
+        # for the last evaluated one. Correlated logs may omit SCF Done.
+        scf = max((m.start() for m in re.finditer(
+            rf"(?m)^[ \t]*SCF Done:[ \t]+E\([^)\r\n]+\)[ \t]+=[ \t]*{NUMBER}(?=\s|$)", segment,
+        )), default=-1)
+        if 0 <= scf < headers[-1].start():
+            try:
+                check_optimization_tail(frames, [header.start() for header in headers], scf)
+            except ValueError as exc:
+                raise ValueError("single_point_geometry_mismatch") from exc
         return {**record, "route": " ".join(re.findall(r"(?m)^\s*#.*$", segment))}
     if layer_output:
         models = set(re.findall(r"(?im)^\s*#.*?\b(oniom\([^()\n]+\))", segment))
