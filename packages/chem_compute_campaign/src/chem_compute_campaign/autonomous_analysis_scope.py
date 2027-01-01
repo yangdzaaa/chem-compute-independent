@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import math
 import posixpath
+import re
 from collections.abc import Mapping, Sequence
 from copy import deepcopy
 from pathlib import Path
@@ -15,7 +17,11 @@ from chem_compute_campaign.autonomous_values import (
     _scope_string,
 )
 from chem_compute_campaign.research_decision import ResearchQuestionModel
-from chem_compute_campaign.research_goal_classification import _goal_has_term, _positive_goal
+from chem_compute_campaign.research_goal_classification import (
+    _gas_conformer_stability,
+    _goal_has_term,
+    _positive_goal,
+)
 
 _QUANTUM_OUTPUT_FIELDS = (
     "project_root",
@@ -72,9 +78,10 @@ def _quantum_existing_analysis_scope(
         missing.append("quantum_output_engine_required")
         return scope, missing
     scope["engine"] = engine
-    if engine == "gaussian" and any(
-        term in request.research_question.casefold()
-        for term in ("自由能", "free energy", "gibbs", "热化学", "thermochemistry")
+    goal = _positive_goal(request.research_question)
+    if engine == "gaussian" and (
+        _gas_conformer_stability(goal)
+        or any(term in goal for term in ("自由能", "free energy", "gibbs", "热化学", "thermochemistry"))
     ):
         options = scope.setdefault("analyze_arguments", {})
         checks = options.get("checks", [])
@@ -447,6 +454,49 @@ def _quantum_material_scopes(
     return branches, missing
 
 
+def _conformer_comparison_missing(
+    request: AutonomousResearchRequest, materials: Sequence[str],
+) -> list[str]:
+    """Check the effective preparation settings, never infer a method or rewrite decks."""
+    missing = []
+    if len(materials) < 2 or any(
+        not name.lower().endswith((".xyz", ".mol", ".sdf")) for name in materials
+    ):
+        missing.append("conformer_geometries_required")
+    branches, errors = _quantum_material_scopes(request, materials, engine="gaussian")
+    if errors:
+        return missing  # The shared quantum scope check already reports these.
+    scope = request.available_resources
+    if not branches or scope.get("backend") != "remote" or not _scope_string(scope, "target", "cluster"):
+        missing.append("conformer_execution_scope_required")
+    temperatures = re.findall(
+        r"(?<![\d.])([+-]?\d+(?:\.\d+)?)\s*(?:kelvin|k)(?![a-z])",
+        _positive_goal(request.research_question),
+    )
+    reference = None
+    for branch in branches or [scope]:
+        spec = branch.get("scientific_spec")
+        if not isinstance(spec, dict) or not all(
+            type(spec.get(key)) in (int, float) and 0 < spec[key] < math.inf
+            for key in ("temperature", "pressure")
+        ):
+            missing.append("conformer_conditions_required")
+            break
+        if (
+            any(float(value) != spec["temperature"] for value in temperatures)
+            or scope.get("temperature_k", spec["temperature"]) != spec["temperature"]
+            or scope.get("pressure_atm", spec["pressure"]) != spec["pressure"]
+            or (reference is not None and any(
+                reference.get(key) != spec.get(key)
+                for key in (reference.keys() | spec.keys()) - {"title", "checkpoint"}
+            ))
+        ):
+            missing.append("conformer_settings_conflict")
+            break
+        reference = spec
+    return missing
+
+
 def _quantum_scope_needs_information(
     request: AutonomousResearchRequest, materials: Sequence[str], *, engine: str
 ) -> list[str]:
@@ -569,5 +619,13 @@ def _quantum_stage_arguments(
             **dict(scope.get("input_bundle_arguments") or {}),
             **arguments["input_bundle_arguments"],
         }
+    if arguments.get("engine") == "gaussian" and arguments.get("task_family") == "thermochemistry":
+        analysis = stages[-1]
+        options = deepcopy(analysis.get("analyze_arguments", {}))
+        if isinstance(options, dict):
+            checks = options.get("checks", [])
+            if isinstance(checks, list) and "thermochemistry" not in checks:
+                options["checks"] = [*checks, "thermochemistry"]
+                analysis["analyze_arguments"] = options
     # Each stage owns nested resources/options; no branch or request shares them.
     return tuple(deepcopy(stage) for stage in (prepare, *stages))

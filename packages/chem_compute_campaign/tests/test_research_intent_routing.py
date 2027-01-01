@@ -419,3 +419,19 @@ def test_only_verified_native_prepare_can_enter_submission(ready, analysis_chang
     else:
         assert seen == ["prepare"]
         assert receipt.status != "completed"
+
+
+def test_conformer_comparison_does_not_launch_from_logs_or_unbound_scope():
+    question = "Compare the relative stability of two gas-phase conformers at 320 K"
+    materials = ["anti.xyz", "gauche.xyz"]
+    result = plan(question, materials, scientific_spec={"temperature": 298.15, "pressure": 1})
+    assert not result.steps
+    assert "conformer_settings_conflict" in result.needs_information
+    assert "conformer_execution_scope_required" in result.needs_information
+    existing = question + " from existing logs"
+    result = plan(existing, materials, log_path="a.log")
+    assert "quantum_output_engine_required" in result.needs_information and not result.steps
+    result = plan(existing, materials, engine="gaussian", log_path="a.log")
+    step, = result.steps
+    assert step.tool_name == "chem_compute_project_analyze"
+    assert step.arguments["analyze_arguments"]["checks"] == ["thermochemistry"]

@@ -8,6 +8,7 @@ from copy import deepcopy
 from typing import Any, Literal
 
 from chem_compute_campaign.autonomous_analysis_scope import (
+    _conformer_comparison_missing,
     _md_existing_analysis_needs_information,
     _md_scope_needs_information,
     _quantum_existing_analysis_scope,
@@ -251,6 +252,9 @@ def build_autonomous_research_plan(
         and recipe is None
         else []
     )
+    if (automatic and research_task_kind == "thermochemistry" and engine == "gaussian"
+            and "relative_conformer_stability" in question.target_properties and not quantum_missing):
+        quantum_missing.extend(_conformer_comparison_missing(request, resolved_materials))
     needs_information.extend(quantum_missing)
     if recipe is not None:
         needs_information = []
@@ -688,6 +692,24 @@ def _clarification_requests_for_information(
         if reason_code == "materials_or_structure_source":
             question = "请提供要研究的材料或结构文件路径\uff0c并说明每个路径对应的材料。"
             answer_type = "path"
+            required_for = route_stage_ids or ["route-selection"]
+        elif reason_code == "conformer_execution_scope_required":
+            question = (
+                "请核实远端运行环境并提供 backend=remote、target、remote_root 和按各结构路径"
+                "设置独立 remote_workdir 的 material_settings。"
+            )
+            answer_type = "mapping"
+            required_for = route_stage_ids or ["route-selection"]
+        elif reason_code == "conformer_geometries_required":
+            question = "请为各构象分别提供不同的三维结构文件 (XYZ、MOL 或 SDF)。"
+            answer_type = "path"
+            required_for = route_stage_ids or ["route-selection"]
+        elif reason_code in {"conformer_conditions_required", "conformer_settings_conflict"}:
+            question = (
+                "请在 scientific_spec 中统一各构象的计算设置及与研究问题一致的"
+                " temperature (K)、pressure (atm)。"
+            )
+            answer_type = "mapping"
             required_for = route_stage_ids or ["route-selection"]
         elif reason_code == "target_system_missing":
             question = "请说明研究对象\u3001组成和必要的结构或体系范围。"

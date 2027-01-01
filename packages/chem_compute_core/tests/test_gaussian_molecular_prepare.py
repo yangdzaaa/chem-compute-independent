@@ -772,3 +772,64 @@ def test_explicit_route_keeps_extra_options_in_rendered_input(setup, monkeypatch
     result = server.chem_compute_project_prepare(args)
     assert result["blockers"] == ["fixture_stop_after_render"]
     assert "#p HF/STO-3G sp scf=tight" in observed[0]
+
+
+def test_conformer_question_binds_temperature_to_independent_prepare_previews(setup, monkeypatch):
+    server, args = setup
+    monkeypatch.setattr("mcp_project_adapters.run_remote_process", lambda **k: pytest.fail("remote"))
+    materials = ["anti.xyz", "gauche.xyz"]
+    for name, hydrogen in zip(materials, ["1.8 -0.9 0", "1.8 0.3 0.9"], strict=True):
+        (Path(args["project_root"]) / name).write_text(
+            f"4\nperoxide\nO 0 0 0\nO 1.46 0 0\nH -0.3 0.9 0\nH {hydrogen}\n"
+        )
+    spec = dict(args["scientific_spec"], temperature=320.0, pressure=1.0)
+    scope = {
+        key: args[key] for key in ("backend", "target", "remote_root", "resources")
+    }
+    settings = {name: {"remote_workdir": args["remote_workdir"] + str(i)}
+                for i, name in enumerate(materials)}
+    scope.update(material_settings=settings)
+    request = {
+        "research_question": "比较同一分子两种构象在 320 K 的气相相对稳定性",
+        "project_root": args["project_root"], "materials": materials,
+        "available_resources": scope, "execute": False,
+    }
+    missing = server.chem_compute_research_orchestrate(request)
+    assert missing["planning_status"] == "needs_information"
+    assert missing["information_requests"] == ["conformer_conditions_required"]
+    scope["scientific_spec"] = spec
+    for changes in ({"temperature": 300}, {"pressure": 2}, {"method": "MP2"}):
+        settings[materials[1]]["scientific_spec"] = dict(spec, **changes)
+        blocked = server.chem_compute_research_orchestrate(dict(request, execute=True))
+        assert blocked["information_requests"] == ["conformer_settings_conflict"]
+        assert not blocked["plan"]["steps"] and not blocked["resume_token"]
+    del settings[materials[1]]["scientific_spec"]
+    planned = server.chem_compute_research_orchestrate(request)
+    assert planned["planning_status"] == "ready"
+    steps = planned["plan"]["steps"]
+    for step, name in zip(steps[:2], materials, strict=True):
+        prepare = step["arguments"]
+        assert prepare["scientific_spec"] == spec
+        assert prepare["input_bundle_arguments"] == {"structure_path": name}
+        assert prepare["task_family"] == "thermochemistry" and not prepare["execute"]
+        preview = server.chem_compute_project_prepare(prepare)
+        assert preview["status"] == "planned", (preview["blockers"], prepare)
+    analyses = [step for step in steps if step["tool_name"] == "chem_compute_project_analyze"]
+    assert len(analyses) == 2
+    for step in analyses:
+        assert step["arguments"]["analyze_arguments"]["checks"] == ["thermochemistry"]
+
+    (Path(args["project_root"]) / "anti.log").write_text(
+        "#p HF/STO-3G SP\n-----\nCharge = 0 Multiplicity = 1\n"
+        "SCF Done: E(RHF) = -149.0 A.U.\nNormal termination of Gaussian 16\n"
+    )
+    observed = server.chem_compute_research_orchestrate({
+        "project_root": args["project_root"],
+        "research_question": "只读取已有 Gaussian 日志\uff0c" + request["research_question"],
+        "available_resources": {"backend": "local", "log_path": "anti.log"},
+        "execute": True,
+    })
+    read, = observed["completed_steps"]
+    assert read["tool_name"] == "chem_compute_project_analyze"
+    assert "gaussian_thermochemistry_unavailable" in read["result"]["scientific_warnings"]
+    assert not observed["publication_ready"]

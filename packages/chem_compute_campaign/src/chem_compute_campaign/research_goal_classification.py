@@ -245,6 +245,14 @@ def _operation_kind(goal: str) -> str | None:
     return None
 
 
+def _gas_conformer_stability(goal: str) -> bool:
+    return bool(
+        re.search(r"构象|\bconformers?\b", goal)
+        and re.search(r"气相|\bgas[- ]phase\b", goal)
+        and re.search(r"相对稳定性|\brelative stability\b", goal)
+    )
+
+
 def _classify_goal(user_goal_text: str) -> _GoalClassification:
     """Recognize planning topics, without inferring final models or parameters.
 
@@ -265,6 +273,9 @@ def _classify_goal(user_goal_text: str) -> _GoalClassification:
     if re.search(r"gaussian|orca", goal) and re.search(
         r"优化.{0,12}频率|optimi[sz].{0,24}frequenc", goal
     ):
+        goal += " thermochemistry"
+    conformer_stability = _gas_conformer_stability(goal)
+    if conformer_stability:
         goal += " thermochemistry"
     if _goal_has_term(goal, "vasp"):
         stages, excluded = _vasp_stages(user_goal_text.casefold())
@@ -459,7 +470,7 @@ def _classify_goal(user_goal_text: str) -> _GoalClassification:
                 "反应能",
                 "自由能",
             ),
-            ("reaction_energy",),
+            ("relative_conformer_stability",) if conformer_stability else ("reaction_energy",),
         ),
         (
             "ml_screening",
@@ -541,6 +552,8 @@ def _classify_goal(user_goal_text: str) -> _GoalClassification:
     kinds = {item[0] for item in matches}
     # Keep the more specific route; do not infer an unrelated extra calculation.
     suppressed: set[str] = set()
+    if existing_quantum_output and conformer_stability:
+        suppressed.add("thermochemistry")
     if (existing_quantum_output and {"gaussian", "orca"}.intersection(output_engines or [])
             and re.search(r"自由能|free energy|gibbs|热化学|thermochemistry", goal)):
         suppressed.add("thermochemistry")
@@ -609,6 +622,10 @@ def _quantum_output_request(goal: str) -> tuple[list[str] | None, list[str]]:
         )
         if any(_goal_has_term(goal, term) for term in terms)
     ]
+    if _gas_conformer_stability(goal) and re.search(
+        r"日志|输出|已有.{0,10}结果|\b(?:logs?|outputs?|existing results?)\b", goal
+    ):
+        return engines, []
     context = bool(engines) or any(
         _goal_has_term(goal, term)
         for term in ("quantum chemistry", "quantum calculation", "量化计算", "量子化学")
