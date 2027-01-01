@@ -247,3 +247,33 @@ def test_rounding_must_not_relax_the_actual_force_threshold(tmp_path):
     assert row["force_threshold_ev_per_ang"] == .046
     assert row["force_threshold_source"] == "INCAR.EDIFFG"
     assert row["method_check"]["precision_limited"] == ["EDIFFG"]
+
+
+def test_metagga_display_field_is_not_an_alias_or_an_execution_confirmation(tmp_path):
+    # atomate2 6277a57, Si_mp_meta_gga_relax/{r2scan_relax,r2scan_final_static}, VASP 6.3.2.
+    echo = " INCAR:\n   METAGGA = R2scan\n\n"
+    field = " METAGGA = R2SCA    LMAXTAU =  6    LMIXTAU =  T"
+    result = sample(tmp_path, "static", tags="METAGGA=R2SCAN", echo=echo, header=field)
+    check = result["method_check"]
+    assert check["status"] == "partial" and not check["conflicts"]
+    assert check["abbreviated_fields"] == [{
+        "tag": "METAGGA", "source": "outcar.parameters", "observed": "R2SCA", "outcar_incar_echo": "R2scan",
+    }]
+    assert "METAGGA" not in check["checked"]
+    assert all("METAGGA" in check[key] for key in ("precision_limited", "echo_only", "unverified"))
+    xml = '<parameters><i name="METAGGA">R2SCAN</i></parameters>'
+    precise = sample(tmp_path, "static", tags="METAGGA=R2SCAN", echo=echo, header=field, xml=xml)
+    assert "METAGGA" in precise["method_check"]["checked"]
+    for echoed, printed, companion in (
+        (echo, field, xml.replace("R2SCAN", "R2SCANL")),
+        (echo, field, xml.replace("R2SCAN", "R2SCA")),
+        (echo.replace("R2scan", "R2SCANL"), field, ""),
+        (echo, field.replace("R2SCA", "R2SCANL"), ""),
+        (echo, field.replace("R2SCA", "RSCAN"), ""),
+        (echo, " METAGGA = R2SCA", ""),
+        (echo, " METAGGA = SCAN\n" + field, ""),
+        (echo, " vasp.6.3.2\n" + field, ""),
+    ):
+        bad = sample(tmp_path, "static", tags="METAGGA=R2SCAN", echo=echoed, header=printed, xml=companion)
+        assert "METAGGA" in {issue["tag"] for issue in bad["method_check"]["conflicts"]}
+        assert "METAGGA" not in bad["method_check"]["checked"]

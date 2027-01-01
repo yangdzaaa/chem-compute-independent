@@ -46,7 +46,7 @@ def local_vasp_output_names(output_dir: Path, *, neb: bool, parser: str | None =
 def _parser_version():
     from mcp_identity import runtime_server_version
 
-    versions = [runtime_server_version(), "vasp.output-alignment.v4"]
+    versions = [runtime_server_version(), "vasp.output-alignment.v5"]
     for lib in ("ase", "pymatgen", "pymatgen-core", "numpy"):
         try:
             versions.append(version(lib))

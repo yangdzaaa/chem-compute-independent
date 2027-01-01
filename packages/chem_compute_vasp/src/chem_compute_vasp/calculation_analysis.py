@@ -178,6 +178,7 @@ def check_executed_method(
     output_agreement: set[str] = set()
     echoed: set[str] = set()
     rounded: set[str] = set()
+    abbreviated: list[JsonDict] = []
     conflicts: list[JsonDict] = [
         {"tag": key, "source": "incar", "reason": "conflicting_assignments"}
         for key in sorted(duplicate_keys or ())
@@ -220,6 +221,15 @@ def check_executed_method(
                 else:
                     (echoed if echo else checked).add(key)
                 continue
+            if (source == "outcar.parameters" and key == "METAGGA" and log.short_metagga_field
+                    and expected and expected.upper() == log.echo.get(key, "").upper()
+                    and key not in log.prior_echo and expected.upper().startswith(actual)):
+                # Require the full, same-run input echo. Several functionals can share
+                # a prefix; this field is neither contradictory nor full verification.
+                abbreviated.append({"tag": key, "source": source, "observed": actual,
+                                    "outcar_incar_echo": log.echo[key][:128]})
+                rounded.add(key)
+                continue
             if expected is not None and within_print_resolution(key, expected, actual, source):
                 rounded.add(key)
                 continue
@@ -235,6 +245,7 @@ def check_executed_method(
         "checked": sorted(checked - failed), "echo_only": sorted(echoed - checked - failed),
         "output_agreement": sorted(output_agreement - failed),
         "precision_limited": sorted(rounded),
+        **({"abbreviated_fields": abbreviated} if abbreviated else {}),
         "unverified": unverified, "conflicts": conflicts,
         **({"finite_difference_steps": steps} if steps else {}),
     }

@@ -480,7 +480,7 @@ def _static_parent_observation(prepared: dict[str, Any], contents: dict[str, byt
 class VaspProjectEngine(NativeProjectEngine):
     engine_id = "vasp"
     adapter_version = "chem.compute.vasp.native-project.v1"
-    analysis_version = "vasp.output.real_directory.v2.native-method.v7"
+    analysis_version = "vasp.output.real_directory.v2.native-method.v8"
     analysis_reads_bytes = True
     analysis_input_files = ("POSCAR",)
     capabilities: ClassVar[dict[str, Any]] = {

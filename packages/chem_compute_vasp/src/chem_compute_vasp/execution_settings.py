@@ -21,6 +21,11 @@ METHOD_TAGS = METHOD_ARRAYS | frozenset({
 MAX_SETTING_LENGTH = 131072
 _HEADER = re.compile(r"^[ \t]*vasp\.\d", re.M)
 _ASSIGN = re.compile(r"(?:^|;)[ \t]*([A-Z][A-Z0-9_]*)[ \t]*=[ \t]*([^;!#\r\n]*)")
+# VASP 6.3.2 example: atomate2 Si_mp_meta_gga_relax/r2scan_final_static.
+# A five-character display field on this composite line is not a functional alias.
+_METAGGA_FIELD = re.compile(
+    r"\s*METAGGA\s*=\s*[A-Z0-9_-]{5}    LMAXTAU\s*=\s*\d+\s+LMIXTAU\s*=\s*[TF]\s*"
+)
 _NUMBER = re.compile(r"(?:\d+\*)?[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eEdD][+-]?\d+)?")
 
 
@@ -84,6 +89,7 @@ class OutcarSettings:
         self.prior_echo: dict[str, list[str]] = {}
         self.prior_parameters: dict[str, list[str]] = {}
         self.in_echo = False
+        self.short_metagga_field = False
 
     def consume(self, block: str) -> None:
         # scan_text_log supplies whole lines, even when a run spans blocks.
@@ -96,6 +102,7 @@ class OutcarSettings:
                 self.parameters.clear()
                 self.prior_echo.clear()
                 self.prior_parameters.clear()
+                self.short_metagga_field = False
                 self.in_echo = False
                 continue
             if "=" not in line:
@@ -131,4 +138,8 @@ class OutcarSettings:
             if self.in_echo:
                 remember_setting(self.echo, self.prior_echo, key, value)
             else:
+                if key == "METAGGA":
+                    self.short_metagga_field = (
+                        key not in self.parameters and _METAGGA_FIELD.fullmatch(line) is not None
+                    )
                 remember_setting(self.parameters, self.prior_parameters, key, value)

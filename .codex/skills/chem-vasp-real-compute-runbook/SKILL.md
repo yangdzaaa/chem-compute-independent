@@ -545,6 +545,8 @@ ISIF 3–8 允许晶胞形状或体积变化，监控按末态晶胞核对冻结
 
 若输入副本写 750 eV，实际 ENCUT 为 360 eV，即使活动力达标，诊断仍要检查 `output_alignment`，评估会阻断继承。找回原提交输入及同次输出后重评，保留可读的能量与独立结构信息。核对 `checked` 的范围，`echo_only` 只见输入回显，`precision_limited` 表示部分输出受打印精度限制，`unverified` 列出没有精确执行证据的声明项。缺证据时补查原档，不能把 `partial` 当作已核实全部参数。自旋初值一致也不能证明末态磁序。
 
+例如 VASP 6.3.2 的 OUTCAR 在同一行输出 METAGGA、LMAXTAU、LMIXTAU 时，可能只印出五个字符。若本段 INCAR 回显与原输入都为 R2SCAN，而此处为 R2SCA，检查 `method_check.abbreviated_fields`。这只能说明短字段与输入相容，不是泛函全名的执行证据。不同[泛函](https://vasp.at/wiki/METAGGA)可能共享前缀；若完整参数或同次 XML 明确不同，仍须核对冲突。
+
 `output_agreement` 只记录两份输出间相符的未声明项。打印舍入影响 EDIFFG 时，查 `force_threshold_source`。例如 INCAR 的 -0.046 被输出为 -.5E-01，仍按更精确的 0.046 eV/Å 核对，0.048 eV/Å 不达标。项目解析给出的 `frequency_child_source` 还须通过位移方向审查后才能使用。
 
 方法名与版本必须非空，`method_profile_source=caller_declared` 只表示用户声明。省略活动力阈值时从有限负 EDIFFG 派生，优先取 OUTCAR，缺失时查 INCAR，核对 `force_threshold_source`。两者冲突须查实际输入。弛豫时可选 XML 稳定但截断或缺末能，检查 warnings 和独立 OUTCAR 证据。必需 XML、读时改变、与末态能量冲突仍阻断。结果可读性见 `result_readable`，原物种资格另看 `original_species_status`。未声明键或氢归属时 `retain_original_label` 为 null，发生已声明断键或迁氢则为 false，须按实际物种重新审查。
