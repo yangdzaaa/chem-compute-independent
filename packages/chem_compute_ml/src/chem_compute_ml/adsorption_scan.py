@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from fractions import Fraction
 from itertools import groupby, pairwise
 
 import numpy as np
@@ -367,13 +368,20 @@ def evaluate_scan(rows, scan):
             alternatives.extend(candidates)
             proposed.extend([(z[start - 1] + z[start]) / 2, (z[stop - 1] + z[stop]) / 2])
         start = stop
-    boundary = [points[i]["candidate_id"] for i in (0, len(points) - 1) if energies[i] == energies.min()]
+    minimum = energies.min()
+    boundary = [points[i]["candidate_id"] for i in (0, len(points) - 1) if energies[i] == minimum]
     alternatives.extend(boundary)
     energy_ties = {}
     if "minimum_tie_tolerance_eV" in scan:
         tolerance = scan["minimum_tie_tolerance_eV"]
-        tied = [point["candidate_id"] for point, energy in zip(points, energies, strict=True)
-                if energy - energies.min() <= tolerance]
+        # A sampled endpoint may come from binary addition or independently
+        # reported decimals. Accept either inclusive cutoff, without an epsilon.
+        cutoff = minimum.item() + tolerance if tolerance else minimum
+        decimal_cutoff = Fraction(str(minimum)) + Fraction(str(tolerance)) if tolerance else None
+        tied = [
+            point["candidate_id"] for point, energy in zip(points, energies, strict=True)
+            if energy <= cutoff or (decimal_cutoff is not None and Fraction(str(energy)) <= decimal_cutoff)
+        ]
         energy_ties = dict(minimum_tie_tolerance_eV=tolerance, grid_minimum_candidates=tied)
         if len(tied) > 1:
             alternatives.extend(tied)

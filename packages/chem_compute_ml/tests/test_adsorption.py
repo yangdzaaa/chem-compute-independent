@@ -378,6 +378,53 @@ def test_scan_uses_one_force_energy_convention_and_retains_tied_grid_points():
     assert fallback["height_interval_work_residual_eV"] != pytest.approx([0, 0])
 
 
+@pytest.mark.parametrize(
+    "origin, edge",
+    [
+        (0.0, 0.005),
+        (-1.0, -0.995),
+        (-10.0, -9.995),
+        (-100.0, -99.995),
+        (-1e9, -999999999.995),
+        (-1.199, -1.194),
+        (-0.205, -0.200),
+        (-1.205, -1.200),
+        (-0.205, -0.205 + 0.005),
+    ],
+)
+def test_scan_tie_cutoff_includes_only_grid_points_through_shifted_limit(origin, edge):
+    from chem_compute_ml.adsorption_scan import evaluate_scan
+
+    geometry = describe(sample(), policy)
+    scan = dict(offsets_A=[-0.5, 0, 0.5, 1], budget=4, minimum_tie_tolerance_eV=0.005)
+    energies = [edge, origin, origin + 0.018, origin + 0.063]
+    rows = [
+        dict(
+            candidate_id=name, energy_ev=energy, adsorption=geometry,
+            force_metrics={"raw": {"normal": -z, "parallel": [0, 0, 0], "torque_eV": [0, 0, 0]}},
+        )
+        for name, energy, z in zip("ABCD", energies, scan["offsets_A"], strict=True)
+    ]
+    report = evaluate_scan(rows, scan)
+    assert report["grid_minimum_candidates"] == ["A", "B"]
+    assert report["retain_alternatives"] == ["A", "B"]
+    assert [point["energy_eV"] for point in report["points"]] == energies
+    assert report["boundary_candidate_ids"] == []
+    assert [item["index"] for item in report["local_minima"]] == [1]
+    assert report["local_minima"][0]["well_depth_eV"] is None
+
+    rows[0]["energy_ev"] = np.nextafter(max(edge, origin + 0.005), np.inf)
+    assert evaluate_scan(rows, scan)["grid_minimum_candidates"] == ["B"]
+    scan["minimum_tie_tolerance_eV"] = 0
+    rows[0]["energy_ev"] = np.nextafter(origin, np.inf)
+    assert evaluate_scan(rows, scan)["grid_minimum_candidates"] == ["B"]
+    rows[0]["energy_ev"] = origin
+    exact = evaluate_scan(rows, scan)
+    assert exact["grid_minimum_candidates"] == ["A", "B"]
+    assert exact["boundary_candidate_ids"] == ["A"]
+    assert exact["local_minima"] == []
+
+
 def test_scan_curvature_uses_force_consistent_energy_basis():
     from chem_compute_ml.adsorption_scan import evaluate_scan
 
