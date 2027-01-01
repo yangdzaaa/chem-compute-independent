@@ -844,3 +844,43 @@ def test_static_summary_distinguishes_qe_declarations_from_written_geometry(tmp_
                 assert atoms.positions[:, 0] == pytest.approx(np.array([0, 3])[order] * create_units("2006").Bohr)
 
     asyncio.run(run())
+
+
+def test_single_point_force_review_never_guesses_and_retains_atom_order(tmp_path):
+    from chem_compute_md.aimd_models import Segment
+    from chem_compute_md.aimd_pwscf import single_point_forces
+
+    source, log = tmp_path / "aimd.in", tmp_path / "stdout.log"
+    source.write_text(_INPUT.replace("MODE", "scf"))
+    segment = Segment(format="qe_pw_output", path=log, input_path=source)
+
+    def review(body, xml=None):
+        log.write_text(_HEADER + body + "\n JOB DONE.\n")
+        return single_point_forces(segment, xml)
+
+    missing = review(_RESULTS.split("Forces acting")[0])
+    assert missing["status"] == "not_printed" and "tprnfor" in missing["next"]
+    assert missing["total_energy_ev"] == pytest.approx(-21.2 * create_units("2006").Ry)
+    assert "atoms" not in missing and "max_atom_indices" not in missing
+    tied = review(_RESULTS)
+    assert tied["max_atom_indices"] == [0, 1]
+    assert tied["xml_force_check"] == "not_sealed"
+    oxygen, hydrogen = tied["atoms"]
+    assert (oxygen["symbol"], oxygen["atom_index"], oxygen["pwscf_atom_number"]) == ("O", 0, 1)
+    assert hydrogen["force_ry_per_bohr"] == [-.01, -.02, 0.0]
+    u = create_units("2006")
+    assert tied["max_norm_ev_per_angstrom"] == pytest.approx(np.sqrt(.0005) * u.Ry / u.Bohr)
+    xml = b"""<q:espresso xmlns:q="urn:qes" Units="Hartree atomic units"><output>
+      <atomic_structure nat="2" alat="10">
+        <atomic_positions><atom name="O" index="1">0 0 0</atom>
+          <atom name="H" index="2">3 0 0</atom></atomic_positions>
+        <cell><a1>10 0 0</a1><a2>0 10 0</a2><a3>0 0 10</a3></cell>
+      </atomic_structure><forces>.005 .01 0 -.005 -.01 0</forces>
+      </output><status>0</status></q:espresso>"""
+    assert review(_RESULTS, xml)["xml_force_check"] == "matched"
+    conflict = review(_RESULTS, xml.replace(b".005", b".010"))
+    assert conflict["status"] == "review" and "max_atom_indices" not in conflict
+    with pytest.raises(ValueError, match="force atom indices"):
+        review(_RESULTS.replace("atom    2", "atom    1"))
+    with pytest.raises(ValueError, match="native Cartesian"):
+        review(_RESULTS.replace("Ry/au", "eV/angstrom"))

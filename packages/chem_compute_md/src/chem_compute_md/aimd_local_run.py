@@ -1235,7 +1235,26 @@ def local_aimd_run(arguments, *, check_path):
         if isinstance(request, Stop):
             return _stop(_attempt(project, request), request)
         if isinstance(request, Status):
-            current = _state(_attempt(project, request))
+            path = _attempt(project, request)
+            current = _state(path)
+            if (
+                current.get("state") == "finished" and current["engine"] == "qe"
+                and current["task"] == "single_point"
+            ):
+                from .aimd_pwscf import single_point_forces
+
+                try:
+                    segment = Segment(format="qe_pw_output", path=path / _LOG, input_path=path / _DECK)
+                    xml = (
+                        _read(_qe_path(path, NATIVE_XML), _LIMIT)
+                        if NATIVE_XML in current["output_artifacts"] else None
+                    )
+                    review = single_point_forces(segment, xml)
+                    if not _artifacts_unchanged(path, current):
+                        return _state(path)
+                    current["qe_force_review"] = review
+                except (OSError, ValueError, TrajectorySourceError) as exc:
+                    current["qe_force_review"] = dict(status="unavailable", diagnostic=str(exc))
             if reference := request.compare_qe_to:
                 from .aimd_qe_mesh import compare_meshes
 

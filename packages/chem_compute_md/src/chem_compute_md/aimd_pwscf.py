@@ -14,6 +14,7 @@ from ase.io.espresso import (
     read_espresso_in,
     read_espresso_out,
     read_fortran_namelist,
+    units,
 )
 
 from .aimd_models import TrajectorySourceError
@@ -24,6 +25,8 @@ from .aimd_qe_checkpoint import (
     dynamics_clock,
     evaluated_frame,
     md_xml,
+    parse_qe_xml,
+    structure,
 )
 
 MAX_PW_OUTPUT_BYTES = 16 * 1024 * 1024
@@ -145,7 +148,7 @@ def _temperature(lines):
     return values[0] if values else None
 
 
-def normalized_images(segment, evidence):
+def normalized_images(segment, evidence, *, capture_scf_forces=False):
     """Keep QE configuration ordinals distinct from native integration steps."""
     path = segment.path
     try:
@@ -299,6 +302,17 @@ def normalized_images(segment, evidence):
             _check_force_indices(lines[begin:end], atoms, types)
             if types and "forces" in atoms.calc.results:
                 evidence["pwscf"]["force_type_check"] = "observed_rows_match_input"
+                if capture_scf_forces and declared == "scf":
+                    native = [
+                        [float(x) for x in line[row.end():].split()]
+                        for line in lines[begin:end] if (row := _FORCE.match(line))
+                    ]
+                    if np.shape(native) != (len(types), 3) or not np.allclose(
+                        np.asarray(native) * (units["Ry"] / units["Bohr"]),
+                        atoms.calc.results["forces"], atol=1e-10, rtol=0,
+                    ):
+                        raise ValueError("PWscf raw force rows disagree with the converted frame")
+                    evidence["pwscf"]["forces_ry_per_bohr"] = native
             basis = _energy_basis(lines[begin:end], occupations)
             if xml_steps is not None:
                 precise = evaluated_frame(xml_steps[ordinal], atoms, statuses[ordinal])
@@ -428,3 +442,73 @@ def _check_force_indices(lines: list[str], atoms: Any, types: list[int] | None) 
             raise ValueError(
                 f"PWscf atom {index} force type {row[2]} disagrees with input type {types[index - 1]}"
             )
+
+
+def _check_xml_forces(raw, atoms):
+    """QEXSD uses Hartree/Bohr, whereas the PWscf stdout table uses Ry/Bohr."""
+    root, status = parse_qe_xml(raw, single_point=True)
+    output = root.find("output")
+    if output is None or status or root.get("Units") != "Hartree atomic units":
+        raise ValueError("PWscf XML output or units unconfirmed")
+    table = output.find("forces")
+    if table is None:
+        return "not_printed"
+    precise, _ = structure(output)
+    _match_input(atoms, precise, atoms.pbc)
+    if table.get("order", "F") != "F" or table.get("dims", f"3 {len(atoms)}").split() != ["3", str(len(atoms))]:
+        raise ValueError("unsupported QE XML force ordering")
+    forces = np.array([float(v) for v in (table.text or "").split()]).reshape(len(atoms), 3)
+    if not np.allclose(
+        forces * (units["Hartree"] / units["Bohr"]), atoms.calc.results["forces"],
+        rtol=0, atol=3e-7,
+    ):
+        raise ValueError("PWscf XML and stdout force components disagree")
+    return "matched"
+
+
+def single_point_forces(segment, raw_xml):
+    """Read a finished single point without requiring a trajectory store or rerun."""
+    evidence = {}
+    [(_, atoms, scf, _, basis, _)] = normalized_images(segment, evidence, capture_scf_forces=True)
+    report = evidence["pwscf"]
+    native = report.get("forces_ry_per_bohr")
+    context = dict(
+        scf=scf, energy_basis=basis, total_energy_ev=atoms.calc.results.get("energy"),
+        source="stdout.log",
+    )
+    if native is None:
+        return dict(
+            status="not_printed", **context,
+            next="Recover the complete PWscf force table or request a new single point with "
+                 "tprnfor=.true. at the same geometry and settings. Energy alone gives no forces.",
+        )
+    forces = atoms.calc.results["forces"]
+    norms = np.linalg.norm(forces, axis=1)
+    if not np.isfinite(norms).all():
+        raise ValueError("PWscf nonfinite atomic force")
+    result = dict(
+        status="observed", **context, atom_index_base=0,
+        native_units="Ry/au", coordinate_frame="cartesian",
+        cell_angstrom=atoms.cell.tolist(), site_label_check=report["site_label_check"],
+        atoms=[
+            dict(
+                atom_index=i, pwscf_atom_number=i + 1, symbol=atom.symbol,
+                position_angstrom=atom.position.tolist(), force_ry_per_bohr=native[i],
+                force_ev_per_angstrom=forces[i].tolist(), norm_ev_per_angstrom=float(norms[i]),
+            )
+            for i, atom in enumerate(atoms)
+        ],
+        scope="Unprojected single-point forces in input order. Review mobile atoms and constraints "
+              "before relaxing. This is not a geometry convergence verdict.",
+    )
+    try:
+        result["xml_force_check"] = _check_xml_forces(raw_xml, atoms) if raw_xml is not None else "not_sealed"
+    except ValueError as exc:
+        return result | dict(status="review", xml_force_check="unverified", diagnostic=str(exc))
+    if scf == "converged" and report["site_label_check"] == "matched":
+        # Retain ties at stdout precision instead of identifying one arbitrary atom.
+        result.update(
+            max_norm_ev_per_angstrom=float(norms.max()),
+            max_atom_indices=np.flatnonzero(np.isclose(norms, norms.max(), rtol=0, atol=3e-7)).tolist(),
+        )
+    return result

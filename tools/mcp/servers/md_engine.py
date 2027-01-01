@@ -24,7 +24,7 @@ def tools() -> list[ToolSpec]:
             description=(
                 "Prepare, start once, observe or resume bounded local CP2K Quickstep or Quantum ESPRESSO "
                 "PWscf single-point, NVE/NVT MD or fixed-cell optimization. Execute with a prepared "
-                "input hash and immutable attempt ID. Supports controlled PWscf MD stop. For QE single-point energy differences use status "
+                "input hash and immutable attempt ID. Supports controlled PWscf MD stop. QE single-point status reports qe_force_review; compare energies "
                 "with compare_qe_to={run_id,attempt,receipt_sha256} from the reference run. "
                 "For md_analysis_aimd use trajectory_ingest.project_root and ordered "
                 "trajectory_ingest.segment entries to join verified attempts. Finished "

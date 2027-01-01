@@ -303,7 +303,17 @@ def test_qe_surface_sampling_reaches_pwscf(tmp_path, monkeypatch):
         reference = dict(run_id="coarse", attempt=1, receipt_sha256=coarse["receipt_sha256"])
         status = dict(project_root=str(project), operation="status", run_id="layer", compare_qe_to=reference)
         schema.validate(status)
-        comparison = _call(status)["qe_mesh_comparison"]
+        observed = _call(status)
+        assert observed["receipt_sha256"] == result["receipt_sha256"]
+        review = observed["qe_force_review"]
+        assert review["xml_force_check"] == "matched"
+        np.testing.assert_allclose(
+            [row["force_ev_per_angstrom"] for row in review["atoms"]], atoms.get_forces()
+        )
+        assert review["max_norm_ev_per_angstrom"] == pytest.approx(
+            np.linalg.norm(atoms.get_forces(), axis=1).max()
+        )
+        comparison = observed["qe_mesh_comparison"]
         assert comparison["status"] == "compared", comparison
         assert comparison["scientific_qualification"] == "not_evaluated"
         folder = Path(coarse["attempt_path"])
