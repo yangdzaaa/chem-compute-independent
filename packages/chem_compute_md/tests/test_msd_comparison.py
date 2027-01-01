@@ -177,11 +177,26 @@ def test_keep_nonpositive_slopes_and_native_support(tmp_path):
     )
     files = dict(msd_files([condition]))
     rows = list(csv.DictReader(files["msd.csv"].decode().splitlines()))
+    assert "msd-windows.csv" not in files
     negative = [row for row in rows if row["seed"] == "19"]
     assert negative and all(row["log_log_unavailable"] == "negative_msd_slope" for row in negative)
     assert all(not row["log_log_exponent"] and not row["log_log_point"] for row in negative)
     assert float(rows[-1]["log_log_exponent"]) == inspected["mean_fit"]["log_log_exponent"]
     assert result["slope_nm2_ps"] == pytest.approx((0.0625 - 0.75 * 0.125**2 / 0.5) / 2)
+    options["msd_block_max_lag_frames"] = 4
+    extended = runs()
+    options["msd_block_max_lag_frames"] = 3
+    windows = [[0, 0.75], [0.5, 1], [0.75, 1.5]]
+    scan = compare_msd(extended, **selection, fit_ps=windows[0], fit_windows_ps=windows)
+    files = dict(msd_files([dict(condition, msd_comparison=scan, shared_source_with=["Copy"])]))
+    first, other, outside = csv.DictReader(files["msd-windows.csv"].decode().splitlines())
+    assert json.loads(first["measured_lag_ps"]) == scan["fit_lag_ps"]
+    assert float(first["slope_replica_sem_nm2_ps"]) == scan["slope_replica_sem_nm2_ps"]
+    assert json.loads(first["shared_source_with"]) == ["Copy"]
+    assert "shared samples" in json.loads(files["msd-0.plot.json"])["title"]
+    assert other["slope_nm2_ps"] and not other["slope_replica_sem_nm2_ps"]
+    assert outside["reason"] == "fit_window_exceeds_measured_lags"
+    assert not outside["candidate_diffusion_cm2_s"] and not outside["slope_replica_sem_nm2_ps"]
     options["msd_directional"] = {"drift_atoms": [0]}
     _walk(tmp_path / "walk-b.trr", 0.25, spacing=0.5)
     native = runs()

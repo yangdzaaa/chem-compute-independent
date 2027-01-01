@@ -2487,6 +2487,8 @@ For large growing trajectories use `md_analysis_interface` with `detail="density
 
 **换拟合窗会怎样？** 在 `md_analysis_interface` 的 `msd_comparison` 中随 `basis`、`component` 传 `"fit_windows_ps":[[0.02,0.06],[0.04,0.08]]`（示例滞后而非绝对时刻；也适用 `saved_profiles`）。读取 `window_sensitivity.windows` 中各窗实测支持、带符号斜率、对数指数和描述性候选 D；`change_vs_first_pct` 仅对首窗有正候选、当前窗有正候选且首次出现的不同实测支持给出。相同实测点标记 `same_support_as_index`，超范围不外推。各窗用同一平均曲线，不按窗数计算 SEM，不自动选最佳窗或覆盖原拟合。若随窗明显变化或指数仍接近 2，先检查块长与滞后上限、保存间隔和漂移，再确认是否需要延长平衡后的采样；接近 1 不证明已达到扩散区间。
 
+导出报告时，已得到 `window_sensitivity` 的条件另有 `msd-windows.csv`，按请求顺序列出各窗（从 0 编号）。核对 `measured_lag_ps`、`log_log_exponent` 和不可用原因；图上竖线仍只标原拟合或显式 `fit_ps` 的支持，不表示选定了最佳窗。`msd_sem_kind` 指位移曲线误差。仅在已有副本间斜率 SEM 且实测滞后点完全一致时填 `slope_replica_sem_nm2_ps`，空白不是零。图题 `shared samples` 提示跨条件同源或几何重复，查表中 `shared_source_with` 和 `shared_geometry`；没有提示也不证明独立。若无可比较均值，查 `manifest.json` 中相应条件的 `msd_comparison.status` 与单条曲线。
+
 **先分清参考系。** `block_msd.lab_msd_nm2` 和 `nonaffine_msd_nm2` 未扣除参考组位移。声明 `drift_atoms` 时，只有方向曲线（含 total）和据此生成的 `msd_comparison`、图表与拟合使用相对位移（`atom_relative_msd` 或 `molecular_com_relative_msd`）。图题标出相对参考，CSV 额外给 `drift_reference_count` 及前八个零基索引 `drift_reference_first_indices`；完整组看各副本记录。参考原子自身运动会改变斜率，拿另一颗活动水作参考不能当成消除整体漂移后的绝对自扩散。
 
 **只有图和 msd.csv 时。** 方向 MSD 的原生拟合也会在原窗内导出 `log_log_exponent`；`log_log_point` 标出参与对数拟合的正值点，算不出时查 `log_log_unavailable`。同一曲线各行重复的是同一个指数，不是独立样本。指数近 2 提示弹道运动，即使线性拟合看似良好也不宜报告扩散系数；近 1 仍需核实窗敏感性和采样。旧表没有指数时，按条件、方向和序列分组，优先取 `series=mean`，没有均值则按 seed 分开。将 `fit_point=True` 的 `lag_ps`、`msd_nm2` 按滞后递增交给 `md_analysis_diffusion_from_msd`，声明 ps、nm^2、对应维数和实际首末滞后。不要从 PNG 读数或合并不同曲线。

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 
 from chem_compute_core.scientific_plot import ScientificPlot
 from chem_compute_core.scientific_plot_render import render_plot
@@ -229,6 +230,8 @@ def msd_files(
             title = f"{motion['marker']} {lo:g} to {hi:g} nm, {motion['cohort']} lateral MSD"
         if across is not None:
             title += f" (cross-condition lags: {len(across)})"
+        if condition.get("shared_source_with") or condition.get("shared_geometry"):
+            title += " (shared samples)"
         plot = lag_plot(f"msd-{i}", f"{condition['label']}: {title}", datasets, support)
         files.extend(
             [
@@ -239,7 +242,47 @@ def msd_files(
     if any(occupancy.values()):
         files.extend(_occupancy_files(occupancy, conditions[0]["msd_comparison"], "msd"))
     files.append(("msd.csv", stream.getvalue().encode()))
+    if any("window_sensitivity" in c["msd_comparison"] for c in conditions):
+        files.append(("msd-windows.csv", _window_table(conditions)))
     return files
+
+
+def _window_table(conditions: list[Record]) -> bytes:
+    """Keep user windows separate from the plotted fit and its error estimate."""
+    stream = io.StringIO(newline="")
+    writer = csv.writer(stream)
+    diagnostics = (
+        "status", "reason", "slope_nm2_ps", "log_log_exponent", "exponent_unavailable",
+        "candidate_diffusion_cm2_s", "change_vs_first_pct", "same_support_as_index",
+        "shared_lag_count_with_first",
+    )
+    writer.writerow([
+        "condition", "basis", "component", "observable", "window_index",
+        "requested_start_ps", "requested_end_ps", "measured_lag_ps", *diagnostics,
+        "replica_count", "msd_sem_kind", "slope_replica_sem_nm2_ps",
+        "shared_source_with", "shared_geometry", "scope",
+    ])
+    for condition in conditions:
+        motion = condition["msd_comparison"]
+        scan = motion.get("window_sensitivity")
+        if not scan:
+            continue
+        for index, row in enumerate(scan["windows"]):
+            # No SEM from overlapping windows, lag errors, or a different support.
+            same_fit = (
+                "slope_nm2_ps" in row and row["measured_lag_ps"] == motion.get("fit_lag_ps")
+            )
+            writer.writerow([
+                condition["label"], motion["basis"], motion["component"], motion["observable"],
+                index, *row["requested_fit_ps"], json.dumps(row["measured_lag_ps"]),
+                *(row.get(key) for key in diagnostics),
+                scan["replica_count"], motion["sem_kind"],
+                motion.get("slope_replica_sem_nm2_ps") if same_fit else None,
+                json.dumps(condition.get("shared_source_with", []), ensure_ascii=False),
+                json.dumps(condition.get("shared_geometry", []), ensure_ascii=False),
+                "Descriptive only. Same curve across windows; replica SEM assumes independent runs.",
+            ])
+    return stream.getvalue().encode()
 
 
 def lag_plot(
