@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import io
 import json
-from collections.abc import Callable
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -13,9 +12,7 @@ from chem_compute_core.project_engine import NativeProjectEngine, project_source
 from chem_compute_core.project_runtime_ports import project_runtime_scope
 
 from chem_compute_md import gromacs_runtime
-from chem_compute_md.stage_chain import stage_plan as build_stages
-
-stage_plan: Callable[[dict[str, Any], str, str], dict[str, Any]] = build_stages
+from chem_compute_md.stage_chain import stage_plan
 
 
 def _pipeline(arguments: Any) -> dict[str, Any] | None:
@@ -28,11 +25,12 @@ def _pipeline(arguments: Any) -> dict[str, Any] | None:
     }
 
 
-def _workflow(pipeline: dict[str, Any]) -> dict[str, Any]:
+def _workflow(pipeline: dict[str, Any], *, inspect_existing: bool = False) -> dict[str, Any]:
     return stage_plan(
         {k: v for k, v in pipeline.items() if k not in {"coordinate", "topology"}},
         pipeline["coordinate"],
         pipeline["topology"],
+        inspect_existing=inspect_existing,
     )
 
 
@@ -172,7 +170,7 @@ class MdProjectEngine(NativeProjectEngine):
             ) | project_handoff(
                 Path(arguments["workdir"]),
                 pipeline,
-                _workflow(pipeline),
+                _workflow(pipeline, inspect_existing=True),
                 arguments.get("deffnm") or "md",
                 coordinate["sha256"],
                 result["output_identity"],
@@ -226,7 +224,7 @@ class MdProjectEngine(NativeProjectEngine):
         if pipeline := _pipeline(arguments):
             from .gromacs_request_plan import _SAFE_BASENAME_RE, pipeline_artifacts
 
-            workflow = _workflow(_collection_pipeline(arguments, pipeline))
+            workflow = _workflow(_collection_pipeline(arguments, pipeline), inspect_existing=True)
             deffnm = arguments.get("deffnm") or "md"
             names = pipeline_artifacts(workflow, deffnm)
             if any(not _SAFE_BASENAME_RE.fullmatch(name) or ".." in name for name in names):

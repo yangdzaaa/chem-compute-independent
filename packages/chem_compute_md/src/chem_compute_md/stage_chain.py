@@ -6,6 +6,7 @@ import re
 import shlex
 from collections.abc import Iterator
 from itertools import pairwise
+from typing import Any
 
 STAGES = ("em", "nvt", "npt", "production")
 _AFTER = {f"after_{stage}": stage for stage in STAGES[:-1]}
@@ -298,7 +299,22 @@ sha256sum "$out" | cmp - "$part/digest" || { echo THERMO_OUTPUT_MISMATCH >&2; ex
 done"""
 
 
-def stage_plan(options, coordinate, topology):
+def _check_energy_terms(stage, mdp, terms):
+    # GROMACS 2025.2 mdlib/energyoutput.cpp registers Volume and Density only
+    # for inputrecDynamicBox (mdtypes/inputrec.cpp). For integrator=md this
+    # means pressure coupling or non-zero box deformation.
+    missing = sorted({"Density", "Volume"}.intersection(terms))
+    if not missing or mdp.get("pcoupl", "no") != "no":
+        return
+    if any(float(rate) != 0 for rate in mdp.get("deform", "").split()):
+        return
+    raise ValueError(
+        f"{stage}: fixed-box GROMACS EDR has no {', '.join(missing)}; "
+        "select Temperature or Pressure here and use the NPT stage for box observables"
+    )
+
+
+def stage_plan(options, coordinate, topology, *, inspect_existing=False) -> dict[str, Any]:
     if not isinstance(options, dict) or set(options) - {
         "mdp",
         "resume",
@@ -376,6 +392,12 @@ def stage_plan(options, coordinate, topology):
         or int(settings["production"].get("nstenergy", "1")) <= 0
     ):
         raise ValueError("collect_thermo needs distinct named observables and production energy output")
+    # Older jobs may have completed dynamics before a missing export failed.
+    # Keep their original artifact lists available for status and collection.
+    if not inspect_existing:
+        for stage, terms in checks.items():
+            _check_energy_terms(stage, settings[stage], terms)
+        _check_energy_terms("production", settings["production"], thermo)
     profile = options.get("collect_charge_profile", False)
     if type(profile) is not bool or (
         profile and settings["production"].get("free-energy", "no") != "no"

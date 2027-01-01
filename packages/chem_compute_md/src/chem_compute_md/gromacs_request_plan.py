@@ -85,6 +85,7 @@ def _pipeline(arguments: JsonDict, operation: str) -> tuple[JsonDict, dict[str, 
         {k: v for k, v in options.items() if k not in {"coordinate", "topology"}},
         coordinate,
         topology,
+        inspect_existing=operation in {"collect", "status", "reconcile"},
     )
     if workflow.get("plumed") and workflow["plumed"]["input_file"] not in digests:
         raise ValueError("bind the staged PLUMED input SHA-256")

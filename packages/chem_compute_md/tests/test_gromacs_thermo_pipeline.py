@@ -627,3 +627,35 @@ def test_restore_thermo_without_restarting_production(tmp_path, monkeypatch, fai
     for report in collected["thermo_results"]:
         assert report["status"] == "ok"
         assert set(report["thermo_inputs"]) == {"Pressure", "Temperature"}
+
+
+def test_fixed_box_terms_block_launch_but_not_existing_job_inspection(tmp_path):
+    args = request(tmp_path, tmp_path / "run", collect_thermo=["Temperature", "Density", "Volume"])
+    pipe = args["pipeline"]
+    mdp = pipe["mdp"]
+    original = mdp["production"]
+    fixed = original.replace("pcoupl=C-rescale\n", "")
+    for box in ("", "\npcoupl=no\ndeform = 0 0 -0.0 0 0 0"):
+        mdp["production"] = fixed + box
+        result, blockers = _gromacs_run_plan(args, run_id="fixed")
+        assert "gromacs_pipeline_invalid" in blockers
+        assert (
+            "production: fixed-box GROMACS EDR has no Density, Volume"
+            in result["pipeline_diagnostic"]
+        )
+        inspect, blockers = _gromacs_run_plan(args | dict(operation="collect"), run_id="old")
+        assert not blockers
+        assert "r7_production.Density.xvg" in inspect["artifact_names"]
+        names = MdProjectEngine(None).output_names(dict(parameters=dict(gromacs_pipeline=pipe)))
+        assert "r7_production.Volume.xvg" in names
+
+    for dynamic in (original, fixed + "\ndeform = 0 0 0 0 0 1e-5"):
+        mdp["production"] = dynamic
+        assert not _gromacs_run_plan(args, run_id="dynamic")[1]
+    mdp["production"] = fixed
+    pipe["collect_thermo"] = ["Temperature", "Pressure"]
+    assert not _gromacs_run_plan(args, run_id="fixed")[1]
+    pipe["equilibration"] = {"nvt": {"Density": [100, 1200, 5, 4]}}
+    plan, blockers = _gromacs_run_plan(args, run_id="early")
+    assert "gromacs_pipeline_invalid" in blockers
+    assert "nvt: fixed-box GROMACS EDR has no Density" in plan["pipeline_diagnostic"]
