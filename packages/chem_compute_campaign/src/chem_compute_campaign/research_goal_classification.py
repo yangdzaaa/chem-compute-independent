@@ -523,6 +523,13 @@ def _classify_goal(user_goal_text: str) -> _GoalClassification:
         if any(_goal_has_term(goal, term) for term in terms)
     ]
     if (
+        re.search(r"构象|\bconformers?\b", goal)
+        and re.search(r"气相|\bgas[- ]phase\b", goal)
+        and re.search(r"水溶液|水相|水中|\b(?:water|aqueous)\b", goal)
+        and re.search(r"重算|复用|沿用|重新计算|\b(?:reuse|recalculate|rerun|redo)\b", goal)
+    ):
+        matches.append(("conformer_reuse", "molecular_system", ("existing_calculation_inventory",)))
+    if (
         re.search(r"二面角|扭转角?|\b(?:dihedral|torsion(?:al)?)\b", goal)
         and re.search(r"扫描|\bscans?\b", goal)
         and re.search(r"最低|最小能|极小值|\b(?:lowest|minimum|minima)\b", goal)

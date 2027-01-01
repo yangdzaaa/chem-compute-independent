@@ -101,6 +101,58 @@ def chem_compute_research_orchestrate(arguments: JsonDict) -> JsonDict:
         return {**_research_blocked(str(exc)), "plan_persistence": _research_persistence_error(exc)}
 
 
+def _gas_workload_handoff(scope: JsonDict, engine: str | None) -> JsonDict | None:
+    """Combine the original Opt selection and gas review receipts, not a new solvent model."""
+    params = scope.get("parameters")
+    reviews = scope.get("optimization_review")
+    sources = scope.get("sources")
+    controls = {"route", "nprocshared", "memory"} if engine == "gaussian" else {"keywords", "nprocs", "maxcore_mb"}
+    if (engine not in {"gaussian", "orca"} or not isinstance(params, dict)
+            or not isinstance(reviews, dict) or set(reviews) != {engine}
+            or not isinstance(sources, list) or not sources
+            or not all(isinstance(row, dict) and row.get("engine") == engine and row.get("candidate_id")
+                       for row in sources)
+            or not isinstance(params.get("selection"), dict)
+            or not controls | {"smiles", "charge", "multiplicity", "rmsd_angstrom"} <= params.keys()
+            or params.keys() - controls - {"selection", "smiles", "charge", "multiplicity", "rmsd_angstrom",
+                                          "review_only", "atom_maps", "degeneracies", "symmetry_aware",
+                                          "expected_sha256", "skip_invalid_frames", "screening_energy_unit"}
+            or not isinstance(scope.get("output_stem"), str) or not scope["output_stem"]
+            or set(scope) - {"project_root", "workspace_root", "backend", "source_path", "output_stem",
+                             "parameters", "engine", "sources", "optimization_review", "child_review"}):
+        return None
+    gas = reviews[engine]
+    if not isinstance(gas, dict) or not isinstance(gas.get("geometry_review"), dict):
+        return None
+    policy: JsonDict = {"sources": sources}
+    for key, value in gas.items():
+        if key in {"electronic_model", "single_point_model", "geometry_review", "spin_tolerance"}:
+            policy[key] = value
+        elif key not in params or params[key] != value:
+            return None
+    for key in ("electronic_model", "single_point_model"):
+        if key == "single_point_model" and key not in gas:
+            continue
+        if not isinstance(gas.get(key), dict) or gas[key].get("environment") != "gas":
+            return None
+    if "child_review" in scope:
+        policy["child_review"] = scope["child_review"]
+    return {
+        "server": "visualization", "tool": "visualization_molecular_analysis",
+        "workload_request": {
+            "operation": "conformer_inputs", "engine": engine, "source_path": scope["source_path"],
+            "output_stem": scope["output_stem"], "parameters": {**params, "review_only": True, "workload_review": policy},
+        },
+        "next_action": (
+            "先执行 workload_request,核对原气相代表和子任务回执。气相缺口不是水中作业数。"
+            "若求水中极小值与自由能,原末帧只作初猜;按确认的水溶剂模型分别复核优化、频率和所需单点,"
+            "不可沿用气相电子能或热校正。仅在明确接受固定气相几何近似时,才用 "
+            "single_point_approximation=solvent_on_gas_geometry 复核水中单点,不能当溶液自由能。"
+            "不提交,缺日志先查在途任务。"
+        ),
+    }
+
+
 def _local_molecular_preview(request: AutonomousResearchRequest, plan: AutonomousResearchPlan) -> JsonDict | None:
     """Resolve existing local Gaussian or ORCA logs, never an executable project step."""
     from chem_compute_campaign.research_goal_classification import _vibration_stability_review
@@ -108,7 +160,9 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     question = request.research_question.casefold()
     stability = _vibration_stability_review(question)
     scan = "scan_minimum" in plan.research_task_kinds
-    kind = "quantum_output_analysis" if stability else "scan_minimum" if scan else "spectroscopy"
+    reuse = "conformer_reuse" in plan.research_task_kinds
+    kind = ("conformer_reuse" if reuse else "quantum_output_analysis" if stability else
+            "scan_minimum" if scan else "spectroscopy")
     if (request.steps or request.recipe_id or request.materials or plan.steps or plan.blockers
             or kind not in plan.research_task_kinds
             or set(plan.research_task_kinds) - {kind, "quantum_output_analysis"}):
@@ -121,7 +175,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     if (scan and batch) or (stability and len(sources) != 2):
         return None
     # A single-log question with several supplied files remains ambiguous.
-    if batch and not re.search(
+    if batch and not reuse and not re.search(
         r"分别|逐个|逐份|逐一|各自|这些|多份|一批|批量|所有|比较|对比|[两二三四五六七八九十0-9][份个]|"
         r"\b(?:each|these|both|compare|separately|logs|outputs|files)\b", question,
     ):
@@ -140,19 +194,29 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     from chem_compute_campaign.autonomous_tool_steps import _requested_engine
 
     requested, conflicts = _requested_engine(request)
-    if (set(scope) - {"project_root", "workspace_root", "engine", "backend", "log_path", "local_outputs"}
+    if re.search(r"拉曼|raman|vasp|收敛|convergence|不看|不要读|不读取|"
+                 r"(?:不要|禁止|不许|do not|don't|never)\s*(?:看|打开|分析|读取?|read|open|analy[sz]e)", question):
+        return None
+    allowed = {"project_root", "workspace_root", "engine", "backend", "log_path", "local_outputs"}
+    if reuse:
+        source = scope.get("source_path")
+        if (not isinstance(source, str) or Path(source).is_absolute() or ".." in Path(source).parts
+                or Path(source).suffix.lower() not in {".xyz", ".extxyz", ".sdf", ".mol"}
+                or conflicts or scope.get("backend", "local") != "local"):
+            return None
+        if "parameters" in scope:
+            return _gas_workload_handoff(scope, requested)
+        allowed.add("source_path")
+    if (set(scope) - allowed
             or (conflicts and (not batch or "engine" in scope))
             or requested not in {None, "gaussian", "orca"}
             or ("engine" in scope and scope["engine"] not in ("gaussian", "orca"))
             or scope.get("backend", "local") != "local"
             or ("log_path" in scope) == ("local_outputs" in scope)):
         return None
-    if not stability and not scan and not re.search(r"红外|(?<![a-z0-9_])(?:infrared|ir)(?![a-z0-9_])", question):
+    if not reuse and not stability and not scan and not re.search(r"红外|(?<![a-z0-9_])(?:infrared|ir)(?![a-z0-9_])", question):
         return None
     if not stability and re.search(r"自由能|gibbs|free energy", question):
-        return None
-    if re.search(r"拉曼|raman|vasp|收敛|convergence|不看|不要读|不读取|"
-                         r"(?:不要|禁止|不许|do not|don't|never)\s*(?:看|打开|分析|读取?|read|open|analy[sz]e)", question):
         return None
     if batch and any(not label.strip() or len(label) > 128 for label in sources):
         return None
@@ -167,7 +231,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     routes: JsonDict = {}
     for label, path in sources.items():
         if not isinstance(path, str) or not path.lower().endswith((".log", ".out")):
-            if not batch or stability:
+            if not batch or stability or reuse:
                 return None
             routes[label] = {"reason": "local_ir_log_path_required"}
             continue
@@ -175,24 +239,38 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
             with files.open_binary(path) as stream:
                 engine = _quantum_stream_engine(stream)
         except (ValueError, OSError):
-            if stability:
+            if stability or reuse:
                 return None
             if not batch:
                 raise
             routes[label] = {"reason": "local_ir_log_unreadable"}
             continue
         if engine not in {"gaussian", "orca"} or (requested and requested != engine):
-            if not batch or stability:
+            if not batch or stability or reuse:
                 return None
             routes[label] = {"reason": "ir_engine_conflict" if engine else "ir_engine_unidentified"}
             continue
         if scan:
             return _scan_minimum_handoff(path) if engine == "gaussian" else None
-        if stability:
+        if stability or reuse:
             routes[label] = dict(engine=engine, path=path, include_evidence=True,
                                  level="SCF" if engine == "gaussian" else "FINAL")
         else:
             routes[label] = _ir_handoff(engine, path)
+    if reuse:
+        return {
+            "server": "visualization", "tool": "visualization_molecular_analysis",
+            "independent_sources": routes, "source_path": scope["source_path"],
+            "summary_request": {"operation": "output_summaries", "parameters": {
+                "sources": list(routes.values()), "include_thermal_sources": True, "detail": "compact",
+            }},
+            "next_action": (
+                "先执行 summary_request 分清优化、频率与单点,核对标题、模型和来源。"
+                "取回原气相构象的 engine、output_stem、parameters(含 selection)、sources、"
+                "optimization_review 和已有 child_review 后再核对工作量。"
+                "气相几何只能作水中优化初猜;不要默认用水中单点替代溶液优化和热化学。"
+            ),
+        }
     if stability:
         if len({Path(r["path"]) for r in routes.values()}) != 2:
             return None
@@ -359,14 +437,18 @@ def _orchestrate_captured_research(arguments: JsonDict) -> JsonDict:
 
         # Separate identity from any saved general research plan. This is
         # a handoff to the agent, not authority to dispatch or resume a tool.
-        if "independent_sources" in analysis_preview:
+        if "workload_request" in analysis_preview:
+            engine = analysis_preview["workload_request"]["engine"]
+            identity = json.dumps(analysis_preview, sort_keys=True, ensure_ascii=False)
+        elif "independent_sources" in analysis_preview:
             # A previously missing log can arrive without the path list changing.
             engine = "batch"
             identity = json.dumps(analysis_preview, sort_keys=True, ensure_ascii=False)
         else:
             engine = analysis_preview["import_request"]["engine"]
             identity = engine
-        review = ("stability" if "summary_request" in analysis_preview else
+        review = ("conformer-reuse" if "conformer_reuse" in plan.research_task_kinds else
+                  "stability" if "summary_request" in analysis_preview else
                   "scan-minimum" if "trajectory_template" in analysis_preview else "ir")
         digest = hashlib.sha256((plan.plan_id + f":{identity}-{review}-preview").encode()).hexdigest()[:24]
         plan = plan.model_copy(update={

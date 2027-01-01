@@ -268,6 +268,15 @@ XYZ 只含元素和坐标，优化时还须由 Codex 提供 SMILES 拓扑，原�
 加上相应的 `input_path`（原输入）与 `path`（实际输出）。仅核实过的角色按 `reusable_child_counts` 分别扣减；
 不传 `child_review` 不扣减频率或单点。不能仅凭文件名、写过输入或优化前的构象编号认领结果。
 
+从气相构象改算水溶液时，可让 Agent 先用 `chem_compute_research_orchestrate` 对账。
+如果只有原始构象 `source_path` 和 `local_outputs`（标签到日志相对路径），先调用
+`analysis_handoff.summary_request` 查实际输出，不据此扣减作业。回执齐备时，在 `available_resources`
+里复用原气相 Opt 请求的 `engine`、`source_path`、`output_stem` 和 `parameters`（含原 `selection`），
+加上原气相 `output_summaries` 的 `sources`、`optimization_review`（含 `geometry_review`）与已有
+`child_review`，不再另传 `local_outputs`。将返回的 `analysis_handoff.workload_request` 交给
+`visualization_molecular_analysis`。这是气相工作量复核，不是水中计算预算。水中重优化只把原几何作初猜；
+仅明确选择水中单点近似时才用 `solvent_on_gas_geometry`，不能当作水中自由能。
+
 只改温度时，可同时给 `workload_review.temperature_k=320`（不适用于仅比较溶剂单点电子能）。
 检查 `workload.child_inventory` 中已核实频率的 `temperature_review`。若有多表，按唯一温度选择并复核压力；
 若缺表，先找目标温度的热化学记录，再评估能否用原几何和频率仅重做热化学分析。

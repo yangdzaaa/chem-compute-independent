@@ -8675,6 +8675,32 @@ def test_review_optimization_workload_rechecks_decks_and_outputs_without_dispatc
     assert paired["additional_job_upper_bounds"] == {"optimization": 0, "frequency": 1, "single_point": 1}
     assert paired["reusable_child_counts"] == {"frequency": 1, "single_point": 1}
     assert paired == audit()
+    # The agent has the original gas Opt request and output-review evidence,
+    # but no water model, approximation choice or authorization to submit.
+    question = "我有原来的气相构象结果,想改成水溶液算,需要重算哪些?"
+    request = dict(tool="chem_compute_research_orchestrate", research_question=question, execute=True)
+    logs = {row["candidate_id"]: row["path"] for row in policy["sources"]}
+    sparse = call(**request, available_resources=dict(source_path=source.name, local_outputs=logs))
+    first = sparse["analysis_handoff"]
+    assert "workload_request" not in first
+    assert call(**first["summary_request"])["source_counts"]["available"] == 3
+    previous = {k: v for k, v in policy.items() if k not in {"sources", "child_review"}}
+    previous.update(smiles=options["smiles"], charge=0, multiplicity=2)
+    resources = dict(source_path=source.name, output_stem=stem, engine=engine, parameters=options,
+                     sources=policy["sources"], optimization_review={engine: previous},
+                     child_review=policy["child_review"])
+    before = {p: p.read_bytes() for p in root.glob(stem + "-*")}
+    response = call(**request, available_resources=resources)
+    assert response["status"] == "planned" and not response["side_effects_executed"], response
+    handoff = response["analysis_handoff"]
+    check = handoff["workload_request"]
+    assert check["parameters"]["review_only"] is True and check["parameters"]["workload_review"] == policy
+    assert call(**check)["workload"] == paired
+    assert before == {p: p.read_bytes() for p in root.glob(stem + "-*")}
+    assert "初猜" in handoff["next_action"] and "solvent_on_gas_geometry" in handoff["next_action"]
+    previous["charge"] = 1
+    assert "analysis_handoff" not in call(**request, available_resources=resources)
+    previous["charge"] = 0
     # All starting structures converge to the same representative. Changing T
     # costs no new Opt/Freq/SP, but does not transfer the old Gibbs correction.
     last = root / name
