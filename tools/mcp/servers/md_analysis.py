@@ -6,6 +6,7 @@ import json
 import math
 import re
 import tempfile
+from collections.abc import Iterable
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -1323,7 +1324,7 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
     if (checkpoint or processed) and not report and comparison:
         raise ValueError("profile options require saved_profiles or profile_report")
     if report or saved or checkpoint or processed or (project and options.get("gromacs_binding")):
-        from chem_compute_md.interface_report import compare_profiles, saved_results
+        from chem_compute_md.interface_report import compare_profiles, read_saved_result
 
         if not project:
             raise ValueError("interface report requires project_root")
@@ -1345,6 +1346,7 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
                 comparison["residence_horizon_ps"] = options.pop("residence_horizon_ps")
             if any(not key.endswith("_ref") for key in options) or "label" in (report or {}):
                 raise ValueError("saved_profiles cannot be combined with trajectory options or a report label")
+            profiles: Iterable[JsonDict]
             if progress is not None:
                 from chem_compute_md.rdf_progress import recover
 
@@ -1352,7 +1354,7 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
                     saved, paths.file, progress, comparison.get("profile_weighting", "frame")
                 )
             else:
-                profiles = saved_results(saved, paths.file)
+                profiles = (read_saved_result(item, paths.file) for item in saved)
             summary = compare_profiles(profiles, saved, destination, **comparison)
             from chem_compute_md.trajectory_sites import describe_comparison
 

@@ -304,3 +304,67 @@ def test_charge_uses_instantaneous_area_and_separates_reference_edges(tmp_path):
     first["charge_profile"]["cumulative_e_nm2"][1] += 0.1
     with pytest.raises(ValueError, match="inconsistent signed"):
         compare_profiles([first], sources[:1], None)
+
+
+def test_saved_snapshot_inputs_released_between_conditions(tmp_path, monkeypatch):
+    import weakref
+    from pathlib import Path
+
+    from chem_compute_md import interface_report
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools" / "mcp"))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "evidence"))
+    from mcp_router_call import chem_compute_call_tool
+
+    def call(**options):
+        return chem_compute_call_tool(dict(server="md-analysis", tool=TOOL, arguments=options))
+
+    options = {
+        k: v
+        for k, v in _example(tmp_path, "profile_report").items()
+        if k not in ("execute", "profile_report", "project_root", "paths")
+    }
+    sources = []
+    for i in range(4):
+        trajectory = tmp_path / "sample.extxyz"
+        _trajectory(trajectory, [-2] * (i + 1) + [2] * (7 - i))
+        result = call(paths=[str(trajectory)], **options)
+        assert result["status"] == "ok", str(result)[:300]
+        archive = tmp_path / f"input-{i}.json"
+        archive.write_text(json.dumps(result))
+        trajectory.unlink()
+        sources.append(dict(label=f"case-{i}", path=archive.name, sha256=_digest(archive)))
+
+    class Extracts(list):
+        pass
+
+    reads = []
+    pending = []
+    read_one = interface_report.read_saved_result
+
+    def observed(spec, resolve):
+        assert not any(ref() is not None for ref in pending)
+        reads.append(spec["path"])
+        data = read_one(spec, resolve)
+        data["snapshots"] = Extracts(data["snapshots"])
+        pending.append(weakref.ref(data["snapshots"]))
+        return data
+
+    monkeypatch.setattr(interface_report, "read_saved_result", observed)
+    compare = dict(project_root=str(tmp_path), saved_profiles=sources, execute=True)
+    published = call(**compare, profile_report=dict(destination="review", export_snapshots=True))
+    assert published["status"] == "ok", str(published)[:500]
+    assert reads == [item["path"] for item in sources]
+    rows = published["result"]["profile_report"]["conditions"]
+    for i, row in enumerate(rows):
+        assert row["C"]["number_nm3"][0] == pytest.approx((i + 1) / 8 / 0.8)
+        frames = read(tmp_path / "review" / row["snapshot_index"][0]["file"], index=":")
+        assert len(frames) == 2
+        assert frames[0].positions[1, 2] == pytest.approx(12 if i == 0 else 8)
+
+    # A later call must recheck even the last file and publish nothing on mismatch.
+    archive.write_text("{}")
+    failed = call(**compare, profile_report=dict(destination="invalid", export_snapshots=True))
+    assert failed["status"] == "error" and "SHA-256" in str(failed)
+    assert reads == [item["path"] for item in sources] * 2
+    assert not (tmp_path / "invalid").exists()

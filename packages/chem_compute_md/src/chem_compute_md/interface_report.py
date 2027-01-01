@@ -6,7 +6,8 @@ import csv
 import hashlib
 import io
 import json
-from collections.abc import Callable
+import os
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
@@ -21,22 +22,29 @@ from .interface_profile_statistics import Record, capture_profile, summarize
 _LIMIT = 32 * 1024**2
 
 
+def read_saved_result(
+    source: Record, resolve: Callable[[str], Path], *, kind: str = "profile"
+) -> Record:
+    """Verify exactly the bytes decoded, without reserving the whole limit per read."""
+    with resolve(source["path"]).open("rb") as stream:
+        size = os.fstat(stream.fileno()).st_size
+        if size > _LIMIT:
+            raise ValueError(f"saved {kind} exceeds 32 MiB")
+        data = stream.read(size + 1)
+    if len(data) != size or hashlib.sha256(data).hexdigest() != source["sha256"]:
+        raise ValueError(f"saved {kind} SHA-256 mismatch")
+    raw = json.loads(data)
+    if isinstance(raw, dict):
+        raw = raw.get("result", raw)
+    if not isinstance(raw, dict):
+        raise ValueError(f"expected saved {kind} result")
+    return raw
+
+
 def saved_results(
     saved: list[Record], resolve: Callable[[str], Path], *, kind: str = "profile"
 ) -> list[Record]:
-    rows = []
-    for source in saved:
-        with resolve(source["path"]).open("rb") as stream:
-            data = stream.read(_LIMIT + 1)
-        if len(data) > _LIMIT:
-            raise ValueError(f"saved {kind} exceeds 32 MiB")
-        if hashlib.sha256(data).hexdigest() != source["sha256"]:
-            raise ValueError(f"saved {kind} SHA-256 mismatch")
-        raw = json.loads(data)
-        if not isinstance(raw, dict) or not isinstance(raw.get("result", raw), dict):
-            raise ValueError(f"expected saved {kind} result")
-        rows.append(raw.get("result", raw))
-    return rows
+    return [read_saved_result(source, resolve, kind=kind) for source in saved]
 
 
 def snapshot_topology(path: str, identity: list[str | int], mapping: list[Record] | None) -> Record:
@@ -549,7 +557,7 @@ def _csv(rows: list[Record]) -> bytes:
 
 
 def compare_profiles(
-    raw: list[Record],
+    raw: Iterable[Record],
     sources: list[Record],
     destination: Path | None,
     *,
@@ -578,19 +586,16 @@ def compare_profiles(
     labels = [s["label"].strip() for s in sources]
     if len(set(labels)) != len(labels) or not all(labels):
         raise ValueError("need distinct nonempty condition labels")
-    if not raw or len(raw) != len(sources):
+    results = iter(raw)
+    result = next(results, None)
+    if result is None or not labels:
         raise ValueError("need one measured result per condition")
-    alignment_only = raw[0].get("detail") == "alignment"
-    if any((item.get("detail") == "alignment") != alignment_only for item in raw) or (
-        alignment_only and msd_comparison
-    ):
-        raise ValueError("compare standalone alignment separately from other profiles")
+    resume_state = result.get("resume_state") if save_resume_state else None
+    alignment_only = result.get("detail") == "alignment"
+    hydrogen = result.get("detail") == "hydrogen"
+    radial = result.get("detail") == "rdf"
+    motion_only = result.get("detail") == "msd"
     profile_alignment = profile_alignment or alignment_only
-    hydrogen = raw[0].get("detail") == "hydrogen"
-    if any((item.get("detail") == "hydrogen") != hydrogen for item in raw) or (
-        hydrogen and (msd_comparison or export_snapshots)
-    ):
-        raise ValueError("compare hydrogen separately from MSD, RDF, density or snapshots")
     pair_runs: list[list[Record]] = []
     if profile_hydrogen_pair is not None and (not hydrogen or profile_hydrogen_triple is not None):
         raise ValueError("profile_hydrogen_pair requires hydrogen detail without profile_hydrogen_triple")
@@ -598,18 +603,25 @@ def compare_profiles(
         raise ValueError("profile_hydrogen_triple requires hydrogen detail")
     if residence_horizon_ps is not None and (not hydrogen or profile_hydrogen_pair is not None):
         raise ValueError("saved residence horizon requires a hydrogen triple profile")
-    radial = raw[0].get("detail") == "rdf"
-    if any((item.get("detail") == "rdf") != radial for item in raw) or (radial and msd_comparison):
-        raise ValueError("compare bulk RDF separately from density or MSD profiles")
-    motion_only = raw[0].get("detail") == "msd"
-    if any((item.get("detail") == "msd") != motion_only for item in raw):
-        raise ValueError("compare standalone MSD separately from density profiles")
     if motion_only and not msd_comparison:
         msd_comparison = dict(basis="nonaffine", component="total")
     rows: list[Record] = []
     files: list[tuple[str, Any]] = []
     traces: list[tuple[str, Record]] = []
-    for i, (result, label) in enumerate(zip(raw, labels, strict=True)):
+    for i, label in enumerate(labels):
+        if i:
+            result = next(results, None)
+            if result is None:
+                raise ValueError("need one measured result per condition")
+        detail = result.get("detail")
+        if (detail == "alignment") != alignment_only or (alignment_only and msd_comparison):
+            raise ValueError("compare standalone alignment separately from other profiles")
+        if (detail == "hydrogen") != hydrogen or (hydrogen and (msd_comparison or export_snapshots)):
+            raise ValueError("compare hydrogen separately from MSD, RDF, density or snapshots")
+        if (detail == "rdf") != radial or (radial and msd_comparison):
+            raise ValueError("compare bulk RDF separately from density or MSD profiles")
+        if (detail == "msd") != motion_only:
+            raise ValueError("compare standalone MSD separately from density profiles")
         try:
             profile = capture_profile(result, selection, profile_alignment=profile_alignment)
             row = summarize(
@@ -708,6 +720,11 @@ def compare_profiles(
             )
             files.append((row["profile_file"], data))
         rows.append(row)
+        # Full receipts can contain every extracted atom. Keep only reduced
+        # measurements or requested export bytes before decoding another.
+        del result, profile
+    if next(results, None) is not None:
+        raise ValueError("need one measured result per condition")
     summary: Record = dict(
         schema_version="chem.compute.md.interface-report.v1",
         conditions=rows,
@@ -758,9 +775,9 @@ def compare_profiles(
         if save_resume_state:
             from .trajectory_state import pack_state
 
-            if len(raw)!=1 or not raw[0].get("resume_state"):
+            if len(labels) != 1 or not resume_state:
                 raise ValueError("save_resume_state requires one fresh streaming analysis")
-            state_bytes=json.dumps(pack_state(raw[0]["resume_state"]),separators=(",",":")).encode()
+            state_bytes=json.dumps(pack_state(resume_state),separators=(",",":")).encode()
             files.append(("resume-state.json",state_bytes))
             summary["resume_file"]=dict(
                 path=str(destination / "resume-state.json"),
