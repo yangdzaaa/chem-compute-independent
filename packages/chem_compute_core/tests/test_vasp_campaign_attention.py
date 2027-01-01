@@ -248,3 +248,44 @@ def test_campaign_attention_respects_recovery_window_and_single_rebound(tmp_path
             assert (progress["observed_steps"] if health["current_segment_has_frames"] else 0) == expected
             for metrics in (records[folder.name], _remote_row(folder)["metrics"]):
                 assert len(metrics.get("recent_force_cycles", [])) == expected
+
+
+def test_campaign_reports_early_failures_without_borrowing_old_restart(tmp_path):
+    from _mcp_test_helpers import skill_example
+    from jsonschema import validate
+
+    oom = make(tmp_path, "memory", [0.2], accuracy=False)
+    (oom / "vasp.err").write_text("out of memory\n")
+    ok = make(tmp_path, "ok", [0.01])
+    stopped = make(tmp_path, "stopped", [0.2], accuracy=False)
+    with (stopped / "OUTCAR").open("a") as stream:
+        stream.write("ZBRENT: fatal error in bracketing\n")
+    startup = tmp_path / "startup_relax"
+    startup.mkdir()
+    (startup / "vasp.err").write_text("vasp_module_missing\n")
+    with start_mcp_server(
+        "compute", env_overrides={"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path)}
+    ) as server:
+        initialize_mcp(server)
+        request = skill_example(
+            "chem-vasp-real-compute-runbook", "monitor_vasp_campaign_readonly", case="offline_campaign"
+        )
+        request["arguments"]["task_dirs"] = list(map(str, (ok, stopped, startup, oom)))
+        servers = call_mcp_tool(server, "chem_compute_list_servers", {"compact": True}, 2)
+        assert request["server"] in servers["servers"]
+        query = dict(server=request["server"], tools=[request["tool"]], detail="full")
+        catalog = call_mcp_tool(server, "chem_compute_list_tools", query, 3)
+        validate(request["arguments"], catalog["tools"][0]["inputSchema"])
+        report = call_mcp_tool(server, "chem_compute_call_tool", request, 4)["result"]
+    stages = {t["name"]: t["stages"][0] for t in report["stage_dag"]["tasks"]}
+    assert stages[ok.name]["next_action"] == "advance_downstream"
+    assert {f["task"]: f["failure_family"] for f in report["recent_failures"]} == {
+        stopped.name: "runtime_zbrent",
+        startup.name: "module_missing",
+        oom.name: "resource_oom",
+    }
+    assert stages[oom.name]["failure"]["auto_recoverable"] is True
+    for path in (stopped, startup):
+        assert stages[path.name]["state"] == "blocked"
+        assert stages[path.name]["failure"]["auto_recoverable"] is False
+        assert stages[path.name]["next_action"] == "manual_or_recovery_review"

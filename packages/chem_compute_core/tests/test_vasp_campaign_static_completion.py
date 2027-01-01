@@ -273,3 +273,52 @@ def test_oversized_batch_metadata_omits_whole_rows_and_fetch_blocks_missing_task
     assert len(tasks) == len(workdirs) == 8
     assert {task["workdir"] for task in tasks} == set(workdirs)
     assert all(task["state"] == "blocked" for task in tasks)
+
+
+def test_batch_monitor_uses_remote_failure_not_same_named_local_file(tmp_path, monkeypatch):
+    workdir = _run_dir(tmp_path, HEADER + "ZBRENT: fatal error in bracketing\n")
+    stdout, _ = _remote_rows([workdir])
+    (workdir / "OUTCAR").write_text("out of memory\n")
+    monkeypatch.setattr(
+        "servers.vasp_campaign_snapshot.run_remote_process",
+        lambda **_: {"status": "completed", "exit_code": 0, "stdout": stdout, "stderr": ""},
+    )
+    report = vasp.monitor_vasp_campaign_readonly(dict(
+        target="fixture-target", backend="remote", remote_root=str(tmp_path),
+        task_dirs=[str(workdir)], include_scheduler_state=False,
+    ))
+    assert report["stage_dag"]["summary"]["blocked"] == 1
+    failure, = report["recent_failures"]
+    assert failure["failure_family"] == "runtime_zbrent"
+    assert failure["markers"] == ["zbrent_fatal_error"]
+    assert failure["auto_recoverable"] is False
+
+
+@pytest.mark.parametrize("live", ["RUNNING", "PENDING"])
+def test_runtime_marker_and_scheduler_activity_remain_separate(classify, live):
+    task = classify(HEADER + "ZBRENT: fatal error\n")
+    vasp.apply_scheduler_state_to_campaign_tasks(
+        [task], [{"workdir": task["workdir"], "state": live, "job_id": "123"}]
+    )
+    assert task["scheduler_state"] == live
+    assert task["state"] == "blocked"
+
+
+def test_previous_segment_failure_not_attributed_to_new_run(classify):
+    task = classify(HEADER + "ZBRENT: fatal error\n" + COMPLETE)
+    # Multiple headers still preclude certification, not a current fatal error.
+    assert task["state"] not in {"blocked", "finished"}
+
+
+def test_derived_stage_keeps_startup_block_and_ignores_previous_outcar_attempt(tmp_path):
+    from servers.vasp_campaign_classification import classify_vasp_stage_path
+
+    workdir = _run_dir(tmp_path, HEADER + "ZBRENT: fatal error\n" + COMPLETE)
+    args = dict(task_family="static", finish_policy={}, scheduler_jobs=[
+        {"workdir": str(workdir), "state": "RUNNING", "job_id": "123"}
+    ])
+    assert classify_vasp_stage_path(str(workdir), **args)["state"] == "running"
+    (workdir / "vasp.err").write_text("vasp_module_missing\n")
+    stage = classify_vasp_stage_path(str(workdir), **args)
+    assert stage["scheduler_state"] == "running"
+    assert stage["state"] == "blocked"

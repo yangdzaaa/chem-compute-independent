@@ -328,10 +328,10 @@ def classify_vasp_stage_path(
         }
     task = classify_vasp_task_dir(path, finish_policy)
     task["task_family"] = task_family
-    fatal_failure = fatal_vasp_stage_failure(path)
+    fatal_failure = fatal_vasp_stage_failure(path, current_attempt=True)
     if fatal_failure["failure_family"] not in {"unknown", "none"}:
         task["state"] = "blocked" if fatal_failure["severity"] == "BLOCK" else "failed"
-    elif scheduler_state:
+    elif scheduler_state and task["state"] != "blocked":
         task["state"] = scheduler_state
     if task["state"] == "not_started" and vasp_stage_inputs_ready(path, task_family):
         task["state"] = "ready"
@@ -398,16 +398,21 @@ def build_vasp_stage_record(
     finish_policy: JsonDict,
 ) -> JsonDict:
     from servers.vasp_failures import fatal_vasp_stage_failure
-    from servers.vasp_values import is_absolute_remote_path
 
     normalized_state = "failed" if state == "failed" else state
     failure = None
     if normalized_state in {"blocked", "failed"} and not task_payload.get("remote_error"):
-        failure = (
-            fatal_vasp_stage_failure(Path(workdir))
-            if not is_absolute_remote_path(workdir)
-            else {"failure_family": "unknown"}
+        # Remote display paths may also exist locally. Only inspect an actual
+        # snapshot; batch summaries already carry the observed runtime markers.
+        local_dir = (
+            task_payload.get("snapshot_workdir") if task_payload.get("source_workdir") else workdir
         )
+        failure = (
+            fatal_vasp_stage_failure(Path(local_dir), current_attempt=True)
+            if local_dir else {"failure_family": "unknown"}
+        )
+        if failure["failure_family"] in {"unknown", "none"} or task_payload.get("scheduler_state"):
+            failure = campaign_marker_failure(task_payload) or failure
     next_action = "retry_observation" if task_payload.get("remote_error") else next_vasp_stage_action(normalized_state)
     # A nonempty CONTCAR and ionic steps neither prove a job stopped nor
     # verify the final frame. Do not direct an offline relaxation to restart.
@@ -428,6 +433,29 @@ def build_vasp_stage_record(
         "metrics": task_payload.get("metrics", {}),
         "scheduler_state": task_payload.get("scheduler_state"),
         "finish_policy": finish_policy,
+    }
+
+
+def campaign_marker_failure(task: JsonDict) -> JsonDict | None:
+    """Preserve explicit failures even when no full local output is available."""
+    markers = set(task.get("stderr_markers", [])) | set(task.get("outcar_error_markers", []))
+    markers.discard("campaign_family_input_failed")
+    if not markers:
+        return None
+    families = {
+        "out_of_memory": "resource_oom",
+        "zbrent_fatal_error": "runtime_zbrent",
+        "segmentation_fault": "runtime_mpi_or_crash",
+        "mpi_abort": "runtime_mpi_or_crash",
+    }
+    family = next((name for marker, name in families.items() if marker in markers), min(markers))
+    return {
+        "failure_family": family,
+        "markers": sorted(markers),
+        "severity": "BLOCK",
+        "auto_recoverable": False,
+        "required_human_review": True,
+        "recommended_action": "inspect_outputs_manually",
     }
 
 
@@ -631,6 +659,7 @@ def classify_vasp_task_dir(workdir: Path, finish_policy: JsonDict) -> JsonDict:
         read_campaign_outcar_tail,
         static_campaign_output_is_finished,
     )
+    from servers.vasp_failures import current_outcar_attempt
     from servers.vasp_family_checks import parse_incar_text
 
     files = {
@@ -672,6 +701,8 @@ def classify_vasp_task_dir(workdir: Path, finish_policy: JsonDict) -> JsonDict:
     )
     outcar_tail = read_campaign_outcar_tail(outcar_source)
     outcar_summary = summarize_outcar_tail(outcar_tail)
+    if outcar_summary["error_markers"]:
+        outcar_summary["error_markers"] = summarize_outcar_tail(current_outcar_attempt(outcar_tail))["error_markers"]
     if family == "static":
         outcar_summary["_static_completion_verified"] = static_campaign_output_is_finished(
             outcar_tail
@@ -700,6 +731,7 @@ def classify_vasp_task_dir(workdir: Path, finish_policy: JsonDict) -> JsonDict:
         },
         "metrics": metrics,
         "stderr_markers": stderr.get("markers", []),
+        "outcar_error_markers": outcar_summary.get("error_markers", []),
         "outcar_completed": bool(outcar_summary.get("completed")),
         "reached_required_accuracy": bool(outcar_summary.get("reached_required_accuracy")),
         "outcar_source": str(outcar_source) if outcar_source.exists() else None,
@@ -715,7 +747,9 @@ def classify_vasp_task_state(
     finish_policy: JsonDict,
 ) -> str:
     _ = finish_policy
-    if stderr.get("markers") or campaign_ionic_stop_conflict(outcar_summary, metrics, task_family):
+    if stderr.get("markers") or outcar_summary.get("error_markers"):
+        return "blocked"
+    if campaign_ionic_stop_conflict(outcar_summary, metrics, task_family):
         return "blocked"
     if completed_vasp_task_is_finished(outcar_summary, metrics, task_family):
         return "finished"

@@ -127,11 +127,21 @@ def diagnose_vasp_stage_failure(arguments: JsonDict, *, remote_files: JsonDict |
     }
 
 
-def fatal_vasp_stage_failure(workdir: Path) -> JsonDict:
+def current_outcar_attempt(text: str) -> str:
+    """Do not assign errors before the latest VASP header to a new attempt."""
+    start = 0
+    for header in re.finditer(r"^[ \t]*vasp\.\d", text, re.M):
+        start = header.start()
+    return text[start:]
+
+
+def fatal_vasp_stage_failure(workdir: Path, *, current_attempt: bool = False) -> JsonDict:
     stderr_text = (
         read_bounded(workdir / "vasp.err", 200_000) if (workdir / "vasp.err").exists() else ""
     )
     outcar_text = read_vasp_failure_text(workdir, "OUTCAR", 400_000)
+    if current_attempt:
+        outcar_text = current_outcar_attempt(outcar_text)
     oszicar_text = read_vasp_failure_text(workdir, "OSZICAR", 200_000)
     lower = f"{stderr_text}\n{outcar_text}".lower()
     contcar_ok = (workdir / "CONTCAR").exists() and (workdir / "CONTCAR").stat().st_size > 0

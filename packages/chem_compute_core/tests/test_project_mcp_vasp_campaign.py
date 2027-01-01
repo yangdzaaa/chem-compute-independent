@@ -96,6 +96,7 @@ def test_vasp_campaign_dag_classifies_derived_stages(tmp_path: Path) -> None:
         parent_workdir=relax_done,
     )
     write_minimal_vasp_input_set(dos_ready)
+    (dos_ready / "CHGCAR").write_text("synthetic charge checkpoint\n", encoding="utf-8")
     (dos_ready / "INCAR").write_text("ENCUT=400\nEDIFF=1E-5\nNSW=0\nICHARG=11\n", encoding="utf-8")
     write_minimal_vasp_input_set(failed_phonon)
     (failed_phonon / "vasp.err").write_text("out of memory\n", encoding="utf-8")

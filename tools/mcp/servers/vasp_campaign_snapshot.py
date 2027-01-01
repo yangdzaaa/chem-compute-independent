@@ -417,6 +417,7 @@ def _completion_events(row: JsonDict, tail: str) -> str:
 
 def classify_remote_campaign_summary(row: JsonDict, finish_policy: JsonDict) -> JsonDict:
     from servers.vasp_campaign_classification import infer_campaign_task_family_from_inputs
+    from servers.vasp_failures import current_outcar_attempt
     from servers.vasp_family_checks import parse_incar_text
     from servers.vasp_output_routes import parse_max_force
     from servers.vasp_values import join_path
@@ -466,6 +467,10 @@ def classify_remote_campaign_summary(row: JsonDict, finish_policy: JsonDict) -> 
         completion_text = _completion_events(row, outcar_tail)
     except (ValueError, zlib.error):
         return remote_campaign_summary_error_task(workdir, "remote_summary_invalid_events")
+    outcar_summary["error_markers"] = sorted(
+        set((row.get("outcar_summary") or {}).get("error_markers", []))
+        | set(collect_outcar_error_markers(current_outcar_attempt(completion_text)))
+    )
     if family == "static":
         outcar_summary["_static_completion_verified"] = static_campaign_output_is_finished(
             completion_text
@@ -486,6 +491,7 @@ def classify_remote_campaign_summary(row: JsonDict, finish_policy: JsonDict) -> 
         "files": files,
         "metrics": metrics,
         "stderr_markers": stderr.get("markers", []),
+        "outcar_error_markers": outcar_summary["error_markers"],
         "outcar_completed": bool(outcar_summary.get("completed")),
         "reached_required_accuracy": bool(outcar_summary.get("reached_required_accuracy")),
         "outcar_source": str(join_path(workdir, "OUTCAR"))
@@ -636,7 +642,9 @@ def classify_vasp_task_state_from_file_info(
     )
 
     _ = finish_policy
-    if stderr.get("markers") or campaign_ionic_stop_conflict(outcar_summary, metrics, task_family):
+    if stderr.get("markers") or outcar_summary.get("error_markers"):
+        return "blocked"
+    if campaign_ionic_stop_conflict(outcar_summary, metrics, task_family):
         return "blocked"
     if completed_vasp_task_is_finished(outcar_summary, metrics, task_family):
         return "finished"

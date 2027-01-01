@@ -337,9 +337,8 @@ def apply_scheduler_state_to_campaign_tasks(
             known_workdirs.add(task_workdir)
         if task.get("state") == "blocked" and (
             task.get("remote_error")
-            or {"remote_summary_failed", "campaign_family_input_failed"}.intersection(
-                task.get("stderr_markers") or []
-            )
+            or task.get("stderr_markers")
+            or task.get("outcar_error_markers")
         ):
             continue
         if state in {"RUNNING", "R"}:
