@@ -84,7 +84,12 @@ def distance_roundoff(bound: float) -> float:
     This does not estimate physical or printed-coordinate uncertainty. For example,
     translating a 2.3 Å separation to 10.3 - 8 moves it two ULPs above the cutoff.
     """
-    return 8 * math.ulp(bound)
+    if hasattr(math, "ulp"):
+        return 8 * math.ulp(bound)
+    # The recovery script also runs on Python 3.6-3.8. These bounds
+    # are finite; zero and subnormals share the smallest binary64 spacing.
+    exponent = math.frexp(bound)[1] - 53 if bound else -1074
+    return 8 * math.ldexp(1.0, max(-1074, exponent))
 
 
 def _distance_rows(
@@ -236,13 +241,19 @@ def surface_contacts(parent: Atoms, atoms: Atoms, spec: JsonDict) -> JsonDict:
 
 
 def _components(indices: set[int], edges: list[tuple[int, int]]) -> int:
-    from scipy.cluster.hierarchy import DisjointSet
-
-    components = DisjointSet(indices)
+    # Also bundled for legacy recovery nodes without SciPy's DisjointSet.
+    neighbors: dict[int, list[int]] = {i: [] for i in indices}
     for i, j in edges:
         if i in indices and j in indices:
-            components.merge(i, j)
-    return int(components.n_subsets)
+            neighbors[i].append(j)
+            neighbors[j].append(i)
+    count = 0
+    while neighbors:
+        count += 1
+        _, pending = neighbors.popitem()
+        while pending:
+            pending.extend(neighbors.pop(pending.pop(), []))
+    return count
 
 
 def classify_endpoint(geometry: JsonDict, spec: JsonDict, *, has_site_reference: bool = True) -> JsonDict:

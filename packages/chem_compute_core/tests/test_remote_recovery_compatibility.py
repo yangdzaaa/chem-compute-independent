@@ -268,3 +268,44 @@ def test_remote_geometry_child_requests_own_inputs_even_with_local_output_direct
     record["lineage"] = {}
     assert proposal()["arguments"]["artifact_names"] == outputs[:2]
     assert source.recovery_collection_preview(values, record) is None
+
+
+def test_generated_recovery_respects_tilted_vacuum_and_legacy_roundoff(monkeypatch):
+    import math
+    from types import SimpleNamespace
+
+    from chem_compute_vasp.calculation_analysis import compare_geometry_text
+
+    remote = load_mcp_module("vaspkit_remote")
+    spec = {
+        "periodic_boundary_flags": [False, True, True],
+        "surface_contact": {"max_distance_angstrom": 2.3},
+        "adsorbate_indices_1based": [2, 3],
+        "bonds": [{"i_1based": 2, "j_1based": 3, "min_ang": 0, "max_ang": 1.2}],
+        "hydrogen_owners": [{"h_1based": 3, "owner_1based": 2, "max_ang": 1.2}],
+    }
+    script = remote.recovery_script(
+        {"remote_root": "/owned/project", "scientific_spec": spec}, {}, {},
+        old="/owned/project/old", new="/owned/project/new",
+    )
+    config = json.loads(shlex.split(script.splitlines()[1])[2])
+    program = script.split("<<'PY'\n", 1)[1].rsplit("print(json.dumps(recover_on_cluster", 1)[0]
+    namespace = {}
+    exec(compile(program, "<remote-recovery>", "exec"), namespace)
+    namespace["zip"] = namespace["_recovery_zip"]
+    namespace["math"] = SimpleNamespace(**{k: v for k, v in vars(math).items() if k != "ulp"})
+    for bound in (0.0, 1e-310, 1.2, 2.0, 2.3):
+        assert namespace["distance_roundoff"](bound) == 8 * math.ulp(bound)
+    # Older nodes with ASE and NumPy can lack scipy.cluster.hierarchy.DisjointSet.
+    monkeypatch.setitem(sys.modules, "scipy.cluster.hierarchy", None)
+    # Shift the adsorbate through 2b-c, then by the *non-periodic* a.
+    base = "CuOH\n1\n18 0 15\n3 0 0\n.25 8 0\nCu O H\n1 1 1\nCartesian\n0 0 8\n"
+    initial = base + "0 0 10.3\n0 0 11.5\n"
+    for rows, distance, blockers in (
+        ("5.75 -8 10.3\n5.75 -8 11.5\n", 2.3, []),
+        ("23.75 -8 25.3\n23.75 -8 26.5\n", 17.3, ["surface_contact_desorbed"]),
+    ):
+        check = namespace["compare_geometry_text"](initial, base + rows, config["spec"])
+        assert check == compare_geometry_text(initial, base + rows, spec)
+        assert check["surface_contact"]["final_min_distance_angstrom"] == pytest.approx(distance)
+        assert check["blockers"] == blockers
