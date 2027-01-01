@@ -677,3 +677,45 @@ def test_collect_parse_rechecks_xml_before_reconnecting(retained_case, monkeypat
     assert collect(arguments)["parse_reused"]
     assert case.calls.count("vasp_diagnose_convergence") == 1
     assert attempts == [(name, 0) for name in data] + [("vasprun.xml", 0 if changed else 12)]
+
+
+def test_job_lookup_reopens_unassessed_outcar_for_local_diagnosis(retained_case, monkeypatch):
+    case = retained_case
+    case.tasks.save_task_event(
+        case.arguments, action="status",
+        result={"status": "completed", "job_id": "123", "scheduler_terminal_confirmed": True},
+    )
+    tools = case.server.build_tools("compute")
+
+    def invoke(tool, arguments):
+        response = case.server.invoke_mcp_tool("compute", tool, tools, arguments)
+        assert response["call_status"] == "ok", response.get("error")
+        return response["payload"]
+
+    assert invoke("chem_compute_project_collect", case.arguments)["status"] == "collected"
+    module = load_mcp_module("mcp_project_results")
+    monkeypatch.setattr(module, "lifecycle_delegate_tool", case.real_delegate)
+    for name in ("remote_transfer_get", "remote_checksum", "resolve_remote_transfer_source"):
+        monkeypatch.setattr(module, name, lambda *_a, **_kw: pytest.fail("unexpected remote operation"))
+    snapshot = case.tasks.latest_task(case.arguments)
+    query = {"project_root": str(case.project), "job_ids": ["123"], "view": "results",
+             "fields": ["next_call", "analysis_status", "assessment_status", "metrics"]}
+    row, = invoke("chem_compute_project_tasks", query)["tasks"]
+    assert case.tasks.latest_task(case.arguments) == snapshot
+    assert row["analysis_status"] == "unavailable"
+    call = row["next_call"]
+    result = invoke(**call)
+    assert result["status"] == "ok", (call, result.get("blockers"))
+    assert call["tool"] == "chem_compute_project_analyze"
+    assert result["output_identity"] == snapshot["output_identity"]
+    assert isinstance(result["analysis_result"]["energy_ev"], float)
+    assert not result.get("scientific_qualification_passed")
+    after, = invoke("chem_compute_project_tasks", query)["tasks"]
+    assert after["assessment_status"] == "not_evaluated"
+    assert after["metrics"]["energy_ev"] == result["analysis_result"]["energy_ev"]
+    assert after["next_call"]["tool"] == "chem_compute_project_vasp_assess"
+    assessment = invoke(**after["next_call"])
+    assert assessment["status"] == "blocked" and not assessment.get("scientific_qualification_passed")
+    assert "scientific_input_missing_or_symlink:INCAR" in assessment["blockers"]
+    retained, = invoke("chem_compute_project_tasks", query)["tasks"]
+    assert retained["metrics"] == after["metrics"]

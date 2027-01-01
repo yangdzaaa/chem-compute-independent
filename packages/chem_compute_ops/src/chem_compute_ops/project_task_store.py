@@ -483,6 +483,12 @@ def _retained_gaussian_log(record: JsonDict) -> JsonDict | None:
 
 
 def _task_next_call(record: JsonDict, action: str, *, stop_after: str | None) -> JsonDict | None:
+    from chem_compute_core.execution_mode import (
+        ExecutionMode,
+        active_execution_mode,
+        configured_execution_mode,
+    )
+
     if not record.get("task_id"):
         return None
     arguments = {"task_id": record["task_id"]}
@@ -498,12 +504,6 @@ def _task_next_call(record: JsonDict, action: str, *, stop_after: str | None) ->
     if action == "submit" and engine in {"gaussian", "vasp"} and context.get("backend") == "remote":
         # Reopen the already staged files, not the structure-generation request.
         # A preview still has to recheck the remote inputs; it grants no authority.
-        from chem_compute_core.execution_mode import (
-            ExecutionMode,
-            active_execution_mode,
-            configured_execution_mode,
-        )
-
         if (active_execution_mode() or configured_execution_mode()) is ExecutionMode.CONTROLLED:
             return None
         plan = record.get("preparation_plan") or {}
@@ -556,6 +556,17 @@ def _task_next_call(record: JsonDict, action: str, *, stop_after: str | None) ->
         return {"tool": "chem_compute_project_analyze",
                 "arguments": {**arguments, "engine": engine, "backend": "remote", "log_path": path.as_posix()}}
     if engine == "vasp" and action == "analyze" and record.get("retained_vasp_collection"):
+        # A verified OUTCAR can be diagnosed without the original input
+        # digests required by assessment. Parse once; never infer eligibility.
+        if (
+            not record.get("analysis_id") and "OUTCAR" in (record.get("output_identity") or {})
+            and not {"INCAR", "POSCAR"}.issubset(_safe_input_identity(record))
+            and (active_execution_mode() or configured_execution_mode()) in {
+                ExecutionMode.ASSIST, ExecutionMode.REPRODUCIBLE,
+            }
+            and _matches_retained_collection(record)
+        ):
+            return {"tool": "chem_compute_project_analyze", "arguments": arguments}
         return {"tool": "chem_compute_project_vasp_assess", "arguments": arguments}
     if action != "collect":
         return None
@@ -1095,7 +1106,7 @@ def recorded_result_card(record: JsonDict, *, include_next_call: bool = False) -
 
 
 def _matches_retained_collection(record: JsonDict) -> bool:
-    """Check a combined collection event against its retained manifest, without file I/O."""
+    """Check collected output against its retained manifest, without file I/O."""
     from chem_compute_ops.retained_collection import matches_retained_manifest
 
     retained = record.get("retained_vasp_collection")
@@ -1105,7 +1116,7 @@ def _matches_retained_collection(record: JsonDict) -> bool:
         context.get("engine") != "vasp" or context.get("backend") != "remote"
         or not isinstance(retained, dict) or not isinstance(identity, dict) or not identity
         or record.get("output_origin") != "collected" or record.get("scheduler_terminal_confirmed") is not True
-        or record.get("status") not in {"ok", "completed", "analyzed"}
+        or record.get("status") not in {"ok", "completed", "analyzed", "collected"}
         or any(not record.get(k) or record[k] != retained.get(k)
                for k in ("task_id", "calculation_id", "project_root_sha256"))
         or any(not context.get(k) or context[k] != retained.get(k) for k in ("target", "remote_workdir"))
