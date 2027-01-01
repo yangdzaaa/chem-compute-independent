@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from math import ceil, floor, log10
+from pathlib import PurePosixPath
 from typing import Any
 
 from chem_compute_core.molecular_analysis import identity
@@ -135,6 +136,16 @@ def spectrum_plot(rows: list[dict[str, Any]], figure_id: str, *, weighted: bool 
     plot = plot_from_spectra(rows, figure_id)
     for dataset, row in zip(plot.datasets, rows, strict=True):
         settings = row["parameters"]
+        if not weighted and "case" in row:
+            # A replay can select and reorder cases. Keep the table's IDs
+            # instead of the generic plotter's one-based display positions.
+            settings_meta = dataset.source.spectrum_parameters
+            settings_meta.update({k: row[k] for k in ("case", "route") if k in row})
+            if len(rows) > 1 or "archive_source" in row:
+                dataset.label = f"{row['engine'].upper()} · case {row['case']}"
+                origin = row.get("task_id") or "/".join(PurePosixPath(row.get("path", "")).parts[-2:])
+                if origin:
+                    dataset.label += " · " + (origin if len(origin) <= 36 else "…" + origin[-35:])
         if weighted:
             dataset.label = f"{settings['species']} · {settings['temperature_k']:g} K"
             if settings.get("nmr_exchange") == "fast":
@@ -144,7 +155,6 @@ def spectrum_plot(rows: list[dict[str, Any]], figure_id: str, *, weighted: bool 
         elif settings["kind"] in {"uv_vis", "raman"}:
             dataset.source.spectrum_parameters["raw_sticks"] = row["sticks"]
             if "archive_source" in row:
-                dataset.label = f"{row['engine'].upper()} · case {row['case']}"
                 dataset.source.spectrum_parameters["archive_source"] = row["archive_source"]
         if settings["kind"] == "nmr":
             evidence = dataset.source.spectrum_parameters

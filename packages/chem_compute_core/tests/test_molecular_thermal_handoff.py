@@ -8215,3 +8215,70 @@ def test_nmr_atom_pairs_follow_task_nuclei_and_resolve_reference_shifts(analysis
         "delta_chemical_shift_ppm",
     ):
         assert exported[key] == pytest.approx(line[key])
+
+
+def test_uv_same_basename_reopens_with_original_case_and_route(analysis):
+    from test_molecular_spectra import GAUSS
+
+    root, call = analysis
+    folder = root / "repeated-uv"
+    folder.mkdir()
+    sources = []
+    for solvent, energy, wavelength in [
+        ("Water", "3.0000", "413.28"),
+        ("Ethanol", "3.1000", "399.95"),
+    ]:
+        (folder / solvent).mkdir()
+        path = folder / solvent / "sample.log"
+        path.write_text(
+            GAUSS.replace(" TD", f" TD SCRF=(SMD,Solvent={solvent})")
+            .replace("3.0000", energy)
+            .replace("413.28", wavelength)
+        )
+        sources.append(
+            dict(
+                engine="gaussian",
+                path=path.relative_to(root).as_posix(),
+                kind="uv_vis",
+                method="B3LYP",
+                basis="def2-SVP",
+                fwhm=0.2,
+                options=dict(axis="nm", samples=101),
+            )
+        )
+    saved = call(
+        operation="spectra_batch",
+        parameters=dict(sources=sources, detail="compact"),
+        plot_path="first-uv.plot.json",
+        output_path="first-uv.json",
+    )
+    loaded = call(operation="load", path=saved["path"])
+    before = loaded["document"]
+    assert before["parsed_segments"] == 2 and all("points" not in row for row in before["rows"])
+    folder.rename(root / "offline-uv")
+    replay = loaded["uv_template"]
+    replay["parameters"].update(cases=[1, 0], axis="nm", fwhm=0.25, samples=101)
+    report = call(**replay, plot_path="reverse-uv.plot.json", output_path="reverse-uv.json")
+    result = call(operation="load", path=report["path"])["document"]
+    assert result["parsed_segments"] == 0
+    call(operation="export_data", format="xlsx", path=report["path"], output_path="reverse-uv.xlsx")
+    book = load_workbook(root / "reverse-uv.xlsx", read_only=True)
+    headings, *records = book["Spectra"].values
+    assert [r[headings.index("case")] for r in records] == [1, 0]
+    labels = {}
+    for chart, rows in [
+        ("first-uv.plot.json", before["rows"]),
+        ("reverse-uv.plot.json", result["rows"]),
+    ]:
+        doc = call(tool="visualization_scientific_plot", operation="load", path=chart)["document"]
+        for row, dataset in zip(rows, doc["datasets"], strict=True):
+            case = row["case"]
+            label = dataset["label"]
+            assert labels.setdefault(case, label) == label
+            assert f"case {case}" in label and ("Water", "Ethanol")[case] in label
+            assert dataset["source"]["source_sha256"] == before["rows"][case]["sha256"]
+            settings = dataset["source"]["spectrum_parameters"]
+            assert settings["case"] == case
+            assert settings["route"] == records[1 - case][headings.index("route")] == row["route"]
+            assert settings["raw_sticks"][0]["energy_ev"] == [3.0, 3.1][case]
+    book.close()
