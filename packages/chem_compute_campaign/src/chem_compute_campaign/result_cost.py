@@ -958,6 +958,14 @@ def observed_attempt(task):
             remote = {**identity, "WorkDir": identity.get("workdir", identity.get("WorkDir"))}
             if _identity_mismatch(row, scheduler, context, identity, remote) or _different_attempt(identity, scheduler):
                 raise ValueError("scheduler_receipt_mismatch")
+            # A collection receipt can outlive the failed allocation. An
+            # action request alone isn't a terminal outcome, nor is a group
+            # failure evidence against every individual allocation.
+            if (record.get("scheduler_terminal_confirmed") is True and isinstance(jobs, list) and len(jobs) == 1
+                    and _state_label(record.get("scheduler_failure_stage") or record.get("lifecycle_stage"))
+                    in {"CANCELLED", "TIMEOUT", "FAILED"}
+                    and row.get("accepted") is True and row.get("acceptance_withdrawn") is not True):
+                raise ValueError("receipt_outcome_conflict")
             for key in ("remote_workdir", "target", "engine"):
                 bind(key, context.get(key))
             bind("remote_workdir", remote.get("WorkDir"))
