@@ -989,3 +989,25 @@ def test_structure_keys_link_stream_holdouts_without_becoming_unique_task_ids(tm
         ("A", "a"*64), ("B", "a"*64), ("no-key", None),
     ]
     assert not result["independent_validation"]
+
+
+def test_review_pinned_page_with_off_page_family_bridge(tmp_path, fitted):
+    rows = [candidate(key, 6) for key in "abcd"]
+    bridge = candidate("outside", 0)
+    bridge.update(parent_id="pa", rotation_group="rb")
+    raw = write_pool(tmp_path, [*rows, bridge], fitted)
+    ranked = screen(raw)
+    assert [point["sample_id"] for point in ranked["top"]] == list("abc")
+    pin = dict(expected_ranking_file_sha256=ranked["ranking_file_sha256"], budget=2)
+    review = screen(raw, follow_up=pin, batch_size=1)
+    assert review["ranking_file_sha256"] == pin["expected_ranking_file_sha256"]
+    assert review["new_batches"] == 0
+    assert review["follow_up"]["review_sample_ids"] == ["a", "c"]
+    assert review["follow_up"]["selected"][1]["source_sha256"] == rows[2]["source_sha256"]
+    excluded = screen(raw, follow_up=dict(pin, exclude_sample_ids=["outside"]))
+    assert excluded["follow_up"]["review_sample_ids"] == ["c"]
+    assert screen(raw, follow_up=dict(pin, budget=0))["follow_up"]["status"] == "budget_exhausted"
+    with pytest.raises(ValueError, match="pinned_ranking"):
+        screen(raw, top_k=4, follow_up=pin)
+    with pytest.raises(ValueError, match="unknown_exclusion"):
+        screen(raw, follow_up=dict(pin, exclude_sample_ids=["absent"]))

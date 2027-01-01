@@ -1,4 +1,4 @@
-"""Exact file screening of grouped RF snapshots. No training or acquisition."""
+"""Exact file screening of grouped RF snapshots. Optional family review; no dispatch."""
 
 from __future__ import annotations
 
@@ -17,8 +17,10 @@ from pathlib import Path
 from typing import Annotated, BinaryIO, Literal
 
 from chem_compute_core.file_output import PinnedOutputDirectory, publish_new_bytes
+from chem_compute_core.runtime_support import JsonDict
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr, field_validator
 
+from chem_compute_ml.candidate_eligibility import family_review
 from chem_compute_ml.feature_domain import feature_support
 from chem_compute_ml.grouped_regression import (
     GROUP_KEYS,
@@ -64,6 +66,16 @@ class ForestFile(_Record):
     expected_group_scope_sha256: _SHA | None = None
 
 
+class PageReview(_Record):
+    """One unit per unseen connected family on a pinned page. No reservation or dispatch."""
+
+    expected_ranking_file_sha256: _SHA
+    budget: int = Field(ge=0, le=32, description="Remaining unit-cost slots for this page only.")
+    exclude_sample_ids: list[_ID] = Field(
+        default_factory=list, description="Exclude entire families, including prior pages' choices.",
+    )
+
+
 class StreamingRequest(_Record):
     source_path: str
     source_format: Literal["jsonl", "sqlite"] = Field(
@@ -79,6 +91,7 @@ class StreamingRequest(_Record):
     direction: Literal["minimize", "maximize"]
     outside: Literal["explore", "exclude"]
     top_k: int = Field(ge=1, le=_MAX_PAGE)
+    follow_up: PageReview | None = None
     rank_offset: int = Field(default=0, ge=0, le=2**63 - 1)
     batch_size: int = Field(default=1024, ge=1, le=_MAX_ROWS)
     max_batches: int | None = Field(default=None, ge=1)
@@ -456,7 +469,7 @@ def _chunks(
         data = _cached(directory, name, 32 + _MAX_ROWS * codec.size)
         remaining = request.expected_rows - first + 1
         if data is None:
-            if read_only:
+            if read_only or request.follow_up:
                 raise ValueError("stream_checkpoint_missing")
             if request.max_batches == progress.new_batches:
                 return
@@ -503,6 +516,14 @@ def _chunks(
     progress.blocks_sha256 = blocks.hexdigest()
 
 
+def _links(row: _Row, value: str | None) -> Iterator[tuple[str, str, str | None]]:
+    # Distinct calculations on one geometry share isolation and family checks.
+    if row.structure_sha256:
+        yield row.sample_id, "G" + row.structure_sha256, value
+    for field, prefix in _LINKS.items():
+        yield row.sample_id, prefix + getattr(row, field), value if field in GROUP_KEYS else None
+
+
 def _ingest(
     db: sqlite3.Connection,
     chunk: _Chunk,
@@ -512,7 +533,7 @@ def _ingest(
 ) -> None:
     first, rows, scores = chunk
     items = []
-    edges = []
+    edges: list[tuple[str, str, str | None]] = []
     if category == "element":
         # Match _check_groups in grouped_regression. Unknown symbols must
         # not count as evidence that this row is outside a held-out category.
@@ -544,14 +565,7 @@ def _ingest(
                 row._offset,
             )
         )
-        if row.structure_sha256:
-            # Distinct calculations on one geometry are not duplicate source
-            # conflicts. Share isolation and category checks, as in training.
-            edges.append((key, "G" + row.structure_sha256, value))
-        for field, prefix in _LINKS.items():
-            edges.append(
-                (key, prefix + getattr(row, field), value if field in GROUP_KEYS else None)
-            )
+        edges.extend(_links(row, value))
     db.executemany("INSERT INTO entries VALUES (?,?,?,?,?,?,?)", items)
     db.executemany("INSERT INTO links VALUES (?,?,?)", edges)
 
@@ -820,6 +834,64 @@ def _build_index(
     return None
 
 
+def _review_page(
+    request: StreamingRequest, options: PageReview, handle: _Input, report: JsonDict,
+) -> JsonDict:
+    """Reproject full-pool links, not just siblings visible on the page. Keep scores cached."""
+    top = {point["sample_id"]: point for point in report["top"]}
+    sources = {}
+    families: dict[str, str] = {}
+    excluded = set(options.exclude_sample_ids)
+    with closing(sqlite3.connect("")) as db:
+        db.executescript("""
+            PRAGMA temp_store=FILE;
+            PRAGMA cache_size=-4096;
+            CREATE TABLE links(id TEXT,tag TEXT);
+        """)
+        handle.seek(0)
+        first = 1
+        while first <= request.expected_rows:
+            rows, _ = _batch(
+                handle, first, min(request.batch_size, request.expected_rows - first + 1), len(request.features)
+            )
+            db.executemany("INSERT INTO links VALUES (?,?)", (
+                (key, tag) for row in rows for key, tag, _ in _links(row, None)
+            ))
+            for line, row in enumerate(rows, first):
+                if row.sample_id in top and top[row.sample_id]["line"] == line:
+                    sources[row.sample_id] = row.model_dump(exclude={"values"})
+            first += len(rows)
+        db.executescript("CREATE INDEX owner ON links(id,tag); CREATE INDEX edge ON links(tag,id);")
+        if any(not db.execute("SELECT 1 FROM links WHERE id=?", (key,)).fetchone() for key in excluded):
+            raise ValueError("follow_up_unknown_exclusion")
+        visited: set[str] = set()
+        for key in top:
+            if key in visited:
+                continue
+            members = set()
+            blocked = False
+            for (sample,) in db.execute("""
+                WITH RECURSIVE family(kind,node) AS (
+                    SELECT 0, ? UNION SELECT 1, tag FROM family JOIN links ON id=node WHERE kind=0
+                    UNION SELECT 0, id FROM family JOIN links ON tag=node WHERE kind=1
+                ) SELECT node FROM family WHERE kind=0
+            """, (key,)):
+                if sample in top:
+                    members.add(sample)
+                blocked |= sample in excluded
+            visited.update(members)
+            if not blocked:
+                families.update(dict.fromkeys(members, key))
+    status, ids = family_review(report["model_driven_expansion"], options.budget, top, families)
+    review = dict(
+        **options.model_dump(), status=status, eligible_families=len(set(families.values())),
+        selected=[dict(top[key], **sources[key]) for key in ids], review_sample_ids=ids,
+        scope="Pinned page only; one unit per connected family across the full source. "
+              "Independent checks required. No reservation, submission or validated ranking.",
+    )
+    return dict(review, plan_sha256=_digest(review))
+
+
 def _screen(
     request: StreamingRequest, directory: PinnedOutputDirectory
 ) -> tuple[dict[str, object], _Progress]:
@@ -871,6 +943,8 @@ def _screen(
     ):
         marker = "stream-v1.sha256"
         existing = _cached(directory, marker, 64)
+        if existing is None and request.follow_up:
+            raise ValueError("stream_review_requires_pinned_ranking")
         if existing is None:
             with os.scandir(directory.fd) as files:
                 if any(not f.name.startswith(".chem-publish-") for f in files):
@@ -879,12 +953,19 @@ def _screen(
         elif existing != token.encode():
             raise ValueError("stream_checkpoint_binding_mismatch")
         index = _restore_index(directory, request, token)
+        if request.follow_up and index is None and request.expected_rows > _MAX_PAGE:
+            raise ValueError("stream_index_incomplete")
         build = index is None
         if index is None:
             index = _build_index(request, directory, models, seen, handle, token, progress)
         complete = index is not None
         if index is not None:
             result.update(_page(request, directory, index, handle, progress))
+            if request.follow_up:
+                snapshot = dict(result, status="ok", complete=True)
+                if hashlib.sha256(_ranking_bytes(snapshot)).hexdigest() != request.follow_up.expected_ranking_file_sha256:
+                    raise ValueError("stream_review_requires_pinned_ranking")
+                result["follow_up"] = _review_page(request, request.follow_up, handle, result)
         for path, identity in identities.items():
             if _fingerprint(path.lstat()) != identity[:2] + identity[3:]:
                 raise ValueError("stream_model_changed")
@@ -919,6 +1000,11 @@ def _lock_checkpoint(directory: PinnedOutputDirectory) -> None:
             time.sleep(0.05)
 
 
+def _ranking_bytes(result: JsonDict) -> bytes:
+    ranking = {k: v for k, v in result.items() if k != "follow_up"}
+    return json.dumps(ranking, sort_keys=True, allow_nan=False).encode() + b"\n"
+
+
 def screen_file(request: StreamingRequest) -> dict[str, object]:
     """Caller checks project scope. No persistent mutable SQL or executable model files."""
     with PinnedOutputDirectory(Path(request.checkpoint_dir)) as directory:
@@ -934,8 +1020,10 @@ def screen_file(request: StreamingRequest) -> dict[str, object]:
                 f"ranking-{_RANK_VERSION}{suffix}-{request.direction}-{request.outside}"
                 f"-{request.rank_offset}-{request.top_k}.json"
             )
-            data = json.dumps(result, sort_keys=True, allow_nan=False).encode() + b"\n"
+            data = _ranking_bytes(result)
             existing = _cached(directory, name, len(data))
+            if request.follow_up and existing is None:
+                raise ValueError("stream_review_requires_pinned_ranking")
             if existing is None:
                 _commit(directory, name, data)
             elif existing != data:

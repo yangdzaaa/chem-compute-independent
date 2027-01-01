@@ -13,7 +13,12 @@ from chem_compute_core.candidate_eligibility import QUALIFICATION_FIELDS, candid
 from chem_compute_core.runtime_support import JsonDict
 from pydantic import BaseModel, ConfigDict, Field, TypeAdapter
 
-from chem_compute_ml.candidate_eligibility import ExactIdentifier, GroupKey, is_identifier
+from chem_compute_ml.candidate_eligibility import (
+    ExactIdentifier,
+    GroupKey,
+    family_review,
+    is_identifier,
+)
 from chem_compute_ml.grouped_regression import (
     GROUP_KEYS,
     Column,
@@ -718,7 +723,7 @@ def _follow_up(options: FollowUp, records: list[JsonDict], artifact: JsonDict) -
     groups = components(origins)
     blocked = set()
     axis = artifact["leave_out_by"]
-    categories = {}
+    categories: dict[int, str] = {}
     for row, record, group in zip(origins, records, groups, strict=True):
         if not all(is_identifier(value) for value in (row.rotation_group, row.source_sha256, row.task_id)):
             raise ValueError("follow_up_requires_complete_candidate_identities")
@@ -758,25 +763,18 @@ def _shortlist(report: JsonDict, audit: JsonDict) -> JsonDict:
         if not math.isfinite(score):
             raise ValueError("follow_up_nonfinite_score")
         ranks.append((score, key, value))
-    selected: list[JsonDict] = []
-    status = report["model_driven_expansion"]
-    if not budget:
-        status = "budget_exhausted"
-    elif status == "requires_independent_evidence":
-        seen = set()
-        for _, key, value in sorted(ranks):
-            if families[key] in seen:
-                continue
-            seen.add(families[key])
-            row = rows[key]
-            selected.append(dict(sample_id=key, parent_id=row["parent_id"], prediction=value, domain=domains[key],
-                                 csv_record_number=row["csv_record_number"],
-                                 **{name: row.get(name) for name in (
-                                     "material_id", "task_id", "source_sha256", "structure_sha256", "poscar_path", "element",
-                                 )}))
-            if len(selected) == budget:
-                break
-        status = "review_only" if selected else "no_eligible_family"
+    status, keys = family_review(
+        report["model_driven_expansion"], budget, (key for _, key, _ in sorted(ranks)), families,
+    )
+    values = {key: value for _, key, value in ranks}
+    selected = []
+    for key in keys:
+        row = rows[key]
+        selected.append(dict(sample_id=key, parent_id=row["parent_id"], prediction=values[key], domain=domains[key],
+                             csv_record_number=row["csv_record_number"],
+                             **{name: row.get(name) for name in (
+                                 "material_id", "task_id", "source_sha256", "structure_sha256", "poscar_path", "element",
+                             )}))
     criterion = "Observed training context required." if options.get("require_training_context") else "Numeric domain only."
     result = dict(
         artifact_sha256=report["artifact_sha256"],

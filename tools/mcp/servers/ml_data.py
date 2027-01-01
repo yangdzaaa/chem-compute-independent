@@ -55,7 +55,8 @@ def tools() -> list[ToolSpec]:
                 "material_id, parent_id, rotation_group and numeric values in features order. "
                 "Exact global top K after duplicate, conflict and known-group isolation. "
                 "Use next_rank_offset as rank_offset for the next page, holding other filters fixed. "
-                "No diversity acquisition or training. Repeat a partial request to continue. "
+                "Optional follow_up reviews one candidate per family on a pinned page. "
+                "No training or dispatch. Repeat a partial request to continue. "
                 "Use absolute paths and the artifact_sha256 from grouped_regression_v1."
             ),
             input_schema=_dataset_schema("request", StreamingRequest),

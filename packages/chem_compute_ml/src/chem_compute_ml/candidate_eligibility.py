@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Hashable, Iterable, Mapping
 from sys import float_info
 from typing import Annotated, TypeGuard
 
@@ -145,3 +145,23 @@ def benchmark_filter(payload: Mapping[str, object]) -> Callable[[Mapping[str, ob
         return "unverified" if partial and "status" not in row else None
 
     return reason
+
+
+def family_review(
+    status: str, budget: int, ranked_ids: Iterable[str], eligible: Mapping[str, Hashable],
+) -> tuple[str, list[str]]:
+    """Unit-cost review only. Families must include links beyond the ranked subset."""
+    if not budget:
+        return "budget_exhausted", []
+    if status != "requires_independent_evidence":
+        return status, []
+    selected = []
+    seen = set()
+    for key in ranked_ids:
+        if key not in eligible or eligible[key] in seen:
+            continue
+        seen.add(eligible[key])
+        selected.append(key)
+        if len(selected) == budget:
+            break
+    return ("review_only" if selected else "no_eligible_family"), selected
