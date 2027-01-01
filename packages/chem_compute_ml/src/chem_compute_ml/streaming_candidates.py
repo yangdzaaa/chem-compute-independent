@@ -10,7 +10,7 @@ import sqlite3
 import stat
 import struct
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -53,7 +53,6 @@ _LINE_BYTES = 128 * 1024
 _BATCH_BYTES = 4 * 1024 * 1024
 _digest: Callable[[object], str] = digest
 _versions: Callable[[], dict[str, str]] = versions
-_evaluate: Callable[[list[object], object, int], tuple[Sequence[float], None]] = _score_forest
 _support: Callable[[dict[str, object], list[list[float]], list[dict[str, object]]], None] = (
     feature_support
 )
@@ -85,6 +84,9 @@ class _Row(Candidate):
     sample_id: _ID
     task_id: _ID
     source_sha256: str = Field(pattern="^[0-9a-fA-F]{64}$")
+    # Optional group, not a unique task/source. Omit when absent to retain
+    # byte-identical row and ranking digests for previous JSONL files.
+    structure_sha256: _SHA | None = Field(default=None, exclude_if=lambda v: v is None)
     material_id: _ID
     parent_id: _ID
     rotation_group: _ID
@@ -233,6 +235,8 @@ def _models(
         for group in seen.values()
     ):
         raise ValueError("incomplete_model_identities")
+    if structures := first.seen.get("structure_sha256"):
+        seen["structure_sha256"] = set(structures)
     parts = first.dataset_version.partitions
     total = sum(p.count for p in parts.values())
     if any(len(seen[key]) != total for key in _UNIQUE_KEYS):
@@ -254,7 +258,7 @@ def _score(models: list[_Forest], rows: list[_Row]) -> Iterator[tuple[int, *tupl
     outputs = []
     for model in models:
         # Same float32 branches and float64 accumulation as predict_grouped_v1.
-        predictions, _ = _evaluate(model.trees, x, 0)
+        predictions, _ = _score_forest(model.trees, x, 0)
         low, high = model.training_bounds
         report: list[dict[str, object]] = [
             {
@@ -466,6 +470,10 @@ def _ingest(
                 row._offset,
             )
         )
+        if row.structure_sha256:
+            # Distinct calculations on one geometry are not duplicate source
+            # conflicts. Share isolation and category checks, as in training.
+            edges.append((key, "G" + row.structure_sha256, value))
         for field, prefix in _LINKS.items():
             edges.append(
                 (key, prefix + getattr(row, field), value if field in GROUP_KEYS else None)
@@ -592,6 +600,7 @@ def _page(
             dict(
                 rank=request.rank_offset + len(top) + 1,
                 sample_id=row.sample_id,
+                **({"structure_sha256": row.structure_sha256} if row.structure_sha256 else {}),
                 row_sha256=_digest(row.model_dump()),
                 line=line,
                 prediction=math.fsum(votes) / len(votes),

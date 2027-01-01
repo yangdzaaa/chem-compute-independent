@@ -907,3 +907,31 @@ def test_invalid_source_cannot_produce_partial_top(tmp_path, fitted, bad):
     raw["expected_source_sha256"] = hashlib.sha256(src.read_bytes()).hexdigest()
     with pytest.raises(ValueError):
         screen(raw)
+
+
+
+def test_structure_keys_link_stream_holdouts_without_becoming_unique_task_ids(tmp_path):
+    from chem_compute_ml.grouped_regression import grouped_regression
+
+    request = training()
+    for i, row in enumerate(request["rows"]):
+        row["structure_sha256"] = hashlib.sha256(f"geometry-{i}".encode()).hexdigest()
+    model = grouped_regression(request)
+    rows = [
+        dict(candidate("alias"), structure_sha256=request["rows"][14]["structure_sha256"]),
+        dict(candidate("A"), structure_sha256="a"*64),
+        dict(candidate("linked"), parent_id="palias", structure_sha256="b"*64),
+        dict(candidate("B"), structure_sha256="a"*64),
+        dict(candidate("bridge"), structure_sha256="b"*64),
+        candidate("no-key"),
+    ]
+    raw = write_pool(tmp_path, rows, model)
+    assert not screen(raw, max_batches=1)["complete"]
+    result = screen(raw, batch_size=1)
+    assert result["target"]["unit"] == "GPa"
+    assert result["reused_rows"] == 2 and result["directly_protected_ids"] == 1
+    assert result["excluded_component_ids"] == 3 and not result["ambiguous_task_or_source_keys"]
+    assert [(r["sample_id"], r.get("structure_sha256")) for r in result["top"]] == [
+        ("A", "a"*64), ("B", "a"*64), ("no-key", None),
+    ]
+    assert not result["independent_validation"]
