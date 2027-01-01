@@ -431,3 +431,57 @@ def test_batch_tick_reads_history_once_and_sees_new_acknowledgements(tmp_path, m
         else:
             assert terminal["handled"]
     assert calls == [ids, ids]
+
+
+def test_skill_monitor_live_queue_blocks_stale_accounting_terminal(tmp_path, monkeypatch):
+    from servers.remote_monitor_snapshot import remote_vasp_monitor_snapshot
+    from test_project_mcp_remote import monitor_snapshot_frame as frame
+
+    project, evidence = tmp_path / "project", tmp_path / "evidence"
+    project.mkdir()
+    evidence.mkdir()
+    env = {"CHEM_COMPUTE_PROJECT_ROOT": str(project), "CHEM_COMPUTE_EVIDENCE_ROOT": str(evidence),
+           "CHEM_COMPUTE_TASK_AUTHORITY_DSN": ""}
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    tool = "chem_compute_background_monitor"
+    state = fixtures.monitor_state()
+    state.update(project_root=str(project), deadline=time() + 180)
+    state["settings"].update(monitor_kind="vasp", workdirs=[])
+    args = skill_example("chem-real-compute-orchestration", tool, case="inspect_interruption")
+    args.update(project_root=str(project), monitor_id=state["monitor_id"])
+    directory = background._monitor_directory(args, state["monitor_id"])
+    directory.mkdir(parents=True)
+    background._atomic_json(directory / "process.json", {"pid": os.getpid()})
+
+    def observe(queue, accounting):
+        return remote_vasp_monitor_snapshot({
+            "target": "default", "job_ids": ["41544"],
+            "fixture_stdout": (
+                frame(source="queue", payload=queue)
+                + frame(source="nodes", status="not_applicable")
+                + frame(source="partitions", status="not_applicable")
+                + frame(source="scontrol", key="41544", status="missing")
+                + frame(source="sacct", key="41544", payload=accounting)
+            ),
+        })
+
+    live = "41544|test|vasp|user|RUNNING|01:00|1|cn5|/work/run"
+    header = "JobID|JobName|State|ExitCode|NodeList|WorkDir|Start|Submit\n"
+    history = header + "41544|vasp|FAILED|1:0|cn5|/work/run|2025-01-02T01:00:00|2025-01-02T00:00:00"
+    with start_mcp_server("compute", env_overrides=env) as server:
+        initialize_mcp(server)
+        for i, table in enumerate((header, history), 2):
+            background.monitor_tick(directory, state, lambda _, table=table: observe(live, table))
+            background._atomic_json(directory / "state.json", state)
+            result = call_mcp_tool(server, tool, args, i)
+            assert result["monitor"]["last_summary"]["queue"]["jobs"][0]["state"] == "RUNNING"
+            assert not result["monitor"]["terminal_jobs"]
+            assert not any(e["event_type"] == "terminal" for e in result["recent_events"])
+        args.update(action="snapshot", snapshot_ref=result["latest_snapshot_ref"])
+        jobs = call_mcp_tool(server, tool, args, 4)["snapshot"]["jobs"]
+        assert jobs["lookup_by_job"]["41544"] is None
+        assert jobs["accounting_by_job"]["41544"]["reconciliation_required"]
+        assert jobs["errors_by_job"]["41544"]["retryable"]
+    background.monitor_tick(directory, state, lambda _: observe("", history))
+    assert state["terminal_jobs"] == {"41544": "FAILED"}

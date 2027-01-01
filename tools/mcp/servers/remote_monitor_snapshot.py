@@ -895,7 +895,13 @@ def _project_monitor_snapshot(*, cluster, target, observed_at, frames, execution
         )
         nodes = ()
     try:
-        jobs = _job_observations(cluster, frames, job_ids)
+        # Check all observed rows, not just the display prefix or the last
+        # deduplicated row. The queue is a veto, never an allocation binding.
+        active_ids = {
+            row["job_id"] for row in queue_raw_jobs
+            if row.get("state") and row["state"] not in SLURM_TERMINAL_STATES
+        }
+        jobs = _job_observations(cluster, frames, job_ids, active_ids=active_ids)
     except (TypeError, ValueError):
         _mark_observed_frames_failed(
             frames,
@@ -2202,7 +2208,7 @@ def _scheduler_frame_index(frames: list[JsonDict]) -> dict[str, JsonDict]:
 
 
 def _job_observations(
-    cluster: Any, frames: list[JsonDict], job_ids: list[str]
+    cluster: Any, frames: list[JsonDict], job_ids: list[str], *, active_ids: set[str] | None = None,
 ) -> MonitorJobObservations:
     lookup: dict[str, JsonDict | None] = {}
     accounting: dict[str, JsonDict | None] = {}
@@ -2246,13 +2252,17 @@ def _job_observations(
             # A deliberate queue-based skip differs from a lost control read.
             missing = scontrol and (scontrol["status"] in {"missing", "not_applicable"}
                                     or (scontrol["status"] == "observed" and not scontrol["payload"].strip()))
-            if not missing or not terminal_accounting(account):
+            # sacct can still describe an earlier allocation after requeue.
+            # Wait for a coherent poll rather than ending the monitor.
+            live = bool(active_ids and job_id in active_ids)
+            if live or not missing or not terminal_accounting(account):
                 account["reconciliation_required"] = True
                 lookup[job_id] = None
                 errors[job_id] = TransportObservationError(
                     failure_class=(scontrol or {}).get("failure_class") or "scheduler_terminal_state_unconfirmed",
-                    message="unconfirmed accounting allocation after controller lookup",
-                    retryable=False,
+                    message=("accounting terminal conflicts with live queue" if live
+                             else "unconfirmed accounting allocation after controller lookup"),
+                    retryable=live,
                 )
         if found is None:
             failure = (
