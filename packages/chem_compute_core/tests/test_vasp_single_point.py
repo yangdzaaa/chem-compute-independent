@@ -350,3 +350,54 @@ def test_qe_surface_sampling_reaches_pwscf(tmp_path, monkeypatch):
         stale = _call(status)
         assert stale["state"] == "finished" and stale["qe_mesh_comparison"]["status"] == "incomparable"
         assert "delta_ev_per_cell" not in stale["qe_mesh_comparison"]
+
+
+def test_regular_vasp_mesh_readback_to_qe_half_grid_offsets(tmp_path, monkeypatch):
+    from test_vasp_defect_handoff import call
+
+    root = tmp_path / "project"
+    root.mkdir()
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(evidence))
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(root))
+    flags = [True, False, True]
+    (root / "POSCAR").write_text(
+        "layer\n1\n0 4 0\n0 0 12\n4 0 0\nH\n2\nSelective Dynamics\nDirect\n.5 .5 .4 F F F\n.5 .5 .6 F T T\n"
+    )
+    (root / "INCAR").write_text("ENCUT=400\nEDIFF=1E-6\nKSPACING=.18\n")
+    (root / "POTCAR").write_text("TITEL = PAW_PBE H 01Jan2000\nVRHFIN = H: s1\nEnd of Dataset\n")
+    data = b'<PP_HEADER element="H" functional="PBE"/>'
+    (root / "H.upf").write_bytes(data)
+    [tool] = load_chem_mcp_server().chem_compute_list_tools({**REQUEST, "detail": "input"})["tools"]
+    schema = Draft202012Validator(tool["inputSchema"])
+    for mode, mesh, shift, expected in (
+        ("Gamma", "3 1 3", "0 0 0.5", "3 1 3  0 0 1"),
+        ("Monkhorst-Pack", "2 1 3", "0.5 0 -0.5", "2 1 3  0 0 1"),
+    ):
+        (root / "KPOINTS").write_text(f"grid\n0\n{mode}\n{mesh}\n{shift}\n")
+        result = call("vasp_validate_input_set", workdir=str(root), periodic_boundary_flags=flags)
+        assert result["status"] == "ok" and "incar_kspacing_ignored_by_kpoints" in result["warnings"]
+        grid = result["input_settings"]["kpoints"]
+        args = _request(root)
+        protocol = args["protocol"]
+        protocol["geometry"] = dict(vasp_path="POSCAR", periodic_boundary_flags=flags)
+        method = protocol["method"] = dict(engine="qe", vasp_kpoints=grid)
+        schema.validate(args)
+        preview = _call(args)
+        sampling = preview["prepare_review"]["qe_sampling"]
+        assert sampling["offsets"] == [0, 0, 1] and sampling["vasp_kpoints"] == grid
+        protocol.update(geometry=preview["geometry_source"]["geometry"], method_ref="qe-layer",
+                        expected_version="7.6")
+        method.update(cutoff_ry=46, density_cutoff_ry=240, kinds={"H": dict(
+            mass_amu=1.008, potential=dict(path="H.upf", sha256=hashlib.sha256(data).hexdigest()))})
+        schema.validate(args)
+        prepared = _call(args)
+        assert "K_POINTS automatic\n" + expected in prepared["input_text"]
+        assert "nosym=.true." in prepared["input_text"].replace(" ", "")
+        assert prepared["geometry_source"]["qe_source_mobility"]["selective_free_direct"][1] == [False, True, True]
+    for shift, reason in (([0, 0, 1/3], "not representable"), ([0, .5, 0], "vacuum_axis_b")):
+        method["vasp_kpoints"] = dict(grid, shift=shift)
+        assert reason in _call(args)["diagnostic"]
+    method.update(vasp_kpoints=grid, kpoints_strategy="gamma")
+    assert "not both" in _call(args)["diagnostic"]

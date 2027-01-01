@@ -50,8 +50,11 @@ def with_vasp_geometry(schema: Json) -> Json:
             "periodic_boundary_flags": {"contains": {"const": False}},
         }}}},
         "then": {"properties": {"method": {
-            "required": ["kpoints"],
-            "properties": {"engine": {"const": "qe"}, "kpoints": {"type": "array"}},
+            "properties": {"engine": {"const": "qe"}},
+            "oneOf": [
+                {"required": [key], "properties": {key: {"type": kind}}}
+                for key, kind in (("kpoints", "array"), ("vasp_kpoints", "object"))
+            ],
         }}},
     }
     defs["VaspSinglePoint"] = {
@@ -75,7 +78,7 @@ def with_vasp_geometry(schema: Json) -> Json:
             "method": {"type": "object", "additionalProperties": False, "required": ["engine"],
                        "properties": {
                            "engine": {"enum": ["qe", "cp2k"]},
-                           **{k: defs["Qe"]["properties"][k] for k in ("kpoints", "kpoints_strategy")},
+                           **{k: defs["Qe"]["properties"][k] for k in ("kpoints", "kpoints_strategy", "vasp_kpoints")},
                        },
                        "if": {"properties": {"engine": {"const": "cp2k"}}},
                        "then": {"maxProperties": 1}},
@@ -184,7 +187,7 @@ def resolve_single_point(
         "selective_free_direct": parsed["selective_flags"],
         "scope": (
             "Single point only. No ionic constraints or velocities transferred; forces are not "
-            "projected. No VASP convergence, spin, charge, sampling or potential is inherited. "
+            "projected. No VASP convergence, spin, charge, sampling or potential is automatically inherited. "
             "Review closed-shell PBE and sampling convergence. Physical axes restrict sampling only; "
             "electrostatics remain 3D periodic. Check image interactions. Do not compare absolute "
             "total energies between engines."
@@ -222,7 +225,7 @@ def resolve_single_point(
         "format": "qe-cards" if method["engine"] == "qe" else "xyz",
         "next": (
             "Repeat prepare with geometry_source.geometry, expected_version, method_ref and full method. "
-            "Retain any supplied method.kpoints and method.kpoints_strategy."
+            "Retain method.vasp_kpoints or any supplied method.kpoints and method.kpoints_strategy."
         ),
         "missing_method_inputs": required,
         "prepare_review": _prepare_review(method["engine"], geometry.symbols, sampling),

@@ -421,6 +421,8 @@ def _physics_identity(protocol, *, mesh_series=False):
     if mesh_series:
         method.pop("kpoints", None)
         method.pop("kpoints_strategy", None)
+        if method.pop("vasp_kpoints", None) is not None:
+            method["nosym"] = True
     for key in ("basis", "potential"):
         if key in method:
             method[key] = method[key]["sha256"]

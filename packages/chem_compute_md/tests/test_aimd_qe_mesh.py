@@ -24,9 +24,9 @@ _XML = f"""<q:espresso xmlns:q="urn:qes" Units="Hartree atomic units">
 </band_structure></output><exit_status>0</exit_status></q:espresso>""".encode()
 
 
-def point(raw):
+def point(raw, method=None):
     protocol = SimpleNamespace(
-        method=QeSampling(kpoints=[2, 1, 1], kpoints_strategy="monkhorst-pack"),
+        method=method or QeSampling(kpoints=[2, 1, 1], kpoints_strategy="monkhorst-pack"),
         geometry=SimpleNamespace(periodic_boundary_flags=[True, False, False]),
     )
     frame = SimpleNamespace(
@@ -34,6 +34,17 @@ def point(raw):
         scf_status="converged", thermo={"potential_ev": -4 * units["Ry"]},
     )
     return mesh_evidence(protocol, frame, raw, "series")
+
+
+def test_transferred_grid_requires_physical_coverage_even_for_normalized_weights():
+    method = QeSampling(vasp_kpoints={"mesh": [2, 1, 1], "centering": "Gamma", "shift": [.5, 0, 0]})
+    assert point(_XML, method)["verification"] == "unverified"
+    xml = _XML.replace(b"<input>", b"<input><symmetry_flags><nosym>true</nosym></symmetry_flags>")
+    assert point(xml, method)["verified_full_grid_points"] == 2
+    # With N=4, +1/8 and its time reverse do not also cover +/-3/8.
+    method.vasp_kpoints.mesh[0] = 4
+    missing = xml.replace(b'nk1="2"', b'nk1="4"').replace(b"0.25", b"0.125")
+    assert "do not cover" in point(missing, method)["diagnostic"]
 
 
 @pytest.mark.parametrize("old,new", [

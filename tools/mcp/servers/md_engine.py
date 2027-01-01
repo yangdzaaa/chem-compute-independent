@@ -38,6 +38,8 @@ def tools() -> list[ToolSpec]:
                 "Or replace vasp_path with poscar_content, expected_structure_sha256 and recovery_frame "
                 "from one VASP geometry_candidate.preview.arguments snapshot. For QE surfaces, set false on "
                 "vacuum axes and supply method.kpoints (1 on those axes), optionally kpoints_strategy. "
+                "Alternatively pass vasp_validate_input_set.input_settings.kpoints unchanged as "
+                "method.vasp_kpoints for a regular mesh with its center and shift (nosym=true, may cost more). "
                 "Electrostatics remain 3D periodic."
             ),
             input_schema={"type": "object", **with_vasp_geometry(REQUEST.json_schema())},

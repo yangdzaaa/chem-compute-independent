@@ -81,11 +81,24 @@ class QeSpecies(Parameters):
     mass_amu: float = Field(gt=0, le=300)
 
 
+Mesh = Annotated[
+    list[Annotated[int, Field(strict=True, ge=1, le=2**31 - 1)]], Field(min_length=3, max_length=3)
+]
+
+
+class VaspRegularGrid(Parameters):
+    """Explicit copy of vasp_validate_input_set.input_settings.kpoints, not an implicit file lookup."""
+
+    mesh: Mesh
+    centering: Literal["Gamma", "Monkhorst"]
+    shift: list[Annotated[float, Field(strict=True)]] = Field(min_length=3, max_length=3)
+
+
 class QeSampling(Parameters):
     """PWscf INPUT_PW K_POINTS automatic: offsets are in half grid steps."""
 
-    kpoints: list[Annotated[int, Field(strict=True, ge=1, le=2**31 - 1)]] | None = Field(
-        default=None, min_length=3, max_length=3, exclude_if=lambda value: value is None,
+    kpoints: Mesh | None = Field(
+        default=None, exclude_if=lambda value: value is None,
         description="QE single point only: a*, b*, c* divisions before symmetry.",
     )
     kpoints_strategy: Literal["gamma", "gamma-only", "monkhorst-pack"] | None = Field(
@@ -93,9 +106,23 @@ class QeSampling(Parameters):
         description="An explicit mesh defaults to Gamma-centered. Omit both fields for Gamma only.",
     )
 
+    vasp_kpoints: VaspRegularGrid | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+        description="Instead of kpoints and kpoints_strategy, copy the validated regular mesh, "
+                    "centering and shift in grid steps. QE automatic supports half-step multiples only.",
+    )
+
     def sampling(self, flags: list[bool] | None) -> dict:
         mesh = self.kpoints
         strategy = self.kpoints_strategy
+        shift = [0.0] * 3
+        if grid := self.vasp_kpoints:
+            if mesh is not None or strategy is not None:
+                raise ValueError("choose vasp_kpoints or native QE sampling, not both")
+            mesh, shift = grid.mesh, grid.shift
+            strategy = "monkhorst-pack" if grid.centering == "Monkhorst" else "gamma"
+            if any(s % 0.5 for s in shift):
+                raise ValueError("VASP shift not representable by QE automatic half-grid offsets")
         if mesh is None:
             if strategy in ("gamma", "monkhorst-pack") or (flags and not all(flags)):
                 raise ValueError("supply explicit kpoints for a mesh or reduced periodicity")
@@ -104,17 +131,23 @@ class QeSampling(Parameters):
         if strategy == "gamma-only" and mesh != [1, 1, 1]:
             raise ValueError("gamma_only_requires_1x1x1_zero_shift_use_gamma_for_mesh")
         if flags:
-            for axis, active, count in zip("abc", flags, mesh, strict=True):
-                if not active and count != 1:
+            for axis, active, count, s in zip("abc", flags, mesh, shift, strict=True):
+                if not active and (count != 1 or s != 0):
                     raise ValueError(f"vacuum_axis_{axis}_requires_one_point_zero_shift")
         # PWscf kpoint_grid uses default Fortran integers for nk1*nk2*nk3.
         full_grid_points = mesh[0] * mesh[1] * mesh[2]
         if full_grid_points > 2**31 - 1:
             raise ValueError("QE full grid exceeds the signed 32-bit indexing range")
         # Conventional MP is shifted relative to Gamma on even divisions only.
-        offsets = [int(strategy == "monkhorst-pack" and n % 2 == 0) for n in mesh]
+        # VASP Wiki KPOINTS: add s_i to (1-N_i)/2 for MP, to zero for Gamma.
+        # QE INPUT_PW sk_i is the total displacement in half steps modulo one step.
+        offsets = [
+            int(strategy == "monkhorst-pack" and n % 2 == 0) ^ int(s % 1 != 0)
+            for n, s in zip(mesh, shift, strict=True)
+        ]
         return dict(
             strategy=strategy or "gamma", mesh=mesh, offsets=offsets,
+            **({"vasp_kpoints": grid.model_dump(mode="json"), "nosym": True} if grid else {}),
             full_grid_points=full_grid_points,
             card="gamma" if strategy == "gamma-only" else "automatic",
         )
@@ -160,6 +193,7 @@ class Protocol(Parameters):
             self.method.sampling(flags)
         elif flags is not None or (self.method.engine == "qe" and (
             self.method.kpoints is not None or self.method.kpoints_strategy is not None
+            or self.method.vasp_kpoints is not None
         )):
             raise ValueError("explicit sampling requires a QE single point")
         if (self.task == "single_point") != (self.steps is None):
@@ -334,7 +368,9 @@ def _qe(protocol, atoms, *, restart):
                 ecutrho=method.density_cutoff_ry,
                 occupations="fixed",
                 input_dft="PBE",
-                nosym=protocol.task != "single_point",
+                # Preserve the transferred grid, even when a Bravais rotation
+                # would add points outside the selected shift or divisions.
+                nosym=protocol.task != "single_point" or sampling.get("nosym", False),
             ),
             "electrons": dict(electron_maxstep=60, conv_thr=1e-8),
             "ions": ions,

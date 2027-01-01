@@ -66,7 +66,21 @@ def _verified(raw, sample, frame, energy):
         or not math.isclose(float(weights.sum()), 2, abs_tol=1e-8)
     ):
         raise ValueError("QE XML has duplicate k points or inconsistent weights")
-    return dict(xml_total_energy_hartree=native, irreducible_kpoints=len(points))
+    result = dict(xml_total_energy_hartree=native, irreducible_kpoints=len(points))
+    if sample.get("nosym"):
+        # Without crystal symmetry only time-reversed pairs may share a weight.
+        # Verify full coverage without allocating the potentially huge requested grid.
+        if root.findtext("input/symmetry_flags/nosym") != "true":
+            raise ValueError("QE XML does not confirm nosym for the transferred grid")
+        rows = np.rint(indices).astype(np.int64)
+        covered = set(map(tuple, rows % mesh))
+        inverse = list(map(tuple, (-rows - offsets) % mesh))
+        multiplicities = np.array([1 if partner in covered else 2 for partner in inverse])
+        count = len(covered.union(inverse))
+        if count != math.prod(mesh) or not np.allclose(weights * count, 2 * multiplicities, rtol=0, atol=1e-8):
+            raise ValueError("QE XML weights do not cover the transferred grid")
+        result.update(verified_full_grid_points=count)
+    return result
 
 
 def mesh_evidence(protocol, frame, raw, series):
