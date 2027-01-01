@@ -9582,3 +9582,41 @@ def test_gaussian_archive_explicit_opt_segment_ends_before_internal_link(analysi
         assert review()["reason"] == "ambiguous_restart_after_termination"
         rejected = call(operation="import", engine="gaussian", source_path=path.name, segment_index=0)
         assert "ambiguous_restart_after_termination" in rejected["blockers"]
+
+
+def test_gaussian_archive_ir_tracks_generated_frequency_parent_without_selectors(analysis):
+    from pathlib import Path
+
+    root, call = analysis
+    raw = (Path(__file__).parent / "fixtures/reference_state_calibration/h2_thermo_41472.log").read_bytes()
+    split = raw.index(b" Link1:  Proceeding to internal job step")
+    opt = raw[:raw.rindex(b" (Enter ", 0, split)]
+    freq = raw[split:]
+    path = root / "linked-h2.log"
+    path.write_bytes(raw)
+    args = dict(operation="import", engine="gaussian", source_path=path.name)
+    call(**args, output_path="linked-h2.json")
+    cached = call(**args)
+    assert cached["parser_reused"]
+    doc = cached["document"]
+    ir = call(operation="ir", path="linked-h2.json", parameters=dict(fwhm=10, samples=101))
+    assert ir["source"] == doc["source"]
+    source = ir["source"]
+    assert source["segment_index"] == 1 and source["segment_sha256"] == hashlib.sha256(freq).hexdigest()
+    parent = source["optimization_link"]
+    assert parent["status"] == "matched" and parent["segment_index"] == 0
+    assert parent["segment_sha256"] == hashlib.sha256(opt).hexdigest()
+    mode, = ir["sticks"]
+    assert mode["frequency_cm1"] == 5481.1263 and ir["stick_unit"] == "km/mol"
+    assert mode["weight"] == 0 and not any(pt["y"] for pt in ir["points"])
+
+    # Same printed modes, but different geometry, spin or an ordinary adjacent job.
+    for child, reason in (
+        (freq.replace(b"0.013882", b"0.313882"), "gaussian_internal_frequency_geometry_mismatch"),
+        (freq.replace(b"Multiplicity = 1", b"Multiplicity = 3"), "gaussian_internal_frequency_parent_mismatch"),
+        (b" --Link1--\n" + freq.partition(b"\n")[2], "gaussian_generated_frequency_link_missing"),
+    ):
+        path.write_bytes(raw[:split] + child)
+        changed = call(**args)["document"]
+        assert changed["data"]["vibfreqs"] == [5481.1263]
+        assert changed["source"]["optimization_link"] == {"status": "unverified", "reason": reason}

@@ -28,7 +28,7 @@ from chem_compute_gaussian.toolkit import (
 if TYPE_CHECKING:
     from chem_compute_core.molecular_log_evidence import LogObservations
 
-VERSION = "gaussian.scientific-reader.v53"
+VERSION = "gaussian.scientific-reader.v54"
 
 _NORMAL_END = re.compile(r"(?im)^[ \t]*Normal termination of Gaussian\b[^\r\n]*")
 _LOG_LINE = re.compile(r"[^\r\n]*(?:\r\n|\n|\r)|[^\r\n]+\Z")
@@ -419,7 +419,9 @@ def read_scientific(
             raise ValueError("multiple_jobs_in_review_window")
     else:
         segment, previous, scope = selected_segment(
-            text, segment_index, include_previous=bool(irc_role), trim_next_entry=True,
+            text, segment_index, include_previous=bool(irc_role) or not (
+                summary_level or relaxed_scan or spectral or fragment_energy
+            ), trim_next_entry=True,
         )
         selected = int(scope["segment_index"])
         source = {**scope}
@@ -568,6 +570,27 @@ def read_scientific(
             raise ValueError("fchk_atom_geometry_mismatch")
         checkpoint_occupations(values, geometry)
     if parser is Gaussian:
+        if values.get("vibfreqs") and source["segment_count"] > 1:
+            from .geometry_convergence import check_final_optimization_step
+            from .irc import before_internal_link, endpoint_record
+
+            # Never infer an Opt parent from adjacency alone. A failed link
+            # leaves the selected segment's own frequencies and IR readable.
+            source["segment_sha256"] = hashlib.sha256(segment.encode()).hexdigest()
+            try:
+                if not previous:
+                    raise ValueError("gaussian_generated_frequency_link_missing")
+                endpoint_record(segment, "vibration_link", previous=previous, family_evidence=parsed["family_evidence"])
+                check_final_optimization_step(before_internal_link(previous))
+                parent = _internal_parent(previous, segment, selected, _candidate_title(segment))
+            except ValueError as exc:
+                reason = str(exc) if re.fullmatch(r"[a-z0-9_]+", str(exc)) else "invalid_optimization_link"
+                source["optimization_link"] = {"status": "unverified", "reason": reason}
+            else:
+                source["optimization_link"] = {
+                    "status": "matched", "basis": "internal_opt_freq_route_state_and_geometry",
+                    **parent["segment"],
+                }
         if issue := _mode_displacement_issue(segment, values):
             values["mode_displacement_issue"] = issue
             values.pop("vibdisps", None)

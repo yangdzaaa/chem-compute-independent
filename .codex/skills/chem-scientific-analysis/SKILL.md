@@ -198,6 +198,8 @@ Phonopy 频率从 `band.yaml`、`mesh.yaml` 或 `qpoints.yaml` 的块式频率�
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"slice","field_path":"nonorthogonal_origin.cube","scalar_unit":"arbitrary","parameters":{"origin":[1.2,-2.3,0.4],"u":[3.2,0.8,0],"v":[0.2,1.4,0.2],"shape":[25,19],"contours":[-0.5,0.5]}}}
 ```
 
+只给一份 Gaussian Opt/Freq 日志，想看这次优化对应的红外峰时，先用 `visualization_molecular_analysis` 的 `import`（`engine=gaussian`、`source_path`、`output_path`），再对保存的 `path` 用 `ir`（如 `parameters={"fwhm":10}`，仅为显示展宽）。默认读末段。多段日志核对 `source.optimization_link`：仅 `matched` 表示自动生成的频率段与所列优化段的路线、电子态和几何匹配，不证明极小值。未匹配时仅报告当前段，不能按相邻顺序归属。用 `sticks[].frequency_cm1`、`weight` 和 `stick_unit` 读原始值；零强度不是可见峰，也不同于缺失强度。
+
 已有 Gaussian 和 ORCA 输出时，可用一次 `spectra_batch` 同时取精简回执、保存完整谱图。示例采用 16 cm⁻¹ 高斯展宽，必须按实际输出设置方法与基组。每个来源可用 `expected_sha256` 固定文件版本，用 `segment_index` 选择计算段。检查每行的 `status`、`omitted`、`parameters`、`analysis_id` 与 `processing_id`。可用行对应图中的同序数据集，原始离散强度与展宽密度各有单位。批次的比较结果及加权谱不参与该叠图。归一后的峰高不代表绝对强度。
 
 ```json mcp=visualization_molecular_analysis case=ir_overlay

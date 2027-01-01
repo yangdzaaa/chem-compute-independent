@@ -351,7 +351,7 @@ def endpoint_record(segment, role, *, family_evidence=None, previous=None, therm
         evidence = extract_family_evidence(segment)
     route = _route_text(segment)
     internal = (
-        role in {"stationary", "transition_state", "reactant", "product"}
+        role in {"stationary", "transition_state", "reactant", "product", "vibration_link"}
         and re.match(r"(?i)\s*Link1:\s+Proceeding to internal job step number\s+\d+", segment)
         and re.search(r"(?i)\bGeom=AllCheck\s+Guess=TCheck\s+SCRF=Check\s+GenChk\b", route)
         and re.search(r"(?i)\bFreq\b", route)
@@ -359,6 +359,12 @@ def endpoint_record(segment, role, *, family_evidence=None, previous=None, therm
     if internal:
         route = _internal_optimization(previous, route, record)
         record["internal_frequency"] = True
+    if role == "vibration_link":
+        # IR provenance needs the generated route and all printed frames, not
+        # a Gibbs energy or any claim that the geometry is a minimum.
+        if not internal:
+            raise ValueError("gaussian_generated_frequency_link_missing")
+        return record
     if role in {"transition_state", "forward", "reverse"}:
         record.update(checkpoint_links(segment))
         if internal and "checkpoint" not in record:
