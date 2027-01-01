@@ -100,7 +100,7 @@ def test_consecutive_snapshots_do_not_compare_different_iterations_or_jobs():
 
 def test_torn_scf_cannot_prove_zero_completed_or_advancement():
     before = sample([1])
-    for text in ("DAV: 2 -3", "DAV: 2 -3e+\n", "DAV: 1 -3\nDAV: 2 ****\n"):
+    for text in ("DAV: 1 -2\nCG : 2 ****\n", "DAV: 2 -3", "DAV: 2 -3e+\n", "DAV: 1 -3\nDAV: 2 ****\n"):
         row = image_progress("01", {"OSZICAR": text}, False)
         assert row["completed_ionic_steps"] is None
         assert row["errors"]
@@ -108,6 +108,7 @@ def test_torn_scf_cannot_prove_zero_completed_or_advancement():
 
 
 @pytest.mark.parametrize("logs", [
+    {"OSZICAR": "DAV: 1 -1\nDAV: 1 -2\nCG : 3 -3\n"},
     {"OSZICAR": "DAV: 1 -1\nDAV: 5 -2\nDAV: 1 -3\nDAV: 3 -4\n"},
     {"OSZICAR": "DAV: 1 -1\nRMM: 3 -2\n", "OUTCAR": "Iteration 1(4)\nIteration 1(1)\n"},
     {"OSZICAR": "DAV: 3 -2\n", "OUTCAR": "Iteration 1(2)\n vasp.6.1\n"},

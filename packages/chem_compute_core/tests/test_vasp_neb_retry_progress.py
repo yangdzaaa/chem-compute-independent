@@ -48,16 +48,20 @@ def test_retry_skill_blocks_after_partial_scf_progress(recorded_band, tmp_path):
         initialize_mcp(process)
         cases = ("control", "job_ionic") if count == 1 else (
             "image_scf", "control", "image_reset", "image_ionic", "job_scf", "job_ionic", "control",
+            "image_cg", "job_cg", "image_repeat", "control",
         )
         for index, case in enumerate(cases, 1):
             extra = {
                 "image_scf": "DAV: 2 -10\nDAV: 3 -10\n",
+                "image_cg": "CG : 2 -10\nCG : 3 -10\n",
+                "image_repeat": "DAV: 1 -11\n",
                 "image_reset": "DAV: 2 -10\nDAV: 1 -10\n",
                 "image_ionic": " 1 F= -10 E0= -10\nDAV: 1 -11\n",
             }.get(case, "")
-            if case == "job_scf":
+            if case in {"job_scf", "job_cg"}:
+                method = "CG " if case == "job_cg" else "DAV"
                 log.write_text("CHEM_FP LSCALAPACK=.FALSE.\nvasp.6.2.1\nscaLAPACK will not be used\n"
-                               "DAV: 1 -10\nDAV: 2 -11\nKILLED BY SIGNAL: 11\n")
+                               f"DAV: 1 -10\n{method}: 2 -11\nKILLED BY SIGNAL: 11\n")
             elif case == "job_ionic":
                 # Job-specific stdout has a completed ionic cycle, but every
                 # retrieved image tail only shows the first electronic step.
@@ -81,15 +85,15 @@ def test_retry_skill_blocks_after_partial_scf_progress(recorded_band, tmp_path):
             images = result["source_progress"]["images"]
             assert [r["image_id"] for r in images] == [f"{i:02d}" for i in range(1, count + 1)]
             # An SCF reset without a footer is ambiguous, not evidence of zero ionic steps.
-            fourth = {"image_reset": None, "image_ionic": 1}.get(case, 0)
+            fourth = {"image_repeat": None, "image_reset": None, "image_ionic": 1}.get(case, 0)
             assert [r["completed_ionic_steps"] for r in images] == [
                 fourth if i == 4 else 0 for i in range(1, count + 1)
             ]
             assert [r["electronic_step"] for r in images] == [
-                3 if case == "image_scf" and i == 4 else 1 for i in range(1, count + 1)
+                3 if case in {"image_scf", "image_cg"} and i == 4 else 1 for i in range(1, count + 1)
             ]
             assert result["launch"]["job_log_ionic_footer_seen"] is (case == "job_ionic")
-            if case == "job_scf":
+            if case in {"job_scf", "job_cg"}:
                 assert result["status"] == "blocked"
                 assert "scf_progress_review_continuation" in result["blockers"]
                 assert result["launch"]["scalapack_log"] == "disabled"
@@ -98,7 +102,7 @@ def test_retry_skill_blocks_after_partial_scf_progress(recorded_band, tmp_path):
                 assert result["status"] == "blocked", result.get("status")
                 assert "job_log_ionic_progress_review_continuation" in result["blockers"]
                 assert result["job_log_scf_max"] == 1 and not result["advanced_scf_images"]
-            elif case == "image_ionic":
+            elif case in {"image_ionic", "image_repeat"}:
                 assert result["status"] == "blocked"
                 assert "zero_completed_steps_not_verified_review_continuation" in result["blockers"]
                 assert not result["advanced_scf_images"]

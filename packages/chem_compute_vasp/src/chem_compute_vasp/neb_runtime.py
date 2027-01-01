@@ -8,6 +8,7 @@ from pathlib import Path
 from statistics import median
 
 from chem_compute_vasp.calculation_analysis import incar_values
+from chem_compute_vasp.live_log import OSZICAR_ELECTRONIC_PREFIX
 from chem_compute_vasp.modeling import NebCandidatePath, review_neb_candidate_path
 from chem_compute_vasp.neb_band_reader import (
     _ITER,
@@ -84,7 +85,7 @@ def launch_comparison(current, prior):
 def job_log_progress(text: str, *, truncated: bool) -> dict[str, object]:
     """A job log can veto an early retry but cannot identify which image advanced."""
     starts = list(re.finditer(r"(?im)^[ \t]*vasp\.\d", text))
-    counts = re.findall(r"(?im)^[ \t]*(?:DAV|RMM|CGA):[ \t]*(\d{1,9})\b", text)
+    counts = re.findall(OSZICAR_ELECTRONIC_PREFIX.pattern + r"[ \t]*(\d{1,9})\b", text, re.I | re.M)
     # A new cycle can restart at DAV:1. Even a damaged F footer conflicts
     # with a zero-step assumption; do not assign it to any particular image.
     ionic_seen = any(ionic_footer(line) is not None for line in text.splitlines())

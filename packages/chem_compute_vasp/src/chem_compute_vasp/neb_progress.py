@@ -5,7 +5,7 @@ import re
 from datetime import datetime
 from typing import Any, Literal
 
-from chem_compute_vasp.fixture_replay import SCF_STEP_PATTERN
+from chem_compute_vasp.live_log import OSZICAR_ELECTRONIC_PREFIX
 from chem_compute_vasp.neb_band_reader import (
     _ITER,
     _NUMBER,
@@ -17,6 +17,8 @@ from chem_compute_vasp.neb_band_reader import (
 )
 from chem_compute_vasp.text_output import ElectronicCycleTracker, collect_outcar_error_markers
 from chem_compute_vasp.walltime_monitor import last_electronic_loop_seconds
+
+_SCF_VALUES = re.compile(rf"\s*(\d+)\s+({_NUMBER})(?=[ \t\r\n])")
 
 
 def _perpendicular(frame: str) -> float | None:
@@ -59,19 +61,21 @@ def image_progress(image_id: str, logs: dict[str, str], truncated: bool) -> dict
                 errors.append("oszicar_last_ionic_step_invalid")
                 footer = None
             break
-        if re.match(r"^\s*(DAV|RMM|CGA):", line):
-            scf = SCF_STEP_PATTERN.match(line)
-            if (not scf or int(scf[2]) < 1 or not math.isfinite(float(scf[3]))
-                    or not line.endswith("\n") or not line[scf.end():].startswith((" ", "\t", "\n", "\r"))):
+        if prefix := OSZICAR_ELECTRONIC_PREFIX.match(line):
+            scf = _SCF_VALUES.match(line, prefix.end())
+            if not scf or int(scf[1]) < 1 or not math.isfinite(float(scf[2])) or not line.endswith("\n"):
                 if "oszicar_electronic_step_incomplete" not in errors:
                     errors.append("oszicar_electronic_step_incomplete")
                 continue
-            if later_scf is not None and int(scf[2]) > later_scf and "oszicar_scf_reset" not in errors:
+            # Like OUTCAR, a second step 1 without an ionic footer starts a new sequence.
+            step = int(scf[1])
+            if (later_scf is not None and (later_scf == 1 or step > later_scf)
+                    and "oszicar_scf_reset" not in errors):
                 errors.append("oszicar_scf_reset")
-            later_scf = int(scf[2])
+            later_scf = step
             high_water = max(high_water, later_scf)
             if electronic is None:
-                electronic = int(scf[2])
+                electronic = step
     completed = footer[0] if footer else None
     energy = footer[1] if footer else None
     iterations = list(_ITER.finditer(out))
