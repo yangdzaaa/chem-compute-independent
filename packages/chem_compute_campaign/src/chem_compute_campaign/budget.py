@@ -171,6 +171,7 @@ def _replacements(receipts, jobs, errors):
     reviews = {}
     invalid = set()
     bindings = {}
+    invalid_results = set()
     for index, item in enumerate(receipts):
         try:
             receipt = _Receipt.model_validate(item)
@@ -178,6 +179,9 @@ def _replacements(receipts, jobs, errors):
             errors.append(dict(section="receipts", index=index, reason="invalid_receipt"))
             if isinstance(item, dict) and isinstance(item.get("key"), str):
                 invalid.add(item["key"])
+            # A malformed withdrawal may still identify the result even if its key is lost.
+            if isinstance(item, dict) and isinstance(item.get("result_id"), str):
+                invalid_results.add(item["result_id"])
             continue
         key = receipt.key
         original = bindings.setdefault(receipt.result_id, key)
@@ -190,6 +194,7 @@ def _replacements(receipts, jobs, errors):
         ):
             invalid.add(key)
             errors.append(dict(section="receipts", index=index, reason="identity_mismatch"))
+    invalid.update(bindings[result] for result in invalid_results if result in bindings)
     return {k: r.result_id for k, r in reviews.items()
             if k in jobs and k not in invalid and r.accepted and r.integrity_passed and not r.acceptance_withdrawn}
 

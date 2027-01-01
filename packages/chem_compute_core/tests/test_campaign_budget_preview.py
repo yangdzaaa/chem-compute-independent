@@ -106,6 +106,21 @@ def test_bad_reviews_do_not_save_money(update):
     assert sum(preview(spec)["required"].values()) == 3
 
 
+@pytest.mark.parametrize("reverse", [False, True])
+def test_malformed_withdrawal_blocks_only_the_identified_result(reverse):
+    spec = roster(1, 0)
+    first, second, _ = preview(spec)["details"]
+    proof = review(first)
+    other = dict(review(second), result_id="review2")
+    spec["receipts"] = [proof, dict(proof, key=None, acceptance_withdrawn=True), other]
+    if reverse:
+        spec["receipts"].reverse()
+    plan = preview(spec)
+    assert plan["status"] == "partial"
+    assert [row["result_id"] for row in plan["details"]] == [None, "review2", None]
+    assert sum(plan["required"].values()) == 2
+
+
 def test_extra_identity_cannot_be_erased_or_reuse_legacy_review():
     spec = roster(1, 0)
     original = preview(spec)["details"][0]
