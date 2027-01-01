@@ -801,6 +801,30 @@ def _live(args, target, root, paths, *, resume=None, deadline=None, previous_job
         if evidence.get("scheduler_workdir")
     }
 
+    expected_submissions = {
+        job: evidence["expected_submit_time_utc"]
+        for job, evidence in args.get("_overview_output_arguments", {}).items()
+        if evidence.get("expected_submit_time_utc")
+    }
+
+    def bind_submission(row):
+        job = row["job_id"]
+        if job not in expected_submissions or row.get("identity") != "matched":
+            return row
+        offset = 0 if row.get("scheduler_timezone") == "UTC" else None
+        actual = _instant(row.get("allocation_submit_time"), offset)
+        if actual == _instant(expected_submissions[job], 0):
+            return row
+        # A requeue can change SubmitTime too. Only reconciliation can establish
+        # continuity; never surface the new allocation's exit or outputs here.
+        issue = "submission_time_unconfirmed" if actual is None else "submission_time_mismatch"
+        return dict(
+            _unknown(job, paths[job], issue),
+            identity="unknown" if actual is None else "mismatch",
+            observed_at=row.get("observed_at"),
+            scheduler_source=row.get("scheduler_source"),
+        )
+
     def summarize(snapshot, job, path):
         if job in controls:
             return _summary(snapshot, job, path, scheduler_workdir=controls[job])
@@ -941,6 +965,10 @@ def _live(args, target, root, paths, *, resume=None, deadline=None, previous_job
                     "scheduler_source": "slurm_queue",
                 }
                 continue
+            if job in expected_submissions:
+                # The fast queue has no SubmitTime. Require the detailed probe.
+                rows[job] = _unknown(job, path, "submission_time_unconfirmed")
+                continue
             state = row.get("state") or "UNKNOWN"
             status = (
                 "running" if state in _RUNNING else "pending" if state in _PENDING else "unknown"
@@ -995,6 +1023,10 @@ def _live(args, target, root, paths, *, resume=None, deadline=None, previous_job
                         }
                     ).summary(summarize, job, paths[job], include_progress=False)
                     if item["identity"] == "matched" and item.get("scheduler_terminal_confirmed"):
+                        item = bind_submission(item)
+                        if item["identity"] != "matched":
+                            rows[job] = item
+                            continue
                         item.update(progress_status="not_requested", detail_source="sacct")
                         if item.get("allocation_status") == "cancelled_before_start":
                             item["progress_status"] = "not_started"
@@ -1005,7 +1037,10 @@ def _live(args, target, root, paths, *, resume=None, deadline=None, previous_job
                             continue
                 if queue.get("completeness") == "complete" or queue_jobs:
                     absent.append(job)
-            elif rows[job]["status"] == "running" and (progress or want_logs):
+            elif (
+                rows[job].get("warnings") == ["submission_time_unconfirmed"]
+                or (rows[job]["status"] == "running" and (progress or want_logs))
+            ):
                 active.append(job)
             elif rows[job].get("warnings") == ["scheduler_state_requires_confirmation"]:
                 absent.append(job)
@@ -1062,6 +1097,7 @@ def _live(args, target, root, paths, *, resume=None, deadline=None, previous_job
             item = index.summary(
                 summarize, job, paths[job], include_progress=progress and job in selected_ids
             )
+            item = bind_submission(item)
             if item["identity"] != "matched":
                 item["status"] = "unknown"
             # The wide queue is a separate observation, not an allocation receipt.

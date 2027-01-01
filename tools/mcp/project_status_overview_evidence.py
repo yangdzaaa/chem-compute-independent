@@ -518,6 +518,8 @@ def advise(row):
     if row["status"] == "pending" and not row.get("dependency_status"):
         row["dependency_status"] = "unknown"
     result = _project_advice(row)
+    if {"submission_time_unconfirmed", "submission_time_mismatch"}.intersection(row["warnings"]):
+        result["next_step"] = "请用 chem_compute_project_reconcile 核对重排或作业号复用。不要重复提交。"
     if "progress_output_predates_allocation" in row["anomalies"]:
         result["next_step"] = "核对分配开始时间及本次运行的输出文件。"
     return result

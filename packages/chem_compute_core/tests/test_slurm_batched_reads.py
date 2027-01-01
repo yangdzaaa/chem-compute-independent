@@ -444,3 +444,58 @@ def test_controller_limit_is_not_a_terminal_exit(local_commands, tmp_path, monke
     local = mod.project_status_overview(args)
     assert local["counts"] == {"running": 1}
     assert "scheduler_limit_utc" not in local["jobs"][0]
+
+
+def test_reopened_task_checks_submission_before_reporting_exit(local_commands, tmp_path, monkeypatch):
+    from _mcp_router_helpers import load_chem_mcp_server
+    from chem_compute_ops.project_task_store import save_task_event
+
+    mod, cluster, env, _ = local_commands
+    monkeypatch.delenv("CHEM_COMPUTE_TASK_AUTHORITY_DSN", raising=False)
+    server = load_chem_mcp_server()
+    tools = server.build_tools("compute")
+    (tmp_path / "project").mkdir()
+    root = str(tmp_path / "project")
+    key = dict(project_root=root, engine="vasp", backend="remote", task_id="sample", target="default",
+               remote_root="/calc", remote_workdir="/calc/7")
+    stamp = "2025-01-01T00:00:00"
+    save_task_event(key, action="submit", result={
+        "status": "submitted", "job_id": "7",
+        "scheduler_identity": {"job_id": "7", "submit_time": stamp, "submit_time_clock": "UTC"},
+    })
+
+    def invoke(action, **args):
+        result = server.invoke_mcp_tool(
+            "compute", "chem_compute_project_" + action, tools, dict(project_root=root, **args)
+        )
+        assert result["call_status"] == "ok", result.get("error")
+        return result["payload"]
+
+    def delegate(*, tool, arguments, **kwargs):
+        assert tool == "remote_vasp_monitor_snapshot"
+        return {"result": cluster.remote_vasp_monitor_snapshot(arguments)}
+
+    monkeypatch.setattr(mod, "lifecycle_delegate_tool", delegate)
+    task, = invoke("tasks", job_ids=["7"])["tasks"]
+    args = dict(task_ids=[task["task_id"]], include_progress=False)
+    env["ROWS"] = ""
+    env["HISTORY"] = "JobID|JobName|State|ExitCode|NodeList|WorkDir|Start|Submit|End|User"
+    stub = Path(env["LOG"]).parent / "bin" / "scontrol"
+    stub.write_text(
+        '#!/bin/bash\necho "JobId=7 WorkDir=/calc/7 JobState=COMPLETED UserId=lab(128) NodeList=n07 '
+        'SubmitTime=$SUBMIT StartTime=2025-01-03T00:00:00 EndTime=2025-01-03T02:00:00 ExitCode=0:0"\n'
+    )
+    env["SUBMIT"] = stamp
+    first = invoke("status", **args)
+    assert first.get("counts") == {"completed": 1}, first
+    env["SUBMIT"] = "2025-01-02T00:00:00"
+    second = invoke("status", **args)
+    assert second["counts"] == {"unknown": 1}, second["jobs"]
+    assert second["jobs"][0]["identity"] == "mismatch"
+    assert not second["allocation_summary"]["latest_observed_exit"]
+    assert "chem_compute_project_reconcile" in second["jobs"][0]["next_step"]
+    env["SUBMIT"] = "Unknown"
+    missing = invoke("status", status_scope="project", include_progress=False)
+    assert missing["counts"] == {"unknown": 1}
+    assert "submission_time_unconfirmed" in missing["jobs"][0]["warnings"]
+    assert invoke("tasks", job_ids=["7"])["tasks"] == [task]

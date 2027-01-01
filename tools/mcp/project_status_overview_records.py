@@ -5,6 +5,7 @@ import re
 
 from chem_compute_core.runtime_support import normalize_remote_target, remote_read_path_blocker
 from chem_compute_core.slurm_queue import normalize_scheduler_workdir
+from chem_compute_ops.project_task_actions import scheduler_uses_utc, valid_submit_time
 from chem_compute_ops.task_record_storage import task_record_ref
 from chem_compute_ops.workbench_result_notes import safe_failure_diagnosis
 
@@ -36,6 +37,11 @@ def record_context(record, job, engine):
     if not record:
         return {}
     result = {}
+    identity = record.get("scheduler_identity") or {}
+    # Site-local adoption timestamps have no reliable offset for comparison.
+    if (str(identity.get("job_id")) == job and scheduler_uses_utc(record)
+            and valid_submit_time(identity.get("submit_time"))):
+        result["expected_submit_time_utc"] = identity["submit_time"]
     context = record.get("context") or {}
     index = context.get("array_task_index")
     control = context.get("scheduler_workdir")
