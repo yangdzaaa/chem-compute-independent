@@ -13,6 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 from _mcp_router_helpers import load_chem_mcp_server, load_mcp_module, router_stub_result
+from test_slurm_batched_reads import local_commands  # noqa: F401
 
 
 @pytest.fixture(params=["assist", "reproducible"])
@@ -799,7 +800,9 @@ def test_result_window_reopens_prior_day_across_sites_after_later_edits(retained
 
 
 @pytest.mark.parametrize("scenario", ["unchanged", "changed", "requeue"])
-def test_collect_resumes_xml_with_actual_transfer_receipts(retained_case, monkeypatch, tmp_path, scenario):
+def test_collect_resumes_xml_with_actual_transfer_receipts(
+    retained_case, monkeypatch, tmp_path, scenario, local_commands,  # noqa: F811 - imported pytest fixture
+):
     import shlex
 
     changed = scenario == "changed"
@@ -893,6 +896,26 @@ def test_collect_resumes_xml_with_actual_transfer_receipts(retained_case, monkey
         altered["operation_results"]["analyze"]["vasp_collection"].update(override)
         assert not task_recovery_card(altered).get("next_call")
     call = retry["next_call"]
+    # A later status lookup sees neither queue nor accounting evidence.
+    # It must not erase the original transfer scope or claim a new exit.
+    _, _, env, transport = local_commands
+    env.update(ROWS="", HISTORY="")
+    (tmp_path / "bin/scontrol").write_text("#!/bin/bash\nexit 1\n")
+
+    def missing_status():
+        before = len(transport)
+        status = case.server.invoke_mcp_tool("compute", "chem_compute_project_status", tools, dict(
+            project_root=str(case.project), task_id=args["task_id"], execute=True,
+        ))["payload"]
+        assert len(transport) > before and status["status"] == "unknown" and not status["scheduler_terminal_confirmed"]
+        return case.server.invoke_mcp_tool("compute", "chem_compute_project_tasks", tools, query)["payload"]["tasks"][0]
+
+    resumed = missing_status()
+    assert resumed["next_call"] == call and resumed["review"]["collection"] == retry["review"]["collection"]
+    replaced = deepcopy(case.tasks.latest_task(args))
+    replaced["operation_results"]["analyze"]["run_id"] = "different-receipt"
+    assert not task_recovery_card(replaced).get("next_call")
+    call = resumed["next_call"]
     if scenario == "requeue":
         # Same job number, path, contents and manifest. Only the allocation changed.
         def scheduler(**request):
@@ -910,6 +933,8 @@ def test_collect_resumes_xml_with_actual_transfer_receipts(retained_case, monkey
             project_root=str(case.project), task_id=args["task_id"], execute=True,
         ))["payload"]
         assert rec["verified_requeue_submit_times"] == {"431": "2026-01-02T11:00:00"}
+        after_restart = missing_status()
+        assert after_restart["next_action"] == "monitor" and "collection" not in after_restart["review"]
         current = case.tasks.latest_task(args)
         case.calls.clear()
         stale = case.server.invoke_mcp_tool("compute", call["tool"], tools, call["arguments"])["payload"]

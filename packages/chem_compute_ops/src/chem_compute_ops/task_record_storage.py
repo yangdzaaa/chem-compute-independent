@@ -89,7 +89,7 @@ def collection_selection(record: JsonDict) -> list[str]:
 
 def interrupted_vasp_analysis(record: JsonDict) -> JsonDict:
     """Combined collect/parse timed out before parsing. Never infer output identity."""
-    if record.get("action") != "analyze" or record.get("status") != "blocked" or record.get("output_identity"):
+    if record.get("output_identity"):
         return {}
     receipt = (record.get("operation_results") or {}).get("analyze")
     context = record.get("context") or {}
@@ -105,6 +105,11 @@ def interrupted_vasp_analysis(record: JsonDict) -> JsonDict:
         return {}
     expected = collection.get("expected")
     names = interrupted_artifact_names({"vasp_collection": collection})
+    current = record.get("action") == "analyze" and record.get("status") == "blocked"
+    if not current and (not record.get("pending_analysis_run_id")
+                        or record["pending_analysis_run_id"] != receipt.get("run_id")
+                        or sorted(names) != record.get("incomplete_collection")):
+        return {}
     if (not names or not isinstance(expected, list) or len(names) != len(expected)
             or not any(f"vasp_artifact_transfer_timeout:{name}" in (receipt.get("blockers") or [])
                        for name in names)):

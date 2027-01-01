@@ -24,6 +24,7 @@ from chem_compute_ops.task_record_storage import (
     collection_selection,
     incomplete_collection_names,
     interrupted_artifact_names,
+    interrupted_vasp_analysis,
     meaningful_task_change,
     observation_failed,
     stored_result,
@@ -570,6 +571,11 @@ def _analysis_values(record: Any, previous: Any, result: dict[str, Any], *, acti
               and result["vasp_collection"].get("collection_status") == "completed"))
           and pending.issubset(record["output_identity"])):
         pending.clear()
+    # Scheduler observations do not replace an interrupted combined read.
+    # Bind the retained receipt to this attempt, not just the same filenames.
+    if (pending and same_calculation and action in {"status", "monitor", "reconcile"}
+            and interrupted_vasp_analysis(previous)):
+        record["pending_analysis_run_id"] = previous["operation_results"]["analyze"].get("run_id")
     if pending or "incomplete_collection" in previous:
         record["incomplete_collection"] = sorted(pending)
     # Analysis inputs are separate from simulation inputs: importing a trajectory
