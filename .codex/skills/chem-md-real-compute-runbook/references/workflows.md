@@ -1471,6 +1471,10 @@ OpenMM 新版 `bias_window.openmm_source` 将有序轨迹摘要、温度、原�
 
 **从已完成的本地目录读回生产轨迹。** 先核对原计划的种子、`pipeline.interface_inputs` 时钟以及原输入 GRO 摘要与 `replicas[].interface_file_sha256` 是否一致。将该副本的 `interface_inputs` 整体传给 `md_analysis_interface`，保留其中的 `project_root`、相对路径、采样时钟和 `gromacs_binding`，仅另加所需分析参数（选区、弃帧、步幅、分块等）。核对返回的 `gromacs_binding.status` 和实际帧步、时刻。这里只绑定本地归档的坐标与时钟，不证明远端回收、元素质量或采样独立。若只有 `interface_diagnostic`，先恢复原件，例如 EM 输入清单第 4 项对应的起始 GRO 和带种子的 NVT MDP；不以生产末帧 GRO 代替原拓扑，也不因缺少分析输入重跑动力学。
 
+**只有旧目录，能看扩散吗？** 若完成副本提供 `msd_options`，先核对 `groups[].name`（TOP 分子类型）和重复数。将三个对象平铺合并为一次 `md_analysis_interface` 请求：该副本的 `interface_inputs`、`msd_options.sampling`、以及**二选一**的所选组 `com`（按键或约束拼回完整分子后计算质量加权质心）或 `sites[].options`（同一局部位置在各分子的原子，例如指定 O 位点）。位点名不是元素证据。两种曲线不可混成重复样本。选项限小型自包含 GRO 和处理后 TOP（各不超过 64 KiB）；复用 OpenMM 读入顺序、质量和连接，不解码 TPR。缺库、顺序或拓扑不支持时查 `msd_diagnostic`，保留原轨迹入口，不猜质量。
+
+`sampling` 是可替换的看图参数：不额外弃帧、不抽稀，块长取计划帧数的一半向下取整（至少 2、最多 65，且每块不超过 16384 个示踪点），最大滞后为块长减一，不设拟合窗。核对 `msd_sampling` 完整块覆盖时间与未成块尾帧，`block_msd.observable`、`lag_ps` 和 `nonaffine_msd_nm2`。若滞后翻倍时 MSD 近四倍，只支持短时近弹道的观察，不能据此按线性扩散给 D。还需检查周期跳跃、漂移、更长线性区与独立采样；分块不等于独立重复。
+
 若作业恰好停在两段之间，先确认已停止，上一段有 `checks_passed` 和原始 `r{seed}_{stage}.handoff.sha256`，下一段没有任何同名前缀的产物。保留原工作目录、输入与校验文件，换新 `deffnm`，用 `resume="after_em"` 从最小化末帧新建 NVT；`after_nvt` 或 `after_npt` 则用 [grompp -t](https://manual.gromacs.org/2025.2/onlinehelp/gmx-grompp.html) 从前一检查点准备下一阶段，核对步号、时间和耦合设置。不是延续原系综。不同种子可分别指定，例如 `"resume":{"17":"after_em","23":"nvt"}`：后者是 NVT **段内**中断，使用原 TPR 和 CPT 追加。旧任务无交接校验文件时不要补造；已开段仍按原段内方法恢复。
 
 **仅生产段已编译、确认从未启动。** 若核实原作业在生产 `grompp` 成功并写完输入清单后、记录 `production:running` 前停止，且未另行启动生产，用原 `pipeline` 和新 `deffnm`，逐种子明确声明 `resume` 值为 `confirmed_unstarted_production`。脚本复核 NPT 交接、各段输入、原生产 TPR 与 `.sha256`，遇启动记录、已有输出或 `.launch-claim` 不重复启动。仅首次运行原生产 TPR，不重做预平衡、不用 `-cpi`。已有启动痕迹但缺 CPT 时保留现场、核对备份和作业记录，不删除文件绕过检查。

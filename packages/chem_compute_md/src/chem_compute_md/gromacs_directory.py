@@ -66,6 +66,70 @@ def _analysis_inputs(root, seed, trajectory, contract, verified):
     return dict(inputs, project_root=str(root))
 
 
+def _msd_options(root, prod, mdp, inputs, verified):
+    """Offer TOP-based choices; never interpret the GRO atom names as elements or masses."""
+    from .openmm_msd import MolecularMSD
+    from .solution import _inspect_topology
+
+    gro, top = inputs["topology"], prod + ".processed.top"
+    if (
+        mdp.get("pbc", "xyz") != "xyz"
+        or mdp.get("free-energy", "no") != "no"
+        or float(mdp.get("mass-repartition-factor", 1)) != 1
+    ):
+        raise ValueError("check production PBC and actual masses against TPR")
+    # Keep optional directory hints bounded. Never follow TOP preprocessor directives.
+    _text(root, gro)
+    if any(line.lstrip().startswith("#") for line in _text(root, top).splitlines()):
+        raise ValueError("expected a self-contained processed topology")
+    info, prepared = _inspect_topology(str(root / gro), str(root / top), processed_only=True)
+    if info["coordinate_sha256"] != verified[gro] or info["topology_sha256"] != verified[top]:
+        raise ValueError("GRO or processed TOP changed during MSD selection")
+    groups = []
+    for name, count in info["molecule_counts"].items():
+        rows = [b for b in info["atom_blocks"] if b["name"] == name]
+        blocks = MolecularMSD.resolved_templates(prepared, rows)
+        if any("virtual_sites_local" in b for b in blocks):
+            raise ValueError("verify virtual sites before choosing MSD tracers")
+        sites = []
+        for slot, atom in enumerate(prepared[1]._moleculeTypes[name].atoms):
+            ids = [
+                i + slot
+                for row in rows
+                for i in range(row["start_index"], row["stop_exclusive"], row["atoms_per_molecule"])
+            ]
+            sites.append(
+                dict(
+                    name=atom[4],
+                    atom_type=atom[1],
+                    local_index=slot,
+                    options=dict(msd_directional=dict(mobile_atoms=ids)),
+                )
+            )
+        groups.append(dict(name=name, count=count, com=dict(molecule_blocks=blocks), sites=sites))
+    first = inputs["step_clock"]["first_step"]
+    frames = 1 + (inputs["expected_last_step"] - first) // inputs["step_interval"]
+    if frames < 2:
+        raise ValueError("fewer than two scheduled coordinate frames")
+    width = min(max(2, frames // 2), 65, 16384 // max(info["molecule_counts"].values()))
+    return dict(
+        processed_top=top,
+        processed_top_sha256=verified[top],
+        groups=groups,
+        sampling=dict(
+            detail="msd",
+            discard_ps=0,
+            stride=1,
+            block_frames=width,
+            msd_block_max_lag_frames=width - 1,
+        ),
+        scope="Preview only. Merge interface_inputs + sampling + ONE group.com or site.options. "
+        "TOP masses and connectivity via OpenMM, not TPR decoding. Atom labels are not elements. "
+        "Scheduled half-length blocks (minimum 2 frames, capped by lag and site limits); "
+        "check actual frames, complete blocks, drift and diffusive regime. No fitting or independence assumed.",
+    )
+
+
 def _replica(root, names, seed):
     prefix = f"r{seed}_"
     prod, npt = prefix + "production", prefix + "npt"
@@ -184,6 +248,13 @@ def _replica(root, names, seed):
                     root, seed, trajectory, contract, verified
                 )
                 data["interface_file_sha256"] = verified
+                try:
+                    data["msd_options"] = _msd_options(
+                        root, prod, mdp, data["interface_inputs"], verified
+                    )
+                except Exception as exc:
+                    # Optional parser or unsupported force field must not hide the trajectory.
+                    data["msd_diagnostic"] = str(exc)[:256]
             except (OSError, ValueError) as exc:
                 data["interface_diagnostic"] = str(exc)
     except (OSError, ValueError, OverflowError) as exc:

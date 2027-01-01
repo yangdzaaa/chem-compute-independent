@@ -490,3 +490,48 @@ def test_directory_inspection_never_declares_unstarted_or_resubmits(tmp_path, mo
     checkpoint = directory / "r7_production.cpt"
     checkpoint.write_bytes(b"")
     assert inspect()["state"] == "launch_evidence_missing_checkpoint"
+
+
+def test_directory_msd_choices_come_from_checked_top_not_gro_names(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from packages.chem_compute_md.tests.test_gromacs_thermo_pipeline import STUB
+    from packages.chem_compute_md.tests.test_openmm_msd import _inputs
+
+    pytest.importorskip("openmm")
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    files = _inputs(tmp_path)
+    gro = Path(files["coordinate"]).read_text()
+    top = Path(files["topology"]).read_text()
+
+    def inspect(label, text):
+        directory = tmp_path / label
+        directory.mkdir()
+        (directory / "input.gro").write_text(gro)
+        (directory / "system.top").write_text(text)
+        script = plan()["pipeline"]["replicas"][0]["bash"]
+        stub = STUB.replace('echo top > "$2"', 'cp system.top "$2"')
+        subprocess.run(["bash", "-ec", stub + script], cwd=directory, check=True)
+        result = md_system_preflight(dict(parameters=dict(gromacs_directory=str(directory))))
+        seed, = result["replicas"]
+        assert seed["state"] == "production_complete" and seed["interface_inputs"]["seed"] == 7
+        return seed
+
+    done = inspect("valid", top)
+    opts = done["msd_options"]
+    assert opts["processed_top_sha256"] == done["interface_file_sha256"][opts["processed_top"]]
+    group, = opts["groups"]
+    assert group["name"] == "WATBOX" and group["count"] == 2
+    block, = group["com"]["molecule_blocks"]
+    assert block["masses_da"] == [16, 2, 2] and block["bonds"] == [[0, 1], [0, 2], [1, 2]]
+    assert group["sites"][0]["options"] == dict(msd_directional=dict(mobile_atoms=[0, 3]))
+    assert "fit_ps" not in opts["sampling"]
+    for label, changed in (
+        ("wrong_order", top.replace("HOH H1", "HOH H2")),
+        ("count", top.replace("WATBOX 2\n", "WATBOX 3\n")),
+        ("mass", top.replace("0.4238 2", "0.4238 0")),
+        ("disconnected", top.replace("1 3 1 0.1\n2 3 1 0.1633\n", "")),
+        ("include", '#include "external.itp"\n' + top),
+    ):
+        failed = inspect(label, changed)
+        assert failed["msd_diagnostic"] and "msd_options" not in failed

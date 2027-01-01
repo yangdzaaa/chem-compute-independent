@@ -31,10 +31,7 @@ class MolecularMSD(BaseModel):
     ) -> JsonDict:
         """Check all occurrences against resolved masses, bonds and constrained pairs."""
         import numpy as np
-        from openmm import XmlSerializer, unit  # type: ignore[import-untyped]
 
-        from .interface import _molecule_graphs
-        from .msd_sites import expand_blocks
         from .online import _fit_mask, analysis_times
 
         groups = [b for b in topology["atom_blocks"] if b["name"] == self.molecule_type]
@@ -57,6 +54,23 @@ class MolecularMSD(BaseModel):
             times = analysis_times(steps, dict(dt_ps=protocol.dt_ps), relative=True)
             _fit_mask(times, dt, self.fit_ps, verified=True)
             comparison["fit_ps"] = self.fit_ps
+
+        templates = self.resolved_templates(prepared, groups)
+        return dict(
+            detail="msd",
+            block_frames=self.block_frames,
+            msd_block_max_lag_frames=lag,
+            msd_comparison=comparison,
+            molecule_blocks=templates,
+        )
+
+    @staticmethod
+    def resolved_templates(prepared: tuple[Any, Any, str], groups: list[JsonDict]) -> list[JsonDict]:
+        """Resolve a single TOP molecule type in all its ordered blocks, including constraints."""
+        from openmm import XmlSerializer, unit  # type: ignore[import-untyped]
+
+        from .interface import _molecule_graphs
+        from .msd_sites import expand_blocks
 
         _, top, xml = prepared
         system = XmlSerializer.deserialize(xml)
@@ -106,7 +120,7 @@ class MolecularMSD(BaseModel):
                     [a, b] for a, b in sorted(pairs[index]) if a not in virtual and b not in virtual
                 ]
                 template = dict(
-                    name=self.molecule_type,
+                    name=group["name"],
                     start_index=first,
                     count=group["count"],
                     masses_da=masses,
@@ -125,13 +139,7 @@ class MolecularMSD(BaseModel):
         example = dict(templates[0], count=1, start_index=0)
         atoms = len(example["masses_da"]) + len(example.get("virtual_sites_local", []))
         next(_molecule_graphs(expand_blocks([example], atoms), atoms))
-        return dict(
-            detail="msd",
-            block_frames=self.block_frames,
-            msd_block_max_lag_frames=lag,
-            msd_comparison=comparison,
-            molecule_blocks=templates,
-        )
+        return templates
 
 
 def template_binding(blocks: list[JsonDict], ensemble: str, topology: str) -> str:

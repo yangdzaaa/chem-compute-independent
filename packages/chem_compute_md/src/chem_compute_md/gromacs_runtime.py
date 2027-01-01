@@ -260,7 +260,7 @@ def tools() -> list[ToolSpec]:
             name="md_system_preflight",
             description=(
                 "Check whether MD system/topology/force-field/backend references are declared. "
-                "Optionally plan packing, check local GRO/TOP or AMBER pairs with OpenMM, or render a GROMACS chain. 旧目录只读检查生产进度和检查点: parameters.gromacs_directory."
+                "Optionally plan packing, check local GRO/TOP or AMBER pairs with OpenMM, or render a GROMACS chain. 旧目录只读检查生产进度、检查点与轨迹扩散 MSD 选区: parameters.gromacs_directory."
             ),
             input_schema=object_schema(
                 {
@@ -274,7 +274,7 @@ def tools() -> list[ToolSpec]:
                     "parameters": {"type": "object", "properties": {
                         "gromacs_directory": {
                             "type": "string", "minLength": 1,
-                            "description": "Use alone. Inspect staged local pipeline files inside project/evidence root by seed. For completed runs, pass replicas[].interface_inputs to md_analysis_interface with analysis options, or check interface_diagnostic for missing original files. No scheduler query, launch or inference of never started.",
+                            "description": "Use alone. Inspect staged local pipeline files inside project/evidence root by seed. For completed runs, pass replicas[].interface_inputs to md_analysis_interface with analysis options, or check interface_diagnostic for missing original files. For supported GRO/TOP pairs, merge msd_options.sampling and one groups[].com or groups[].sites[].options into interface_inputs. No scheduler query, launch or inference of never started.",
                         },
                         "openmm_final_gro": {
                             "type": "object",

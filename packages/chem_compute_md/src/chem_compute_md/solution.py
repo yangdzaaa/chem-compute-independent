@@ -369,6 +369,7 @@ def _inspect_topology(
     *,
     prepare_run=False,
     legacy_gro_verification=False,
+    processed_only=False,
     verify_packmol_positions=False,
     charge_audit=None,
 ):
@@ -384,10 +385,19 @@ def _inspect_topology(
     class TrackedTopology(GromacsTopFile):
         def _processFile(self, file):
             path = Path(file).absolute()
+            if processed_only and (sources or path != top_path):
+                raise ValueError("processed TOP must be self-contained")
             before = _file_stamp(path)
             if sources.setdefault(path, before) != before:
                 raise ValueError(f"OpenMM input changed during preparation: {path.name}")
             super()._processFile(file)
+            # Check before OpenMM expands any untrusted archive repetition counts.
+            if processed_only and (
+                any(n <= 0 or not self._moleculeTypes[name].atoms for name, n in self._molecules)
+                or sum(n * len(self._moleculeTypes[name].atoms) for name, n in self._molecules)
+                != len(gro.atomNames)
+            ):
+                raise ValueError("processed TOP counts differ from GRO")
 
     coordinate_path, top_path = Path(coordinate).absolute(), Path(topology).absolute()
     coordinate_stamp = _file_stamp(coordinate_path)
