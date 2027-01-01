@@ -178,7 +178,7 @@ def _pyscf_reported_conditions(raw: bytes) -> JsonDict:
     return result
 
 
-def _conformer_search_preview(question: str, scope: JsonDict) -> JsonDict | None:
+def _conformer_search_preview(question: str, scope: JsonDict, *, minimum: bool) -> JsonDict | None:
     """Pass one explicit, case-sensitive SMILES as data to the existing RDKit validator."""
     if (set(scope) - {"project_root", "workspace_root", "backend", "smiles"}
             or scope.get("backend", "local") != "local"
@@ -195,18 +195,23 @@ def _conformer_search_preview(question: str, scope: JsonDict) -> JsonDict | None
         smiles = token[1]
     if not isinstance(smiles, str) or not re.fullmatch(r"[A-Za-z0-9@+%#=:/\\()\[\]*-]{1,512}", smiles):
         return None
+    validation = (
+        "核实环境、方法和授权后可用 local_run_python_env。先检查电子与几何收敛、末步梯度,"
+        "仅在同级同态优化末帧求 Hessian,留存初末坐标、质量与日志。投影平移转动后核对模式数与虚频,"
+        "只判局部极小值。无强度时只报谐频,spectroscopy_broaden_ir 等高预览不代表可见红外峰。"
+    )
     return {
         "search_template": {"server": "structure", "tool": "structure_conformer_search",
-                            "arguments": {"smiles": smiles, "num_conformers": 20, "write_converged_sdf": True}},
+                            "arguments": {"smiles": smiles, "num_conformers": 1 if minimum else 20, "write_converged_sdf": True}},
         "candidate_preview": {"server": "visualization", "tool": "visualization_molecular_analysis",
                               "arguments": {"operation": "conformer_inputs"}},
         "next_action": (
             "先核实单分子 SMILES、立体化学及质子化态。获准写文件后给 search_template 补项目计算目录下"
-            "未占用的绝对 .sdf output_path;20 次仅为小分子初筛,按柔性与预算调整。"
+            "未占用的绝对 .sdf output_path;仅为小分子初筛,按柔性与预算调整。"
             "成功后以 output_receipt.project_relative_path 为 source_path,复制 candidate_preview_parameters "
             "到 candidate_preview 的 parameters,核实 multiplicity 并选 rmsd_angstrom、symmetry_aware。"
             "指定支持的 engine 后只读复核 selection.frame_indices。可选本地 pyscf 取得代表帧 pyscf_start,"
-            "确认环境、方法与授权后才做单点。力场排序和固定几何电子能都不证明量化极小值、自由能或布居。"
+            + (validation if minimum else "确认环境、方法与授权后才做单点。力场排序和固定几何电子能都不证明量化极小值、自由能或布居。")
         ),
     }
 
@@ -254,13 +259,17 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         _water_order_review,
     )
 
-    if (plan.research_task_kinds in (["conformer_screening"], ["conformer_order_review"]) and not request.steps
+    if (plan.research_task_kinds in (["conformer_screening"], ["conformer_order_review"], ["molecular_minimum_review"])
+            and not request.steps
             and not request.recipe_id and not request.materials and not plan.steps and not plan.blockers
             and set(plan.needs_information) <= {"materials_or_structure_source",
                                                 f"execution_route_unavailable:{plan.research_task_kinds[0]}"}):
         if plan.research_task_kinds == ["conformer_order_review"]:
             return _conformer_order_preview(request.available_resources)
-        return _conformer_search_preview(request.research_question, request.available_resources)
+        return _conformer_search_preview(
+            request.research_question, request.available_resources,
+            minimum=plan.research_task_kinds == ["molecular_minimum_review"],
+        )
     question = request.research_question.casefold()
     imaginary = _imaginary_mode_review(question) and "spectroscopy" in plan.research_task_kinds
     inventory = _molecular_output_inventory(question) and "quantum_output_analysis" in plan.research_task_kinds

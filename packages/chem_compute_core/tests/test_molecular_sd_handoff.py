@@ -1284,3 +1284,30 @@ def test_smiles_question_to_local_screen_and_quantum_fragments(structured_modeli
     assert recheck()["blockers"] == ["candidate_source_revision_mismatch"]
     scope["parameters"]["review_only"] = False
     assert "analysis_handoff" not in ask(conflict, **scope)
+
+
+def test_minimum_and_vibrations_from_one_smiles(structured_modeling):
+    root, invoke = structured_modeling
+
+    def ask(question, **scope):
+        return invoke("compute", "chem_compute_research_orchestrate", research_question=question,
+                      available_resources=dict(backend="local", **scope), execute=True)
+
+    question = "只有甲醇 SMILES: CO,如何验证优化后是不是极小值,再看振动峰?"
+    plan = ask(question)
+    assert not plan["side_effects_executed"] and not plan["plan"]["steps"]
+    handoff = plan["analysis_handoff"]
+    assert "优化末帧" in handoff["next_action"] and "无强度" in handoff["next_action"]
+    assert "analysis_handoff" not in ask(question, smiles="C=O")
+    assert "analysis_handoff" not in ask("SMILES: CO,不要优化,只给我振动频率")
+    search = handoff["search_template"]
+    assert search["arguments"]["num_conformers"] == 1
+    result = invoke(search["server"], search["tool"], **search["arguments"],
+                    output_path=str(root / "03_计算" / "start.sdf"))
+    preview = handoff["candidate_preview"]
+    settings = dict(result["candidate_preview_parameters"], multiplicity=1, rmsd_angstrom=.15, symmetry_aware=True)
+    checked = invoke(preview["server"], preview["tool"], **preview["arguments"], project_root=str(root),
+                     source_path=result["output_receipt"]["project_relative_path"], engine="pyscf", parameters=settings)
+    index, = checked["selection"]["frame_indices"]
+    start = checked["candidates"][index]["pyscf_start"]
+    assert start["charge"] == start["spin"] == 0 and len(start["atom"]) == 6

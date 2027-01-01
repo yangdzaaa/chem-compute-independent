@@ -529,6 +529,10 @@ def _classify_goal(user_goal_text: str) -> _GoalClassification:
             and not _new_quantum_run_requested(goal)
             and all(item[0] == "single_point_energy" for item in matches)):
         matches = [("conformer_order_review", "molecular_system", ("screening_order",))]
+    if (not matches and "smiles" in goal
+            and re.search(r"优化|\boptimi[sz]\w*", goal)
+            and re.search(r"极小值|局部最低|振动峰|振动频率|\b(?:minimum|minima|vibrational frequencies)\b", goal)):
+        matches = [("molecular_minimum_review", "molecular_system", ("optimized_geometry", "harmonic_frequencies"))]
     # "Screen conformers" by itself does not request machine learning.
     if (re.search(r"构象|\bconformers?\b", goal)
             and (not matches or ("smiles" in goal and {item[0] for item in matches} == {"ml_screening"}
