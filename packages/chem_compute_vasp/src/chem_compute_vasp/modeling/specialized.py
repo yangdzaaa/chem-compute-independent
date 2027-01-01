@@ -229,6 +229,18 @@ def _convergence_series(request: dict[str, Any], parameters: dict[str, Any]) -> 
             or len(set(indices)) != len(indices)
         ):
             raise ValueError("invalid_adsorbate_indices")
+        if observable == "adsorption_energy":
+            # Removing one of several declared adsorbates creates a covered
+            # reference. Its energy difference is not the bare-slab average.
+            selected = set(indices)
+            for row, atom in enumerate(source.atom_identity, 1):
+                if atom.role == "substrate" and row in selected:
+                    raise ValueError("adsorbate_selection_includes_declared_substrate")
+                if atom.role == "adsorbate" and row not in selected:
+                    raise ValueError(
+                        "adsorbate_selection_leaves_covered_reference:"
+                        "select_all_adsorbates_for_mean_or_compare_matched_coverages_for_increment"
+                    )
     series = []
     previous = None
     for index, value in enumerate(values):

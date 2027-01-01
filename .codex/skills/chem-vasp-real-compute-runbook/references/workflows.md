@@ -369,6 +369,10 @@ Unbound scans do not verify POTCAR bytes.
 
 Use the area of the two exposed faces for surface energy and the number of reference molecules for adsorption energy. For paired clean references, carry the ordered atom map and the independently relaxed structure into the review. Use the frozen and relaxed results with their deformation term. Check comparable spin constraints, solvent and field settings before applying thermal or reservoir shifts. The surface and adsorption formulas here use fixed-charge energies. For adsorption CHE, supply the actual temperature, voltage scale, standard-state reference and stoichiometry. The path handoff carries the static sigma-to-zero energy and a separately named TOTEN reference for NEB comparison.
 
+同母体覆盖度对照：用 `vasp_modeling_adsorbate_candidates` 在同一超胞内指定 `coverage_fractions`。例如 2×2 板层、4 个未约化顶位，`[0,0.25,0.5]` 对应裸面、1 粒、2 粒；先检查实际返回的位点数、碰撞排除与未枚举数。逐一将非零覆盖候选的 `structure` 用作 `modeling_request.source_structure`。`adsorbate_indices_1based` 按该快照的行序选全部吸附物，与 `atom_identity` 中明确的角色核对；没有角色时需自行核实。检查生成的 clean 结构与对应裸面是否匹配，基底几何或约束不同时不能直接借用裸面能量。
+
+若遇 `adsorbate_selection_leaves_covered_reference`，检查是否把低覆盖度的行号沿用到了高覆盖度。只选其中一粒会在参考面留下另一粒。研究额外吸附一个 CO 时，另核对同基底、同胞、同设置下的两个覆盖态与同一分子参照，算 E(2CO*) − E(CO*) − E(CO)；仅当裸面和分子参考相同时，才等于两次每胞吸附能差之差。
+
 在 `vasp_task_family_check` 的 `task_family=convergence`、`observable=adsorption_energy` 下，按 `details.components[].adsorption_energy` 核算。对同一基底和分子参考，`ev_per_molecule` 是平均吸附能，不是加下一粒的增量；`ev_per_cell` 是扣除对应裸面和全部分子参考后的每胞差。此处归一的是静态吸附能差，不是总能、表面能或自由能。按投影面积 A = |a × b|（Å²）比较看 `ev_per_projected_angstrom2`；仅在明确 `adsorbed_faces` 后才按 A × 面数给出 `ev_per_adsorbed_angstrom2`，双面均值不能区分两面的贡献。确认实际吸附面、裸面参考 frozen/relaxed 和采样密度一致。用 `axis=supercell` 重复整块吸附态不会降低覆盖度；要比较不同覆盖度，分别准备改变分子数或只扩大裸面后再放分子的结构。静态能量密度不是指定温压或电位下的相稳定性。
 
 Set `reuse_observations=true` for repeated surface or adsorption thermal reviews. The tool checks each selected role's geometry and recomputes the thermal terms for the requested temperature. Read `free_energy.frequency_replay` to identify which frequency logs were read. A changed frequency reference invalidates that role's prior spectrum.

@@ -400,3 +400,42 @@ def test_supercell_repeat_is_not_dilution(tmp_path):
             incomplete = call(tool, args)
             assert "point-001-clean" in incomplete["retry_points"]
             assert "components" not in incomplete.get("details", {})
+
+
+def test_coverage_indices_cannot_turn_increment_into_bare_slab_average(tmp_path):
+    from test_modeling_offline_handoffs import _cu_surface, _router
+
+    with _router(tmp_path) as call:
+        candidates = call("vasp_modeling_adsorbate_candidates", dict(
+            request_id="CO", slab=_cu_surface(call)["structure"], site_kinds=["ontop"],
+            adsorbate=snapshot(["C", "O"], [[.3, .3, .3], [.3, .3, .376]], length=12),
+            symm_reduce=0, orientation_anchor_index=0, distance_angstrom=1.8,
+            surface_supercell=[2, 2, 1], coverage_fractions=[.25, .5],
+            max_configurations=2, retain_equivalent_seeds=True,
+        ))["candidates"]
+        low, high = (c["structure"] for c in candidates)
+
+        def adsorbates(s):
+            return [i for i, atom in enumerate(s["atom_identity"], 1) if atom["role"] == "adsorbate"]
+
+        def plan(source, indices):
+            return call("vasp_task_family_check", dict(
+                workdir=str(tmp_path), task_family="convergence", mode="preflight",
+                modeling_request=dict(axis="encut", values=[400, 450, 500], source_structure=source),
+                analysis_parameters=dict(
+                    policy="static-specialized-series.v1", observable="adsorption_energy",
+                    reference_structure=snapshot(["C", "O"], [[.3, .3, .3], [.3, .3, .376]], length=12),
+                    reference_kpoints=[1, 1, 1], adsorbate_indices_1based=indices,
+                    tolerance_ev_per_adsorbate=.01, adsorbed_faces=1,
+                ),
+            ))
+
+        first = plan(low, adsorbates(low))
+        second = plan(high, adsorbates(high))
+        assert first["status"] == second["status"] == "ok"
+        assert first["points"][1]["role"] == second["points"][1]["role"] == "clean"
+        assert first["points"][1]["structure_sha256"] == second["points"][1]["structure_sha256"]
+        subset = plan(high, adsorbates(low))
+        assert "adsorbate_selection_leaves_covered_reference" in str(subset["blockers"])
+        mixed = plan(high, [1, *adsorbates(high)])
+        assert "adsorbate_selection_includes_declared_substrate" in mixed["blockers"]
