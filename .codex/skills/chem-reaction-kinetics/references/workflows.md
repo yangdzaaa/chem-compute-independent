@@ -2616,6 +2616,19 @@ Keep the parent prediction when handing off `temperature_comparison`: its `prove
 
 无积累时，单程反应物转化率读 `reactant_conversion.fraction`：同一反应物 (入口摩尔流量 − 出口摩尔流量) / 入口摩尔流量，本例 CO₂ 为 40%。入口为零时无定义；负值表示净生成。出口摩尔分数须乘出口总摩尔流量再使用，不能直接代入组成、封闭体系物质的量或固定气相的界面净速率。
 
+**同窗产物量与电荷核算法拉第效率（FE）。** 仅当同一电极、同一方向、同一边界的电荷和产物采集时段一致时，在上述 `flow_review` 的 `handoff` 加如下字段。两组时间均从同一起点计秒；绝对积分电荷用 C，不是电流。以下为合成示例，证据须换成实际来源。
+
+```json
+{"faradaic":{"collection_window_s":[10,70],"charge_window_s":[10,70],
+ "absolute_charge_c":34734.7195643916,"charge_source":"synthetic integrated cathodic current",
+ "amount_basis":"window_mean_flow","amount_source":"synthetic 60 s mean, no accumulation",
+ "electron_equivalents":{"CH4":8,"C2H4":12},"electron_source":"overall CO2 reduction half-reactions"}}
+```
+
+`constant_flow` 或 `window_mean_flow` 用出口减入口的恒定或时段平均流率乘时长，并按原单位换算 mol；不可代入单个瞬时值。内标重建仅用恒定流率。CSV 还须在 `faradaic` 内重复同一 `condition_id`。若已有独立净量，把 `amount_basis` 改为 `net_amounts_mol` 并给 `net_amounts_mol:{"CH4":0.012,"C2H4":0.01}`，不再积分。无同窗依据时省略 `faradaic`，不要虚构流量或做机理判定。
+
+读 `faradaic.efficiency_fractions`（小数）：各项为 zFΔn/|Q|，按实际进料计总电子数，不按末步计。本例合计 60%，不是将已列产物电子当量归一成 100%。`charge_minus_signed_products_c` 是有符号差额；漏测、超额和净消耗查 `warnings`、`signed_fractions`，不截断、不把缺口分给某产物。负净量不报正 FE；不匹配或零电荷时保留原流量核算。
+
 多温项目 CSV：把上例 `species` 整项替换为 `"flow_table":{"path":"flows.csv","condition_id":"cold"}`。UTF-8 表头 `condition_id,temperature_k,boundary,species,formula,inlet,outlet,unit`，可加 `internal_standard` 列（每行重复内标物种名，内标流量也占一行）。同一条件每物种一行，流量须为已换算的绝对摩尔流量，不接受峰面积或组成代替。查另一条件时复用返回的 `flow_table.sha256` 填入请求的 `flow_table` 并换 ID；逐组核实温度、边界、单位、进料、干湿基准、所测物种及内标。内标流量不等或缺失时 `standard_check` 提醒复核，数值仅按原表试算，不自动缩放或断言温度效应；相等也不证明已校准。
 
 只有入口**绝对摩尔流量**和出口摩尔分数时，须有独立依据确认稳态、同边界惰性内标守恒（无补加、损失或积累）。在同一 `flow_review` 增加如下字段；所有物种把 `outlet` 改为 `outlet_mole_fraction`，CSV 还必须带相同的 `internal_standard` 列。示例证据仅适用于合成数据，实际需提供自身依据。

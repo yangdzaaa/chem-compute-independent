@@ -1121,6 +1121,46 @@ def test_flow_review_denominators_and_tracked_carbon(run):
     run(dict(data, products=["unmeasured"]), "missing_species_flow")
 
 
+def test_flow_review_same_window_charge_is_not_listed_electron_share(run):
+    data = example("flow-review")
+    assert "faradaic" not in run(data)
+    constant = physical_constants["Faraday constant"][0]
+    cfg = dict(collection_window_s=[10, 70], charge_window_s=[10, 70], absolute_charge_c=.36 * constant,
+               charge_source="synthetic integrated current", amount_source="synthetic window average",
+               amount_basis="window_mean_flow", electron_source="CO2 reduction stoichiometry",
+               electron_equivalents={"CH4": 8, "C2H4": 12})
+    data["faradaic"] = cfg
+    report = run(data)["faradaic"]
+    assert report["net_amounts_mol"] == pytest.approx({"CH4": .012, "C2H4": .010})
+    assert report["signed_fraction_sum"] == pytest.approx(.6)
+    assert report["charge_minus_signed_products_c"] == pytest.approx(.144 * constant)
+    assert report["warnings"] == ["unassigned_charge"]
+    data["products"] = ["C2H4"]
+    del cfg["electron_equivalents"]["CH4"]
+    partial = run(data)
+    assert partial["listed_molar_share"]["values"]["C2H4"] == 1
+    assert partial["faradaic"]["efficiency_fractions"]["C2H4"] == pytest.approx(1 / 3)
+    cfg["charge_window_s"] = [0, 60]
+    mixed = run(data)
+    assert mixed["faradaic"]["status"] == "unavailable" and mixed["reactant_conversion"]["fraction"] == .4
+    cfg.update(charge_window_s=[10, 70], absolute_charge_c=0)
+    assert run(data)["faradaic"]["reason"] == "zero_charge"
+    cfg.update(absolute_charge_c=.1 * constant, net_amounts_mol={"C2H4": .01})
+    assert run(data)["faradaic"]["status"] == "unavailable"
+    cfg["amount_basis"] = "net_amounts_mol"
+    excess = run(data)["faradaic"]
+    assert excess["efficiency_fractions"]["C2H4"] == pytest.approx(1.2)
+    assert excess["warnings"] == ["charge_excess"]
+    del cfg["net_amounts_mol"]
+    cfg["amount_basis"] = "constant_flow"
+    data["species"]["C2H4"].update(inlet=12, outlet=10)
+    data["unit"] = "µmol/h"
+    negative = run(data)["faradaic"]
+    assert negative["net_amounts_mol"]["C2H4"] == pytest.approx(-2e-6 / 60)
+    assert negative["signed_fractions"]["C2H4"] < 0 and negative["efficiency_fractions"]["C2H4"] is None
+    assert "net_consumption_not_product_efficiency" in negative["warnings"]
+
+
 def test_flow_review_project_table_conditions_and_internal_standard(run):
     data = example("flow-review")
     del data["species"]

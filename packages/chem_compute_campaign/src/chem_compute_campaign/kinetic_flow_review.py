@@ -3,9 +3,10 @@
 import csv
 import io
 import math
-from typing import Literal
+from typing import Annotated, Literal
 
-from pydantic import Field
+from pydantic import Field, field_validator
+from scipy.constants import physical_constants
 
 from .free_energy_checks import formula_counts
 from .kinetic_handoff import Input, Name
@@ -47,6 +48,26 @@ class FlowTable(Input):
     sha256: str | None = Field(default=None, pattern="^[a-f0-9]{64}$")
 
 
+class FaradaicReview(Input):
+    """Single electrode, direction and boundary. Both windows are [start, end] in s from the same origin."""
+
+    collection_window_s: list[float] = Field(min_length=2, max_length=2)
+    charge_window_s: list[float] = Field(min_length=2, max_length=2)
+    absolute_charge_c: float = Field(ge=0, description="Magnitude of integrated charge in coulombs, not current.")
+    charge_source: Name
+    amount_basis: Literal["net_amounts_mol", "constant_flow", "window_mean_flow"]
+    net_amounts_mol: dict[Name, float] | None = None
+    amount_source: Name = Field(description="Evidence for signed net amounts or representative flows without accumulation.")
+    electron_equivalents: dict[Name, Annotated[int, Field(gt=0)]]
+    electron_source: Name = Field(description="Overall electron counts per product from the declared feed.")
+    condition_id: Name | None = Field(default=None, description="Repeat the selected condition for a flow_table.")
+
+    @field_validator("net_amounts_mol", mode="before")
+    @classmethod
+    def distinct_products(cls, value):
+        return Input.distinct_kinetic_keys(value)
+
+
 class FlowReview(Input):
     """Same boundary, interval and molar unit for all species. No inventory correction."""
 
@@ -58,6 +79,7 @@ class FlowReview(Input):
     products: list[Name] = Field(min_length=1, description="Listed products for normalization")
     species: dict[Name, Flow | FractionFlow] | None = Field(default=None, min_length=2)
     outlet_reconstruction: OutletReconstruction | None = None
+    faradaic: FaradaicReview | None = None
     flow_table: FlowTable | None = Field(default=None, description="Instead of species; pin SHA256 across conditions.")
 
 
@@ -146,6 +168,70 @@ def _recover_outlet(request, flows):
                            basis="inlet_standard_over_outlet_fraction_not_independent_standard_check")
 
 
+def _faradaic(request, rows, table):
+    cfg = request.faradaic
+    source = cfg.model_dump(exclude_none=True)
+
+    def unavailable(reason):
+        return dict(status="unavailable", reason=reason, source=source)
+
+    start, end = cfg.collection_window_s
+    duration = end - start
+    if cfg.collection_window_s != cfg.charge_window_s or not math.isfinite(duration) or duration <= 0:
+        return unavailable("matching_positive_collection_and_charge_window_required")
+    if table and cfg.condition_id != table["condition_id"]:
+        return unavailable("matching_flow_table_condition_required")
+    if not cfg.absolute_charge_c:
+        return unavailable("zero_charge")
+    if cfg.electron_equivalents.keys() != set(request.products):
+        return unavailable("electron_counts_must_match_listed_products")
+    if cfg.amount_basis == "net_amounts_mol":
+        amounts = cfg.net_amounts_mol
+        if not amounts or amounts.keys() != set(request.products):
+            return unavailable("net_amounts_must_match_listed_products")
+    else:
+        if cfg.net_amounts_mol is not None:
+            return unavailable("choose_net_amounts_or_representative_flows")
+        if request.outlet_reconstruction and cfg.amount_basis != "constant_flow":
+            # A ratio of mean fractions need not equal the mean outlet flow.
+            return unavailable("tracer_reconstruction_requires_constant_flows")
+        if table and table["standard_check"] in {
+            "missing_standard_flow_or_zero_inlet", "standard_flow_mismatch_check_basis",
+        }:
+            return unavailable("check_internal_standard_before_integrating_flows")
+        amount_unit, time_unit = request.unit.split("/")
+        mol = {"kmol": 1e3, "mol": 1., "mmol": 1e-3, "umol": 1e-6, "µmol": 1e-6, "μmol": 1e-6, "nmol": 1e-9}
+        factor = mol[amount_unit] * duration / {"s": 1, "min": 60, "h": 3600}[time_unit]
+        amounts = {k: rows[k]["net"] * factor for k in request.products}
+
+    faraday = physical_constants["Faraday constant"][0]
+    try:
+        charge = {k: n * faraday * cfg.electron_equivalents[k] for k, n in amounts.items()}
+        signed = {k: q / cfg.absolute_charge_c for k, q in charge.items()}
+        total = math.fsum(signed.values())
+        gap = cfg.absolute_charge_c - math.fsum(charge.values())
+    except (OverflowError, ValueError):
+        return unavailable("charge_balance_out_of_range")
+    if not all(map(math.isfinite, [total, gap, *signed.values()])):
+        return unavailable("charge_balance_out_of_range")
+    warnings = []
+    negative = [k for k, n in amounts.items() if n < 0]
+    if negative:
+        warnings.append("net_consumption_not_product_efficiency")
+        if sum(max(v, 0.) for v in signed.values()) > 1 + 1e-12 and total <= 1 + 1e-12:
+            warnings.append("positive_products_alone_exceed_charge")
+    if not math.isclose(total, 1.0, rel_tol=1e-12):
+        warnings.append("unassigned_charge" if gap > 0 else "charge_excess")
+    return dict(
+        status="review" if warnings else "evaluated", warnings=warnings, source=source,
+        faraday_c_per_mol=faraday, net_amounts_mol=amounts, signed_charge_c=charge,
+        signed_fractions=signed, net_consumed_products=negative,
+        efficiency_fractions={k: None if k in negative else v for k, v in signed.items()},
+        signed_fraction_sum=total, charge_minus_signed_products_c=gap,
+        scope="listed_products_only_no_renormalization_or_mechanism_assignment",
+    )
+
+
 def review_flows(data, *, read=None):
     request = FlowReview.model_validate(data)
     if (request.species is None) == (request.flow_table is None):
@@ -179,6 +265,9 @@ def review_flows(data, *, read=None):
         rows[name] = dict(**flow.model_dump(), carbon_atoms=count, net=delta, net_carbon=count * delta)
     if not rows[ref]["carbon_atoms"]:
         raise ValueError("carbon_reference_reactant_required")
+
+    if request.faradaic:
+        extra["faradaic"] = _faradaic(request, rows, extra.get("flow_table"))
 
     # Single-pass disappearance is independent of the listed products and carbon closure.
     inlet = rows[ref]["inlet"]
