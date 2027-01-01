@@ -280,6 +280,15 @@ def test_potential_step_clarifies_before_using_archived_che_profile(tmp_path):
             proton, electron = split["steps"]
             assert proton["electron_shift_ev"] == 0
             assert electron["proton_shift_ev"] == 0
+        gap = "两条 VASP 路径哪个快? 还缺哪些计算?"
+        assert "pathways" in call(10, levels, gap)["clarification_requests"][0]["question"]
+        evidence = call(11, data, gap)["completed_steps"][0]["result"]["che_profile"]["barrier_review"]
+        assert evidence["new_calculations_required"] is None
+        assert not evidence["activation_barriers_supplied"]
+        assert [s["next_check"] for s in evidence["steps"]] == ["carrier_transfer_model"] * 3
+        assert [(s["electrons_consumed"], s["protons_consumed"]) for s in evidence["steps"]] == [
+            (1, 1), (0, 1), (1, 0),
+        ]
 
 
 def test_step_question_does_not_assume_an_electrode_or_a_hydrogen_source():
@@ -290,6 +299,7 @@ def test_step_question_does_not_assume_an_electrode_or_a_hydrogen_source():
 
     for goal in ("气相异构化的反应自由能是多少?", "0.15 V 恒电位模拟这步自由能", "静电位和反应自由能"):
         assert plan(goal).research_task_kind != "che_free_energy"
+    assert plan("两条 VASP 路径哪个快? 还缺哪些计算?").research_task_kind != "che_free_energy"
     step = plan("O*→OH* 在 0.15 V 的自由能是多少?")
     assert step.needs_information == ["che_profile_required"]
     assert "氢库" in step.clarification_requests[0].question

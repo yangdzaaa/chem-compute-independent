@@ -628,6 +628,48 @@ def _path_at_condition(
     return dict(output, status="resolved")
 
 
+def _barrier_review(paths: dict[str, list[dict[str, Any]]], states: dict[str, dict[str, Any]]) -> dict[str, Any]:
+    """Triage the written endpoints, not the existence or adequacy of any external saddle."""
+    reviews = []
+    for path_id, steps in paths.items():
+        for step in steps:
+            terms = step["stoichiometry"]
+            electrons, protons = step.get("electrons_consumed"), step.get("protons_consumed")
+            if step["status"] != "balanced":
+                need = "resolve_step_evidence"
+            elif electrons or protons:
+                need = "carrier_transfer_model"
+            elif len(terms) != 2 or set(terms.values()) != {-1, 1}:
+                need = "explicit_whole_cell_endpoints"
+            else:
+                left, right = (states[k] for k in terms)
+                if (not left.get("system_ref") or not left.get("sites")
+                        or any(left.get(k) != right.get(k) for k in (
+                            "system_ref", "sites", "charge", "reference_state", "reference_stoichiometry",
+                        ))):
+                    need = "verify_common_surface_and_reference"
+                else:
+                    need = "review_fixed_composition_hop"
+            reviews.append(dict(
+                path_id=path_id, step_id=step["step_id"], stoichiometry=terms,
+                electrons_consumed=electrons, protons_consumed=protons, next_check=need,
+            ))
+    return dict(
+        scope="CHE endpoints only; no external transition records searched",
+        activation_barriers_supplied=False, atom_mapping_verified=False, new_calculations_required=None,
+        steps=reviews,
+        guidance=dict(
+            resolve_step_evidence="Resolve state issues and check the balanced reaction first.",
+            carrier_transfer_model="Specify reservoir, transfer mechanism and potential-dependent barrier evidence; "
+            "do not interpolate unequal CHE endpoints as an ordinary NEB.",
+            explicit_whole_cell_endpoints="Define both complete atom-conserving endpoints before considering NEB.",
+            verify_common_surface_and_reference="Check support, sites, charge and reaction references first.",
+            review_fixed_composition_hop="Check cell, atom mapping and sites. Inspect existing mapped NEB/TS "
+            "records, saddle mode, endpoint connectivity and thermal corrections before proposing calculations.",
+        ),
+    )
+
+
 def che_profile(baseline: dict[str, Any], profile: dict[str, Any]) -> dict[str, Any]:
     """Shift each declared state once. Connecting lines would imply unsupported barriers."""
     from chem_compute_core.scientific_plot import PlotDataset, PlotSource
@@ -769,7 +811,7 @@ def che_profile(baseline: dict[str, Any], profile: dict[str, Any]) -> dict[str, 
     return {
         "basis": config.basis, "reference": reference.model_dump(), "reference_ref": config.reference_ref,
         **({"kinetics_evaluated": False, "selectivity_evaluated": False,
-            "pathway_model": "fixed_charge_che.v1"} if paths else {}),
+            "pathway_model": "fixed_charge_che.v1", "barrier_review": _barrier_review(paths, lookup)} if paths else {}),
         **({"unshifted_states": sorted(unshifted)} if unshifted else {}),
         **({"support_zero": zero} if zero else {}),
         "state_order": labels, "series": series, "unit": "eV", "temperature_k": temperature,

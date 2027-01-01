@@ -49,6 +49,7 @@ from chem_compute_campaign.research_decision import (
     route_specs_for_question,
 )
 from chem_compute_campaign.research_goal_classification import (
+    _barrier_gap_goal,
     launch_restricted,
     preview_only,
     submission_conflict,
@@ -98,6 +99,18 @@ def build_autonomous_research_plan(
             "evidence_refs": ["evidence:user-characterization"],
         }
     )
+    # A supplied CHE table can answer an evidence-gap question, not which route is faster.
+    energy = request.available_resources.get("free_energy")
+    if (automatic and question.target_system.get("research_task_kind") == "ambiguous"
+            and question.ambiguity_flags == ["target_system_missing", "target_property_missing", "research_task_kind_unclear"]
+            and isinstance(energy, dict) and isinstance(energy.get("che_profile"), dict)
+            and _barrier_gap_goal(request.research_question)):
+        question = question.model_copy(update={
+            "target_system": {"research_task_kind": "che_free_energy", "system_class": "electrochemistry"},
+            "normalized_question": "CHE path barrier evidence gaps, not rates",
+            "target_properties": ["barrier_review"], "ambiguity_flags": [],
+            "blocks_taskgraph_compilation": False, "clarification_required": False,
+        })
     observations = _extract_characterization_observations(request.characterization)
     candidate_methods = _candidate_methods_for_question(
         str(question.target_system.get("research_task_kind") or "ambiguous")

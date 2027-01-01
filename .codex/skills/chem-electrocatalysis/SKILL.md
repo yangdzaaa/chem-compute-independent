@@ -434,6 +434,13 @@ H₂ 的热力学差，不是平衡吸附等温线。
 
 若两条路径最大上坡相同，先核对起始组合（含气体、位点）、净反应计量、标准态、温度、pH 和电位标尺。共用态只录一次，两条路径分别列入 `che_profile.pathways`。按 `series[].pathways[].steps[]` 并列各步有向计量、质子与电子消耗数和 ΔG。即使最大上坡来自相同末步，分叉处一条先转移质子、另一条同时转移一个质子和一个电子，固定 pH 下两步的电位斜率仍分别是 0 和 +1 eV/V。它们不是同一反应，不能强行配对，也不能用最大上坡或分叉能差推断选择性。
 
+### 比较路径快慢前，先核对已有势垒
+
+已给 `available_resources.free_energy.che_profile` 并声明路径时，读 `che_profile.barrier_review.steps`。按路径、步骤和有向端点核对，不按同分子式或同名步骤合并。这里查的是 CHE 能量表，未搜索其他过渡态；`new_calculations_required=null` 表示未知，不是零，也不是每步都要重算。
+
+- `carrier_transfer_model`：按正负电子、质子数明确供受体、电位参照和势垒模型。不能把跨库的两个吸附构型直接交给普通 NEB。多物种、非单胞计量先构造原子守恒的完整端点，未配平步骤先补证据。
+- `review_fixed_composition_hop`：先核对晶胞、原子映射、位点和电荷。用 `chem_compute_campaign_plan_followups` 的 `bridge_batch` → `snapshot_page.inspect.kinetic_channel` 复查已存同组成路径，逐跳声明过渡态或 `null`。只有方向、端点和温度等相符时才复用 `mapped` 势垒；`missing_transition` 是未映射，`mapped_endpoints_differ` 是端点不符。核查已有档案、鞍点振动、下坡连接和热修正后再列待补项，不把离散峰值或 ΔG 当速率证据。
+
 ### 两种催化剂的已存 CHE 路径：多个电位下逐步自由能对照表
 
 用 `chem_compute_campaign_plan_followups` 传 `{"task":{"task_family":"periodic_review","schema":"che_step_comparison"}}` 查字段。选各自的路径，明确写出左到右的一对一状态对应关系，包含气体和空位。只有当表面行的 `net_formula` 包含一整份基底时才给 `included_support`，例如 PtO₂ 对 PdO₂；若已扣除基底则省略。先人工核对中间体构型与位点，不能用化学式或步骤同名代替。

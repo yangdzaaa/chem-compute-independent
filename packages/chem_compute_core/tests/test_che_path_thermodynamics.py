@@ -125,6 +125,24 @@ def test_small_extent_and_mixed_directions(invoke):
     assert small["limiting_potential_v"] == pytest.approx(0.7)
 
 
+def test_che_barrier_review_keeps_distinct_surface_hops(invoke):
+    from test_recorded_surface_paths import minima
+
+    data = minima()
+    for row in data["states"]:
+        row["converged"] = True
+    data["che_profile"]["pathways"] = [
+        dict(path_id=end, steps=[dict(step_id="hop", stoichiometry={"H*": -1, end: 1})])
+        for end in ("H_bridge*", "H_hollow*", "missing*")
+    ]
+    review = invoke(FREE, data)["che_profile"]["barrier_review"]
+    bridge, hollow, missing = review["steps"]
+    assert bridge["next_check"] == hollow["next_check"] == "review_fixed_composition_hop"
+    assert bridge["stoichiometry"] != hollow["stoichiometry"]
+    assert missing["next_check"] == "resolve_step_evidence"
+    assert not review["atom_mapping_verified"] and review["new_calculations_required"] is None
+
+
 def test_separate_proton_and_electron_and_chemical_limit(invoke):
     doc = peroxide()
     names = ["*", "H*+", "H*"]

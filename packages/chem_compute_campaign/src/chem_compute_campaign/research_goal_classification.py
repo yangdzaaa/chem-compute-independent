@@ -272,10 +272,18 @@ def _che_uphill_goal(goal: str) -> bool:
                 and re.search(r"上坡|下坡|吸能|放能|\b(?:uphill|downhill)\b", goal))
 
 
+def _barrier_gap_goal(goal: str) -> bool:
+    """Request for missing evidence, not an instruction to calculate a rate or start NEB."""
+    return bool(re.search(r"路径|分支|分叉", goal)
+                and re.search(r"哪.{0,5}快|快慢|速率|势垒|过渡态", goal)
+                and re.search(r"还缺|缺哪|还需|补算|补哪些|还要补", goal)
+                and not re.search(r"(?:不用|不采用|不使用|without)\s*che|恒电位|非电化学", goal, re.I))
+
+
 def _che_step_goal(goal: str) -> bool:
     """A potential-dependent reaction step, not just a plot of state levels."""
     goal = re.sub(r"(?:不算|不查|无需|不计算)\s*(?:反应|这一步|这步)自由能", "", goal.casefold())
-    return _che_uphill_goal(goal) or bool(re.search(
+    return _barrier_gap_goal(goal) or _che_uphill_goal(goal) or bool(re.search(
         r"(?:反应|(?:这|该|一|每|各)一?步|基元步骤)(?:的)?(?:反应)?\s*(?:自由能|δg)"
         r"|(?:reaction|step) free energy|[a-z0-9]\*\s*(?:到|变成|→|->)\s*[a-z0-9]+\*"
         r".{0,36}(?:自由能(?!图)|δg)", goal,
