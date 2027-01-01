@@ -772,6 +772,8 @@ The small example uses atom counts 1, 2 and 3 to exercise composition closure. R
 
 ## Native vibration readback
 
+`chem_compute_project_analyze` 读有限差分振动归档时，`analysis_result.scalar_scope=finite_difference_series` 表示不把末次位移的能量和力当作未位移结构的端点值。查看 `diagnostic_summary.force_scope_source`：`OUTCAR` 表示已读到执行的 IBRION；`snapshot.INCAR` 是回显不足时按同一快照或核对过摘要的已备输入限定用途，不证明任务已执行。仅有 OSZICAR 时保留原始读数；需要结构能量时用未位移构型的独立静态结果。
+
 For a finite-difference run with IBRION 5 or 6, compare the requested NSW with the input echo in the same OUTCAR. VASP can print a larger internal IOM schedule. The method review retains both values in `details.finite_difference_steps` when the input echo and executed mode agree. The internal count gives neither the number of modes nor evidence of completion. Check the actual modes, electronic convergence, constraints and final timing record independently. On a mismatch recover the matching INCAR and complete OUTCAR before reviewing the frequencies.
 
 ```json mcp=vasp_phonon_check case=displacement_schedule

@@ -1218,3 +1218,76 @@ def test_compute_router_project_vasp_controlled_analyze_keeps_authorized_archive
     assert result["project_authorization"]["lease_path"] == lease_path
     assert result["vasp_collection"]["collection_status"] == "completed"
     assert result["can_promote_to_success"] is False
+
+
+def test_project_compact_displacement_series_uses_snapshot_incar_even_on_cache_hit(tmp_path, monkeypatch):
+    root = tmp_path / "project"
+    work = root / "03_计算" / "compact"
+    work.mkdir(parents=True)
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(root))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "evidence"))
+    monkeypatch.setenv("CHEM_COMPUTE_EXECUTION_MODE", "assist")
+    monkeypatch.setenv("CHEM_COMPUTE_TASK_AUTHORITY_DSN", "")
+    server = load_chem_mcp_server()
+    args = dict(project_root=str(root), task_id="compact", engine="vasp", backend="local",
+                analysis_kind="output", vasp_output_dir="03_计算/compact", task_family="frequency", execute=True)
+    compact = (
+        "Iteration 1( 1)\naborting loop because EDIFF is reached\nPOSITION TOTAL-FORCE\n"
+        "-----\n0 0 0.015 0 0 .4\n-----\ntotal drift: 0 0 0\nfree energy TOTEN = -80.5 eV\n"
+        "1 f = 3 THz 100 cm-1 12.4 meV\nGeneral timing and accounting informations\n"
+    )
+    (work / "POSCAR").write_text("H\n1\n8 0 0\n0 8 0\n0 0 8\nH\n1\nSelective dynamics\nDirect\n0 0 0 F F T\n")
+    (work / "OSZICAR").write_text(" 1 F= -80.500 E0= -80.500 d E =0.0\n")
+    (work / "INCAR").write_text("IBRION=5; NSW=1 # compact archive\n")
+    out = work / "OUTCAR"
+    out.write_text(compact)
+    for reused in (False, True):
+        response = server.chem_compute_project_analyze(args)
+        assert response["parse_reused"] is reused
+        data = response["analysis_result"]
+        assert data["outcar_summary"]["total_energy_ev"] == -80.5
+        assert data["outcar_summary"]["max_force_ev_per_ang"] == .4
+        receipt = server.mcp_success_call_result(response).structuredContent["analysis_result"]
+        assert receipt["diagnostic_summary"]["force_scope_source"] == "snapshot.INCAR"
+        assert receipt["scalar_scope"] == "finite_difference_series"
+        assert receipt["energy_ev"] is receipt["max_force_ev_per_ang"] is None
+        assert "vasp_finite_difference_no_endpoint" in response["scientific_warnings"]
+    out.unlink()
+    result = server.chem_compute_project_analyze(args)["analysis_result"]
+    assert result["oszicar_summary"]["last_free_energy"] == -80.5
+    assert result["energy_ev"] is None
+    # An actual static run takes priority over an edited input and task label.
+    out.write_text("IBRION = -1 ionic relax\nNSW = 0 number of steps for IOM\n" + compact)
+    static = server.chem_compute_project_analyze(args)["analysis_result"]
+    assert static["energy_ev"] == -80.5 and static["max_force_ev_per_ang"] == .4
+    assert "vasp_finite_difference_no_endpoint" not in static["scientific_warnings"]
+
+
+def test_collected_compact_scope_needs_bound_incar_not_just_task_text(tmp_path, monkeypatch):
+    parse = load_mcp_module("mcp_vasp_parse")
+    project = tmp_path / "project"
+    project.mkdir()
+    root = tmp_path / "task"
+    monkeypatch.setattr(load_mcp_module("project_tasks"), "task_directory", lambda args: (root, project))
+    raw = b"NSW=1\nIBRION=6\n"
+    digest = hashlib.sha256(raw).hexdigest()
+    path = root / "inputs" / digest / "INCAR"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(raw)
+    item = dict(sha256=digest, bytes=len(raw), text=raw.decode(), snapshot_path=str(path))
+    task = dict(task_id="fd", context=dict(engine="vasp", remote_workdir="/calc/band", target="A"),
+                input_identity={"INCAR": item})
+    sink = tmp_path / "snapshot"
+    sink.mkdir()
+    collection = dict(remote_workdir="/calc/band", collection_observation=dict(target="A"))
+    for label, target, content in [("other", "A", raw), ("fd", "B", raw), ("fd", "A", raw.replace(b"6", b"5"))]:
+        path.write_bytes(content)
+        assert not parse._restore_prepared_inputs(
+            dict(task_id=label), task, dict(collection, collection_observation=dict(target=target)), sink,
+        )
+        assert not (sink / "INCAR").exists()
+    path.write_bytes(raw)
+    restored = parse._restore_prepared_inputs(dict(task_id="fd"), task, collection, sink)
+    assert restored["INCAR"]["sha256"] == digest
+    data, _ = parse._project_facade_vasp_analysis_result({}, oszicar={"last_free_energy": -8.0}, output_dir=sink)
+    assert data["energy_ev"] is None and data["scalar_scope"] == "finite_difference_series"

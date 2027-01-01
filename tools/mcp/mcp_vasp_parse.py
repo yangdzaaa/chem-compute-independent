@@ -83,9 +83,16 @@ def _restore_prepared_inputs(arguments, task, collection, directory):
     )
     restored = {}
     for name in ("POSCAR", "KPOINTS", "INCAR"):
+        if name == "INCAR":
+            # The inline text is useful for diagnosis, but endpoint scope
+            # requires the actual input bound to this task and collection.
+            target = (collection.get("collection_observation") or {}).get("target")
+            if (task.get("task_id") != arguments.get("task_id") or context.get("engine") != "vasp"
+                    or (target and target != context.get("target"))):
+                continue
         item = (task.get("input_identity") or {}).get(name) or {}
         digest = item.get("sha256")
-        if ((directory / name).exists() or (name == "INCAR" and item.get("text"))
+        if ((directory / name).exists()
                 or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest)
                 or type(item.get("bytes")) is not int or not 0 < item["bytes"] <= 2_000_000):
             continue
@@ -576,7 +583,7 @@ def _project_facade_vasp_parse_snapshot(arguments: JsonDict, *, project_root: Pa
     saved_incar = ((task_context or {}).get("input_identity", {}).get("INCAR") or {}).get("text")
     prepared = (
         _restore_prepared_inputs(reference, task_context, collection, output_dir)
-        if task_context and collection and identity and "OUTCAR" in identity else {}
+        if task_context and collection and identity and {"OUTCAR", "OSZICAR"}.intersection(identity) else {}
     )
     mode = normalize_execution_mode(
         arguments.get("execution_mode"), default=active_execution_mode() or configured_execution_mode()
@@ -802,7 +809,22 @@ def _project_facade_vasp_analysis_result(
     }
     from chem_compute_vasp.project_engine import project_endpoint_scalars
 
-    scalars = project_endpoint_scalars(outcar, fallback_energy=oszicar.get("last_free_energy"))
+    # A compact OUTCAR or OSZICAR-only archive may still have the input
+    # for this snapshot. Apply the same displacement scope as the native
+    # project engine, without promoting the declaration to execution evidence.
+    prepared = None
+    scope_source = "OUTCAR"
+    source = output_dir / "INCAR"
+    if "IBRION" not in (outcar.get("ionic_settings") or {}) and source.is_file():
+        from chem_compute_vasp.calculation_analysis import incar_values
+
+        values = incar_values(source.read_text(encoding="utf-8", errors="replace"))
+        prepared = {k: int(v) for k, v in values.items()
+                    if k in {"NSW", "IBRION"} and re.fullmatch(r"[+-]?[0-9]{1,10}", v)}
+        scope_source = "snapshot.INCAR"
+    scalars = project_endpoint_scalars(
+        outcar, fallback_energy=oszicar.get("last_free_energy"), prepared_settings=prepared,
+    )
     energy, max_force = scalars["energy_ev"], scalars["max_force_ev_per_ang"]
     health = diagnosis.get("trajectory_health") or {}
     summary = _diagnostic_summary(diagnosis, outcar, health, files)
@@ -822,6 +844,7 @@ def _project_facade_vasp_analysis_result(
     if scalars.get("scalar_scope") == "finite_difference_series":
         warnings.append("vasp_finite_difference_no_endpoint")
         summary["force_scope"] = scalars["scalar_scope"]
+        summary["force_scope_source"] = scope_source
     else:
         if energy is None:
             warnings.append("vasp_energy_missing")
