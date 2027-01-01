@@ -9706,3 +9706,50 @@ def test_research_local_ir_handoff_orca_checks_printed_modes_and_completion(anal
     assert partial["sticks"] and not partial["source"]["vibration_review"]["normal_termination"]
     _, initial = spectrum(sample.replace("****ORCA TERMINATED", "THE OPTIMIZATION HAS CONVERGED\n****ORCA TERMINATED"))
     assert initial["source"]["vibration_review"]["initial_frequencies_only"]
+
+
+def test_research_local_ir_handoff_mixed_sources_keep_separate_evidence(analysis):
+    from pathlib import Path
+
+    from packages.chem_compute_orca.tests.test_results import OUTPUT
+
+    root, call = analysis
+    files = {"hydrogen": "mix-h2.log", "water": "mix-water.out", "missing": "mix-no-ir.out", "later": "mix-later.out"}
+    raw = (Path(__file__).parent / "fixtures/reference_state_calibration/h2_thermo_41472.log").read_bytes()
+    (root / files["hydrogen"]).write_bytes(raw)
+    # Synthetic ORCA frequency and intensity tables, not an ORCA calculation.
+    sample = " * O R C A *\n" + OUTPUT.replace("NORMAL MODES\n", "").replace(
+        "FINAL SINGLE", "\nNumber of atoms .... 3\n! B3LYP def2-SVP Freq\n"
+        "CARTESIAN COORDINATES (ANGSTROEM)\n------------------\n"
+        " O 0 0 0\n H 0.96 0 0\n H -0.24 0.93 0\n\nFINAL SINGLE")
+    (root / files["water"]).write_text(sample)
+    (root / files["missing"]).write_text(sample.partition("IR SPECTRUM")[0] + "****ORCA TERMINATED NORMALLY****\n")
+    request = dict(tool="chem_compute_research_orchestrate", research_question="分别看看这些日志的红外峰,能直接比较吗?",
+                   available_resources={"local_outputs": files}, execute=True)
+    review = call(**request)
+    assert review["status"] == "planned" and not review["plan"]["steps"] and not review["side_effects_executed"]
+    handoff = review["analysis_handoff"]
+    assert not handoff["comparison_performed"] and "import_request" not in handoff
+    assert "方法/基组" in review["next_action"] and "缺强度" in review["next_action"]
+    routes = handoff["independent_sources"]
+    assert set(routes) == set(files) and routes["later"] == {"reason": "local_ir_log_unreadable"}
+    assert call(**{**request, "research_question": "比较 Gaussian 和 ORCA 输出的红外光谱"})["analysis_handoff"] == handoff
+
+    spectra = {}
+    for label in ("water", "missing", "hydrogen"):
+        route = routes[label]
+        assert route["import_request"]["engine"] == ("gaussian" if label == "hydrogen" else "orca")
+        doc = call(tool=route["tool"], **route["import_request"])["document"]
+        assert doc["source"]["sha256"] == hashlib.sha256((root / files[label]).read_bytes()).hexdigest()
+        assert doc["data"]["atomnos"] == ([1, 1] if label == "hydrogen" else [8, 1, 1])
+        if label == "missing":
+            assert doc["data"]["ir_intensity_unavailable_reason"] == "ir_intensity_table_not_printed"
+        spectra[label] = call(tool=route["tool"], document=doc, **route["ir_template"])
+    assert spectra["missing"]["status"] == "unavailable" and "sticks" not in spectra["missing"]
+    assert [s["weight"] for s in spectra["water"]["sticks"]] == [42, 0, 84]
+    mode, = spectra["hydrogen"]["sticks"]
+    assert mode["frequency_cm1"] == 5481.1263 and mode["weight"] == 0
+    (root / files["later"]).write_text(sample)
+    refreshed = call(**request)
+    assert refreshed["plan_id"] != review["plan_id"] and refreshed["plan_persistence"]["status"] == "saved"
+    assert refreshed["analysis_handoff"]["independent_sources"]["later"]["import_request"]["engine"] == "orca"

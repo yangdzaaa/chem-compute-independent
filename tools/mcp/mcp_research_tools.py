@@ -101,41 +101,49 @@ def chem_compute_research_orchestrate(arguments: JsonDict) -> JsonDict:
 
 
 def _local_ir_preview(request: AutonomousResearchRequest, plan: AutonomousResearchPlan) -> JsonDict | None:
-    """Resolve one existing local Gaussian or ORCA log, never an executable project step."""
+    """Resolve existing local Gaussian or ORCA logs, never an executable project step."""
     if (request.steps or request.recipe_id or request.materials or plan.steps or plan.blockers
             or "spectroscopy" not in plan.research_task_kinds
             or set(plan.research_task_kinds) - {"spectroscopy", "quantum_output_analysis"}):
         return None
+    scope = request.available_resources
+    sources = scope.get("local_outputs", {"log": scope.get("log_path")})
+    if not isinstance(sources, dict) or not 1 <= len(sources) <= 100:
+        return None
+    batch = len(sources) > 1
+    question = request.research_question.casefold()
+    # A single-log question with several supplied files remains ambiguous.
+    if batch and not re.search(
+        r"分别|逐个|逐份|逐一|各自|这些|多份|一批|批量|所有|比较|对比|[两二三四五六七八九十0-9][份个]|"
+        r"\b(?:each|these|both|compare|separately|logs|outputs|files)\b", question,
+    ):
+        return None
     # Resolve only the missing requirements of the generic new-calculation
     # and two-conformer routes. Never consume a separate clarification.
-    if set(plan.needs_information) - {
+    resolved = {
         "materials_or_structure_source", "execution_route_unavailable:spectroscopy",
         "composite_execution_route_unavailable", "quantum_output_engine_required",
         "quantum_output_source_scope_conflict", "two_distinct_local_conformer_logs_required",
-    }:
+    }
+    if batch:
+        resolved.add("multiple_quantum_output_engines_required")
+    if set(plan.needs_information) - resolved:
         return None
     from chem_compute_campaign.autonomous_tool_steps import _requested_engine
 
     requested, conflicts = _requested_engine(request)
-    scope = request.available_resources
     if (set(scope) - {"project_root", "workspace_root", "engine", "backend", "log_path", "local_outputs"}
-            or conflicts or requested not in {None, "gaussian", "orca"}
+            or (conflicts and (not batch or "engine" in scope))
+            or requested not in {None, "gaussian", "orca"}
             or ("engine" in scope and scope["engine"] not in ("gaussian", "orca"))
             or scope.get("backend", "local") != "local"
             or ("log_path" in scope) == ("local_outputs" in scope)):
         return None
-    question = request.research_question.casefold()
     if (not re.search(r"红外|\binfrared\b|\bir\b", question)
             or re.search(r"拉曼|raman|vasp|自由能|收敛|convergence|gibbs|free energy|不看|不要读|不读取|"
                          r"(?:不要|禁止|不许|do not|don't|never)\s*(?:看|打开|分析|读取?|read|open|analy[sz]e)", question)):
         return None
-    path = scope.get("log_path")
-    if "local_outputs" in scope:
-        sources = scope["local_outputs"]
-        if not isinstance(sources, dict) or len(sources) != 1:
-            return None
-        path, = sources.values()
-    if not isinstance(path, str) or not path.lower().endswith((".log", ".out")):
+    if batch and any(not label.strip() or len(label) > 128 for label in sources):
         return None
 
     from chem_compute_ops.project_application import ProjectApplication
@@ -145,10 +153,43 @@ def _local_ir_preview(request: AutonomousResearchRequest, plan: AutonomousResear
     app = ProjectApplication(scope["project_root"])
     files = ProjectFileStore(app.project_root, app.authority_context["evidence_root"],
                              durable_store=app.durable_store, protection_snapshot=app.protection_snapshot)
-    with files.open_binary(path) as stream:
-        engine = _quantum_stream_engine(stream)
-    if engine not in {"gaussian", "orca"} or (requested and requested != engine):
+    routes: JsonDict = {}
+    for label, path in sources.items():
+        if not isinstance(path, str) or not path.lower().endswith((".log", ".out")):
+            if not batch:
+                return None
+            routes[label] = {"reason": "local_ir_log_path_required"}
+            continue
+        try:
+            with files.open_binary(path) as stream:
+                engine = _quantum_stream_engine(stream)
+        except (ValueError, OSError):
+            if not batch:
+                raise
+            routes[label] = {"reason": "local_ir_log_unreadable"}
+            continue
+        if engine not in {"gaussian", "orca"} or (requested and requested != engine):
+            if not batch:
+                return None
+            routes[label] = {"reason": "ir_engine_conflict" if engine else "ir_engine_unidentified"}
+            continue
+        routes[label] = _ir_handoff(engine, path)
+    if not batch:
+        return next(iter(routes.values()))
+    if not any("import_request" in route for route in routes.values()):
         return None
+    return {
+        "independent_sources": routes, "comparison_performed": False,
+        "next_action": (
+            "按 independent_sources 逐份执行各自的 import_request → ir_template,保留来源标签、哈希及段号。"
+            "有 reason 的来源先核对项目内路径和程序标记,不替代其他来源。缺强度先查对应频率段的 IR 表,"
+            "仅有峰位时不推断峰强。比较前核对物种、几何、电荷与自旋、方法/基组、介质、缩放、"
+            "展宽与单位;条件不一致或缺证据时分列报告,不自动叠加、加权或重算。"
+        ),
+    }
+
+
+def _ir_handoff(engine: str, path: str) -> JsonDict:
     guidance = (
         "多段日志只在 source.optimization_link.status=matched 时归属所列优化,并核对是否是目标段;"
         "否则仅报告所读段。"
@@ -256,8 +297,14 @@ def _orchestrate_captured_research(arguments: JsonDict) -> JsonDict:
 
         # Separate identity from any saved general spectroscopy plan. This is
         # a handoff to the agent, not authority to dispatch or resume a tool.
-        engine = ir_preview["import_request"]["engine"]
-        digest = hashlib.sha256((plan.plan_id + f":{engine}-ir-preview").encode()).hexdigest()[:24]
+        if "independent_sources" in ir_preview:
+            # A previously missing log can arrive without the path list changing.
+            engine = "batch"
+            identity = json.dumps(ir_preview, sort_keys=True, ensure_ascii=False)
+        else:
+            engine = ir_preview["import_request"]["engine"]
+            identity = engine
+        digest = hashlib.sha256((plan.plan_id + f":{identity}-ir-preview").encode()).hexdigest()[:24]
         plan = plan.model_copy(update={
             "plan_id": "research-plan." + digest,
             "planning_status": "ready", "needs_information": [], "clarification_requests": [],

@@ -1935,6 +1935,8 @@ def research_tools(_handlers) -> list[ToolSpec]:
                 "existing Gaussian logs or local ORCA outputs, vasp_output_dir for VASP results. "
                 "For IR peaks from a single existing Gaussian or ORCA log, use available_resources.log_path; "
                 "follow analysis_handoff (import then ir). This is a preview, not a calculation. "
+                "For independent IR reviews of several logs use labelled local_outputs; follow "
+                "analysis_handoff.independent_sources per label. No automatic comparison or overlay. "
                 "For gas-phase conformer stability from two existing logs, use available_resources.local_outputs "
                 "(task ID to project-relative log) and parameters as for reaction_free_energies: method, basis, "
                 "temperature_k, gas environment, reference and target 1atm, one minimum species (smiles, atomnos, "
