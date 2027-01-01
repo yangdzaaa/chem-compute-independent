@@ -832,7 +832,8 @@ def fit_sparse_multiobjective(raw: JsonDict, *, previous: JsonDict | None = None
             k: {p["sample_id"]: p for p in layers[k]["test_predictions"] if p["sample_id"] in common}
             for k in keys
         }
-        front = blind_front(panel.objectives, predictions, joint_test, joint_groups)
+        compare_front: Callable[..., JsonDict] = blind_front
+        front = compare_front(panel.objectives, predictions, joint_test, joint_groups)
         joint["blind_front"] = front
         if not front["recall"]:
             panel_reasons.append("no_measured_front_hit_on_joint_test")
@@ -1045,7 +1046,7 @@ def _facet_review(rows: dict[str, JsonDict]) -> list[JsonDict]:
             return "unscored"
         return "unresolved" if "unresolved" in directions else "same_order"
 
-    grouped: dict[tuple, list[JsonDict]] = defaultdict(list)
+    grouped: dict[tuple[str, str | None, str, str, str, str], list[JsonDict]] = defaultdict(list)
     for row in rows.values():
         ctx = row["reaction_context"]
         key = (row["material_id"], row["element"], row["split"], ctx["site"], ctx["conditions"],
