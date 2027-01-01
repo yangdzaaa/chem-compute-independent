@@ -1836,6 +1836,32 @@ def test_receipt_types_and_repair_followup_replay_stdio(tmp_path):
         assert filled["same_failure"]["final_rate"] == 1
         assert complete["workflows"][0]["reused"] == ["g"]
 
+        # Distinct failures on one site, one node replacement, one live
+        # retry, one open window and a finished job with no scientific verdict.
+        moved = dict(last, scheduler_state="COMPLETED", node="replacement")
+        running = dict(last, fault_id="queue", attempt=1, scheduler_state="running", core_hours=0.5)
+        failed = dict(first, fault_id="disk", scheduler_state="FAILED", observed_s=200, core_hours=1)
+        window = dict(repair, fault_id="window", core_hours=3)
+        missing = dict(moved, fault_id="check", attempt=1, accepted=None, core_hours=1)
+        ledger = [first, moved, running, failed, window, missing, first, moved]
+        result = report(repairs=ledger)["efficiency"]
+        repairs = result["repairs"]
+        assert result["unique_valid"] == 0  # repair labels are not task result receipts
+        assert repairs["attempts"] == 6 and repairs["scientific_success"]["n"] == 5
+        assert repairs["pending"] == repairs["scientific_success"]["pending"] == 3
+        assert repairs["pending_followup"] == 2 and repairs["scientific_success"]["known_rate"] == 0.5
+        assert repairs["core_hours_bounds"] == [11.5, None]
+        assert repairs["same_failure"]["yes"] == 2
+        faults = {f["fault_id"]: f for f in repairs["faults"]}
+        assert faults["f"]["core_hours"] == 6 and faults["f"]["accepted"] is True
+        assert faults["disk"]["accepted"] is False
+        assert faults["queue"]["pending_reason"] == "open_allocation"
+        assert faults["queue"]["core_hours_bounds"] == [0.5, None]
+        assert faults["window"]["pending_reason"] == "followup_incomplete"
+        assert faults["check"]["pending_reason"] == "missing_scientific_decision"
+        running.update(scheduler_state="COMPLETED", core_hours=1)
+        assert report(repairs=ledger)["efficiency"]["repairs"]["core_hours_bounds"] == [12, 12]
+
 
 def test_diagnostic_bounds_match_all_label_completions():
     from itertools import product

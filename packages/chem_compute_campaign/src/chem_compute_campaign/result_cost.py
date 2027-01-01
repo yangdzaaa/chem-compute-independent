@@ -1387,6 +1387,14 @@ def _validate_repair(row: Mapping[str, object]) -> None:
             raise ValueError("invalid_repair_followup")
 
 
+def _open_repair_charge(row):
+    # Legacy repair ledgers give the cost of the attempt without a state.
+    # An explicitly active allocation, however, can still accrue more hours.
+    if row.get("scheduler_state"):
+        return _accounting_state({"JobState": row["scheduler_state"]}) in ACTIVE_STATES
+    return _state_label(row.get("state")) in _OPEN_ACCOUNTING_STATES
+
+
 def _repair_summary(records, closed):
     attempts = _unique(
         (dict(r, attempt=1) if isinstance(r, dict) and "attempt" not in r else r for r in records),
@@ -1419,7 +1427,20 @@ def _repair_summary(records, closed):
             recurred = False
         # Missing retry receipts have unknown cost, not zero. Keep the observed
         # charge as a lower bound even when the follow-up window has elapsed.
-        hours = _cost_bounds(history, "core_hours", not missing)
+        hours = _cost_bounds(history, "core_hours", not missing and not any(map(_open_repair_charge, history)))
+        accepted = decision if complete else None
+        pending_reason = None
+        if accepted is None:
+            if missing:
+                pending_reason = "missing_attempts"
+            elif _open_repair_charge(last):
+                pending_reason = "open_allocation"
+            elif last.get("acceptance_withdrawn") is True:
+                pending_reason = "acceptance_withdrawn"
+            elif not complete:
+                pending_reason = "followup_incomplete"
+            else:
+                pending_reason = "missing_scientific_decision"
         faults.append(
             dict(
                 fault_id=last["fault_id"],
@@ -1427,7 +1448,8 @@ def _repair_summary(records, closed):
                 latest_attempt=last["attempt"],
                 followup_complete=complete,
                 followup_until_s=last.get("followup_until_s"),
-                accepted=decision if complete else None,
+                accepted=accepted,
+                **({"pending_reason": pending_reason} if pending_reason else {}),
                 recurred=recurred,
                 missing_attempts=missing,
                 core_hours=hours[1],
@@ -1441,12 +1463,14 @@ def _repair_summary(records, closed):
         "attempts": len(attempts),
         "missing_attempts": missing_total,
         "faults": faults,
-        "pending": sum(not f["followup_complete"] for f in faults),
+        "pending": sum(f["accepted"] is None for f in faults),
+        "pending_followup": sum(not f["followup_complete"] for f in faults),
         "scientific_success": _outcomes([f["accepted"] for f in faults], closed),
         "same_failure": _outcomes([f["recurred"] for f in faults], closed),
         "core_hours": observed_hours,
         "core_hours_bounds": _cost_bounds(
-            attempts, "core_hours", closed and not missing_total, exact=observed_hours
+            attempts, "core_hours", closed and not missing_total and not any(map(_open_repair_charge, attempts)),
+            exact=observed_hours,
         ),
         "intervention_seconds": _stats(attempts, "human_s"),
         "intervention_seconds_bounds": _cost_bounds(

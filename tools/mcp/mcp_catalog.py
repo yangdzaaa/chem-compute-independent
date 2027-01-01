@@ -1594,7 +1594,10 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
                                 "fault_id, attempt, core_hours, accepted, recurred, "
                                 "followup_complete and optional followup_until_s and observed_s. "
                                 "Use booleans or null for recurred and followup_complete, finite "
-                                "nonnegative times and a contiguous attempt history per fault."
+                                "nonnegative times and a contiguous attempt history per fault. "
+                                "Supply scheduler_state for ongoing charges (core_hours is a lower bound). "
+                                "pending counts unresolved scientific outcomes; pending_followup counts "
+                                "incomplete follow-ups. See faults[].pending_reason."
                             ),
                         },
                         "reuse": {
