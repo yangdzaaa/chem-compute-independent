@@ -895,6 +895,88 @@ def _compact_diagnosis(diagnosis: JsonDict) -> JsonDict:
     }
 
 
+def _static_grid_option(path: Path, evidence: JsonDict) -> JsonDict:
+    """Only a regular grid can round-trip through a static mesh preview."""
+    import hashlib
+
+    from servers.vasp_input_compiler import observed_kpoints_mesh
+
+    result: JsonDict = {"status": "not_available"}
+    if path.is_symlink() or not path.is_file():
+        return result
+    try:
+        with path.open("rb") as stream:
+            raw = stream.read(65537)
+        if len(raw) > 65536:
+            return {"status": "manual_review"}
+        result.update(status="manual_review", sha256=hashlib.sha256(raw).hexdigest())
+        text = raw.decode()
+        lines = text.splitlines()
+        if len(lines) < 4 or lines[2].strip().lower()[:1] not in {"g", "m"}:
+            return result
+        # Do not silently drop an appended point/weight section or tetrahedra.
+        if any(line.split("!", 1)[0].split("#", 1)[0].strip() for line in lines[5:]):
+            return result
+        mesh = observed_kpoints_mesh(text)
+        if not mesh["mesh"] or len(mesh["mesh"]) != 3:
+            return result
+    except (ImportError, OSError, ValueError, IndexError, TypeError, OverflowError):
+        return result
+    if any(
+        evidence.get("input_" + key) not in (None, value)
+        for key, value in mesh.items()
+    ) or evidence.get("observed_mesh") not in (None, mesh["mesh"]):
+        return {**result, "status": "changed_since_grid_review"}
+    result.update(
+        status="outcar_grid_consistent" if evidence.get("status") == "consistent" else "input_only",
+        preview_parameters={
+            "kpoints_strategy": mesh["centering"].lower(), "kpoints": mesh["mesh"],
+            "shift": mesh["shift"], "expected_kpoints": mesh,
+        },
+    )
+    return result
+
+
+def _static_input_review(workdir: Path, diagnosis: JsonDict, source: JsonDict) -> JsonDict:
+    """Separate explicit method candidates from spin, occupation and ionic choices."""
+    check = diagnosis["method_check"]
+    values = source.get("values", {})
+    method = {
+        "ENCUT", "PREC", "EDIFF", "GGA", "METAGGA", "LASPH", "ADDGRID", "IVDW",
+        "LDAU", "LDAUTYPE", "LDAUL", "LDAUU", "LDAUJ", "LMAXMIX",
+        "LHFCALC", "HFSCREEN", "AEXX",
+    }
+    # Never splice an incomplete array/continued assignment into a child input.
+    proposed = {k: v for k, v in values.items() if k in method}
+    if any(not v or len(v) > 1024 or "\\" in v or "\x00" in v for v in proposed.values()):
+        proposed = {}
+    checked = set(check["checked"])
+    echoed = set(check["echo_only"])
+    return {
+        "scope": "explicit_parent_declarations_not_automatically_applied",
+        "requires_user_review": True,
+        "expected_structure_sha256": diagnosis["terminal_geometry_review"]["contcar_sha256"],
+        "source_outcar_sha256": diagnosis["outcar_summary"]["source_sha256"],
+        "incar_sha256": source.get("sha256"),
+        "method_option": {
+            "incar_overrides": proposed,
+            "outcar_checked": sorted(proposed.keys() & checked),
+            "echo_only": sorted(proposed.keys() & echoed),
+            "input_only": sorted(proposed.keys() - checked - echoed),
+        },
+        "separate_choices": {
+            k: v for k, v in values.items()
+            if k in {"ISPIN", "LSORBIT", "LNONCOLLINEAR", "NUPDOWN", "NELECT",
+                     "ISMEAR", "SIGMA", "LDIPOL", "IDIPOL", "DIPOL"} and len(v) <= 128
+        },
+        "initial_magmom_declared": "MAGMOM" in values,
+        "not_in_method_option": sorted(
+            k for k in values.keys() - proposed.keys() if re.fullmatch(r"[A-Z][A-Z0-9_]{0,40}", k)
+        )[:128],
+        "grid_option": _static_grid_option(workdir / "KPOINTS", diagnosis["trajectory_health"]["kpoints"]),
+    }
+
+
 def vasp_recovery_advice(
     workdir: Path, *, remote_file_metadata: object | None = None,
     bonds: list[JsonDict] | None = None, adsorbate_indices_1based: list[int] | None = None,
@@ -909,10 +991,12 @@ def vasp_recovery_advice(
 
     from servers.vasp_convergence import vasp_diagnose_convergence
 
+    source: JsonDict = {}
     shared_iterations = ionic_iterations
     locate = compact or any((candidate_iteration, previous_workdir, ionic_iterations, candidate_manifest_path))
     options = {
         "workdir": str(workdir), "capture_restart_frame": True,
+        "_static_input_collector": source if include_static_recommendation and remote_file_metadata is None else None,
         "_locate_force_frames": locate, "_candidate_iteration": candidate_iteration, "_compact_recovery": compact,
         "bonds": bonds or [], "adsorbate_indices_1based": adsorbate_indices_1based or [],
     }
@@ -1129,6 +1213,8 @@ def vasp_recovery_advice(
         **({"step_review": review} if locate else {}),
         **({"static_recommendation": static} if include_static_recommendation else {}),
     }
+    if static:
+        result["static_input_review"] = _static_input_review(workdir, diagnosis, source)
     if candidate_iteration:
         from servers.vasp_force_identity import selected_candidate
 

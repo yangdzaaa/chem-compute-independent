@@ -432,9 +432,12 @@ def vasp_diagnose_convergence(arguments: JsonDict, *, observe_outcar: Callable[[
     ) if oszicar_path.is_file() else None
     duplicate_keys: set[str] = set()
     input_path = Path(workdir) / "INCAR" if workdir else None
-    incar = incar_values(
-        input_path.read_text(encoding="utf-8", errors="replace"), conflicts=duplicate_keys,
-    ) if input_path and input_path.is_file() else {}
+    raw_input = input_path.read_bytes() if input_path and input_path.is_file() else b""
+    incar = incar_values(raw_input.decode("utf-8", errors="replace"), conflicts=duplicate_keys)
+    # Private collector: the advice and method check must use the same bytes.
+    collector = arguments.get("_static_input_collector")
+    if isinstance(collector, dict) and raw_input and input_path and not input_path.is_symlink():
+        collector.update(values=incar, sha256=hashlib.sha256(raw_input).hexdigest())
     if not incar and arguments.get("incar_text"):
         incar = incar_values(str(arguments["incar_text"]), conflicts=duplicate_keys)
     normalized_task_type = normalize_profile(optional_string(arguments.get("task_type")) or "")

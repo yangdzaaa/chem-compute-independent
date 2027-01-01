@@ -489,3 +489,79 @@ def test_step_review_binds_force_peak_to_reordered_shared_element(tmp_path, monk
     out.write_text(prefix + marker + "0.9 0.2 0.3\n" + rest.split("\n", 1)[1])
     mismatch = call("vasp_recovery_advice", **args)["step_review"]["atom_mapping"]
     assert "atoms" not in mismatch and mismatch["reason"] == "outcar_poscar_initial_geometry_mismatch"
+
+
+def test_static_parent_input_options_survive_directory_change_and_site_seed(tmp_path, local_compute):
+    from chem_compute_vasp.calculation_analysis import incar_values
+    from pymatgen.io.vasp.inputs import Kpoints
+
+    parent = tmp_path / "archive" / "relax-B"
+    parent.mkdir(parents=True)
+    table = (
+        " magnetization (x)\n # of ion      s      p      d      tot\n -----\n"
+        " 1 0 0 1.27 1.27\n 2 0 0 -0.31 -0.31\n -----\n tot 0 0 0.96 0.96\n"
+    )
+    run_files(parent, [.4, .3, .2, .15, .1, .01], stop=table + STOP)
+    params = (
+        "ENCUT = 530\nLDAU = T\nLDAUTYPE = 2\nLDAUL = 2 -1\nLDAUU = 4.1 0\n"
+        "LDAUJ = 0 0\nISPIN = 2\n"
+    )
+    incar, output, grid = (parent / name for name in ("INCAR", "OUTCAR", "KPOINTS"))
+    incar.write_bytes((incar.read_text() + params + "LMAXMIX=4;MAGMOM=1 -0.2\n").replace("\n", "\r\n").encode())
+    output.write_text(output.read_text().replace(
+        "NELM = 2", params + "number of ions NIONS = 2\nVRHFIN =Cu:\nVRHFIN =H:\nions per type = 1 1\n"
+        "generate k-points for: 8 6 1\nk-points in reciprocal lattice and weights:\n"
+        "0.0625 0.08333333 0 1\nNELM = 2",
+    ))
+    grid.write_text("MP\n0\nMonkhorst-Pack\n8 6 1\n0 0 0\n")
+    # One partially fixed atom in addition to the fixed support.
+    for name in ("POSCAR", "CONTCAR"):
+        (parent / name).write_text(POSCAR.replace("T T T", "F T T"))
+    original = {file: file.read_bytes() for file in parent.iterdir()}
+    advice = local_compute(parent, compact=True, include_static_recommendation=True)
+    review = advice["static_input_review"]
+    assert "MAGMOM" not in str(advice["diagnosis"])
+    assert review["incar_sha256"] == hashlib.sha256(original[incar]).hexdigest()
+    assert review["grid_option"]["sha256"] == hashlib.sha256(original[grid]).hexdigest()
+    assert review["grid_option"]["status"] == "outcar_grid_consistent"
+    assert review["initial_magmom_declared"] and review["separate_choices"]["ISPIN"] == "2"
+    option = review["method_option"]
+    assert "ENCUT" in option["outcar_checked"] and "LMAXMIX" in option["input_only"]
+    assert not set(option["incar_overrides"]).intersection({"MAGMOM", "ISPIN", "NSW", "IBRION", "EDIFFG"})
+
+    followup = advice["static_recommendation"]
+    args = dict(followup["arguments"])
+    assert args.pop("workdir") == str(parent)
+    assert args["expected_structure_sha256"] == review["expected_structure_sha256"]
+    plan = local_compute(
+        parent, followup["tool"], **args, periodic_boundary_flags=[True, True, False],
+        maximum_reciprocal_spacing_inv_angstrom=.5,
+        magnetic_order={"mode": "relaxed_sites", "expected_source_outcar_sha256": review["source_outcar_sha256"]},
+    )["application_plan"]
+    preview = plan["preview_parameters"]
+    assert "LDAU" not in preview["incar_overrides"] and preview["kpoints"] == [3, 3, 1]
+    preview.update(review["grid_option"]["preview_parameters"])
+    preview["incar_overrides"].update(option["incar_overrides"])
+    child = tmp_path / "selected"
+    result = local_compute(child, plan["preview_tool"], **preview)
+    assert result["status"] == "preview" and not child.exists()
+    preview["parameter_reasons"] = {
+        key: f"合成示例核对静态任务的 {key} 选择与预览一致。" for key in result["missing_incar_parameter_reasons"]
+    }
+    written = local_compute(child, plan["preview_tool"], **dict(preview, write=True))
+    assert written["status"] == "partial"  # no potential file
+    assert (child / "POSCAR").read_bytes() == original[parent / "CONTCAR"]
+    active = incar_values((child / "INCAR").read_text())
+    assert active["MAGMOM"] == "1.27 -0.31" and active["ISPIN"] == "2" and active["NSW"] == "0"
+    assert option["incar_overrides"].items() <= active.items()
+    generated = Kpoints.from_file(child / "KPOINTS")
+    assert generated.style.name == "Monkhorst" and list(generated.kpts[0]) == [8, 6, 1]
+    assert {file: file.read_bytes() for file in parent.iterdir()} == original
+
+    # A different task's grid cannot be presented as this run's reusable input.
+    grid.write_text("Gamma\n0\nGamma\n8 6 1\n0 0 0\n")
+    mismatch = local_compute(parent, include_static_recommendation=True)
+    assert mismatch["static_recommendation"] is None and "static_input_review" not in mismatch
+    grid.unlink()
+    no_grid = local_compute(parent, include_static_recommendation=True)
+    assert no_grid["static_input_review"]["grid_option"] == {"status": "not_available"}

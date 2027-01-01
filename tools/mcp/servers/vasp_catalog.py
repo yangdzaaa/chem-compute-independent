@@ -2093,7 +2093,11 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
                     "description": (
                         "Return static_recommendation, a read-only vasp_recommend_task_settings call "
                         "bound to the checked CONTCAR bytes, only for a verified local relaxation endpoint. "
-                        "Supply the physical periodic axes before requesting a mesh preview."
+                        "Supply the physical periodic axes before requesting a mesh preview. "
+                        "Review static_input_review separately: for the same structure digest only, "
+                        "merge selected method_option.incar_overrides into the preview overrides and "
+                        "optionally use grid_option.preview_parameters instead of the new mesh. "
+                        "Input declarations are not automatically inherited; confirm spin and occupation separately."
                     ),
                 },
                 "step_forecast": _step_forecast_schema(),
