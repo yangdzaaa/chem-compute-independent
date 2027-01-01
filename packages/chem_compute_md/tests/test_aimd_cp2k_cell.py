@@ -159,3 +159,44 @@ def test_single_point_xyz_must_agree_with_literal_input(tmp_path):
             assert (await review("bohr.db"))["status"] == "matched"
 
     asyncio.run(run())
+
+
+def test_stale_suffix_cannot_publish_static_files_until_explicit_refresh(tmp_path):
+    first = _source(tmp_path, 1)
+    (tmp_path / "md.cell").write_text(_COMPACT + _ROW0)
+    (tmp_path / "late.xyz").write_text("2\ni=0, time=0, E=-4\nO 2 1 1\nH 4 1 1\n")
+    (tmp_path / "late.cell").write_text(_TRANSPOSED + _ROW1.replace("1 1 6", "0 0 6"))
+    late = dict(first, path="late.xyz", cell_path="late.cell", step_offset=1, time_offset_fs=1)
+
+    async def run():
+        async with _router(tmp_path) as client:
+            async def query(op, **args):
+                return await _call(
+                    client, tmp_path, op, store_path="cp.db", execute=op not in {"frame", "inspect"}, **args
+                )
+
+            assert _ok(await query("ingest", segments=[first, late]))["frame_count"] == 2
+            with sqlite3.connect(tmp_path / "cp.db") as db:
+                db.execute("UPDATE segments SET audit=json_set(audit, '$.parser_version', ?) WHERE idx=1",
+                           ("chem.compute.md.native-evidence.v3",))
+            db.close()
+            assert _ok(await query("inspect"))["parser_refresh_from_segment"] == 1
+            assert _ok(await query("frame", step=1))["parser_refresh_from_segment"] == 1
+            before = (tmp_path / "cp.db").read_bytes()
+            options = dict(static_geometry_format="vasp", vasp_species_order=["H", "O"])
+            denied = await query("select", destination="mixed", options=dict(options, static_steps=[0, 1]))
+            assert "start_segment=1" in denied["result"]["message"]
+            assert "replace_changed_suffix=true" in denied["result"]["message"]
+            assert not (tmp_path / "mixed").exists()
+            assert (tmp_path / "cp.db").read_bytes() == before
+            _ok(await query("select", destination="early", options=dict(options, static_steps=[0])))
+            refreshed = _ok(await query("ingest", start_segment=1, replace_changed_suffix=True, segments=[late]))
+            assert refreshed["normalized_source_frames_read"] == 1
+            restored = _ok(await query("select", destination="mixed", options=dict(options, static_steps=[0, 1])))
+            latest = next(frame for frame in restored["frames"] if frame["step"] == 1)
+            atoms = read(tmp_path / "mixed" / latest["static_geometry"]["filename"], format="vasp")
+            assert atoms.get_chemical_symbols() == ["H", "O"]
+            assert atoms.cell.array == pytest.approx(np.array([[6, 0, 0], [2, 5, 0], [1, .5, 4]]))
+            assert atoms.positions == pytest.approx(np.array([[4, 1, 1], [2, 1, 1]]) * units.Bohr)
+
+    asyncio.run(run())

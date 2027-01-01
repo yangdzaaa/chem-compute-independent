@@ -989,6 +989,21 @@ def export_aimd_frames(
             manifest["prior_event_manifest_sha256"] = sorted(prior_event_manifests)
         for target in entries:
             frame = read_selection_identity(connection, metadata, target["step"])
+            stale = metadata.get("parser_refresh_from_segment")
+            if (request.static_geometry_format and stale is not None
+                    and frame["source"]["segment"] >= stale):
+                # Historic .cell readers, for example, can return a transposed
+                # lattice despite unchanged files. Leave read-only inspection
+                # and independently verified earlier segments available.
+                repair = (
+                    "rebuild gap repairs in a new store from the original segments"
+                    if stale and any(s["source"].get("fill_missing_steps") for s in metadata["segments"][stale:])
+                    else f"ingest the original suffix with start_segment={stale}, replace_changed_suffix=true "
+                         "and expected_last_step for each sealed segment"
+                )
+                raise ValueError(
+                    f"static step {target['step']} requires parser refresh: inspect the sources, then {repair}"
+                )
             manifest["frames"].append({**frame, **target})
         if event_page is None and (request.pair_event or request.interface_event):
             manifest["event_source_sha256"] = _event_source_digest(metadata["segments"])
