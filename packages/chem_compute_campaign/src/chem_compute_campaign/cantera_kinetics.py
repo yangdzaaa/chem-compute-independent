@@ -133,7 +133,11 @@ def cantera_schema(mode):
         from .cantera_rate_plot import CanteraRatePlot
 
         return CanteraRatePlot.model_json_schema()
-    raise ValueError("cantera_schema_requires_surface_mapped_compare_or_rate_plot")
+    if mode == "history_window":
+        from .cantera_rate_plot import CanteraHistoryWindow
+
+        return CanteraHistoryWindow.model_json_schema()
+    raise ValueError("cantera_schema_requires_surface_mapped_compare_rate_plot_or_history_window")
 
 
 def _load_cantera():

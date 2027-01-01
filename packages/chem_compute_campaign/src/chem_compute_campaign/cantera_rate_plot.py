@@ -1,9 +1,10 @@
-"""Read a supplied Cantera temperature comparison without reloading its mechanism."""
+"""Read supplied Cantera isotherms or transient samples without reloading the mechanism."""
 
 import csv
 import io
 import math
-from typing import Annotated, Literal
+from itertools import pairwise
+from typing import Annotated, Any, Literal
 
 from chem_compute_core.scientific_plot import (
     PlotAxis,
@@ -102,7 +103,7 @@ class _Sample(_Recorded):
     time_s: float = Field(ge=0)
 
 
-class _Prediction(_Recorded):
+class _SurfaceRecord(_Recorded):
     type: Literal["cantera_surface_transient"]
     kind: Literal["prediction"]
     engine: Literal["Cantera"]
@@ -112,8 +113,6 @@ class _Prediction(_Recorded):
     surface_phase: str
     temperature_k: float
     endpoint_kind: str
-    temperature_comparison: _Comparison
-    history: list[_Sample] = Field(min_length=1)
     initial_coverages: dict[str, float]
     product_carbon_atoms: dict[str, Annotated[float, Field(ge=0)]] | None = None
     selectivity_basis: str | None = None
@@ -121,6 +120,79 @@ class _Prediction(_Recorded):
     provenance: _Provenance
     standard_state: _StandardState
     rates: _Rates | None = None
+
+
+class _Prediction(_SurfaceRecord):
+    temperature_comparison: _Comparison
+    history: list[_Sample] = Field(min_length=1)
+
+
+class _TransientSample(_Sample):
+    rates: _Rates
+
+
+class _History(_SurfaceRecord):
+    history: list[_TransientSample] = Field(min_length=2)
+
+
+class CanteraHistoryWindow(Input):
+    """Approximate signed amounts per area at the reference temperature only, not yields."""
+
+    prediction: dict[str, Any] = Field(description="Original cantera_surface required_followups[0] including history.")
+    species: list[Name] = Field(min_length=1, description="Distinct gas species, including any consumed feed.")
+    start_s: float = Field(ge=0, description="Exact recorded sample time. Zero must have been sampled.")
+    end_s: float = Field(gt=0, description="Later recorded sample time, not a subsequent steady solve.")
+    formula: Literal["trapezoid"] = Field(description="Sum (r[i]+r[i+1])/2 * (t[i+1]-t[i]) over saved history.")
+
+
+def history_window(data: dict[str, Any]) -> dict[str, Any]:
+    request = CanteraHistoryWindow.model_validate(data)
+    result = _History.model_validate(request.prediction)
+    if (result.temperature_k <= 0 or result.units.get("temperature") != "K"
+            or result.units.get("pressure") != "Pa"
+            or result.units.get("gas_net_interface_production") != "kmol_m^-2_s^-1"
+            or result.units.get("gas_flux_resolution") != "kmol_m^-2_s^-1"
+            or result.mechanism not in result.provenance.mechanism_file_sha256
+            or result.endpoint_kind not in {"transient", "steady_solve"}):
+        raise ValueError("inconsistent_cantera_history_context")
+    if result.endpoint_kind == "transient" and result.rates != result.history[-1].rates:
+        raise ValueError("inconsistent_cantera_history_endpoint")
+    times = [sample.time_s for sample in result.history]
+    if any(b <= a for a, b in pairwise(times)):
+        raise ValueError("cantera_history_times_must_increase")
+    if request.start_s >= request.end_s or request.start_s not in times or request.end_s not in times:
+        raise ValueError("choose_two_increasing_recorded_cantera_sample_times")
+    window = result.history[times.index(request.start_s):times.index(request.end_s)+1]
+    feed = result.standard_state.gas_composition
+    names = request.species
+    if (len(set(names)) != len(names) or not set(names) <= feed.keys()
+            or any(not set(names) <= sample.rates.gas_species_net_production.keys()
+                   or not set(names) <= sample.rates.gas_flux_resolution.keys() for sample in window)):
+        raise ValueError("choose_distinct_gas_species_recorded_throughout_window")
+
+    def integrate(values: list[float]) -> float:
+        return math.fsum((a * .5 + b * .5) * dt for (a, b), dt in zip(pairwise(values), gaps, strict=True))
+
+    gaps = [b.time_s - a.time_s for a, b in pairwise(window)]
+    amounts = {k: integrate([p.rates.gas_species_net_production[k] for p in window]) for k in names}
+    floors = {k: integrate([p.rates.gas_flux_resolution[k] for p in window]) for k in names}
+    if not all(math.isfinite(v) for v in (*amounts.values(), *floors.values())):
+        raise ValueError("nonfinite_cantera_window")
+    return dict(
+        type="cantera_history_window", status="ok", solver_invocations=0,
+        formula=request.formula, sample_times_s=[p.time_s for p in window], max_sample_gap_s=max(gaps),
+        net_amount_per_area=amounts, amount_unit="kmol_m^-2", integrated_flux_resolution_per_area=floors,
+        net_status={k: ("unresolved" if abs(v) <= floors[k] else "net_production" if v > 0 else "net_consumption")
+                    for k, v in amounts.items()},
+        scope="signed_net_interface_exchange_from_saved_transient_samples_only",
+        integration_error="not_estimated; flux resolution is not quadrature accuracy",
+        yield_unavailable="fixed_reservoirs_without_inlet_and_outlet_flows",
+        temperature_k=result.temperature_k, pressure_pa=result.standard_state.gas_pressure_pa,
+        feed_mole_fractions={k: v for k, v in feed.items() if v > 0}, initial_coverages=result.initial_coverages,
+        subsequent_steady_solve_excluded=result.endpoint_kind == "steady_solve",
+        mechanism=result.mechanism, mechanism_file_sha256=result.provenance.mechanism_file_sha256,
+        prediction_sha256=digest(request.prediction), scientific_qualification="not_assessed",
+    )
 
 
 def _point(row, name, steady, reference_rates):

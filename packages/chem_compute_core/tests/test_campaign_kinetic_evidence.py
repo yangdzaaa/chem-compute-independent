@@ -740,6 +740,34 @@ def test_molecular_consumer_checks_signed_modes_and_segment_identity(run):
     assert run(data) == baseline
 
 
+def test_cantera_window_integrates_signed_history_not_steady_endpoint(run):
+    pytest.importorskip("cantera")
+    cfg = example("cantera-surface-native")["cantera_surface"]
+    cfg.update(temperature_k=800, steady_state=True, time_s=1e-7, sample_times_s=[0, 1e-9, 1e-8],
+               gas_mole_fractions=dict(CH4=.1, O2=.2, AR=.69, CO=.01))
+    result = run(dict(cantera_surface=cfg))
+    payload = example("cantera-history-window")
+    window = payload["cantera_history_window"]
+    window.update(prediction=result, start_s=1e-9, end_s=1e-7)
+    assert "formula" in run(dict(cantera_schema="history_window"))["required"]
+    table = run(payload)
+    assert table["solver_invocations"] == 0 and table["subsequent_steady_solve_excluded"]
+    assert table["amount_unit"] == "kmol_m^-2" and table["sample_times_s"] == [1e-9, 1e-8, 1e-7]
+    assert table["net_status"] == {"CO": "net_consumption", "CO2": "net_production"}
+    for name in ("CO", "CO2"):
+        a, b, c = [row["rates"]["gas_species_net_production"][name] for row in result["history"][1:]]
+        assert c != result["rates"]["gas_species_net_production"][name]
+        expected = (a+b)*4.5e-9 + (b+c)*4.5e-8
+        assert table["net_amount_per_area"][name] == pytest.approx(expected, abs=0, rel=1e-12)
+    window["start_s"] = 2e-9
+    run(payload, "choose_two_increasing_recorded_cantera_sample_times")
+    window["start_s"] = 0
+    result["history"].pop(0)
+    run(payload, "choose_two_increasing_recorded_cantera_sample_times")
+    result["history"][1]["time_s"] = 1e-9
+    run(payload, "cantera_history_times_must_increase")
+
+
 def test_cantera_product_shares_do_not_mix_transient_times(run):
     pytest.importorskip("cantera")
     cfg = example("cantera-surface-native")["cantera_surface"]

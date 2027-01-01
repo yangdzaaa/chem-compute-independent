@@ -2509,6 +2509,18 @@ To compare product rates, set `temperature_k: 800` and add `"additional_temperat
 
 Keep the parent prediction when handing off `temperature_comparison`: its `provenance` gives the Cantera version, mechanism and file hashes, and `standard_state` gives the feed. Read `sampling` before plotting. For each named gas, `gas_flux_status` distinguishes resolved net production from net consumption and unresolved flux (including zero). Neither a positive number below resolution nor a share in a resolved total proves that an individual product is formed. Check `steady.requested` and `steady.status` separately: passing the endpoint residual is not a stability test.
 
+### Cantera 瞬态时间窗 · 两产物累计净生成量与进料净消耗
+
+**Fragment:** 以已有 `cantera_surface` 的完整 `required_followups[0]` 替换 `prediction`。先查 `history[].time_s`，选择实际记录过的起止秒数。若想从零算起，运行时在 `sample_times_s` 显式保留 0。通过 `{"cantera_schema":"history_window"}` 查输入。
+
+```json mcp=chem_compute_campaign_plan_followups case=cantera-history-window
+{"task":{"task_family":"microkinetics","task_id":"window","gate_status":"PASS",
+  "handoff":{"cantera_history_window":{"prediction":{},"species":["CO","CO2"],
+    "start_s":0.00001,"end_s":0.0001,"formula":"trapezoid"}}}}
+```
+
+仅当采用梯形公式时使用。按每一段的实际时差对带符号气相净速率积分，`net_amount_per_area` 单位 kmol/m²；入口已有 CO 时，负值表示该窗内净消耗，不再扣一次进料。仅使用参考温度的瞬态样本，后续稳态解不作为末样本。核对 `sample_times_s` 和 `max_sample_gap_s`；稀疏采样可能漏掉尖峰或反号，应加密复算验证。`integrated_flux_resolution_per_area` 只是对通量分辨率同法积分，不是积分误差界。不能据此推得总产量、收率或转化率。
+
 ### Cantera 已有温度扫描结果 · 不同进料下的净生成速率图与竞争产物选择性（甲烷生成 CO 和 CO2 的份额与转化率边界）
 
 只读查询，不需要重新加载机理或运行 Cantera。把原 `cantera_surface` 结果的 **完整** `required_followups[0]` 作为下例的 `prediction` 对象，保留 `temperature_comparison`、单位、机理与来源。先用同一工具的 `handoff: {"cantera_schema":"rate_plot"}` 查字段。
