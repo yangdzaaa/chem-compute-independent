@@ -71,6 +71,8 @@ def capture_profile(
                 "observed_time_range_ps",
                 "observed_duration_ps",
                 "validated_step_clock",
+                "msd_sampling",
+                "trajectory_source",
                 "duplicates_removed",
                 "sampling_tick_ps",
                 "hydrogen_entry_follow_up",
@@ -79,6 +81,14 @@ def capture_profile(
             )
             if k in run
         }
+        if "block_msd" in row:
+            for engine in ("openmm", "gromacs"):
+                binding = run.get(f"{engine}_binding", {})
+                if binding.get("trajectory_sha256"):
+                    row["trajectory_source"] = dict(
+                        engine=engine, trajectory_sha256=binding["trajectory_sha256"],
+                        binding_status=binding.get("status"),
+                    )
         if edges is not None and (
             "residence_lags" in run
             or (

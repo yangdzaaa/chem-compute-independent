@@ -122,6 +122,40 @@ def _mean_fit(curve: Record, dimensions: int, fit_ps: list[float]) -> Record:
     return info
 
 
+def condition_lags(rows: list[Record]) -> Record:
+    """Align already computed condition curves without pooling seeds across conditions."""
+    motions = [row["msd_comparison"] for row in rows]
+    if any(m["status"] != "common_grid" for m in motions):
+        return dict(status="condition_curve_unavailable")
+    lags = sorted(set.intersection(*(set(m["lag_ps"]) for m in motions)))
+    if not lags:
+        return dict(status="no_shared_lags", lag_ps=[])
+    keys = ("observable", "mobile_atom_indices", "mobile_site_summary", "molecules", "molecule_blocks")
+    reference = motions[0]
+    series = []
+    for row, motion in zip(rows, motions, strict=True):
+        values = dict(zip(motion["lag_ps"], motion["msd_nm2"], strict=True))
+        series.append(dict(
+            label=row["label"],
+            msd_nm2=[values[t] for t in lags],
+            matches_reference_selection=(
+                all(motion[k] == reference[k] for k in keys)
+                and motion["replicas"][0]["drift_reference_atom_indices"]
+                == reference["replicas"][0]["drift_reference_atom_indices"]
+            ),
+        ))
+    return dict(
+        status="common_lags",
+        basis=reference["basis"],
+        component=reference["component"],
+        lag_ps=lags,
+        conditions=series,
+        scope="Exact measured lag times, not absolute times or frame numbers. No interpolation "
+        "or pooling across conditions. Fits remain condition-specific. Check system identity, "
+        "thermodynamic ensemble and sampling windows separately.",
+    )
+
+
 def compare_msd(
     runs: list[Record],
     *,

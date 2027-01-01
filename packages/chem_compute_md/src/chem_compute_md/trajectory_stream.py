@@ -1963,6 +1963,28 @@ def density(
         from chem_compute_md.msd_sites import record_sites
 
         record_sites(result["block_msd"], options, stride, direction, tracers, centers)
+        if step_clock and "step_interval" in cadence:
+            from chem_compute_md.online import step_time
+
+            # The verified uniform saved grid includes frames skipped by stride.
+            # raw excludes the discarded prefix; only full blocks enter the MSD.
+            gap = cadence["step_interval"]
+            start = last - (raw - 1) * gap
+            end = start + (selected - 1) * stride * gap
+            complete = selected - selected % width
+            used_end = start + (complete - 1) * stride * gap
+            result["msd_sampling"] = dict(
+                saved_interval_steps=gap,
+                selected_interval_steps=stride * gap,
+                selected_interval_ps=result["block_msd"]["lag_ps"][0],
+                selected_step_range=[start, end],
+                selected_time_range_ps=[step_time(start, step_clock), step_time(end, step_clock)],
+                complete_block_frames=complete,
+                complete_block_step_range=[start, used_end],
+                complete_block_time_range_ps=[
+                    step_time(start, step_clock), step_time(used_end, step_clock)
+                ],
+            )
     if elapsed_rdf:
         from chem_compute_md.online import elapsed_rdf_report
 

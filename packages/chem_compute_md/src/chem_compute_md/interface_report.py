@@ -764,6 +764,10 @@ def compare_profiles(
         )
     if alignment_only:
         summary.update(detail="alignment", interpretation=rows[0]["alignment_scope"])
+    if len(rows) > 1 and msd_comparison and msd_comparison.get("shared_lags_only"):
+        from .msd_comparison import condition_lags
+
+        summary["msd_common_lags"] = condition_lags(rows)
     if motion_only:
         summary.update(
             detail="msd",

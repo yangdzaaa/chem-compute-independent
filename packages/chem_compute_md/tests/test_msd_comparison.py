@@ -352,3 +352,61 @@ def test_shared_physical_lags_stdio(tmp_path):
             assert [g["value"] for g in plot["guides"]] == [0.5, 1.5]
 
     asyncio.run(invoke())
+
+
+def test_saved_conditions_keep_distinct_clocks_and_compare_only_physical_lags(tmp_path):
+    from chem_compute_md.interface import analyze_segments
+    from chem_compute_md.interface_report import compare_profiles
+
+    _inputs(tmp_path)
+    _walk(tmp_path / "walk-a.trr", 0.125, spacing=0.25, save_every=5)
+    _walk(tmp_path / "walk-b.trr", 0.25, spacing=0.5, save_every=2)
+
+    def run(path, dt, gap, stride):
+        return analyze_segments(
+            [str(tmp_path / path)],
+            str(tmp_path / "top.gro"),
+            detail="msd",
+            seed=7,
+            step_clock=dict(first_step=0, dt_ps=dt, origin_ps=0, max_step_gap=gap),
+            discard_ps=0.5,
+            stride=stride,
+            block_frames=5,
+            msd_block_max_lag_frames=4,
+            msd_directional=dict(mobile_atoms=[1, 2]),
+        )
+
+    first = run("walk-a.trr", 0.05, 5, 3)
+    second = run("walk-b.trr", 0.25, 2, 1)
+    report = compare_profiles(
+        [first, second],
+        [dict(label="A"), dict(label="B")],
+        None,
+        msd_comparison=dict(basis="lab", component="total", shared_lags_only=True),
+    )
+    a, b = report["conditions"]
+    assert a["runs"][0]["msd_sampling"] == dict(
+        saved_interval_steps=5,
+        selected_interval_steps=15,
+        selected_interval_ps=0.75,
+        selected_step_range=[10, 385],
+        selected_time_range_ps=[0.5, 19.25],
+        complete_block_frames=25,
+        complete_block_step_range=[10, 370],
+        complete_block_time_range_ps=[0.5, 18.5],
+    )
+    assert b["runs"][0]["msd_sampling"]["selected_interval_ps"] == 0.5
+    common = report["msd_common_lags"]
+    assert common["lag_ps"] == [1.5]
+    for row, original, index in zip(common["conditions"], (a, b), (1, 2), strict=True):
+        assert row["label"] == original["label"] and row["matches_reference_selection"]
+        assert row["msd_nm2"] == [original["msd_comparison"]["msd_nm2"][index]]
+
+    # Matching time alone is not proof that the tracer or drift reference agrees.
+    from chem_compute_md.msd_comparison import condition_lags
+
+    motion = b["msd_comparison"]
+    motion["replicas"][0]["drift_reference_atom_indices"] = [0]
+    assert not condition_lags([a, b])["conditions"][1]["matches_reference_selection"]
+    motion["lag_ps"] = [t + 1e-10 for t in motion["lag_ps"]]
+    assert condition_lags([a, b]) == dict(status="no_shared_lags", lag_ps=[])
