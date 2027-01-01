@@ -26,17 +26,9 @@ def verified_site_atoms(source, row):
     return selected_atom_indices(source["symbols"], selection)
 
 
-def structure_check(raw, source, rows):
+def ordered_geometry_check(structure, frame):
     import numpy as np
-    from pymatgen.io.vasp.inputs import Poscar
 
-    text = raw.decode("utf-8")
-    if text.splitlines()[5].split()[0].isdigit():
-        return {"status": "unknown", "reason": "explicit_elements_required"}
-    structure = Poscar.from_str(text, read_velocities=False).structure
-    if [s.specie.symbol for s in structure] != source["symbols"]:
-        return {"status": "conflict", "reason": "element_order_mismatch"}
-    frame = source.get("dos_frame", source)
     if "fractional" not in frame:
         return {"status": "unknown", "reason": "dos_calculation_structure_unavailable"}
     tolerance = 1e-5
@@ -53,6 +45,22 @@ def structure_check(raw, source, rows):
     result = {"tolerance_angstrom": tolerance, "max_displacement_angstrom": max(distances)}
     if max(distances) > tolerance:
         return {**result, "status": "conflict", "reason": "ordered_positions_mismatch"}
+    return {**result, "status": "matched"}
+
+
+def structure_check(raw, source, rows):
+    from pymatgen.io.vasp.inputs import Poscar
+
+    text = raw.decode("utf-8")
+    if text.splitlines()[5].split()[0].isdigit():
+        return {"status": "unknown", "reason": "explicit_elements_required"}
+    structure = Poscar.from_str(text, read_velocities=False).structure
+    if [s.specie.symbol for s in structure] != source["symbols"]:
+        return {"status": "conflict", "reason": "element_order_mismatch"}
+    frame = source.get("dos_frame", source)
+    result = ordered_geometry_check(structure, frame)
+    if result["status"] != "matched":
+        return result
     sites = {}
     for row in rows:
         try:

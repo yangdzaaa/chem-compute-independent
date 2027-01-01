@@ -257,9 +257,10 @@ def site_dos_curves(root, sample, options, *, verified=None):
     if spin_control := dos_spin_control(run):
         info["nupdown"] = spin_control
     if options.get("energy"):
-        from chem_compute_vasp.electronic_adsorption import energy_fields
+        from chem_compute_vasp.electronic_adsorption import dos_energy_alignment, energy_fields
 
         info.update(energy_fields(run))
+        info["dos_energy_alignment"] = dos_energy_alignment(run, info.get("dos_frame", {}), info["total_ev"])
     rows = []
     for selection in options["selections"]:
         base = {"id": sample["id"], "source_sha256": sample["source_sha256"], **selection}
@@ -1144,7 +1145,7 @@ def dos_batch(root: Path, options: dict, *, reuse=None, cache=None) -> dict[str,
                             return source, by_selection
 
                         source, records = cache.selections(
-                            ["dos_curves.v10", physical_key, context], recipe["selections"], read_missing
+                            ["dos_curves.v11", physical_key, context], recipe["selections"], read_missing
                         )
                         return json.dumps(summarize_dos(source, records, recipe), allow_nan=False)
                     return cached_rows(
@@ -1155,7 +1156,7 @@ def dos_batch(root: Path, options: dict, *, reuse=None, cache=None) -> dict[str,
                     )
 
                 info, records = json.loads(
-                    cache.get(["dos.v18", physical_key, recipe], compute) if cache else compute()
+                    cache.get(["dos.v19", physical_key, recipe], compute) if cache else compute()
                 )
                 unchanged([verified])
                 if cache:

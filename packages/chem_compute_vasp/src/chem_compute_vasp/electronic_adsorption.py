@@ -15,6 +15,35 @@ from chem_compute_core.runtime_support import JsonDict
 from chem_compute_vasp.electronic_compatibility import method_evidence
 
 
+def dos_energy_alignment(run, frame, total_ev):
+    """Compare the DOS calculation with the step used by Vasprun.final_energy."""
+    from copy import copy
+
+    from chem_compute_vasp.electronic_sources import ordered_geometry_check
+
+    n = len(run.ionic_steps)
+    index = frame.get("calculation_1based")
+    result = dict(dos_calculation_1based=index, energy_calculation_1based=n, final_total_ev=total_ev)
+    if not index or index > n or "fractional" not in frame:
+        return {**result, "status": "unknown", "reason": "dos_energy_frame_unavailable"}
+    if index != n:
+        # Use the same VASP e_0 correction as for the final energy. Never
+        # substitute the earlier energy for the final adsorption-energy term.
+        prefix = copy(run)
+        prefix.ionic_steps = run.ionic_steps[:index]
+        energy = prefix.final_energy
+        result["dos_total_ev"] = float(energy) if math.isfinite(energy) else None
+        last = run.ionic_steps[-1].get("structure")
+        result["geometry"] = ordered_geometry_check(last, frame) if last is not None else {"status": "unknown"}
+        return {**result, "status": "different_calculations", "reason": "dos_not_final_calculation"}
+    result["dos_total_ev"] = total_ev
+    # The study also uses finalpos for its geometry fingerprint.
+    result["geometry"] = ordered_geometry_check(run.final_structure, frame)
+    if result["geometry"]["status"] != "matched":
+        return {**result, "status": "conflict", "reason": "dos_finalpos_mismatch"}
+    return {**result, "status": "matched"}
+
+
 def energy_fields(run):
     def finite(value):
         return float(value) if value is not None and math.isfinite(value) else None
@@ -470,9 +499,8 @@ def study(root, config, base, metadata, audit, rows, units, dataset_blockers, *,
             if "adsorption" in audit[key]["issues"]:
                 raise ValueError(audit[key]["issues"]["adsorption"])
             checks = base.get("source_checks", {}).get(key, {})
-            if checks.get("structure", {}).get("status") != "matched":
-                raise ValueError("adsorbed_structure_unchecked")
             ads = sources[key]
+            alignment = obs["dos_energy_alignment"] = ads.get("dos_energy_alignment", {})
             if "metal_site" in config["study"]:
                 from pymatgen.core import Element
 
@@ -491,6 +519,10 @@ def study(root, config, base, metadata, audit, rows, units, dataset_blockers, *,
             obs["clean_structure_fingerprint"] = structure_context(clean)
             obs["isolated_structure_fingerprint"] = structure_context(gas)
             obs["terms_ev"] = [r["total_ev"] for r in (ads, clean, gas)]
+            if alignment.get("status") != "matched":
+                raise ValueError(alignment.get("reason", "dos_energy_frame_unavailable"))
+            if checks.get("structure", {}).get("status") != "matched":
+                raise ValueError("adsorbed_structure_unchecked")
             # Keep the raw terms for review, but do not assign a difference to
             # a task or site contradicted by its supplied receipt.
             if "receipt" in checks and checks["receipt"].get("status") != "matched":

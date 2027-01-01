@@ -378,3 +378,40 @@ def test_method_and_energy_mismatch(tmp_path):
     assert not result["associations"]
     assert "method_incompatible" in result["summary"]["blockers"]
     assert "method_mismatch:ENCUT" in result["observations"][0]["reason"]
+
+
+def test_study_separates_earlier_dos_from_final_adsorption_terms(tmp_path):
+    from copy import deepcopy
+    from xml.etree import ElementTree as ET
+
+    args = inputs(tmp_path)
+    for sample, case in zip(args["dos_batch"]["samples"], ("geometry", "energy", "same", "final"), strict=True):
+        path = tmp_path / sample["path"]
+        model = ET.parse(path)
+        tail = deepcopy(model.find("calculation"))
+        if case != "final":
+            tail.remove(tail.find("dos"))
+        if case == "geometry":
+            # Keep the supplied POSCAR and finalpos frozen at the DOS geometry.
+            tail.find("structure/varray")[1].text = ".6 .5 .5"
+        if case == "energy":
+            for field in tail.findall(".//energy/i"):
+                field.text = "-11"
+        model.getroot().insert(list(model.getroot()).index(model.find("calculation")) + 1, tail)
+        model.write(path)
+        sample["source_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+
+    data = load_mcp_module("servers.electronic_post").sumo_band_dos_render(args)
+    study = data["adsorption_study"]
+    rows = study["observations"]
+    assert all(check["structure"]["status"] == "matched" for check in data["source_checks"].values())
+    assert [r["delta_e_ev"] for r in rows] == [None, None, None, -4]
+    assert [r["reason"] for r in rows[:3]] == ["dos_not_final_calculation"] * 3
+    assert rows[0]["dos_energy_alignment"]["geometry"]["max_displacement_angstrom"] == pytest.approx(.4)
+    assert rows[1]["terms_ev"] == [-11, -10, -2]
+    assert rows[1]["dos_energy_alignment"]["dos_total_ev"] == -14
+    assert rows[1]["dos_energy_alignment"]["geometry"]["status"] == "matched"
+    assert [o["dos_energy_alignment"]["dos_calculation_1based"] for o in rows] == [1, 1, 1, 2]
+    assert all(o["dos_energy_alignment"]["energy_calculation_1based"] == 2 for o in rows)
+    assert study["summary"]["valid_energies"] == 1
+    assert not study["ml_handoff"]["labels"]
