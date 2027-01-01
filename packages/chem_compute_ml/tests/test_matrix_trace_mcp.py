@@ -83,7 +83,13 @@ def test_structure_aliases_cannot_define_independent_groups(
     pin = dict(receipt_path=str(saved_electronic), expected_file_sha256=hashlib.sha256(saved_electronic.read_bytes()).hexdigest())
     assert "leakage" in ml(dict(sparse, feature_matrix=pin))["message"]
     sparse["subjects"][0]["split"] = "train"
+    sparse["completion"] = dict(
+        budget=dict(cost_unit="credits", total=10, spent=0, reserved=0),
+        layer_costs=dict(fast=1, slow=5), max_parents=2,
+    )
     panel = ml(dict(sparse, feature_matrix=pin))["receipt"]
+    assert panel["completion"]["same_structure_review"] == {"1": {"slow": ["4"]}}
+    assert not panel["completion"]["selected"]
     assert panel["receipt_sha256"] == digest({k: v for k, v in panel.items() if k != "receipt_sha256"})
     assert panel["folds"]["1"] == panel["folds"]["4"]
     assert len(set(panel["structure_groups"].values())) == 3

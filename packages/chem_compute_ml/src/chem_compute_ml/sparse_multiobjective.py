@@ -7,11 +7,12 @@ from collections.abc import Callable
 from math import sqrt
 from statistics import fmean, median
 from sys import float_info
-from typing import Any, Literal, Protocol
+from typing import Annotated, Any, Literal, Protocol
 
 from chem_compute_core.runtime_support import JsonDict
 from pydantic import Field
 
+from chem_compute_ml.acquisition_continuation import AcquisitionBalance
 from chem_compute_ml.candidate_eligibility import ExactIdentifier, GroupKey
 from chem_compute_ml.grouped_regression import (
     Column,
@@ -73,6 +74,7 @@ class SparseObservation(_Record):
     sample_id: ExactIdentifier
     label: float
     label_evidence: LabelEvidence
+    completion_key: str | None = Field(default=None, pattern="^[a-f0-9]{64}$", exclude_if=lambda v: v is None)
     reaction_context: ReactionContext | None = Field(default=None, exclude_if=lambda value: value is None)
 
 
@@ -91,8 +93,17 @@ class SparseLayer(_Record):
     coverage: float | None = Field(default=None, gt=0, lt=1)
 
 
+class SparseCompletion(_Record):
+    """Review missing measurements only, not model-driven acquisition or execution."""
+
+    budget: AcquisitionBalance
+    max_parents: int = Field(ge=1, le=128)
+    layer_costs: dict[ExactIdentifier, Annotated[int, Field(ge=1)]]
+
+
 class SparseMultiobjective(_Record):
     operation: Literal["sparse_multiobjective_v1"]
+    completion: SparseCompletion | None = None
     subjects: list[SparseSubject] = Field(min_length=1, max_length=128)
     features: list[Column] | None = Field(default=None, min_length=1, max_length=128)
     feature_matrix: DescriptorMatrix | None = None
@@ -520,7 +531,107 @@ def _evaluate(
     return report
 
 
-def fit_sparse_multiobjective(raw: JsonDict) -> JsonDict:
+def _completion_plan(
+    panel: SparseMultiobjective, subjects: list[SparseSubject], groups: dict[str, str],
+    labels: dict[str, dict[str, SparseObservation]], binding: str, available: int,
+) -> JsonDict:
+    """One complete missing-objective bundle per family, cheapest first, no test or predicted values."""
+    options = panel.completion
+    if options is None or not panel.objectives or options.layer_costs.keys() != panel.objectives.keys():
+        raise ValueError("sparse_completion_requires_cost_per_objective")
+    # Bind incremental labels to this exact observation history, including the
+    # per-layer method and kind, not merely a matching set of subject names.
+    history = digest({k: [rows[sid].model_dump() for sid in sorted(rows)] for k, rows in labels.items()})
+    by_geometry: dict[tuple[str, str], list[str]] = defaultdict(list)
+    for subject in subjects:
+        if isinstance(subject, _ElectronicSubject):
+            for layer in panel.objectives:
+                if subject.sample_id in labels[layer]:
+                    by_geometry[subject.structure_sha256, layer].append(subject.sample_id)
+    aliases = {}
+    pending = []
+    for subject in subjects:
+        sid = subject.sample_id
+        missing = sorted(k for k in panel.objectives if sid not in labels[k])
+        if subject.split == "train" and missing:
+            if isinstance(subject, _ElectronicSubject):
+                linked = {k: by_geometry[subject.structure_sha256, k] for k in missing
+                          if (subject.structure_sha256, k) in by_geometry}
+                if linked:
+                    # A matching geometry suggests reuse review, never automatic transfer.
+                    aliases[sid] = linked
+                    continue
+            pending.append((sum(options.layer_costs[k] for k in missing), sid, missing))
+    owners = {s.sample_id: s for s in subjects}
+    selected = []
+    families = set()
+    remaining = available
+    unknown = sorted(k for k in panel.objectives if not labels[k])
+    for cost, sid, missing in sorted(pending):
+        if unknown or groups[sid] in families or cost > remaining:
+            continue
+        s = owners[sid]
+        selected.append(dict(
+            sample_id=sid, parent_id=s.parent_id, material_id=s.material_id, group=groups[sid],
+            descriptor_task_id=s.task_id, source_sha256=s.source_sha256, cost=cost,
+            structure_sha256=s.structure_sha256 if isinstance(s, _ElectronicSubject) else None,
+            missing_layers=missing,
+            completion_keys={k: digest([binding, history, sid, k]) for k in missing},
+        ))
+        families.add(groups[sid])
+        remaining -= cost
+        if len(selected) == options.max_parents:
+            break
+    return dict(
+        binding_sha256=binding, selected=selected, remaining_before_plan=available,
+        planned_cost=available - remaining, remaining_after_plan=remaining,
+        cost_unit=options.budget.cost_unit,
+        unknown_method_layers=unknown, same_structure_review=aliases,
+        status="review_only" if selected else "budget_exhausted" if not available
+        else "missing_layer_method" if unknown else "insufficient_budget" if pending
+        else "review_existing_structures" if aliases else "complete",
+        scope="Cheapest complete training bundles, then sample ID. No predictions, authorization or reservation. "
+              "Unselected rows remain pending. Evidence declared, original sources not verified.",
+    )
+
+
+def _restore_completion(
+    panel: SparseMultiobjective, subjects: list[SparseSubject], groups: dict[str, str],
+    previous: JsonDict, binding: str, ceiling: int,
+) -> int:
+    if (previous.get("method") != panel.operation
+            or previous.get("receipt_sha256") != digest({k: v for k, v in previous.items() if k != "receipt_sha256"})
+            or not isinstance(previous.get("completion"), dict)
+            or previous["completion"].get("binding_sha256") != binding):
+        raise ValueError("sparse_completion_previous_panel_mismatch")
+    prior = previous["completion"]
+    available = prior["remaining_before_plan"]
+    if type(available) is not int or not 0 <= available <= ceiling:
+        raise ValueError("sparse_completion_invalid_balance")
+    additions = {layer.key: layer.observations for layer in panel.layers}
+    for layer in panel.layers:
+        old = previous["layers"][layer.key]
+        if any(old[k] != v for k, v in layer.model_dump(exclude={"observations"}).items()):
+            raise ValueError("sparse_completion_layer_changed")
+        if additions[layer.key] and not old["observations"]:
+            raise ValueError("sparse_completion_requires_existing_method:" + layer.key)
+        layer.observations = [SparseObservation.model_validate(r) for r in old["observations"]]
+    labels = _observations(panel, groups)
+    plan = _completion_plan(panel, subjects, groups, labels, binding, available)
+    if not plan["selected"] or any(prior[k] != v for k, v in plan.items()):
+        raise ValueError("sparse_completion_no_matching_open_plan")
+    expected = {(row["sample_id"], k): token for row in plan["selected"] for k, token in row["completion_keys"].items()}
+    for layer in panel.layers:
+        for row in additions[layer.key]:
+            if not row.completion_key or expected.pop((row.sample_id, layer.key), None) != row.completion_key:
+                raise ValueError("sparse_completion_unplanned_or_mismatched_label")
+            layer.observations.append(row)
+    if expected:
+        raise ValueError("sparse_completion_incomplete_bundle")
+    return int(plan["remaining_after_plan"])
+
+
+def fit_sparse_multiobjective(raw: JsonDict, *, previous: JsonDict | None = None) -> JsonDict:
     panel = SparseMultiobjective.model_validate(raw)
     subjects = sorted(panel.subjects, key=lambda s: s.sample_id)
     features, vectors, spec, subjects = _descriptors(panel, subjects)
@@ -530,6 +641,18 @@ def fit_sparse_multiobjective(raw: JsonDict) -> JsonDict:
     for key in sorted(set(groups.values()) - order.keys()):
         order[key] = len(order)
     folds = {sid: order[group] for sid, group in groups.items()}
+    subject_sha = digest([dict(s.model_dump(), values=vectors[s.sample_id]) for s in subjects])
+    if panel.completion:
+        contract = {layer.key: layer.model_dump(exclude={"observations"}) for layer in panel.layers}
+        binding = digest([subject_sha, features, spec, contract, panel.model_dump(
+            exclude={"subjects", "features", "layers", "feature_matrix", "dataset"},
+        )])
+        ledger = panel.completion.budget
+        available = max(0, ledger.total - ledger.spent - ledger.reserved)
+        if previous is not None:
+            available = _restore_completion(panel, subjects, groups, previous, binding, available)
+    elif previous is not None:
+        raise ValueError("sparse_previous_panel_requires_completion")
     labels = _observations(panel, groups)
     layers = {
         layer.key: _evaluate(panel, layer, subjects, features, vectors, spec, labels, groups, folds)
@@ -575,7 +698,7 @@ def fit_sparse_multiobjective(raw: JsonDict) -> JsonDict:
         features=features, groups=groups, folds={k: folds[k] for k in training},
         test_subjects=held, calibration_subjects=calibration, layers=layers,
         joint_test=dict(complete_subjects=joint_test, independent_groups=joint_groups),
-        subject_sha256=digest([dict(s.model_dump(), values=vectors[s.sample_id]) for s in subjects]),
+        subject_sha256=subject_sha,
         fitted_layers=[k for k, layer in layers.items() if layer["status"] == "evaluated"],
         observation_count=sum(len(v) for v in labels.values()),
         objectives=panel.objectives, observed_pareto_ranks=rank(complete, scores) if panel.objectives else {},
@@ -588,6 +711,11 @@ def fit_sparse_multiobjective(raw: JsonDict) -> JsonDict:
         scope="Shared family leave-one-out. Only measured training labels enter ranks. "
               "Fold-local median and standardized ridge (alpha=1). Sources declared, not reread.",
     )
+    if panel.completion:
+        plan = _completion_plan(panel, subjects, groups, labels, binding, available)
+        if previous is not None:
+            plan.update(previous_receipt_sha256=previous["receipt_sha256"], completed=previous["completion"]["selected"])
+        result["completion"] = plan
     if panel.feature_matrix is not None:
         result["structure_groups"] = (
             {s.sample_id: s.structure_sha256 for s in subjects if isinstance(s, _ElectronicSubject)}

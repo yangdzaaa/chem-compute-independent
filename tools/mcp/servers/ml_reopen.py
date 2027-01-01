@@ -108,6 +108,11 @@ class GroupedParity(SavedRegression):
     plot: Literal["parity", "absolute_error"] = "parity"
 
 
+def previous_sparse_panel(project: Path, locator: JsonDict) -> JsonDict:
+    source = SavedRegression.model_validate(locator)
+    return _receipt(_read_project_json(project, source), operation="sparse_multiobjective_v1")
+
+
 def read_feedback(project: Path, source: SavedRegression) -> JsonDict:
     stored = _read_project_json(project, source)
     if "receipt" in stored:

@@ -66,6 +66,14 @@
 - `expansion` 是本操作的保守筛查建议。各关键层须事先给出 `max_group_mae`，各组不超限，测试特征均在训练范围内，分组和测试等权 MAE 都优于两条简单基线。指定配对层时还需测试配对齐全，按组等权优于配对基线。请求区间时还需上下文有支持且测试组覆盖达到要求。任何缺口均为 hold。满足时仅提示 review，仍需独立核验域外误差和计算成本。本例没有测试组，不支持扩算。
 - 需要复测新主体时，设置 `export_model=true`，将可拟合层的 `artifact` 及独立保存的 `artifact_sha256` 传给 `predict_grouped_v1` 的 `artifact` 和 `expected_sha256`，沿用特征顺序、名称和单位。预测不能替代实测排名。使用 DOS 矩阵做独立筛选时，已见主体、同组近亲及留出集旧观测不能作为新证据。已对齐多目标训练和联合预测继续使用原有 `multiobjective_matrix_v1` 与 `predict_multiobjective_v1`。
 
+## 有限预算内补齐实测目标
+
+在上例的 request 里加 `"completion":{"budget":{"cost_unit":"credit","total":14,"spent":1,"reserved":1},"layer_costs":{"high":4,"saddle":6},"max_parents":2}`。仅计算训练主体所有缺失目标的增量总成本，按成本、样本 ID 排序，每个连通组最多选一个主体。本例可用 12，s0、s6 各只缺 saddle，合计 12。信息补齐建议与 `expansion` 分开：没有独立测试时仍可做计划，但不是模型推荐扩算、授权、真实费用或计算提交。
+
+- 核对 `receipt.completion.selected` 的样本、任务、源和结构摘要；结构摘要只在绑定电子数据集时可用。若同一结构摘要的另一主体已有所缺层，先查 `same_structure_review`，不自动重复安排或复制标签。某目标层完全无观测时无方法依据，先按普通面板核实首个观测。
+- 保存本轮完整工具结果。材料、分区、描述符、层声明、目标、初始预算和单价保持原样；加 `request.previous_panel={"receipt_path":"项目内上轮结果绝对路径","expected_file_sha256":"文件字节摘要"}`。各层 `observations` **只传新增观测**，无新增传空数组。每个新增项含 `sample_id`、实际 `label`、原层同方法同单位 `label_evidence` 及对应 `completion_key`（来自 `selected[].completion_keys.<层键>`）。该键绑定面板与观测历史，不验证原始文件或物理状态。必须核对真实来源；不能把代理势结果当 DFT。
+- 仅在上一轮计划全部返回时按此法重训；未完成或失败不填零、不替换样本，不以此入口自动重试。回执的 `completed`、`previous_receipt_sha256` 和 `remaining_before_plan` 记录接续；只继承上一轮未分配额度。费用或保留额变化须重新核账并按完整实测面板另立计划。看到 `budget_exhausted` 时停止本预算计划，其他缺项仍在 `needs_labels`。重复提交旧回执只是重放，不是持久账本。
+
 要用上例的高保真层预测新主体，将同一份完整工具回执存为项目内 JSON，仍调用 `ml_train_evaluate_predictions`。将 `request` 设为：
 `{"operation":"predict_grouped_v1","artifact":{"receipt_path":"项目内回执绝对路径","expected_file_sha256":"保存时文件摘要","layer":"high"},"expected_sha256":"单独保留的 layers.high.artifact_sha256","features":[{"name":"distance","unit":"angstrom","source":"fixture geometry"}],"candidates":[{"sample_id":"new","values":[0.82]}]}`。
 只对原先已导出模型的层可用。也可沿用原 DOS 候选矩阵入口。核对 `reopened_training` 中的层、方法、参考态及 `unevaluated_layers`：路由结果为 `partial` 时只能复用其中可评估层，不能据此认定整个面板通过。完整回执不含原训练表，不能据此重建训练集或核实原始测量。

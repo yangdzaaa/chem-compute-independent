@@ -91,6 +91,7 @@ from servers.ml_reopen import (
     SavedRegression,
     SavedSparseLayer,
     parity_report,
+    previous_sparse_panel,
     read_table,
     reopen_electronic,
     reopen_explanation,
@@ -491,6 +492,10 @@ def tools() -> list[ToolSpec]:
                 "For structure-aware groups supply feature_matrix with dataset or its pinned electronic result. "
                 "Do not supply placeholder group, method or observation IDs. "
                 " Reports unscorable layers, grouped errors, paired baselines and measured-only Pareto ranks. "
+                " Optional completion={budget:{cost_unit,total,spent,reserved},layer_costs,max_parents} "
+                "reviews cheapest missing training bundles without model ranking. For a complete return "
+                "set previous_panel={receipt_path,expected_file_sha256}; repeat the same subjects, layer "
+                "definitions and budget with only new observations and their per-layer completion_key."
                 " Optional energy_contrast compares left minus right in eV when both energy_kind and each"
                 " paired observation reaction_context match. Supply degeneracy_ev before evaluation;"
                 " omit objectives to disable ranks. For a raw-unit linear comparison only set"
@@ -695,6 +700,8 @@ def _evaluation_schema() -> JsonDict:
         if model in (PredictGrouped, MultiobjectivePredict, MultiobjectiveFit, SparseMultiobjective):
             fields = (regression["$defs"]["MatrixRegression"] if model is MultiobjectiveFit else body)["properties"]
             fields["feature_matrix"] = {"oneOf": [fields["feature_matrix"], SavedElectronic.model_json_schema()]}
+        if model is SparseMultiobjective:
+            body["properties"]["previous_panel"] = SavedRegression.model_json_schema()
         if model is PredictGrouped:
             fields = body["properties"]
             fields["feature_matrices"] = {"oneOf": [
@@ -1063,7 +1070,10 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                         independent_validation=False,
                     )
                 if operation == "sparse_multiobjective_v1":
-                    sparse_receipt = fit_sparse_multiobjective(raw)
+                    parent = previous_sparse_panel(project, raw["previous_panel"]) if "previous_panel" in raw else None
+                    sparse_receipt = fit_sparse_multiobjective(
+                        {k: v for k, v in raw.items() if k != "previous_panel"}, previous=parent,
+                    )
                     if electronic is not None:
                         sparse_receipt.pop("receipt_sha256")
                         sparse_receipt["reopened_electronic"] = electronic

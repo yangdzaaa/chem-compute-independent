@@ -436,3 +436,39 @@ def test_internal_shared_map_cannot_separate_known_relatives_or_join_splits(pane
     groups.update(s1=0, s6=0)
     with pytest.raises(ValueError, match="material_parent_or_rotation_leakage"):
         grouped_regression(batch, shared_groups=groups)
+
+
+def test_sparse_completion_reopens_only_selected_missing_labels(panel, call, tmp_path):
+    from packages.chem_compute_ml.tests.test_grouped_parity_mcp import _save
+
+    panel["completion"] = dict(
+        budget=dict(cost_unit="credits", total=14, spent=1, reserved=1),
+        layer_costs=dict(high=4, saddle=6), max_parents=2,
+    )
+    old = call(panel)
+    first = old["receipt"]
+    plan = first["completion"]
+    assert [r["sample_id"] for r in plan["selected"]] == ["s0", "s6"]
+    assert plan["planned_cost"] == 12 and not plan["remaining_after_plan"]
+    assert first["expansion"]["decision"] == "hold"
+    panel["previous_panel"] = _save(tmp_path / "panel.json", old)
+    for layer in panel["layers"]:
+        layer["observations"] = []
+    rows = panel["layers"][2]["observations"]
+    for row, label in zip(plan["selected"], [.53, .31], strict=True):
+        rows.append(dict(
+            sample_id=row["sample_id"], label=label, completion_key=row["completion_keys"]["saddle"],
+            label_evidence=dict(kind="dft", method="fixture-path", unit="eV",
+                                artifact_sha256=digest([row, label]), observation_id=row["sample_id"]),
+        ))
+    new = call(panel)["receipt"]
+    assert new["observation_count"] == 16 and new["layers"]["saddle"]["status"] == "evaluated"
+    assert new["completion"]["status"] == "budget_exhausted" and not new["completion"]["selected"]
+    assert new["layers"]["low"]["observations"] == first["layers"]["low"]["observations"]
+    assert set(new["observed_pareto_ranks"]) == {"s0", "s1", "s4", "s6"}
+    rows[0]["label_evidence"]["kind"] = "mlp"
+    assert "inconsistent_label_method" in call(panel)["message"]
+    rows[0]["completion_key"] = rows[1]["completion_key"]
+    assert "mismatched_label" in call(panel)["message"]
+    panel["subjects"][0]["values"] = [.51]
+    assert "previous_panel_mismatch" in call(panel)["message"]
