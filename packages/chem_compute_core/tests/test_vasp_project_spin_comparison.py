@@ -227,11 +227,17 @@ def test_task_binding_not_an_unverified_hash_or_directory(fixture):
     blocked({**args, "workdir": str(link)})
 
 
-def test_project_seeds_live_schema_and_project_readback(fixture, tmp_path):
+@pytest.mark.parametrize("different_dispersion", [False, True])
+def test_project_seeds_live_schema_and_project_readback(fixture, tmp_path, different_dispersion):
     from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
     from jsonschema import Draft202012Validator
 
-    args = fixture()
+    def dispersion(a, b):
+        for directory, value in ((a, 0), (b, 12 if different_dispersion else 0)):
+            xml = directory / "vasprun.xml"
+            xml.write_text(xml.read_text().replace("<parameters>", f'<parameters><i name="IVDW">{value}</i>'))
+
+    args = fixture(edit=dispersion)
     tool = "vasp_soc_magnetism_check"
     request = skill_example("chem-vasp-real-compute-runbook", tool, case="project_seeds")
     with start_mcp_server("compute", env_overrides={
@@ -250,6 +256,13 @@ def test_project_seeds_live_schema_and_project_readback(fixture, tmp_path):
         request["arguments"].update(args)
         schema.validate(args)
         result = call_mcp_tool(server, "chem_compute_call_tool", request, 4)["result"]
+        if different_dispersion:
+            assert result["status"] == "not_evaluated"
+            assert result["differences_in_run_order"]["executed_method.IVDW"] == ["0", "12"]
+            for row in result["runs"]:
+                assert row["near_degenerate"] is row["delta_energy_ev"] is None
+                assert row["scf_status"] == "converged" and row["opposite_site_signs"]
+            return
         assert result["status"] == "compared"
         assert result["sites_in_run_order"]["1"]["final_projected_mu_b"] == [1, -1]
         assert [r["printed_projection_group"] for r in result["runs"]] == [1, 2]

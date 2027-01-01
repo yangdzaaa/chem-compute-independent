@@ -218,18 +218,34 @@ def _effective_spin_method(log: OutcarSettings, xml: dict[str, Any] | None) -> d
     from chem_compute_vasp.calculation_analysis import outcar_method_setting_matches
     from chem_compute_vasp.execution_settings import within_print_resolution
 
-    parameters = (xml or {}).get("method_settings", {}).get("parameters", {})
-    for observed in (log.parameters, parameters):
-        for key, expected in (("ISTART", "0"), ("ICHARG", "2"), ("NSW", "0"),
-                              ("ISPIN", "2"), ("LSORBIT", "F"), ("LNONCOLLINEAR", "F")):
-            if key in observed and not outcar_method_setting_matches(key, expected, observed[key]):
-                raise ValueError("executed_static_collinear_fresh_start_required")
+    parsed = (xml or {}).get("method_settings", {})
+    parameters = parsed.get("parameters", {})
+    prior = parsed.get("prior", {}).get("parameters", {})
+    required = {"ISTART": "0", "ICHARG": "2", "NSW": "0",
+                "ISPIN": "2", "LSORBIT": "F", "LNONCOLLINEAR": "F"}
     effective: dict[str, str] = {}
-    for key in ("NELECT", "NUPDOWN", "ENCUT", "ISMEAR", "SIGMA", "LDAU", "LDAUU",
+    for key in (*required, "NELECT", "NUPDOWN", "ENCUT", "ISMEAR", "SIGMA", "LDAU", "LDAUU",
                 "LDAUL", "LDAUJ", "LDAUTYPE", "LHFCALC", "HFSCREEN", "AEXX",
-                "GGA", "METAGGA", "LORBIT", "ISYM", "LASPH", "LDIPOL", "IDIPOL"):
+                "GGA", "METAGGA", "LORBIT", "ISYM", "LASPH", "LDIPOL", "IDIPOL",
+                "DIPOL", "IVDW", "ADDGRID", "PREC", "EDIFF"):
+        # check_executed_method checks declared tags; a repeated default can
+        # still contradict the last value. ENMAX is a cutoff alias only in XML.
+        aliases = ("ENMAX", "ENCUT") if key == "ENCUT" else (key,)
+        xml_values = [parameters[tag] for tag in aliases if tag in parameters]
+        xml_values.extend(v for tag in aliases for v in prior.get(tag, []))
         text = log.parameters.get(key)
-        value = parameters.get("ENMAX" if key == "ENCUT" else key, text)
+        if (
+            any(not outcar_method_setting_matches(key, xml_values[0], v) for v in xml_values[1:])
+            or any(not outcar_method_setting_matches(key, log.parameters[key], v)
+                   for v in log.prior_parameters.get(key, []))
+        ):
+            raise ValueError(f"spin_output_method_conflict:{key}")
+        if key in required:
+            for observed in (log.parameters, parameters):
+                if key in observed and not outcar_method_setting_matches(key, required[key], observed[key]):
+                    raise ValueError("executed_static_collinear_fresh_start_required")
+            continue
+        value = xml_values[0] if xml_values else text
         if value is None:
             continue
         if (

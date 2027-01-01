@@ -224,3 +224,67 @@ def test_effective_electron_count_cannot_be_overwritten_by_optional_xml(pair: li
     assert result["runs"][1]["reason"] == "spin_output_method_conflict:NELECT"
     xml.write_text(xml.read_text().replace(">10<", ">11.0000<"))
     assert compare_spin_seeds(pair, [1], .002)["status"] == "compared"
+
+
+def _write_method_xml(directory: Path, key: str, value: str, energy: str) -> None:
+    tag = "v" if key == "DIPOL" else "i"
+    (directory / "vasprun.xml").write_text(
+        '<modeling><generator><i name="version">6.2.1</i></generator>'
+        f'<parameters><{tag} name="{key}">{value}</{tag}></parameters><calculation>'
+        f'<energy><i name="e_fr_energy">{energy}</i><i name="e_wo_entrp">{energy}</i>'
+        f'<i name="e_0_energy">{energy}</i></energy></calculation></modeling>'
+    )
+
+
+@pytest.mark.parametrize(("key", "first", "other"), [
+    ("IVDW", "0", "12"),
+    ("ENCUT", "400", "500"),
+    ("ADDGRID", "F", "T"),
+    ("DIPOL", "0 0 0", "0 0 0.5"),
+    ("EDIFF", "1e-6", "1e-4"),
+])
+def test_implicit_settings_in_xml_are_part_of_seed_control(pair: list[Path], key, first, other) -> None:
+    _write_method_xml(pair[0], key, first, "-10.5")
+    _write_method_xml(pair[1], key, other, "-10.498")
+    result = compare_spin_seeds(pair, [1], .002)
+    assert result["status"] == "not_evaluated"
+    assert result["differences_in_run_order"][f"executed_method.{key}"] == [first, other]
+    for row in result["runs"]:
+        assert row["near_degenerate"] is row["delta_energy_ev"] is None
+        assert row["scf_status"] == "converged" and row["opposite_site_signs"]
+
+
+@pytest.mark.parametrize(("key", "bad", "last"), [
+    ("NELECT", "10", "11"),
+    ("IVDW", "12", "0"),
+    ("ICHARG", "1", "2"),
+])
+def test_last_effective_value_cannot_hide_conflict(pair: list[Path], key, bad, last) -> None:
+    for directory in pair:
+        out = directory / "OUTCAR"
+        out.write_text(out.read_text().replace("Iteration", f"{key} = {last}\nIteration"))
+        if key == "ICHARG":
+            incar = directory / "INCAR"
+            incar.write_text(incar.read_text().replace("ICHARG=2\n", ""))
+    out = pair[1] / "OUTCAR"
+    original = out.read_text()
+    for prior, status in [(bad, "not_evaluated"), (last + ".00", "compared")]:
+        out.write_text(original.replace("Iteration", f"{key} = {prior}\n{key} = {last}\nIteration"))
+        result = compare_spin_seeds(pair, [1], .002)
+        assert result["status"] == status
+        if status == "not_evaluated":
+            assert result["runs"][1]["reason"] == f"spin_output_method_conflict:{key}"
+            assert result["runs"][1]["state_change"] == "unknown"
+
+
+def test_xml_cutoff_aliases_allow_numeric_equivalence_but_not_conflicts(pair: list[Path]) -> None:
+    _write_method_xml(pair[0], "ENCUT", "400", "-10.5")
+    _write_method_xml(pair[1], "ENMAX", "400.0", "-10.498")
+    assert compare_spin_seeds(pair, [1], .002)["status"] == "compared"
+    xml = pair[1] / "vasprun.xml"
+    original = xml.read_text()
+    for tag in ("ENCUT", "ENMAX"):
+        xml.write_text(original.replace("<parameters>", f'<parameters><i name="{tag}">500</i>'))
+        result = compare_spin_seeds(pair, [1], .002)
+        assert result["status"] == "not_evaluated"
+        assert result["runs"][1]["reason"] == "spin_output_method_conflict:ENCUT"
