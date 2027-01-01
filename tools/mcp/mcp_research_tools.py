@@ -278,7 +278,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     minima = inventory and _minimum_population_inventory(question)
     identity = not minima and _optimized_conformer_review(question)
     stability = identity or (not minima and _vibration_stability_review(question))
-    scan = next((k for k in ("scan_barrier", "scan_minimum") if k in plan.research_task_kinds), None)
+    scan = next((k for k in ("scan_barrier", "scan_minimum", "scan_ts_candidate") if k in plan.research_task_kinds), None)
     reuse = "conformer_reuse" in plan.research_task_kinds
     irc = "transition_state_irc" in plan.research_task_kinds and re.search(
         r"连[接的到着]|通向|端点|两端|终点|哪.+产物|\b(?:connects?|endpoints?|leads? to)\b", question,
@@ -469,7 +469,19 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
             if engine != "gaussian":
                 return None
             route = _scan_minimum_handoff(path)
-            if scan == "scan_barrier":
+            if scan == "scan_ts_candidate":
+                route["stationary_check"] = {"server": "gaussian", "tool": "gaussian_gate_transition_state"}
+                route["next_action"] = (
+                    "扫描最高点不是已验证的过渡态。用 import_request 导入,把 document 传给 trajectory_template。"
+                    "核实段、扫描轴和已弛豫点,按 scan_peak_review.branches 分开往返;对照各支最高能帧与"
+                    " brackets 里的 peak.frame_index。端点、平台或缺少两侧较低点时先补采样,不拿别的峰代替。"
+                    "保留并列候选。获准后分别用 candidate_export_template 传 document、新 .extxyz output_path、"
+                    "parameters.frame_index 和 optimization_candidate(核实 smiles、rmsd_angstrom、atom_map)。"
+                    "核对 frame_origins 和电荷多重度,沿 candidate_preview_template 只读复核无扫描约束的 TS 起点。"
+                    "需另有无约束鞍点优化与同级频率输出才能用 stationary_check (path) 查驻点与唯一虚频,"
+                    "并检查振动方向。双向 IRC 和两端再优化、频率及目标身份另核,单虚频不足以证明连接。不提交。"
+                )
+            elif scan == "scan_barrier":
                 route.pop("candidate_export_template")
                 route["next_action"] = (
                     "用 import_request 核验扫描,刚性或未完成优化的点不作弛豫势垒。将 document 传入 "
@@ -869,7 +881,7 @@ def _orchestrate_captured_research(arguments: JsonDict) -> JsonDict:
     try:
         analysis_preview = _local_molecular_preview(request, plan)
     except (ValueError, OSError):
-        return _research_blocked("local_scan_log_unreadable" if {"scan_minimum", "scan_barrier"}.intersection(plan.research_task_kinds)
+        return _research_blocked("local_scan_log_unreadable" if {"scan_minimum", "scan_barrier", "scan_ts_candidate"}.intersection(plan.research_task_kinds)
                                  else "local_ir_log_unreadable")
     if analysis_preview:
         from chem_compute_campaign.autonomous_models import AutonomousPlanningStep
@@ -895,6 +907,7 @@ def _orchestrate_captured_research(arguments: JsonDict) -> JsonDict:
                   "imaginary-mode" if analysis_preview.get("summary_request", {}).get("parameters", {}).get("imaginary_review") else
                   "output-inventory" if analysis_preview.get("inventory_only") else
                   "stability" if "summary_request" in analysis_preview else
+                  "scan-ts-candidate" if "scan_ts_candidate" in plan.research_task_kinds else
                   "scan-barrier" if "scan_barrier" in plan.research_task_kinds else
                   "peak-inventory" if analysis_preview.get("spectrum_kind_confirmed") is False else
                   "scan-minimum" if "trajectory_template" in analysis_preview else "ir")

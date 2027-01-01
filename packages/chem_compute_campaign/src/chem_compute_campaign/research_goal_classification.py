@@ -563,10 +563,15 @@ def _classify_goal(user_goal_text: str) -> _GoalClassification:
         and re.search(r"重算|复用|沿用|重新计算|\b(?:reuse|recalculate|rerun|redo)\b", goal)
     ):
         matches.append(("conformer_reuse", "molecular_system", ("existing_calculation_inventory",)))
-    if (re.search(r"扫描|\bscans?\b", goal)
-            and re.search(r"旋转|二面角|扭转|\b(?:rotational?|dihedral|torsion(?:al)?)\b", goal)
-            and re.search(r"势垒|能垒|\bbarriers?\b", goal)
-            and not _new_quantum_run_requested(goal)):
+    torsion_review = (re.search(r"扫描|\bscans?\b", goal)
+                      and re.search(r"旋转|二面角|扭转|\b(?:rotational?|dihedral|torsion(?:al)?)\b", goal)
+                      and not _new_quantum_run_requested(goal))
+    if (torsion_review and re.search(r"最高|峰顶|峰值|极大值|\b(?:highest|peak|maximum|maxima)\b", goal)
+            and re.search(r"过渡态|鞍点|\b(?:transition[- ]state|saddle|ts)\b", goal)
+            and not re.search(r"内禀反应坐标|\birc\b", goal)
+            and all(item[0] == "transition_state_irc" for item in matches)):
+        matches = [("scan_ts_candidate", "molecular_system", ("sampled_peak_geometry", "saddle_verification"))]
+    elif torsion_review and re.search(r"势垒|能垒|\bbarriers?\b", goal):
         matches.append(("scan_barrier", "molecular_system", ("sampled_rotation_energy_differences",)))
     elif (
         re.search(r"二面角|扭转角?|\b(?:dihedral|torsion(?:al)?)\b", goal)

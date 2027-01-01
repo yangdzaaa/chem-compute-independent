@@ -82,7 +82,7 @@ def analysis(tmp_path_factory):
                 arguments = dict(kw, project_root=str(root))
                 validate(arguments, schema)
                 return call_mcp_tool(process, tool, arguments, next(ids))
-            if tool == "gaussian_render_qst2":
+            if tool in {"gaussian_render_qst2", "gaussian_gate_transition_state"}:
                 return invoke("chem_compute_call_tool", server="gaussian", tool=tool, arguments=kw)
             if tool not in schemas:
                 other = invoke("chem_compute_list_tools", server="visualization", tool=tool, detail="input")
@@ -10087,6 +10087,42 @@ def _gaussian_torsion_fixture(values):
                  " Eigenvalues -- " + " ".join(f"{energy:.5f}" for _, energy in values),
                  " D1 " + " ".join(f"{angle:.2f}" for angle, _ in values), " Normal termination of Gaussian 16", ""])
     return "\n".join(rows), definition
+
+
+def test_scan_peak_question_reuses_same_branch_as_ts_seed_not_proof(analysis):
+    """Synthetic torsion scan: the two visits at 180 degrees are different frames."""
+    from ase.io import read
+
+    root, call = analysis
+    text, _ = _gaussian_torsion_fixture([
+        (150, -150.11), (180, -150.10), (-150, -150.115), (180, -150.09), (150, -150.095),
+    ])
+    text = text.replace(" 4 1 0 1.67 -0.950000 0.000000", " 4 1 0 1.72 -0.950000 0.000000", 1)
+    path = root / "saddle-scan.log"
+    path.write_text(text)
+    request = dict(tool="chem_compute_research_orchestrate", available_resources={"log_path": path.name},
+                   research_question="有一条 Gaussian 二面角扫描,最高点一定是过渡态吗,能不能接着验?")
+    plan = call(**request, execute=True)
+    assert not plan["side_effects_executed"] and not plan["plan"]["steps"]
+    route = plan["analysis_handoff"]
+    assert "虚频" in route["next_action"] and "双向 IRC" in route["next_action"]
+    assert "analysis_handoff" not in call(**dict(request, research_question="能检查这个过渡态吗?"))
+    doc = call(**route["import_request"])["document"]
+    view = call(**route["trajectory_template"], document=doc)
+    peak = max(view["frames"], key=lambda f: f["energy_hartree"])
+    index = peak["frame_index"]
+    assert index == view["scan_peak_review"]["brackets"][1]["peak"]["frame_index"] == 3
+    seed = call(**route["candidate_export_template"], document=doc, output_path="saddle.extxyz",
+                parameters=dict(frame_index=index, optimization_candidate=dict(
+                    smiles="OO", atom_map=[1, 2, 0, 3], rmsd_angstrom=.001)))
+    origin, = seed["frame_origins"]
+    assert origin["matches_imported_frame"] and origin["scan_sample"]["scan_point"] == peak["scan_point"]
+    assert read(root / seed["path"]).positions[-1, 0] == pytest.approx(1.67)
+    assert view["frames"][1]["coordinates"][-1][0] == pytest.approx(1.72)
+    preview = call(**seed["candidate_preview_template"], engine="gaussian", output_stem="peak-review")
+    assert preview["review_only"] and preview["selection"]["frame_indices"] == [0]
+    check = call(tool=route["stationary_check"]["tool"], path=str(path))
+    assert "frequency_data_missing" in check["result"]["blockers"], check
 
 
 def test_research_rotational_scan_barrier_branch_review_and_plot(analysis):
