@@ -89,6 +89,22 @@ def test_three_arm_recovery_and_retry_stdio(tmp_path: Path) -> None:
         assert replay(8)["reason"] == "unexecuted_pair_outcome"
         tasks[1]["execution_performed"] = True
         assert replay(9)["paired"]["comparisons"][:2] == [b, c]
+        tasks[2]["task_record"] = dict(task_id="first", dft_core_hours=50)
+        assert replay(10)["reason"] == "unmatched_pair"
+        tasks[2]["task_record"] = dict(task_id="first", top_k_recall=0)
+        assert replay(11)["reason"] == "unmatched_pair"
+        tasks[2].pop("task_record")
+        tasks.append(dict(tasks[2], attempt=2, state="FAILED", accepted=False,
+                          identity_retained=False, dft_core_hours=0.1,
+                          execution_started_s=11, execution_stopped_s=20))
+        tasks[2]["top_k_recall"] = 0
+        control = replay(12)["paired"]["comparisons"][1]
+        assert control["decision"] == "retain_direct_control"
+        assert control["arm_summary"]["C"]["dft_core_hours_bounds"] == pytest.approx([9.1, 9.1])
+        tasks[2]["top_k_recall"], tasks[-1]["top_k_recall"] = 1, 0
+        restored = replay(13)["paired"]["comparisons"][1]
+        assert restored["decision"] == "prioritize_preoptimization_test"
+        assert restored["arm_summary"]["C"]["dft_core_hours_bounds"] == pytest.approx([9.1, 9.1])
     finally:
         server.terminate()
         server.wait(timeout=10)

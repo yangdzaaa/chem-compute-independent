@@ -144,7 +144,7 @@ def _paired_attempt(raw: JsonDict) -> JsonDict:
             "lineage", "recovery_report", "incar_changes", "cost_only",
             "execution_skipped", "execution_performed", "scheduler_state",
             "acceptance_withdrawn", "withdrawal_source_ref", "intervention_events",
-            "human_interventions", "human_s", "allocated_cpus", "allocated_gpus",
+            *_TASK_COST_FIELDS, *_SCREEN_METRICS, "allocated_cpus", "allocated_gpus",
         ):
             if field in task:
                 if field in bound and not same_evidence_value(task[field], bound[field]):
@@ -636,12 +636,21 @@ def _join_tasks(plan, tasks):
             for k in ("hardware", *_OPTIONAL_MATCH, *_TASK_EVIDENCE)
         ):
             raise ValueError("unbound_paired_task_evidence")
-        if screen and any(k in last and not same_evidence_value(last[k], v) for k, v in screen.items()):
-            raise ValueError("conflicting_screen_and_task")
         accepted, evidence = _outcome_for_attempts(group)
+        # Failed follow-ups still cost time, but cannot rewrite the accepted result's screen.
+        endpoint = dict(last)
+        if accepted is True and evidence is not last:
+            for field in _SCREEN_METRICS:
+                endpoint.pop(field, None)
+                if field in evidence:
+                    endpoint[field] = evidence[field]
+        if screen and any(
+            k in endpoint and not same_evidence_value(endpoint[k], v) for k, v in screen.items()
+        ):
+            raise ValueError("conflicting_screen_and_task")
         result = {
             **screen,
-            **last,
+            **endpoint,
             "accepted": accepted,
             "acceptance_attempt": evidence["attempt"] if accepted is True else None,
             "result_id": evidence.get("result_id") if accepted is True else None,
