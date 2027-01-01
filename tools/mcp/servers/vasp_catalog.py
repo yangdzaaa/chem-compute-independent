@@ -912,7 +912,11 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                             "expected_structure_sha256. For single-axis preflight supply the other parameter "
                             "in analysis_parameters.expected_settings (mesh or ENCUT). "
                             "Preflight previews bundles. Acceptance checks each generated directory. "
-                            "Keep OUTCAR plain and provide exactly one of vasprun.xml or vasprun.xml.gz."
+                            "Keep OUTCAR plain and provide exactly one of vasprun.xml or vasprun.xml.gz. "
+                            "Separate local read-only axis=height: provide values (increasing angstrom), energy_ev "
+                            "(force-consistent energies), normal_force_ev_per_ang (sum of raw adsorbate forces "
+                            "projected along increasing height) for one rigid scan instead of a structure. "
+                            "At least three aligned entries. This is not an execution receipt."
                         ),
                     },
                     "analysis_parameters": {
@@ -921,7 +925,8 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                             "force_tolerance_ev_per_ang": {
                                 "type": "number", "exclusiveMinimum": 0,
                                 "description": (
-                                    "Optional for fixed-geometry kpoints or encut without surface references. "
+                                    "For height: weak normal force threshold. Otherwise optional for fixed-geometry "
+                                    "kpoints or encut without surface references. "
                                     "Require the maximum same-site Cartesian force difference (eV/angstrom) "
                                     "over all pairs of remaining points as well as the energy tolerance."
                                 ),
@@ -929,7 +934,9 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                         },
                         "additionalProperties": True,
                         "description": (
-                            "Use policy=static-specialized-series.v1 and tolerance_ev_per_atom. For axis=volume "
+                            "For axis=height only, use policy=rigid-height-series.v1, force_tolerance_ev_per_ang "
+                            "and positive derivative_tolerance_ev_per_ang (limit on |F + dE/dz|). "
+                            "Otherwise use policy=static-specialized-series.v1 and tolerance_ev_per_atom. For axis=volume "
                             "replace the tolerance with max_fit_residual_ev and select eos_model: birchmurnaghan, vinet or murnaghan. For a surface "
                             "observable replace that tolerance and supply reference_structure and reference_kpoints. "
                             "Excess species require reservoirs with anchor element, reference_ref, chemical_potentials_ev, bounds_ev "

@@ -286,3 +286,55 @@ def test_skew_fixed_scans_recheck_vacuum_even_when_xml_matches_kpoints(tmp_path,
     else:
         request["values"]["kpoints"][1][i] = 2
     assert call(CHECK, dict(args, mode="preflight"))["blockers"] == [reason]
+
+
+def test_rigid_height_readback_through_periodic_scan(tmp_path):
+    from ase import Atoms
+    from ase.calculators.lj import LennardJones
+
+    example = skill_example("chem-vasp-real-compute-runbook", CHECK, case="rigid_height")
+    args = dict(example["arguments"], workdir=str(tmp_path))
+    result = call(CHECK, args)
+    assert result["status"] == "review" and not result["can_promote_to_success"]
+    assert result["details"]["candidate_heights_angstrom"] == [2]
+    assert result["details"]["points"][1]["force_plus_gradient_ev_per_ang"] == pytest.approx(0)
+    assert not result["details"]["source_verified"]
+    assert call(CHECK, dict(args, mode="preflight"))["blockers"]
+    assert call(CHECK, dict(args, axis_checks={}))["blockers"]
+
+    # One atom per layer, no images inside the cutoff. r_min = 2**(1/6) * sigma.
+    pair = Atoms("Ar2", positions=[[2, 4, 1], [2, 4, 3]], cell=[[10, 0, 0], [2, 10, 0], [0, 0, 22]], pbc=True)
+    pair.calc = LennardJones(epsilon=.2, sigma=2/2**(1/6), rc=5.5)
+    heights = [1.96, 1.98, 2., 2.02, 2.04, 6., 7., 8.]
+    energies, forces = [], []
+    for z in heights:
+        pair.positions[1, 2] = 1 + z
+        energies.append(float(pair.get_potential_energy(force_consistent=True)))
+        forces.append(float(pair.get_forces(apply_constraint=False)[1, 2]))
+
+    def read(indices, force=forces):
+        model = dict(axis="height", values=[heights[i] for i in indices],
+                     energy_ev=[energies[i] for i in indices], normal_force_ev_per_ang=[force[i] for i in indices])
+        return call(CHECK, dict(args, modeling_request=model))["details"]
+
+    well = read(range(8))
+    assert well["candidate_heights_angstrom"] == [2]
+    assert well["weak_flat_tail_angstrom"] == [6, 8]
+    for indices, side in (([2, 3, 4], "lower"), ([0, 1, 2], "higher")):
+        edge = read(indices)
+        assert edge["minimum_edges"][0]["extend_toward"] == side
+        assert not edge["candidate_heights_angstrom"]
+    tail = read([5, 6, 7])
+    assert tail["weak_flat_scan"] and not tail["candidate_heights_angstrom"]
+    between = read([0, 1, 3, 4])
+    assert between["restoring_force_intervals_angstrom"] == [[1.98, 2.02]]
+    assert not between["candidate_heights_angstrom"]
+    inverted = read(range(5), [-f for f in forces])
+    assert not inverted["local_minima"][0]["checks"]["restoring_force"]
+    assert not inverted["candidate_heights_angstrom"]
+    forces[2] = 1
+    conflict = read(range(5))
+    assert not conflict["candidate_heights_angstrom"]
+    assert not conflict["local_minima"][0]["checks"]["derivative_agreement"]
+    assert conflict["points"][2]["normal_force_ev_per_ang"] == 1
+    assert not list(tmp_path.iterdir())

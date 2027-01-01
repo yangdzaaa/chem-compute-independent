@@ -571,6 +571,24 @@ def vasp_task_family_check(arguments: JsonDict) -> JsonDict:
     from servers.vasp_campaign_paths import snapshot_remote_single_vasp_workdir
     from servers.vasp_values import is_remote_backend
 
+    if arguments.get("modeling_request", {}).get("axis") == "height":
+        from chem_compute_vasp.modeling.height_review import review_height_scan
+
+        result = {"task_family": "convergence", "status": "needs_attention", "blockers": [],
+                  "can_promote_to_success": False, "scientific_qualification_status": "not_evaluated"}
+        if (arguments["task_family"] != "convergence" or is_remote_backend(arguments.get("backend"))
+                or arguments.get("mode", "acceptance") != "acceptance"
+                or arguments.keys() - {"backend", "workdir", "task_family", "mode",
+                                       "modeling_request", "analysis_parameters"}):
+            return {**result, "blockers": ["height_scan_requires_separate_local_readback"]}
+        try:
+            details = review_height_scan(arguments["modeling_request"], arguments.get("analysis_parameters", {}))
+        except (OverflowError, FloatingPointError):
+            return {**result, "blockers": ["height_scan_numeric_range_exceeded"]}
+        except ValueError as exc:
+            return {**result, "blockers": [str(exc)]}
+        return {**result, "status": "review", "details": details}
+
     if "elastic_stress_series" in arguments:
         from chem_compute_vasp.modeling import specialized
 
