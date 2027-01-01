@@ -323,6 +323,38 @@ def _has_collected_gaussian_analysis(record: JsonDict) -> bool:
     )
 
 
+def _verified_terminal_states(record: JsonDict, observation: JsonDict) -> dict[str, str]:
+    """Selected, confirmed jobs only; never infer states from old resource rows."""
+    jobs = record.get("job_ids")
+    if not (
+        jobs and observation.get("job_ids") == jobs
+        and record.get("scheduler_terminal_confirmed") is True
+        and observation.get("scheduler_terminal_confirmed") is True
+        and not record.get("submission_uncertain")
+    ):
+        return {}
+    states = observation.get("scheduler_states")
+    if record.get("action") == "reconcile" and observation.get("status") == "observed":
+        from chem_compute_ops.remote_slurm_monitor import confirmed_slurm_state
+
+        accounting = observation.get("accounting") or {}
+        states = [confirmed_slurm_state(accounting.get(job)) for job in jobs]
+    elif record.get("action") not in {"status", "monitor"} or observation.get("scheduler_identity_verified") is not True:
+        return {}
+    if not isinstance(states, list) or len(states) != len(jobs):
+        return {}
+    selected = {str(job): str(state) for job, state in zip(jobs, states, strict=True)}
+    if len(selected) != len(jobs) or not all(
+        re.fullmatch("[A-Z_]+", state) and _scheduler_terminal_stage(state) for state in selected.values()
+    ):
+        return {}
+    return selected
+
+
+def _timeout_only(states: dict[str, str]) -> bool:
+    return bool(states) and all(state in {"TIMEOUT", "DEADLINE"} for state in states.values())
+
+
 def _observed_task_stage(record: JsonDict, result: JsonDict) -> str:
     action, status = record.get("action"), record.get("status")
     assessment = record.get("assessment")
@@ -369,6 +401,8 @@ def _observed_task_stage(record: JsonDict, result: JsonDict) -> str:
             )
         ):
             return "completed"
+        if status == "failed" and _timeout_only(_verified_terminal_states(record, result)):
+            return "timeout"
         if status in {"failed", "cancelled", "timeout"}:
             return str(status)
         accounting = result.get("accounting")
@@ -766,6 +800,8 @@ def _task_review(record: JsonDict, bound: JsonDict | None, *, replay: bool = Fal
         flags.append("reconcile")
     if failed_stage := _scheduler_failure_stage(record):
         flags.append("scheduler_" + failed_stage)
+        if terminal_states := _recorded_terminal_states(record):
+            review["scheduler_terminal_states"] = terminal_states
     local = _local_exit_observation(record)
     if local.get("local_process_status") in {"failed", "timeout"}:
         flags.append("local_" + local["local_process_status"])
@@ -899,11 +935,22 @@ def _local_exit_observation(record: JsonDict) -> JsonDict:
     return {}
 
 
+def _recorded_terminal_states(record: JsonDict) -> dict[str, str]:
+    if terminal := record.get("scheduler_terminal_states"):
+        return dict(terminal)
+    observed = record.get("last_observation") or {}
+    if record.get("status") != observed.get("status"):
+        return {}
+    return _verified_terminal_states(record, observed)
+
+
 def _scheduler_failure_stage(record: JsonDict) -> str | None:
     # Old records may carry the terminal stage only until the first collection.
     if not record.get("job_ids") or record.get("scheduler_terminal_confirmed") is not True:
         return None
     stage = record.get("scheduler_failure_stage") or record.get("lifecycle_stage")
+    if stage == "failed" and _timeout_only(_recorded_terminal_states(record)):
+        return "timeout"
     return str(stage) if stage in {"failed", "timeout", "cancelled"} else None
 
 
@@ -1022,6 +1069,8 @@ def _recovery_card(record: JsonDict, analysis: JsonDict | None) -> JsonDict:
     stage = _canonical_task_stage(record.get("lifecycle_stage") or _observed_task_stage(record, {}))
     pending = bool(incomplete_collection_names(record))
     stage = collection_stage(record, stage, pending=pending)
+    if stage == "failed" and _scheduler_failure_stage(record) == "timeout":
+        stage = "timeout"
     intent = _safe_task_intent(record.get("task_intent"), legacy=True)
     next_action = {
         "planned": "prepare",

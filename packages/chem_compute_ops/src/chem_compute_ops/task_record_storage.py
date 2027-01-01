@@ -243,6 +243,7 @@ def meaningful_task_change(previous: JsonDict, record: JsonDict, result: JsonDic
         "selected_artifacts",
         "analysis_id",
         "scheduler_terminal_confirmed",
+        "scheduler_terminal_states",
         "scheduler_exit_conflicts",
         "scheduler_failure_stage",
         "submission_uncertain",

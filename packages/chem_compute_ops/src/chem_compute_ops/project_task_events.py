@@ -491,6 +491,14 @@ def _observation_values(record: Any, previous: Any, result: dict[str, Any], *, a
     if conflicts:
         record["scheduler_exit_conflicts"] = deepcopy(conflicts)
         record["scheduler_terminal_confirmed"] = False
+    if record["scheduler_terminal_confirmed"] and not record.get("submission_uncertain"):
+        states = tasks._verified_terminal_states(record, result)
+        if states:
+            if any(state != "COMPLETED" for state in states.values()):
+                record["scheduler_terminal_states"] = states
+        elif (same_attempt and previous.get("scheduler_terminal_states")
+              and (action not in {"status", "monitor", "reconcile"} or not result.get("scheduler_terminal_confirmed"))):
+            record["scheduler_terminal_states"] = previous["scheduler_terminal_states"]
     if action == "record_ssh_fallback":
         record["ssh_fallback_execution"] = deepcopy(result["ssh_fallback_execution"])
     elif same_calculation and previous.get("ssh_fallback_execution"):

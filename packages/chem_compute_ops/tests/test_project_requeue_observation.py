@@ -156,3 +156,61 @@ def test_controller_restart_spelling_and_missing_counter(application):
     counter = "RestartCnt=1"
     assert app.call("status", key)["next_action"] == "reconcile"
     assert "cancel" not in app.call("tasks")["tasks"][0]["available_actions"]
+
+
+def test_selected_array_timeout_and_corrected_cause(application):
+    app, runtime, *_ = application
+    prepare_gaussian(app)
+    key = {"task_id": "water"}
+    args, _ = app.hydrate(key)
+    job, path, stamp = "123_7", args["remote_workdir"], "2026-01-01T12:00:00"
+    save_task_event(args, action="submit", result={
+        "status": "submitted", "job_id": job,
+        "scheduler_identity": {"job_id": job, "owner": "fixture", "submit_time": stamp, "workdir": path},
+    })
+
+    def observe(**values):
+        output = (
+            "JobId=293 ArrayJobId=123 ArrayTaskId=8 JobState=FAILED\n"
+            f"JobId=292 ArrayJobId=123 ArrayTaskId=7 UserId=fixture(100) WorkDir={path} "
+            f"JobState={state} SubmitTime={stamp} Restarts=0"
+        )
+        return dict(status="completed", exit_code=0, stderr="", stdout=output if "scontrol" in values["tool_id"] else "")
+
+    runtime.executor = observe
+    query = dict(view="results", review_filter={"findings": ["scheduler_timeout"]})
+    refs = []
+    for state in ("TIMEOUT", "TIMEOUT", "DEADLINE", "FAILED"):
+        observed = app.call("status", key)
+        assert observed["status"] == "failed" and observed["scheduler_terminal_confirmed"]
+        assert observed["scheduler_states"] == [state]
+        page = app.call("tasks", query)
+        refs.append(task_record_ref(app.task("water")))
+        if state == "FAILED":
+            assert page["selection"]["matched"] == 0
+        else:
+            (card,) = page["tasks"]
+            assert card["scheduler_failure_stage"] == card["stage"] == "timeout"
+            assert card["review"]["scheduler_terminal_states"] == {job: state}
+    assert refs[0] == refs[1] and refs[1] != refs[2] != refs[3]
+    for ref, expected in zip(refs[1:3], ["TIMEOUT", "DEADLINE"], strict=True):
+        old = app.call("tasks", dict(view="results", record_ref=ref))["task"]
+        assert old["historical"] and old["review"]["scheduler_terminal_states"] == {job: expected}
+
+
+@pytest.mark.parametrize("states", [["TIMEOUT", "FAILED"], ["TIMEOUT"], ["TIMEOUT+", "TIMEOUT"]])
+def test_mixed_or_unconfirmed_children_not_promoted_to_all_timeout(application, states):
+    app, *_ = application
+    prepare_gaussian(app)
+    args, _ = app.hydrate({"task_id": "water"})
+    jobs = ["123_7", "123_8"]
+    save_task_event(args, action="status", result={
+        "status": "failed", "job_ids": jobs, "scheduler_identity_verified": True,
+        "scheduler_terminal_confirmed": True, "scheduler_states": states,
+    })
+    row = app.call("tasks", {"task_id": "water", "view": "results"})["task"]
+    assert row["stage"] == "failed" and "scheduler_timeout" not in row["review"]["findings"]
+    if states == ["TIMEOUT", "FAILED"]:
+        assert row["review"]["scheduler_terminal_states"] == {"123_7": "TIMEOUT", "123_8": "FAILED"}
+    else:
+        assert "scheduler_terminal_states" not in row["review"]
