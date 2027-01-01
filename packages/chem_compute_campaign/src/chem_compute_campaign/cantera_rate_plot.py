@@ -23,7 +23,10 @@ class CanteraRatePlot(Input):
         description="Selectivity uses the full recorded gas product list, not just the displayed species.",
     )
     prediction: dict = Field(description="Original cantera_surface required_followups[0] with temperature_comparison")
-    species: list[Name] | None = Field(default=None, min_length=1, description="Default: all recorded gas rates")
+    species: list[Name] | None = Field(
+        default=None, min_length=1,
+        description="Default: recorded product list. For net_rate also request feed species by name.",
+    )
 
 
 class _Recorded(BaseModel):
@@ -39,7 +42,24 @@ class _Steady(_Recorded):
     tolerance_s_inv: float = Field(gt=0)
 
 
+class _Rates(_Recorded):
+    gas_species_net_production: dict[str, float]
+    gas_flux_resolution: dict[str, Annotated[float, Field(ge=0)]]
+
+
+class _StandardState(_Recorded):
+    model_config = ConfigDict(extra="allow")
+    gas_pressure_pa: float = Field(gt=0)
+    gas_composition: dict[str, Annotated[float, Field(ge=0, le=1)]] = Field(min_length=1)
+
+
+class _Feed(_Rates):
+    pressure_pa: float = Field(gt=0)
+    mole_fractions: dict[str, Annotated[float, Field(gt=0, le=1)]]
+
+
 class _Endpoint(_Recorded):
+    feed: _Feed | None = None
     status: Literal["evaluated"]
     temperature_k: float = Field(gt=0)
     transient_horizon_s: float | None = Field(default=None, gt=0)
@@ -91,16 +111,20 @@ class _Prediction(_Recorded):
     selectivity_basis: str | None = None
     units: dict[str, str]
     provenance: _Provenance
-    standard_state: dict
+    standard_state: _StandardState
+    rates: _Rates | None = None
 
 
-def _point(row, name, steady):
+def _point(row, name, steady, reference_rates):
     if isinstance(row, _Failure):
         return None, dict(status="failed", reason=row.reason)
-    value = row.gas_species_net_production[name]
-    floor = row.gas_flux_resolution[name]
-    status = row.gas_flux_status[name]
+    rates = row if name in row.gas_species_net_production else row.feed or reference_rates
+    if rates is None or name not in rates.gas_species_net_production or name not in rates.gas_flux_resolution:
+        return None, dict(status="not_recorded", reason="feed_rate_not_recorded", plotted=False)
+    value = rates.gas_species_net_production[name]
+    floor = rates.gas_flux_resolution[name]
     expected = "unresolved" if abs(value) <= floor else "net_production" if value > 0 else "net_consumption"
+    status = row.gas_flux_status.get(name, expected)
     check = row.steady
     passed = max(check.residual_resolution_s_inv, check.residual_s_inv) <= check.tolerance_s_inv
     if status != expected or check.requested != steady or passed != (check.status == "within_tolerance"):
@@ -151,20 +175,38 @@ def rate_plot(data):
     if result.mechanism not in hashes:
         raise ValueError("cantera_mechanism_digest_required")
     recorded = first.gas_species_net_production.keys()
+    composition = result.standard_state.gas_composition
+    feed = {k: v for k, v in composition.items() if v > 0}
+    extras = feed.keys() - recorded
     for row in rows:
-        if isinstance(row, _Endpoint) and not (
+        if isinstance(row, _Failure):
+            continue
+        if not (
             row.gas_species_net_production.keys() == row.gas_flux_resolution.keys()
             == row.gas_flux_status.keys() == recorded
         ):
             raise ValueError("inconsistent_cantera_species_across_temperatures")
+        inlet = row.feed
+        if (inlet is None) != (first.feed is None):
+            raise ValueError("inconsistent_cantera_fixed_feed")
+        if inlet is not None and (
+            inlet.pressure_pa != result.standard_state.gas_pressure_pa
+            or inlet.mole_fractions.keys() != feed.keys()
+            or any(not math.isclose(inlet.mole_fractions[k], v, rel_tol=1e-12) for k, v in feed.items())
+            or inlet.gas_species_net_production.keys() != extras
+            or inlet.gas_flux_resolution.keys() != extras
+        ):
+            raise ValueError("inconsistent_cantera_fixed_feed")
     names = request.species or list(recorded)
-    if len(set(names)) != len(names) or not set(names) <= recorded:
+    available = recorded if request.metric == "selectivity" else recorded | feed.keys()
+    if len(set(names)) != len(names) or not set(names) <= available:
         raise ValueError("select_distinct_recorded_cantera_gas_species")
     steady = grid.endpoint_kind == "steady_solve"
     context = dict(
         mechanism=result.mechanism, mechanism_file_sha256=hashes, cantera_version=result.cantera_version,
-        gas_phase=result.gas_phase, surface_phase=result.surface_phase, standard_state=result.standard_state,
+        gas_phase=result.gas_phase, surface_phase=result.surface_phase, standard_state=result.standard_state.model_dump(),
         initial_coverages=result.initial_coverages,
+        feed_evidence="reference_only" if first.feed is None else "each_evaluated_row",
         horizon_evidence="reference_history_only" if legacy else "reference_history_and_each_evaluated_row",
         **grid.model_dump(exclude={"conditions"}),
     )
@@ -184,7 +226,8 @@ def rate_plot(data):
     for i, name in enumerate(names):
         points, sources = [], {}
         for j, row in enumerate(rows):
-            value, source = _point(row, name, steady)
+            value, source = _point(row, name, steady, result.rates if j == 0 else None)
+            source["feed_mole_fraction"] = composition.get(name)
             if shares and isinstance(row, _Endpoint):
                 fraction = row.selectivity[name] if row.selectivity else None
                 if len(recorded) < 2:

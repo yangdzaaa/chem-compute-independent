@@ -769,6 +769,45 @@ def test_cantera_product_shares_do_not_mix_transient_times(run):
     run(request, "inconsistent_cantera_transient_horizon")
 
 
+def test_cantera_feed_consumption_keeps_product_denominator_and_legacy_gaps(run):
+    pytest.importorskip("cantera")
+    cfg = example("cantera-surface-native")["cantera_surface"]
+    cfg.update(temperature_k=800, additional_temperatures_k=[900], sample_times_s=[],
+               selectivity_products=["CO", "CO2"], steady_state=False)
+
+    def predict(co):
+        gas = dict(CH4=0.1, O2=0.2, AR=0.7 - co, CO=co)
+        return run(dict(cantera_surface=dict(cfg, gas_mole_fractions=gas)))
+
+    def replay(prediction):
+        return dict(cantera_rate_plot=dict(prediction=prediction, species=["CH4", "CO", "CO2", "AR"]))
+
+    trace, rich = predict(1e-9), predict(0.01)
+    for prediction, co, sign in ((trace, 1e-9, 1), (rich, 0.01, -1)):
+        plot = run(replay(prediction))
+        assert plot["solver_invocations"] == 0
+        methane, carbon_monoxide, dioxide, argon = plot["document"]["datasets"]
+        for i in (0, 1):
+            assert methane["points"][i]["y"] < 0 < dioxide["points"][i]["y"]
+            assert carbon_monoxide["points"][i]["y"] * sign > 0
+            src = carbon_monoxide["source"]["point_sources"][str(i)]
+            assert src["feed_mole_fraction"] == pytest.approx(co)
+            assert argon["points"][i]["y"] is None
+            assert argon["source"]["point_sources"][str(i)]["raw_rate"] == 0
+        shares = run(dict(cantera_rate_plot=dict(prediction=prediction, metric="selectivity")))
+        assert shares["denominator_species"] == ["CO", "CO2"]
+        assert shares["status"] == ("ok" if sign > 0 else "unavailable")
+    mixed = deepcopy(trace)
+    mixed["temperature_comparison"]["conditions"][1] = rich["temperature_comparison"]["conditions"][1]
+    run(replay(mixed), "inconsistent_cantera_fixed_feed")
+    for row in trace["temperature_comparison"]["conditions"]:
+        del row["feed"]
+    old = run(replay(trace))["document"]["datasets"][0]
+    assert old["points"][0]["y"] == trace["rates"]["gas_species_net_production"]["CH4"]
+    assert old["points"][1]["y"] is None
+    assert old["source"]["point_sources"]["1"]["reason"] == "feed_rate_not_recorded"
+
+
 def test_bundled_surface_temperature_rates_match_independent_mcp_runs(run):
     pytest.importorskip("cantera")
     fields = run({"cantera_schema": "surface"})["properties"]

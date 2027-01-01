@@ -2500,7 +2500,7 @@ To compare product rates, set `temperature_k: 800` and add `"additional_temperat
 
 Keep the parent prediction when handing off `temperature_comparison`: its `provenance` gives the Cantera version, mechanism and file hashes, and `standard_state` gives the feed. Read `sampling` before plotting. For each named gas, `gas_flux_status` distinguishes resolved net production from net consumption and unresolved flux (including zero). Neither a positive number below resolution nor a share in a resolved total proves that an individual product is formed. Check `steady.requested` and `steady.status` separately: passing the endpoint residual is not a stability test.
 
-### Cantera 已有温度扫描结果 · 各物种净生成速率图与竞争产物选择性（甲烷生成 CO 和 CO2 的份额与转化率边界）
+### Cantera 已有温度扫描结果 · 不同进料下的净生成速率图与竞争产物选择性（甲烷生成 CO 和 CO2 的份额与转化率边界）
 
 只读查询，不需要重新加载机理或运行 Cantera。把原 `cantera_surface` 结果的 **完整** `required_followups[0]` 作为下例的 `prediction` 对象，保留 `temperature_comparison`、单位、机理与来源。先用同一工具的 `handoff: {"cantera_schema":"rate_plot"}` 查字段。
 
@@ -2514,6 +2514,10 @@ Keep the parent prediction when handing off `temperature_comparison`: its `prove
 读取 `required_followups[0]` 的 `status` 和 `document`。独立恒温点按散点呈现，负值为净消耗。失败点、低于或等于分辨率的通量及未达到所请求稳态容差的点留空，不补零；瞬态仍可按同一时刻比较。图稿的 `datasets[].source.point_sources` 保留原始值、分辨率、稳态检查或失败原因，`analysis_input_identity.isotherms` 保留机理摘要和进料。结果是调用者提供的预测，不是重新鉴定的实验数据。
 
 比较不同温度的产物分配时，核对 `analysis_input_identity.isotherms` 中的机理摘要、进料、初始覆盖度和 `endpoint_kind`。瞬态用同一 `transient_horizon_s`；稳态计算时该时间只是稳态求解前的积分时长。回看会核对参考历史末时刻和各成功温度点的记录。旧结果的 `horizon_evidence=reference_history_only` 表示只能复核参考点，不能把不同批次的行拼成同一时刻。时间不一致时请恢复完整原始结果，分别比较。即使时间相同，净生成份额的变化也不能单独证明某个基元分支起主导作用，更不等于匹配转化率。
+
+同温同时间、不同进料的产品分布应分批回看，不把多批结果拼成同一进料。例：原 `selectivity_products` 为 CO、CO2，回看时设 `"metric":"net_rate","species":["CH4","CO","CO2","AR"]`，不用把反应物或惰性气体加入选择性分母。`point_sources` 的 `feed_mole_fraction` 是进料摩尔分数；`raw_rate` 是单位面积的瞬时净生成速率，不是累计生成量。入口已有 CO 也可能净生成或净消耗。若 CO 净消耗，不把它当作正产物或把 CO₂ 全归因于甲烷。零值和分辨率以下的值查原始记录，不当成已确证的零反应。
+
+新扫描的 `conditions[].feed` 记录压力、非零进料摩尔分数，以及产物列表以外进料物种的净速率和分辨率。旧结果 `feed_evidence=reference_only` 仅有公共进料声明，未列入原产物列表的进料速率可从参考温度的 `rates` 回读，其他未存温度点以 `feed_rate_not_recorded` 标记。不同进料各自作图，对照相同温度、时间和物种口径。
 
 要画原来记录的选择性，在 `cantera_rate_plot` 内设 `"metric":"selectivity"`。先核对返回的 `denominator_species` 与问题指定的产物全集。分母为这些气体的界面净生成速率之和，`point_sources` 保留分母、单项速率和全相元素平衡误差。只显示 CO 时仍用原分母。若只记录一个产物、原份额不可用或该物种通量未分辨，保留缺口，不把唯一记录当成 100% 选择性。
 

@@ -383,8 +383,18 @@ def _temperature_row(result, baseline, products):
             if math.isfinite(value) and value > 0:
                 ratio = value
         ratios[name] = ratio
+    state = result["standard_state"]
+    feed = {k: v for k, v in state["gas_composition"].items() if v > 0}
+    # Keep feed consumption observable without adding reactants to the
+    # product denominator or duplicating the rates of co-fed products.
+    extra = sorted(feed.keys() - statuses.keys())
     return dict(
         temperature_k=result["temperature_k"], status="evaluated",
+        feed=dict(
+            pressure_pa=state["gas_pressure_pa"], mole_fractions=feed,
+            gas_species_net_production={name: production[name] for name in extra},
+            gas_flux_resolution={name: rates["gas_flux_resolution"][name] for name in extra},
+        ),
         transient_horizon_s=result["history"][-1]["time_s"],
         steady=result["steady"], coverage=result["coverage"],
         gas_species_net_production={name: production[name] for name in products},
