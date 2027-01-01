@@ -21,6 +21,7 @@ from chem_compute_campaign.autonomous_analysis_scope import (
 from chem_compute_campaign.autonomous_models import AutonomousResearchRequest, AutonomousToolStep
 from chem_compute_campaign.autonomous_values import _scope_string, _unique_strings
 from chem_compute_campaign.research_goal_classification import (
+    _che_step_goal,
     _positive_goal,
     preview_only,
 )
@@ -183,6 +184,72 @@ def _site_chemistry_matches(question: str, config: dict[str, Any]) -> bool:
     return True
 
 
+def _che_step_missing(request: AutonomousResearchRequest) -> list[str]:
+    """Clarify a requested reaction, never infer a step from the order of plotted states."""
+    if not _che_step_goal(request.research_question):
+        return []
+
+    def mapping(value: Any) -> dict[str, Any]:
+        return value if isinstance(value, dict) else {}
+
+    data = mapping(request.available_resources.get("free_energy"))
+    profile = mapping(data.get("che_profile"))
+    missing = []
+    if not profile.get("pathways"):
+        missing.append("che_profile.pathways 的反应方向与各态有符号计量(能级相邻不代表配平)")
+    conditions = profile.get("conditions")
+    if not isinstance(conditions, list) or not conditions or any(
+        any(mapping(point).get(k) is None for k in ("potential_v", "scale", "ph"))
+        for point in [profile.get("reference"), *conditions]
+    ) or not profile.get("reference_ref"):
+        missing.append("共同基准 reference_ref、reference 和目标 conditions 的电位、SHE/RHE 标尺与 pH")
+    if not profile.get("counts"):
+        missing.append("各态累计质子和电子消耗数 counts")
+    coefficients = mapping(data.get("reference_stoichiometry"))
+    if not coefficients:
+        missing.append("氢库或其他物质参照来源及有符号计量 reference_stoichiometry")
+    states = data.get("states")
+    if not isinstance(states, list) or not states:
+        missing.append("同方法同温度的各态静态能、振动与参照校正及来源(缺失不等于零)")
+        return missing
+    # Preserve independent partial paths: their state-level diagnostics belong to the reader.
+    paths = profile.get("pathways")
+    participants = set()
+    if isinstance(paths, list) and paths:
+        steps = mapping(paths[0]).get("steps")
+        if len(paths) > 1 or not isinstance(steps, list) or len(steps) != 1:
+            return missing
+        participants.update(mapping(mapping(steps[0]).get("stoichiometry")))
+    references = mapping(mapping(data.get("vasp_sources")).get("references"))
+    for state in states:
+        row = mapping(state)
+        name = row.get("state_id")
+        if not isinstance(name, str) or (participants and name not in participants):
+            continue
+        refs = mapping(coefficients.get(name))
+        if coefficients and not refs:
+            missing.append(name + " 的参考计量 reference_stoichiometry")
+        elif refs and row.get("net_formula"):
+            from .free_energy_checks import check_elements
+
+            try:
+                check_elements(name, row["net_formula"], row.get("reference_formulas", {}), refs)
+            except (ValueError, ArithmeticError) as exc:
+                # A non-formula alias can be supplied by a checked thermal archive.
+                if str(exc).startswith("target_atom_balance_mismatch:"):
+                    missing.append(name + " 元素不平衡: 核对氢库或其他参照及有符号计量")
+        archive = "vasp_static" in row
+        if archive and refs.keys() - references.keys():
+            missing.append(name + " 缺少参照档案 " + ", ".join(sorted(refs.keys() - references.keys())))
+        if row.get("delta_frequency_ev") is None and not row.get("vasp_adsorbate_harmonics"):
+            missing.append(name + " 振动校正 delta_frequency_ev 或频率档案")
+        if row.get("delta_reference_ev") is None and not (
+            archive and refs and all(mapping(references.get(key)).get("thermal_correction") for key in refs)
+        ):
+            missing.append(name + " 参照校正 delta_reference_ev 或完整的参照热校正")
+    return missing
+
+
 def _project_operation(
     request: AutonomousResearchRequest, task_kind: str, *, engine: str | None, plan_id: str
 ) -> tuple[list[AutonomousToolStep], list[str]]:
@@ -205,6 +272,14 @@ def _project_operation(
         if not isinstance(inputs, dict) or not isinstance(inputs.get(key), dict):
             return [], [key + "_required"]
         required = {"method_profile", "temperature_k", "states", "reference_stoichiometry", key}
+        if key == "che_profile":
+            if _che_step_missing(request):
+                return [], ["che_energy_inputs_required"]
+            if "vasp_sources" in inputs:
+                if inputs.get("project_root", root) != root:
+                    return [], ["che_energy_inputs_required"]
+                inputs = dict(inputs, project_root=root)
+                required.update({"project_root", "vasp_sources"})
         if set(inputs) != required:
             return [], ["che_energy_inputs_required" if key == "che_profile" else "site_comparison_required"]
         if key == "site_comparison" and not _site_chemistry_matches(request.research_question, inputs[key]):

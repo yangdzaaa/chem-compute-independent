@@ -205,3 +205,59 @@ def test_che_shift_reference_and_input_checks():
     ]:
         with pytest.raises(ValueError):
             che_profile(baseline, {**options, **wrong})
+
+
+def test_potential_step_clarifies_before_using_archived_che_profile(tmp_path):
+    from test_free_energy_archive import example
+
+    data = example(tmp_path)
+    data.pop("project_root")
+    for row in data["states"]:
+        row.update(delta_frequency_ev=0, delta_reference_ev=0)
+    question = "H* 到 H2* 在 0.15 V vs RHE 下这步自由能多少?"
+    args = dict(project_root=str(tmp_path), research_question=question, execute=True)
+    env = dict(CHEM_COMPUTE_PROJECT_ROOT=str(tmp_path), CHEM_COMPUTE_EVIDENCE_ROOT=str(tmp_path / "ev"))
+    with start_mcp_server("compute", env_overrides=env) as proc:
+        def call(i, inputs, goal=question):
+            return call_mcp_tool(proc, "chem_compute_research_orchestrate", dict(
+                args, research_question=goal, available_resources={"free_energy": inputs},
+            ), i)
+
+        initialize_mcp(proc)
+        missing = deepcopy(data)
+        missing["states"][1].pop("delta_frequency_ev")
+        missing["che_profile"]["reference"].pop("scale")
+        missing["vasp_sources"]["references"].pop("H2")
+        reply = call(2, missing)
+        assert reply["status"] == "needs_information" and not reply.get("completed_steps")
+        prompt = reply["clarification_requests"][0]["question"]
+        assert all(x in prompt for x in ("H2", "SHE/RHE", "delta_frequency_ev"))
+        assert "delta_reference_ev" not in prompt
+        levels = deepcopy(data)
+        levels["che_profile"].pop("pathways")
+        levels["che_profile"].pop("plot_path_id")
+        assert "pathways" in call(3, levels)["clarification_requests"][0]["question"]
+        response = call(4, levels, "只画 CHE 自由能图")
+        assert response["status"] == "completed", response.get("completed_steps")
+        chart = response["completed_steps"][0]["result"]["che_profile"]
+        assert chart["document"] and "pathways" not in chart["series"][0]
+        response = call(5, data)
+        assert response["status"] == "completed"
+        result = response["completed_steps"][0]["result"]
+        step = result["che_profile"]["series"][0]["pathways"][0]["steps"][0]
+        assert step["status"] == "balanced" and step["delta_g_ev"] == pytest.approx(-.25)
+        assert result["rows"][1]["static_sources"]["adsorbed"]["source_dir"] == "two"
+
+
+def test_step_question_does_not_assume_an_electrode_or_a_hydrogen_source():
+    def plan(question):
+        return build_autonomous_research_plan(AutonomousResearchRequest(
+            research_question=question, available_resources={"project_root": "/project"}
+        ))
+
+    for goal in ("气相异构化的反应自由能是多少?", "0.15 V 恒电位模拟这步自由能", "静电位和反应自由能"):
+        assert plan(goal).research_task_kind != "che_free_energy"
+    step = plan("O*→OH* 在 0.15 V 的自由能是多少?")
+    assert step.needs_information == ["che_profile_required"]
+    assert "氢库" in step.clarification_requests[0].question
+    assert not step.steps

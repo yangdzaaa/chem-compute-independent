@@ -28,6 +28,7 @@ from chem_compute_campaign.autonomous_models import (
 from chem_compute_campaign.autonomous_tool_steps import (
     _EXECUTABLE_TASK_FAMILIES,
     _PROJECT_OPERATIONS,
+    _che_step_missing,
     _default_tool_steps,
     _explicit_step_conflict,
     _project_operation,
@@ -347,7 +348,8 @@ def build_autonomous_research_plan(
         observations=observations,
     )
     clarification_requests = _clarification_requests_for_information(
-        _unique_strings(needs_information), route_candidates=route_candidates
+        _unique_strings(needs_information), route_candidates=route_candidates,
+        che_missing=_che_step_missing(request) if research_task_kind == "che_free_energy" else (),
     )
     planning_status: Literal["ready", "needs_information", "blocked"] = (
         "needs_information" if needs_information else "ready"
@@ -681,7 +683,7 @@ def _build_planning_steps(
 
 
 def _clarification_requests_for_information(
-    needs_information: Sequence[str], *, route_candidates: Sequence[RouteCandidate]
+    needs_information: Sequence[str], *, route_candidates: Sequence[RouteCandidate], che_missing: Sequence[str] = (),
 ) -> list[ResearchClarificationRequest]:
     route_stage_ids = [
         f"{stage}-{index}"
@@ -754,6 +756,8 @@ def _clarification_requests_for_information(
                 "以及 che_profile 的基准、各状态累计质子和电子消耗数、目标电位标尺和 pH。"
             )
             answer_type = "mapping"
+            if che_missing:
+                question = "若采用固定电荷 CHE\uff0c请在 free_energy 中补充\uff1a" + "\uff1b".join(che_missing) + "。"
             required_for = ["che_profile"]
         elif reason_code in {"screening_request_required", "screening_scope_conflict"}:
             question = (

@@ -266,6 +266,16 @@ def _conformer_thermal_excluded(goal: str) -> bool:
     ))
 
 
+def _che_step_goal(goal: str) -> bool:
+    """A potential-dependent reaction step, not just a plot of state levels."""
+    goal = re.sub(r"(?:不算|不查|无需|不计算)\s*(?:反应|这一步|这步)自由能", "", goal.casefold())
+    return bool(re.search(
+        r"(?:反应|(?:这|该|一|每|各)一?步|基元步骤)(?:的)?(?:反应)?\s*(?:自由能|δg)"
+        r"|(?:reaction|step) free energy|[a-z0-9]\*\s*(?:到|变成|→|->)\s*[a-z0-9]+\*"
+        r".{0,36}(?:自由能(?!图)|δg)", goal,
+    ))
+
+
 def _classify_goal(user_goal_text: str) -> _GoalClassification:
     """Recognize planning topics, without inferring final models or parameters.
 
@@ -321,7 +331,12 @@ def _classify_goal(user_goal_text: str) -> _GoalClassification:
     ):
         return _GoalClassification("ml_dft_screening", "ML screening and DFT refinement",
                                    {"system_class": "candidate_set"}, ["ranking", "dft_energy"])
-    if _goal_has_term(goal, "che") and re.search(r"自由能|free energy", goal):
+    if not re.search(r"(?:不用|不采用|不使用|without)\s*che|非电化学", goal) and (
+        (_goal_has_term(goal, "che") and re.search(r"自由能|free energy|δg", goal)) or (
+            _che_step_goal(goal) and "恒电位" not in goal
+            and re.search(r"(?<!静)电位(?!能)|(?<![a-z])(?:rhe|she)(?![a-z])|\d\s*v(?![a-z])", goal)
+        )
+    ):
         return _GoalClassification("che_free_energy", "computational hydrogen electrode",
                                    {"system_class": "electrochemistry"}, ["free_energy_diagram"])
     rules = (

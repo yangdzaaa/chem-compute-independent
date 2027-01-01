@@ -162,6 +162,10 @@ description: Use for electrocatalysis, electrode potentials, adsorption energies
 
 ## 从已回收任务或静态目录直接算路径
 
+用户问某一步在给定电位下的自由能时，先确认是否采用固定电荷 CHE。通过 `chem_compute_research_orchestrate` 的 `available_resources.free_energy` 传入下例，项目根目录沿用外层 `project_root`。按 `clarification_requests` 补齐后回传完整对象。比如 O* 到 OH* 只看出净增一个 H，不能由此替作者指定氢库、标尺或校正。若声明反应是 O* + H⁺ + e⁻ → OH*，写入 `che_profile.pathways[].steps[].stoichiometry` 的是 O* −1、OH* +1；质子、电子由两态累计数之差各给一次。参照计量按各态独立核算，不重复扣氢。显式为零的校正也应保留依据。
+
+只问能级图可省略路径。图中相邻平台不表示配平反应；只有目标条件下 `series[].pathways[].steps[]` 对应方向、计量且 `status=balanced` 时才读该步 `delta_g_ev`。外层调用完成不表示每步已配平。
+
 同一项目的裸表面和分子参照只列一次。在 `chem_compute_project_free_energy` 的 `vasp_sources.supports` 按 `system_ref` 指定裸表面，在 `references` 按计量名称指定分子参照，每行只给本态的 `vasp_static`。三种位置都可以填：
 
 - 已回收的静态任务：`{"task_id":"my-static"}`。读取本项目当前计算的留存文件、原输入和最后一次复核条件。没有绑定或文件已变化时不会改读同名目录。
