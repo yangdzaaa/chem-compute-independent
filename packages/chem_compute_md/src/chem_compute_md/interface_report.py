@@ -20,6 +20,7 @@ from .bias_report import _style
 from .interface_profile_statistics import Record, capture_profile, summarize
 
 _LIMIT = 32 * 1024**2
+_RDF_PAIR_FIELDS = ("reference_atoms", "eligible_neighbors_per_reference", "matches_reference_selection")
 
 
 def read_saved_result(
@@ -380,6 +381,7 @@ def _population_files(rows: list[Record]) -> list[tuple[str, bytes]]:
             "probability",
             "replica_sem",
             "replicas",
+            *_RDF_PAIR_FIELDS,
         ]
     )
     for i, row in enumerate(rows):
@@ -391,7 +393,10 @@ def _population_files(rows: list[Record]) -> list[tuple[str, bytes]]:
         points = []
         for n, p, sem in zip(data["neighbors"], data["mean"], data["sem"], strict=True):
             writer.writerow(
-                [row["label"], cutoff, inclusive, n, row["weighting"], p, sem, row["replica_count"]]
+                [
+                    row["label"], cutoff, inclusive, n, row["weighting"], p, sem, row["replica_count"],
+                    *(row[k] for k in _RDF_PAIR_FIELDS),
+                ]
             )
             points.append(dict(x=n, y=p, error=sem, point_id=f"condition-{i}-count-{n}"))
         groups.setdefault((cutoff, inclusive), []).append(
@@ -486,11 +491,7 @@ def _csv(rows: list[Record]) -> bytes:
     stream = io.StringIO(newline="")
     writer = csv.writer(stream)
     if rows[0].get("detail") == "rdf":
-        pair_fields = (
-            ["reference_atoms", "eligible_neighbors_per_reference", "matches_reference_selection"]
-            if "matches_reference_selection" in rows[0]
-            else []
-        )
+        pair_fields = _RDF_PAIR_FIELDS if "matches_reference_selection" in rows[0] else ()
         writer.writerow(
             [
                 "condition",

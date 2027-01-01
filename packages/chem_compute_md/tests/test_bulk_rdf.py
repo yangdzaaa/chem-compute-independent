@@ -272,11 +272,16 @@ def test_reversing_sites_is_not_a_coordination_change(tmp_path):
         assert row["runs"][0]["eligible_neighbor_density_nm3"] == pytest.approx(
             row["eligible_neighbors_per_reference"] * inv_v
         )
-    with (dest / "rdf.csv").open() as f:
-        table = list(csv.DictReader(f))
-    assert {r["condition"] for r in table if r["matches_reference_selection"] == "False"} == {
-        "B", "same-group"
-    }
+    for name in ("rdf.csv", "coordination-population.csv"):
+        with (dest / name).open() as f:
+            table = list(csv.DictReader(f))
+        assert {r["condition"] for r in table if r["matches_reference_selection"] == "False"} == {
+            "B", "same-group"
+        }
+        assert {
+            (r["reference_atoms"], r["eligible_neighbors_per_reference"])
+            for r in table if r["condition"] == "B"
+        } == {("3", "1")}
     for name in ("coordination", "g_r", "coordination-population"):
         graph = json.loads((dest / f"{name}.plot.json").read_text())
         assert ["different sites" in d["label"] for d in graph["datasets"]] == [
