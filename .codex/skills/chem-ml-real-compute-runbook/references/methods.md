@@ -433,6 +433,10 @@ electronic state. A null state is unknown, not a neutral singlet. Both labeled
 and label-free pages carry the bound charge and multiplicity when known.
 Confirm the predictor supports this state; returning a header does not establish
 that a model actually used it.
+The export marks `label_status=unlabeled`. Its `label_digest` joins a prediction
+to the original reference, not a new DFT label. Do not import scored pages
+as `ase_labels` (including legacy pages with only this digest). For relabeling,
+use the actual DFT output, not an edited prediction header.
 Run the intended predictor separately, preserving `label_digest` and the exact ordered
 geometry on every frame. Frame order may change. For page errors keep one prediction file per page
 (up to 16 frames); preserve the page offset, limit and dataset receipt.

@@ -83,6 +83,7 @@ def test_transferred_holdout_report(tmp_path: Path) -> None:
         assert not page["labels_included"] and page["total"] == 3 and page["next_offset"] is None
         text = page["extxyz"]
         assert "charge=0" in text and "multiplicity=1" in text
+        assert text.count("label_status=unlabeled") == page["total"]
         assert page["reference_context"] == dict(
             energy_kind="total_energy", energy_reference="fixed", method_ref="synthetic-LJ",
             electronic_state=dict(charge=0, multiplicity=1),
@@ -102,6 +103,26 @@ def test_transferred_holdout_report(tmp_path: Path) -> None:
         result = ml(query)
         assert "value" in result, str(result)[:500]
         value = result["value"]
+        # A pinned ASE prediction has both result channels, but is not a
+        # new reference. Also cover older files retaining only label_digest.
+        for legacy in (False, True):
+            predicted = tmp_path / "baseline.extxyz"
+            if legacy:
+                predicted = tmp_path / "old.extxyz"
+                old = (tmp_path / "baseline.extxyz").read_text()
+                predicted.write_text(old.replace("label_status=unlabeled ", ""))
+            pin = sha256(predicted.read_bytes()).hexdigest()
+            bindings = []
+            for index, frame in enumerate(reversed(labels[1:])):
+                source = dict(frame["source"], source_ref=predicted.name,
+                              source_sha256=pin, source_frame_index=index)
+                bindings.append(dict(
+                    frame_id=frame["frame_id"], parent_id=frame["parent_id"],
+                    trajectory_id=frame["trajectory_id"], split="test", source=source,
+                ))
+            incoming = dict(path=str(predicted), sha256=pin, bindings=bindings)
+            denied = ml(dict(operation="revise_dataset", frames=dict(ase_labels=[incoming])))
+            assert denied["code"] == "extxyz_label_provenance_mismatch"
         assert value["reference_context"] == page["reference_context"]
         assert not value["independent_validation"] and not value["model_executed"]
         assert not any("frame" in item for item in value["items"])

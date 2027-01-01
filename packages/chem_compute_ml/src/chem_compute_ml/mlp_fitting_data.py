@@ -411,6 +411,11 @@ def check_extxyz_state(info: Mapping[str, object], source: MlpLabelSource) -> No
 
 def _check_extxyz_provenance(info, binding):
     check_label_binding(info, binding.model_dump())
+    # Legacy blind pages (and writers retaining only their required join key)
+    # have no label_status. The digest names the held-out *reference*, not the
+    # energy/forces an ASE predictor has since attached to this geometry.
+    if "label_status" not in info and str(info.get("label_digest", "")).startswith("sha256:"):
+        raise MlpError("extxyz_label_provenance_mismatch", "label_digest")
     if info.get("label_status", "labeled") not in ("labeled", "ok", "converged"):
         raise MlpError("extxyz_label_provenance_mismatch", "label_status")
     source = binding.source
@@ -487,11 +492,7 @@ def labeled_frames_from_extxyz(
         # free_energy. Preserve single-channel AIMD exports bound via energy_kind.
         free = binding.source.energy_kind == "free_energy"
         channel = "free_energy" if free and "free_energy" in results else "energy"
-        if (
-            atoms.info.get("label_status") == "unlabeled"
-            or channel not in results
-            or "forces" not in results
-        ):
+        if channel not in results or "forces" not in results:
             raise MlpError("extxyz_energy_or_raw_forces_missing", binding.frame_id)
         _check_extxyz_provenance(atoms.info, binding)
         if free:
@@ -675,6 +676,7 @@ def mace_label_extxyz(entries, *, omit_labels=False):
         if frame.source.electronic_state is not None:
             atoms.info.update(frame.source.electronic_state.model_dump(mode="json"))
         if omit_labels:
+            atoms.info["label_status"] = "unlabeled"
             atoms.info["label_digest"] = f"sha256:{entry['label_sha256']}"
             images.append(atoms)
             continue
