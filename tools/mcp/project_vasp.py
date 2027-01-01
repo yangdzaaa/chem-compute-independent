@@ -1043,7 +1043,9 @@ class _ProjectVaspActions:
                 == (arguments.get("scheduler_workdir") or arguments.get("remote_workdir"))
                 and context.get("backend") == "remote"
             )
-            if same_context and engine != "vasp" and existing.get("submission_uncertain") and not existing.get("job_ids"):
+            # An uncertain submit can already carry a job number. Never reuse
+            # that number as confirmation; retain VASP's unbound input check.
+            if same_context and existing.get("submission_uncertain") and (engine != "vasp" or existing.get("job_ids")):
                 return {"status": "blocked", "task_id": arguments["task_id"],
                         "blockers": ["submission_uncertain_reconcile_required"],
                         "next_action": "reconcile", "side_effects_executed": False}
@@ -1172,6 +1174,10 @@ class _ProjectVaspActions:
                         for name, digest in (input_hashes or {}).items()
                     )
                 ):
+                    if current.get("submission_uncertain"):
+                        return {**result, "status": "blocked", "next_action": "reconcile",
+                                "submission_uncertain": True, "blockers": ["submission_uncertain_reconcile_required"],
+                                "side_effects_executed": False}
                     return {**result, "status": "already_adopted", "reused": True,
                             "task_id": arguments["task_id"], "event_id": current["event_id"],
                             "input_identity_bound": bool(current.get("input_identity")),

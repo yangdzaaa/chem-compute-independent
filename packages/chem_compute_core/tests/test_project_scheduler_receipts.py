@@ -580,6 +580,12 @@ import chem_mcp_server, mcp_router_catalog, project_vasp
 
 def scheduler(**request):
     assert request["tool_id"] == "squeue" and request["side_effect_level"] == "P3_remote_probe"
+    if request["target"] == "site-a":
+        assert "--local --duplicates" in request["remote_command"]
+        path = "/scratch/project/gaussian-a"
+        return {"status": "completed", "stdout": (
+            f"WORKDIR={path}\\nACCOUNT_USER=fixture\\nLOCK_JOB=123\\n123|{path}|2026-12-16T10:00:00\\n"
+        )}
     assert request["target"] == "site-b"
     with Path(sys.argv[3]).open("a") as path:
         path.write("site-b:123\\n")
@@ -621,6 +627,26 @@ raise SystemExit(chem_mcp_server.main([]))
         assert resumed["status"] == "completed" and resumed["tasks"][0]["status"] == "adopted"
         reused = call_mcp_tool(process, name, {**example, "offset": 1}, 6)
         assert reused["tasks"][0]["status"] == "already_adopted"
+        # A job number can arrive before its acknowledgement is confirmed.
+        # It is not evidence that the original submit intent was resolved.
+        save_task_event({**args, **gaussian}, action="submit", result={
+            "status": "submitted", "submission_uncertain": True, "job_id": gaussian["job_id"],
+        })
+        mixed = call_mcp_tool(process, name, example, 7)
+        assert mixed["status"] == "partial"
+        assert mixed["progress"]["reconcile_task_ids"] == [gaussian["task_id"]]
+        assert mixed["progress"]["incomplete_task_ids"] == [gaussian["task_id"]]
+        assert mixed["progress"]["reused_task_ids"] == [orca["task_id"]]
+        stopped = call_mcp_tool(process, name, {**example, "failure_policy": "stop"}, 8)
+        assert stopped["status"] == "blocked" and stopped["progress"]["next_offset"] == 0
+        assert stopped["progress"]["processed"] == 1
+        reconciled = call_mcp_tool(process, "chem_compute_project_reconcile", {
+            "task_id": gaussian["task_id"], "execute": True,
+        }, 9)
+        assert reconciled["persistence_status"] == "saved" and not reconciled["submission_uncertain"]
+        complete = call_mcp_tool(process, name, example, 10)
+        assert complete["status"] == "completed"
+        assert complete["progress"]["reused_task_ids"] == [gaussian["task_id"], orca["task_id"]]
         assert calls.read_text().splitlines() == ["site-b:123"] * 2
     finally:
         process.terminate()
@@ -2125,6 +2151,32 @@ def test_adoption_remembers_only_explicit_checked_lease_and_revalidates(project)
     assert "lease_id" not in hydrate_task({**args, "project_lease_path": "/other"})[0]
     authorization_revoke_project_lease({**args, "lease_path": lease["lease_path"], "reason": "test"})
     assert "project_lease_revoked" in adopt(request)["blockers"]
+
+
+@pytest.mark.parametrize("uncertain", [True, False])
+def test_adoption_race_rechecks_confirmation_before_reuse(project, monkeypatch, uncertain):
+    import project_vasp
+
+    _, args, _ = project
+    path = args["remote_workdir"]
+    save = project_vasp.save_task_event
+
+    def concurrent_record(arguments, *, action, result):
+        save(arguments, action=action, result={**result, "submission_uncertain": uncertain})
+        raise ValueError("task_record_already_exists")
+
+    monkeypatch.setattr(project_vasp, "save_task_event", concurrent_record)
+    adopt = tool("adopt", lambda **_: {"status": "completed", "stdout": (
+        f"OWNER=me\nWORKDIR={path}\nSCHEDULER_WORKDIR={path}\nSOURCE=squeue\n123|me|{path}|PENDING\n"
+    )})
+    request = {**args, "job_id": "123", "execute": True}
+    for _ in range(2):
+        receipt = adopt(request)
+        if uncertain:
+            assert receipt["status"] == "blocked" and receipt["next_action"] == "reconcile"
+            assert not receipt.get("reused")
+        else:
+            assert receipt["status"] == "already_adopted" and receipt["reused"]
 
 
 def test_adoption_write_failure_preserves_verified_job(project, monkeypatch):
