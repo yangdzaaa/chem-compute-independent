@@ -49,6 +49,8 @@ from project_status_overview_evidence import (
     SnapshotRows,
     _instant,
     allocation_matches,
+    allocation_resources,
+    allocation_summary,
     enrich_native_evidence,
     local_vasp_status,
     status_row,
@@ -963,6 +965,9 @@ def _live(args, target, root, paths, *, resume=None, deadline=None, previous_job
                     value = _slurm_value(value)
                 if value is not None:
                     rows[job]["elapsed" if field == "time" else field] = value
+            # squeue %R is the assigned host list for running jobs, a reason for pending jobs.
+            if status == "running":
+                allocation_resources(rows[job], row.get("user"), row.get("reason"))
             if status == "unknown":
                 rows[job]["warnings"] = ["scheduler_state_requires_confirmation"]
         accounting = queue.get("terminal_allocations") or {}
@@ -1365,6 +1370,10 @@ def _changed_fields(row):
                 "scheduler_timezone",
                 "allocation_status",
                 "allocation_epoch",
+                "scheduler_login",
+                "allocated_nodes",
+                "scheduler_limit_utc",
+                "exit_utc",
                 "exit_code",
                 "native_read_status",
                 "terminal_unconfirmed",
@@ -2391,6 +2400,7 @@ def project_status_overview(args):
             dependency_counts=dict(dependency_counts),
             progress_counts=dict(progress_counts),
             counts=dict(counts),
+            allocation_summary=allocation_summary(rows, result.get("target")),
             total=len(rows),
             skipped_tasks=skipped,
             jobs=jobs,

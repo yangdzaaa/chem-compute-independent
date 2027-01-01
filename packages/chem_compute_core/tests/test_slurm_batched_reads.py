@@ -360,3 +360,55 @@ def test_skill_reconnect_after_full_frames_with_failed_ssh_exit(tmp_path):
             assert result["status"] == ("partial_ok" if rc else "ok")
             assert sorted(result["failed_by_job"]) == (ids if rc else [])
             assert not result["can_promote_to_success"]
+
+
+def test_project_allocation_overview_is_bound_across_pages(local_commands, tmp_path, monkeypatch):
+    from _mcp_router_helpers import load_chem_mcp_server
+
+    mod, cluster, env, transport = local_commands
+    env["ROWS"] = "\n".join([
+        "1|cpu|vasp|lab|RUNNING|00:10|2|n[01-02]|/calc/1|(null)",
+        "2|cpu|vasp|1234|RUNNING|00:20|1|n01|/calc/2|(null)",
+        *(f"{j}|cpu|vasp|lab|PENDING|0|1|(Resources)|/calc/{j}|(null)" for j in range(3, 33)),
+    ])
+    env["HISTORY"] = (
+        "JobID|JobName|State|ExitCode|NodeList|WorkDir|Start|Submit|End|User\n"
+        "33|a|COMPLETED|0:0|n5|/calc/33|2025-01-01T00:10:00|2025-01-01T00:00:00|2025-01-01T00:40:00|lab\n"
+        "33.batch|a|COMPLETED|0:0|n5||2025-01-01T00:10:00|2025-01-01T00:00:00|2025-01-05T00:40:00|lab\n"
+        "34|a|CANCELLED by 875|0:15|n6|/calc/34|2025-01-01T00:11:00|2025-01-01T00:00:00|2025-01-01T09:05:00+08:00|lab\n"
+        "35|a|COMPLETED|0:0|n7|/calc/35|2025-01-01T00:12:00|2025-01-01T00:00:00|2025-01-02T00:00:00|lab\n"
+        "35|a|COMPLETED|0:0|n8|/calc/35|2025-01-03T00:12:00|2025-01-03T00:00:00|2025-01-04T00:00:00|lab"
+    )
+
+    def delegate(*, tool, arguments, **kwargs):
+        if tool == "remote_slurm_queue":
+            return {"result": cluster.remote_slurm_queue(arguments)}
+        assert tool == "remote_vasp_monitor_snapshot" and arguments["job_ids"] == ["35"]
+        raise TimeoutError
+
+    monkeypatch.setattr(mod, "lifecycle_delegate_tool", delegate)
+    server = load_chem_mcp_server()
+    tools = server.build_tools("compute")
+    args = dict(project_root=str(tmp_path), target="default", remote_root="/calc", include_progress=False,
+                limit=2, expected_jobs={str(i): f"/calc/{i}" for i in range(1, 36)})
+
+    def invoke(**extra):
+        result = server.invoke_mcp_tool("compute", "chem_compute_project_status", tools, {**args, **extra})
+        assert result["call_status"] == "ok", result.get("error")
+        return result["payload"]
+
+    first = invoke()
+    summary = first["allocation_summary"]
+    assert first["counts"] == {"running": 2, "pending": 30, "completed": 1, "cancelled": 1, "unknown": 1}
+    assert summary["active_count"] == 2 and summary["unresolved_count"] == 1
+    active = {row["job_id"]: row for row in summary["active_sample"]}
+    assert active["1"]["scheduler_login"] == "lab" and active["1"]["allocated_nodes"] == "n[01-02]"
+    assert "scheduler_login" not in active["2"]
+    latest = summary["latest_observed_exit"]
+    assert latest["job_id"] == "34" and latest["status"] == "cancelled"
+    assert latest["exit_utc"] == "2025-01-01T01:05:00.000000+00:00"
+    assert latest["scheduler_login"] == "lab" and latest["allocated_nodes"] == "n6"
+    assert not summary["release_prediction_available"]
+    second = invoke(offset=first["next_offset"], page_token=first["page_token"])
+    assert second["allocation_summary"] == summary and second["reads"] == 0
+    assert len(transport) == 1 and "JobIDRaw,End" in transport[0]

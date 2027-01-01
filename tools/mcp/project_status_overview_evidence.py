@@ -11,8 +11,62 @@ from collections import defaultdict
 from datetime import UTC, datetime, timedelta, timezone
 from functools import partial
 
-from mcp_lifecycle_status import _project_advice
+from chem_compute_ops.remote_observation import slurm_timestamp
+from mcp_lifecycle_status import _project_advice, _slurm_value
 from quantum_job_status import _PENDING, _state
+
+
+def allocation_resources(row, user, nodes):
+    """Keep Slurm login and the unexpanded node expression, never a personal name or UID."""
+    if row.get("identity") != "matched" or row.get("status") in {"unknown", "pending"}:
+        return
+    login = str(_slurm_value(user) or "").split("(", 1)[0]
+    if not login.isdecimal() and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", login):
+        row["scheduler_login"] = login
+    if _slurm_value(nodes) and re.fullmatch(r"[a-zA-Z0-9_.+,\[\]-]{1,1024}", str(nodes)):
+        row["allocated_nodes"] = nodes
+
+
+def _utc_stamp(stamp, zone):
+    parsed = slurm_timestamp(stamp)
+    if parsed is None or (parsed.tzinfo is None and zone != "UTC"):
+        return None
+    return parsed.astimezone(UTC) if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+
+def allocation_summary(rows, target):
+    """Count observed allocations in this selection, not distinct hosts or idle capacity."""
+    active = []
+    unresolved = missing_nodes = unclocked = 0
+    latest = None
+    for row in rows:
+        if row.get("identity") != "matched" or row.get("status") in {"unknown", "waiting"}:
+            unresolved += 1
+            continue
+        if row.get("status") == "pending" or row.get("allocation_status") == "cancelled_before_start":
+            continue
+        if row.get("status") == "running":
+            if not row.get("allocated_nodes"):
+                missing_nodes += 1
+            active.append(row)
+        elif row.get("scheduler_terminal_confirmed"):
+            if not row.get("exit_utc"):
+                unclocked += 1
+            elif latest is None or row["exit_utc"] > latest["exit_utc"]:
+                latest = row
+        else:
+            unresolved += 1
+
+    def brief(row):
+        return {"target": row.get("site", target), **{key: row[key] for key in (
+            "job_id", "status", "scheduler_state", "allocated_nodes", "scheduler_login",
+            "exit_utc", "scheduler_limit_utc", "observed_at",
+        ) if row.get(key) is not None}}
+
+    return dict(scope="observed_allocations_all_pages", active_count=len(active),
+                active_sample=[brief(row) for row in active[:8]], active_without_nodes=missing_nodes,
+                unresolved_count=unresolved, terminal_without_exit_time=unclocked,
+                latest_observed_exit=brief(latest) if latest else None, release_prediction_available=False)
 
 
 def _index(rows, key):
@@ -110,6 +164,16 @@ class SnapshotRows:
                     and abs(offset) < 86400):
                 row["scheduler_utc_offset_seconds"] = offset
             if not not_started:
+                allocation_resources(row, allocation.get("User") or allocation.get("UserId"), allocation.get("NodeList"))
+                # EndTime in an active controller row is a limit, not a finish forecast.
+                zone = row.get("scheduler_timezone")
+                start = _utc_stamp(allocation.get("StartTime"), zone)
+                end = _utc_stamp(allocation.get("EndTime"), zone)
+                if start and end and end >= start:
+                    if row.get("scheduler_terminal_confirmed"):
+                        row["exit_utc"] = end.isoformat(timespec="microseconds")
+                    elif row.get("status") == "running" and allocation.get("detail_source") != "sacct":
+                        row["scheduler_limit_utc"] = end.isoformat(timespec="microseconds")
                 row["allocation_epoch"] = allocation.get("allocation_epoch") or allocation.get(
                     "StartTime"
                 )

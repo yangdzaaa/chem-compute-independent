@@ -31,7 +31,7 @@ SLURM_ALLOCATION_MISMATCH = "scheduler_allocation_identity_mismatch"
 # columns are also needed to check a reused job number against scontrol.
 SLURM_DETAIL_COLUMNS = (
     "--format=JobID,JobName,State,ExitCode,NodeList,WorkDir,Start,Submit,"
-    "AllocCPUS,AllocTRES,ElapsedRaw,NTasks,TotalCPU,MaxRSS,User,JobIDRaw"
+    "AllocCPUS,AllocTRES,ElapsedRaw,NTasks,TotalCPU,MaxRSS,User,JobIDRaw,End"
 )
 SLURM_ACCOUNTING_UNAVAILABLE_PATTERN = (
     r"[Aa]ccounting storage is disabled|sacct: command not found|"
@@ -603,6 +603,7 @@ def parse_sacct_jobs(stdout: str) -> list[JsonDict]:
                 **({"JobIdRaw": raw["JobIDRaw"]} if "JobIDRaw" in raw else {}),
                 **({"StartTime": raw["Start"]} if "Start" in raw else {}),
                 **({"SubmitTime": raw["Submit"]} if "Submit" in raw else {}),
+                **({"EndTime": raw["End"]} if "End" in raw else {}),
                 **{
                     key: raw[key] for key in (
                         "User", "AllocCPUS", "AllocTRES", "ElapsedRaw", "NTasks", "TotalCPU", "MaxRSS",
