@@ -973,6 +973,57 @@ def test_paired_export(call):
     assert not call(args)["aligned"]["paired"]["runs"]
 
 
+@pytest.mark.parametrize(
+    "energies,tolerance,expected",
+    [
+        ([-10, -9.995, -9.982], 0.005, ["0", "1"]),
+        ([-1.205, -1.2, -1.187], 0.005, ["0", "1"]),
+        ([-1.205, -1.1999999999999997, -1.187], 0.005, ["0"]),
+        ([-10, -9.999999999999998, -9.982], 0, ["0"]),
+        ([-10, -10, -9.982], 0, ["0", "1"]),
+    ],
+)
+def test_paired_tie_cutoff_matches_model_dft_and_screen(call, energies, tolerance, expected):
+    args = paired_case()
+    args.update(top_k=1, tie_tolerance_ev=tolerance)
+    for row in args["aligned_frames"]:
+        i = int(row["candidate_id"])
+        row["dft"]["energy_ev"] = energies[i]
+        row["ml"]["energy_ev"] = energies[i] if row["ml"]["weight_ref"] == "m1" else [20, 21, 22][i]
+    result = call(args)
+    comparison = result["comparisons"][0]
+    assert comparison["dft_check"]["dft_top_k"] == expected
+    models = comparison["model_comparisons"]
+    assert models["m1"]["top_k_candidate_ids_including_boundary_ties"] == expected
+    assert models["m1"]["ranking"]["1"]["is_tied"] == ("1" in expected)
+    assert models["m1"]["ranking"]["1"]["relative_energy_ev"] == energies[1] - energies[0]
+    assert models["m2"]["top_k_candidate_ids_including_boundary_ties"] == ["0"]
+    assert len(result["aligned"]["screening"]) == 2
+    for audit in result["aligned"]["screening"]:
+        assert audit["target_ids"] == expected
+    checks = comparison["dft_check"]["models"]
+    assert checks["m2"]["top_k_recall"] == 1 / len(expected)
+    assert checks["m1"]["facet_strata"][0]["retrospective_screen"]["selected_including_ties"] == len(expected)
+    assert checks["m2"]["facet_strata"][0]["retrospective_screen"]["dft_top_k_recall"] == 1 / len(expected)
+
+
+@pytest.mark.parametrize("k,guaranteed", [(1, 0), (2, 2)])
+def test_partial_screen_keeps_reported_decimal_ties_in_recall_bounds(call, k, guaranteed):
+    screen = dict(
+        composition="CuN", model_version="m1", dft_settings_hash="pbe",
+        validity_rule="intact", k=k, degeneracy_ev=0.005,
+        candidates=[
+            dict(candidate_id="0", kept=True, valid=True, dft_ev=-1.205),
+            dict(candidate_id="1", kept=False, valid=True, dft_ev=-1.200),
+            dict(candidate_id="2", kept=False, valid=None),
+        ],
+    )
+    report = call(dict(result_rows=[], screens=[screen]))["screens"][0]
+    bounds = report["top_k_recall_bounds"]
+    assert bounds["guaranteed_targets"] == guaranteed
+    assert bounds["possible_targets"] == 3
+
+
 def test_near_degeneracy_uses_kth_energy_in_both_screen_and_comparison(call):
     args = paired_case()
     args.update(top_k=2, tie_tolerance_ev=0.1)

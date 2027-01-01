@@ -25,6 +25,7 @@ from chem_compute_ml.candidate_eligibility import (
     is_identifier,
     reference_exclusion,
 )
+from chem_compute_ml.energy_ties import within_energy_limit
 from chem_compute_ml.force_conventions import compatible_force_units
 from chem_compute_ml.grouped_regression import missing_group_label
 from chem_compute_ml.local_worker import finite_json_number
@@ -764,8 +765,8 @@ def top_k_with_ties(energies: Mapping[str, float], k: int, tolerance: float) -> 
     if not energies:
         return set()
     values = sorted(energies.values())
-    bound = values[min(k, len(values)) - 1] + tolerance
-    return {key for key, energy in energies.items() if energy <= bound}
+    anchor = values[min(k, len(values)) - 1]
+    return {key for key, energy in energies.items() if within_energy_limit(energy, anchor, tolerance)}
 
 
 def _partial_recall_targets(rows, k, tolerance):
@@ -791,12 +792,12 @@ def _partial_recall_targets(rows, k, tolerance):
         return None
     certain_k = k - len(uncertain)
     guaranteed = (
-        [row for row in known if row["dft_ev"] <= known[certain_k - 1]["dft_ev"] + tolerance]
+        [row for row in known if within_energy_limit(row["dft_ev"], known[certain_k - 1]["dft_ev"], tolerance)]
         if certain_k > 0 and len(known) >= certain_k
         else []
     )
     possible = uncertain + (
-        [row for row in known if row["dft_ev"] <= known[k - 1]["dft_ev"] + tolerance]
+        [row for row in known if within_energy_limit(row["dft_ev"], known[k - 1]["dft_ev"], tolerance)]
         if len(known) >= k
         else known
     )

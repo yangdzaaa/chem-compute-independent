@@ -13,6 +13,7 @@ from chem_compute_ml.candidate_eligibility import (
     reference_exclusion,
     verified_identifier,
 )
+from chem_compute_ml.energy_ties import within_energy_limit
 from chem_compute_ml.force_conventions import compatible_force_units, raw_prediction
 from chem_compute_ml.grouped_regression import missing_group_label
 from chem_compute_ml.mlip_model_selection import EVIDENCE_BOUNDARY
@@ -315,14 +316,14 @@ def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:
             }
             if not available:
                 continue
-            baseline = min(item["energy_ev"] for item in available.values())
-            relative = {
-                candidate: item["energy_ev"] - baseline for candidate, item in available.items()
-            }
+            # Rank within this model before baseline subtraction rounds a boundary tie.
+            energies = {candidate: item["energy_ev"] for candidate, item in available.items()}
+            baseline = min(energies.values())
+            relative = {candidate: energy - baseline for candidate, energy in energies.items()}
             if not all(map(math.isfinite, relative.values())):
                 energy_conflicts[group] = "nonfinite_relative_energy"
                 break
-            ranks = _tie_aware_ranks(relative, float(tie_tolerance))
+            ranks = _tie_aware_ranks(energies, float(tie_tolerance))
             count = len(available)
             model_results[model] = {}
             for candidate in available:
@@ -339,7 +340,7 @@ def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:
                     "weight_ref": available[candidate]["weight_ref"],
                 }
             top_k_union[model] = sorted(
-                top_k_with_ties(relative, top_k, float(tie_tolerance))
+                top_k_with_ties(energies, top_k, float(tie_tolerance))
             )
         if group in energy_conflicts:
             issues.append(dict(comparison_group=group, reason=energy_conflicts[group]))
@@ -561,8 +562,8 @@ def _parent_strata(refs, errors, force_errors, predicted_ev, reference_ev, k, to
         by_facet.append(dict(
             metal=metal, facet=facet, species=species, parents=len(parents),
             retrospective_screen=_facet_screen(
-                refs, {key: predicted_ev[key] - predicted_anchor for key in keys},
-                {key: reference_ev[key] - reference_anchor for key in keys}, k, tolerance, verified,
+                refs, {key: predicted_ev[key] for key in keys},
+                {key: reference_ev[key] for key in keys}, k, tolerance, verified,
             ),
             candidates=len(keys), force_parents=len(force_parents),
             parent_mean_relative_mae_ev=mean(
@@ -650,7 +651,7 @@ def _check_reference(comparison, candidates, rows, tolerance):
     relative = {k: v - minimum for k, v in energies.items()}
     if not all(map(math.isfinite, relative.values())):
         raise ValueError("nonfinite_relative_energy")
-    best = top_k_with_ties(relative, comparison["top_k"], tolerance)
+    best = top_k_with_ties(energies, comparison["top_k"], tolerance)
     models = {}
     force_by_model = {}
     predictions = comparison["model_comparisons"]
@@ -1158,7 +1159,7 @@ def _tie_aware_ranks(values: dict[str, float], tolerance: float) -> dict[str, Js
     while index < len(ordered):
         start = index
         anchor = ordered[index][1]
-        while index + 1 < len(ordered) and ordered[index + 1][1] - anchor <= tolerance:
+        while index + 1 < len(ordered) and within_energy_limit(ordered[index + 1][1], anchor, tolerance):
             index += 1
         end = index
         rank_min = float(start + 1)

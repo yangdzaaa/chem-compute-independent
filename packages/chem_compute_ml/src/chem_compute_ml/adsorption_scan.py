@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from fractions import Fraction
 from itertools import groupby, pairwise
 
 import numpy as np
 from scipy.spatial.transform import Rotation
 
 from chem_compute_ml.adsorption import groups, unwrap
+from chem_compute_ml.energy_ties import within_energy_limit
 
 FIXED_COORDINATE_TOLERANCE = 1e-8
 
@@ -374,13 +374,9 @@ def evaluate_scan(rows, scan):
     energy_ties = {}
     if "minimum_tie_tolerance_eV" in scan:
         tolerance = scan["minimum_tie_tolerance_eV"]
-        # A sampled endpoint may come from binary addition or independently
-        # reported decimals. Accept either inclusive cutoff, without an epsilon.
-        cutoff = minimum.item() + tolerance if tolerance else minimum
-        decimal_cutoff = Fraction(str(minimum)) + Fraction(str(tolerance)) if tolerance else None
         tied = [
             point["candidate_id"] for point, energy in zip(points, energies, strict=True)
-            if energy <= cutoff or (decimal_cutoff is not None and Fraction(str(energy)) <= decimal_cutoff)
+            if within_energy_limit(energy.item(), minimum.item(), tolerance)
         ]
         energy_ties = dict(minimum_tie_tolerance_eV=tolerance, grid_minimum_candidates=tied)
         if len(tied) > 1:
