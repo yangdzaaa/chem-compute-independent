@@ -55,6 +55,7 @@ def project_task_tools(executor: Any, *, facade: Any=None) -> Any:
         ),
         ToolSpec(
             "chem_compute_project_tasks",
+            "VASP 计算中断后补哪些文件: view=results, fields=[vasp_evidence] 分查结构、力和能量。"
             "项目计算进度与待处理任务: 只读翻完各页, 区分补收、诊断和待核结果。"
             "恢复中断作业、接着做上次的批次时先核对已有结果。"
             "按提交或入队时间查 review_filter.submission_window, 同批用已绑定 labels。result_window 只查回收和分析事件。"
@@ -80,6 +81,9 @@ def project_task_tools(executor: Any, *, facade: Any=None) -> Any:
                         "type": "array", "minItems": 1, "maxItems": 32, "uniqueItems": True,
                         "items": {"type": "string", "pattern": r"^[\w-]+(?:\.[\w-]+){0,7}$", "maxLength": 256},
                         "description": "Paths in each selected task, e.g. context.remote_workdir in full, review and optional next_call in results. "
+                                       "For current VASP results request vasp_evidence or its structure, max_force, energy "
+                                       "fields for diagnostic file hints only. Inspect recorded files first. Deduplicate "
+                                       "check_source candidates; do not change the original retry or assessment scope. "
                                        "Retains status and identity. Check missing_fields. Skips related documents.",
                     },
                     "if_task_version": {

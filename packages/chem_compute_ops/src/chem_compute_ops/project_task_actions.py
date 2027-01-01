@@ -487,6 +487,8 @@ class _ProjectTaskActions:
         revisions = []
         include_call = any(path.partition(".")[0] == "next_call" for path in arguments.get("fields") or [])
 
+        include_evidence = any(path.partition(".")[0] == "vasp_evidence" for path in arguments.get("fields") or [])
+
         def project_fields(row: dict[str, Any]) -> dict[str, Any]:
             if fields := arguments.get("fields"):
                 guards = _TASK_FIELD_GUARDS
@@ -504,6 +506,8 @@ class _ProjectTaskActions:
             revisions.append(record.get("event_id"))
             if view == "results" or "result_refs" in arguments:
                 row = recorded_result_card(record, include_next_call=include_call and not historical)
+                if include_evidence and not historical and row.get("engine") == "vasp":
+                    row["vasp_evidence"] = _store.vasp_evidence_files(record, row)
             elif view == "full":
                 row = record
             else:

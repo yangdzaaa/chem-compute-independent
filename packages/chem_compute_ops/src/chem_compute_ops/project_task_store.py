@@ -1119,6 +1119,40 @@ def recorded_result_card(record: JsonDict, *, include_next_call: bool = False) -
     return result
 
 
+def vasp_evidence_files(record: JsonDict, card: JsonDict) -> JsonDict:
+    """Diagnostic leads from this snapshot, not a terminal result or a retry manifest."""
+    review = card["review"]
+    observations = review.get("observations") or {}
+    collection = review.get("collection") or {}
+    files = safe_file_identity(record.get("output_identity"))
+    static = review.get("task_family") == "static"
+    if static and "POSCAR" not in files:
+        files.update({k: v for k, v in _safe_input_identity(record).items() if k == "POSCAR"})
+
+    def evidence(primary, metric=None, alternatives=()):
+        if metric and observations.get(metric) is not None:
+            return {"status": "recorded_metric", metric: observations[metric]}
+        for name in (primary, *alternatives):
+            if name in files and files[name]["bytes"] != 0 and name not in collection.get("unverified", []):
+                return {"status": "inspect_recorded_file", "file": name}
+        if primary in collection.get("empty", []) or files.get(primary, {}).get("bytes") == 0:
+            return {"status": "empty", "file": primary}
+        for status in ("missing", "unverified"):
+            if primary in collection.get(status, []):
+                return {"status": status, "file": primary}
+        if (card.get("backend") == "remote" and record.get("scheduler_terminal_confirmed") is True
+                and card["next_action"] not in {"reconcile", "monitor"}):
+            return {"status": "check_source", "file": primary}
+        return {"status": "not_recorded", "file": primary}
+
+    return {
+        "source_rechecked": False,
+        "structure": evidence("POSCAR" if static else "CONTCAR", alternatives=("vasprun.xml",)),
+        "max_force": evidence("OUTCAR", "max_force_ev_per_ang", ("vasprun.xml",)),
+        "energy": evidence("OUTCAR", "energy_ev", ("OSZICAR", "vasprun.xml")),
+    }
+
+
 def _matches_retained_collection(record: JsonDict) -> bool:
     """Check collected output against its retained manifest, without file I/O."""
     from chem_compute_ops.retained_collection import matches_retained_manifest

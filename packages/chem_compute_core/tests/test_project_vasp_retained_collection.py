@@ -699,11 +699,18 @@ def test_job_lookup_reopens_unassessed_outcar_for_local_diagnosis(retained_case,
     for name in ("remote_transfer_get", "remote_checksum", "resolve_remote_transfer_source"):
         monkeypatch.setattr(module, name, lambda *_a, **_kw: pytest.fail("unexpected remote operation"))
     snapshot = case.tasks.latest_task(case.arguments)
+    question = "我的计算昨晚断了\uff0c现在该补哪些文件\uff1f"
+    catalog = invoke("chem_compute_list_tools", {"query": question, "server": "compute", "detail": "index"})
+    card, = [item for item in catalog["tools"] if item["name"] == "chem_compute_project_tasks"]
+    assert "vasp_evidence" in card["description"]
     query = {"project_root": str(case.project), "job_ids": ["123"], "view": "results",
-             "fields": ["next_call", "analysis_status", "assessment_status", "metrics"]}
+             "fields": ["next_call", "analysis_status", "assessment_status", "metrics", "vasp_evidence"]}
     row, = invoke("chem_compute_project_tasks", query)["tasks"]
     assert case.tasks.latest_task(case.arguments) == snapshot
     assert row["analysis_status"] == "unavailable"
+    goals = row["vasp_evidence"]
+    assert goals["energy"] == goals["max_force"] == {"status": "inspect_recorded_file", "file": "OUTCAR"}
+    assert goals["structure"] == {"status": "check_source", "file": "CONTCAR"}
     call = row["next_call"]
     result = invoke(**call)
     assert result["status"] == "ok", (call, result.get("blockers"))
@@ -714,6 +721,8 @@ def test_job_lookup_reopens_unassessed_outcar_for_local_diagnosis(retained_case,
     after, = invoke("chem_compute_project_tasks", query)["tasks"]
     assert after["assessment_status"] == "not_evaluated"
     assert after["metrics"]["energy_ev"] == result["analysis_result"]["energy_ev"]
+    for goal, metric in (("energy", "energy_ev"), ("max_force", "max_force_ev_per_ang")):
+        assert after["vasp_evidence"][goal] == {"status": "recorded_metric", metric: after["metrics"][metric]}
     assert after["next_call"]["tool"] == "chem_compute_project_vasp_assess"
     assessment = invoke(**after["next_call"])
     assert assessment["status"] == "blocked" and not assessment.get("scientific_qualification_passed")
@@ -1042,7 +1051,9 @@ def test_empty_energy_files_are_verified_not_missing_or_retryable(retained_case,
     assert (analysis["analysis_result"].get("energy_ev") is not None) is has_outcar
     assert ("vasp_energy_missing" in analysis["scientific_warnings"]) is not has_outcar
     row, = invoke("tasks", dict(project_root=str(case.project), view="results",
-                               review_filter={"findings": ["empty_output"]}, fields=["review.collection"]))["tasks"]
+                               review_filter={"findings": ["empty_output"]},
+                               fields=["review.collection", "vasp_evidence.energy"]))["tasks"]
+    assert row["vasp_evidence"]["energy"]["status"] == ("recorded_metric" if has_outcar else "empty")
     assert row["review"]["collection"]["empty"] == empty
     assert row["next_action"] not in {"collect", "submit"} and sent == names
 
@@ -1089,7 +1100,7 @@ def test_historical_job_separates_unread_from_missing_outputs(retained_case, tmp
         return response["payload"]
 
     query = dict(project_root=str(case.project), job_ids=["431"], view="results",
-                 fields=["next_call", "analysis_status", "assessment_status", "review.collection"])
+                 fields=["next_call", "analysis_status", "assessment_status", "review.collection", "vasp_evidence"])
 
     def lookup():
         row, = invoke("chem_compute_project_tasks", query)["tasks"]
@@ -1134,6 +1145,8 @@ def test_historical_job_separates_unread_from_missing_outputs(retained_case, tmp
         restored, = call_mcp_tool(process, "chem_compute_project_tasks", query, 2)["tasks"]
         assert "remote_artifact_resolution_timeout:OUTCAR" in restored["blockers"], restored
         assert "remote_artifact_missing:vasprun.xml" in restored["blockers"]
+        assert restored["vasp_evidence"]["max_force"] == {"status": "unverified", "file": "OUTCAR"}
+        assert restored["vasp_evidence"]["structure"]["file"] == "POSCAR"
         assert restored["stage"] == "completed" and restored["assessment_status"] == "not_evaluated"
         waiting, = call_mcp_tool(process, "chem_compute_project_tasks", scan, 3)["tasks"]
         assert waiting["next_call"] == call
@@ -1164,6 +1177,7 @@ def test_historical_job_separates_unread_from_missing_outputs(retained_case, tmp
     assert invoke("chem_compute_project_reconcile", key)["scheduler_terminal_confirmed"]
     pending = lookup()
     assert pending["stage"] == "completed" and pending["next_call"] == call, pending
+    assert pending["vasp_evidence"]["energy"] == {"status": "inspect_recorded_file", "file": "OUTCAR"}
     scope = pending["review"]["collection"]
     assert scope["without_recorded_identity"] == scope["missing"] == ["vasprun.xml"]
     assert scope["transfer_summary"] == partial["vasp_collection"]["transfer_summary"]
@@ -1262,6 +1276,14 @@ def test_mixed_job_collection_rechecks_restart_before_transfer(retained_case):
     records = invoke("chem_compute_project_tasks", dict(
         project_root=str(case.project), target=case.arguments["target"], job_ids=list(keys), view="full",
     ))["tasks"]
+
+    results = invoke("chem_compute_project_tasks", dict(
+        project_root=str(case.project), job_ids=list(keys), view="results", fields=["vasp_evidence.energy"],
+    ))["tasks"]
+    assert {item["job_ids"][0]: item["vasp_evidence"]["energy"]["status"] for item in results} == {
+        "401": "inspect_recorded_file", "402": "not_recorded", "403": "not_recorded",
+        "404": "check_source", "405": "inspect_recorded_file",
+    }
 
     def efficiency():
         return invoke("chem_compute_campaign_evidence_matrix", dict(
