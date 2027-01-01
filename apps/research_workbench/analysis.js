@@ -141,16 +141,17 @@ function showEnergies(data, snapshot){
   notes.textContent = Array.isArray(data.warnings) ? data.warnings.filter(w=>typeof w === "string").join(" · ") : "";
   target.replaceChildren(info,table,notes);
 }
-function molecularReading(body, reply){
+function scientificReading(body, reply){
   const snapshot = body.operation === "load";
   const data = snapshot ? reply.document : reply.result;
   if (reply.status !== "ok" || !data) return "";
   const prefix = snapshot ? "历史文件，未复核来源 · " : "";
-  if (snapshot && isPlot(data) && data.kind === "spectrum" &&
-      Array.isArray(data.datasets) && data.datasets.length && data.x_axis?.unit && data.y_axis?.unit) {
+  if (snapshot && isPlot(data) && Array.isArray(data.datasets) && data.datasets.length) {
     const task = data.datasets.length === 1 && data.datasets[0]?.source?.task_id;
     const label = task ? "记录任务 " + task : data.datasets.length + " 组数据";
-    return prefix + `光谱图 · ${label} · 横轴 ${data.x_axis.unit} · 纵轴 ${data.y_axis.unit}`;
+    const kind = data.kind === "spectrum" ? "光谱图" : "科学图";
+    const axes = [data.x_axis?.unit && "横轴 " + data.x_axis.unit, data.y_axis?.unit && "纵轴 " + data.y_axis.unit];
+    return prefix + [kind, label, ...axes, "展开“编辑当前文档”可修改图题和图例"].filter(Boolean).join(" · ");
   }
   if (snapshot || spectra.has(body.operation)) {
     if (data.status === "unavailable" && data.reason === "no_usable_spectral_data")
@@ -212,7 +213,59 @@ function segmentRequest(){
   // Do not replay output paths, plot options or any other operation on a segment change.
   return {operation:"import",engine:analysisBinding.engine,source_path:analysisBinding.source_path,segment_index:n-1};
 }
+// Keep one editable document. Commit text on blur, not per keystroke on a long curve.
+let plotIndex = -1, plotDirty = false;
+function commitPlotText(){
+  if (!plotDirty) return;
+  const doc = JSON.parse($("document").value);
+  if (plotIndex < 0) doc.title = $("plot-text").value;
+  else doc.datasets[plotIndex].label = $("plot-text").value;
+  $("document").value = JSON.stringify(doc,null,2);
+  plotDirty = false;
+}
+function selectPlotText(doc){
+  plotIndex = Number($("plot-item").value);
+  const row = doc.datasets[plotIndex];
+  $("plot-text").value = row ? row.label : doc.title || "";
+  const axes = [doc.x_axis,doc.y_axis].map((axis,i) => {
+    const unit = row ? (i ? row.y_unit : row.x_unit) : axis?.unit;
+    return [axis?.label || (i ? "Y" : "X"), unit].filter(Boolean).join(" / ");
+  });
+  $("plot-info").textContent = [...axes, row?.source?.task_id, row?.source?.source_ref?.file,
+    row?.style?.visible === false ? "曲线已隐藏" : "", doc.style?.show_legend === false ? "图例已隐藏" : ""]
+    .filter(Boolean).join(" · ");
+}
+function bindPlotText(doc){
+  plotDirty = false;
+  $("plot-editor").hidden = true;
+  const select = $("plot-item");
+  select.replaceChildren();
+  if (!isPlot(doc) || !Array.isArray(doc.datasets) || !doc.datasets.every(row=>typeof row?.label==="string")) return;
+  select.add(new Option("图题","-1"));
+  doc.datasets.forEach((row,i)=>select.add(new Option(`图例 ${i+1} · ${row.dataset_id}`,String(i))));
+  select.value = "-1";
+  selectPlotText(doc);
+  $("plot-editor").hidden = false;
+}
+function rebindPlotDraft(){
+  let doc;
+  if (revision?.plot) {
+    try { doc = JSON.parse($("document").value); } catch { /* Keep incomplete raw JSON editable. */ }
+  }
+  bindPlotText(doc);
+}
+$("plot-item").addEventListener("change",()=>{
+  commitPlotText();
+  selectPlotText(JSON.parse($("document").value));
+});
+$("plot-text").addEventListener("input",()=>{
+  plotDirty = true;
+  $("status").textContent = "图中文字已修改，保存后再导出。";
+});
+$("plot-text").addEventListener("change",commitPlotText);
+$("document").addEventListener("change",rebindPlotDraft);
 function updateControls(){
+  $("plot-item").disabled = $("plot-text").disabled = pending;
   const path = pathValue("path");
   $("project").disabled = pending;
   for (const id of fields) $(id).disabled = pending || !active;
@@ -238,6 +291,7 @@ function updateControls(){
     : "尚未读取文件版本，仅允许新建文件。";
 }
 function changeProject(){
+  commitPlotText();
   generation++;
   if (active) drafts.set(active, {
     values: Object.fromEntries(fields.map(id => [id, $(id).value])), revision, savedText, analysisBinding, taskOutput, logSegment,
@@ -251,6 +305,7 @@ function changeProject(){
   revision = draft?.revision || null;
   savedText = draft?.savedText || "";
   for (const id of fields) $(id).value = draft?.values[id] ?? ({operation:"import", engine:"gaussian"}[id] || "");
+  rebindPlotDraft();
   if (!draft) chooseOperation();
   else showHint();
   clearResults();
@@ -290,14 +345,20 @@ function updateReadLink(){
 }
 $("project").addEventListener("change",changeProject);
 $("operation").addEventListener("change",updateControls);
-for (const id of ["path","document","source","engine","task"]) $(id).addEventListener("input",updateControls);
+$("document").addEventListener("input",()=>{
+  $("plot-editor").hidden = true;
+  plotDirty = false;
+  updateControls();
+});
+for (const id of ["path","source","engine","task"]) $(id).addEventListener("input",updateControls);
 window.addEventListener("beforeunload",event=>{
-  if ($("document").value !== savedText || [...drafts.values()].some(d => d.values.document !== d.savedText)) {
+  if (plotDirty || $("document").value !== savedText || [...drafts.values()].some(d => d.values.document !== d.savedText)) {
     event.preventDefault();
     event.returnValue = "";
   }
 });
 function saveRequest(){
+  commitPlotText();
   const path = pathValue("path");
   if (!path) throw new Error("请先填写文档路径。");
   selectDataWriter({operation:"save",output_path:path});
@@ -328,6 +389,7 @@ function selectDataWriter(body){
   }
 }
 function requestBody(){
+  commitPlotText();
   if ($("operation").value === "save") return saveRequest();
   const body = {...JSON.parse($("options").value || "{}"),operation:$("operation").value,
     engine:$("engine").value,parameters:JSON.parse($("parameters").value || "{}")};
@@ -399,6 +461,7 @@ async function refreshRestoredDocument(project, path, receipt, epoch) {
     }
     savedText = $("document").value = JSON.stringify(data.document,null,2);
     revision = {path, hash:data.sha256, plot:isPlot(data.document)};
+    bindPlotText(data.document);
     updateReadLink();
     $("status").textContent = "历史版本已恢复，编辑内容已同步";
   } catch {
@@ -503,6 +566,7 @@ async function execute(body,automaticLog=false){
       }
       if (["orca","gaussian"].includes(loaded.engine)) $("engine").value = loaded.engine;
       savedText = $("document").value = JSON.stringify(loaded,null,2);
+      bindPlotText(loaded);
       revision = result.sha256 && body.path ? {path:body.path,hash:result.sha256,plot:isPlot(loaded)} : null;
       if (revision && body.operation === "load") {
         $("source").value = $("task").value = "";
@@ -511,6 +575,7 @@ async function execute(body,automaticLog=false){
     } else if (result.sha256 && body.operation==="save") {
       revision = {path:body.path,hash:result.sha256,plot:plotSave};
       savedText = $("document").value;
+      bindPlotText(body.document);
       updateReadLink();
     }
     const artifacts=result.artifacts || result.result?.artifacts || (result.result?.path ? [result.result] : []);
@@ -535,7 +600,7 @@ async function execute(body,automaticLog=false){
       $("artifacts").append(link);
     }
     const snapshot = body.operation === "load";
-    const reading = plot?.status === "blocked" ? "" : molecularReading(body,result);
+    const reading = plot?.status === "blocked" ? "" : scientificReading(body,result);
     const energies = snapshot ? result.document : body.operation === "fragment_energies" ? result.result : null;
     if (plotSave && result.sha256) {
       $("status").textContent = "科学图已保存，未重新计算或换算数据。";

@@ -533,3 +533,31 @@ test("task-bound records cannot switch log segments even when the document carri
   assert.throws(()=>context.segmentRequest(),/段号/);
   assert.equal(context.location.searchParams.get("task"),"first");
 });
+
+test("figure text edits use the selected dataset only and preserve the raw draft across projects", async () => {
+  const {get,context}=await open("");
+  const path="run.json";
+  const plot={schema_version:"chem.compute.scientific-plot.v1",title:"Lag",kind:"line",datasets:["a","b"].map(task_id=>({
+    label:"identical",dataset_id:task_id,source:{task_id,source_ref:{file:task_id+".csv"}},
+    x_unit:"ps",y_unit:"nm²",points:[{x:0,y:0},{x:2,y:null}]
+  }))};
+  get("path").value=path;
+  context.fetch=async()=>({ok:true,json:async()=>({status:"ok",document:plot,sha256:"current"})});
+  await context.execute({operation:"load",path});
+  assert.equal(get("plot-editor").hidden,false);
+  assert.equal(get("plot-text").value,"Lag");
+  const edit=text=>{get("plot-text").value=text;get("plot-text").listeners.input();};
+  edit("New title");
+  get("plot-item").value="1";get("plot-item").listeners.change();
+  assert.match(get("plot-info").textContent,/ps.*nm².*b.csv/);
+  edit("New legend");
+  get("project").value="B";context.changeProject();
+  assert.equal(get("plot-editor").hidden,true);
+  get("project").value="A";context.changeProject();
+  const saved=context.saveRequest();
+  plot.title="New title";plot.datasets[1].label="New legend";
+  assert.deepEqual(JSON.parse(JSON.stringify(saved.document)),plot);
+  assert.equal(saved.base_sha256,"current");
+  get("operation").value="export_data";get("output").value="test.xlsx";
+  assert.throws(()=>context.requestBody(),/已编辑/);
+});
