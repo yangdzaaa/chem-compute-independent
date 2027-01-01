@@ -5,13 +5,15 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import anyio
+import pytest
 from _mcp_router_helpers import load_mcp_module
 from jsonschema import Draft202012Validator
 from test_gaussian_molecular_prepare import linux_executor as linux_executor
 from test_gaussian_molecular_prepare import setup as setup
 
 
-def test_follow_staged_water_via_bounded_sdk_receipts(setup, linux_executor, monkeypatch):
+@pytest.mark.parametrize("parse_now", [True, False])
+def test_follow_staged_water_via_bounded_sdk_receipts(setup, linux_executor, monkeypatch, parse_now):
     server, args = setup
     from project_tasks import latest_task
     from servers import authorization, gaussian_submission
@@ -99,10 +101,37 @@ def test_follow_staged_water_via_bounded_sdk_receipts(setup, linux_executor, mon
     monkeypatch.setattr(transfer, "remote_checksum", lambda v: dict(
         status="completed", stdout=hashlib.sha256(data).hexdigest() + "  " + v["path"] + "\n"))
     monkeypatch.setattr(transfer, "resolve_remote_transfer_source", lambda _, path, **kw: dict(status="completed", path=path))
-    parsed = follow(status["next_call"])
+    if parse_now:
+        parsed = follow(status["next_call"])
+    else:
+        collected = follow(status["next_call"], parse=False, local_dir="04_分析/first")
+        assert collected["status"] == "collected"
+
+        def forbid(*args, **kwargs):
+            pytest.fail("saved project log attempted remote access")
+
+        for name in ("remote_transfer_get", "remote_checksum", "resolve_remote_transfer_source"):
+            monkeypatch.setattr(transfer, name, forbid)
+        opened = follow(dict(tool="chem_compute_project_tasks", arguments=key))
+        analyze = opened["task"]["next_call"]
+        assert analyze == collected["next_call"] and analyze["tool"] == "chem_compute_project_analyze"
+        assert analyze["arguments"]["log_path"] == "04_分析/first/input.log"
+        assert "collected_gaussian_log_binding_mismatch" in follow(analyze, log_path="other/input.log")["blockers"]
+        parsed = follow(analyze)
+        assert parsed["collection_reused"] and not parsed["collect_executed"]
+        assert parsed["output_origin"] == "collected"
+
     assert parsed["analysis_result"]["last_scf_energy_hartree"] == -74
     assert parsed["analysis_id"] == latest_task(args)["analysis_id"]
     assert "next_call" not in parsed and attempts == [True, True, False]
+    if not parse_now:
+        log = Path(key["project_root"]) / analyze["arguments"]["log_path"]
+        log.write_bytes(data.replace(b"-74.", b"-77."))
+        changed = follow(analyze)
+        assert changed["status"] == "blocked" and not changed.get("analysis_id")
+        assert "output_manifest_hash_mismatch" in changed["blockers"]
+        assert not latest_task(args)["analysis_id"]
+        assert "collected_gaussian_log_binding_mismatch" in follow(analyze)["blockers"]
 
 
 def test_only_checked_remote_inputs_offer_preview_and_custom_status_call_wins(setup, monkeypatch):

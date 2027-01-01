@@ -432,6 +432,56 @@ def _observed_task_stage(record: JsonDict, result: JsonDict) -> str:
     return "planned"
 
 
+def _gaussian_log_name(context: JsonDict) -> str | None:
+    name = context.get("gaussian_log_name")
+    if not name and context.get("input_file"):
+        return PurePosixPath(context["input_file"]).stem + ".log"
+    return name if isinstance(name, str) else None
+
+
+def _retained_gaussian_log(record: JsonDict) -> JsonDict | None:
+    """Reconstruct a single log manifest, without opening the file while listing tasks."""
+    from chem_compute_ops.output_identity import verify_collection_file_claims
+
+    context = record.get("context") or {}
+    receipt = (record.get("operation_results") or {}).get("collect") or {}
+    if (context.get("engine") != "gaussian" or context.get("backend") != "remote"
+            or record.get("scheduler_terminal_confirmed") is not True or record.get("submission_uncertain")
+            or incomplete_collection_names(record) or record.get("output_origin") != "collected"
+            or not isinstance(receipt, dict) or receipt.get("status") != "collected"
+            or receipt.get("output_identity") != record.get("output_identity")
+            or not all(record.get(k) and record[k] == receipt.get(k) for k in ("task_id", "project_root"))):
+        return None
+    source = (receipt.get("details") or {}).get("collection") or {}
+    files = source.get("artifacts") if isinstance(source, dict) else None
+    if (not isinstance(files, list) or len(files) != 1 or not isinstance(files[0], dict)
+            or source.get("status") != "collected" or source.get("deferred") or source.get("blockers")
+            or not source.get("remote_workdir") or source["remote_workdir"] != context.get("remote_workdir")
+            or not isinstance(source.get("local_dir"), str)):
+        return None
+    row = files[0]
+    name = row.get("name")
+    identity = safe_file_identity(record.get("output_identity"))
+    if (not isinstance(name, str) or name != _gaussian_log_name(context)
+            or set(identity) != {name} or not name.lower().endswith((".log", ".out"))):
+        return None
+    fact = identity[name]
+    if not (row.get("local_sha256") == row.get("remote_sha256") == fact["sha256"]):
+        return None
+    root = Path(record["project_root"])
+    directory = Path(source["local_dir"])
+    if not directory.is_relative_to(root):
+        return None
+    try:
+        verify_collection_file_claims(row, project_root=root, local_dir=directory,
+                                      remote_workdir=source["remote_workdir"],
+                                      sha256=fact["sha256"], size=fact["bytes"])
+    except (ValueError, OSError):
+        return None
+    return {"collection_status": "completed", "local_dir": str(directory),
+            "artifacts": [dict(row, local_path=str(directory / name))]}
+
+
 def _task_next_call(record: JsonDict, action: str, *, stop_after: str | None) -> JsonDict | None:
     if not record.get("task_id"):
         return None
@@ -501,6 +551,10 @@ def _task_next_call(record: JsonDict, action: str, *, stop_after: str | None) ->
         or (engine == "ml" and context.get("manifest_path"))
     ):
         return {"tool": "chem_compute_project_status", "arguments": arguments}
+    if engine == "gaussian" and action == "analyze" and (collection := _retained_gaussian_log(record)):
+        path = Path(collection["artifacts"][0]["local_path"]).relative_to(record["project_root"])
+        return {"tool": "chem_compute_project_analyze",
+                "arguments": {**arguments, "engine": engine, "backend": "remote", "log_path": path.as_posix()}}
     if engine == "vasp" and action == "analyze" and record.get("retained_vasp_collection"):
         return {"tool": "chem_compute_project_vasp_assess", "arguments": arguments}
     if action != "collect":
@@ -515,9 +569,7 @@ def _task_next_call(record: JsonDict, action: str, *, stop_after: str | None) ->
     if record.get("scheduler_terminal_confirmed") is not True or context.get("backend") != "remote":
         return None
     if engine == "gaussian" and context.get("remote_workdir"):
-        log_name = context.get("gaussian_log_name")
-        if not log_name and context.get("input_file"):
-            log_name = PurePosixPath(context["input_file"]).stem + ".log"
+        log_name = _gaussian_log_name(context)
         if log_name:
             arguments["artifact_names"] = [log_name]
             if stop_after != "collected":

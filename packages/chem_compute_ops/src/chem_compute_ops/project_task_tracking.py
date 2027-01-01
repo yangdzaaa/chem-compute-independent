@@ -39,7 +39,7 @@ def _call_arguments(arguments: dict[str, Any], *, action: str) -> Any:
     arguments = {
         key: value
         for key, value in arguments.items()
-        if key not in background_monitor_fields and key != "_project_preparation_plan"
+        if key not in background_monitor_fields and key not in {"_project_preparation_plan", "_retained_gaussian_log"}
     }
     execute = arguments.get("execute") is True and arguments.get("dry_run") is not True
     if action == "submit":
@@ -784,6 +784,17 @@ def project_task_call(handler: Any, *, action_name: str | None = None) -> Any:
                 hydrated, record = tasks.hydrate_task(arguments, revise_unsubmitted=True)
             else:
                 hydrated, record = tasks.hydrate_task(arguments)
+            # A project-relative log is an explicit local selection. Never
+            # replace it with a later download if this task was requeued.
+            if (action == "analyze" and not arguments.get("parse") and arguments.get("log_path")
+                    and hydrated.get("engine") == "gaussian" and hydrated.get("backend") == "remote"
+                    and not Path(arguments["log_path"]).is_absolute()):
+                collection = tasks._retained_gaussian_log(record or {})
+                if (not collection or arguments.get("gaussian_log_name") not in (None, collection["artifacts"][0]["name"])
+                        or Path(hydrated["project_root"]) / arguments["log_path"]
+                        != Path(collection["artifacts"][0]["local_path"])):
+                    raise ValueError("collected_gaussian_log_binding_mismatch")
+                hydrated["_retained_gaussian_log"] = collection
             if action == "assess" and record and hydrated.get("engine") == "vasp":
                 hydrated["scientific_spec"] = tasks.vasp_review_spec(record, arguments)
         except AuthorizationTicketRootPolicyError as exc:

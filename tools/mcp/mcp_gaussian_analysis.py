@@ -44,6 +44,7 @@ from servers.authorization import validate_project_lease_scope
 def _project_facade_gaussian_analyze(arguments: JsonDict, *, project_root: Path, task_id: str, workdir: Path, backend: str, execute_requested: bool, delegate, checksum_tool, download, resolve_source) -> JsonDict:
     """Parse a local or collected Gaussian log without promoting scientific status."""
 
+    retained = arguments.get("_retained_gaussian_log")
     normalized_arguments, argument_error = _project_facade_compose_arguments(
         arguments,
         project_root=project_root,
@@ -93,9 +94,10 @@ def _project_facade_gaussian_analyze(arguments: JsonDict, *, project_root: Path,
         ExecutionMode.ASSIST,
         ExecutionMode.REPRODUCIBLE,
     }
-    if normalized_backend == "local":
+    if normalized_backend == "local" or retained:
         return _analyze_local_gaussian_log(
             arguments=arguments,
+            collection=retained,
             backend=backend,
             delegate=delegate,
             execute_requested=execute_requested,
@@ -126,7 +128,7 @@ def _project_facade_gaussian_analyze(arguments: JsonDict, *, project_root: Path,
     return _analyze_remote_gaussian_log(arguments=arguments, project_root=project_root, task_id=task_id, workdir=workdir, backend=backend, execute_requested=execute_requested, normalized_backend=normalized_backend, read_only_remote_collection=read_only_remote_collection, parser_tool=parser_tool, parser_backend=parser_backend, parser_detail=parser_detail, delegate=delegate, checksum_tool=checksum_tool, download=download, resolve_source=resolve_source)
 
 
-def _analyze_local_gaussian_log(*, arguments, backend, delegate, execute_requested, parser_backend, parser_detail, parser_tool, project_root, task_id, workdir) -> JsonDict:
+def _analyze_local_gaussian_log(*, arguments, collection, backend, delegate, execute_requested, parser_backend, parser_detail, parser_tool, project_root, task_id, workdir) -> JsonDict:
     """Validate a local project log and parse a measured snapshot with the selected parser."""
     log_path_value = optional_string(arguments.get("log_path"))
     if not log_path_value:
@@ -177,6 +179,7 @@ def _analyze_local_gaussian_log(*, arguments, backend, delegate, execute_request
         )
     delegated = _project_facade_gaussian_parse_snapshot(
         log_path,
+        collection=collection,
         execute_requested=execute_requested,
         parser_tool=parser_tool,
         max_bytes=arguments.get("max_bytes"),
@@ -218,6 +221,7 @@ def _analyze_local_gaussian_log(*, arguments, backend, delegate, execute_request
         execution_allowed=True,
         execute_requested=execute_requested,
         extra={
+            **({"collection_reused": True, "collect_executed": False} if collection else {}),
             "analysis_result": analysis_result,
             **delegated.get("output_binding", {}),
             "analysis_feedback": _project_facade_gaussian_analysis_feedback(
