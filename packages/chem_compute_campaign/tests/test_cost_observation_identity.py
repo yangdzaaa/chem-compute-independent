@@ -229,6 +229,29 @@ def test_traceability_and_cost_ledgers_survive_reordering():
         assert result["dft_core_hours_per_valid"] == 1
 
 
+@pytest.mark.parametrize(("field", "value"), [
+    ("artifact_hash", " Unknown "), ("dft_settings_hash", "?"), ("initial_hash", "<NA>"),
+    ("model_version", "N/A"), ("job_id", "(null)"), ("result_id", "none"),
+])
+def test_placeholder_does_not_trace_or_reject_an_accepted_result(field, value):
+    task = dict(TASK, job_id=3, initial_hash="a", artifact_hash="b", dft_settings_hash="c", model_version="v")
+    result = evaluate_efficiency([dict(task, **{field: value})], {"closed": True})
+    assert result["traceability"] == {"complete": 0, "total": 1, "rate": 0}
+    assert result["unique_valid"] == 1 and result["P_first"]["yes"] == 1
+
+
+@pytest.mark.parametrize(("change", "complete"), [
+    ({}, 1), ({"initial_hash": None}, 0), ({"artifact_hash": "other"}, 0), ({"job_id": None}, 0),
+])
+def test_repeated_result_needs_consistent_provenance_across_deliveries(change, complete):
+    task = dict(TASK, job_id=3, initial_hash="a", artifact_hash="b", dft_settings_hash="c", model_version="Na")
+    second = dict(task, system_id="other", task_id="child", job_id="4")
+    for rows in permutations([task, dict(second, **change)]):
+        result = evaluate_efficiency(rows, {"closed": True})
+        assert result["traceability"] == {"complete": complete, "total": 1, "rate": complete}
+        assert result["unique_valid"] == 1 and result["dft_core_hours_per_valid"] == 2
+
+
 def test_queue_replay_order_and_invalid_duplicates():
     first = dict(episode_id=0, queued_s=0, started_s=2)
     second = dict(episode_id=1, queued_s=4, cancelled_s=8)

@@ -134,6 +134,28 @@ def _text(value: object) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
+def _trace_label(value: object) -> bool:
+    # Match the campaign group-ID placeholders without requiring modern digest lengths.
+    return isinstance(value, str) and value.isprintable() and value.strip().casefold() not in {
+        "", "?", "unknown", "n/a", "none", "nan", "null", "<na>", "(null)",
+    }
+
+
+def _trace_complete(observations: list[dict]) -> bool:
+    # Jobs may differ, but every accepted delivery must identify its job and
+    # agree on the provenance of the one result being counted.
+    first = observations[0]
+    if not _trace_label(first["result_id"]) or not all(_trace_label(first.get(k)) for k in _PROVENANCE_TEXT):
+        return False
+    for row in observations:
+        job = row.get("job_id")
+        if not ((type(job) is int and job > 0) or _trace_label(job)):
+            return False
+        if any(row.get(k) != first[k] for k in _PROVENANCE_TEXT):
+            return False
+    return True
+
+
 def _labels(row: Mapping[str, object], fields: tuple[str, ...]) -> None:
     for key in fields:
         if row.get(key) is not None and type(row[key]) is not bool:
@@ -1197,16 +1219,12 @@ def summarize(rows, closed, attempts, gaps, costs, queue_bounds):
     unidentified = sum(not r.get("result_id") for r in passed)
     complete = closed and not scientific_gaps and not pending and not unidentified
     discarded = [r for r in rows if r.get("invalid_cost") is True]
-    traced = {
-        r["result_id"]
-        for r in passed
-        if r.get("result_id") and r.get("job_id") and all(_text(r.get(k)) for k in _PROVENANCE_TEXT)
-    }
     submitted = [r for r in rows if r.get("submitted") is True]
     delivery = defaultdict(list)
     for r in passed:
         if r.get("result_id"):
             delivery[r["result_id"]].append(r)
+    traced = sum(_trace_complete(group) for group in delivery.values())
     spans = []
     for observations in delivery.values():
         delivered = [r.get("accepted_s") for r in observations]
@@ -1299,9 +1317,9 @@ def summarize(rows, closed, attempts, gaps, costs, queue_bounds):
         ],
         "cost_per_valid_result_bounds": per_result,
         "traceability": {
-            "complete": len(traced),
+            "complete": traced,
             "total": len(results),
-            "rate": _rate(len(traced), len(results)),
+            "rate": _rate(traced, len(results)),
         },
         "costs": costs,
         "pending_costs": {k: _stats(pending, k, validate=False) for k in COSTS},
