@@ -410,3 +410,38 @@ test("saved spectrum figures reopen as project documents, not as the current tas
   get("operation").value="plot_export";
   assert.equal(context.requestBody().document_binding.sha256,"saved-plot");
 });
+
+test("native plot saves validate before replacing a version, ordinary JSON still uses analysis", async () => {
+  const {get,context}=await open("");
+  const path="study.json", schema_version="chem.compute.scientific-plot.v1";
+  const source={schema_version, datasets:[{label:"IR",x_unit:"cm^-1"}],x_axis:{unit:"cm^-1"}};
+  get("path").value=path;
+  context.fetch=async()=>({ok:true,json:async()=>({status:"ok",document:source,sha256:"original"})});
+  await context.execute({operation:"load",path});
+  const sent=[];
+  let status=400;
+  context.fetch=async(url,init)=>{
+    sent.push([url,JSON.parse(init.body)]);
+    return {ok:status===200,status,json:async()=>status===200 ? {path,sha256:"updated"} :
+      {error:"plot_overlay_requires_matching_units_or_explicit_data_conversion"}};
+  };
+  const draft=JSON.stringify({...source,x_axis:{unit:"eV"}});
+  get("document").value=draft;
+  await context.execute(context.saveRequest());
+  assert.equal(sent[0][0],"/api/projects/A/plots");
+  assert.equal(sent.length,1);
+  assert.match(get("status").textContent,/单位.*未保存/);
+  assert.equal(get("document").value,draft);
+  assert.equal(context.saveRequest().base_sha256,"original");
+  status=200;
+  get("document").value=JSON.stringify({...source,datasets:[{label:"new",x_unit:"cm^-1"}]});
+  await context.execute(context.saveRequest());
+  assert.equal(sent[1][1].base_sha256,"original");
+  assert.equal(context.saveRequest().base_sha256,"updated");
+  get("document").value='{"comment":"notes"}';
+  assert.throws(()=>context.saveRequest(),/科学图/);
+  get("path").value="notes.plot.json";
+  await context.execute(context.saveRequest());
+  assert.equal(sent[2][0],"/api/projects/A/analysis");
+  assert.equal(sent[2][1].base_sha256,null);
+});

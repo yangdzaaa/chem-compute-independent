@@ -21,6 +21,7 @@ const examples = {
 const drafts = new Map();
 const entry = new URLSearchParams(location.search);
 const fields = ["operation", "engine", "task", "source", "path", "output", "stem", "parameters", "options", "document"];
+const isPlot = doc => doc?.schema_version === "chem.compute.scientific-plot.v1";
 const spectra = new Set(["ir","raman","uv_vis"]);
 const molecularViews = new Set(["scene","vibration","orbitals","tables","trajectory","ir","uv_vis","raman","export_data"]);
 const documentViews = new Set([...molecularViews,"plot_export","slice_export","render","animation","sequence"]);
@@ -93,7 +94,7 @@ function molecularReading(body, reply){
   const data = snapshot ? reply.document : reply.result;
   if (reply.status !== "ok" || !data) return "";
   const prefix = snapshot ? "历史文件，未复核来源 · " : "";
-  if (snapshot && data.schema_version === "chem.compute.scientific-plot.v1" && data.kind === "spectrum" &&
+  if (snapshot && isPlot(data) && data.kind === "spectrum" &&
       Array.isArray(data.datasets) && data.datasets.length && data.x_axis?.unit && data.y_axis?.unit) {
     const task = data.datasets.length === 1 && data.datasets[0]?.source?.task_id;
     const label = task ? "记录任务 " + task : data.datasets.length + " 组数据";
@@ -220,6 +221,8 @@ function saveRequest(){
   selectDataWriter({operation:"save",output_path:path});
   const document = JSON.parse($("document").value);
   if (!document || typeof document !== "object" || Array.isArray(document)) throw new Error("文档应为 JSON 对象。");
+  if (revision?.path === path && revision.plot && !isPlot(document))
+    throw new Error("科学图版本标识已变更，请核对 schema_version 或另存为新文件。");
   return {operation:"save", path, document, base_sha256:revision?.path === path ? revision.hash : null};
 }
 function selectDataWriter(body){
@@ -310,7 +313,7 @@ async function refreshRestoredDocument(project, path, receipt, epoch) {
       throw new Error("restored_version_unconfirmed");
     }
     savedText = $("document").value = JSON.stringify(data.document,null,2);
-    revision = {path, hash:data.sha256};
+    revision = {path, hash:data.sha256, plot:isPlot(data.document)};
     updateReadLink();
     $("status").textContent = "历史版本已恢复，编辑内容已同步";
   } catch {
@@ -333,7 +336,10 @@ async function execute(body,automaticLog=false){
   clearResults();
   $("status").textContent="处理中…";
   try{
-    const send = () => fetch(`/api/projects/${encodeURIComponent(project)}/analysis`,{
+    // Validate edits with the same plot model used for export, before writing.
+    // A rejected save must never fall back to the generic JSON writer.
+    const plotSave = body.operation === "save" && isPlot(body.document);
+    const send = () => fetch(`/api/projects/${encodeURIComponent(project)}/${plotSave ? "plots" : "analysis"}`,{
       method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body)});
     let response=await send(), result=await response.json();
     if (active !== project || epoch !== generation) return;
@@ -363,6 +369,13 @@ async function execute(body,automaticLog=false){
     }
     if (response.status === 409 && ["save", "restore"].includes(body.operation)) {
       $("status").textContent = "文件版本冲突，已保留草稿。可另存到新路径，或核对磁盘版本后重新读取。";
+      $("result").textContent = JSON.stringify(result,null,2);
+      return;
+    }
+    if (plotSave && response.status === 400) {
+      $("status").textContent = String(result.error).includes("plot_overlay_requires_matching_units_or_explicit_data_conversion")
+        ? "曲线与坐标轴单位不一致，未保存。修改轴标签不会换算数据，请核对数值和单位。"
+        : "科学图校验未通过，未保存。请核对下方提示，草稿已保留。";
       $("result").textContent = JSON.stringify(result,null,2);
       return;
     }
@@ -404,13 +417,13 @@ async function execute(body,automaticLog=false){
       }
       if (["orca","gaussian"].includes(loaded.engine)) $("engine").value = loaded.engine;
       savedText = $("document").value = JSON.stringify(loaded,null,2);
-      revision = result.sha256 && body.path ? {path:body.path,hash:result.sha256} : null;
+      revision = result.sha256 && body.path ? {path:body.path,hash:result.sha256,plot:isPlot(loaded)} : null;
       if (revision && body.operation === "load") {
         $("source").value = $("task").value = "";
         updateReadLink();
       } else if (result.analysis_binding) updateReadLink();
     } else if (result.sha256 && body.operation==="save") {
-      revision = {path:body.path,hash:result.sha256};
+      revision = {path:body.path,hash:result.sha256,plot:plotSave};
       savedText = $("document").value;
       updateReadLink();
     }
@@ -436,7 +449,9 @@ async function execute(body,automaticLog=false){
     const snapshot = body.operation === "load";
     const reading = plot?.status === "blocked" ? "" : molecularReading(body,result);
     const energies = snapshot ? result.document : body.operation === "fragment_energies" ? result.result : null;
-    if (reading) {
+    if (plotSave && result.sha256) {
+      $("status").textContent = "科学图已保存，未重新计算或换算数据。";
+    } else if (reading) {
       $("status").textContent = reading;
     } else if (result.status === "ok" && energies?.quantity === "electronic_energy" &&
         Number.isFinite(energies.interaction_raw?.hartree) && Array.isArray(energies.components?.fragments) &&
