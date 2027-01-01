@@ -260,8 +260,9 @@ def test_experimental_ir_csv_retains_overlapping_candidates_and_raw_positions(tm
         initialize_mcp(proc)
 
         def compare(**overrides):
-            args = dict(project_root=str(root), experimental_csv=source.name, tolerance=2,
-                        computed_peaks=[dict(frequency=121), dict(frequency=123)])
+            args = dict(project_root=str(root), experimental_csv=source.name, tolerance=2)
+            if "computed_ir_files" not in overrides:
+                args["computed_peaks"] = [dict(frequency=121), dict(frequency=123)]
             response = call_mcp_tool(proc, "chem_compute_call_tool", dict(
                 server="spectroscopy", tool="spectroscopy_compare_experiment",
                 arguments={**args, **overrides}), next(ids))
@@ -278,6 +279,31 @@ def test_experimental_ir_csv_retains_overlapping_candidates_and_raw_positions(tm
         assert "multiple_computed_candidates_within_tolerance" in review["warnings"]
         assert not review["population_inferred"]
         assert "computed_candidate_shared_by_experimental_peaks" in compare(tolerance=40)["warnings"]
+        # Project files from the selected-mode Skill; XY maxima are not raw sticks.
+        import math
+
+        names = ["left.json", "right.json"]
+        for path, mode, freq in zip(names, [2, 3], [121, 123], strict=True):
+            entry = dict(scope="selected_mode_only", total_modes=3, normalized=False, population_weighted=False,
+                         area_unit="km/mol", model=dict(method="RHF", basis="test", charge=0, spin=0),
+                         sha256={f"input{i}": str(i)*64 for i in range(4)},
+                         lines=[dict(mode_1based=mode, frequency=freq, km_mol=4)],
+                         broaden_arguments=dict(fwhm=4, peaks=[dict(frequency=freq,
+                             intensity=math.sqrt(4 * math.log(2) / math.pi))]))
+            (root/path).write_text(json.dumps(entry if mode == 2 else dict(replay=entry, xy=[[90, 1]])))
+        files = dict(computed_ir_files=names, frequency_scale=.9)
+        result = compare(**files)
+        assert result["overlapping_indices"] == [[0, 1]]
+        assert result["matches"] == review["matches"]
+        assert [p["mode_1based"] for p in result["computed_positions"]] == [2, 3]
+        assert result["computed_positions"][0]["sha256"] == hashlib.sha256((root/names[0]).read_bytes()).hexdigest()
+        assert "selected_modes_only_not_full_spectra" in result["warnings"]
+        assert compare(**files, computed_peaks=[])["status"] == "BLOCK"
+        for invalid in (dict(frequency_scale=.9), dict(area_unit="arb."), dict(normalized=True)):
+            (root/names[1]).write_text(json.dumps({**entry, **invalid}))
+            assert compare(**files)["invalid_computed_index"] == 1
+        (root/names[1]).write_bytes((root/names[0]).read_bytes())
+        assert compare(**files)["blockers"] == ["duplicate_ir_receipt"]
         source.write_text("wavenumber_cm1,transmittance\n120,80\n121,20\n122,80\n")
         assert compare(tolerance=0)["matches"][0]["candidate_indices"] == [0]
         for bad in (dict(experimental_peaks=[121]), dict(experimental_csv="../simulated.csv"),

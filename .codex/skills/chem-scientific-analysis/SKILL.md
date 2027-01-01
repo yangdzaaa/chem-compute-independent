@@ -222,6 +222,8 @@ Use `field_cache` to inspect a project's rebuildable field cache. Supply `parame
 
 若原谱为项目内 UTF-8 双列 CSV，传 `project_root` 和相对路径 `experimental_csv` 替代 `experimental_peaks`。首行须为 `wavenumber_cm1,absorbance` 或 `wavenumber_cm1,transmittance`，波数严格单调；逐行取内部严格极大或极小，未做去噪、基线、平顶或肩峰拟合。先核对 `trace.sha256` 和 `trace.csv_lines`。可直接按已知来源顺序合并各自的 `lines` 到 `computed_peaks`；`frequency_scale` 只乘计算波数，默认 1，不自动拟合。保留 `computed_positions.raw` 和 `scaled`，不要重复缩放。按 `candidate_indices` 追溯容差内全部零基候选，最近者不代表唯一归属。另用统一 FWHM 比较展宽重叠；容差不是线宽，峰高不是构象占比。
 
+已有 [ir_from_dipoles.py](../chem-real-compute-orchestration/scripts/ir_from_dipoles.py) 的单模式结果时，在同一次调用传 `computed_ir_files`（1–16 个项目相对 JSON 路径）代替 `computed_peaks`，无需抄波数。仅支持原样的 `selected_mode_only` 输出或含 `replay` 与 `xy` 的存档；只取原始离散线，不从曲线极值反推，不接受另加缩放字段。用 `computed_positions` 的路径、摘要和 `mode_1based` 追溯，模式编号仅在各文件内部有效。按需只设置一次 `frequency_scale`。若 `overlapping_indices` 非空，指缩放后中心按各自原图半高全宽画出的区间相交，不代表仪器分辨率或实验指认。回执内的原始计算摘要未在此重验，仍应复核物种、方法和来源。
+
 ```json mcp=spectroscopy_compare_experiment case=exact_peaks
 {"server":"spectroscopy","tool":"spectroscopy_compare_experiment","arguments":{"computed_peaks":[{"frequency":100}],"experimental_peaks":[100,101],"tolerance":0}}
 ```

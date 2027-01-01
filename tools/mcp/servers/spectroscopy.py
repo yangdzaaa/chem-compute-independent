@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import re
 from decimal import Decimal
@@ -70,10 +72,14 @@ def tools() -> list[ToolSpec]:
             "spectroscopy_compare_experiment",
             "Compare peak positions only. Supply experimental_peaks or project_root + experimental_csv "
             "(UTF-8 wavenumber_cm1,absorbance or wavenumber_cm1,transmittance; strict interior extrema). "
+            "Use computed_peaks or computed_ir_files (project-relative selected-mode JSON from "
+            "ir_from_dipoles.py, raw replay or {replay,xy}; not arbitrary scaled XY curves). "
             "Optional frequency_scale multiplies computed positions only. All candidate indices within "
             "tolerance are zero based; proximity is not a unique assignment. Zero tolerance means exact.",
             object_schema(
                 {
+                    "computed_ir_files": {"type": "array", "minItems": 1, "maxItems": 16, "uniqueItems": True,
+                                          "items": {"type": "string", "minLength": 1}},
                     "computed_peaks": {"type": "array", "items": {"type": "object"}},
                     "project_root": {"type": "string", "minLength": 1},
                     "experimental_csv": {"type": "string", "minLength": 1},
@@ -254,22 +260,26 @@ def spectroscopy_export_xy(arguments: JsonDict) -> JsonDict:
     )
 
 
-def _ir_csv(root: str, path: str) -> tuple[list[float], JsonDict]:
-    import hashlib
-    from itertools import pairwise
-
+def _ir_bytes(root: str, path: str, extension: str) -> bytes:
     from chem_compute_ops.project_application import ProjectApplication
     from chem_compute_ops.project_file_store import ProjectFileStore
 
-    if not root or Path(path).suffix.lower() != ".csv" or Path(path).is_absolute() or ".." in Path(path).parts:
-        raise ValueError("project_relative_ir_csv_required")
+    if not root or Path(path).suffix.lower() != "." + extension or Path(path).is_absolute() or ".." in Path(path).parts:
+        raise ValueError(f"project_relative_ir_{extension}_required")
     app = ProjectApplication(root)
     files = ProjectFileStore(app.project_root, app.authority_context["evidence_root"],
                              durable_store=app.durable_store, protection_snapshot=app.protection_snapshot)
     with files.open_binary(path) as stream:
         raw = stream.read(4_000_001)
     if len(raw) > 4_000_000:
-        raise ValueError("ir_csv_size_limit")
+        raise ValueError(f"ir_{extension}_size_limit")
+    return raw
+
+
+def _ir_csv(root: str, path: str) -> tuple[list[float], JsonDict]:
+    from itertools import pairwise
+
+    raw = _ir_bytes(root, path, "csv")
     lines = raw.decode("utf-8-sig").splitlines()
     if not lines or lines[0] not in ("wavenumber_cm1,absorbance", "wavenumber_cm1,transmittance"):
         raise ValueError("ir_csv_wavenumber_cm1_and_signal_header_required")
@@ -294,6 +304,44 @@ def _ir_csv(root: str, path: str) -> tuple[list[float], JsonDict]:
     )
 
 
+def _ir_mode(root: str, path: str) -> JsonDict:
+    """Read only the unscaled stick in a selected-mode Skill receipt, never a sampled maximum."""
+    def unique(pairs):
+        if len(dict(pairs)) != len(pairs):
+            raise ValueError("duplicate IR field")
+        return dict(pairs)
+
+    raw = _ir_bytes(root, path, "json")
+    doc = json.loads(raw, object_pairs_hook=unique)
+    record = doc["replay"] if set(doc) == {"replay", "xy"} else doc
+    # Strict archive shape: in particular do not silently ignore a scaling or units override.
+    if (set(record) != {"scope", "lines", "total_modes", "area_unit", "model", "sha256",
+                        "normalized", "population_weighted", "broaden_arguments"}
+            or record["scope"] != "selected_mode_only" or record["area_unit"] != "km/mol"
+            or record["normalized"] is not False or record["population_weighted"] is not False):
+        raise ValueError("raw selected mode required")
+    line, = record["lines"]
+    curve = record["broaden_arguments"]
+    peak, = curve["peaks"]
+    model, hashes = record["model"], record["sha256"]
+    mode, count = line["mode_1based"], record["total_modes"]
+    freq, area, width = line["frequency"], line["km_mol"], curve["fwhm"]
+    if (set(line) != {"mode_1based", "frequency", "km_mol"} or set(curve) != {"peaks", "fwhm"}
+            or set(peak) != {"frequency", "intensity"} or peak["frequency"] != freq
+            or type(mode) is not int or type(count) is not int or not 1 <= mode <= count
+            or not all(type(a) in (int, float) and math.isfinite(a) for a in (freq, area, width, peak["intensity"]))
+            or freq <= 0 or area < 0 or width <= 0
+            or not math.isclose(peak["intensity"] * width * math.sqrt(math.pi / (4 * math.log(2))), area)
+            or set(model) != {"method", "basis", "charge", "spin"}
+            or not all(isinstance(model[k], str) and 0 < len(model[k]) <= 128 for k in ("method", "basis"))
+            or any(type(model[k]) is not int for k in ("charge", "spin"))
+            or not isinstance(hashes, dict) or len(hashes) != 4
+            or not all(re.fullmatch("[0-9a-f]{64}", value) for value in hashes.values())):
+        raise ValueError("inconsistent IR receipt")
+    return dict(path=path, sha256=hashlib.sha256(raw).hexdigest(), model=model, mode_1based=mode,
+                total_modes=count, raw=freq, unit="cm^-1", km_mol=area, fwhm_cm1=width, scope=record["scope"])
+
+
 def spectroscopy_compare_experiment(arguments: JsonDict) -> JsonDict:
     raw = [_number(row.get("frequency")) for row in arguments.get("computed_peaks") or []]
     experimental = [_number(value) for value in arguments.get("experimental_peaks") or []]
@@ -305,11 +353,36 @@ def spectroscopy_compare_experiment(arguments: JsonDict) -> JsonDict:
 
     if tolerance is None or tolerance < 0 or None in raw or None in experimental or scale is None or scale <= 0:
         return block("invalid_peak_comparison")
+    positions = []
+    warnings = []
+    if "computed_ir_files" in arguments:
+        if "computed_peaks" in arguments:
+            return block("choose_one_computed_source")
+        for i, path in enumerate(arguments["computed_ir_files"]):
+            try:
+                positions.append(_ir_mode(arguments.get("project_root"), path))
+            except (KeyError, TypeError, ValueError, OSError, OverflowError, RecursionError):
+                return {**block("unscaled_selected_mode_json_required"), "invalid_computed_index": i}
+        if len({p["sha256"] for p in positions}) != len(positions):
+            return block("duplicate_ir_receipt")
+        raw = [p["raw"] for p in positions]
+        warnings.append("selected_modes_only_not_full_spectra")
+        if any(p["model"] != positions[0]["model"] for p in positions):
+            warnings.append("different_electronic_models_or_states")
+        if len({p["fwhm_cm1"] for p in positions}) > 1:
+            warnings.append("different_display_widths")
     computed = [v * scale for v in raw]
     if not all(math.isfinite(v) for v in computed):
         return block("invalid_peak_comparison")
     result = dict(frequency_scale=scale, tolerance=tolerance, population_inferred=False)
-    warnings = []
+    if positions:
+        for p, value in zip(positions, computed, strict=True):
+            p["scaled"] = value
+        overlaps = [[i, j] for i, a in enumerate(positions) for j, b in enumerate(positions) if i < j
+                    and abs(a["scaled"] - b["scaled"]) <= (a["fwhm_cm1"] + b["fwhm_cm1"]) / 2]
+        if overlaps:
+            warnings.append("display_fwhm_windows_overlap")
+            result["overlapping_indices"] = overlaps
     if "experimental_csv" in arguments:
         if not computed or min(computed) <= 0:
             return block("positive_ir_positions_required")
@@ -334,7 +407,7 @@ def spectroscopy_compare_experiment(arguments: JsonDict) -> JsonDict:
         warnings.append("multiple_computed_candidates_within_tolerance")
     if sum(len(r["candidate_indices"]) for r in matches) > len({i for r in matches for i in r["candidate_indices"]}):
         warnings.append("computed_candidate_shared_by_experimental_peaks")
-    result.update(matches=matches, warnings=warnings, computed_positions=[
+    result.update(matches=matches, warnings=warnings, computed_positions=positions or [
         dict(raw=v, scaled=value) for v, value in zip(raw, computed, strict=True)
     ])
     return boundary(result, status="ok", side_effect_level="P0_readonly")
