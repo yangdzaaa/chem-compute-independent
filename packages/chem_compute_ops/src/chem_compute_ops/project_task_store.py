@@ -35,6 +35,7 @@ from chem_compute_ops.task_record_storage import (
     TASK_SCOPE,
     apply_record_changes,
     incomplete_collection_names,
+    interrupted_vasp_analysis,
     matching_vasp_collection,
     parse_task_record_ref,
 )
@@ -1276,9 +1277,30 @@ def _recovery_card(record: JsonDict, analysis: JsonDict | None) -> JsonDict:
         scope["lease_id"] = preparation["lease_id"]
     # A default single-log request can omit files from the original scope.
     next_call = _task_next_call(record, next_action, stop_after=stop_after)
-    if pending and next_action == "collect" and next_call:
+    if pending and next_action == "collect":
         collection = matching_vasp_collection(record)
-        if (not collection or collection.get("local_dir") != context.get("workdir")
+        if interrupted_vasp_analysis(record):
+            next_call = None
+            local = Path(str(collection.get("local_dir") or ""))
+            root = Path(record.get("project_root") or "")
+            # A combined request can explicitly collect outside workdir.
+            # Keep its exact directory and ordered file set, never a default.
+            names = collection["expected"]
+            artifacts = collection.get("artifacts")
+            transfers = collection.get("transfers")
+            if (record.get("scheduler_terminal_confirmed") and root.is_absolute()
+                    and local.is_relative_to(root) and ".." not in local.parts
+                    and set(names) == incomplete_collection_names(record)
+                    and isinstance(transfers, list) and len(transfers) == len(names)
+                    and [t.get("name") for t in transfers if isinstance(t, dict)] == names
+                    and isinstance(artifacts, list)
+                    and all(isinstance(a, dict) and a.get("name") in names
+                            and a.get("local_path") == str(local / a["name"]) for a in artifacts)):
+                next_call = {"tool": "chem_compute_project_collect", "arguments": {
+                    "project_root": str(root), "task_id": record["task_id"], "execute": True,
+                    "local_dir": str(local), "artifact_names": collection["expected"], "parse": True,
+                }}
+        elif next_call and (not collection or collection.get("local_dir") != context.get("workdir")
                 or next_call["arguments"].get("artifact_names") != collection.get("expected")
                 or set(collection.get("expected") or []) != incomplete_collection_names(record)):
             next_call = None

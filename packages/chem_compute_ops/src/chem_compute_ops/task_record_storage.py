@@ -87,8 +87,35 @@ def collection_selection(record: JsonDict) -> list[str]:
     return list(names) if isinstance(names, list) and all(isinstance(name, str) for name in names) else []
 
 
+def interrupted_vasp_analysis(record: JsonDict) -> JsonDict:
+    """Combined collect/parse timed out before parsing. Never infer output identity."""
+    if record.get("action") != "analyze" or record.get("status") != "blocked" or record.get("output_identity"):
+        return {}
+    receipt = (record.get("operation_results") or {}).get("analyze")
+    context = record.get("context") or {}
+    if (context.get("engine") != "vasp" or context.get("backend") != "remote"
+            or not isinstance(receipt, dict) or receipt.get("task_id") != record.get("task_id")
+            or receipt.get("output_identity") or receipt.get("status") != "blocked"):
+        return {}
+    collection = receipt.get("vasp_collection")
+    if (not isinstance(collection, dict) or not collection.get("remote_workdir")
+            or collection["remote_workdir"] != context.get("remote_workdir")
+            or collection.get("collection_status") != "failed"
+            or not isinstance(collection.get("transfer_summary"), dict)):
+        return {}
+    expected = collection.get("expected")
+    names = interrupted_artifact_names({"vasp_collection": collection})
+    if (not names or not isinstance(expected, list) or len(names) != len(expected)
+            or not any(f"vasp_artifact_transfer_timeout:{name}" in (receipt.get("blockers") or [])
+                       for name in names)):
+        return {}
+    return collection
+
+
 def matching_vasp_collection(record: JsonDict) -> JsonDict:
     """An old operation can survive a change of calculation or output selection."""
+    if combined := interrupted_vasp_analysis(record):
+        return combined
     receipt = (record.get("operation_results") or {}).get("collect") or {}
     context = record.get("context") or {}
     identity = record.get("output_identity")
@@ -126,7 +153,7 @@ def matching_vasp_collection(record: JsonDict) -> JsonDict:
 def incomplete_collection_names(record: JsonDict) -> set[str]:
     """Restore the expected set, including partial receipts written before it was persisted."""
     if "incomplete_collection" in record:
-        return set(record["incomplete_collection"])
+        return set(record["incomplete_collection"]) | set(interrupted_vasp_analysis(record).get("expected", []))
     identity = record.get("output_identity")
     vasp = matching_vasp_collection(record)
     if vasp.get("collection_status") == "failed":

@@ -814,7 +814,9 @@ def test_collect_resumes_xml_with_actual_transfer_receipts(retained_case, monkey
     (remote / "INCAR").write_text("NSW = 0\n")
     (remote / "OSZICAR").write_text(" 1 F= -.123456E+02 E0= -.123456E+02 d E =0.0\n")
     xml = remote / "vasprun.xml"
-    xml.write_bytes(b"<old>calculation</old>")
+    cut = 2 * 1024 * 1024
+    padding = b" " * (2 * cut)
+    xml.write_bytes(b"<old>calculation</old>" + padding)
     args = dict(case.arguments, task_id="xml-resume", remote_root=str(tmp_path), remote_workdir=str(remote),
                 local_dir="03_计算/restart", artifact_names=names, parse=True)
     case.tasks.save_task_event(args, action="submit", result={"status": "submitted", "job_id": "431"})
@@ -834,7 +836,7 @@ def test_collect_resumes_xml_with_actual_transfer_receipts(retained_case, monkey
         sent.append((staged.name, offset))
         if len(sent) == 4:
             assert staged.name == xml.name
-            staged.write_bytes(data[:6])
+            staged.write_bytes(data[:cut])
             raise subprocess.TimeoutExpired(kw["command"], 15)
         if offset:
             assert shlex.split(kw["stdin_text"]) == ["reget", str(xml), str(staged)]
@@ -868,12 +870,26 @@ def test_collect_resumes_xml_with_actual_transfer_receipts(retained_case, monkey
     partial = run()
     assert receipts, partial.get("blockers")
     assert partial["status"] == "blocked" and not parsed, partial.get("blockers")
-    assert receipts[-1]["bytes_received"] == 6 and not (case.project / args["local_dir"] / xml.name).exists()
+    assert receipts[-1]["bytes_received"] == cut and not (case.project / args["local_dir"] / xml.name).exists()
     if changed:
-        xml.write_bytes(b"<new>calculation</new>")
-    done = run()
+        xml.write_bytes(b"<new>calculation</new>" + padding)
+    tools = case.server.build_tools("compute")
+    query = dict(project_root=str(case.project), job_ids=["431", "123"], view="results",
+                 fields=["next_action", "next_call", "review.collection"])
+    lookup = case.server.invoke_mcp_tool("compute", "chem_compute_project_tasks", tools, query)["payload"]
+    retry, = [row for row in lookup["tasks"] if row["next_action"] == "collect"]
+    assert retry["job_ids"] == ["431"] and retry["review"]["collection"]["unverified"] == [xml.name]
+    assert retry["next_call"]["arguments"]["artifact_names"] == names
+    from chem_compute_ops.project_task_store import task_recovery_card
+
+    for override in ({"local_dir": str(case.project / "elsewhere")}, {"expected": names[::-1]}):
+        altered = deepcopy(case.tasks.latest_task(args))
+        altered["operation_results"]["analyze"]["vasp_collection"].update(override)
+        assert not task_recovery_card(altered).get("next_call")
+    call = retry["next_call"]
+    done = case.server.invoke_mcp_tool("compute", call["tool"], tools, call["arguments"])["payload"]
     assert done["status"] == "ok", done.get("blockers")
-    assert sent == [(name, 0) for name in names] + [(xml.name, 0 if changed else 6)]
+    assert sent == [(name, 0) for name in names] + [(xml.name, 0 if changed else cut)]
     assert (case.project / args["local_dir"] / xml.name).read_bytes() == xml.read_bytes()
     assert parsed == ["vasp_diagnose_convergence", "vasp_parse_vasprun"]
     assert isinstance(done["analysis_result"]["energy_ev"], float)
@@ -881,10 +897,10 @@ def test_collect_resumes_xml_with_actual_transfer_receipts(retained_case, monkey
     interrupted = partial["vasp_collection"]
     final = done["vasp_collection"]
     verified = sum((remote / name).stat().st_size for name in names[:3])
-    assert interrupted["transfer_summary"]["transferred_bytes"] == verified + 6
+    assert interrupted["transfer_summary"]["transferred_bytes"] == verified + cut
     assert interrupted["transfer_summary"]["verified_bytes"] == verified
     failed = interrupted["transfers"][-1]
-    assert failed["status"] == "timeout" and failed["bytes_present"] == 6 and not failed["verified"]
+    assert failed["status"] == "timeout" and failed["bytes_present"] == cut and not failed["verified"]
     assert final["transfer_summary"]["transferred_bytes"] == len(xml.read_bytes()) - sent[-1][1]
     assert final["transfer_summary"]["verified_bytes"] == verified + len(xml.read_bytes())
     assert [row["name"] for row in final["transfers"]] == names
