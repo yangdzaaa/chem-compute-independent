@@ -102,3 +102,26 @@
 ```
 
 查顶层 `static_observations.observations` 和 `blocked`。单项缺失、弛豫、几何或 Γ 网格不符不影响其他项，不填零。只核对固定构型单点（晶胞、元素顺序、位置、收敛与方法信息）；任务来源仍是声明，不能证明作业身份或全部 INCAR 设置与预览一致。复核各项 `context`、`settings_hash`、参考态及收敛精度后再决定是否用于单独的同口径训练；`total_ev` 为每胞总能，不是吸附能、每原子能或 EMT 标签。此操作不写回、不训练、不提交。
+
+### 区间筛选后核查实测命中和漏筛
+
+限单个带标签上下文的分组森林。按上面的 `prediction_window` 和 `follow_up` 复核，使用偏移 0、足以覆盖整个窗口的一页（去掉区间后，隔离和域策略处理后的候选也不能超过 1000 个）。多页小池可先用原预算和较大 `top_k` 复查入选 ID 是否与计划一致，重新固定页和计划摘要。保留该 `request`，在 `arguments` 同级字段中加入：
+
+```json
+{"window_audit":{
+  "expected_plan_sha256":"follow_up.plan_sha256",
+  "training":{"receipt_path":"/project/training.json","expected_file_sha256":"训练回执文件摘要"},
+  "evidence_kind":"replay",
+  "target":{"name":"energy","unit":"eV/cell","source":"ASE EMT"},
+  "label_context":{"reference":"ASE-EMT","settings_hash":"neutral-bulk-emt"},
+  "observations":[]
+}}
+```
+
+先传空数组，`target` 与 `label_context` 原样取自该模型的排名页。查 `budget_guidance` 和 `selected_support`。训练折优于基线不代表独立测试也优于基线；数值域内仍可能从未见过这种元素。名额不是授权，暂停模型扩算时仍可单独论证探索性验证。
+
+补回同口径标签后，每项传 `sample_id`、原排名的 `row_sha256`、标签文件的 `artifact_sha256`、文件内唯一的 `observation_id` 和实测 `label`。合成演练须设 `evidence_kind="synthetic"`。不传缺失、失败或方法不可比的项，不拿 DFT 替代 EMT。区间外对照的行摘要可从返回的 `pool_ranking_path` 获取，先核对 `pool_ranking_file_sha256`。此处复用评分并保存去掉区间限制的排名，不回读标签原件、不改训练表、不提交。
+
+- `observed_selected_hit_rate` 只统计已回报的入选项；未回报项见 `selected_pending`。
+- `observed_hits_outside_window` 是预测落在区间外但实测命中的样本；`observed_hits_not_selected_in_window` 是预测命中但未入选的实测命中样本。未查对照时，空列表不代表无漏筛。
+- 仅全部合格候选均有标签且至少一项实测命中时，才给出 `window_recall`（区间预测找回的比例）和 `selection_recall`（最终入选找回的比例）。分母是这个候选池中所有实测命中的样本数，不是整个数据库，也不是材料族数。

@@ -1170,3 +1170,48 @@ def test_prediction_window_filters_after_isolation_and_before_family_review(tmp_
     empty = screen(raw, prediction_window=dict(minimum=-20, maximum=-10))
     assert not empty["top"] and not empty["new_batches"]
     assert screen(raw)["ranking_file_sha256"] == whole["ranking_file_sha256"]
+
+
+def test_window_audit_distinguishes_selection_and_threshold_misses(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools/mcp"))
+    from chem_compute_core.execution_mode import execution_mode_scope
+    from chem_compute_ml.grouped_regression import grouped_regression
+    from servers.ml_data import ml_data_stream_candidates as run
+
+    request = training()
+    for row in request["rows"]:
+        row.update(reference="bulk", settings_hash="toy")
+    fit = grouped_regression(request)
+    path = tmp_path / "fit.json"
+    path.write_text(json.dumps(fit))
+    rows = [candidate("a", 5), candidate("b", 5), candidate("c", 0), candidate("d", 7)]
+    raw = write_pool(tmp_path, rows, fit) | dict(top_k=10)
+    pool = {r["sample_id"]: r for r in screen(raw)["top"]}
+    value = pool["a"]["prediction"]
+    raw["prediction_window"] = dict(minimum=value, maximum=value)
+    page = screen(raw)
+    raw["follow_up"] = dict(expected_ranking_file_sha256=page["ranking_file_sha256"], budget=1)
+    plan = screen(raw)["follow_up"]
+    assert plan["review_sample_ids"] == ["a"]
+    labels = [
+        dict(sample_id=k, row_sha256=pool[k]["row_sha256"], label=value if k != "d" else 0,
+             artifact_sha256="a"*64, observation_id=k) for k in "abcd"
+    ]
+    audit = dict(
+        target=page["target"], label_context=page["label_context"], evidence_kind="synthetic",
+        training=dict(receipt_path=str(path), expected_file_sha256=hashlib.sha256(path.read_bytes()).hexdigest()),
+        expected_plan_sha256=plan["plan_sha256"], observations=labels[:1],
+    )
+    args = dict(project_root=str(tmp_path), request=raw, window_audit=audit)
+    with execution_mode_scope("assist"):
+        first = run(args)["window_audit"]
+        assert first["observed_selected_hit_rate"] == 1
+        assert first["window_recall"] is first["selection_recall"] is None
+        audit["observations"] = labels[::-1]
+        complete = run(args)["window_audit"]
+        assert complete["observed_hits_not_selected_in_window"] == ["b"]
+        assert complete["observed_hits_outside_window"] == ["c"]
+        assert complete["window_recall"] == 2/3 and complete["selection_recall"] == 1/3
+        assert not complete["budget_guidance"]["automatic_budget_granted"]
+        labels[1]["row_sha256"] = labels[0]["row_sha256"]
+        assert run(args)["blockers"] == ["window_audit_candidate_mismatch:b"]

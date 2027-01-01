@@ -43,11 +43,13 @@ def tools() -> list[ToolSpec]:
     from servers.ml_collected_label_update import tools as collected_label_update_tools
     from servers.ml_label_update import tools as label_update_tools
     from servers.ml_selection_handoff import StreamSelection
+    from servers.ml_window_audit import WindowAudit
 
     stream = _dataset_schema("request", StreamingRequest)
-    handoff = _dataset_schema("selection_structures", StreamSelection)
-    stream["$defs"].update(handoff["$defs"])
-    stream["properties"]["selection_structures"] = handoff["properties"]["selection_structures"]
+    for name, model in (("selection_structures", StreamSelection), ("window_audit", WindowAudit)):
+        extension = _dataset_schema(name, model)
+        stream["$defs"].update(extension["$defs"])
+        stream["properties"][name] = extension["properties"][name]
 
     return [
         *label_update_tools(),
@@ -69,6 +71,8 @@ def tools() -> list[ToolSpec]:
                 "selection_structures.expected_plan_sha256 for selected-only input previews. "
                 "Optional selection_structures.static_results checks pinned static XML by sample, task, geometry "
                 "and mesh, returning separate observations and per-item issues. "
+                "Optional window_audit checks declared labels against a complete pinned window review "
+                "and the saved training baselines (one model, up to 1000 eligible IDs). "
                 "No training or dispatch. Repeat a partial request to continue. "
                 "Use absolute paths and the artifact_sha256 from grouped_regression_v1."
             ),
@@ -231,6 +235,7 @@ def ml_data_stream_candidates(arguments: JsonDict) -> JsonDict:
         stream_selected_structures,
         stream_static_observations,
     )
+    from servers.ml_window_audit import WindowAudit, audit_window
 
     mode = active_execution_mode() or configured_execution_mode()
     result: JsonDict = dict(
@@ -268,6 +273,10 @@ def ml_data_stream_candidates(arguments: JsonDict) -> JsonDict:
                 page["static_observations"] = stream_static_observations(
                     project, page["selection_structures"], selection, selection.static_results,
                 )
+        if "window_audit" in arguments:
+            page["window_audit"] = audit_window(
+                project, request, page, WindowAudit.model_validate(arguments["window_audit"]),
+            )
         review = page.get("follow_up")
         if review and (
             review["status"] in ("review_only", "no_eligible_family")
