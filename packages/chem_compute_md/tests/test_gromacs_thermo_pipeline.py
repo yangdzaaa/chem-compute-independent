@@ -387,6 +387,41 @@ def test_collect_binds_transferred_seed_trajectories(tmp_path, monkeypatch, suff
         np.testing.assert_allclose(
             run["block_msd"]["lab_msd_nm2"], (np.arange(1, 4) * run["seed"] * 0.005) ** 2, atol=1e-7
         )
+
+    def shell(**updates):
+        opts = dict(
+            project_root=str(work),
+            detail="rdf",
+            discard_ps=0,
+            stride=1,
+            rdf_edges_nm=[0, 0.8, 1],
+            rdf_sites=dict(
+                reference=[0], neighbors=[1], coordination_cutoff_nm=0.8, neighbor_exchange=True
+            ),
+        )
+        return chem_compute_call_tool(
+            dict(
+                server="md-analysis",
+                tool="md_analysis_interface",
+                arguments=copy.deepcopy(inputs | opts | updates),
+            )
+        )
+
+    inherited = shell()
+    assert inherited["status"] == "ok", str(inherited)[:750]
+    explicit = shell(sampling_tick_ps=0.02, max_interval_ps=0.02)
+    for run, baseline in zip(
+        inherited["result"]["replicas"], explicit["result"]["replicas"], strict=True
+    ):
+        assert run["gromacs_binding"]["status"] == "verified"
+        assert run["sampling_tick_ps"] == 0.02
+        assert run["observed_time_range_ps"] == [0, 0.2]
+        assert run["rdf"] == baseline["rdf"]
+        assert run["rdf"]["neighbor_exchange"]["intervals"] == 10
+    assert shell(sampling_tick_ps=0.02)["status"] == "error"
+    assert shell(sampling_tick_ps=0.01, max_interval_ps=0.01)["status"] == "error"
+    assert shell(stride=2)["status"] == "error"
+    assert shell(step_interval=20)["status"] == "error"
     unbound = dict(inputs["replicas"][0])
     del unbound["gromacs_binding"]
     assert analyze(replicas=[unbound])["status"] == "error"

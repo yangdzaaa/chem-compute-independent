@@ -906,6 +906,22 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
                         "lammps_real", "lammps_metal"
                     ):
                         raise ValueError("native neighbor_exchange requires LAMMPS atom IDs and stride=1")
+                elif (
+                    "sampling_tick_ps" not in options
+                    and "max_interval_ps" not in options
+                    and (options.get("gromacs_binding") or options.get("openmm_binding"))
+                    and all(g.get("gromacs_binding") or g.get("openmm_binding") for g in replicas or [])
+                    and options.get("step_clock")
+                    and options.get("step_interval")
+                ):
+                    # Bound handoffs specify a fixed step interval. Use the same
+                    # decimal clock as the frame reader, never the first XDR gap.
+                    from .online import step_time
+
+                    tick = step_time(
+                        options["step_interval"], dict(options["step_clock"], origin_ps=0)
+                    )
+                    options.update(sampling_tick_ps=tick, max_interval_ps=tick)
                 elif not options.get("sampling_tick_ps") or (
                     options.get("max_interval_ps") != options["sampling_tick_ps"]
                 ):

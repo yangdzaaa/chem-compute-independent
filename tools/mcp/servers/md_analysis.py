@@ -566,7 +566,7 @@ def tools() -> list[ToolSpec]:
                     "edges_nm": edges,
                     "rdf_edges_nm": edges,
                     "rdf_sites": object_schema({
-                        "neighbor_exchange":{"type":"boolean","description":"Track changes of atom identity inside the coordination cutoff around one reference. Stride 1. XTC/TRR requires sampling_tick_ps=max_interval_ps. For LAMMPS use native with the exact step grid and stable atom IDs. Select one marker per molecule if intended. No interpolation or assumption of independent dwell times."},
+                        "neighbor_exchange":{"type":"boolean","description":"Track changes of atom identity inside the coordination cutoff around one reference. Stride 1. XTC/TRR requires sampling_tick_ps=max_interval_ps. Omit both to use the fixed step_clock and step_interval of a bound GROMACS/OpenMM handoff. For LAMMPS use native with the exact step grid and stable atom IDs. Select one marker per molecule if intended. No interpolation or assumption of independent dwell times."},
                         "coordination_cutoff_nm":{"type":"number","exclusiveMinimum":0,"description":"Optional atom-neighbor histogram at a specified positive RDF edge. Upper bound excluded except final edge. Includes zero counts, first retained frame and reference index per observed state."},
                         "reference":atom_group,
                         "neighbors":atom_group,
@@ -1447,6 +1447,14 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
             "msd_directional", "msd_block_max_lag_frames", "transport_fit_ps","residence_lag_frames","max_lag_frames",
             "rdf_sites","rdf_edges_nm","layer_rdf_edges_nm","layer_geometry","hbonds","orientation","molecule_blocks_sha256",
         ) if k in options}
+        if options.get("rdf_sites", {}).get("neighbor_exchange") and (
+            options.get("gromacs_binding") or options.get("openmm_binding")
+        ):
+            selection.update({k: options[k] for k in ("step_interval", "expected_last_step") if k in options})
+            if "sampling_tick_ps" not in selection:
+                primary = result["replicas"][0] if "replicas" in result else result
+                tick = primary["sampling_tick_ps"]
+                selection.update(sampling_tick_ps=tick, max_interval_ps=tick)
         if options.get("detail") == "hydrogen" and "residence_horizon_ps" in options and "profile_hydrogen_pair" not in comparison:
             comparison["residence_horizon_ps"] = options["residence_horizon_ps"]
         result["profile_report"] = compare_profiles(
