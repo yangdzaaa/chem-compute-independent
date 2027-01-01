@@ -484,6 +484,47 @@ def test_native_gromacs_water_names(tmp_path, monkeypatch, unicode_path):
         r[:20] for r in rows[2:-1]
     ]
     assert engine(execute=False, **export["structure_inputs"])["status"] == "planned"
+    from packages.chem_compute_md.tests.test_gromacs_pipeline_submit import request
+
+    gmx = request(tmp_path, tmp_path / "staged")
+    options = {k: gmx["pipeline"][k] for k in ("mdp", "seeds")}
+
+    def preflight(check, topology=top):
+        return chem_compute_call_tool(
+            dict(
+                server="md-engine",
+                tool="md_system_preflight",
+                arguments=dict(
+                    coordinate_ref=export["path"],
+                    topology_ref=str(topology),
+                    system_asset_ref="water",
+                    backend_profile_ref="gmx",
+                    box_ref="water-box",
+                    force_field_ref="water-top",
+                    parameters=dict(openmm_check=check, gromacs_pipeline=options),
+                ),
+            )
+        )["result"]
+
+    assert preflight(False)["status"] == "BLOCK"
+    wrapper = tmp_path / "wrapper.top"
+    wrapper.write_text(f'#include "{top.name}"\n')
+    assert "include" in preflight(True, wrapper)["diagnostic"]
+    checked = preflight(True)
+    assert checked["status"] == "PASS", str(checked.get("diagnostic"))
+    staging = checked["pipeline"]["staging"]
+    assert not staging["files_staged"]
+    gmx.update(staging["engine_inputs"], operation="preview")
+    assert gmx["expected_input_identity"]["final.gro"]["sha256"] == export["sha256"]
+    assert gmx["expected_input_identity"][top.name]["sha256"] == export["topology_sha256"]
+    preview = chem_compute_call_tool(
+        dict(server="md-engine", tool="md_engine_gromacs_run", arguments=gmx)
+    )["result"]
+    assert preview["status"] == "planned", str(preview.get("blockers"))
+    assert not preview["submission_performed"] and not (tmp_path / "staged").exists()
+    script = preview["plan"]["pipeline"]["replicas"][0]["bash"]
+    assert f"-c final.gro -r final.gro -p {top.name}" in script
+    assert str(tmp_path) not in script
     inputs = done["analysis_inputs"]
     result = chem_compute_call_tool(
         dict(server="md-analysis", tool="md_analysis_interface", arguments=inputs)

@@ -246,7 +246,7 @@ def tools() -> list[ToolSpec]:
                         "verify_packmol_positions":{"type":"boolean","description":"Check the initial GRO atom positions against the original recipe and topology order, including each region of a shared salt ion. Screen periodic contacts between distinct molecules involving a mobile component in the orthorhombic box, allowing 5% of the requested tolerance and coordinate rounding."},
                         "packmol":{"type":"object","description":"Neutral mixture. Supply box_nm [x,y,z], seed, tolerance_angstrom and components with name, charge_e and count or target_mol_L (ties up). Optional z_nm slab [lo,hi] sets target volume. fixed=true preserves one electrode PDB. Uses name.pdb in topology order."},
                         "cutoff_nm":{"type":"number","exclusiveMinimum":0,"description":"Check against half the shortest GRO cell height via OpenMM."},
-                        "gromacs_pipeline": {"type":"object","description":"Render Bash for local .gro and .top basenames. Supply mdp texts keyed em/nvt/npt/production and distinct integer seeds. Optional resume uses original TPR/CPT and recorded hashes. collect_thermo selects separate production XVGs by observable. collect_current=true also binds a measured velocity TRR and processed TOP for fixed-cell production. require_contiguous_time validates stage init-step and tinit. Optional equilibration maps nvt/npt to Temperature (K), Pressure (bar) or Density (kg/m3) with [min_mean, max_mean, max_abs_half_drift, even_tail_count]."}
+                        "gromacs_pipeline": {"type":"object","description":"Render Bash for local .gro and .top basenames. With openmm_check=true, local paths to a standalone GRO/TOP pair can return pipeline.staging.engine_inputs for preview; no files are staged. Supply mdp texts keyed em/nvt/npt/production and distinct integer seeds. Optional resume uses original TPR/CPT and recorded hashes. collect_thermo selects separate production XVGs by observable. collect_current=true also binds a measured velocity TRR and processed TOP for fixed-cell production. require_contiguous_time validates stage init-step and tinit. Optional equilibration maps nvt/npt to Temperature (K), Pressure (bar) or Density (kg/m3) with [min_mean, max_mean, max_abs_half_drift, even_tail_count]."}
                     }},
                     "resources": {"type": "object"},
                     "task_id": {"type": "string"},
@@ -576,7 +576,19 @@ def md_system_preflight(arguments: JsonDict) -> JsonDict:
         from chem_compute_md.stage_chain import stage_plan
 
         try:
-            details["pipeline"] = stage_plan(parameters["gromacs_pipeline"], refs["coordinate_ref"], refs["topology_ref"])
+            coordinate = str(refs["coordinate_ref"])
+            topology = str(refs["topology_ref"])
+            spec = parameters["gromacs_pipeline"]
+            if parameters.get("openmm_check") is True and "openmm" in details and (
+                Path(coordinate).name != coordinate or Path(topology).name != topology
+            ):
+                from chem_compute_md.gromacs_request_plan import checked_pipeline_preview
+
+                details["pipeline"] = checked_pipeline_preview(
+                    spec, coordinate, topology, details["openmm"]
+                )
+            else:
+                details["pipeline"] = stage_plan(spec, coordinate, topology)
         except ValueError as exc:
             blockers.append("invalid_gromacs_pipeline")
             details["diagnostic"] = str(exc)
@@ -601,7 +613,7 @@ def md_system_preflight(arguments: JsonDict) -> JsonDict:
                 ),
             },
             "qualification_boundary": (
-                "Only explicit openmm_check reads local inputs. Does not verify a runnable system, "
+                "Local files are read for openmm_check, cutoff_nm or verify_packmol_positions. Does not verify a runnable system, "
                 "run MD, validate force-field science, or release claim evidence"
             ),
         },

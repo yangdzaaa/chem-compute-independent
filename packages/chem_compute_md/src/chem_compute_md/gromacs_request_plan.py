@@ -51,7 +51,7 @@ _SAFE_MODULE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.+-]*(?:/[A-Za-z0-9][A-Za-
 _JOB_ID_RE = re.compile(r"^[0-9]+(?:_[0-9]+)?$")
 
 
-def _pipeline(arguments, operation):
+def _pipeline(arguments: JsonDict, operation: str) -> tuple[JsonDict, dict[str, str]]:
     from chem_compute_md.stage_chain import stage_plan
 
     options = arguments["pipeline"]
@@ -91,6 +91,34 @@ def _pipeline(arguments, operation):
     if sum(len(replica["bash"].encode()) for replica in workflow["replicas"]) > 60_000:
         raise ValueError("pipeline scripts exceed the remote command budget")
     return workflow, digests
+
+
+def checked_pipeline_preview(
+    spec: JsonDict, coordinate: str, topology: str, checked: JsonDict
+) -> JsonDict:
+    """Render staged names for the two files already resolved by OpenMM."""
+    if len(checked["topology_sources"]) != 1:
+        raise ValueError(
+            "local TOP loads additional files; verify and stage the include tree "
+            "before rendering a GROMACS pipeline with basenames"
+        )
+    if not isinstance(spec, dict) or {"coordinate", "topology"}.intersection(spec):
+        raise ValueError("use coordinate_ref and topology_ref for the checked files")
+    names = dict(coordinate=Path(coordinate).name, topology=Path(topology).name)
+    identities = {name: dict(sha256=checked[f"{key}_sha256"]) for key, name in names.items()}
+    inputs = dict(pipeline=spec | names, expected_input_identity=identities)
+    # Same basename, input-identity and script checks as the actual engine.
+    workflow, _ = _pipeline(inputs, "preview")
+    workflow["staging"] = dict(
+        engine_inputs=inputs,
+        files_staged=False,
+        scope=(
+            "Preview only. Verify GROMACS dependencies and settings. Stage matching files "
+            "under these basenames; for project prepare, first import any files outside "
+            "the project. This is not an OpenMM checkpoint continuation."
+        ),
+    )
+    return workflow
 
 
 def _declared_ssh_hosts() -> set[str]:
@@ -219,7 +247,7 @@ def _gromacs_run_plan(arguments: JsonDict, *, run_id: str) -> tuple[JsonDict, li
     resource_plan, resource_blockers = _gromacs_resources(resources)
     blockers.extend(resource_blockers)
     pipeline = None
-    input_digests = {}
+    input_digests: dict[str, str] = {}
     pipeline_error = None
     if "pipeline" in arguments:
         try:
