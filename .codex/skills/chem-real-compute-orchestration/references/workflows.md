@@ -102,6 +102,8 @@ prepare an explicit revision. Do not substitute a sibling POSCAR.
 
 只有结构时，先用 `structure_conformer_search(write_converged_sdf=true)` 筛选。将返回的 `output_receipt.project_relative_path` 作 `source_path`，把 `candidate_preview_parameters` 补上已核对的多重度、`rmsd_angstrom` 和适用的 `symmetry_aware`，交给 `visualization_molecular_analysis(operation="conformer_inputs", engine="pyscf")` 只读预览。按 `selection.frame_indices` 取 `pyscf_start` 作为优化的起点数据，不是热化学证据。检查关键扭转是否覆盖：例如上述顺序的甲酸用 `preview_scene={"coordinate":[3,0,1,4]}`。若多次起点都聚在 180°，不能据此排除 0° 的构象；先找已有另一构象的计算，没有再补不同扭转的起点。力场能不是量化自由能。
 
+怀疑两个代表帧互为镜像时，不要把反射放进去重。先看 `duplicate_of_frame_index` 与 `duplicate_atom_map` 区分副本或可经正旋转重合的帧。对未标记、无约束、同一立体化学的分子，保留已核实参数并在 `review_only=true, symmetry_aware=true` 下，给 `preview_scene` 传两个代表的 `frame_indices` 和 `mirror_environment`（`isolated_gas`、`achiral_isotropic`、`chiral_or_external_field` 或 `unknown`）。`mirror_review` 在同一组图对称置换下分别给出正旋转、反演加正旋转的全原子 RMSD 与左到右零基映射（按输入预览中的分子顺序）。`mirror_candidate` 只表示在本次距离阈值内仅反射后可重合。起点近似镜像不证明末态；只有在整个模型和所求标量对镜像不变、确认极小值关系后才考虑复用，手性介质、外场或条件不清时分开核查。不要用文件数推断简并度，也不要把镜像伙伴既单列又重复计权。
+
 1. 比较**终态**。按相同原子顺序保留显式氢，核对连接关系、对称等价原子配准后的全原子 RMSD 和 H–C–O–H 二面角（0° 与 360° 等价）。本例只看重原子会漏掉羟基翻转。以下 PySCF 布居入口会直接核对终态构象，已有日志无需预览其他程序的输入。收敛到同一构象的重复起点不增加简并度。
 2. 对每个不同终态检查 9 个正振动模式。用 `from pyscf.hessian import thermo`，将上一步谐频结果的 **`freq_au` 而非 cm⁻¹** 交给 `thermo.thermo(mf, modes["freq_au"], temperature=298.15, pressure=101325)`（K、Pa）。读取 `G_tot[0]`（Eh，已含电子能），复核 G = H − TS。只在质量、物种、电子态、模型、介质、温压和热修正一致时对唯一构象做差，分开报 ΔE 和 ΔG。
 3. 有虚频先看方向，必要时沿模式扰动并重新优化；有合格几何但无频率时先补该点 Hessian。缺温度但已有完整同态模式、质量、几何和电子能时可重算热项，不必重新优化。近简并或有软模式时检查模型和转子处理的敏感性。两点气相 RRHO 比较不代表溶液或实验丰度。

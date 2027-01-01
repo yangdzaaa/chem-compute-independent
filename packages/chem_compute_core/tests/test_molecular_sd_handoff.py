@@ -341,6 +341,47 @@ def test_symmetry_review_avoids_repeating_methyl_label_permutations(modeling):
     assert len(list(root.glob("methyl-*.gjf"))) == 1
 
 
+def test_mirror_review_is_separate_from_duplicates_and_fixed_stereo(modeling):
+    root, invoke = modeling
+
+    def pair(smiles, environment, *, symmetry=True):
+        mol = read_sd_record(_sd(smiles))[0]
+        xyz = mol.GetConformer().GetPositions()
+        # First record, translated proper rotation, exact copy, inversion.
+        def frame(points):
+            mol.GetConformer().SetPositions(points)
+            return Chem.MolToXYZBlock(mol)
+
+        path = root / "mirror.xyz"
+        path.write_text(frame(xyz) + frame(xyz * [-1, -1, 1] + 2) + frame(xyz) + frame(-xyz))
+        options = {} if environment is None else dict(mirror_environment=environment)
+        return invoke(
+            "visualization", "visualization_molecular_analysis", project_root=str(root),
+            operation="conformer_inputs", engine="pyscf", source_path=path.name,
+            parameters=dict(smiles=smiles, charge=0, multiplicity=1, rmsd_angstrom=.01,
+                            symmetry_aware=symmetry, review_only=True, preview_scene=options),
+        )
+
+    prior = pair("CCCO", None)
+    gas = pair("CCCO", "isolated_gas")
+    first, rotated, copy, inverted = gas["candidates"]
+    assert gas["selection"] == prior["selection"]
+    assert gas["selection"]["frame_indices"] == [0, 3]
+    assert copy["duplicate_of"] == rotated["duplicate_of"] == first["candidate_id"]
+    assert all(c["degeneracy"] is None for c in gas["candidates"])
+    assert "duplicate_of" not in inverted and "pyscf_start" in inverted
+    fit = gas["mirror_review"]
+    assert fit["mirror_candidate"] and fit["frame_indices"] == [0, 3]
+    assert fit["improper_rmsd_angstrom"] < 1e-5 < .01 < fit["proper_rmsd_angstrom"]
+    assert sorted(fit["improper_left_to_right"]) == list(range(len(first["atomnos"])))
+    assert not fit["energy_equivalence_inferred"] and not fit["degeneracy_inferred"]
+    chiral = pair("CCCO", "chiral_or_external_field")["mirror_review"]
+    assert chiral["mirror_candidate"] and chiral["next_action"] != fit["next_action"]
+    assert pair("CCCO", "unknown", symmetry=False)["status"] == "blocked"
+    opposite = pair("C[C@H](O)F", "isolated_gas")
+    assert opposite["status"] == "blocked" and "stereochemistry" in str(opposite["blockers"])
+
+
 def test_preview_conformer_scene_aligns_physical_indices_torsion_and_written_input(modeling):
     from rdkit.Chem import rdMolTransforms
 

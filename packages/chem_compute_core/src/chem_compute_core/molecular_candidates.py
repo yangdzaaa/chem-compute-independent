@@ -739,6 +739,36 @@ def conformer_scene_xyz(
     return b"".join(images), origins, parameters
 
 
+def _mirror_review(rows: list[dict[str, Any]], parameters: dict[str, Any], environment: str) -> dict[str, Any]:
+    """A separate improper fit is evidence about a pair, never a deduplication operation."""
+    if len(rows) != 2 or not parameters.get("symmetry_aware"):
+        raise ValueError("mirror_review_requires_two_symmetry_reviewed_representatives")
+    if environment not in ("isolated_gas", "achiral_isotropic", "chiral_or_external_field", "unknown"):
+        raise ValueError("unknown_mirror_environment")
+    left, right = map(deck_positions, rows)
+    align = _symmetry_alignment(parameters["smiles"], None)
+    proper, proper_map = align(left, right)
+    # Every 3D improper isometry factors into inversion and a proper rotation.
+    # Use exactly the same graph automorphisms; do not mutate the input decks.
+    improper, improper_map = align((-np.asarray(left)).tolist(), right)
+    threshold = parameters["rmsd_angstrom"]
+    candidate = improper < threshold <= proper
+    symmetric = environment in ("isolated_gas", "achiral_isotropic")
+    return dict(
+        frame_indices=[r["frame_index"] for r in rows], environment=environment,
+        proper_rmsd_angstrom=proper, improper_rmsd_angstrom=improper,
+        proper_left_to_right=proper_map, improper_left_to_right=improper_map,
+        threshold_angstrom=threshold, mirror_candidate=candidate,
+        energy_equivalence_inferred=False, degeneracy_inferred=False,
+        next_action=(
+            "Check parity invariance of the full model, final minima and observable before reusing a scalar "
+            "result by symmetry. A reflected start is not a second converged calculation."
+            if candidate and symmetric else
+            "Keep separate; review the environment and both minima before assuming equivalence."
+        ),
+    )
+
+
 def reviewed_candidates(
     raw: bytes,
     digest: str,
@@ -792,11 +822,14 @@ def reviewed_candidates(
     if preview:
         if "preview_scene" in parameters:
             options = parameters["preview_scene"]
-            if not isinstance(options, dict) or options.keys() - {"coordinate", "frame_indices"}:
+            if not isinstance(options, dict) or options.keys() - {"coordinate", "frame_indices", "mirror_environment"}:
                 raise ValueError("invalid_conformer_scene_options")
             shown = _representative_indices(options.get("frame_indices", list(unique)), unique)
+            representatives = [unique[i] for i in shown]
+            if "mirror_environment" in options:
+                metadata["mirror_review"] = _mirror_review(representatives, parameters, options["mirror_environment"])
             scene = _preview_scene(
-                [unique[i] for i in shown], options, parameters["smiles"], source_path, digest, revision,
+                representatives, options, parameters["smiles"], source_path, digest, revision,
             )
             scene["source"].update(
                 rmsd_angstrom=parameters["rmsd_angstrom"], symmetry_aware=parameters.get("symmetry_aware", False),
