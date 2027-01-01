@@ -930,6 +930,7 @@ def check_incar_consistency(context: JsonDict, findings: list[JsonDict]) -> None
 
 def check_kpoints(context: JsonDict, findings: list[JsonDict]) -> None:
     from chem_compute_vasp.band_path import advanced_band_source
+    from chem_compute_vasp.periodic_sampling import kspacing_review
 
     kpoints = context["parsed"]["kpoints"]
     if not kpoints["exists"]:
@@ -945,6 +946,10 @@ def check_kpoints(context: JsonDict, findings: list[JsonDict]) -> None:
             "valid KPOINTS file",
             "K-point sampling is unknown",
         )
+    elif sampling := kspacing_review(context["parsed"]["incar"]["settings"], kpoints):
+        add(findings, "kpoints", "kpoints." + sampling["code"], "REVIEW",
+            str(context["workdir"] / "KPOINTS"), sampling, "Review the primary KPOINTS sampling",
+            sampling["message"])
     if context["raw_family"] == "band" and not kpoints.get("line_mode"):
         if source := advanced_band_source(context["workdir"], kpoints, context["parsed"]["incar"]["settings"]):
             add(findings, "kpoints", "kpoints.advanced_band_path", "REVIEW",

@@ -3,11 +3,36 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 # Review heuristic on gaps between nuclei. Not a vacuum convergence criterion.
 _GAP_HINT_ANGSTROM = 8.0
+
+
+def kspacing_review(
+    incar: Mapping[str, Any], grid: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    """Explain input precedence, not convergence or what a particular run executed.
+
+    Call only with the primary KPOINTS present. VASP Wiki: KSPACING.
+    The VASPKIT mesh generator's spacing is not an INCAR tag.
+    """
+    if "KSPACING" not in incar:
+        return None
+    mode = grid.get("centering") or grid.get("mode")
+    return {
+        "code": "incar_kspacing_ignored_by_kpoints",
+        "effective_source": "KPOINTS",
+        "mode": mode,
+        "mesh": grid.get("mesh"),
+        "shift": grid.get("shift"),
+        "ignored_incar": {"KSPACING": str(incar["KSPACING"])},
+        "message": (
+            "主采样由 KPOINTS 决定。INCAR 的 KSPACING 不生效。"
+            "请核对网格或路径。如需按间距选网格可在推荐时明确周期方向和目标间距后重新预览。"
+        ),
+    }
 
 
 def periodic_flags(value: object) -> list[bool] | None:

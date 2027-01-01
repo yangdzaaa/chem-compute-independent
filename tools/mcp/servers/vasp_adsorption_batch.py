@@ -71,6 +71,7 @@ def _render(
             "modeling_source": row["modeling_source"],
             "INCAR": result["files"]["INCAR"]["content"],
             "KPOINTS": result["files"]["KPOINTS"]["content"],
+            **({"sampling_review": result["sampling_review"]} if result.get("sampling_review") else {}),
         }
         if write:
             # The compiler has already run the ordinary input check and POTCAR

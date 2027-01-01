@@ -30,7 +30,7 @@ from chem_compute_vasp.input_validation import (
     parse_potcar_metadata_bytes as parse_potcar_metadata_bytes,
 )
 from chem_compute_vasp.magnetic_seeds import magmom_blocker
-from chem_compute_vasp.periodic_sampling import periodic_flags
+from chem_compute_vasp.periodic_sampling import kspacing_review, periodic_flags
 from chem_compute_vasp.text_output import parse_poscar_summary_text
 from chem_compute_vasp.vaspkit_runtime import (
     LOCAL_VASPKIT_FIXED_STRUCTURE,
@@ -1073,6 +1073,7 @@ def _compile_input_bundle(arguments: JsonDict, *, batch_child: bool = False) -> 
         incar_annotation_warnings.append(
             f"目标 VASP {vasp_version}; 注释目录参考 {DEFAULT_VASP_VERSION}, 版本兼容性未核验。"
         )
+    tags = incar_values(files["INCAR"] or "")
     missing_incar_parameter_reasons: list[str] = []
     if incar_annotations == "native_syntax_preserved":
         incar_annotation_warnings.append(
@@ -1080,8 +1081,15 @@ def _compile_input_bundle(arguments: JsonDict, *, batch_child: bool = False) -> 
         )
     elif files["INCAR"] is not None:
         missing_incar_parameter_reasons = list(
-            missing_task_parameter_reasons(incar_values(files["INCAR"]), parameter_reasons)
+            missing_task_parameter_reasons(tags, parameter_reasons)
         )
+    sampling = None
+    if "KSPACING" in tags and files["KPOINTS"]:
+        grid = observed_kpoints_mesh(files["KPOINTS"])
+        grid["mode"] = kpoints_plan["mode"]
+        sampling = kspacing_review(tags, grid)
+        if sampling:
+            incar_annotation_warnings.append(sampling["message"])
     if missing_incar_parameter_reasons:
         incar_annotation_warnings.append(
             "有活跃 INCAR 设置缺少本任务的选值依据。可通过 parameter_reasons 补充。"
@@ -1159,6 +1167,7 @@ def _compile_input_bundle(arguments: JsonDict, *, batch_child: bool = False) -> 
         "deferred_inputs": ["POTCAR"] if defer_potcar else [],
         "local_potcar_read": False if defer_potcar else None,
         "kpoints_plan": kpoints_plan,
+        **({"sampling_review": sampling, "warnings": [sampling["code"]]} if sampling else {}),
         **(
             {"selective_dynamics_policy": selective_policy_summary}
             if selective_policy_summary is not None

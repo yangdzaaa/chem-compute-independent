@@ -18,7 +18,12 @@ from chem_compute_vasp.calculation_analysis import incar_values
 from chem_compute_vasp.input_validation import ldau_species_settings, parse_potcar_metadata_bytes
 from chem_compute_vasp.input_validation import parse_potcar_metadata as parse_potcar_metadata
 from chem_compute_vasp.magnetic_seeds import magmom_blocker
-from chem_compute_vasp.periodic_sampling import boundary_geometry, grid_problems, periodic_flags
+from chem_compute_vasp.periodic_sampling import (
+    boundary_geometry,
+    grid_problems,
+    kspacing_review,
+    periodic_flags,
+)
 from chem_compute_vasp.text_output import parse_poscar_summary_text
 from chem_mcp_shared import JsonDict, normalize_remote_target, optional_string
 
@@ -201,6 +206,11 @@ def vasp_validate_input_set(arguments: JsonDict) -> JsonDict:
         problems.extend(path_errors)
         if grid is not None:
             grid.update(path_info)
+    sampling = None
+    if grid is not None and incar is not None:
+        sampling = kspacing_review(incar, {**grid, "mode": rows[2].strip() if len(rows) >= 3 else None})
+        if sampling:
+            warnings.append(sampling["code"])
     if flags is not None and not all(flags) and not (grid and grid.get("coordinate_system") == "reciprocal"):
         if grid is None or not grid.get("mesh") or not grid.get("shift"):
             problems.append("periodic_boundary_requires_verifiable_mesh")
@@ -330,7 +340,7 @@ def vasp_validate_input_set(arguments: JsonDict) -> JsonDict:
         "MAGMOM", "LDIPOL", "IDIPOL", "NFREE", "NEDOS", "LORBIT",
         "ENCUT", "EDIFF", "EDIFFG", "NELM", "NSW", "IBRION", "ISIF", "ISMEAR", "SIGMA",
         "ISPIN", "LNONCOLLINEAR", "LSORBIT", "LDAU", "GGA", "METAGGA", "IVDW", "NELECT",
-        "ALGO", "PREC", "POTIM", "KPAR", "NCORE", "ISTART", "ICHARG", "LCHARG", "LWAVE",
+        "ALGO", "PREC", "POTIM", "KPAR", "NCORE", "ISTART", "ICHARG", "LCHARG", "LWAVE", "KSPACING",
     }
     return {
         "status": "ok" if not problems else "invalid",
@@ -348,6 +358,7 @@ def vasp_validate_input_set(arguments: JsonDict) -> JsonDict:
             ),
             "incar": {k: v for k, v in incar.items() if k in controls} if incar is not None else None,
             "kpoints": grid,
+            **({"sampling_review": sampling} if sampling else {}),
             "kpoints_check": comparison,
             "constraints": constraints,
             **({"species_settings": species_settings} if species_settings and not moment_issue else {}),

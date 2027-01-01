@@ -31,6 +31,7 @@ from chem_compute_vasp.input_validation import (
 )
 from chem_compute_vasp.live_log import OszicarSteps
 from chem_compute_vasp.parse import VaspRealOutputDirectoryRequest, parse_vasp_real_output_directory
+from chem_compute_vasp.periodic_sampling import kspacing_review
 from chem_compute_vasp.terminal_energy import terminal_energy_review
 from chem_compute_vasp.text_output import ionic_stop_check, stream_outcar_summary
 
@@ -588,6 +589,18 @@ class VaspProjectEngine(NativeProjectEngine):
         if displacement:
             task_family_check["details"]["displacement_review"] = displacement
             task_family_check["warnings"].extend(warnings)
+        if "KSPACING" in incar:
+            style = kpoints.style.name
+            regular = style in {"Gamma", "Monkhorst"} and kpoints.num_kpts == 0
+            sampling = kspacing_review(incar, {
+                "mode": "Line-mode" if style == "Line_mode" else style,
+                "mesh": list(kpoints.kpts[0]) if regular else None,
+                "shift": list(kpoints.kpts_shift) if regular else None,
+            })
+            if sampling:
+                task_family_check["details"]["sampling_review"] = sampling
+                task_family_check["warnings"].append(sampling["code"])
+                warnings.append(sampling["code"])
         task_family_check["blockers"].extend(method_errors)
         blockers.extend(task_family_check.get("blockers") or [])
         resources = resource_blockers(arguments)

@@ -111,6 +111,8 @@ Use the database task reference returned by MCP for continuation and audit. Quer
 
 按上文传递预览参数，保留结构哈希及网格预期。检查写入依据后再物化，用同一 `periodic_boundary_flags` 和 `expected_kpoints` 调 `vasp_validate_input_set`，核对 `input_settings` 的网格、偏移、INCAR 和约束数。材料维度不能单独决定偶极修正。直接编译时给出周期标记会移除模板假定的 c 向修正，采用前需明确传入已核实的覆盖值。
 
+若预览或复核出现 `incar_kspacing_ignored_by_kpoints`，看 `sampling_review`。主采样由 KPOINTS 文件决定，[INCAR 的 KSPACING](https://vasp.at/wiki/index.php/KSPACING) 即使写入也不生效。保留原参数供核对，不自动加密。若改按间距选网格，在推荐请求中指定物理周期方向和 `maximum_reciprocal_spacing_inv_angstrom`，重新预览并比较实际网格、偏移和计算成本。不要把能带线段当成规则网格，也不要把 VASPKIT 制网参数当成 INCAR 标签。
+
 态密度用 `task_family=dos` 明确请求规则网格。能带用 `band` 并独立核对路径。内置模板的 `method_defaults` 分别为 `vasp.mesh_dos.v1` 和 `vasp.fixed_density_line.v1`。两者默认 ICHARG=11、LCHARG 关闭，显式设置以最终 INCAR 为准。低维线模式遇到 `low_dimensional_line_path_requires_periodic_axis_review` 时，不会自动套用三维路径，也不能用态密度网格代替能带路径。
 
 按 [VASP 线模式](https://vasp.at/wiki/KPOINTS) 逐段提供两个端点。下例仅演示 b、c 周期，路径 Γ→Y→M。连续两段要重复公共端点，段内点数含两端。坐标为倒格矢分量，真空向保持零。路径与标签须针对实际晶胞核实。
