@@ -28,7 +28,7 @@ from chem_compute_gaussian.toolkit import (
 if TYPE_CHECKING:
     from chem_compute_core.molecular_log_evidence import LogObservations
 
-VERSION = "gaussian.scientific-reader.v51"
+VERSION = "gaussian.scientific-reader.v52"
 
 _NORMAL_END = re.compile(r"(?im)^[ \t]*Normal termination of Gaussian\b[^\r\n]*")
 _LOG_LINE = re.compile(r"[^\r\n]*(?:\r\n|\n|\r)|[^\r\n]+\Z")
@@ -508,6 +508,10 @@ def read_scientific(
             segment, irc_role, family_evidence=parsed["family_evidence"], previous=previous,
             thermal_metadata=parsed,
         )
+        if irc_role == "optimization":
+            from .geometry_convergence import check_final_optimization_step
+
+            check_final_optimization_step(segment)
         if irc_role == "optimization" or sp_seed:
             record["custom_isotopes"] = bool(re.search(
                 r"(?i)\bReadIsotopes\b|\bIso\s*=|\bIsotope\s*=", segment,

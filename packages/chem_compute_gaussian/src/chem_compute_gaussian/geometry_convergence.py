@@ -8,12 +8,32 @@ from typing import Any
 
 from chem_compute_gaussian.log_metadata import finite_number
 
-_HEADER = re.compile(r"^\s*Item\s+Value\s+Threshold\s+Converged\?\s*$", re.I)
+_HEADER = re.compile(r"^\s*Item\s+Value\s+Threshold\s+Converged\?\s*$", re.I | re.M)
 _ROW = re.compile(
     r"^\s*(Maximum\s+Force|RMS\s+Force|Maximum\s+Displacement|RMS\s+Displacement)\s+(.*)$", re.I
 )
 _FIELDS = {"maximum_force", "rms_force", "maximum_displacement", "rms_displacement"}
 _CARTESIAN = re.compile(r"^\s*Cartesian Forces:\s+Max\s+(\S+)\s+RMS\s+(\S+)\s*$", re.I)
+
+
+def check_final_optimization_step(segment: str) -> None:
+    """An earlier cycle's table cannot stand in for a damaged final Opt step."""
+    before = segment.partition("Optimization completed.")[0]
+    # Compact reports with neither diagnostic still use the existing explicit
+    # completion and stationarity checks. Do not reinterpret Gaussian's YES/NO.
+    if not re.search(r"(?im)^[ \t]*Step number\b", before) and not _HEADER.search(before):
+        return
+    final = before.rpartition("SCF Done:")[2]
+    step = re.search(r"(?im)^[ \t]*Step number[ \t]+[1-9]\d*\b", final)
+    if not step:
+        raise ValueError("gaussian_optimization_step_number_missing")
+    scanner = GaussianGeometryScanner()
+    scanner.consume(final[step.end():])
+    table = scanner.result()["latest"]
+    if not table:
+        raise ValueError("gaussian_optimization_convergence_table_missing")
+    if table["status"] in {"invalid", "incomplete"}:
+        raise ValueError("gaussian_optimization_convergence_table_incomplete")
 
 
 def review_saddle_forces(segment: str) -> None:

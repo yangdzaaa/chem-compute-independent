@@ -9489,3 +9489,51 @@ def test_gaussian_incomplete_opt_metadata_preserves_mode_diagnosis(analysis):
         direct = call(operation="import", engine="gaussian", source_path=path, output_path=path + ".json")
         assert direct["status"] == "blocked" and direct["blockers"] == [reason]
         assert not (root / (path + ".json")).exists()
+
+
+def test_gaussian_final_opt_step_recovery_keeps_complete_frequency_candidate(analysis):
+    """An archived H2 Opt/Freq job plus Opt-only and damaged derivatives, not distinct conformers."""
+    from pathlib import Path
+
+    root, call = analysis
+    archive = Path(__file__).parent / "fixtures/reference_state_calibration/h2_thermo_41472.log"
+    original = archive.read_text()
+    end = original.index("\n", original.index("Normal termination of Gaussian"))
+    opt = original[:end + 1].replace(" Freq=ReadIsotopes", "")
+    start = opt.rindex(" Step number")
+    table = opt.index("         Item ", start)
+    last_row = opt.index(" RMS     Displacement", table)
+    completion = opt.index(" Optimization completed.", table)
+    sources = []
+    for name, raw in {
+        "no-step": opt[:start] + opt[opt.index("\n", start):],
+        "no-table": opt[:table] + opt[completion:],
+        "partial-table": opt[:last_row] + opt[completion:],
+        "complete": opt,
+        "with-frequency": original,
+    }.items():
+        path = root / f"review-h2-{name}.log"
+        path.write_text(raw)
+        sources.append(dict(path=path.name, engine="gaussian", level="SCF"))
+    settings = dict(smiles="[H][H]", charge=0, multiplicity=1, nprocshared=1, memory="512MB",
+                    electronic_model=dict(method="HF", basis="STO-3G", environment="gas"),
+                    geometry_review=dict(rmsd_angstrom=0.001))
+    saved = call(operation="output_summaries", output_stem="h2-mixed", output_path="h2-mixed.json",
+                 parameters=dict(sources=sources, optimization_review={"gaussian": settings}, imaginary_review=True))
+    report = call(operation="load", path=saved["path"])["document"]
+    assert report["geometry_review"]["gaussian"]["representative_outputs"] == [4]
+    rows = report["rows"]
+    assert rows[4]["imaginary_review"]["status"] == "none_printed"
+    for row, reason in zip(rows[:3], ["step_number_missing", "convergence_table_missing",
+                                      "convergence_table_incomplete"], strict=True):
+        assert row["status"] == "available"  # still inspectable; not an accepted Opt parent
+        review = row["optimization"]
+        assert review["reason"] == "gaussian_optimization_" + reason
+        assert review["convergence"] == "unverified" and "followup_request" not in review
+        assert review["recovery"] == "recover_original_log_with_optimization_steps_and_convergence_table"
+    prepared = call(operation="conformer_inputs", engine="gaussian", source_path=saved["path"],
+                    output_stem="h2-missing-freq",
+                    parameters=dict(optimization_selection=saved["representative_selections"]["gaussian"]))
+    (job,) = prepared["candidates"]
+    assert job["output"] == 4 and set(job["artifacts"]) == {"frequency"}
+    assert job["optimization_source"]["path"] == sources[3]["path"]

@@ -14,6 +14,12 @@ from chem_compute_core.molecular_analysis import identity
 from chem_compute_ops.molecular_polling import snapshot
 from chem_compute_ops.project_file_store import ProjectFileError
 
+_INCOMPLETE_GAUSSIAN_OPT = {
+    "gaussian_optimization_step_number_missing", "gaussian_optimization_convergence_table_missing",
+    "gaussian_optimization_convergence_table_incomplete",
+}
+_RECOVER_OPT = "recover_original_log_with_optimization_steps_and_convergence_table"
+
 EVIDENCE_ARRAYS = {
     "atomnos", "coordinates_angstrom", "isotope_masses_amu",
     "mode_indices", "frequencies_cm1", "ir_intensities_km_mol",
@@ -255,6 +261,8 @@ def _review_optimization(
                       followup_request=proposal)
     except (OSError, KeyError, ValueError, TypeError, IndexError, OverflowError) as exc:
         review["reason"] = str(exc)
+        if engine == "gaussian" and str(exc) in _INCOMPLETE_GAUSSIAN_OPT:
+            review["recovery"] = _RECOVER_OPT
     return review
 
 
@@ -1230,10 +1238,8 @@ def _imaginary_review(service: Any, spec: dict[str, Any], row: dict[str, Any]) -
                       preview_count=ready)
     except (ValueError, KeyError, TypeError, IndexError, OSError, AttributeError, OverflowError) as exc:
         review["reason"] = str(exc)
-        if row["engine"] == "gaussian" and str(exc) in {
-            "gaussian_optimization_step_number_missing", "gaussian_optimization_convergence_table_missing",
-        }:
-            review["recovery"] = "recover_original_log_with_optimization_steps_and_convergence_table"
+        if row["engine"] == "gaussian" and str(exc) in _INCOMPLETE_GAUSSIAN_OPT:
+            review["recovery"] = _RECOVER_OPT
         if row["engine"] == "orca" and "mode_source" not in spec and (
                 str(exc).startswith("orca_scientific_data_unavailable:")
                 or str(exc) == "printed_imaginary_displacement_unavailable"):

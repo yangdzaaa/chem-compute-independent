@@ -260,7 +260,7 @@ Multiwfn 先用 `operation="capabilities"` 核对后端。小样例使用 `opera
 
 **从频率清单查看虚频。** 若 `chem_compute_research_orchestrate` 比较两个已有构象时报告 `stationary_point_modes_invalid`，先核对 `source_evidence` 中的 `vibrations.imaginary_modes` 与预期模式数。若返回 `conformer_comparison.imaginary_review_request`，将它直接交给 `visualization_molecular_analysis` 复查有负频的原任务，无需重填来源。手动选择日志时，在 `output_summaries.parameters` 加 `"imaginary_review":true`。在 `rows[].imaginary_review.modes` 或 XLSX 的 Imaginary review 页选择负频对应的 `vibration_request`。若 ORCA 日志没有位移表，可在来源项给配套 `mode_source:{path,expected_sha256}`（.hess）；不猜文件。各模式按最大原子笛卡尔位移归一化，`leading_atoms` 同时列场景与原日志的零基索引。动画默认最大位移 0.1 Å，不是动力学轨迹，也不证明得到过渡态。没有可读位移不能当成没有负频。
 
-若看到 `gaussian_optimization_step_number_missing` 或 `gaussian_optimization_convergence_table_missing`，先找回同一计算段含 `Step number`、收敛表与优化终止标记的完整原始日志。仍可查看已打印的负频数值，但不要手填步号、拼接其他计算段或据此构造位移。
+若看到 `gaussian_optimization_step_number_missing`、`gaussian_optimization_convergence_table_missing` 或 `gaussian_optimization_convergence_table_incomplete`，先找回同一计算段含 `Step number`、收敛表与优化终止标记的完整原始日志。仍可查看已打印的负频数值，但不要手填步号、拼接其他计算段或据此构造位移。分批补频率时，先核对 `optimization.recovery` 与 `geometry_review`：末步记录不全的项单独找回，不能借用前一步的表；其余项仅对确实缺频率的代表准备输入，不重算整批。
 
 要从复查过的场景试调结构，保持正振幅、帧数为 4 的倍数，`export_data` 指定 `format:"xyz"`、`parameters:{"mode_extrema":true}`，生成正负两个试探构型。沿用回包的 `candidate_preview_template`，补充引擎、结构 SMILES 和 RMSD 阈值，复查连接关系和电子态后再选帧准备独立优化。不自动运行或计入热力学集合。
 
