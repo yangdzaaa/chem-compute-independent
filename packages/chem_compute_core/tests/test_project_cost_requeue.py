@@ -119,3 +119,34 @@ def test_project_geometry_retry_cost_is_not_a_final_charge_until_exit(tmp_path, 
         assert partial["cost_status"] == "partial" and partial["cost_bounds"]["dft_core_hours"] == [2, None]
         child["lineage"]["parent_calculation_id"] = "another"
         assert not run(7)["efficiency"]["recoveries"]
+
+        # A restart conflict can preserve yesterday's terminal accounting
+        # row on the task. Replaying that row cannot settle today's charge.
+        child_args = dict(args, task_id="child")
+        save_task_event(child_args, action="status", result=dict(
+            status="completed", job_ids=["12"], scheduler_terminal_confirmed=True,
+            scheduler_identity_verified=True, scheduler_states=["COMPLETED"],
+            scheduler={"jobs": {"lookup_by_job": {"12": retry}}},
+        ))
+        save_task_event(child_args, action="status", result=dict(
+            status="unknown", job_ids=["12"], submission_uncertain=True,
+            blockers=["scheduler_restart_identity_mismatch"],
+        ))
+        query = dict(project_root=str(root), view="full", limit=1)
+        first = call_mcp_tool(process, "chem_compute_project_tasks", query, 8)
+        second = call_mcp_tool(process, "chem_compute_project_tasks", dict(query, cursor=first["next_cursor"]), 9)
+        current = {r["task_id"]: r for r in first["tasks"] + second["tasks"]}
+        assert current["child"]["last_observation_attempt"]["retained_previous"]
+        retained = current["child"]["last_observation"]["scheduler"]["jobs"]["lookup_by_job"]["12"]
+        assert retained["JobState"] == "COMPLETED"
+        rows[1].update(task_record=current["child"], scheduler_receipt=retained)
+        rows.append(dict(rows[1]))
+        job["ElapsedRaw"] = 900
+        result = run(10)["efficiency"]
+        focused = result["focused_attempts"]["s"]
+        assert focused["states"] == {"TIMEOUT": 1, "SUBMISSION_UNCERTAIN": 1}
+        assert focused["cost_bounds"]["dft_core_hours"] == [3, None]
+        assert result["recoveries"][0]["retry_core_hours_bounds"] == [2, None]
+        rows.pop()
+        rows[1].update(accepted=True, result_id="stale")
+        assert run(11)["reason"] == "receipt_outcome_conflict"

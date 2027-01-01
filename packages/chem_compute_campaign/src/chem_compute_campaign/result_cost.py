@@ -1037,6 +1037,7 @@ def observed_attempt(task):
             raise ValueError(f"receipt_conflict:{key}")
         row[key] = value
 
+    unresolved_submission = False
     scheduler = _scheduler_observation(row.get("scheduler_receipt"))
     if "scheduler_receipt" in row and not isinstance(scheduler, dict):
         raise ValueError("scheduler_receipt_mismatch")
@@ -1058,6 +1059,7 @@ def observed_attempt(task):
                     and lineage.get("parent_calculation_id") and lineage.get("source_artifact")
                     and lineage.get("recovery_report")):
                 row["_geometry_lineage"] = lineage
+        unresolved_submission = record.get("submission_uncertain") is True
         _project_dispatch(row, record, identity, context, scheduler or {}, bind)
         if scheduler:
             jobs = record.get("job_ids")
@@ -1263,6 +1265,13 @@ def observed_attempt(task):
         for key in metrics:
             if row.get(key) is not None:
                 row[key] *= share["fraction"]
+    # A retained receipt can still document consumed resources after a
+    # restart conflict. It cannot close the ledger for the unresolved task
+    # or turn the previous allocation's result into a current success.
+    if unresolved_submission:
+        if row.get("accepted") is True and row.get("acceptance_withdrawn") is not True:
+            raise ValueError("receipt_outcome_conflict")
+        row["state"] = row["scheduler_state"] = "SUBMISSION_UNCERTAIN"
     if "queue_episodes" in row:
         _queue_episode_cost(row)
     return row
