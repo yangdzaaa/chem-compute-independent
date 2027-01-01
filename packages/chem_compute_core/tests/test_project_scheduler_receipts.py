@@ -2437,6 +2437,27 @@ def test_public_nested_bundle_preview_and_adoption(project, monkeypatch, tmp_pat
     assert invoke("adopt", existing, True)["tasks"][0]["status"] == "already_adopted"
     assert calls == ["squeue"] * 4
 
+    # Reopen a repacked local bundle. Its depth is not a scheduler identity.
+    moved = root / "03_计算/repacked/clean"
+    moved.parent.mkdir()
+    local.rename(moved)
+    repacked = dict(existing, local_bundle_dir=str(moved))
+    tools = server.build_tools("compute")
+    before = tree()
+    reused = invoke("adopt", repacked, True)["tasks"][0]["adoption"]
+    assert reused["status"] == "already_adopted" and reused["job_id"] == "431"
+    assert not reused["live_state_verified"]
+    for override, fields in [
+        ({"remote_workdir": str(remote.parent)}, ["remote_workdir", "scheduler_workdir"]),
+        ({"job_id": "432"}, ["job_id"]),
+    ]:
+        conflict = invoke("adopt", dict(repacked, **override), True)
+        assert conflict["progress"]["incomplete_task_ids"] == ["cu111"]
+        blocked = conflict["tasks"][0]
+        assert blocked["blockers"] == ["task_record_already_exists"]
+        assert blocked["adoption"]["task_identity_mismatches"] == fields
+    assert calls == ["squeue"] * 4 and tree() == before
+
     # This fixture has one explicitly known first dispatch. A replay isn't another one.
     sent = dict(system_id="cu111", attempt=1, state=adopted["scheduler_state"], submitted=True,
                 scheduler_accepted=True)

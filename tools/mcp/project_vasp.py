@@ -1081,24 +1081,28 @@ class _ProjectVaspActions:
             binding_job = not existing.get("job_ids") and input_hashes and all(
                 recorded.get(name, {}).get("sha256") for name in ("INCAR", "KPOINTS", "POSCAR")
             )
-            same_context = (
-                all(context.get(key) == arguments.get(key) for key in ("target", "remote_workdir", "remote_root"))
-                and context.get("engine") == engine
-                and (context.get("scheduler_workdir") or context.get("remote_workdir"))
-                == (arguments.get("scheduler_workdir") or arguments.get("remote_workdir"))
-                and context.get("backend") == "remote"
-            )
+            mismatches = [key for key in ("target", "remote_workdir", "remote_root")
+                          if context.get(key) != arguments.get(key)]
+            if context.get("engine") != engine:
+                mismatches.append("engine")
+            if (context.get("scheduler_workdir") or context.get("remote_workdir")) != (
+                arguments.get("scheduler_workdir") or arguments.get("remote_workdir")
+            ):
+                mismatches.append("scheduler_workdir")
+            if context.get("backend") != "remote":
+                mismatches.append("backend")
             # An uncertain submit can already carry a job number. Never reuse
             # that number as confirmation; retain VASP's unbound input check.
-            if same_context and existing.get("submission_uncertain") and (engine != "vasp" or existing.get("job_ids")):
+            if not mismatches and existing.get("submission_uncertain") and (engine != "vasp" or existing.get("job_ids")):
                 return {"status": "blocked", "task_id": arguments["task_id"],
                         "blockers": ["submission_uncertain_reconcile_required"],
                         "next_action": "reconcile", "side_effects_executed": False}
-            if (
-                (not binding_job and existing.get("job_ids") != [str(arguments.get("job_id"))])
-                or not same_context
-            ):
-                raise ValueError("task_record_already_exists")
+            if not binding_job and existing.get("job_ids") != [str(arguments.get("job_id"))]:
+                mismatches.append("job_id")
+            if mismatches:
+                return {"status": "blocked", "task_id": arguments["task_id"],
+                        "blockers": ["task_record_already_exists"], "task_identity_mismatches": mismatches,
+                        "side_effects_executed": False}
             if input_hashes and recorded:
                 conflicts = [name for name, digest in input_hashes.items()
                              if recorded.get(name, {}).get("sha256") not in (None, digest)]
@@ -1767,6 +1771,8 @@ class _ProjectVaspActions:
                 if mode == "adopt":
                     receipt = self.adopt(values, existing=existing_tasks.get(task["task_id"], _UNREAD))
                     outcome.update(status=receipt["status"], adoption=receipt)
+                    if receipt.get("task_identity_mismatches"):
+                        outcome["blockers"] = receipt["blockers"]
                     if next_action := receipt.get("next_action"):
                         outcome["next_action"] = next_action
                         if next_action == "reconcile":
