@@ -12,6 +12,7 @@ from xml.etree import ElementTree
 import numpy as np
 import pytest
 from chem_compute_core.runtime_support import JsonDict
+from chem_compute_ml.dataset_ops import _read_csv_rows
 from chem_compute_ml.matrix_regression import digest
 from packages.chem_compute_core.tests._mcp_test_helpers import skill_example
 from packages.chem_compute_ml.tests.test_portable_reopen_mcp import _server
@@ -43,6 +44,7 @@ def test_project_parity_from_pinned_mcp_receipt(tmp_path: Path) -> None:
     for i, item in enumerate(batch["rows"]):
         item["label_evidence"] = dict(kind="dft", method="synthetic", unit="eV",
                                       artifact_sha256=digest(["result", i]), observation_id=f"obs-{i}")
+    batch["rows"][-2]["sample_id"] = "'" + sample
     batch["rows"][-1].update(sample_id=sample, values=[3., -6., 400., 1.], label=-9.)
     weights = {sample: 4.}
     query = skill_example(
@@ -72,11 +74,18 @@ def test_project_parity_from_pinned_mcp_receipt(tmp_path: Path) -> None:
         assert report["outside_selected_marginals"]["status"] == "single_group_descriptive_only"
         assert report["within_selected_marginals"]["model"]["rows"] == 23
         _check_svg(report)
-        data = ml(dict(query, export_format="csv"))["receipt"]
+        data = ml(dict(query, export_format="csv", review=dict(limit=24)))["receipt"]
         assert data["points_sha256"] == report["points_sha256"]
         rows = list(csv.DictReader(io.StringIO(data["export"]["content"])))
         assert len(rows) == 24 and all(r["fold"] == "test" for r in rows)
         assert rows[-1]["sample_id"] == "'" + sample
+        assert rows[-2]["sample_id"] == "''" + sample
+        for export in (data["export"], data["review"]["export"]):
+            assert "remove one leading apostrophe" in export["text_escaping"]
+            records, _ = _read_csv_rows(export["content"].encode())
+            assert len({r["sample_id"] for r in records}) == 24
+            for r in records:
+                assert r["sample_id"].removeprefix("'") == batch["rows"][int(r["request_index"])]["sample_id"]
         assert rows[-1]["label_artifact_sha256"] == digest(["result", len(batch["rows"]) - 1])
         assert rows[-1]["label_source_verified"] == "False"
         assert "declared observation: " + rows[-1]["observation_id"] in report["export"]["content"]

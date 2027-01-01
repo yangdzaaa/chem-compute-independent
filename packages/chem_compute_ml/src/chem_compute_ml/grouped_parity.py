@@ -809,6 +809,12 @@ def _aligned_csv(points: list[JsonDict], report: JsonDict, receipt: JsonDict) ->
     return data.getvalue()
 
 
+_CSV_TEXT = (
+    "For exact text IDs read CSV as text and remove one leading apostrophe if present. "
+    "It escapes formula prefixes and literal leading apostrophes. Keep escapes in spreadsheets."
+)
+
+
 def _export(
     points: list[JsonDict], by_group: list[JsonDict], report: JsonDict, export_format: str | None, plot: str,
     receipt: JsonDict | None = None,
@@ -829,6 +835,7 @@ def _export(
             )
         elif export_format == "csv":
             content = _csv(points, by_group, report)
+            extra["text_escaping"] = _CSV_TEXT
             media = "text/csv"
         else:
             content = _svg(points, report, plot == "absolute_error")
@@ -897,7 +904,10 @@ def _residual_review(
         encoded = content.encode()
         if len(encoded) > 4_000_000:
             raise ValueError("review_export_too_large_reduce_limit")
-        export = dict(format="csv", media_type="text/csv", content=content, sha256=sha256(encoded).hexdigest())
+        export = dict(
+            format="csv", media_type="text/csv", content=content, sha256=sha256(encoded).hexdigest(),
+            text_escaping=_CSV_TEXT,
+        )
     return dict(
         population=len(points), matched=len(matched), omitted=len(matched) - len(rows), rows=rows, export=export,
         min_absolute_error=min_absolute_error, label_tolerance=label_tolerance, unit=report["target"]["unit"],
@@ -923,7 +933,8 @@ def _csv(points: list[JsonDict], groups: list[JsonDict], report: JsonDict) -> st
             values.extend([group["model_minus_comparison_mae"], report["file_sha256"], comparison["file_sha256"]])
         writer.writerow([
             json.dumps(v) if isinstance(v, list) else
-            "'" + v if isinstance(v, str) and v.lstrip().startswith(("=", "+", "-", "@")) else v
+            # Also escape the escape marker, so -12 and '-12 remain distinct IDs.
+            "'" + v if isinstance(v, str) and v.lstrip().startswith(("=", "+", "-", "@", "'")) else v
             for v in values
         ])
         if data.tell() > 4_000_000:
