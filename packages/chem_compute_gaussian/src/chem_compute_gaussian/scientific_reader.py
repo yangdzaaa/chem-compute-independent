@@ -28,7 +28,7 @@ from chem_compute_gaussian.toolkit import (
 if TYPE_CHECKING:
     from chem_compute_core.molecular_log_evidence import LogObservations
 
-VERSION = "gaussian.scientific-reader.v54"
+VERSION = "gaussian.scientific-reader.v55"
 
 _NORMAL_END = re.compile(r"(?im)^[ \t]*Normal termination of Gaussian\b[^\r\n]*")
 _LOG_LINE = re.compile(r"[^\r\n]*(?:\r\n|\n|\r)|[^\r\n]+\Z")
@@ -348,6 +348,29 @@ def _relaxed_scan(segment: str, source: dict[str, Any]) -> dict[str, Any]:
     starts = [h.start() for h in headers]
     energies = list(re.finditer(r"(?m)^[ \t]*SCF Done:([^\r\n]*)", segment))
     offsets = [m.start() for m in energies]
+    # A D1 summary label alone is not an atom mapping. Bind only an
+    # explicitly scanned Gaussian parameter, retaining its one-based IDs.
+    torsions: dict[str, list[int]] = {}
+    if not partial:
+        for row in re.finditer(
+            rf"(?im)^[ \t]*![ \t]*(D[0-9]+)[ \t]+D\(([0-9, \t]+)\)[ \t]+{NUMBER}[ \t]+Scan[ \t]*!",
+            segment,
+        ):
+            name = row[1].upper()
+            fields = row[2].split(",")
+            if any(not x.strip().isdigit() for x in fields):
+                raise ValueError("gaussian_scan_dihedral_mapping_invalid")
+            atoms = [int(x) for x in fields]
+            if (len(atoms) != 4 or len(set(atoms)) != 4 or min(atoms) < 1
+                    or max(atoms) > len(state["evaluated_frame"][0])
+                    or (name in torsions and torsions[name] != atoms)):
+                raise ValueError("gaussian_scan_dihedral_mapping_invalid")
+            torsions[name] = atoms
+        if len(torsions) == 1:
+            name, atoms = next(iter(torsions.items()))
+            scanned = re.findall(r"(?im)^[ \t]*![ \t]*([a-z]+[0-9]+)[ \t]+[^!\r\n]*?\bScan[ \t]*!", segment)
+            if {label.upper() for label in scanned} == {name} and all(name in p["coordinates"] for p in points):
+                source["scan_coordinate_atoms"] = [i - 1 for i in atoms]
     frames = []
     previous = -1
     for point, end in zip(points, ends, strict=True):
@@ -366,13 +389,17 @@ def _relaxed_scan(segment: str, source: dict[str, Any]) -> dict[str, Any]:
         numbers, xyz = record["frames"][index]
         if numbers != state["evaluated_frame"][0]:
             raise ValueError("gaussian_scan_atom_order_mismatch")
+        point["constraints"] = [
+            dict(kind="dihedral", label=name, printed_atom_indices=atoms, atom_indices=[i - 1 for i in atoms],
+                 value=point["coordinates"][name], unit="degree")
+            for name, atoms in torsions.items() if name in point["coordinates"]
+        ]
         frames.append(xyz)
         previous = end
     minimum = min(p["energy_hartree"] for p in points)
     data = dict(atomnos=state["evaluated_frame"][0], atomcoords=frames,
                 charge=state["state"][0], mult=state["state"][1],
-                # R1/D2 labels alone do not identify atom indices or a scan constraint.
-                relaxed_scan_points=[dict(p, constraints=[]) for p in points],
+                relaxed_scan_points=points,
                 scanenergies=[convertor(p["energy_hartree"], "hartree", "eV") for p in points],
                 lowest_sampled_points=[p["point"] for p in points if p["energy_hartree"] == minimum])
     source.update(relaxed_scan=True, segment_sha256=digest,

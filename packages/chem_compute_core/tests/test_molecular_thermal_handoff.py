@@ -9805,3 +9805,63 @@ def test_research_local_ir_handoff_overlay_distinguishes_scaled_shifts_from_sour
     partial = call(operation="spectra_batch", parameters=params)
     assert partial["comparisons"][0]["reason"] == "both_spectra_must_be_available"
     assert partial["rows"][0]["status"] == "available" and "sticks" not in partial["rows"][1]
+
+
+def test_gaussian_scan_dihedral_lowest_frame_retains_axis_on_free_opt(analysis):
+    """Synthetic HOOH format witness; neither step energies nor geometry are physical results."""
+    from ase.io import read
+
+    root, call = analysis
+    path = root / "torsion.log"
+    definition = " ! D1    D(1,2,3,4)           150.0          Scan !"
+    rows = ["#p HF/STO-3G Opt=ModRedundant", "", "scan fixture", "", "Charge = 0 Multiplicity = 1",
+            " D 1 2 3 4 S 4 30.0", definition]
+    values = [(150, -150.1), (180, -150.15), (-150, -150.16), (-120, -150.22), (-90, -150.2)]
+    for i, final in enumerate(values, 1):
+        for step, (angle, energy) in enumerate([(0, -151), final], 1):
+            a = math.radians(angle)
+            rows.extend([" Standard orientation:", " -----", " Center Atomic Atomic Coordinates (Angstroms)",
+                         " Number Number Type X Y Z", " -----", " 1 1 0 -0.20 0.95 0", " 2 8 0 0 0 0", " 3 8 0 1.47 0 0",
+                         f" 4 1 0 1.67 {0.95*math.cos(a):.6f} {0.95*math.sin(a):.6f}", " -----",
+                         f" SCF Done: E(RHF) = {energy:.8f} A.U.", f" Step number {step} on scan point {i} out of 5"])
+        rows.append(" Optimization completed.")
+    rows.extend([" Summary of Optimized Potential Surface Scan", " 1 2 3 4 5",
+                 " Eigenvalues -- -150.10000 -150.15000 -150.16000 -150.22000 -150.20000",
+                 " D1 150.00 180.00 -150.00 -120.00 -90.00", " Normal termination of Gaussian 16", ""])
+    text = "\n".join(rows)
+    path.write_text(text)
+    args = dict(operation="import", engine="gaussian", source_path=path.name, parameters=dict(relaxed_scan=True))
+    saved = call(**args, output_path="torsion.json")
+    view = call(operation="trajectory", path=saved["path"])
+    low, = [row for row in view["frames"] if row["lowest_sampled"]]
+    assert (low["scan_point"], low["frame_index"], low["energy_hartree"]) == (4, 3, -150.22)
+    assert low["coordinate"] == pytest.approx(240) and view["coordinate_atoms"] == [0, 1, 2, 3]
+    axis, = low["constraints"]
+    assert axis["printed_atom_indices"] == [1, 2, 3, 4] and axis["value"] == -120
+    assert abs(axis["wrapped_delta_degree"]) < 1e-4 and axis["axis_review"] == "within_0.1_degree"
+    call(operation="export_data", path=saved["path"], format="xlsx", output_path="torsion.xlsx")
+    book = load_workbook(root / "torsion.xlsx", read_only=True)
+    header, *points = book["Scan constraints"].values
+    assert points[3][header.index("target")] == -120 and points[3][header.index("measured")] == pytest.approx(240)
+    assert points[3][header.index("axis_review")] == "within_0.1_degree"
+    book.close()
+    settings = dict(smiles="OO", atom_map=[1, 2, 0, 3], rmsd_angstrom=.001)
+    seed = call(operation="export_data", path=saved["path"], format="xyz", output_path="torsion-low.extxyz",
+                parameters=dict(frame_index=low["frame_index"], optimization_candidate=settings))
+    assert seed["frame_origins"][0]["scan_sample"]["constraints"] == [axis]
+    assert read(root / seed["path"]).get_dihedral(0, 1, 2, 3) == pytest.approx(240)
+    plan = dict(seed["candidate_preview_template"], engine="gaussian", output_stem="torsion-free")
+    preview = call(**plan)
+    plan["parameters"].update(review_only=False, selection=preview["selection"], route="#p HF/STO-3G Opt",
+                              memory="512MB", nprocshared=1)
+    job, = call(**plan)["candidates"]
+    deck = (root / job["artifact"]["path"]).read_text()
+    assert "#p HF/STO-3G Opt\n" in deck and "-0.822724" in deck and "ModRedundant" not in deck
+
+    path.write_text(text.replace("-120.00 -90.00", "-110.00 -90.00"))
+    changed = call(operation="trajectory", document=call(**args)["document"])
+    mismatch, = changed["frames"][3]["constraints"]
+    assert mismatch["axis_review"] == "check_geometry" and mismatch["wrapped_delta_degree"] == pytest.approx(-10)
+    path.write_text(text.replace(definition, ""))
+    unnamed = call(operation="trajectory", document=call(**args)["document"])
+    assert unnamed["coordinate_atoms"] is None and not unnamed["frames"][3]["constraints"]

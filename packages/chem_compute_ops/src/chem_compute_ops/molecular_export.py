@@ -163,7 +163,9 @@ def molecular_sheets(book, document):
               ["scan_point", "frame_index", "lowest_sampled", "energy_hartree", "energy_ev",
                "relative_energy_ev", "coordinate"], frames)
         table("Scan constraints",
-              ["scan_point", "frame_index", "kind", "printed_atom_indices", "unit", "target", "measured"],
+              ["scan_point", "frame_index", "kind", "printed_atom_indices", "unit", "target", "measured",
+               *(["label", "atom_indices", "wrapped_delta_degree", "axis_review"]
+                 if view["scan_source"]["engine"] == "gaussian" else [])],
               (dict(scan_point=row["scan_point"], frame_index=row["frame_index"], target=item["value"], **item)
                for row in frames for item in row["constraints"]))
         table("Scan structures",

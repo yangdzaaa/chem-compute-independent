@@ -609,6 +609,8 @@ def trajectory(document: dict[str, Any], *, coordinate: list[int] | None = None,
         energies = data["scanenergies"]
         if len(scan) != len(frames) or len(energies) != len(frames):
             raise ValueError("scan_point_frame_count_mismatch")
+        if coordinate is None and document["engine"] == "gaussian":
+            coordinate = document["source"].get("scan_coordinate_atoms")
     if data.get("energy_scope") in ("qmmm","fragment_or_layer"):
         energies = []
     if contact_groups is not None or contact_cutoff_angstrom is not None:
@@ -638,8 +640,17 @@ def trajectory(document: dict[str, Any], *, coordinate: list[int] | None = None,
                 rows[-1].update(raw_hartree=point["raw_hartree"], printed_scan_coordinates=point["coordinates"])
             rows[-1].update(scan_point=point["point"], energy_hartree=point["energy_hartree"],
                             lowest_sampled=point["point"] in data["lowest_sampled_points"],
-                            constraints=[{**v, "measured": _internal_coordinate(atoms, v["printed_atom_indices"])}
-                                         for v in point["constraints"]])
+                            constraints=[])
+            for constraint in point["constraints"]:
+                sites = constraint.get("atom_indices", constraint["printed_atom_indices"])
+                value = _internal_coordinate(atoms, sites)
+                item = {**constraint, "measured": value}
+                if constraint["kind"] == "dihedral" and document["engine"] == "gaussian":
+                    delta = None if value is None else (value - constraint["value"] + 180) % 360 - 180
+                    item.update(wrapped_delta_degree=delta,
+                                axis_review="undefined" if delta is None else
+                                "check_geometry" if abs(delta) > 0.1 else "within_0.1_degree")
+                rows[-1]["constraints"].append(item)
         if contact_groups:
             from scipy.spatial import cKDTree
 
