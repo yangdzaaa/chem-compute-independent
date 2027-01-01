@@ -653,6 +653,9 @@ def molecular_sheets(book, document):
                     "right_x",
                     "delta_x",
                     "within_limit",
+                    *(["left_scale_factor", "right_scale_factor", "left_frequency_cm1", "right_frequency_cm1",
+                       "delta_frequency_cm1", "left_intensity_km_mol", "right_intensity_km_mol",
+                       "delta_intensity_km_mol"] if any(row.get("kind") == "ir" for row in comparisons) else []),
                     *(["left_atom_index", "right_atom_index", "element", "isotope", "left_shielding_ppm",
                        "right_shielding_ppm", "left_reference_ppm", "right_reference_ppm",
                        "delta_shielding_ppm", "delta_reference_ppm", "delta_chemical_shift_ppm"]

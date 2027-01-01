@@ -139,7 +139,7 @@ def _local_ir_preview(request: AutonomousResearchRequest, plan: AutonomousResear
             or scope.get("backend", "local") != "local"
             or ("log_path" in scope) == ("local_outputs" in scope)):
         return None
-    if (not re.search(r"红外|\binfrared\b|\bir\b", question)
+    if (not re.search(r"红外|(?<![a-z0-9_])(?:infrared|ir)(?![a-z0-9_])", question)
             or re.search(r"拉曼|raman|vasp|自由能|收敛|convergence|gibbs|free energy|不看|不要读|不读取|"
                          r"(?:不要|禁止|不许|do not|don't|never)\s*(?:看|打开|分析|读取?|read|open|analy[sz]e)", question)):
         return None
@@ -185,6 +185,9 @@ def _local_ir_preview(request: AutonomousResearchRequest, plan: AutonomousResear
             "有 reason 的来源先核对项目内路径和程序标记,不替代其他来源。缺强度先查对应频率段的 IR 表,"
             "仅有峰位时不推断峰强。比较前核对物种、几何、电荷与自旋、方法/基组、介质、缩放、"
             "展宽与单位;条件不一致或缺证据时分列报告,不自动叠加、加权或重算。"
+            "条件核实后可用 spectra_batch 的 sources 和 plot_path 叠图。comparisons 需 pairs 和"
+            " assignment_evidence,不能按序号自动配峰。delta_x 为缩放后差值,原始频率和离散强度"
+            "分别看 delta_frequency_cm1、delta_intensity_km_mol,不要用归一峰高代替强度。"
         ),
     }
 

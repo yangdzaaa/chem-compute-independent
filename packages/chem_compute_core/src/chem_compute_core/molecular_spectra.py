@@ -844,6 +844,19 @@ def compare_sticks(request: dict[str, Any], rows: list[dict[str, Any]]) -> dict[
                 raise ValueError("epr_frequency_or_direction_mismatch")
             delta = target["x"] - source["x"]
             differences: dict[str, Any] = {}
+            if a["kind"] == "ir":
+                # delta_x and its tolerance refer to the displayed axis. Use
+                # source sticks, never peak heights on the broadened curves.
+                if a["x_unit"] != "cm^-1" or any(r["stick_unit"] != "km/mol" for r in (a, b)):
+                    raise ValueError("ir_assignment_requires_wavenumber_and_km_mol")
+                differences = dict(
+                    left_scale_factor=a["parameters"]["scale_factor"],
+                    right_scale_factor=b["parameters"]["scale_factor"],
+                    left_frequency_cm1=source["frequency_cm1"], right_frequency_cm1=target["frequency_cm1"],
+                    delta_frequency_cm1=target["frequency_cm1"] - source["frequency_cm1"],
+                    left_intensity_km_mol=source["weight"], right_intensity_km_mol=target["weight"],
+                    delta_intensity_km_mol=target["weight"] - source["weight"],
+                )
             if a["kind"] == "nmr":
                 # A shared reference name need not mean a shared numeric offset.
                 differences = dict(

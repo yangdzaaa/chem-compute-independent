@@ -9708,20 +9708,24 @@ def test_research_local_ir_handoff_orca_checks_printed_modes_and_completion(anal
     assert initial["source"]["vibration_review"]["initial_frequencies_only"]
 
 
+def _ir_water_sample():
+    from packages.chem_compute_orca.tests.test_results import OUTPUT
+
+    # Synthetic ORCA frequency and intensity tables, not an ORCA calculation.
+    return " * O R C A *\n" + OUTPUT.replace("NORMAL MODES\n", "").replace(
+        "FINAL SINGLE", "\nNumber of atoms .... 3\n! B3LYP def2-SVP Freq\n"
+        "CARTESIAN COORDINATES (ANGSTROEM)\n------------------\n"
+        " O 0 0 0\n H 0.96 0 0\n H -0.24 0.93 0\n\nFINAL SINGLE")
+
+
 def test_research_local_ir_handoff_mixed_sources_keep_separate_evidence(analysis):
     from pathlib import Path
-
-    from packages.chem_compute_orca.tests.test_results import OUTPUT
 
     root, call = analysis
     files = {"hydrogen": "mix-h2.log", "water": "mix-water.out", "missing": "mix-no-ir.out", "later": "mix-later.out"}
     raw = (Path(__file__).parent / "fixtures/reference_state_calibration/h2_thermo_41472.log").read_bytes()
     (root / files["hydrogen"]).write_bytes(raw)
-    # Synthetic ORCA frequency and intensity tables, not an ORCA calculation.
-    sample = " * O R C A *\n" + OUTPUT.replace("NORMAL MODES\n", "").replace(
-        "FINAL SINGLE", "\nNumber of atoms .... 3\n! B3LYP def2-SVP Freq\n"
-        "CARTESIAN COORDINATES (ANGSTROEM)\n------------------\n"
-        " O 0 0 0\n H 0.96 0 0\n H -0.24 0.93 0\n\nFINAL SINGLE")
+    sample = _ir_water_sample()
     (root / files["water"]).write_text(sample)
     (root / files["missing"]).write_text(sample.partition("IR SPECTRUM")[0] + "****ORCA TERMINATED NORMALLY****\n")
     request = dict(tool="chem_compute_research_orchestrate", research_question="分别看看这些日志的红外峰,能直接比较吗?",
@@ -9753,3 +9757,51 @@ def test_research_local_ir_handoff_mixed_sources_keep_separate_evidence(analysis
     refreshed = call(**request)
     assert refreshed["plan_id"] != review["plan_id"] and refreshed["plan_persistence"]["status"] == "saved"
     assert refreshed["analysis_handoff"]["independent_sources"]["later"]["import_request"]["engine"] == "orca"
+
+
+def test_research_local_ir_handoff_overlay_distinguishes_scaled_shifts_from_source_sticks(analysis):
+    root, call = analysis
+    files = {"left": "water-a.out", "right": "water-b.out"}
+    sample = _ir_water_sample()
+    (root / files["left"]).write_text(sample)
+    (root / files["right"]).write_text(sample.replace("42.0 0.1", "57.0 0.1"))
+    preview = call(tool="chem_compute_research_orchestrate", research_question="同一种分子两份 IR 能比较峰位和强度吗,能叠加看吗",
+                   available_resources={"local_outputs": files})
+    assert "spectra_batch" in preview["next_action"]
+    routes = preview["analysis_handoff"]["independent_sources"]
+    sources = []
+    for label, scale in (("left", 1), ("right", .97)):
+        doc = call(**routes[label]["import_request"])["document"]
+        sources.append(dict(engine="orca", kind="ir", path=files[label], expected_sha256=doc["source"]["sha256"],
+                            method="B3LYP", basis="def2-SVP", fwhm=10,
+                            options=dict(scale_factor=scale, normalize=True, samples=501)))
+    assignment = dict(left=0, right=1, pairs=[[0, 0], [1, 1]], max_abs_delta=10,
+                      assignment_evidence="Synthetic copies of the same modes; only intensity changed")
+    params = dict(sources=sources, comparisons=[assignment], detail="compact")
+    result = call(operation="spectra_batch", parameters=params, plot_path="paired-ir.plot.json")
+    plot = json.loads((root / "paired-ir.plot.json").read_text())
+    assert len(plot["datasets"]) == 2
+    for dataset in plot["datasets"]:
+        assert dataset["y_unit"] == "relative" and dataset["stick_unit"] == "km/mol"
+    comparison, = result["comparisons"]
+    changed, inactive = comparison["lines"]
+    assert changed["delta_x"] == -30 and not changed["within_limit"]
+    assert changed["right_scale_factor"] == .97 and changed["delta_frequency_cm1"] == 0
+    assert (changed["left_intensity_km_mol"], changed["right_intensity_km_mol"]) == (42, 57)
+    assert changed["delta_intensity_km_mol"] == 15 and inactive["delta_intensity_km_mol"] == 0
+    call(operation="export_data", document=result, format="xlsx", output_path="ir-pairs.xlsx")
+    book = load_workbook(root / "ir-pairs.xlsx", read_only=True)
+    header, line, _ = book["Aligned lines"].values
+    assert line[header.index("delta_intensity_km_mol")] == 15 and line[header.index("delta_frequency_cm1")] == 0
+    book.close()
+
+    sources[1]["options"].update(normalize=False, scale_factor=1)
+    mismatch = call(operation="spectra_batch", parameters=params, plot_path="mixed-units.plot.json")
+    assert mismatch["plot"]["reason"] == "plot_requires_matching_spectrum_kind_and_units"
+    assert mismatch["comparisons"][0]["lines"][0]["delta_x"] == 0
+    missing = sample.partition("IR SPECTRUM")[0] + "****ORCA TERMINATED NORMALLY****\n"
+    (root / files["right"]).write_text(missing)
+    sources[1].pop("expected_sha256")
+    partial = call(operation="spectra_batch", parameters=params)
+    assert partial["comparisons"][0]["reason"] == "both_spectra_must_be_available"
+    assert partial["rows"][0]["status"] == "available" and "sticks" not in partial["rows"][1]

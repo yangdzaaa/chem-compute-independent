@@ -277,6 +277,11 @@ def _classify_goal(user_goal_text: str) -> _GoalClassification:
     operation = _operation_kind(_EXCLUDED_RUN.sub(" ", goal))
     if operation:
         return _GoalClassification(operation, operation, {"system_class": "project"}, [operation])
+    # Spectroscopic IR may be separated from its observable by a clause.
+    # Do not route an elemental Ir or a bare acronym to spectrum analysis.
+    if (re.search(r"(?<![a-zA-Z0-9_])IR(?![a-zA-Z0-9_])", user_goal_text)
+            and re.search(r"峰位|峰强|光谱|谱图|\b(?:peaks?|spectra)\b", goal)):
+        goal += " infrared"
     trajectory_diffusion = bool(
         re.search(r"轨迹|trajectory|trajectories|\.xtc|\.trr", goal)
         and re.search(r"扩散系数|diffusion coefficient|diffusivity", goal)
