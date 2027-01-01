@@ -265,3 +265,11 @@ Windows 程序、DLL 与真实数值验收待用户提供后端后执行。
 `ddcosmo.log`）、stdout 里的 `expected_sha256` 和执行回执的 `exit_code`，再发原复核请求。
 两份记录及打印的模型、几何等一致后，`second_minus_first_kj_mol` 按所选顺序相减。
 不自动加气相热修正，不代表溶液自由能或已优化的极小值。
+
+已有双帧 XYZ 和一两份未归属的 PySCF ddCOSMO 输出时，可在研究入口用
+`available_resources.source_path` 和 `local_outputs` 询问“这两种构象的水相单点哪些能复用？”
+不需要先知道候选编号或摘要。按提示补齐 `geometry_template` 中的分子图、电荷、多重度、
+去重尺度及必要映射。程序从 `single_point_review.unassigned_outputs` 复读日志，
+按打印的原子行、Å 坐标和电子态查找匹配，不自动旋转或猜同元素对应。
+`review_template` 仅建议来源；需核实项目归属、模型和运行回执，并逐项补入真实 `exit_code`
+后才能替换原 `single_point_review` 复核。没有退出证据不等于计算失败或需要重算。

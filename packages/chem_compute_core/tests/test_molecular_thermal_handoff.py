@@ -10553,16 +10553,37 @@ def test_research_pyscf_water_missing_single_point_reuses_one_receipt(analysis):
             for line in raw.decode().splitlines():
                 if " AA " in line and " Bohr " in line:
                     print(*line.split()[2:6], file=stream)
-    settings = dict(smiles="C(O)=O", charge=0, multiplicity=1, rmsd_angstrom=.1, review_only=True,
-                    symmetry_aware=True, expected_sha256=hashlib.sha256(xyz.read_bytes()).hexdigest())
-    scope = dict(engine="pyscf", source_path=xyz.name, parameters=settings)
-    preview = call(operation="conformer_inputs", **scope)
-    a, b = [row["candidate_id"] for row in preview["candidates"]]
-    model = dict(method="RHF", basis="6-31g*", solvation_model="ddCOSMO", epsilon=78.4)
-    settings["single_point_review"] = dict(selection=preview["selection"], electronic_model=model,
-                                             sources={a: receipts[0]})
-    plan = call(tool="chem_compute_research_orchestrate", execute=True, available_resources=scope,
-                research_question="原来甲酸的两种构象,现在只差一个水相单点,哪些能复用?")
+    question = dict(tool="chem_compute_research_orchestrate", execute=True,
+                    research_question="原来甲酸的两种构象,现在只差一个水相单点,哪些能复用?")
+
+    def propose(logs):
+        sparse = call(**question, available_resources=dict(source_path=xyz.name, local_outputs=logs))
+        assert not sparse["side_effects_executed"] and not sparse["plan"]["steps"]
+        args = sparse["analysis_handoff"]["geometry_template"]
+        args["parameters"].update(smiles="C(O)=O", charge=0, multiplicity=1, rmsd_angstrom=.1, symmetry_aware=True)
+        return args, call(**args)["single_point_review"]
+
+    # The filename labels and order deliberately disagree with the actual geometries.
+    _, both = propose({"trans": receipts[1]["path"], "cis": receipts[0]["path"]})
+    assert {m["path"]: m["candidates"][0]["frame_index"] for m in both["matches"]} == {
+        receipts[1]["path"]: 1, receipts[0]["path"]: 0,
+    }
+    assert "observations" not in both and "second_minus_first_kj_mol" not in both
+    copy = root / "another-water.log"
+    copy.write_bytes((root / receipts[0]["path"]).read_bytes())
+    _, duplicate = propose({"a": receipts[0]["path"], "b": copy.name})
+    assert "review_template" not in duplicate and duplicate["status"] == "unresolved"
+    args, single = propose({"unknown": receipts[0]["path"]})
+    candidate = single["review_template"]
+    a, = candidate["sources"]
+    b, = set(both["review_template"]["sources"]) - {a}
+    assert candidate["electronic_model"] == dict(method="RHF", basis="6-31g*", solvation_model="ddCOSMO", epsilon=78.4)
+    assert "exit_code" not in candidate["sources"][a]
+    args["parameters"]["single_point_review"] = candidate
+    assert call(**args)["blockers"] == ["pyscf_actual_exit_code_required"]
+    candidate["sources"][a]["exit_code"] = receipts[0]["exit_code"]
+    scope = {k: v for k, v in args.items() if k != "operation"}
+    plan = call(**question, available_resources=scope)
     assert not plan["side_effects_executed"] and not plan["plan"]["steps"] and "水相自由能" in plan["next_action"]
     request = plan["analysis_handoff"]["workload_request"]
     partial = call(**request)["single_point_review"]

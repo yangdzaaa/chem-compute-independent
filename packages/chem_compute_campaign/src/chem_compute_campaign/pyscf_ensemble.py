@@ -232,13 +232,19 @@ print(json.dumps(dict(expected_sha256=hashlib.sha256(data).hexdigest(), energy_h
 
 
 def _ddcosmo_observation(read, source, fragment, model):
+    if isinstance(source, dict) and "exit_code" not in source:
+        raise ValueError("pyscf_actual_exit_code_required")
     if (set(source) != {"path", "expected_sha256", "exit_code"}
             or type(source["exit_code"]) is not int or source["exit_code"] != 0):
         raise ValueError("pyscf_single_point_failed")
     raw, digest = read(source["path"])
     if digest != source["expected_sha256"]:
         raise ValueError("pyscf_single_point_revision_mismatch")
-    text = raw.decode().replace("\r\n", "\n")
+    return dict(path=source["path"], sha256=digest, **_ddcosmo_log(raw.decode(), fragment, model))
+
+
+def _ddcosmo_log(text, fragment, model):
+    text = text.replace("\r\n", "\n")
     parsed = _parse("pyscf", text, len(fragment["atom"]), pyscf_fragment=fragment)
     if (parsed.get("printed_input_check") != "matched"
             or parsed.get("printed_model") != {"method": "ddCOSMORHF", "basis": model["basis"]}):
@@ -254,14 +260,71 @@ def _ddcosmo_observation(read, source, fragment, model):
             or any(re.findall("^" + re.escape(key) + r" = (.*)$", before, re.M) != [value]
                    for key, value in fields.items())):
         raise ValueError("pyscf_ddcosmo_settings_unconfirmed")
-    return dict(path=source["path"], sha256=digest, version=versions[0],
+    return dict(version=versions[0],
                 energy_hartree=parsed["source_value"], printed_input_check="matched")
+
+
+def _ddcosmo_model(model):
+    if (set(model) != {"method", "basis", "solvation_model", "epsilon"}
+            or model["method"] != "RHF" or model["basis"] not in ("sto-3g", "6-31g*", "def2-svp")
+            or model["solvation_model"] != "ddCOSMO" or type(model["epsilon"]) not in (float, int)
+            or not 1 < model["epsilon"] <= 200):
+        raise ValueError("explicit_pyscf_rhf_ddcosmo_model_required")
+    return dict(model, epsilon=float(model["epsilon"]))
+
+
+def _propose_ddcosmo_sources(preview, outputs, read):
+    """Suggest exact printed-frame matches. No invented exit code, reuse claim or run template."""
+    selection = preview["selection"]
+    if len(selection["frame_indices"]) != 2 or not isinstance(outputs, list) or not 1 <= len(outputs) <= 2:
+        raise ValueError("two_representatives_and_one_or_two_logs_required")
+    rows = [preview["candidates"][i] for i in selection["frame_indices"]]
+    if any(not r.get("pyscf_start") or r["pyscf_start"]["spin"] != 0 for r in rows):
+        raise ValueError("closed_shell_pyscf_start_required")
+    matches, sources = [], {}
+    for pin in outputs:
+        if not isinstance(pin, dict) or set(pin) != {"path", "expected_sha256"}:
+            raise ValueError("pinned_pyscf_log_required")
+        raw, digest = read(pin["path"])
+        if digest != pin["expected_sha256"]:
+            raise ValueError("pyscf_single_point_revision_mismatch")
+        text = raw.decode().replace("\r\n", "\n")
+        basis = re.findall(r"^basis = (.+)$", text, re.M)
+        eps = re.findall(r"^eps = (.+)$", text, re.M)
+        if len(basis) != 1 or len(eps) != 1:
+            raise ValueError("pyscf_ddcosmo_settings_unconfirmed")
+        model = _ddcosmo_model(dict(method="RHF", basis=basis[0], solvation_model="ddCOSMO", epsilon=float(eps[0])))
+        candidates = []
+        for row in rows:
+            try:
+                parsed = _ddcosmo_log(text, row["pyscf_start"], model)
+            except ValueError as exc:
+                if str(exc) == "pyscf_input_geometry_mismatch":
+                    continue
+                raise
+            candidates.append(dict(frame_index=row["frame_index"], candidate_id=row["candidate_id"],
+                                   version=parsed["version"]))
+        matches.append(dict(**pin, printed_model=model, candidates=candidates))
+        if len(candidates) == 1:
+            sources[candidates[0]["candidate_id"]] = pin
+    result = dict(status="unresolved", matches=matches, scientifically_qualified=False)
+    if len(sources) == len(outputs) and len({m["candidates"][0]["version"] for m in matches}) == 1 and all(
+        m["printed_model"] == model for m in matches
+    ):
+        result.update(status="review_source_candidates",
+                      review_template=dict(selection=selection, electronic_model=model, sources=sources),
+                      next_action="verify_origin_model_and_add_actual_exit_code_to_each_source_before_replay")
+    else:
+        result["reason"] = "unique_frame_matches_and_common_model_required"
+    return result
 
 
 def solvent_pair(preview, policy, read):
     """Review only two selected closed-shell fixed geometries, never gas thermal corrections."""
     import json
 
+    if isinstance(policy, dict) and set(policy) == {"unassigned_outputs"}:
+        return _propose_ddcosmo_sources(preview, policy["unassigned_outputs"], read)
     selection, model = policy["selection"], policy["electronic_model"]
     indices = selection["frame_indices"]
     if (set(policy) - {"selection", "electronic_model", "sources"}
@@ -271,12 +334,7 @@ def solvent_pair(preview, policy, read):
             or any(type(i) is not int or i not in preview["selection"]["frame_indices"] for i in indices)
             or indices[0] == indices[1]):
         raise ValueError("two_distinct_reviewed_pyscf_representatives_required")
-    if (set(model) != {"method", "basis", "solvation_model", "epsilon"}
-            or model["method"] != "RHF" or model["basis"] not in ("sto-3g", "6-31g*", "def2-svp")
-            or model["solvation_model"] != "ddCOSMO" or type(model["epsilon"]) not in (float, int)
-            or not 1 < model["epsilon"] <= 200):
-        raise ValueError("explicit_pyscf_rhf_ddcosmo_model_required")
-    model = dict(model, epsilon=float(model["epsilon"]))
+    model = _ddcosmo_model(model)
     candidates = [preview["candidates"][i] for i in indices]
     receipts = policy.get("sources", {})
     if not isinstance(receipts, dict) or set(receipts) - {c["candidate_id"] for c in candidates}:

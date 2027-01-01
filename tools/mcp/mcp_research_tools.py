@@ -245,7 +245,8 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                 }
             return _gas_workload_handoff(scope, requested)
         allowed.add("source_path")
-    allowed_engines = ("gaussian", "orca", "pyscf") if water_pair else ("gaussian", "orca")
+    solvent_inventory = reuse and "source_path" in scope and len(sources) <= 2
+    allowed_engines = ("gaussian", "orca", "pyscf") if water_pair or solvent_inventory else ("gaussian", "orca")
     if (set(scope) - allowed
             or (conflicts and (not batch or "engine" in scope))
             or (requested is not None and requested not in allowed_engines)
@@ -268,6 +269,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     files = ProjectFileStore(app.project_root, app.authority_context["evidence_root"],
                              durable_store=app.durable_store, protection_snapshot=app.protection_snapshot)
     routes: JsonDict = {}
+    solvent_logs = []
     for label, path in sources.items():
         if not isinstance(path, str) or not path.lower().endswith((".log", ".out")):
             if not batch or stability or reuse or irc:
@@ -277,9 +279,12 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         try:
             with files.open_binary(path) as stream:
                 engine = _quantum_stream_engine(stream)
-                if water_pair and not conflicts and engine is None and requested in (None, "pyscf"):
+                if (water_pair or solvent_inventory) and not conflicts and engine is None and requested in (None, "pyscf"):
                     stream.seek(0)
-                    if re.search(rb"(?m)^PySCF version [0-9]", stream.read(16384)):
+                    header = stream.read(16384)
+                    if re.search(rb"(?m)^PySCF version [0-9]", header):
+                        if re.search(rb"(?m)^method = ddCOSMORHF\r?$", header):
+                            solvent_logs.append(label)
                         stream.seek(0)
                         digest = hashlib.file_digest(stream, "sha256").hexdigest()
                         routes[label] = dict(engine="pyscf", path=path, expected_sha256=digest)
@@ -379,6 +384,32 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         )
         if any(r["engine"] == "pyscf" for r in routes.values()):
             if not all(r["engine"] == "pyscf" for r in routes.values()):
+                return None
+            if solvent_logs:
+                if not solvent_inventory or len(solvent_logs) != len(routes):
+                    return None
+                try:
+                    with files.open_binary(scope["source_path"]) as stream:
+                        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+                except (ValueError, OSError):
+                    return None
+                return {
+                    "server": "visualization", "tool": "visualization_molecular_analysis",
+                    "independent_sources": routes, "comparison_performed": False,
+                    "geometry_template": {"operation": "conformer_inputs", "engine": "pyscf",
+                        "source_path": scope["source_path"], "parameters": {
+                            "expected_sha256": digest, "review_only": True,
+                            "single_point_review": {"unassigned_outputs": [
+                                dict(path=r["path"], expected_sha256=r["expected_sha256"]) for r in routes.values()
+                            ]},
+                        }},
+                    "next_action": (
+                        "在 geometry_template 补齐核实的 smiles、charge、multiplicity、rmsd_angstrom 和必要的 atom_maps。"
+                        "读取 single_point_review 的匹配候选;不按文件名或先后认领。核实来源、电子模型及实际 exit_code 后"
+                        "才用 review_template 替换 single_point_review 并复读。未匹配不代表没运行。" + guidance
+                    ),
+                }
+            if not water_pair:
                 return None
             handoff = {
                 "server": "visualization", "tool": "visualization_molecular_analysis",
