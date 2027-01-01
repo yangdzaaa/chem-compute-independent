@@ -3,6 +3,7 @@
 import re
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
+from datetime import UTC, datetime
 from fractions import Fraction
 from itertools import pairwise
 from math import isclose
@@ -688,6 +689,61 @@ def _scheduler_observation(job):
     return by_time[max(by_time)]
 
 
+def _allocation_stamp(value: object) -> tuple[datetime, int] | None:
+    """A missing stamp (or a display without seconds) isn't a precise attempt ID."""
+    if not isinstance(value, str):
+        return None
+    match = re.fullmatch(r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:\.(\d+))?(?:Z|[+-]\d\d:\d\d)?", value)
+    if not match:
+        return None
+    try:
+        stamp = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    return stamp, min(6, len(match[1] or ""))
+
+
+def _different_attempt(identity: Mapping[str, object], job: Mapping[str, object]) -> bool:
+    """Compare a project scheduler binding, not workflow/segment wall times."""
+    counts = {
+        str(value).lstrip("0") or "0"
+        for source in (identity, job)
+        for key in ("restarts", "Restarts", "RestartCnt") if (value := source.get(key)) is not None
+        and re.fullmatch("[0-9]+", str(value)) and str(value) not in {"4294967294", "4294967295"}
+    }
+    if len(counts) > 1:
+        return True
+    for field, aliases in (("submit_time", ("SubmitTime", "Submit")), ("start_time", ("StartTime", "Start"))):
+        if field == "start_time" and _state_label(job.get("JobState")) in {
+            "PENDING", "REQUEUED", "REQUEUE_FED", "REQUEUE_HOLD",
+        }:
+            continue  # Backfill forecasts move while a job waits.
+        expected = _allocation_stamp(identity.get(field))
+        if not expected:
+            continue
+        for key in aliases:
+            observed = _allocation_stamp(job.get(key))
+            if not observed:
+                continue
+            left, digits = expected
+            right, precision = observed
+            # Do not invent a zone for a site-local sacct export. Two bare
+            # stamps from the same project use the same scheduler clock.
+            if left.tzinfo is None and right.tzinfo is not None:
+                if not (identity.get("submission_received_at_utc") or identity.get("submit_time_clock") == "UTC"):
+                    continue
+                left = left.replace(tzinfo=UTC)
+            elif left.tzinfo is not None and right.tzinfo is None:
+                if job.get("submit_time_clock") != "UTC":
+                    continue
+                right = right.replace(tzinfo=UTC)
+            step = 10 ** (6 - min(digits, precision))
+            if (left.replace(microsecond=0) != right.replace(microsecond=0)
+                    or left.microsecond // step != right.microsecond // step):
+                return True
+    return False
+
+
 def _identity_mismatch(row: Mapping[str, object], *receipts: Mapping[str, object]) -> bool:
     """An embedded result may omit outer bindings but cannot contradict them."""
     records = (row, *receipts)
@@ -900,7 +956,7 @@ def observed_attempt(task):
             # Only the scheduler identity's workdir is remote. The task context
             # can independently record a local workdir for retrieved files.
             remote = {**identity, "WorkDir": identity.get("workdir", identity.get("WorkDir"))}
-            if _identity_mismatch(row, scheduler, context, identity, remote):
+            if _identity_mismatch(row, scheduler, context, identity, remote) or _different_attempt(identity, scheduler):
                 raise ValueError("scheduler_receipt_mismatch")
             for key in ("remote_workdir", "target", "engine"):
                 bind(key, context.get(key))
