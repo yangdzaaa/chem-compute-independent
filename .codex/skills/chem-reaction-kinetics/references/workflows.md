@@ -2661,7 +2661,7 @@ run1,cathode,600,-15,mA,q1
 
 同一批次总电流单位固定（A、mA、uA 或 µA），时间为同源秒数、严格递增，采集两端必须实测。按实际间隔做有符号梯形积分，正向用 `positive`，负向用 `negative`。只对声明方向一致的单向窗口使用电荷幅值；换向、缺端点或仅有电流密度时不要猜测。检查 `flow_table.current_trace` 的 `signed_charge_c`、`max_sample_gap_s` 和 `sha256`，再次查询时锁定两表摘要。采样间的变化及积分误差未知。
 
-**多次取样、补液后怎样从浓度得到净量？** `batch_net_amounts` 读净量，不直接读浓度。按 [电催化 EC12](../../chem-electrocatalysis/references/decisions.md) 在同一液相边界、同一时间窗先核算：
+**多次取样、补液后怎样从浓度得到净量？** `batch_net_amounts` 默认读净量；已有下列格式的浓度记录时，可选用液相换算。按 [电催化 EC12](../../chem-electrocatalysis/references/decisions.md) 在同一液相边界、同一时间窗先核算：
 
 `净量 = 终浓度 × 终体积 − 初浓度 × 初体积 + Σ(取样浓度 × 取样体积) − Σ(补液浓度 × 补液体积)`。校正稀释后用 mM × mL 得 µmol。各次先取样再补液，终态按最后一次取样前的实测库存记，勿再加该次样品。
 
@@ -2681,6 +2681,18 @@ run1,cathode,HCOO-,20,umol,-0.4,RHE,0,600
 ```
 
 把批次示例的 `products` 换为 `["HCOO-"]`、`electron_equivalents` 换为 `{"HCOO-":2}`，在 `electron_source` 声明 CO₂ 还原为甲酸根，在 `amount_source` 保留浓度、体积和取补液记录。梯形积分得 −10 C，对应净量 FE 约 38.59%。这三行是核算对照，不是三次独立电解。必要体积或浓度缺失时留空，不假定恒容或补液不含产物；跨膜、逸散或副反应未核实时，不能据液相净量推断总生成量。
+
+**直接读取取样、补液记录。** 第三行不必先生成净量文件。把上例 `flow_table.path` 指向以下项目 CSV，加 `"liquid_inventory":"initial_sample_refill_final"`，保留 `current_trace`、顶层 `unit:"umol"` 及甲酸根核算依据。若已有手填电荷而非电流表，则各行照常附上四个电荷列，不传 `current_trace`。
+
+```csv
+condition_id,boundary,species,event,time_s,volume_mL,concentration_mM,potential_v,potential_scale,collection_start_s,collection_end_s
+run1,cathode,HCOO-,initial,0,10,1,-0.4,RHE,0,600
+run1,cathode,HCOO-,sample,200,2,2,-0.4,RHE,0,600
+run1,cathode,HCOO-,refill,200,1,1,-0.4,RHE,0,600
+run1,cathode,HCOO-,final,600,9,3,-0.4,RHE,0,600
+```
+
+`initial/final` 填两端液相总体积，`sample/refill` 填实际转移体积和其中的浓度。仅用已校正的 mM、mL、s；确认记录完整、混匀、体积变化仅来自所列取补液，所有物种有相同操作记录。同一时刻仅允许先取后补，端点不得重复列取样。按 `list_conditions` 查各批的 `issue`，再按 ID 复核：`flow_table.net_amount_rows` 即传给 FE 的净量表行，不写文件。无法从表内发现未记录且体积相抵的转移。
 
 **同一电位重复电解，取平均还是合并电荷？** 若另有独立电解 `run2`、`run3`，在上述批次 `handoff` 加 `"batch_replicates":{"additional_condition_ids":["run2","run3"],"evidence":"独立电解，温度、pH、进料、电极与采集协议一致的记录依据"}`。主批次已计入；同文件、同边界、相同电位和标度、相同相对采集窗口才比较。每批 `charge_source` 用单次积分记录的唯一来源标识，不用共用仪器名或同一电解的多次进样。不同标识本身不能证明独立。
 

@@ -1508,3 +1508,42 @@ def test_batch_net_amounts_integrate_only_matching_single_direction_current(run)
     run(data, "current_trace_sha256_mismatch")
     opts.pop("sha256")
     run(data, "current_trace_boundary_unit_or_source_invalid")
+
+
+def test_batch_net_amounts_from_sampled_liquid_inventory(run):
+    sheet = run.project_root / "liquid.csv"
+    header = ("condition_id,boundary,species,event,time_s,volume_mL,concentration_mM,potential_v,"
+              "potential_scale,collection_start_s,collection_end_s,charge_start_s,charge_end_s,"
+              "absolute_charge_c,charge_source\n")
+    start, sample, refill, end = "initial,0,10,1", "sample,200,2,2", "refill,200,1,1", "final,600,9,3"
+    cases = {
+        "blank": [start, "final,600,10,3"], "sample": [start, sample, "final,600,8,3.25"],
+        "full": [start, sample, refill, end], "missing": [start, sample, refill, "final,600,,3"],
+        "duplicate": [start, sample, sample, refill, end], "reversed": [start, refill, sample, end],
+        "terminal": [start, sample, refill, "sample,600,1,3", end], "volume": [start, sample, end],
+    }
+    sheet.write_text(header + "".join(
+        f"{key},cell,HCOO-,{event},-0.4,RHE,0,600,0,600,10,q-{key}\n"
+        for key, events in cases.items() for event in events
+    ))
+    original = sheet.read_bytes()
+    table = dict(path=sheet.name, liquid_inventory="initial_sample_refill_final")
+    data = dict(model="flow_review", mode="batch_net_amounts", source="synthetic", boundary="cell",
+                unit="umol", products=["HCOO-"])
+    listing = run(dict(data, flow_table=dict(table, operation="list_conditions")))
+    for row in listing["conditions"]:
+        if row["condition_id"] in {"blank", "sample", "full"}:
+            assert float(row["net_amount_rows"][0]["net_amount"]) == 20
+        else:
+            assert row["issue"] and "net_amount_rows" not in row
+    data.update(flow_table=dict(table, condition_id="full", sha256=listing["sha256"]),
+                faradaic=dict(charge_from="flow_table", amount_basis="net_amounts_mol",
+                              amount_source="calibrated mM", electron_source="CO2 reduction",
+                              electron_equivalents={"HCOO-": 2}))
+    result = run(data)
+    assert len(result["flow_table"]["records"]) == 4
+    assert result["faradaic"]["efficiency_fractions"]["HCOO-"] == pytest.approx(.38594133)
+    assert original == sheet.read_bytes()
+    run(dict(data, unit="mol"), "liquid_inventory_requires_batch_umol")
+    data["flow_table"]["condition_id"] = "terminal"
+    run(data, "invalid_or_duplicate_liquid_event")

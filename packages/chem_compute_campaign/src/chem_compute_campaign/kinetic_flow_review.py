@@ -57,6 +57,9 @@ class FlowTable(Input):
 
     path: Name = Field(pattern=r"\.[cC][sS][vV]$")
     condition_id: Name | None = Field(default=None, description="Required unless listing batch candidates.")
+    liquid_inventory: Literal["initial_sample_refill_final"] | None = Field(
+        default=None, description="Batch umol: replace net_amount,unit with event,time_s,volume_mL,concentration_mM. "
+        "One initial and final stock; sample then refill strictly inside the window. Declare all transfers.")
     current_trace: CurrentTrace | None = Field(
         default=None, description="Batch only: replaces the four charge columns, not collection times.")
     operation: Literal["list_conditions"] | None = Field(
@@ -198,7 +201,11 @@ def _from_table(request, read):
     required = {"condition_id", "temperature_k", "boundary", "species", "formula", "inlet", "outlet", "unit"}
     batch = request.mode == "batch_net_amounts"
     recon = request.outlet_reconstruction
-    if batch:
+    if table.liquid_inventory:
+        if not batch or request.unit != "umol":
+            raise ValueError("liquid_inventory_requires_batch_umol")
+        required = {"condition_id", "boundary", "species", "event", "time_s", "volume_mL", "concentration_mM"}
+    elif batch:
         required = {"condition_id", "boundary", "species", "net_amount", "unit"}
     elif recon:
         required = (required - {"outlet"}) | {"outlet_mole_fraction", "internal_standard"}
@@ -252,12 +259,66 @@ def _batch_candidates(request, digest, grouped, traces):
     )
 
 
+def _liquid_amounts(rows):
+    """Convert one fully recorded, well-mixed liquid window into ordinary batch rows."""
+    fields = {"species", "event", "time_s", "volume_mL", "concentration_mM"}
+    common = {k: v.strip() for k, v in rows[0][1].items() if k not in fields}
+    start, end = float(common["collection_start_s"]), float(common["collection_end_s"])
+    if not math.isfinite(end - start) or end <= start:
+        raise ValueError("invalid_liquid_window")
+    series = {}
+    for i, row in rows:
+        if any(row[k].strip() != value for k, value in common.items()):
+            raise ValueError(f"mixed_liquid_inventory_metadata:{i}")
+        event, name = row["event"].strip(), row["species"].strip()
+        try:
+            t, volume, concentration = (float(row[k]) for k in ("time_s", "volume_mL", "concentration_mM"))
+        except ValueError as exc:
+            raise ValueError(f"missing_or_invalid_liquid_measurement:{i}") from exc
+        amount = volume * concentration
+        if not all(map(math.isfinite, (t, volume, concentration, amount))) or volume <= 0 or concentration < 0:
+            raise ValueError(f"invalid_liquid_measurement:{i}")
+        series.setdefault(name, []).append((t, event, volume, amount, i))
+
+    result, schedule = [], None
+    for name, events in series.items():
+        if events[0][:2] != (start, "initial") or events[-1][:2] != (end, "final"):
+            raise ValueError("liquid_inventory_requires_initial_and_final_at_window_bounds")
+        timeline = [entry[:3] for entry in events]
+        if schedule is not None and timeline != schedule:
+            raise ValueError("inconsistent_liquid_events_across_species")
+        schedule = timeline
+        volume = events[0][2]
+        terms = [-events[0][3], events[-1][3]]
+        for previous, (t, event, transfer, amount, i) in pairwise(events[:-1]):
+            if (event not in {"sample", "refill"} or not start < t < end or t < previous[0]
+                    or (t == previous[0] and (previous[1], event) != ("sample", "refill"))):
+                raise ValueError(f"invalid_or_duplicate_liquid_event:{i}")
+            sign = 1 if event == "sample" else -1
+            volume -= sign * transfer
+            if volume <= 0 or not math.isfinite(volume):
+                raise ValueError(f"invalid_remaining_liquid_volume:{i}")
+            terms.append(sign * amount)
+        if not math.isclose(volume, events[-1][2], rel_tol=1e-12):
+            raise ValueError("unexplained_liquid_volume_change")
+        try:
+            net = math.fsum(terms)
+        except OverflowError as exc:
+            raise ValueError("liquid_inventory_out_of_range") from exc
+        result.append((events[0][-1], dict(common, species=name, net_amount=str(net), unit="umol")))
+    return result
+
+
 def _condition_rows(request, digest, key, rows, traces):
     if not rows:
         raise ValueError(f"missing_flow_condition:{key}")
     batch = request.mode == "batch_net_amounts"
     recon, cfg = request.outlet_reconstruction, request.faradaic
     from_sheet = request.flow_table.operation == "list_conditions" or isinstance(cfg, TableCharge)
+    if request.flow_table.liquid_inventory:
+        original_records = [i for i, _ in rows]
+        rows = _liquid_amounts(rows)
+        net_rows = [row for _, row in rows]
     if traces:
         charge, meta = _trace_charge(request, key, rows, traces)
         rows = [(i, dict(row, **charge)) for i, row in rows]
@@ -292,6 +353,9 @@ def _condition_rows(request, digest, key, rows, traces):
                 amounts[name] = float(row["net_amount_mol"])
         records.append(i)
     source = dict(path=request.flow_table.path, sha256=digest, condition_id=key, records=records)
+    if request.flow_table.liquid_inventory:
+        source.update(records=original_records, net_amount_rows=net_rows,
+                      amount_basis="final_minus_initial_plus_samples_minus_refills_recorded_liquid_only")
     if not batch:
         if len(conditions) != 1:
             raise ValueError("missing_flow_condition_or_mixed_temperature_or_standard")
