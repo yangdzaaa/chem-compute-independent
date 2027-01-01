@@ -177,6 +177,10 @@ def test_molecular_queue_restart_lineage_waiting_and_terminal_states(tmp_path, m
             assert receipts[-1].blockers == ("md_sampling_qualification_not_evaluated",)
             assert not any(tool.endswith("_qualify") for tool, _ in calls)
             assert receipts[-1].result_summary["status"] == "not_evaluated"
+            diagnostic = receipts[-1].result_summary["sampling_diagnostics"]
+            assert diagnostic["sample_count"] == 2 and diagnostic["reason"] == "too_few_samples"
+            assert [diagnostic["time_start"], diagnostic["time_end"]] == [0, 1]
+            assert diagnostic["time_axis_label"] == "Time (ps)"
             assert receipts[-1].result_summary["scientific_qualification_passed"] is False
             assert receipts[-1].result_summary["claim_release_allowed"] is False
             assert receipts[-1].result_summary["publication_ready"] is False

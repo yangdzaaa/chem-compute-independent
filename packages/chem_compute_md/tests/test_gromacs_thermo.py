@@ -26,6 +26,32 @@ def _write(path, t, values, unit, reverse=False):
     return dict(path=path.name, expected_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
 
 
+def test_short_production_window_diagnostics(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools" / "mcp"))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    from mcp_router_call import chem_compute_call_tool
+
+    times = np.arange(1021) * 0.25
+    part = _write(tmp_path / "energy.xvg", times, -times, "fs")
+    args = dict(
+        path=str(tmp_path), column="Potential", production_start_ps=250.0, gromacs_energy=[part]
+    )
+    reply = chem_compute_call_tool(
+        dict(server="md-analysis", tool="md_analysis_energy_table", arguments=args)
+    )
+    assert reply["status"] == "ok", str(reply)[:650]
+    result = reply["result"]
+    assert result["discarded_rows"] == 1000
+    assert result["scientific_qualification_passed"] is False
+    diagnostic = result["sampling_diagnostics"]
+    assert diagnostic["sample_count"] == result["row_count"] == 21
+    assert diagnostic["reason"] == "too_few_samples" and not diagnostic["series"]
+    assert diagnostic["qualification"] == "not_evaluated"
+    assert diagnostic["time_axis_label"] == "Time (ps)"
+    assert [diagnostic["time_start"], diagnostic["time_end"]] == result["time_range_ps"] == [250, 255]
+    assert "time_step" not in diagnostic
+
+
 def test_multiple_segments_router(tmp_path, monkeypatch):
     pytest.importorskip("pymbar")
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools" / "mcp"))

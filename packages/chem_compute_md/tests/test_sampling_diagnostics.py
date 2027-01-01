@@ -156,3 +156,28 @@ def test_last_block_interval_uses_retained_samples_and_student_t(tmp_path):
     means = values[:128].reshape(4, 32).mean(axis=1)
     width = 3.182446305284263 * means.std(ddof=1) / 2
     assert block["conditional_ci95"] == pytest.approx([means.mean() - width, means.mean() + width])
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        dict(rows=[[0, 1], [1, 2], [0, 3]], sample_count=3),
+        dict(rows=[[0, 1], [None, 2]]),
+        dict(rows=[[0, 1], [np.inf, 2]]),
+        dict(rows=[[0, 1], []]),
+        dict(sample_count=3),
+        dict(lag_axis=True),
+        dict(metadata={"xaxis": "Lag time (ps)"}),
+        dict(metadata={"title": "Mean squared displacement"}),
+        dict(legends={0: "MSD"}),
+    ],
+)
+def test_short_diagnostics_omit_ambiguous_windows(changes):
+    from chem_compute_md.sampling_diagnostics import sampling_diagnostics
+
+    args = dict(
+        rows=[[0, 1], [1, 2]], sample_count=2, source_sha256="a" * 64, metadata={}, legends={}
+    )
+    diagnostic = sampling_diagnostics(**(args | changes))
+    assert diagnostic["reason"] == "too_few_samples"
+    assert "time_start" not in diagnostic and "time_end" not in diagnostic

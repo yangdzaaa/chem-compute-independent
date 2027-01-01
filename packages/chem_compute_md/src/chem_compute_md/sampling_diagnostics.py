@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 import importlib.metadata
+import math
+import re
+from itertools import pairwise
 from typing import TYPE_CHECKING, Any
 
 from chem_compute_md.xvg_headers import describes_msd
@@ -69,6 +72,24 @@ def sampling_diagnostics(
     if limit_exceeded or sample_count > MAX_ROWS or sum(map(len, rows)) > MAX_SCALARS:
         return {**result, "reason": "raw_statistics_limit_exceeded"}
     if sample_count < MIN_ROWS or len(rows) != sample_count:
+        # Lifecycle receipts retain the diagnostic, not the original table. Preserve
+        # observed endpoints without implying uniform cadence or usable statistics.
+        if (
+            0 < sample_count == len(rows)
+            and not lag_axis
+            and not any(describes_msd(label) for label in (*metadata.values(), *legends.values()))
+            and not re.search(r"lag|interval|tau|τ|Δt|间隔|滞后", result["time_axis_label"], re.I)
+        ):
+            try:
+                observed = [float(row[0]) for row in rows if len(row) >= 2]
+            except (TypeError, ValueError, OverflowError):
+                observed = []
+            if (
+                len(observed) == sample_count
+                and all(map(math.isfinite, observed))
+                and all(a < b for a, b in pairwise(observed))
+            ):
+                result.update(time_start=observed[0], time_end=observed[-1])
         return {**result, "reason": "too_few_samples"}
     if lag_axis or any(describes_msd(metadata.get(key, "")) for key in ("title", "yaxis")):
         return {**result, "reason": "msd_lags_not_stationary_samples"}
