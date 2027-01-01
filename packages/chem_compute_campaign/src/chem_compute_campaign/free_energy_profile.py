@@ -760,7 +760,7 @@ def che_profile(baseline: dict[str, Any], profile: dict[str, Any]) -> dict[str, 
             )
     if config.potential_comparison is not None:
         chart["potential_comparison"] = compare_potentials(
-            config.potential_comparison, series, temperature,
+            config.potential_comparison, series, temperature, lookup,
             reference.model_dump(), config.reference_ref, baseline["method_profile"],
         )
     return {

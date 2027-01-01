@@ -762,3 +762,48 @@ def test_shared_reference_withdrawal_follows_frame_not_gas_name(invoke):
         assert path["steps"][1]["delta_g_ev"] == pytest.approx(0)
     assert c["status"] == "resolved"
     assert result["che_profile"]["document"] == clean["che_profile"]["document"]
+
+
+def test_surface_conventions_follow_potential_comparison(invoke):
+    doc = peroxide()
+    cfg = doc["che_profile"]
+    cfg["pathways"] = cfg["pathways"][:1]
+    cfg["potential_comparison"] = dict(condition_index=1, window_v=[0, 1], plot="largest_step_delta_g_ev")
+    for row in doc["states"]:
+        row.update(standard_state="H2 1 bar", system_ref="Pt")
+    for row in deepcopy(doc["states"]):
+        name = row["state_id"]
+        alt = f"Pd:{name}"
+        row.update(state_id=alt, system_ref="Pd", sites={"Pd": 1}, net_formula=row["net_formula"].replace("Pt", "Pd"),
+                   evidence=[alt])
+        if name == "OOH*":
+            row["delta_static_ev"] += 0.2
+        doc["states"].append(row)
+        cfg["counts"][alt] = cfg["counts"][name]
+        doc["reference_stoichiometry"][alt] = {
+            k.replace("Pt", "Pd"): v for k, v in doc["reference_stoichiometry"][name].items()
+        }
+    cfg["pathways"].append(dict(path_id="Pd", steps=[
+        dict(step_id=s["step_id"], stoichiometry={f"Pd:{k}": v for k, v in s["stoichiometry"].items()})
+        for s in cfg["pathways"][0]["steps"]
+    ]))
+
+    def compare():
+        return invoke(FREE, doc)["che_profile"]["potential_comparison"]
+
+    matched = compare()
+    assert [p["limiting_potential_v"] for p in matched["pathways"]] == pytest.approx([0.7, 0.5])
+    assert matched["reference"] == cfg["reference"] and matched["condition"] == cfg["conditions"][1]
+    assert matched["differing_surface_conventions"] == [] and not matched["selectivity_evaluated"]
+    for row in doc["states"][3:]:
+        row["standard_state"] = "H2 10 bar"
+    other = compare()
+    assert other["differing_surface_conventions"] == ["standard_state"]
+    assert other["figure_identity"] != matched["figure_identity"]
+    pd = other["document"]["datasets"][1]["source"]["analysis_input_identity"]["response"]
+    assert pd["state_sources"]["Pd:OOH*"]["standard_state"] == "H2 10 bar"
+    assert pd["state_sources"]["Pd:OOH*"]["system_ref"] == "Pd"
+    doc["states"][4]["reference_state"] = "foreign"
+    partial = compare()
+    assert partial["pathways"][1]["status"] == "unresolved"
+    assert partial["document"]["datasets"] == matched["document"]["datasets"][:1]

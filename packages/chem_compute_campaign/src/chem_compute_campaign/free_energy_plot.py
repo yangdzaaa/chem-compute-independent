@@ -73,27 +73,15 @@ def _levels(steps: list[dict[str, Any]], rows: dict[str, dict[str, Any]]) -> lis
     return levels
 
 
-def path_figure(
-    path_id: str, series: list[dict[str, Any]], rows: dict[str, dict[str, Any]],
-    reference: dict[str, Any], reference_ref: str, method: str, temperature: float,
-) -> dict[str, Any]:
-    selected = [next(p for p in item["pathways"] if p["path_id"] == path_id) for item in series]
-    first = selected[0]
-    steps = first["steps"]
-    if first["status"] == "unresolved":
-        return {"path_plot": dict(
-            path_id=path_id, status="unresolved", blockers=first.get("blockers", []),
-            unresolved_steps=[s["step_id"] for s in steps if s["status"] != "balanced"],
-        )}
-    levels = _levels(steps, rows)
-    ids = [str(level["index"]) for level in levels]
-    labels = [" + ".join(
-        (f"{n:g} " if n != 1 else "") + name for name, n in level["amounts"].items()
-    ) or "∅" for level in levels]
+def path_sources(
+    steps: list[dict[str, Any]], rows: dict[str, dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    """Bind each path, including intermediates absent from the net reaction."""
     sources = {
         name: {k: rows[name][k] for k in (
             "evidence", "reference_stoichiometry", "delta_static_ev", "delta_frequency_ev",
             "delta_reference_ev", "delta_g_ev", "energy_reference", "reference_state", "system_ref",
+            "sites", "support_id", "net_formula", "charge", "standard_state", "method_version",
             "adsorbate_harmonics", "reference_corrections", "support_zero",
         ) if k in rows[name]}
         for name in sorted({key for s in steps for key in s["stoichiometry"]})
@@ -111,6 +99,27 @@ def path_figure(
                     *((f"reference:{k}", v) for k, v in static["references"].items()),
                 )
             ]
+    return sources
+
+
+def path_figure(
+    path_id: str, series: list[dict[str, Any]], rows: dict[str, dict[str, Any]],
+    reference: dict[str, Any], reference_ref: str, method: str, temperature: float,
+) -> dict[str, Any]:
+    selected = [next(p for p in item["pathways"] if p["path_id"] == path_id) for item in series]
+    first = selected[0]
+    steps = first["steps"]
+    if first["status"] == "unresolved":
+        return {"path_plot": dict(
+            path_id=path_id, status="unresolved", blockers=first.get("blockers", []),
+            unresolved_steps=[s["step_id"] for s in steps if s["status"] != "balanced"],
+        )}
+    levels = _levels(steps, rows)
+    ids = [str(level["index"]) for level in levels]
+    labels = [" + ".join(
+        (f"{n:g} " if n != 1 else "") + name for name, n in level["amounts"].items()
+    ) or "∅" for level in levels]
+    sources = path_sources(steps, rows)
     curves = []
     for item, path in zip(series, selected, strict=True):
         curves.append(dict(

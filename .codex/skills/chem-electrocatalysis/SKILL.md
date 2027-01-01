@@ -417,6 +417,7 @@ H₂ 的热力学差，不是平衡吸附等温线。
 ```
 
 - `condition_index` 从 0 起，在该条件的 pH、温度和电位标尺上平移各步，不再重复修正基准。读取 `che_profile.potential_comparison.pathways`。逐路径区别全局 `limiting_potential_v` 与窗口内是否可达（`limit_in_window`）；`feasible_window_v` 是所有步非上坡的电位区间与所选窗口的交集。非电化学恒上坡步无可行电位，混合方向可有上下界但无单一限制电位。缺步骤证据的路径保持未决，不参与绘图。
+- 跨材料比较时给各表面独立的 `state_id`、`system_ref` 和位点池。按 `pathways[].state_sources` 查中间体、来源和标准态，对齐 `reference`、`condition` 和净反应后再比较同方向限制电位。`differing_surface_conventions` 指出已声明的表面约定差异，需先核实或换算；空列表不代表缺失的约定已核实。
 - `switches_v` 只列窗口内部最大书写步 ΔG 的主导步切换点，`intervals` 标出各区间对应步，`points` 给端点和拐点值。它不是反应活化能、动力学速控步、实验起始电位或选择性。先审查反应净计量和比较基准：整条路径倍增不改变限制电位，但 ΔG 按倍数变化；不自动换算为每个电子或产物的能量。
 - 合成自检：将 OOH* 静态项改成 4.02 eV，仅把 release 系数改成 −2 和 +2，两条线为 −0.8 + U 和 −1.2 + 2U，0.40 V 切换，0.60 V 为上界。此时净反应还消耗一份 OOH*，不要与原净反应等同。
 - `plot` 改成 `net_delta_g_ev` 画路径净反应自由能；省略则只给数表。将 `potential_comparison.document` 交给原绘图工具校验、保存、导出，不影响原阶梯图。

@@ -13,6 +13,8 @@ from chem_compute_core.scientific_plot import (
 )
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from .free_energy_plot import path_sources
+
 
 class PotentialComparison(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False, frozen=True)
@@ -104,7 +106,7 @@ def _response(path: Row, anchor: float, window: list[float]) -> Row:
 
 
 def compare_potentials(
-    options: PotentialComparison, series: list[Row], temperature: float,
+    options: PotentialComparison, series: list[Row], temperature: float, states: dict[str, Row],
     reference: Row, reference_ref: str, method: str,
 ) -> Row:
     if options.condition_index >= len(series) or not series[options.condition_index].get("pathways"):
@@ -112,7 +114,22 @@ def compare_potentials(
     selected = series[options.condition_index]
     condition = selected["condition"]
     paths = [_response(path, condition["potential_v"], options.window_v) for path in selected["pathways"]]
+    for row, path in zip(paths, selected["pathways"], strict=True):
+        if row["status"] != "unresolved":
+            row["state_sources"] = path_sources(path["steps"], states)
+    # Independent reaction differences can survive different absolute energy
+    # zeroes. Preserve each trace, but flag unlike conventions before ranking.
+    differences = []
+    resolved = [row["state_sources"] for row in paths if "state_sources" in row]
+    if len(resolved) > 1:
+        for key in ("energy_reference", "standard_state", "method_version"):
+            labels = {source[key] for group in resolved for source in group.values()
+                      if source.get("sites") and isinstance(source.get(key), str)}
+            if len(labels) > 1:
+                differences.append(key)
     report: Row = dict(
+        reference=reference, reference_ref=reference_ref, method_profile=method,
+        differing_surface_conventions=differences, selectivity_evaluated=False,
         basis="as_written", kinetics_evaluated=False, condition=condition, temperature_k=temperature,
         **options.model_dump(), pathways=paths,
     )
@@ -137,8 +154,11 @@ def compare_potentials(
         ))
     if not datasets:
         return report
+    title = f"CHE at {temperature:g} K, pH {condition['ph']:g}"
+    if differences:
+        title += "\nCheck before ranking: " + ", ".join(differences)
     document = ScientificPlot(
-        figure_id="che-potential-comparison", title=f"CHE at {temperature:g} K, pH {condition['ph']:g}",
+        figure_id="che-potential-comparison", title=title,
         x_axis=PlotAxis(label=f"Potential vs {condition['scale']}", unit="V"),
         y_axis=PlotAxis(label="Net reaction free energy" if options.plot == "net_delta_g_ev"
                         else "Largest step free energy", unit="eV"),
