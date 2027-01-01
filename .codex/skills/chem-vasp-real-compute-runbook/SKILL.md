@@ -804,6 +804,14 @@ Task-family additions:
 | `soc` | `LSORBIT`, `SAXIS`, `MAGMOM`, `GGA_COMPAT` |
 | `hybrid` | `LHFCALC`, `HFSCREEN`, `AEXX`, `ALGO`, `TIME` |
 
+### 只有两个覆盖结构目录：构型能差与位点复核
+
+先分清要的是整胞能量高低、末态位点还是绝对吸附能。若只知道目录，先用 `vasp_parse_outcar_summary` 逐份读 OUTCAR；向用户确认共同基底、同一吸附物及份数、吸附面数、覆盖度、周期轴和计算方法。已有项目记录优先复用 `vasp_adsorption_run` 的执行依据、原子数、结构和输出哈希；不要用现算摘要冒充旧记录。
+
+同一基底、同一计量和计算口径下，共用的裸面和气相项相消，比较两构型无需补算。用 `vasp_real_adsorption_qualify` 的 `configuration_only=true`，不传 `clean_slab`、`isolated_adsorbate`。沿用下例的 task_id，声明共同的 `structure_package_ref`、`method_profile_ref`（含赝势、采样）、`reference_state_ref`（吸附物参考单位，不是虚构的气相任务），填 `periodic_boundary_flags`，有依据才设 `coverage_known=true`。将 `slab_adsorbate` 改为按顺序排列的两个覆盖任务，每项填 `isolated_reference_units`、`adsorbed_faces`，两项各给建模清单 `candidate_manifest_path` 或顶层声明相同起始基底的 `substrate_indices_1based`。
+
+看 `configuration_comparison.blockers` 和 `rows[].energy_ev`。若有 `delta_ev_per_cell`，负号表示第二份整胞电子能较低。两份静态只比较给定几何；弛豫后用下述 `endpoint_check`（含 `symprec_A`）读 `endpoint_summary` 与 `configuration_comparison.site_interpretation`。重合、失去接触或末态未核实时不能据初始标签排名。仅要绝对吸附能才转下例：`missing_for_absolute` 只列本次未传的角色，不代表必须新算。先找匹配归档，只补确实缺的项；两份覆盖结构可共用一套相容参考。
+
 ### Three-run adsorption review
 
 Replace every role's directory, task and execution references, and both hashes from the original input and collection records. Set the reference, coverage, k mesh and vacuum evidence for this surface. Only omit the positive finite force threshold if the 0.05 eV/Å default is appropriate. Inspect active force components and the reported threshold. Check the gate before using the electronic energy difference. A hash or composition mismatch invalidates that difference. Recover the corresponding structure and reference outputs, then repeat the review. A passing check does not supply free energy corrections.

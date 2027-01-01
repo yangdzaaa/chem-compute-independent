@@ -634,6 +634,19 @@ def test_coverage_plot_reopens_with_both_csv_observables_and_no_gap_interpolatio
     assert mixed["kind"] == "scatter" and all(len(s["points"]) == 1 for s in mixed["datasets"])
 
 
+def test_covered_site_question_without_tool_name_finds_relative_energy_review():
+    server = load_chem_mcp_server()
+
+    def names(query):
+        result = server.chem_compute_list_tools(dict(query=query, detail="index"))
+        return [row["name"] for row in result["tools"]]
+
+    tool = "vasp_real_adsorption_qualify"
+    assert tool in names("两份覆盖结构没有气相参比,哪份更低,我能说哪个位点更稳?")
+    assert tool in names("两份吸附结构哪个位点能量更低?缺什么参照?")
+    assert tool not in names("两份气相分子哪个更稳定?")
+
+
 def test_site_migration_energy_discovery_does_not_match_unrelated_co_spectra():
     server = load_chem_mcp_server()
 

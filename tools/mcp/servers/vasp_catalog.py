@@ -2579,7 +2579,13 @@ def _surface_option(schema: JsonDict) -> JsonDict:
             "description": "Two covered runs only, second minus first. Declare one shared method_profile_ref "
                            "(including sampling and potentials), structure_package_ref (same slab) and "
                            "reference_state_ref (same adsorbate unit). Provide both builder manifests or "
-                           "substrate_indices_1based for the same ordered starting slab. No reference energies read.",
+                           "substrate_indices_1based for the same ordered starting slab. Set coverage_known only "
+                           "with evidence; bind each task's execution_evidence_ref, expected_atom_count and hashes. "
+                           "Read rows[].energy_ev even if configuration_comparison.blockers withhold a difference. "
+                           "Negative delta_ev_per_cell means the second covered cell is lower, not a site ranking. "
+                           "Check site_interpretation and endpoint_summary before attributing final sites. "
+                           "No reference energies read: missing_for_absolute lists omitted roles, not required jobs. "
+                           "Only for absolute adsorption, reuse matching references and obtain any missing term.",
         },
         "substrate_indices_1based": {"type": "array", "items": {"type": "integer", "minimum": 1},
                                     "minItems": 1, "uniqueItems": True},
@@ -2598,8 +2604,8 @@ def execution_tools(_handlers) -> list[ToolSpec]:
         ToolSpec(
             name="vasp_real_adsorption_qualify",
             description=(
-                "缺裸面或气相参考时用 configuration_only 比较同基底同覆盖度的两构型能差, 不是绝对吸附能。"
-                "比较 CO 等多构型吸附能与覆盖度。用 endpoint_check 复核弛豫末态: "
+                "吸附结构缺裸面或气相参考时用 configuration_only 比较同基底同覆盖度的两构型能差, 不是绝对吸附能。"
+                "用 endpoint_check 复核弛豫末态和位点重合, 不按初始标签排名。比较 CO 等多构型吸附能与覆盖度: "
                 "顶位、桥位是否跑位或换位, 区分迁移、疑似解离和失去接触 (待查脱附)。"
                 "Read VASP clean slab, isolated adsorbate and covered outputs; check hashes/convergence. "
                 "Review adsorption site migration and average or incremental energies by coverage. "
@@ -2654,7 +2660,7 @@ def execution_tools(_handlers) -> list[ToolSpec]:
                         "same_order": {"const": True, "description": "Declare unchanged POSCAR to CONTCAR row order."},
                         "ranges": {
                             "type": "object", "minProperties": 1,
-                            "description": "Series only, a/b surface. Sorted pair keys, e.g. C-Cu, and lower/upper "
+                            "description": "Array including configuration_only, a/b surface. Sorted pair keys, e.g. C-Cu, and lower/upper "
                                            "distance divided by ASE covalent radii sum, as in structure_adsorption_preflight. "
                                            "Each reviewed run needs a builder candidate_manifest_path and structure hashes.",
                             "additionalProperties": {
