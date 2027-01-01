@@ -2,6 +2,7 @@
 
 import hashlib
 import re
+from bisect import bisect_left
 from collections import Counter
 from fractions import Fraction
 from io import StringIO
@@ -91,6 +92,33 @@ class InterfaceSample(BaseModel):
     charge: int | None = None
     spin: int | None = Field(default=None, ge=0)
     single_points: dict[Literal["xtb", "crest"], SinglePoint] = Field(default_factory=dict)
+
+
+class FrameTimeNotFound(ValueError):
+    """Bracket a missing point only after validating the entire ordered input."""
+
+    def __init__(self, sample: InterfaceSample):
+        super().__init__("requested_time_ps_not_in_retained_frames")
+        frames = sample.frames
+        target = sample.frame_time_ps
+        assert target is not None
+        right = bisect_left(
+            frames, max(target, sample.equilibrated_after_ps), key=lambda f: f.time_ps
+        )
+        self.lookup = {
+            "requested_time_ps": target,
+            "equilibrated_after_ps": sample.equilibrated_after_ps,
+            "retained_neighbors": [
+                {
+                    "input_frame_index": i,
+                    **frames[i].model_dump(
+                        include={"time_ps", "joined_frame", "step"}, exclude_none=True
+                    ),
+                }
+                for i in (right - 1, right)
+                if 0 <= i < len(frames) and frames[i].time_ps >= sample.equilibrated_after_ps
+            ],
+        }
 
 
 def _fragments(sample, atoms, index):
@@ -329,7 +357,7 @@ def _scan(data):
         representatives.setdefault(key, (frame.time_ps, atoms, contacts))
     if sample.frame_time_ps is not None:
         if not representatives:
-            raise ValueError("requested_time_ps_not_in_retained_frames")
+            raise FrameTimeNotFound(sample)
     elif counts.total() < 2:
         raise ValueError("insufficient_post_equilibration_frames")
     return sample, index, counts, joint, representatives

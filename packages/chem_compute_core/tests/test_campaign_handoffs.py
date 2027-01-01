@@ -107,6 +107,34 @@ def test_exact_molecular_frame_not_modal_representative(interface):
         assert plan(dict(interface, frame_time_ps=1, frames=frames))["status"] == "BLOCK"
 
 
+def test_missing_time_brackets_only_supplied_retained_frames(interface):
+    # Nonuniform times and frame IDs: never infer an index from a stride.
+    interface["frames"][-1].update(time_ps=5, joined_frame=31, step=117)
+    interface["frames"][2].update(joined_frame=13, step=62)
+    result = plan(dict(interface, frame_time_ps=3))
+    assert result["status"] == "BLOCK" and not result["required_followups"]
+    assert result["caveats"] == ["requested_time_ps_not_in_retained_frames"]
+    assert result["frame_lookup"] == {
+        "requested_time_ps": 3,
+        "equilibrated_after_ps": 1,
+        "retained_neighbors": [
+            dict(time_ps=2, input_frame_index=2, joined_frame=13, step=62),
+            dict(time_ps=5, input_frame_index=3, joined_frame=31, step=117),
+        ],
+    }
+    for t, cutoff, indices in [(0, 1, [1]), (2, 3, [3]), (6, 1, [3]), (3, 6, [])]:
+        miss = plan(dict(interface, frame_time_ps=t, equilibrated_after_ps=cutoff))
+        neighbors = miss["frame_lookup"]["retained_neighbors"]
+        assert [f["input_frame_index"] for f in neighbors] == indices
+        for neighbor in neighbors:
+            exact = plan(
+                dict(interface, frame_time_ps=neighbor["time_ps"], equilibrated_after_ps=cutoff)
+            )
+            assert neighbor.items() <= exact["required_followups"][0].items()
+    interface["frames"][-1]["particle_ids"].reverse()
+    assert "frame_lookup" not in plan(dict(interface, frame_time_ps=3))
+
+
 def test_joint_cn(interface):
     interface.update(neighbors=[7, 11], resolve_elements=["C", "N"])
     for f in interface["frames"]:

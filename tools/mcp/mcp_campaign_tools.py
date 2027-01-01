@@ -864,12 +864,22 @@ def chem_compute_campaign_plan_followups(arguments: JsonDict) -> JsonDict:
                 followups.append(review_periodic(task["handoff"]))
                 caveats.append("historical_observation_only")
             elif family == "md_interface":
-                from chem_compute_campaign.interface_handoff import select_snapshot
+                from chem_compute_campaign.interface_handoff import (
+                    FrameTimeNotFound,
+                    select_snapshot,
+                )
 
                 data = dict(task["handoff"])
                 settings = data.pop("vasp", None)
                 observation = data.pop("vasp_result", None)
-                selected = select_snapshot(data)
+                try:
+                    selected = select_snapshot(data)
+                except FrameTimeNotFound as exc:
+                    return {
+                        "status": "BLOCK", "gate_status": "BLOCK", "task_id": task.get("task_id"),
+                        "required_followups": [], "caveats": [str(exc)], "can_promote_to_success": False,
+                        "frame_lookup": exc.lookup,
+                    }
                 if settings is not None or observation is not None:
                     from chem_compute_campaign.periodic_handoff import periodic_plan
                     from servers.vasp_modeling_tools import vasp_input_render
