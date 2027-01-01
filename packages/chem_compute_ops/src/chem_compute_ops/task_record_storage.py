@@ -87,6 +87,24 @@ def collection_selection(record: JsonDict) -> list[str]:
     return list(names) if isinstance(names, list) and all(isinstance(name, str) for name in names) else []
 
 
+def matching_vasp_collection(record: JsonDict) -> JsonDict:
+    """An old operation can survive a change of calculation or output selection."""
+    receipt = (record.get("operation_results") or {}).get("collect") or {}
+    context = record.get("context") or {}
+    identity = record.get("output_identity")
+    if (context.get("engine") != "vasp" or context.get("backend") != "remote"
+            or record.get("output_origin") != "collected" or not identity
+            or not isinstance(receipt, dict) or receipt.get("output_identity") != identity
+            or receipt.get("task_id") != record.get("task_id")):
+        return {}
+    collection = receipt.get("vasp_collection") or {}
+    if (not isinstance(collection, dict) or not collection.get("remote_workdir")
+            or collection["remote_workdir"] != context.get("remote_workdir")
+            or not isinstance(collection.get("transfer_summary"), dict)):
+        return {}
+    return collection
+
+
 def incomplete_collection_names(record: JsonDict) -> set[str]:
     """Restore the expected set, including partial receipts written before it was persisted."""
     if "incomplete_collection" in record:
@@ -94,6 +112,9 @@ def incomplete_collection_names(record: JsonDict) -> set[str]:
     identity = record.get("output_identity")
     if not identity:
         return set()
+    vasp = matching_vasp_collection(record)
+    if vasp.get("collection_status") == "failed":
+        return set(identity) | interrupted_artifact_names({"vasp_collection": vasp})
     receipt = (record.get("operation_results") or {}).get("collect")
     if (not isinstance(receipt, dict) or receipt.get("collection_status") != "partial"
             or receipt.get("output_identity") != identity):
@@ -106,6 +127,9 @@ def interrupted_artifact_names(receipt: JsonDict) -> set[str]:
     collection = receipt.get("collection")
     expected = collection.get("expected_names") if isinstance(collection, dict) else None
     names = list(expected) if isinstance(expected, list) else []
+    vasp = receipt.get("vasp_collection")
+    if isinstance(vasp, dict) and isinstance(vasp.get("expected"), list):
+        names.extend(vasp["expected"])
     for blocker in receipt.get("blockers") or []:
         reason, _, name = str(blocker).partition(":")
         if reason in {

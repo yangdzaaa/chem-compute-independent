@@ -548,6 +548,12 @@ def _analysis_values(record: Any, previous: Any, result: dict[str, Any], *, acti
         # Even a failed transfer with no published output saw the manifest.
         # A combined collect/parse request is persisted as an analyze event.
         pending.update(interrupted_artifact_names(result))
+    elif (action == "collect" and record["output_identity"] and record.get("output_origin") == "collected"
+          and isinstance(result.get("vasp_collection"), dict)
+          and result["vasp_collection"].get("collection_status") == "failed"):
+        # A verified OUTCAR alone is not the requested OUTCAR + XML. Keep
+        # the original scope through later scheduler-only observations.
+        pending.update(interrupted_artifact_names(result))
     elif collecting and result.get("collection_status") == "partial":
         pending.update(record["output_identity"])
         pending.update(interrupted_artifact_names(result))
@@ -559,7 +565,9 @@ def _analysis_values(record: Any, previous: Any, result: dict[str, Any], *, acti
         # terminal result. Preserve the bytes and the scope to recheck later.
         pending.update(record["output_identity"])
     elif (pending and collecting and (result.get("collection_status") == "completed"
-          or (action == "collect" and result.get("status") == "collected"))
+          or (action == "collect" and result.get("status") == "collected")
+          or (isinstance(result.get("vasp_collection"), dict)
+              and result["vasp_collection"].get("collection_status") == "completed"))
           and pending.issubset(record["output_identity"])):
         pending.clear()
     if pending or "incomplete_collection" in previous:

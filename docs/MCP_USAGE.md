@@ -420,6 +420,8 @@ VASP 常规新任务提交示例，所有路径和软件名均由实际环境确
 
 VASP 逐文件只读回收中，`vasp_collection.missing` 仅列远端明确不存在的文件，先核对原作业目录和输出设置；`unverified` 列超时、未读或未核验的文件，不能据此判断计算失败。按原清单恢复时需同时考虑两组，不能只补 `missing`。服务重启后可用 `chem_compute_project_tasks(view="results", job_ids=[...], fields=["next_call"])` 查看上次阻断原因，再用 `chem_compute_project_reconcile` 核实身份和终态。调度对账不是文件复核。
 
+任务较多时，先按 `chem_compute_project_tasks(view="results", fields=["next_call","review.collection","analysis_status"], limit=...)` 的 `next_cursor` 读完各页，再处理任务，避免更新改变分页顺序。VASP 已核实部分文件时，`review.collection` 保留原范围、缺项和匹配该次输出的回收摘要；`transfer_summary` 只计该次回收，不是累计量。调度终态不能把部分文件提升为完整结果。只有默认清单和回收目录均与记录相符时，才直接沿用部分回收的 `next_call`。并发调用统计需保留各次调用起止时间，不能把耗时之和当成墙钟时间。
+
 VASP 逐文件回收中断时，查看 `chem_compute_project_collect` 的 `vasp_collection.transfers`（含 `parse=true` 联合回收）。用原目录和文件清单重试，已核实的文件不再下载。核对各项 `status`、`verified`、`bytes_present`、`bytes_received` 及续传起点 `resume_offset`。同级 `transfer_summary.transferred_bytes` 是本次新收到的文件数据（包含未完成的片段，缺测时为 null），并非压缩后的网络流量；`verified_bytes` 是已核验的完整文件总量，包含复用文件，不要跨重试相加。
 
 回收和远端 VASP 分析可显式传入 `remote_root`。同一根目录用于解析远端路径、读取文件和核对下载哈希；文件必须位于该根目录内。解析后的收敛结论与 Slurm 的终态分别返回。

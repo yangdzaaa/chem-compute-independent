@@ -35,6 +35,7 @@ from chem_compute_ops.task_record_storage import (
     TASK_SCOPE,
     apply_record_changes,
     incomplete_collection_names,
+    matching_vasp_collection,
     parse_task_record_ref,
 )
 
@@ -905,6 +906,12 @@ def _task_review(record: JsonDict, bound: JsonDict | None, *, replay: bool = Fal
             "expected_names": sorted(expected),
             "without_recorded_identity": sorted(expected.difference(bound_names)),
         }
+    if collection := matching_vasp_collection(record):
+        details = review.setdefault("collection", {})
+        details["transfer_summary"] = collection["transfer_summary"]
+        for field in ("missing", "unverified"):
+            if field in collection:
+                details[field] = collection[field]
     evidence = (record.get("operation_results") or {}).get("assess") or {}
     if (_assessment_matches_record(record, record.get("species_change"))
             or (record.get("action") == "assess" and evidence.get("original_species_status") == "changed")):
@@ -1138,6 +1145,9 @@ def collection_stage(record: JsonDict, stage: str, *, pending: bool) -> str:
         if stage == "collected":
             if record.get("local_process_status") in {"completed", "failed", "timeout"}:
                 return str(record["local_process_status"])
+            if (record.get("scheduler_terminal_confirmed") is True
+                    and set(_recorded_terminal_states(record).values()) == {"COMPLETED"}):
+                return "completed"
             return "submitted" if record.get("job_ids") or record.get("local_run_id") else "planned"
     elif stage == "completed" and record.get("action") == "analyze" and _matches_retained_collection(record):
         # VASP collect(parse=True) stores one analyze event, including in older histories.
@@ -1265,10 +1275,13 @@ def _recovery_card(record: JsonDict, analysis: JsonDict | None) -> JsonDict:
     if preparation.get("lease_id") and not (context.get("lease_id") or context.get("project_lease_path")):
         scope["lease_id"] = preparation["lease_id"]
     # A default single-log request can omit files from the original scope.
-    next_call = (
-        None if pending and next_action == "collect"
-        else _task_next_call(record, next_action, stop_after=stop_after)
-    )
+    next_call = _task_next_call(record, next_action, stop_after=stop_after)
+    if pending and next_action == "collect" and next_call:
+        collection = matching_vasp_collection(record)
+        if (not collection or collection.get("local_dir") != context.get("workdir")
+                or next_call["arguments"].get("artifact_names") != collection.get("expected")
+                or set(collection.get("expected") or []) != incomplete_collection_names(record)):
+            next_call = None
     monitor = _safe_background_monitor(record.get("background_monitor")) or {}
     recovery: JsonDict = {}
     local = _local_exit_observation(record)

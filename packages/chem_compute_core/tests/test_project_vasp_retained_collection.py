@@ -941,7 +941,7 @@ def test_historical_job_separates_unread_from_missing_outputs(retained_case, tmp
         return response["payload"]
 
     query = dict(project_root=str(case.project), job_ids=["431"], view="results",
-                 fields=["next_call", "analysis_status", "assessment_status"])
+                 fields=["next_call", "analysis_status", "assessment_status", "review.collection"])
 
     def lookup():
         row, = invoke("chem_compute_project_tasks", query)["tasks"]
@@ -976,14 +976,14 @@ def test_historical_job_separates_unread_from_missing_outputs(retained_case, tmp
     resumed = lookup()
     assert resumed["next_call"] == call
     disconnected = False
-    (remote / "vasprun.xml").write_bytes(source.with_name("vasprun_minimal_converged.xml").read_bytes())
     sent = []
 
     def download(request):
         data = Path(request["remote_path"]).read_bytes()
         sent.append(Path(request["remote_path"]).name)
         Path(request["local_path"]).write_bytes(data)
-        return dict(status="completed", local_path=request["local_path"], resolved_remote_path=request["remote_path"])
+        return dict(status="completed", bytes_received=len(data), local_path=request["local_path"],
+                    resolved_remote_path=request["remote_path"])
 
     def checksum(request):
         return dict(status="completed", stdout=hashlib.sha256(Path(request["path"]).read_bytes()).hexdigest())
@@ -991,8 +991,32 @@ def test_historical_job_separates_unread_from_missing_outputs(retained_case, tmp
     monkeypatch.setattr(module, "remote_transfer_get", download)
     monkeypatch.setattr(module, "remote_checksum", checksum)
     monkeypatch.setattr(module, "lifecycle_delegate_tool", case.real_delegate)
-    recovered = invoke(**resumed["next_call"])
+    partial = invoke(**resumed["next_call"])
+    assert partial["status"] == "blocked" and sent == ["OUTCAR"]
+    assert invoke("chem_compute_project_reconcile", key)["scheduler_terminal_confirmed"]
+    pending = lookup()
+    assert pending["stage"] == "completed" and pending["next_call"] == call, pending
+    scope = pending["review"]["collection"]
+    assert scope["without_recorded_identity"] == scope["missing"] == ["vasprun.xml"]
+    assert scope["transfer_summary"] == partial["vasp_collection"]["transfer_summary"]
+    assert scope["transfer_summary"]["transferred_bytes"] == source.stat().st_size
+
+    from chem_compute_ops.project_task_store import task_recovery_card
+
+    persisted = case.tasks.latest_task(args)
+    legacy = deepcopy(persisted)
+    legacy.pop("incomplete_collection", None)
+    legacy["lifecycle_stage"] = "collected"
+    assert task_recovery_card(legacy)["next_call"] == call
+    for override in ({"local_dir": "another-directory"}, {"expected": ["OUTCAR", "vasprun.xml", "OSZICAR"]}):
+        changed = deepcopy(persisted)
+        changed["operation_results"]["collect"]["vasp_collection"].update(override)
+        assert not task_recovery_card(changed).get("next_call")
+
+    (remote / "vasprun.xml").write_bytes(source.with_name("vasprun_minimal_converged.xml").read_bytes())
+    recovered = invoke(**pending["next_call"])
     assert recovered["status"] == "collected", recovered.get("blockers")
+    assert recovered["vasp_collection"]["transfer_summary"]["reused_files"] == 1
     next_call = lookup()["next_call"]
     assert next_call["tool"] == "chem_compute_project_analyze"
     analysis = invoke(**next_call)
