@@ -651,3 +651,5 @@ Multiwfn ELF 可用 `family="grid"`、`native_operation="generate"` 和 `paramet
 单独重开或导出已确认的归档时，也可向 `load` 或 `export_data` 传 `path` 和 `parameters.expected_sha256`（之前的归档摘要，不是原始日志的摘要），不要再传 `document`。文件改名不改变摘要；若同名归档已换版本，先复查，不要直接替换摘要。单独导出不会自动给 compact 补点，要恢复采样曲线请用上述图表模板。
 
 带标记的 ExtXYZ：`conformer_inputs` 回包和场景 `frame_sources` 中的 `source_atom_columns` 按源文件行保留原始 `id` / `atom_id`；`atom_map[i]` 指第 i 个输入原子来自哪一行（均零基）。`frozen_coordinates` 内同名字段按该约束的原子顺序列出标记。需要保留标记请导出 .extxyz；其中 `source_index` 指直接父文件行号，不是持久标签。标记不用于自动对齐、判定等价或更改量化输入原子名。多帧行序不同请按已核对顺序给 `atom_maps`，不要启用无标记原子的 `symmetry_aware`。
+
+不指定 `selection` 而直接写入显式冻结的构象输入时，`symmetry_aware:true` 仅允许保持整组冻结内坐标不变的原子置换（正、反编号等价）。例如只冻结一条甲基 C–H 键与冻结该甲基全部三条 C–H 键的可交换氢不同。已指定 `selection` 时只写所选帧，之前按无约束对称性筛去的帧不会自动补入。

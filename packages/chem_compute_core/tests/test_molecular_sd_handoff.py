@@ -1076,3 +1076,58 @@ def test_extxyz_parent_indices_are_not_particle_labels():
     assert duplicate["duplicate_of"] == rep["candidate_id"]
     assert duplicate["duplicate_atom_map"] == [0, 2, 1]
     assert duplicate["source_atom_columns"]["source_index"] == [1, 0, 2]
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_symmetry_does_not_remove_distinct_frozen_methyl_torsions(modeling, engine):
+    from ase import Atoms
+
+    root, invoke = modeling
+    raw = _sd("CCCC")
+    mol = read_sd_record(raw)[0]
+    order = list(range(mol.GetNumAtoms()))
+    order[4:7] = [6, 4, 5]
+    swapped = Chem.RenumberAtoms(mol, order)
+    source = root / ("torsions-" + engine + ".sdf")
+    source.write_bytes(raw + Chem.MolToMolBlock(swapped).encode() + b"$$$$\n")
+    params = dict(smiles="CCCC", charge=0, multiplicity=1, rmsd_angstrom=0.01, symmetry_aware=True)
+
+    def run(name, **settings):
+        return invoke(
+            "visualization",
+            "visualization_molecular_analysis",
+            operation="conformer_inputs",
+            engine=engine,
+            source_path=source.name,
+            project_root=str(root),
+            output_stem=name + "-" + engine,
+            parameters=dict(params, **settings),
+        )
+
+    if engine == "gaussian":
+        setup = dict(route="# HF/def2-SVP Opt=ModRedundant", memory="512MB", nprocshared=1)
+        torsion = dict(modredundant="D 5 1 2 3 F")
+    else:
+        setup = dict(keywords="HF def2-SVP Opt", nprocs=1, maxcore_mb=512)
+        torsion = dict(freeze_coordinates=[[4, 0, 1, 2]])
+    free = run("before", review_only=True)
+    assert free["selection"]["frame_indices"] == [0]
+    specific = run("specific", **setup, **torsion)
+    assert specific["status"] == "complete", specific
+    for row, structure in zip(specific["candidates"], [mol, swapped], strict=True):
+        atoms = Atoms(
+            numbers=[a.GetAtomicNum() for a in structure.GetAtoms()],
+            positions=structure.GetConformer().GetPositions(),
+        )
+        (freeze,) = row["frozen_coordinates"]
+        assert freeze["value"] == pytest.approx(atoms.get_dihedral(4, 0, 1, 2))
+        assert freeze["source_atom_indices"] == [4, 0, 1, 2]
+        assert (root / row["artifact"]["path"]).exists()
+    fixed = run("skeleton", **setup, freeze_coordinates=[[0, 1, 2, 3]])
+    assert fixed["candidates"][1]["duplicate_atom_map"] == order
+    assert "artifact" not in fixed["candidates"][1]
+    complete_group = run("all-h", **setup, freeze_coordinates=[[0, 4], [5, 0], [0, 6]])
+    assert complete_group["candidates"][1]["duplicate_atom_map"] == order
+    assert "artifact" not in complete_group["candidates"][1]
+    chosen = run("chosen", **setup, **torsion, selection=free["selection"])
+    assert [row["frame_index"] for row in chosen["candidates"]] == [0]

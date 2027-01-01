@@ -156,7 +156,7 @@ def check_xyz_graph(molecule: Mol, canonical: str | None = None) -> None:
 
 
 def _symmetry_alignment(
-    smiles: str, masses: list[float] | None,
+    smiles: str, masses: list[float] | None, *, frozen: tuple[tuple[int, ...], ...] = (),
 ) -> Callable[[list[list[float]], list[list[float]]], tuple[float, list[int]]]:
     """Compare validated conformers under proper rotations and graph automorphisms."""
     from rdkit import Chem
@@ -169,9 +169,14 @@ def _symmetry_alignment(
     matches = molecule.GetSubstructMatches(molecule, useChirality=True, uniquify=False, maxMatches=limit + 1)
     if len(matches) > limit:
         raise ValueError("conformer_symmetry_search_limit_exceeded")
+    # A rotated graph can be identical but represent a different constrained
+    # optimization. Preserve the set of frozen coordinates (including
+    # reversal); freezing every equivalent site still permits exchange.
+    frozen_orders = {*frozen, *(group[::-1] for group in frozen)}
     maps = [
         list(enumerate(match)) for match in matches
-        if masses is None or all(masses[i] == masses[j] for i, j in enumerate(match))
+        if (masses is None or all(masses[i] == masses[j] for i, j in enumerate(match)))
+        and all(tuple(match[i] for i in group) in frozen_orders for group in frozen)
     ]
     if not maps:
         raise ValueError("conformer_symmetry_maps_unavailable")
@@ -367,7 +372,12 @@ def candidates(
         for previous, previous_frame, other in kept:
             if symmetry:
                 if align is None:
-                    align = _symmetry_alignment(parameters["smiles"], None)
+                    frozen: tuple[tuple[int, ...], ...] = ()
+                    # Explicit selections already name the frames to write;
+                    # keep their pre-constraint review inventory unchanged.
+                    if "selection" not in parameters and {"freeze_coordinates", "modredundant"} & parameters.keys():
+                        frozen = tuple(tuple(group) for group in _freeze_groups(parameters, len(z)))
+                    align = _symmetry_alignment(parameters["smiles"], None, frozen=frozen)
                 distance, permutation = align(coords, other)
             else:
                 distance = 0.0 if candidate_id == previous else _rmsd(z, coords, other)
@@ -464,10 +474,7 @@ def _native_freezes(raw: Any) -> list[list[int]]:
     return result
 
 
-def frozen_coordinates(row: dict[str, Any], parameters: dict[str, Any]) -> list[dict[str, Any]]:
-    """Map deck atom indices to the original source for each individual candidate."""
-    from .molecular_analysis import trajectory
-
+def _freeze_groups(parameters: dict[str, Any], count: int) -> list[list[int]]:
     requested = (
         _native_freezes(parameters["modredundant"])
         if "modredundant" in parameters
@@ -475,6 +482,19 @@ def frozen_coordinates(row: dict[str, Any], parameters: dict[str, Any]) -> list[
     )
     if not isinstance(requested, list) or not requested:
         raise ValueError("candidate_freeze_coordinates_required")
+    for atoms in requested:
+        if not isinstance(atoms, list) or any(type(i) is not int for i in atoms):
+            raise ValueError("candidate_freeze_requires_atom_indices")
+        if any(i < 0 or i >= count for i in atoms):
+            raise ValueError("coordinate_atom_index_out_of_range")
+    return requested
+
+
+def frozen_coordinates(row: dict[str, Any], parameters: dict[str, Any]) -> list[dict[str, Any]]:
+    """Map deck atom indices to the original source for each individual candidate."""
+    from .molecular_analysis import trajectory
+
+    requested = _freeze_groups(parameters, len(row["atomnos"]))
     doc = {
         "analysis_id": row["candidate_id"],
         "data": {"atomnos": row["atomnos"], "atomcoords": [deck_positions(row)]},
@@ -482,8 +502,6 @@ def frozen_coordinates(row: dict[str, Any], parameters: dict[str, Any]) -> list[
     seen: set[tuple[int, ...]] = set()
     records = []
     for atoms in requested:
-        if not isinstance(atoms, list) or any(type(i) is not int for i in atoms):
-            raise ValueError("candidate_freeze_requires_atom_indices")
         measured = trajectory(doc, coordinate=atoms)
         value = measured["frames"][0]["coordinate"]
         if value is None or not math.isfinite(value) or (len(atoms) == 3 and value in (0, 180)):
