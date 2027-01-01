@@ -910,7 +910,11 @@ def _advance(
             if key == "final_gro":
                 from .openmm_gro import velocity_scope
 
-                run[key].update(velocity_scope(sim.system, topology_info["atom_blocks"]))
+                run[key].update(
+                    velocity_scope(sim.system, topology_info["atom_blocks"]),
+                    nonbonded_method=topology_info["nonbonded_method"],
+                    cutoff_nm=topology_info["cutoff_nm"],
+                )
             if not run[key]["reused"]:
                 activity["files_written"] = True
         except (

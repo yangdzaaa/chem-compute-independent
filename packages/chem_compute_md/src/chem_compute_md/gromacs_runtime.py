@@ -272,6 +272,10 @@ def tools() -> list[ToolSpec]:
                     "backend_profile_ref": {"type": "string"},
                     "trajectory_ref": {"type": "string"},
                     "parameters": {"type": "object", "properties": {
+                        "openmm_final_gro": {
+                            "type": "object",
+                            "description": "Optional OpenMM replica final_gro receipt for local openmm_check + gromacs_pipeline. Compare current GRO/TOP hashes and declared nonbonded settings; no physical continuation.",
+                        },
                         "openmm_check":{"type":"boolean","description":"Read local GRO/TOP paths and construct a neutral OpenMM system without running dynamics."},
                         "verify_packmol_positions":{"type":"boolean","description":"Check the initial GRO atom positions against the original recipe and topology order, including each region of a shared salt ion. Screen periodic contacts between distinct molecules involving a mobile component in the orthorhombic box, allowing 5% of the requested tolerance and coordinate rounding."},
                         "packmol":{"type":"object","description":"Neutral mixture. Supply box_nm [x,y,z], seed, tolerance_angstrom and components with name, charge_e and count or target_mol_L (ties up). Optional z_nm slab [lo,hi] sets target volume. fixed=true preserves one electrode PDB. Uses name.pdb in topology order."},
@@ -632,7 +636,8 @@ def md_system_preflight(arguments: JsonDict) -> JsonDict:
                     "Use the TOP names in order, or re-export the completed OpenMM run with "
                     "export_final_gro=true and use final_gro.structure_inputs."
                 )
-            if parameters.get("openmm_check") is True and "openmm" in details and (
+            checked_pair = parameters.get("openmm_check") is True and "openmm" in details
+            if checked_pair and (
                 Path(coordinate).name != coordinate or Path(topology).name != topology
             ):
                 from chem_compute_md.gromacs_request_plan import checked_pipeline_preview
@@ -642,6 +647,12 @@ def md_system_preflight(arguments: JsonDict) -> JsonDict:
                 )
             else:
                 details["pipeline"] = stage_plan(spec, coordinate, topology)
+            if checked_pair:
+                from chem_compute_md.gromacs_request_plan import openmm_input_review
+
+                details.update(
+                    openmm_input_review(details["openmm"], spec, parameters.get("openmm_final_gro"))
+                )
         except ValueError as exc:
             blockers.append("invalid_gromacs_pipeline")
             details["diagnostic"] = str(exc)

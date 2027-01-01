@@ -94,6 +94,61 @@ def _pipeline(arguments: JsonDict, operation: str) -> tuple[JsonDict, dict[str, 
     return workflow, digests
 
 
+def openmm_input_review(checked: JsonDict, spec: JsonDict, receipt: Any) -> JsonDict:
+    """Compare local files against declared export bytes, not a force-field label."""
+    from chem_compute_md.stage_chain import STAGES, _settings
+
+    # NoCutoff in the topology-only OpenMM check is NOT the source dynamics.
+    source = receipt if isinstance(receipt, dict) and receipt.get("status") == "verified" else {}
+    identity: JsonDict = dict(
+        openmm_checkpoint_continuation=False,
+        hamiltonian_equivalence_verified=False,
+        coordinate_sha256=checked["coordinate_sha256"],
+        topology_sha256=checked["topology_sha256"],
+    )
+    warnings = [
+        "New GROMACS input, not an OpenMM checkpoint continuation. "
+        "force_field_ref is a label, not proof of equivalent parameters or dynamics. "
+        f"Current TOP SHA-256: {checked['topology_sha256']}."
+    ]
+    for kind, field in (("coordinate", "sha256"), ("topology", "topology_sha256")):
+        digest = source.get(field)
+        if isinstance(digest, str) and re.fullmatch("[0-9a-f]{64}", digest):
+            identity[f"export_{kind}_sha256"] = digest
+            matches = digest == checked[f"{kind}_sha256"]
+            identity[f"{kind}_matches_export"] = matches
+            if not matches:
+                warnings.append(f"{kind} SHA-256 differs from the supplied OpenMM export.")
+        else:
+            identity[f"{kind}_matches_export"] = None
+
+    method = source.get("nonbonded_method")
+    cutoff = source.get("cutoff_nm")
+    identity["export_nonbonded_method"] = method if method == "CutoffPeriodic" else None
+    identity["export_cutoff_nm"] = cutoff if type(cutoff) in (float, int) and cutoff > 0 else None
+    # Report only explicit MDP terms; absent options are not GROMACS defaults.
+    terms = {"coulombtype", "coulomb-modifier", "rcoulomb", "vdwtype", "vdw-modifier", "rvdw"}
+    declared = {
+        stage: {k: v for k, v in _settings(stage, spec["mdp"][stage]).items() if k in terms}
+        for stage in STAGES
+    }
+    identity["declared_nonbonded"] = declared
+    production = declared["production"]
+
+    def short(key: str) -> str:
+        value = production.get(key, "")
+        return value if re.fullmatch(r"[a-z0-9.+-]{1,32}", value) else "unspecified/see MDP"
+
+    warnings.append(
+        f"Supplied OpenMM method: {identity['export_nonbonded_method'] or 'unknown'}, "
+        f"cutoff (nm): {identity['export_cutoff_nm'] or 'unknown'}; "
+        f"GROMACS production coulombtype={short('coulombtype')}, rcoulomb={short('rcoulomb')}, "
+        f"vdwtype={short('vdwtype')}, rvdw={short('rvdw')}. "
+        "Check processed TOP and TPR before comparing trajectories."
+    )
+    return dict(identity=identity, warnings=warnings)
+
+
 def checked_pipeline_preview(
     spec: JsonDict, coordinate: str, topology: str, checked: JsonDict
 ) -> JsonDict:

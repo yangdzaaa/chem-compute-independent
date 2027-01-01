@@ -808,3 +808,73 @@ def test_openmm_aliases_to_grompp(tmp_path, monkeypatch):
                 check=True,
                 timeout=30,
             )
+
+
+def test_preflight_summary_distinguishes_rebuild_from_checkpoint(tmp_path):
+    pytest.importorskip("openmm")
+    from mcp.client.stdio import stdio_client
+    from packages.chem_compute_core.tests._mcp_test_helpers import router_stdio_parameters
+
+    from mcp import ClientSession
+
+    server = router_stdio_parameters(
+        tmp_path, OPENMM_CPU_THREADS="1", CHEM_COMPUTE_RESPONSE_MODE="bounded"
+    )
+    args = _inputs(tmp_path)
+    args.update(max_segments=2, seeds=[11], export_final_gro=True)
+    plan = skill_example(
+        "chem-md-real-compute-runbook", "md_system_preflight", case="gromacs_contiguous_trr"
+    )["parameters"]["gromacs_pipeline"]
+
+    async def invoke():
+        async with stdio_client(server) as stream, ClientSession(*stream) as client:
+            await client.initialize()
+            reply = await client.call_tool(
+                "chem_compute_call_tool", dict(server="md-engine", tool=ENGINE, arguments=args)
+            )
+            export = reply.structuredContent["result"]["replicas"][0]["final_gro"]
+            top = Path(args["topology"])
+            alternate = tmp_path / "different.top"
+            alternate.write_text(top.read_text().replace("0.3166 0.65", "0.3166 0.60"))
+            assert export["nonbonded_method"] == "CutoffPeriodic"
+
+            async def review(path, receipt):
+                request = dict(
+                    coordinate_ref=export["path"], topology_ref=str(path),
+                    system_asset_ref="water", backend_profile_ref="gmx", box_ref="water-box",
+                    force_field_ref="same-label",
+                    parameters=dict(openmm_check=True, openmm_final_gro=receipt, gromacs_pipeline=plan),
+                )
+                reply = await client.call_tool(
+                    "chem_compute_call_tool",
+                    dict(server="md-engine", tool="md_system_preflight",
+                         fields=["force_field_ref"], arguments=request),
+                )
+                result = reply.structuredContent["result"]
+                assert result["status"] == "PASS" and result["force_field_ref"] == "same-label"
+                brief = json.loads(reply.content[0].text)
+                assert brief["full_result"] == "structuredContent"
+                text = brief["result"]
+                assert result["warnings"] == text["warnings"]
+                assert "not an OpenMM checkpoint" in text["warnings"][0]
+                identity = result["identity"]
+                assert not identity["hamiltonian_equivalence_verified"]
+                assert identity["coordinate_matches_export"]
+                assert identity["topology_sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+                assert identity["topology_sha256"] in text["warnings"][0]
+                return result
+
+            base = await review(top, export)
+            assert base["identity"]["topology_matches_export"]
+            assert base["identity"]["export_cutoff_nm"] == args["protocol"]["cutoff_nm"]
+            assert "CutoffPeriodic" in base["warnings"][-1] and "coulombtype=pme" in base["warnings"][-1]
+            changed = await review(alternate, export)
+            assert not changed["identity"]["topology_matches_export"]
+            assert "topology SHA-256 differs" in changed["warnings"][1]
+            plan["mdp"]["production"] = plan["mdp"]["production"].replace("PME", "Cut-off")
+            legacy = {k: v for k, v in export.items() if k not in ("nonbonded_method", "cutoff_nm")}
+            other = await review(top, legacy)
+            assert other["identity"]["export_nonbonded_method"] is None
+            assert "coulombtype=cut-off" in other["warnings"][-1]
+
+    asyncio.run(invoke())

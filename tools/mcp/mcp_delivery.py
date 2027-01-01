@@ -515,6 +515,11 @@ def _receipt_summary(data: dict[str, object]) -> dict[str, object]:
         summary["result"] = _batch_failures(result, budget=1024)
     elif isinstance(result, dict) and _evidence_gap(result):
         summary["result"] = _gap_summary(result)
+    elif (
+        data.get("canonical_tool") == "md_system_preflight"
+        and isinstance(result, dict) and result.get("warnings")
+    ):
+        summary["result"] = _pick(result, ("status", "warnings"), 1024)
     if _evidence_gap(data):
         summary.update(_gap_summary(data))
     return summary
