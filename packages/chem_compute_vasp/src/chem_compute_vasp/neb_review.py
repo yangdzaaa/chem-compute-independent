@@ -22,9 +22,13 @@ class BandTrace:
     """Consume the same stream as ForceMetrics without a second OUTCAR scan."""
 
     def __init__(self):
+        self._step = None
+        self._run_resets = 0
         self._reset()
 
     def _reset(self):
+        if self._step is not None:
+            self._run_resets += 1
         self.history = deque(maxlen=10)
         self._pairs = 0
         self._step = self._scf = None
@@ -46,14 +50,14 @@ class BandTrace:
             return [None, None]
         return [self._projection, self._optimizer]
 
-    def _complete_frame(self):
+    def _complete_frame(self, table_complete):
         pair = self._pair()
         if None not in pair:
-            self.history.append((self._step, pair))
+            self.history.append((self._step, pair, self.ionic_energies() if table_complete else {}))
             self._pairs += 1
         self._begin_frame()
 
-    def consume(self, line):
+    def consume(self, line, *, table_complete=False):
         if line.lstrip().startswith("vasp."):
             self._reset()
         elif "Iteration" in line and (iteration := _ITER.search(line)):
@@ -63,13 +67,13 @@ class BandTrace:
             ):
                 self._reset()
             if step != self._step:
-                self._complete_frame()
+                self._complete_frame(table_complete)
             elif self._table:
                 self._invalid = True
             self._step, self._scf = step, scf
         elif "TOTAL-FORCE" in line:
             if self._step is None:
-                self._complete_frame()
+                self._complete_frame(table_complete)
             elif self._table:
                 self._invalid = True
             else:
@@ -107,15 +111,17 @@ class BandTrace:
         total, _, sigma = frame_energy("".join(self._energy_lines))
         return {k: v for k, v in (("TOTEN", total), ("sigma0", sigma)) if v is not None}
 
-    def summary(self):
+    def summary(self, *, table_complete=False):
         latest = self._pair()
         complete = None not in latest
-        history = (list(self.history) + ([(self._step, latest)] if complete else []))[-10:]
+        energies = self.ionic_energies() if table_complete else {}
+        history = (list(self.history) + ([(self._step, latest, energies)] if complete else []))[-10:]
         return dict(lclimb_reported=self.climbing, force_samples=self._pairs + int(complete),
-                    latest_ionic_step=self._step,
+                    latest_ionic_step=self._step, observed_run_resets=self._run_resets,
                     latest_perpendicular_and_optimizer_ev_per_ang=latest,
-                    recent_force_ionic_steps=[step for step, _ in history],
-                    recent_perpendicular_and_optimizer_ev_per_ang=[pair for _, pair in history],
+                    recent_force_ionic_steps=[step for step, _, _ in history],
+                    recent_perpendicular_and_optimizer_ev_per_ang=[pair for _, pair, _ in history],
+                    recent_force_energies_ev=[energy for _, _, energy in history],
                     mean_loop_seconds=self.elapsed / self.samples if self.samples else None)
 
 
@@ -201,6 +207,29 @@ def _energy_review(images, profile):
     return result
 
 
+def _internal_peak_history(internal):
+    """Only intersect numbered force pairs with complete tables and ionic energy footers."""
+    if not internal:
+        return []
+    frames = {
+        row["image"]: {step: energy for step, energy in zip(
+            row["recent_force_ionic_steps"], row["recent_force_energies_ev"], strict=True,
+        ) if step and energy}
+        for row in internal
+    }
+    history = []
+    for step in sorted(set.intersection(*(set(frame) for frame in frames.values()))):
+        peaks = {}
+        for kind in ("TOTEN", "sigma0"):
+            if all(kind in frame[step] for frame in frames.values()):
+                maximum = max(frame[step][kind] for frame in frames.values())
+                peaks[kind] = [name for name, frame in frames.items() if frame[step][kind] == maximum]
+        if peaks:
+            history.append({"step": step, "highest_internal_images": peaks,
+                            "current_for_all": all(step == r["latest_ionic_step"] for r in internal)})
+    return history
+
+
 def sampled_output_review(images, profile, geometry):
     """Keep sampled energies readable; a force frame alone cannot date neb.dat."""
     internal = images[1:-1]
@@ -209,6 +238,9 @@ def sampled_output_review(images, profile, geometry):
     behind = [i for i, step in steps.items() if step < highest]
     missing = [r["image"] for r in internal if None in r["latest_perpendicular_and_optimizer_ev_per_ang"]]
     conflicts = []
+    reset_mismatch = len({r["observed_run_resets"] for r in internal}) > 1
+    if reset_mismatch:
+        conflicts.append("internal_run_reset_mismatch")
     if behind:
         conflicts.append("internal_ionic_step_mismatch")
     incomplete = [r["image"] for r in internal if r["latest_ionic_step"] and (
@@ -222,12 +254,16 @@ def sampled_output_review(images, profile, geometry):
         conflicts.append("endpoint_force_frame_mismatch")
     if geometry.get("candidate_review", {}).get("blockers"):
         conflicts.append("candidate_geometry_conflict")
-    energies = _energy_review(images, profile)
+    # A single lagging image changes the offset spread without saying
+    # anything about the sampled profile at either ionic step.
+    energies = _energy_review(images, profile) if not (behind or reset_mismatch) else {}
+    history = _internal_peak_history(internal) if not (profile["parser_blockers"] or reset_mismatch) else []
     if energies and not any(v["common_offset_within_print_precision"] for v in energies.values()):
         conflicts.append("sampled_energy_offsets_disagree")
     return {
         "status": "needs_review" if conflicts else "unverified",
         "source_binding_verified": False, "saddle_verified": False,
+        "internal_peak_history": history,
         "conflicts": conflicts, "internal_ionic_steps": steps, "behind_highest_step": behind,
         "unknown_internal_steps": [r["image"] for r in internal if not r["latest_ionic_step"]],
         "missing_current_force_pair": missing, "incomplete_current_frames": incomplete,

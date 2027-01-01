@@ -53,7 +53,7 @@ def parse_vtst_neb(workdir: Path) -> JsonDict:
             with outcar.open(encoding="utf-8", errors="replace") as stream:
                 for line in stream:
                     metrics.consume_line(line)
-                    trace.consume(line)
+                    trace.consume(line, table_complete=metrics.latest_complete)
             if metrics.latest_complete and trace.current_table():
                 evidence["outcar_energies_ev"] = trace.ionic_energies()
                 if not profile["parser_blockers"] and index in (0, len(image_dirs)-1):
@@ -68,7 +68,7 @@ def parse_vtst_neb(workdir: Path) -> JsonDict:
                 "has_oszicar": (image_dir / "OSZICAR").is_file(),
                 "has_outcar": outcar.is_file(),
                 "max_force": force,
-                **evidence, **trace.summary(),
+                **evidence, **trace.summary(table_complete=force is not None),
             }
         )
     geometry = geometry_review(image_dirs, peak, peak_positions=peak_positions)

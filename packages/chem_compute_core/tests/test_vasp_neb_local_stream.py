@@ -244,3 +244,42 @@ def test_vtst_sampled_profile_remains_readable_when_native_outputs_diverge(tmp_p
     stale = read()
     assert stale["current_output_review"]["conflicts"] == ["sampled_energy_offsets_disagree"]
     assert stale["status"] == "partial" and stale["barrier"] == .48
+
+
+def test_sampled_peak_is_not_a_mixed_step_or_restart_maximum(tmp_path):
+    from _mcp_router_helpers import load_mcp_module
+
+    summarize = load_mcp_module("mcp_vaspkit_tools").vtst_neb_summarize
+    (tmp_path / "neb.dat").write_text("0 0\n1 0.8\n2 0.5\n3 0.1\n")
+
+    def frame(step, energy):
+        text = FRAME.replace("15(", f"{step}(").replace("-2", str(energy))
+        return text.replace(" NEB: projections", " NEB: forces: par spring, perp REAL, dneb 0 0.1 0\n NEB: projections")
+
+    for i, energy in enumerate((-3., -2.2, -2.5, -2.9)):
+        image = tmp_path / f"{i:02d}"
+        image.mkdir()
+        endpoint = i in (0, 3)
+        (image / ("POSCAR" if endpoint else "CONTCAR")).write_text(STRUCTURE)
+        text = frame(7, energy) if endpoint else frame(1, -3 + .1*i) + frame(2, energy)
+        (image / "OUTCAR").write_text(HEADER + text)
+
+    def review():
+        return summarize({"workdir": str(tmp_path)})["current_output_review"]
+
+    current = review()
+    history = current["internal_peak_history"]
+    assert [(h["step"], h["highest_internal_images"]["sigma0"]) for h in history] == [(1, ["02"]), (2, ["01"])]
+    assert history[-1]["current_for_all"] and not current["saddle_verified"]
+    path = tmp_path / "01/OUTCAR"
+    original = path.read_text()
+    path.write_text(HEADER + frame(1, -2.9))
+    lag = review()
+    assert lag["internal_peak_history"] == history[:1]
+    assert lag["energy_comparison"] == {} and lag["conflicts"] == ["internal_ionic_step_mismatch"]
+    path.write_text(HEADER + frame(1, -2.9) + frame(2, -2.2).replace(" 0 0 0 0.2 0 0\n", ""))
+    assert review()["internal_peak_history"] == history[:1]
+    path.write_text(original + original)
+    reset = review()
+    assert reset["internal_peak_history"] == [] and reset["energy_comparison"] == {}
+    assert "internal_run_reset_mismatch" in reset["conflicts"]
