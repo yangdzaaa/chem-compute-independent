@@ -47,9 +47,9 @@ def registered_log(
             or record.get("output_origin") not in ("local_import", "collected") or not directory
             or not outputs or (result.get("output_identity") and result["output_identity"] != outputs)):
         raise ValueError(missing)
-    if task["engine"] == "gaussian" and record["output_origin"] == "collected" and result.get("status") == "analyzed":
-        # Native Gaussian collects scheduler stdout/stderr and possibly a
-        # checkpoint alongside the log. Only accept the exact file parsed
+    if record["output_origin"] == "collected" and result.get("status") == "analyzed":
+        # Native collections may include scheduler files, wavefunctions
+        # or trajectories alongside the log. Only accept the exact file parsed
         # in that bundle, never the first .out or a filename/digest search.
         analysis = result.get("analysis_result") or {}
         source = analysis.get("source")
@@ -58,7 +58,8 @@ def registered_log(
         log = Path(source)
         name = log.name
         expected = outputs.get(name)
-        if (not log.is_absolute() or log.parent != Path(directory) or log.suffix.lower() != ".log"
+        suffix = {"gaussian": ".log", "orca": ".out"}[task["engine"]]
+        if (not log.is_absolute() or log.parent != Path(directory) or log.suffix.lower() != suffix
                 or not isinstance(expected, dict) or expected.get("sha256") != analysis["source_sha256"]):
             raise ValueError("task_output_identity_mismatch")
     elif len(outputs) == 1:
