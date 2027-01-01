@@ -55,8 +55,9 @@ def project_task_tools(executor: Any, *, facade: Any=None) -> Any:
         ),
         ToolSpec(
             "chem_compute_project_tasks",
-            "VASP 没收敛是否值得续算: results 查 recovery_children。"
+            "VASP 没收敛是否值得续算: recovery_children。"
             "计算中断后补哪些文件用 vasp_evidence 分查结构、力、能量和电子检查点。"
+            "按日期核对项目记录中导入的本地 VASP 目录: 用 vasp_adsorption_run 查缺件和吸附能对照参数。"
             "项目计算进度与待处理任务: 只读翻完各页, 区分补收、诊断和待核结果。"
             "恢复中断作业、接着做上次的批次时先核对已有结果。"
             "区分新增结果与上次已查看的输出: seen_result_refs 对照结果内容, 缺文件看 review.collection。"
@@ -83,6 +84,9 @@ def project_task_tools(executor: Any, *, facade: Any=None) -> Any:
                         "type": "array", "minItems": 1, "maxItems": 32, "uniqueItems": True,
                         "items": {"type": "string", "pattern": r"^[\w-]+(?:\.[\w-]+){0,7}$", "maxLength": 256},
                         "description": "Paths in each selected task, e.g. context.remote_workdir in full, review and optional next_call in results. "
+                                       "For local VASP imports, request vasp_adsorption_run in current results to recheck "
+                                       "files for vasp_real_adsorption_qualify. Keep each run separate; confirm role, "
+                                       "expected_atom_count and execution_evidence_ref independently. "
                                        "For current VASP results recovery_children lists recorded direct retries, "
                                        "not live state. Check existing children before an intentional fork; "
                                        "none_recorded is not permission to submit. "
@@ -139,7 +143,10 @@ def project_task_tools(executor: Any, *, facade: Any=None) -> Any:
                         "description": "For view=results, page through retained collect/analyze events across sites. "
                                        "ISO 8601 start inclusive, end exclusive; specify UTC offsets. Event times, "
                                        "not scheduler finish times. Includes unsuccessful attempts. Use limit/cursor "
-                                       "only, no task selectors. Verify current task before acting.",
+                                       "only, no task selectors. For local VASP imports select engine=vasp rows with "
+                                       "output_origin=local_import. Reopen their task_ids separately in view=results "
+                                       "with fields task_record_ref, metrics, vasp_adsorption_run. Match task_record_ref; "
+                                       "do not attribute a newer task version to this window.",
                     },
                     "review_filter": {
                         "type": "object", "additionalProperties": False, "minProperties": 1,

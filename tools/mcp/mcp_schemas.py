@@ -423,7 +423,7 @@ _DISCOVERY_HINTS = {
         "对照失败阶段、首发信号与节点。共同症状不能证明故障原因相同。"
     ),
     "chem_compute_project_tasks": (
-        "任务未收齐或还没收完: 先查项目记录 view=results, fields 包含 next_call, review。"
+        "任务未收齐或还没收完: view=results, fields 查 next_call, review。导入的 VASP 任务比吸附能前查 vasp_adsorption_run。"
     ),
     "chem_compute_project_collect": (
         "结果没收齐时接着收取或断点补收: 先查任务卡, 按 next_call 原范围继续。"

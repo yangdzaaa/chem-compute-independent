@@ -1602,7 +1602,11 @@ def test_geometry_preview_separates_unverified_job_and_unbound_endpoint(retained
 
 
 def test_local_import_reopens_adsorption_runs_without_using_generated_workdir(retained_case, monkeypatch):
+    from datetime import datetime
+
     from packages.chem_compute_vasp.tests.test_adsorption_directory_series import _call, _inputs
+
+    from chem_compute_ops import project_task_events
 
     case = retained_case
     monkeypatch.setattr(load_mcp_module("mcp_project_results"), "lifecycle_delegate_tool", case.real_delegate)
@@ -1615,22 +1619,51 @@ def test_local_import_reopens_adsorption_runs_without_using_generated_workdir(re
         assert reply["call_status"] == "ok", reply.get("error")
         return reply["payload"]
 
+    window = {"start": "2035-06-01T00:00:00+08:00", "end": "2035-06-02T00:00:00+08:00"}
+    stamp = int(datetime.fromisoformat(window["start"]).timestamp()) * 10**9
+    monkeypatch.setattr(project_task_events, "time", SimpleNamespace(time_ns=lambda: stamp))
     roles = ("clean_slab", "isolated_adsorbate", "slab_adsorbate")
     for role in roles:
         result = invoke("analyze", engine="vasp", backend="local", task_id=role, execute=True,
                         vasp_output_dir=role)
         assert result["status"] == "ok", result.get("blockers")
         assert result["workdir"] != expected[role]["output_directory"]
+    incomplete = case.project / "partial"
+    incomplete.mkdir()
+    (incomplete / "OUTCAR").write_bytes((case.project / "clean_slab/OUTCAR").read_bytes())
+    invoke("analyze", engine="vasp", backend="local", task_id="partial", execute=True, vasp_output_dir="partial")
+
+    stamp = int(datetime.fromisoformat(window["end"]).timestamp()) * 10**9
+    invoke("analyze", engine="vasp", backend="local", task_id="today", execute=True, vasp_output_dir="partial")
     tools = case.server.build_tools("compute")
+    question = "昨天导进来的那几个 VASP 任务\uff0c有哪些能拿来比吸附能\uff0c哪些要补文件\uff1f"
+    search = case.server.chem_compute_list_tools
+    card = search(dict(query=question, detail="index"))["tools"][0]
+    assert card["name"] == "chem_compute_project_tasks"
+    assert "vasp_adsorption_run" in card["description"]
+    spec, = search(dict(server="compute", tool=card["name"], detail="input"))["tools"]
+    properties = spec["inputSchema"]["properties"]
+    assert "vasp_adsorption_run" in properties["result_window"]["description"]
+    assert "vasp_real_adsorption_qualify" in properties["fields"]["description"]
+    dated = dict(view="results", result_window=window, limit=2)
+    first = invoke("tasks", **dated)
+    events = first["tasks"] + invoke("tasks", **dated, cursor=first["next_cursor"])["tasks"]
+    refs = {r["task_id"]: r["task_record_ref"] for r in events
+            if r["engine"] == "vasp" and r["output_origin"] == "local_import"}
+    assert set(refs) == {*roles, "partial"}
     hint = invoke("tasks", view="results", task_id=roles[0], fields=["vasp_evidence"])["task"]
     field = hint["vasp_evidence"]["directory_check_field"]
-    query = dict(view="results", task_ids=list(roles), fields=[field, "metrics"])
+    query = dict(view="results", task_ids=list(refs), fields=[field, "metrics", "task_record_ref"])
     page = invoke("tasks", **query)
-    assert len(page["tasks"]) == 3
+    assert len(page["tasks"]) == 4
     args = dict(expected, isolated_reference_units=2)
     for row in page["tasks"]:
         role = row["task_id"]
         evidence = row["vasp_adsorption_run"]
+        assert row["task_record_ref"] == refs[role]
+        if role == "partial":
+            assert evidence == {"status": "incomplete_import", "missing_or_empty": ["vasprun.xml", "CONTCAR"]}
+            continue
         assert evidence["status"] == "files_match_at_lookup", evidence
         assert row["metrics"]["diagnostic_summary"]["outcar_completed"]
         assert not row["can_promote_to_success"]
@@ -1647,10 +1680,3 @@ def test_local_import_reopens_adsorption_runs_without_using_generated_workdir(re
     checks = {row["task_id"]: row["vasp_adsorption_run"] for row in changed["tasks"]}
     assert checks["clean_slab"] == {"status": "recheck_import"}
     assert "run" in checks["slab_adsorbate"]
-
-    incomplete = case.project / "partial"
-    incomplete.mkdir()
-    (incomplete / "OUTCAR").write_bytes(path.read_bytes())
-    invoke("analyze", engine="vasp", backend="local", task_id="partial", execute=True, vasp_output_dir="partial")
-    partial = invoke("tasks", view="results", task_id="partial", fields=[field])["task"]
-    assert partial[field] == {"status": "incomplete_import", "missing_or_empty": ["vasprun.xml", "CONTCAR"]}
