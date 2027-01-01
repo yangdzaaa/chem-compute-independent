@@ -310,11 +310,14 @@ def compare_local_conformers(root: str, arguments: JsonDict, receipt: JsonDict) 
         return {**base, "blockers": ["both_conformer_logs_required"]}
     if _conformer_thermal_excluded(_positive_goal(arguments["research_question"])):
         return {**base, "blockers": ["thermal_comparison_excluded"]}
+    engine = receipt["completed_steps"][0]["result"].get("engine")
+    allowed = {"method", "basis", "temperature_k", "environment", "reference",
+               "target", "species", "spin_tolerance", "ensemble_only"}
+    if engine == "orca":
+        allowed.add("select_thermal_by_temperature")
     params = scope.get("parameters")
     if (not isinstance(params, dict) or not isinstance(params.get("species"), dict)
-            or len(params["species"]) != 1
-            or set(params) - {"method", "basis", "temperature_k", "environment", "reference",
-                              "target", "species", "spin_tolerance", "ensemble_only"}):
+            or len(params["species"]) != 1 or set(params) - allowed):
         return {**base, "blockers": ["single_species_ensemble_parameters_required"]}
     name, species = next(iter(params["species"].items()))
     if (not isinstance(species, dict) or set(species) - {
@@ -330,7 +333,6 @@ def compare_local_conformers(root: str, arguments: JsonDict, receipt: JsonDict) 
         return {**base, "blockers": ["conformer_settings_conflict"]}
 
     members = []
-    engine = receipt["completed_steps"][0]["result"].get("engine")
     for step in receipt["completed_steps"]:
         result = step["result"]
         identities = result.get("output_identity") or {}
@@ -362,11 +364,13 @@ def compare_local_conformers(root: str, arguments: JsonDict, receipt: JsonDict) 
         return {**base, "rejected": failures, "blockers": list(failures.values()) or payload.get("blockers")
                 or [(invocation.get("error") or {}).get("code", "conformer_comparison_incomplete")]}
     ranking = sorted(rows, key=lambda row: row["relative_g_kj_mol"])
+    fields: tuple[str, ...] = ("task_id", "task_analysis_id", "path", "sha256", "segment_index",
+              "g_hartree", "relative_g_kj_mol")
+    if params.get("select_thermal_by_temperature") is True:
+        fields += ("thermal_block", "observed_temperature_k", "observed_pressure_atm")
     return {
         **base, "status": "complete", "analysis_id": report["analysis_id"],
         "conditions": report["conditions"], "species": name, "engine": engine,
         "tied": ranking[0]["relative_g_kj_mol"] == ranking[1]["relative_g_kj_mol"],
-        "ranking": [{k: row[k] for k in ("task_id", "task_analysis_id", "path", "sha256",
-                                        "segment_index", "g_hartree", "relative_g_kj_mol")}
-                    for row in ranking],
+        "ranking": [{k: row[k] for k in fields} for row in ranking],
     }

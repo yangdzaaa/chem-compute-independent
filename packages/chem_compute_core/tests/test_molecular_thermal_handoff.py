@@ -8725,3 +8725,67 @@ def test_gas_conformer_research_task_pins_reject_changed_temperature(analysis):
     assert restored["reused_analysis_steps"] == ["peroxide-a"]
     assert restored["conformer_comparison"]["status"] == "complete"
     assert restored["conformer_comparison"]["ranking"][0]["sha256"] == lower["sha256"]
+
+
+def test_research_orca_pair_selects_unique_printed_temperature_per_log(analysis):
+    root, call = analysis
+    outputs = {"rotamer-a": "rotamer-a.out", "rotamer-b": "rotamer-b.out"}
+    for i, (path, hydrogen) in enumerate(zip(
+        outputs.values(), ("1.76 -0.90 0.00", "1.76 0.30 0.85"), strict=True
+    )):
+        blocks = [
+            f"THERMOCHEMISTRY AT {t}K\nTemperature ... {t} K\nPressure ... 1.00 atm\n"
+            f"Final Gibbs free energy ... {g} Eh\n"
+            for t, g in ((298.15, -151.005 + i * 0.005), (320.0, -151.0 - i * 0.001))
+        ]
+        if i:
+            blocks.reverse()
+        modes = [0] * 6 + [300, 850, 1250, 1380, 3600, 3660]
+        (root / path).write_text(
+            "! HF def2-SVP Opt Freq\nTotal Charge Charge .... 0\nMultiplicity Mult .... 1\n"
+            "CARTESIAN COORDINATES (ANGSTROEM)\n----\n O 0.0 0.0 0.0\n O 1.46 0.0 0.0\n"
+            f" H -0.30 0.90 0.00\n H {hydrogen}\n\n *** SCF CONVERGED AFTER 5 CYCLES ***\n"
+            "THE OPTIMIZATION HAS CONVERGED\nFINAL ENERGY EVALUATION AT THE STATIONARY POINT\n"
+            "FINAL SINGLE POINT ENERGY -151.1\nOPTIMIZATION RUN DONE\nVIBRATIONAL FREQUENCIES\n"
+            + "".join(f"{j}: {f}.00 cm**-1\n" for j, f in enumerate(modes))
+            + "NORMAL MODES\n" + "".join(blocks) + "****ORCA TERMINATED NORMALLY****\n"
+        )
+
+    def compare(t, **selection):
+        params = dict(
+            method="HF", basis="def2-SVP", temperature_k=t, reference="1atm", target="1atm",
+            environment="gas", species={"peroxide": dict(role="minimum", charge=0, multiplicity=1,
+                                                          smiles="OO", atomnos=[8, 8, 1, 1], rmsd_angstrom=0.1)},
+            **selection,
+        )
+        # A different question has its own task authority over the same log pair.
+        sources = {f"{key}-{t}": path for key, path in outputs.items()}
+        reply = call(
+            tool="chem_compute_research_orchestrate", execute=True,
+            research_question=f"比较这两个已有气相构象的 ORCA 日志在 {t} K 的相对稳定性",
+            available_resources={"local_outputs": sources, "parameters": params},
+        )
+        assert "conformer_comparison" in reply, reply.get("blockers")
+        return reply["conformer_comparison"]
+
+    ambiguous = compare(320)
+    assert ambiguous["status"] == "blocked" and "ranking" not in ambiguous
+    for t, expected, delta in [(320, "rotamer-b", 2.6255), (298.15, "rotamer-a", 13.1275)]:
+        report = compare(t, select_thermal_by_temperature=True)
+        assert report["status"] == "complete", report
+        lower, higher = report["ranking"]
+        assert lower["task_id"] == f"{expected}-{t}"
+        assert higher["relative_g_kj_mol"] == pytest.approx(delta, abs=0.0001)
+        for row in report["ranking"]:
+            block = row["thermal_block"]
+            assert block["count"] == 2 and block["temperatures_k"][block["index"]] == t
+            assert row["observed_temperature_k"] == t and row["observed_pressure_atm"] == 1
+            assert row["sha256"] == hashlib.sha256((root / row["path"]).read_bytes()).hexdigest()
+
+    path = root / outputs["rotamer-b"]
+    original = path.read_text()
+    for temperature in ("298.15", "350.0"):
+        path.write_text(original.replace("320.0", temperature))
+        invalid = compare(320, select_thermal_by_temperature=True)
+        assert invalid["status"] == "blocked" and "ranking" not in invalid
+        assert invalid["rejected"] == {"rotamer-b-320": "orca_unique_matching_thermal_temperature_required"}

@@ -1924,6 +1924,8 @@ def research_tools(_handlers) -> list[ToolSpec]:
                 "(task ID to project-relative log) and parameters as for reaction_free_energies: method, basis, "
                 "temperature_k, gas environment, reference and target 1atm, one minimum species (smiles, atomnos, "
                 "charge, multiplicity, role, rmsd_angstrom). Omit conformers; verified analyses bind automatically. "
+                "For multiple labelled ORCA thermochemistry tables in one frequency stage, set "
+                "parameters.select_thermal_by_temperature=true to require a unique match for temperature_k. "
                 "Input-only checks preview preparation. "
                 "For a confirmed VASP relaxation followed by static and frequency stages, "
                 "supply workflow_id, max_seconds and the three ordered stages in available_resources. "
