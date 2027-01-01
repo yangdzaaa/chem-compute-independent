@@ -825,6 +825,11 @@ def test_cantera_feed_consumption_keeps_product_denominator_and_legacy_gaps(run)
         shares = run(dict(cantera_rate_plot=dict(prediction=prediction, metric="selectivity")))
         assert shares["denominator_species"] == ["CO", "CO2"]
         assert shares["status"] == ("ok" if sign > 0 else "unavailable")
+        if sign < 0:
+            dioxide = shares["document"]["datasets"][1]
+            point = dioxide["source"]["point_sources"]["0"]
+            assert point["consumed_products"] == ["CO"] and point["raw_rate"] > 0
+            assert point["reason"] == "listed_product_net_consumption" and not point["plotted"]
     mixed = deepcopy(trace)
     mixed["temperature_comparison"]["conditions"][1] = rich["temperature_comparison"]["conditions"][1]
     run(replay(mixed), "inconsistent_cantera_fixed_feed")
@@ -990,3 +995,18 @@ def test_cantera_reaction_flux_replays_nonreference_endpoint(run):
         result = run(data)
         assert result["status"] == "unavailable" and "contributions" not in result
         assert result["recorded"]["raw_rate"] == flux["recorded"]["raw_rate"]
+
+
+def test_cantera_filtered_share_figure_identifies_hidden_denominator(run):
+    pytest.importorskip("cantera")
+    cfg = example("cantera-surface-native")["cantera_surface"]
+    cfg.update(temperature_k=800, additional_temperatures_k=[900], sample_times_s=[], time_s=1e-4, steady_state=False)
+    values = []
+    for other in ("H2O", "OH"):
+        cfg["selectivity_products"] = ["CO", "CO2", "H2", other]
+        prediction = run(dict(cantera_surface=cfg))
+        plot = run(dict(cantera_rate_plot=dict(prediction=prediction, metric="selectivity", species=["CO2"])))
+        assert " + ".join(sorted(cfg["selectivity_products"])) in plot["document"]["title"]
+        series, = plot["document"]["datasets"]
+        values.append(series["points"][0]["y"])
+    assert 0 < values[0] < values[1] < 1

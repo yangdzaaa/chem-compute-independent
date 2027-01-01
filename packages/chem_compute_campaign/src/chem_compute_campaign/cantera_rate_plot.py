@@ -368,11 +368,16 @@ def rate_plot(data):
                                             else "requested_steady_state_unresolved")
                 else:
                     fraction = row.selectivity[name] if row.selectivity else None
-                    source.update(recorded_share=fraction, listed_net_rate_sum=math.fsum(row.gas_species_net_production.values()))
+                    rates = row.gas_species_net_production
+                    source.update(
+                        recorded_share=fraction, listed_net_rate_sum=math.fsum(rates.values()),
+                        consumed_products=sorted(k for k in rates if rates[k] < -row.gas_flux_resolution[k]),
+                    )
                 if len(recorded) < 2:
                     source["reason"] = "competing_products_not_recorded"
                 elif fraction is None and not carbon:
-                    source["reason"] = "no_recorded_selectivity"
+                    source["reason"] = ("listed_product_net_consumption" if source["consumed_products"]
+                                        else "no_recorded_selectivity")
                 value = fraction if value is not None and "reason" not in source else None
                 if carbon:
                     # Derived, not an independent recorded observation: keep the same gaps as the plot.
@@ -412,6 +417,12 @@ def rate_plot(data):
         basis = " + ".join(sorted(products))
         kind = "carbon" if carbon else "molar"
         label = f"Net {kind} share: {basis}" if len(basis) <= 14 else f"Listed product {kind} share"
+        # A filtered figure can show the same species under very different
+        # denominators. Keep the basis visible even without the source JSON.
+        if len(basis) > 14:
+            if len(basis) > 48:
+                basis = f"{len(products)} species | {digest(sorted(products))[:12]} (see CSV)"
+            title += f"\nNet {kind} denominator: {basis}"
     plot = ScientificPlot(
         figure_id=f"cantera-{identity[:16]}" + ("-carbon" if carbon else "-shares" if shares else ""), title=title, kind="scatter",
         x_axis=PlotAxis(label="Temperature", unit="K"),
@@ -457,6 +468,8 @@ def rate_csv(document: ScientificPlot) -> str:
         mechanism_file_sha256=context["mechanism_file_sha256"], cantera_version=context["cantera_version"],
         prediction_sha256=prediction, figure_identity=document.identity(),
     )
+    if shares:
+        common["denominator_species_sha256"] = digest(context["denominator_species"])
     if carbon:
         common.update(product_carbon_atoms=context["product_carbon_atoms"], carbon_rate_units=context["carbon_rate_units"])
     rows = []
@@ -490,7 +503,7 @@ def rate_csv(document: ScientificPlot) -> str:
                 reason=raw.get("reason"), steady=raw.get("steady"), **common,
                 **(dict(carbon_share=point.y, listed_carbon_rate_sum=raw.get("listed_carbon_rate_sum"),
                         consumed_carbon_products=raw.get("consumed_carbon_products"))
-                   if carbon else {}),
+                   if carbon else dict(consumed_products=raw.get("consumed_products")) if shares else {}),
             ))
     output = io.StringIO(newline="")
     writer = csv.DictWriter(output, fieldnames=list(rows[0]))
