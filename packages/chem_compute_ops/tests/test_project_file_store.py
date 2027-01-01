@@ -767,3 +767,51 @@ def test_parameter_reads_expose_writable_state_for_sealed_inputs(files):
         )
     assert error.value.status_code == 409
     assert (files.root / "INCAR").read_bytes() == content
+
+
+@pytest.mark.parametrize("change,expected", [(None, None), ("append", 409), ("replace", 409), ("oversize", 413)])
+def test_project_file_reads_bound_allocation_and_detect_edits(files, monkeypatch, change, expected):
+    import os
+
+    files.max_file_bytes = 32
+    path = files.root / "sample.log"
+    fdopen = os.fdopen
+    reads = []
+
+    def instrument(*args, **kwargs):
+        handle = fdopen(*args, **kwargs)
+        read = handle.read
+
+        def observed(size=-1):
+            reads.append(size)
+            if change == "append":
+                with path.open("ab") as writer:
+                    writer.write(b"!")
+            elif change == "oversize":
+                with path.open("ab") as writer:
+                    writer.write(b"!" * files.max_file_bytes)
+            elif change == "replace":
+                replacement = path.with_suffix(".other")
+                replacement.write_bytes(b"new")
+                replacement.replace(path)
+            return read(size)
+
+        handle.read = observed
+        return handle
+
+    monkeypatch.setattr(os, "fdopen", instrument)
+    if expected:
+        path.write_bytes(b"old")
+        with pytest.raises(ProjectFileError) as error:
+            files._read(path.name)
+        assert error.value.status_code == expected
+    else:
+        for content in (b"", b"tiny", b"x" * files.max_file_bytes):
+            path.write_bytes(content)
+            assert files._read(path.name)[0] == content
+            assert reads[-1] == len(content) + 1
+        path.write_bytes(b"x" * (files.max_file_bytes + 1))
+        with pytest.raises(ProjectFileError) as error:
+            files._read(path.name)
+        assert error.value.status_code == 413
+        assert len(reads) == 3

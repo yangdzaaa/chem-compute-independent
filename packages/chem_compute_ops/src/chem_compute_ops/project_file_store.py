@@ -1279,11 +1279,12 @@ class ProjectFileStore:
                     raise ProjectFileError("project_file_not_regular")
                 if before.st_size > self.max_file_bytes:
                     raise ProjectFileError("file_size_limit_exceeded", status_code=413)
-                data = handle.read(self.max_file_bytes + 1)
+                # Bound the allocation by this file, not the entire Contents limit.
+                data = handle.read(before.st_size + 1)
                 after = os.fstat(handle.fileno())
-                if len(data) > self.max_file_bytes:
+                if len(data) > self.max_file_bytes or after.st_size > self.max_file_bytes:
                     raise ProjectFileError("file_size_limit_exceeded", status_code=413)
-                if _stat_identity(before) != _stat_identity(after):
+                if len(data) != before.st_size or _stat_identity(before) != _stat_identity(after):
                     raise ProjectFileError("external_file_changed_during_read", status_code=409)
                 return data, after
 
