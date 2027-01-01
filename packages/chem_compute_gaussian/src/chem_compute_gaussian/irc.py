@@ -627,6 +627,8 @@ def render_continuation(record: dict[str, Any], role: str, settings: dict[str, A
         routes = {"frequency": f"#p {chemistry}{precision} Freq"}
         if high:
             target = f"{high['method']}/{high['basis']}" + chemistry[len(method_basis):]
+            if "single_point_approximation" in settings:
+                target += f" SCRF=(CPCM,Solvent={high['environment']})"
             routes["single_point"] = f"#p {target} SP"
         return {
             name: render_gaussian_input("freq" if name == "frequency" else "sp", {

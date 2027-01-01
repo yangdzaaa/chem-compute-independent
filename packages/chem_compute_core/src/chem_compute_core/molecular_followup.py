@@ -39,8 +39,26 @@ def optimized_candidate(record: Row, seed: Row, settings: Row) -> Row:
     return row
 
 
+def solvent_on_gas_geometry(settings: Row) -> bool:
+    """Explicit exception for an electronic SP, never for a solution-phase minimum."""
+    if "single_point_approximation" not in settings:
+        return False
+    low, high = settings["electronic_model"], settings.get("single_point_model")
+    if (settings["single_point_approximation"] != "solvent_on_gas_geometry"
+            or low.get("environment") != "gas" or low.get("solvation_model") is not None
+            or not isinstance(high, dict) or high.get("solvation_model") != "CPCM"
+            or not isinstance(high.get("environment"), str) or high["environment"].casefold() == "gas"
+            or not re.fullmatch(r"[A-Za-z][A-Za-z0-9-]{0,39}", high["environment"])):
+        raise ValueError("explicit_cpcm_single_point_on_gas_geometry_required")
+    return True
+
+
 def followup_model(settings: Row, supported: Iterable[str]) -> Row | None:
-    """Only allow a correlated method reportable by the selected reader in the same medium."""
+    """Require a reportable correlated method; different media need a separate SP request."""
+    separate = solvent_on_gas_geometry(settings)
+    if separate and (settings.get("followup_kind") != "single_point"
+                     or not {"charge", "multiplicity", "optimization_source"} <= settings.keys()):
+        raise ValueError("explicit_gas_geometry_state_and_single_point_required")
     if "single_point_model" not in settings:
         return None
     low = settings["electronic_model"]
@@ -48,8 +66,8 @@ def followup_model(settings: Row, supported: Iterable[str]) -> Row | None:
     if (
         not isinstance(model, dict)
         or not isinstance(model.get("method"), str) or model["method"] not in supported
-        or model.get("environment") != low["environment"]
-        or model.get("solvation_model") != low.get("solvation_model")
+        or (not separate and (model.get("environment") != low["environment"]
+                              or model.get("solvation_model") != low.get("solvation_model")))
         or not isinstance(model.get("basis"), str)
         or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9+*().,_-]{0,79}", model["basis"])
         or model["basis"].casefold() in {"gen", "genecp"}
@@ -71,7 +89,7 @@ def validated_followup_record(
         point = params.get("single_point_model")
         if not isinstance(point, dict) or point.keys() - {"method", "basis", "environment", "solvation_model"}:
             raise ValueError("explicit_single_point_model_required")
-        allowed.add("followup_kind")
+        allowed.update({"followup_kind", "single_point_approximation"})
     elif "followup_kind" in params:
         if params["followup_kind"] != "nmr" or "single_point_model" in params:
             raise ValueError("choose_nmr_or_thermal_followup")
@@ -124,6 +142,9 @@ def save_followup(
     # Rebuild these decks in memory when pairing the returned logs. A title
     # alone identifies geometry, not the optimization or the requested model.
     row["followup_parameters"] = request["parameters"]
+    if "single_point_approximation" in request["parameters"]:
+        row.update(single_point_approximation=request["parameters"]["single_point_approximation"],
+                   solution_thermochemistry=False)
     row["artifacts"] = {
         role: save(stem + "-" + role + suffix, text.encode()) for role, text in inputs.items()
     }

@@ -8711,6 +8711,62 @@ def test_review_optimization_workload_rechecks_decks_and_outputs_without_dispatc
     deck.write_bytes(original + b"\n")
     assert audit()["additional_job_upper_bounds"] == {"optimization": 0, "frequency": 1, "single_point": 2}
     deck.write_bytes(original)
+
+    # Keep the gas-phase minima and vibrations; change only the SP medium.
+    high = policy["single_point_model"]
+    aqueous = dict(high, environment="Water", solvation_model="CPCM")
+    policy["single_point_model"] = aqueous
+    assert invoke(review_only=True, workload_review=policy)["status"] == "blocked"
+    mode = "solvent_on_gas_geometry"
+    policy["single_point_approximation"] = mode
+    water = audit()
+    assert water["reusable_child_counts"] == {"frequency": 1, "single_point": 0}
+    assert water["ready_optimization_count"] == 3
+    assert water["additional_job_upper_bounds"] == {"optimization": 0, "frequency": 0, "single_point": 2}
+    assert water["required_child_roles"] == ["single_point"]
+    assert [row["role"] for row in water["unverified_representative_jobs"]] == ["single_point"] * 2
+    assert water["single_point_approximation"] == mode and not water["solution_thermochemistry"]
+    assert water["child_inventory"][1]["reason"] == "followup_input_revision_mismatch"
+
+    separate = deepcopy(proposal)
+    separate["output_stem"] = stem + "-aqueous"
+    separate["parameters"].update(single_point_model=aqueous, single_point_approximation=mode,
+                                  charge=0, multiplicity=2, followup_kind="single_point")
+    mixed = deepcopy(separate)
+    del mixed["parameters"]["followup_kind"]
+    assert call(**mixed)["status"] == "blocked"
+    wrong_charge = deepcopy(separate)
+    wrong_charge["parameters"]["charge"] = 1
+    assert call(**wrong_charge)["status"] == "blocked"
+    point, = call(**separate)["candidates"]
+    assert set(point["artifacts"]) == {"single_point"}
+    water_deck = point["artifacts"]["single_point"]["path"]
+    expected_route = ("! MP2 def2-TZVP CPCM(Water) SP NoAutoStart" if engine == "orca"
+                      else "#p MP2/def2-TZVP SCRF=(CPCM,Solvent=Water) SP")
+    assert expected_route in (root / water_deck).read_text().splitlines()
+    old_sp = children[1]
+    children[1] = dict(point["review_sources"]["single_point"], input_path=water_deck, path=sp_path.name)
+    # Valid gas SP at the same geometry and with the same title is not the solvent SP.
+    assert audit()["reusable_child_counts"] == {"frequency": 1, "single_point": 0}
+    sp_path.write_text(expected_route + "\n" + sp.split("\n", 1)[1])
+    assert audit()["reusable_child_counts"] == {"frequency": 1, "single_point": 1}
+    pairing = dict(candidates=[point], max_rmsd_angstrom=0.001)
+    sources = dict(sources=[children[1]], include_thermal_sources=True, followup_review=pairing)
+    linked = call(operation="output_summaries", parameters=sources)["followup_review"]
+    assert linked["scope"] == "electronic_energy_only_not_thermochemistry", linked
+    pairing.update(use_optimization_frequencies=True, degeneracies={point["candidate_id"]: 1})
+    blocked = call(operation="output_summaries", parameters=sources)["followup_review"]
+    assert blocked["reason"] == "solvent_on_gas_geometry_electronic_only"
+    aqueous["environment"] = "Ethanol"
+    assert audit()["reusable_child_counts"] == {"frequency": 1, "single_point": 0}
+    aqueous["environment"] = "Water"
+    sp_path.write_text(sp_path.read_text().replace("0.97", "1.08"))
+    assert audit()["reusable_child_counts"] == {"frequency": 1, "single_point": 0}
+    children[1] = old_sp
+    sp_path.write_text(sp)
+    policy["single_point_model"] = high
+    del policy["single_point_approximation"]
+
     before = {path: path.read_bytes() for path in root.glob(stem + "-*")}
     for model in ("electronic_model", "single_point_model"):
         policy[model].update(environment="Water", solvation_model="CPCM")

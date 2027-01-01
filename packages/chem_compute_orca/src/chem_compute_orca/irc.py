@@ -99,6 +99,8 @@ def render_continuation(record, role, settings, segment):
         if high:
             base = independent_model if role == "optimization" else method_basis
             tail = base[len(f"{model['method']} {model['basis']}"):]
+            if "single_point_approximation" in settings:
+                tail += f" CPCM({high['environment']})"
             routes["single_point"] = f"{high['method']} {high['basis']}{tail} SP NoAutoStart"
         return {
             name: conformer_input({**seed, "candidate_id": candidate["candidate_id"]}, {**settings, "keywords": route})

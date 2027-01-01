@@ -858,6 +858,8 @@ def _link_followups(service: Any, rows: list[dict[str, Any]], policy: Any) -> di
     if any(not isinstance(item, dict) or not isinstance(item.get("followup_parameters"), dict)
            for item in planned):
         raise ValueError("generated_followups_required")
+    if not electronic_only and any("single_point_approximation" in item["followup_parameters"] for item in planned):
+        raise ValueError("solvent_on_gas_geometry_electronic_only")
     if any(item["followup_parameters"].get("followup_kind") == "nmr" for item in planned):
         raise ValueError("frequency_followups_required_for_thermochemistry")
     keys = [item["candidate_id"] for item in planned]
@@ -981,7 +983,8 @@ def _link_followups(service: Any, rows: list[dict[str, Any]], policy: Any) -> di
             if combined:
                 member["degeneracy"] = weights[title]
             check = _review_children(service, engine, settings, member, limit, point_output,
-                                     allow_rejection=False, combined=combined)
+                                     allow_rejection=False, combined=combined,
+                                     reviewed_deck=inputs["single_point"] if "single_point_approximation" in settings else None)
             inventory.append({"candidate_id": title, "single_point_output": indices["single_point"],
                               "max_rmsd_angstrom": limit, **check})
             conformers.append(member)
@@ -1671,9 +1674,18 @@ def _child_workload(service, engine, policy, proposals):
         try:
             job = proposals[title]
             settings = job["parameters"]
-            if title not in plans:
-                plans[title] = validated_followup(job, service._source, service.readers[engine][1])
-            candidate, inputs = plans[title]
+            # Keep the gas frequency input byte-identical. Only the independent
+            # SP is regenerated with the solvent setting; never retag a gas SP.
+            gas_freq = ("single_point_approximation" in settings
+                        and spec["level"] == ("SCF" if engine == "gaussian" else "FINAL"))
+            if gas_freq:
+                settings = {k: v for k, v in settings.items()
+                            if k not in {"single_point_model", "single_point_approximation", "followup_kind"}}
+                job = dict(job, parameters=settings)
+            plan_key = title, gas_freq
+            if plan_key not in plans:
+                plans[plan_key] = validated_followup(job, service._source, service.readers[engine][1])
+            candidate, inputs = plans[plan_key]
             expected = child_sources(engine, title, inputs, settings)
             roles = [name for name, source in expected.items() if source["level"] == spec["level"]]
             if candidate["candidate_id"] != title or len(roles) != 1:
@@ -1713,6 +1725,7 @@ def _child_workload(service, engine, policy, proposals):
 def optimization_workload(service, request, params, rows, writer, suffix):
     """Read-only inventory for reviewed Opt decks, not a scheduler or a result cache."""
     from chem_compute_core.molecular_analysis import finite
+    from chem_compute_core.molecular_followup import solvent_on_gas_geometry
     from chem_compute_core.molecular_irc import check_model
 
     policy = params["workload_review"]
@@ -1721,7 +1734,7 @@ def optimization_workload(service, request, params, rows, writer, suffix):
             or not isinstance(policy.get("electronic_model"), dict)
             or not isinstance(policy.get("geometry_review"), dict)
             or policy.keys() - {"sources", "electronic_model", "geometry_review", "spin_tolerance",
-                                "single_point_model", "child_review"}):
+                                "single_point_model", "single_point_approximation", "child_review"}):
         raise ValueError("explicit_optimization_workload_policy_required")
     geometry = policy["geometry_review"]
     if (geometry.keys() - {"rmsd_angstrom", "symmetry_aware"}
@@ -1729,9 +1742,11 @@ def optimization_workload(service, request, params, rows, writer, suffix):
             or type(geometry.get("symmetry_aware", False)) is not bool):
         raise ValueError("explicit_optimization_rmsd_policy_required")
     high = policy.get("single_point_model")
+    separate = solvent_on_gas_geometry(policy)
     if "single_point_model" in policy and (not isinstance(high, dict)
             or not high.get("method") or not high.get("basis")
-            or any(high.get(k) != policy["electronic_model"].get(k) for k in ("environment", "solvation_model"))):
+            or (not separate and any(high.get(k) != policy["electronic_model"].get(k)
+                                     for k in ("environment", "solvation_model")))):
         raise ValueError("explicit_correlated_model_same_environment_required")
     route = params["keywords" if engine == "orca" else "route"]
     if (not isinstance(route, str) or len(route.splitlines()) != 1 or "opt" not in route.lower().split()
@@ -1739,6 +1754,8 @@ def optimization_workload(service, request, params, rows, writer, suffix):
         raise ValueError("workload_requires_plain_optimization_route")
     check_model(route, policy["electronic_model"])
     options = {k: v for k, v in policy.items() if k not in {"sources", "child_review"}}
+    if separate:
+        options["followup_kind"] = "single_point"
     resources = ("nprocs", "maxcore_mb") if engine == "orca" else ("nprocshared", "memory")
     options.update({k: params[k] for k in ("smiles", "charge", "multiplicity", *resources)})
     inventory = {}
@@ -1805,7 +1822,9 @@ def optimization_workload(service, request, params, rows, writer, suffix):
     children = _child_workload(service, engine, policy["child_review"], proposals) if checked else []
     verified = {(row["candidate_id"], row["role"]) for row in children if row["status"] == "retained"}
     retained = {role: sum(kind == role for _, kind in verified) for role in ("frequency", "single_point")}
-    roles = ("frequency", "single_point") if high else ("frequency",)
+    # Frequency receipts remain visible, but an electronic SP comparison
+    # never requires buying a missing gas-phase frequency calculation.
+    roles = ("single_point",) if separate else ("frequency", "single_point") if high else ("frequency",)
     gaps = [{"candidate_id": title, "role": role}
             for title in proposals for role in roles if (title, role) not in verified]
     upper = len(reps) + unresolved if reps else len(items)
@@ -1813,16 +1832,21 @@ def optimization_workload(service, request, params, rows, writer, suffix):
     if unresolved or gaps:
         action = "check_active_jobs_and_recover_logs_before_submission"
     elif checked and reps:
-        action = "review_thermal_conditions_before_comparison"
+        action = ("review_fixed_geometry_electronic_energies_only" if separate
+                  else "review_thermal_conditions_before_comparison")
     return {
         "candidates": items, "selected_count": len(items),
+        **({"single_point_approximation": policy["single_point_approximation"], "solution_thermochemistry": False,
+            "geometry_and_frequency_model": {k: policy["electronic_model"][k] for k in ("method", "basis", "environment")},
+            "single_point_model": {k: high[k] for k in ("method", "basis", "environment", "solvation_model")},
+            "required_child_roles": list(roles)} if separate else {}),
         "identical_input_count": sum(item["input_status"] == "identical" for item in items),
         "ready_optimization_count": ready, "unresolved_optimization_count": unresolved,
         "reviewed_representative_input_ids": reps, "geometry_review_blocker": group.get("reason"),
         **({"child_inventory": children, "reusable_child_counts": retained,
             "unverified_representative_jobs": gaps} if checked else {}),
         "additional_job_upper_bounds": {
-            "optimization": unresolved, "frequency": upper - retained["frequency"],
+            "optimization": unresolved, "frequency": 0 if separate else upper - retained["frequency"],
             "single_point": upper - retained["single_point"] if "single_point_model" in policy else 0,
         },
         "next_action": action,

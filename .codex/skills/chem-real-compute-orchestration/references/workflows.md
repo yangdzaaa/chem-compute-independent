@@ -76,6 +76,11 @@ prepare an explicit revision. Do not substitute a sibling POSCAR.
 - 若个别优化返回 `optimization_route_mismatch`，先查那一项是否拿错了旧输出。它不参与当前几何分组，但不影响其他同条件代表的频率和单点核销。即使现有代表的 `unverified_representative_jobs` 已空，未决优化仍可能产生新代表，不能把预算上限当作必跑清单。
 - `child_inventory` 分项解释，`unverified_representative_jobs` 只列已有代表几何的证据缺口。优化未决时，`additional_job_upper_bounds` 仍包含最坏情形。写出输入不是执行，缺结果不是重投授权；查活动作业与回收状态再安排计算。更换溶剂时用新模型与对应路由重新复核。复用频率只认振动证据，不表示温压、自由能或论文结论已核验。
 
+**只想在已优化的气相结构上比较溶剂单点电子能？** 这是固定几何近似，不是溶液优化、溶液自由能或溶液布居。仅当用户选择此近似时，保留气相 Opt 路由、`electronic_model.environment="gas"` 和原始几何审查；在 `workload_review` 中加 `single_point_approximation="solvent_on_gas_geometry"`，并在 `single_point_model` 中明确受支持的相关方法、基组、`solvation_model="CPCM"` 和命名溶剂（例如 `environment="Water"`）。同一溶剂内按同一计算模型比较。不要自行把全溶液任务降为这个近似。
+
+- `required_child_roles` 此时仅含单点。已核验的气相频率仍可盘点，但不要求补做频率。旧气相单点、另一种溶剂的单点或仅有输入文件均不能抵扣本次单点。先查活动作业和未回收输出。
+- 仅在获准准备缺项时，通过 `conformer_inputs` 单独传入已核验代表的 `optimization_source`、图与电子态、资源、同样的两级模型和近似标识，设 `followup_kind="single_point"`，使用新 `output_stem` 避免覆盖旧输入。收到结果后按上面的 `child_review` 回填。不要将该单点与气相频率拼成已核验溶液热化学。
+
 ## Local molecular single point
 
 “用 PBE/def2-SVP 算一下气相中性单重态 H₂ 在 0.74 Å 的单点总能量”指定了模型，没指定程序。先核对已有输入、输出、项目约定和授权。如已指定 Gaussian、ORCA 或要求与旧结果可比，不擅自换引擎。若只需读现成输出，不运行新计算。
