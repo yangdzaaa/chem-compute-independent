@@ -8041,15 +8041,27 @@ def test_stationary_xyz_recovers_printed_frequency_and_parent_optimization_indic
     assert "reaction_request" not in bad and "structures" not in bad
 
 
-def _solvent_tasks(root, call, engine):
+def _solvent_tasks(root, call, engine, *, swap_sites=False):
     gaussian = engine == "gaussian"
     model = "PCM" if gaussian else "CPCM"
     jobs = {}
     for medium, sigma in (("Water", "25.2"), ("Ethanol", "24.2")):
-        task = f"{engine}-nmr-{medium}"
+        task = f"{engine}-nmr-{medium}" if not swap_sites else f"{engine}-reordered-nmr-{medium}"
         jobs[task] = task + ".out"
         route = f" SCRF=(PCM,Solvent={medium})" if gaussian else f" CPCM({medium})"
         log = _nmr_log(engine).replace(" NMR", " NMR" + route).replace("25.2", sigma)
+        if swap_sites:
+            swapped = medium == "Ethanol"
+            log = _hof_output(engine, log, [0, 2, 1] if swapped else [0, 1, 2])
+            log = log.replace("9 0 1.43", "1 0 0.96").replace("F 1.43", "H 0.96")
+            first, second = ("23.1", sigma) if swapped else (sigma, "22.0")
+            if gaussian:
+                log = log.replace(
+                    f" 2 H Isotropic = {sigma}",
+                    f" 2 H Isotropic = {first} Anisotropy = 1.0\n 3 H Isotropic = {second}",
+                )
+            else:
+                log = log.replace(f" 1 H {sigma}", f" 1 H {first} 1.0\n 2 H {second}")
         (root / jobs[task]).write_text(log)
     receipt = call(
         tool="chem_compute_project_analyze",
@@ -8142,3 +8154,64 @@ def test_nmr_sample_medium_is_not_the_external_standard_medium(analysis, engine)
         assert record[header.index("environment")] == spec["environment"]
         assert record[header.index("manual_reference_environment")] == "Chloroform"
     book.close()
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_nmr_atom_pairs_follow_task_nuclei_and_resolve_reference_shifts(analysis, engine):
+    root, call = analysis
+    stem = engine + "-site-pairs"
+    sources = _solvent_tasks(root, call, engine, swap_sites=True)
+    sources[1].update(reference_environment="Water", reference_ppm=30.8)
+    # Assign the synthetic sites explicitly, not by symmetry, shielding or printed line order.
+    pair = dict(left=0, right=1, atom_pairs=[[1, 2]], assignment_evidence="synthetic labelled pair")
+    checks = [
+        pair,
+        dict(pair, atom_pairs=[[0, 1]]),
+        dict(pair, atom_pairs=[[True, 1]]),
+        dict(pair, atom_pairs=[[1, 1], [1, 2]]),
+        dict(pair, pairs=[[0, 1]]),
+    ]
+    saved = call(
+        operation="spectra_batch",
+        parameters=dict(sources=sources, comparisons=checks, detail="compact"),
+        output_path=stem + ".json",
+    )
+    loaded = call(operation="load", path=saved["path"])
+    result, *blocked = loaded["document"]["comparisons"]
+    assert result["status"] == "compared" and result["x_unit"] == "ppm"
+    assert [r["reason"] for r in blocked] == ["two_available_zero_based_nmr_atoms_required"] * 2 + [
+        "spectral_line_pairs_must_be_one_to_one",
+        "choose_nmr_atom_pairs_or_stick_indices",
+    ]
+    (line,) = result["lines"]
+    assert (line["left_index"], line["right_index"]) == (0, 1)
+    assert (line["left_atom_index"], line["right_atom_index"]) == (1, 2)
+    assert line["delta_reference_ppm"] == pytest.approx(-0.4)
+    assert line["delta_shielding_ppm"] == pytest.approx(-1)
+    assert line["delta_chemical_shift_ppm"] == line["delta_x"] == pytest.approx(0.6)
+    for spec in sources:
+        file = root / (spec["task_id"] + ".out")
+        file.rename(file.with_suffix(".moved"))
+    replay = call(
+        **loaded["nmr_export_template"], output_path=stem + ".xlsx", plot_path=stem + ".plot.json"
+    )
+    figure = call(
+        tool="visualization_scientific_plot", operation="load", path=replay["plot"]["path"]
+    )["document"]
+    for data, index, key in zip(figure["datasets"], (1, 2), ("left_x", "right_x"), strict=True):
+        assert data["source"]["spectrum_parameters"]["nmr_comparisons"] == [result]
+        (peak,) = [stick for stick in data["sticks"] if stick["point_id"] == str(index)]
+        assert peak["x"] == pytest.approx(line[key])
+    book = load_workbook(root / replay["path"], read_only=True)
+    keys, row = book["Aligned lines"].values
+    book.close()
+    exported = dict(zip(keys, row, strict=True))
+    assert exported["isotope"] == "1H"
+    for key in (
+        "left_atom_index",
+        "right_atom_index",
+        "delta_reference_ppm",
+        "delta_shielding_ppm",
+        "delta_chemical_shift_ppm",
+    ):
+        assert exported[key] == pytest.approx(line[key])

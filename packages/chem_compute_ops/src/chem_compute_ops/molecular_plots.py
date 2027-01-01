@@ -98,6 +98,12 @@ def batch_plot(report: dict[str, Any], selection: str) -> ScientificPlot:
                        processing_id=identity([row["processing_id"], "after_weighting", maximum]),
                        points=[{"x": p["x"], "y": p["y"] / maximum} for p in row["points"]])
     plot = spectrum_plot(rows, report["analysis_id"], weighted=selection == "weighted")
+    if selection == "sources":
+        for alignment in report.get("comparisons", []):
+            if alignment.get("kind") == "nmr" and alignment["status"] == "compared":
+                for case in (alignment["left"], alignment["right"]):
+                    evidence = plot.datasets[case].source.spectrum_parameters
+                    evidence.setdefault("nmr_comparisons", []).append(alignment)
     if trace:
         from chem_compute_core.scientific_plot import PlotDataset, PlotSeriesStyle, PlotSource
 

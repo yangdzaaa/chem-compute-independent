@@ -789,14 +789,29 @@ def compare_sticks(request: dict[str, Any], rows: list[dict[str, Any]]) -> dict[
         if not isinstance(evidence, str) or not evidence.strip():
             raise ValueError("spectral_assignment_evidence_required")
         pairs = request.get("pairs")
-        if "root_pairs" in request:
-            if a["kind"] != "uv_vis" or "pairs" in request:
-                raise ValueError("choose_printed_uv_roots_or_stick_indices")
-            maps = [{s["root"]: s["index"] for s in row["sticks"]} for row in (a, b)]
+        if "root_pairs" in request or "atom_pairs" in request:
+            if "atom_pairs" in request:
+                if a["kind"] != "nmr" or "pairs" in request or "root_pairs" in request:
+                    raise ValueError("choose_nmr_atom_pairs_or_stick_indices")
+                isotope = a["request"].get("isotope")
+                if not isinstance(isotope, str) or not re.fullmatch(
+                    r"[1-9]\d{0,2}" + re.escape(a["request"]["element"]), isotope
+                ):
+                    raise ValueError("matching_declared_nmr_isotope_required")
+                selector, field = "atom_pairs", "atom_index"
+                reason = "two_available_zero_based_nmr_atoms_required"
+            else:
+                if a["kind"] != "uv_vis" or "pairs" in request:
+                    raise ValueError("choose_printed_uv_roots_or_stick_indices")
+                selector, field = "root_pairs", "root"
+                reason = "two_available_printed_uv_roots_required"
+            maps = [{s[field]: s["index"] for s in row["sticks"]} for row in (a, b)]
             pairs = []
-            for pair in request["root_pairs"]:
-                if len(pair) != 2 or any(type(x) is not int or x not in d for x, d in zip(pair, maps, strict=True)):
-                    raise ValueError("two_available_printed_uv_roots_required")
+            for pair in request[selector]:
+                if not isinstance(pair, (list, tuple)) or len(pair) != 2 or any(
+                    type(x) is not int or x < 0 or x not in d for x, d in zip(pair, maps, strict=True)
+                ):
+                    raise ValueError(reason)
                 pairs.append([maps[0][pair[0]], maps[1][pair[1]]])
         if not pairs:
             raise ValueError("spectral_line_pairs_required")
@@ -828,7 +843,18 @@ def compare_sticks(request: dict[str, Any], rows: list[dict[str, Any]]) -> dict[
             ):
                 raise ValueError("epr_frequency_or_direction_mismatch")
             delta = target["x"] - source["x"]
-            differences = {}
+            differences: dict[str, Any] = {}
+            if a["kind"] == "nmr":
+                # A shared reference name need not mean a shared numeric offset.
+                differences = dict(
+                    left_atom_index=source["atom_index"], right_atom_index=target["atom_index"],
+                    element=source["element"], isotope=a["request"].get("isotope"),
+                    left_shielding_ppm=source["shielding_ppm"], right_shielding_ppm=target["shielding_ppm"],
+                    left_reference_ppm=source["reference_ppm"], right_reference_ppm=target["reference_ppm"],
+                    delta_shielding_ppm=target["shielding_ppm"] - source["shielding_ppm"],
+                    delta_reference_ppm=target["reference_ppm"] - source["reference_ppm"],
+                    delta_chemical_shift_ppm=delta,
+                )
             if a["kind"] == "uv_vis":
                 differences = dict(
                     left_root=source["root"], right_root=target["root"],

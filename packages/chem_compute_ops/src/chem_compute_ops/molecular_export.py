@@ -653,6 +653,10 @@ def molecular_sheets(book, document):
                     "right_x",
                     "delta_x",
                     "within_limit",
+                    *(["left_atom_index", "right_atom_index", "element", "isotope", "left_shielding_ppm",
+                       "right_shielding_ppm", "left_reference_ppm", "right_reference_ppm",
+                       "delta_shielding_ppm", "delta_reference_ppm", "delta_chemical_shift_ppm"]
+                      if any(row.get("kind") == "nmr" for row in comparisons) else []),
                     *(["left_root", "right_root", "delta_energy_ev", "delta_calculated_wavelength_nm",
                        "delta_oscillator_strength"] if any(row.get("kind") == "uv_vis" for row in comparisons) else []),
                 ],
