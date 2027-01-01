@@ -528,7 +528,7 @@ VASP 可显式设置 `resources.mem`，例如 `2G`，检查值会实际写入调
 
 需要原始队列时用 `remote_slurm_queue` 带上 `target`、`own_jobs_only=true` 和 `workdir_prefix`。有回执时把作业号到绝对目录的映射放入 `expected_jobs`。查看 `completeness`、`missing_job_ids` 和 `workdir_mismatch_job_ids`。`dependency_status` 区分 unknown、none、present。路径工具沿用同一 `remote_root`，显式目录应在目标配置范围内。
 
-`chem_compute_project_batch` 按 tasks 原顺序处理。已有任务用 `submission_mode=adopt`，每项携带 task_id、job_id、remote_workdir 和 input_hashes。新任务独立提交用 independent。先预览，执行时每页最多 100 条，下一次传相同清单和 `offset=progress.next_offset`。调度已发送但回执或写入未确定时先调用 project_reconcile 核对原作业。监控进程退出只说明观测中断。
+`chem_compute_project_batch` 按 tasks 原顺序处理。已有 VASP 任务用 `submission_mode=adopt`，每项携带 task_id、job_id、remote_workdir 和四个原始输入的 input_hashes。若同时提供 `local_bundle_dir`，先在现有本地包中复核 INCAR、POSCAR、KPOINTS 及存在的 POTCAR，远端只读核验后再次检查；仅在远端保存 POTCAR 时仍须给出对应摘要。新任务独立提交用 independent。先预览，执行时每页最多 100 条，下一次传相同清单和 `offset=progress.next_offset`。调度已发送但回执或写入未确定时先调用 project_reconcile 核对原作业。监控进程退出只说明观测中断。
 
 ### 吸附筛选与配对验证
 

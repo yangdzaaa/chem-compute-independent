@@ -698,6 +698,37 @@ _EXPECTED_ALLOCATION = {
 }
 
 
+def _adoption_bundle_conflict(project, arguments, input_hashes):
+    """Check an explicitly paired local bundle against the same manifest as the job."""
+    from chem_compute_core.file_output import PinnedOutputDirectory
+    from chem_compute_ops.project_layout import directory_path
+
+    local = directory_path(project, arguments["local_bundle_dir"], existing_bundle=True)
+    if arguments.get("workdir") and directory_path(project, arguments["workdir"], existing_bundle=True) != local:
+        raise ValueError("one_run_directory_required")
+    mismatches = []
+    with PinnedOutputDirectory(local) as folder:
+        for name in INPUTS:
+            try:
+                data, _ = folder.read_bytes(name, max_bytes=128_000_000)
+            except FileNotFoundError:
+                if name == "POTCAR":
+                    # Potentials can be installed exclusively on the remote site.
+                    continue
+                raise ValueError("local_input_missing_or_unsafe:" + name) from None
+            except (OSError, ValueError) as exc:
+                raise ValueError("local_input_missing_or_unsafe:" + name) from exc
+            observed = hashlib.sha256(data).hexdigest()
+            if observed != input_hashes[name]:
+                mismatches.append({"field": name, "expected_sha256": input_hashes[name],
+                                   "observed_sha256": observed})
+        folder.verify()
+    if mismatches:
+        return {"status": "blocked", "blockers": ["adoption_local_input_identity_mismatch"],
+                "input_identity_mismatches": mismatches, "side_effects_executed": False}
+    return None
+
+
 def verify_project_scheduler_job(
     arguments, executor, *, project, input_hashes=None, scheduler_workdir=None, existing=None
 ):
@@ -882,6 +913,15 @@ def guarded(handler):
     return call
 
 
+def _read_only_preview(handler):
+    @wraps(handler)
+    def call(arguments):
+        with project_authorization_scope(None, read_only=arguments.get("execute") is not True):
+            return handler(arguments)
+
+    return call
+
+
 def batch_preparation_ready(outcome, *, execute):
     if not isinstance(outcome, dict) or outcome.get("blockers") or outcome.get("submission_uncertain"):
         return False
@@ -1028,6 +1068,11 @@ class _ProjectVaspActions:
                    for value in input_hashes.values())
         ):
             raise ValueError("complete_vasp_input_hashes_required")
+        check_bundle = input_hashes and arguments.get("local_bundle_dir")
+        if check_bundle:
+            project = Path(configured_authorization_context(arguments)["project_root"])
+            if conflict := _adoption_bundle_conflict(project, arguments, input_hashes):
+                return conflict
         if existing:
             context = existing.get("context") or {}
             recorded = existing.get("input_identity") or {}
@@ -1078,6 +1123,8 @@ class _ProjectVaspActions:
         )
         if result["status"] != "verified":
             return result
+        if check_bundle and (conflict := _adoption_bundle_conflict(project, arguments, input_hashes)):
+            return conflict
         mismatches = [key for key, value in expected.items() if result["job_identity"].get(key) != value]
         if mismatches:
             return {"status": "blocked", "blockers": ["adoption_scheduler_identity_conflict"],
@@ -2088,7 +2135,7 @@ def _project_vasp_action_tools(actions):
                 },
                 required=["task_id", "job_id", "target", "remote_root", "remote_workdir"],
             ),
-            guarded(actions.adopt),
+            guarded(_read_only_preview(actions.adopt)),
         ),
         ToolSpec(
             "chem_compute_project_vasp_assess",
@@ -2165,7 +2212,7 @@ def _project_vasp_action_tools(actions):
                 },
                 required=["tasks"],
             ),
-            guarded(actions.batch),
+            guarded(_read_only_preview(actions.batch)),
         ),
         ToolSpec(
             "chem_compute_project_free_energy",

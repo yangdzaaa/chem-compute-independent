@@ -2352,3 +2352,101 @@ def test_historical_receipts(project):
         assert bound["workdir"] == str(inputs / case)
         rows.append(row)
     _adopt_twice({**args, "remote_root": root}, rows)
+
+
+def test_public_nested_bundle_preview_and_adoption(project, monkeypatch, tmp_path):
+    from _mcp_router_helpers import load_mcp_module
+
+    server, base, evidence = project
+    root = Path(base["project_root"])
+    local = root / "03_计算/series/Cu111/01_clean"
+    remote_root = tmp_path / "cluster"
+    remote = remote_root / "Cu111/01_clean"
+    source = {"POSCAR": "Cu\n1\n3 0 0\n0 3 0\n0 0 18\nCu\n1\nDirect\n0 0 0.5\n",
+              "INCAR": "NSW = 0\nENCUT = 400\n", "KPOINTS": "Grid\n0\nGamma\n1 1 1\n0 0 0\n",
+              "POTCAR": "fixture identity only; no pseudopotential data\n"}
+    for directory in (local, remote):
+        directory.mkdir(parents=True)
+        for name, value in source.items():
+            (directory / name).write_text(value)
+    hashes = {name: hashlib.sha256((local / name).read_bytes()).hexdigest() for name in source}
+    calls = []
+    scheduled_directory = remote
+    change_during_probe = False
+
+    def scheduler(**request):
+        assert request["tool_id"] == "squeue" and request["side_effect_level"] == "P3_remote_probe"
+        calls.append(request["tool_id"])
+        command = shlex.split(request["remote_command"])[2]
+        assert "sbatch" not in command and "scancel" not in command
+        fixture = 'squeue() { printf "431|%s|%s|RUNNING|2030-05-11T00:00:00\\n" "$(id -un)" "$FIXTURE"; }\nsacct() { exit 99; }\n'
+        result = subprocess.run(["bash", "-c", fixture + command], env=dict(os.environ, FIXTURE=str(scheduled_directory)),
+                                capture_output=True, text=True, check=True)
+        if change_during_probe:
+            (local / "INCAR").write_text("NSW = 20\n")
+        return {"status": "completed", "stdout": result.stdout}
+
+    monkeypatch.setattr(load_mcp_module("mcp_router_catalog"), "run_remote_process", scheduler)
+    tools = server.build_tools("compute")
+    common = dict(project_root=str(root), target=base["target"], remote_root=str(remote_root), engine="vasp")
+    row = dict(task_id="cu111", local_bundle_dir=str(local), remote_workdir=str(remote), task_family="static")
+    existing = dict(row, job_id="431", input_hashes=hashes)
+
+    def invoke(mode, task, execute=False):
+        result = server.invoke_mcp_tool("compute", "chem_compute_project_batch", tools,
+            dict(common, submission_mode=mode, tasks=[task], execute=execute), execution_mode="assist")
+        assert result["call_status"] == "ok", result.get("error")
+        return result["payload"]
+
+    def tree():
+        return {p: p.read_bytes() if p.is_file() else None for folder in (root, remote_root, evidence)
+                for p in folder.rglob("*")}
+
+    before = tree()
+    preview = invoke("independent", row)
+    assert preview["tasks"][0]["preparation"]["workdir"] == str(local)
+    assert preview["tasks"][0]["preparation"]["status"] == "planned"
+    assert preview["tasks"][0]["submission"]["execution_performed"] is False
+    assert not calls and tree() == before, set(tree()) ^ set(before)
+    assert invoke("adopt", existing)["tasks"][0]["status"] == "planned"
+    assert not calls and tree() == before, set(tree()) ^ set(before)
+    (local / "INCAR").write_text("NSW = 10\n")
+    bad = invoke("adopt", existing, True)
+    assert bad["tasks"][0]["status"] == "blocked" and not calls
+    rejected = bad["tasks"][0]["adoption"]
+    assert rejected["input_identity_mismatches"][0]["field"] == "INCAR"
+    assert rejected["blockers"] == ["adoption_local_input_identity_mismatch"]
+    (local / "INCAR").write_text(source["INCAR"])
+    (remote / "POSCAR").write_text("different geometry")
+    mismatch = invoke("adopt", existing, True)["tasks"][0]["adoption"]
+    assert mismatch["status"] == "blocked" and mismatch["input_identity_mismatches"][0]["field"] == "POSCAR"
+    (remote / "POSCAR").write_text(source["POSCAR"])
+    scheduled_directory = remote.parent
+    wrong_path = invoke("adopt", existing, True)["tasks"][0]["adoption"]
+    assert wrong_path["blockers"] == ["job_owner_or_workdir_not_verified"]
+    scheduled_directory = remote
+    change_during_probe = True
+    changed = invoke("adopt", existing, True)["tasks"][0]["adoption"]
+    assert changed["blockers"] == ["adoption_local_input_identity_mismatch"]
+    change_during_probe = False
+    (local / "INCAR").write_text(source["INCAR"])
+    adopted = invoke("adopt", existing, True)["tasks"][0]["adoption"]
+    assert adopted["status"] == "adopted" and adopted["scheduler_state"] == "RUNNING"
+    assert adopted["input_identity"]["POTCAR"]["content_redacted"] is True
+    assert not adopted.get("scientific_qualification_passed")
+    assert invoke("adopt", existing, True)["tasks"][0]["status"] == "already_adopted"
+    assert calls == ["squeue"] * 4
+
+    # This fixture has one explicitly known first dispatch. A replay isn't another one.
+    sent = dict(system_id="cu111", attempt=1, state=adopted["scheduler_state"], submitted=True,
+                scheduler_accepted=True)
+    matrix = server.invoke_mcp_tool("compute", "chem_compute_campaign_evidence_matrix", tools, {
+        "tasks": [sent, dict(sent), dict(system_id="preview", attempt=1, state="PLANNED", submitted=False),
+                  dict(system_id="unconfirmed", attempt=1, state="UNKNOWN", submitted=True, scheduler_accepted=None)],
+        "efficiency": {"closed": True},
+    }, execution_mode="assist")
+    assert matrix["call_status"] == "ok", matrix.get("error")
+    report = matrix["payload"]["efficiency"]
+    received = report["first_scheduler_acceptance"]
+    assert (received["n"], received["yes"], received["pending"], received["final_rate"]) == (2, 1, 1, None)
+    assert report["first_scientific_acceptance"]["pending"] == 2 and report["unique_valid"] == 0
