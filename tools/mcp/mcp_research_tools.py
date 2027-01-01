@@ -575,6 +575,7 @@ def chem_compute_research_list_plans(arguments: JsonDict) -> JsonDict:
         ResearchPlanStore,
         ResearchPlanStoreError,
         objective_card,
+        prior_task_scope,
     )
 
     try:
@@ -606,11 +607,16 @@ def chem_compute_research_list_plans(arguments: JsonDict) -> JsonDict:
             try:
                 with project_authorization_scope(str(store.project_root), read_only=True):
                     entries = read_task_authority_scope({"project_root": str(store.project_root)}, read_only=True)
-                    result["tasks"] = [
-                        task_recovery_card(entry["payload"].get("record") or entry["payload"])
-                        for entry in entries
-                        if entry["payload"].get("objective_ref") == arguments["objective_ref"]
-                    ]
+                    result["tasks"] = []
+                    for entry in entries:
+                        if entry["payload"].get("objective_ref") != objective_ref:
+                            continue
+                        record = entry["payload"].get("record") or entry["payload"]
+                        card = task_recovery_card(record)
+                        prior = prior_task_scope(result["objective"], record)
+                        if prior is not None:
+                            card["previous_scope_index"] = prior
+                        result["tasks"].append(card)
                 result["task_lookup_status"] = "ok"
             except AuthorizationTicketRootPolicyError as exc:
                 if exc.code not in {"evidence_root_missing", "evidence_root_not_configured"}:

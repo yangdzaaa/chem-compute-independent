@@ -569,14 +569,20 @@ def _update_overview_locked(arguments: dict[str, Any]) -> Any:
     recent_record: dict[str, Any] = max(ended, key=lambda r: r["recorded_at_ns"], default={})
     recent = recent_record.get("task_id")
     begin, end = "<!-- chem-compute:begin -->", "<!-- chem-compute:end -->"
-    from chem_compute_ops.research_plan_store import ResearchPlanStore, objective_card, plan_context
+    from chem_compute_ops.research_plan_store import (
+        ResearchPlanStore,
+        objective_card,
+        plan_context,
+        prior_task_scope,
+    )
 
     def cell(value: Any) -> Any:
         return str(value).replace("|", "\\|").replace("\n", " ")
 
     lines = [begin, "## 科研目标", ""]
     store = ResearchPlanStore(root)
-    for objective in store.list_objectives():
+    objectives = {item["objective_ref"]: item for item in store.list_objectives()}
+    for objective in objectives.values():
         card = objective_card(objective)
         plan_id = objective["active_plan_id"]
         plan_line = "尚未保存计划"
@@ -622,6 +628,9 @@ def _update_overview_locked(arguments: dict[str, Any]) -> Any:
         stage = card.get("stage", "unknown")
         context = record.get("context", {})
         name = str(context.get("display_name") or card.get("task_id", "")).replace("|", "\\|")
+        scope = prior_task_scope(objectives.get(card.get("objective_ref"), {}), record)
+        if scope is not None:
+            name += f" (原问题: scope_history[{scope}])"
         lines.append(f"| {name} | {stage if stage in {'prepared', 'submitted', 'running'} else '—'} | "
                      f"{stage if record['task_id'] == recent else '—'} | "
                      f"{'是' if stage == 'scientifically_qualified' else '未验收'} | "

@@ -330,6 +330,11 @@ class ResearchPlanStore:
                 "research_question_ref"
             ):
                 raise ResearchPlanStoreError("research_branch_reference_mismatch")
+            # Rechecking a prior calculation or adding a note is not progress
+            # on its successor question. The task remains visible and may be
+            # cited explicitly when reviewing the new question.
+            if prior_task_scope(objective, record) is not None:
+                return
             state.setdefault("task_evidence", {})[record["task_id"]] = {
                 "record_ref": record_ref,
                 "event_id": record.get("event_id"),
@@ -341,6 +346,7 @@ class ResearchPlanStore:
                         "status",
                         "lifecycle_stage",
                         "job_ids",
+                        "calculation_id",
                         "analysis_id",
                         "scheduler_terminal_confirmed",
                         "submission_uncertain",
@@ -829,6 +835,30 @@ def research_binding(record: Mapping[str, Any]) -> dict[str, Any]:
         if record.get(key)
     }
     return {**refs, "objective_binding": "bound" if refs.get("objective_ref") else "legacy_unbound"}
+
+
+def prior_task_scope(objective: Mapping[str, Any], record: Mapping[str, Any]) -> int | None:
+    """Find an archived binding, not merely an earlier use of this task name."""
+    branch = record.get("branch_ref")
+    if not branch or objective.get("objective_ref") != record.get("objective_ref"):
+        return None
+    history = objective.get("scope_history") or []
+    for index in range(len(history) - 1, -1, -1):
+        state = history[index].get("branch_states", {}).get(branch, {})
+        old = state.get("task_evidence", {}).get(record.get("task_id"))
+        if not old or state.get("research_question_ref") != record.get("research_question_ref"):
+            continue
+        # A calculation survives a new analysis or supplementary note. Local
+        # imports without a calculation ID instead have measured output bytes.
+        for key in ("calculation_id", "job_ids", "output_identity", "analysis_id"):
+            if old.get(key) and record.get(key):
+                if old[key] == record[key]:
+                    return index
+                break
+        else:
+            # A bare observation supplies no proof of a new run.
+            return index
+    return None
 
 
 def plan_context(plan: Mapping[str, Any], objective: Mapping[str, Any]) -> dict[str, Any]:
