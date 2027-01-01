@@ -9620,3 +9620,43 @@ def test_gaussian_archive_ir_tracks_generated_frequency_parent_without_selectors
         changed = call(**args)["document"]
         assert changed["data"]["vibfreqs"] == [5481.1263]
         assert changed["source"]["optimization_link"] == {"status": "unverified", "reason": reason}
+
+
+def test_research_local_ir_handoff_uses_one_verified_log_without_submitting(analysis):
+    from pathlib import Path
+
+    root, call = analysis
+    path = root / "research-ir.log"
+    raw = (Path(__file__).parent / "fixtures/reference_state_calibration/h2_thermo_41472.log").read_bytes()
+    path.write_bytes(raw)
+    request = dict(tool="chem_compute_research_orchestrate", research_question="我要看这次优化对应的红外峰",
+                   available_resources={"local_outputs": {"h2": path.name}})
+    preview = call(**request, execute=False)
+    assert preview["planning_status"] == "ready", preview
+    assert not preview["clarification_requests"] and not preview["information_requests"]
+    review = call(**request, execute=True)
+    assert review["status"] == "planned" and not review["side_effects_executed"]
+    assert not review["plan"]["steps"] and not review["resume_token"]
+    assert review["plan_persistence"]["status"] == "saved"
+    route = preview["analysis_handoff"]
+    assert route == review["plan"]["analysis_handoff"] == review["analysis_handoff"]
+    assert route["server"] == "visualization" and route["tool"] == TOOL
+    doc = call(tool=route["tool"], **route["import_request"])["document"]
+    ir = call(tool=route["tool"], document=doc, **route["ir_template"])
+    assert ir["source"]["optimization_link"]["status"] == "matched"
+    assert ir["source"]["sha256"] == hashlib.sha256(raw).hexdigest()
+    mode, = ir["sticks"]
+    assert mode["frequency_cm1"] == 5481.1263 and mode["weight"] == 0
+    request.update(available_resources={"log_path": path.name}, research_question="看看这个 Gaussian 日志里的红外峰")
+    assert call(**request)["analysis_handoff"] == route
+    assert call(**{**request, "research_question": "Show the IR peaks in this Gaussian log"})["analysis_handoff"] == route
+    assert "analysis_handoff" not in call(**{**request, "research_question": "看看红外和拉曼峰"})
+    for scope in (
+        {"local_outputs": {"a": path.name, "b": "other.log"}},
+        {"log_path": path.name, "local_outputs": {"a": path.name}},
+        {"log_path": "../outside.log"},
+        {"log_path": path.name, "engine": "orca"},
+    ):
+        assert "analysis_handoff" not in call(**{**request, "available_resources": scope})
+    path.write_bytes(raw + b"\nORCA TERMINATED NORMALLY\n")
+    assert "analysis_handoff" not in call(**request)

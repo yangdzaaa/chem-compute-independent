@@ -7,7 +7,7 @@ from collections import Counter
 from collections.abc import Iterable, Mapping
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
 from chem_compute_core.recovery_receipts import (
     completion_receipt_blockers,
@@ -649,10 +649,14 @@ def campaign_job_matches_task(
 def _quantum_log_engine(path: Path) -> str | None:
     """Inspect bounded output markers. File suffixes alone do not identify a program."""
     with path.open("rb") as stream:
-        text = stream.read(16384)
-        if len(text) == 16384:
-            stream.seek(-4096, 2)
-            text += b"\n" + stream.read(4096)
+        return _quantum_stream_engine(stream)
+
+
+def _quantum_stream_engine(stream: BinaryIO) -> str | None:
+    text = stream.read(16384)
+    if len(text) == 16384:
+        stream.seek(-4096, 2)
+        text += b"\n" + stream.read(4096)
     gaussian = b"Entering Gaussian System" in text or b"Normal termination of Gaussian" in text
     orca = bool(re.search(rb"\bO +R +C +A\b", text)) or b"ORCA TERMINATED NORMALLY" in text
     if gaussian and orca:

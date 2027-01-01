@@ -1933,6 +1933,8 @@ def research_tools(_handlers) -> list[ToolSpec]:
                 "optionally run prepare/submit/monitor/collect/analyze through existing project tools. "
                 "Name the engine and provide input_path for native ORCA inputs. Use log_path for "
                 "existing Gaussian logs or local ORCA outputs, vasp_output_dir for VASP results. "
+                "For IR peaks from a single existing Gaussian log, use available_resources.log_path; "
+                "follow analysis_handoff (import then ir). This is a preview, not a calculation. "
                 "For gas-phase conformer stability from two existing logs, use available_resources.local_outputs "
                 "(task ID to project-relative log) and parameters as for reaction_free_energies: method, basis, "
                 "temperature_k, gas environment, reference and target 1atm, one minimum species (smiles, atomnos, "

@@ -406,7 +406,7 @@ def _classify_goal(user_goal_text: str) -> _GoalClassification:
         (
             "spectroscopy",
             "molecular_or_periodic_system",
-            ("raman", "infrared", "ir spectrum", "红外", "拉曼"),
+            ("raman", "infrared", "ir spectrum", "ir peak", "ir peaks", "红外", "拉曼"),
             ("infrared_spectrum", "raman_activity", "mode_assignment"),
         ),
         (

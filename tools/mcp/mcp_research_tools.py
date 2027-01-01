@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from contextlib import nullcontext
 from typing import TYPE_CHECKING
 
@@ -24,7 +25,12 @@ from mcp_research_context import (
 from mcp_research_execution import _run_persisted_research, _run_queued_research
 
 if TYPE_CHECKING:
-    from chem_compute_campaign.autonomous_models import AutonomousStepResult, AutonomousToolStep
+    from chem_compute_campaign.autonomous_models import (
+        AutonomousResearchPlan,
+        AutonomousResearchRequest,
+        AutonomousStepResult,
+        AutonomousToolStep,
+    )
     from chem_compute_ops.research_plan_store import ResearchPlanStore
 
 
@@ -92,6 +98,62 @@ def chem_compute_research_orchestrate(arguments: JsonDict) -> JsonDict:
         return result
     except (ValueError, OSError, TypeError) as exc:
         return {**_research_blocked(str(exc)), "plan_persistence": _research_persistence_error(exc)}
+
+
+def _local_ir_preview(request: AutonomousResearchRequest, plan: AutonomousResearchPlan) -> JsonDict | None:
+    """Resolve one existing local Gaussian log, never an executable project step."""
+    if (request.steps or request.recipe_id or request.materials or plan.steps or plan.blockers
+            or "spectroscopy" not in plan.research_task_kinds
+            or set(plan.research_task_kinds) - {"spectroscopy", "quantum_output_analysis"}):
+        return None
+    # Resolve only the missing requirements of the generic new-calculation
+    # and two-conformer routes. Never consume a separate clarification.
+    if set(plan.needs_information) - {
+        "materials_or_structure_source", "execution_route_unavailable:spectroscopy",
+        "composite_execution_route_unavailable", "quantum_output_engine_required",
+        "quantum_output_source_scope_conflict", "two_distinct_local_conformer_logs_required",
+    }:
+        return None
+    scope = request.available_resources
+    if (set(scope) - {"project_root", "workspace_root", "engine", "backend", "log_path", "local_outputs"}
+            or scope.get("engine", "gaussian") != "gaussian" or scope.get("backend", "local") != "local"
+            or ("log_path" in scope) == ("local_outputs" in scope)):
+        return None
+    question = request.research_question.casefold()
+    if (not re.search(r"红外|\binfrared\b|\bir\b", question)
+            or re.search(r"拉曼|raman|orca|vasp|自由能|收敛|convergence|gibbs|free energy|不看|不要读|不读取|"
+                         r"(?:不要|禁止|不许|do not|don't|never)\s*(?:看|打开|分析|读取?|read|open|analy[sz]e)", question)):
+        return None
+    path = scope.get("log_path")
+    if "local_outputs" in scope:
+        sources = scope["local_outputs"]
+        if not isinstance(sources, dict) or len(sources) != 1:
+            return None
+        path, = sources.values()
+    if not isinstance(path, str) or not path.lower().endswith((".log", ".out")):
+        return None
+
+    from chem_compute_ops.project_application import ProjectApplication
+    from chem_compute_ops.project_file_store import ProjectFileStore
+    from mcp_campaign_tools import _quantum_stream_engine
+
+    app = ProjectApplication(scope["project_root"])
+    files = ProjectFileStore(app.project_root, app.authority_context["evidence_root"],
+                             durable_store=app.durable_store, protection_snapshot=app.protection_snapshot)
+    with files.open_binary(path) as stream:
+        if _quantum_stream_engine(stream) != "gaussian":
+            return None
+    return {
+        "server": "visualization", "tool": "visualization_molecular_analysis",
+        "import_request": {"operation": "import", "engine": "gaussian", "source_path": path},
+        "ir_template": {"operation": "ir", "parameters": {"fwhm": 10}},
+        "next_action": (
+            "按同一 project_root 调用 import_request,将返回的 document 传给 ir_template.document。"
+            "多段日志只在 source.optimization_link.status=matched 时归属所列优化,并核对是否是目标段;"
+            "否则仅报告所读段。读取 sticks 的 frequency_cm1、weight 和 stick_unit;零强度不是可见峰,"
+            "缺失强度不能补零。10 cm⁻¹ 仅为显示展宽,不提交计算。"
+        ),
+    }
 
 
 def _orchestrate_captured_research(arguments: JsonDict) -> JsonDict:
@@ -172,7 +234,28 @@ def _orchestrate_captured_research(arguments: JsonDict) -> JsonDict:
         plan = build_autonomous_research_plan(request, recipe_registry=recipe_registry)
     except (ValueError, TypeError) as exc:
         return _research_blocked(str(exc))
+    try:
+        ir_preview = _local_ir_preview(request, plan)
+    except (ValueError, OSError):
+        return _research_blocked("local_ir_log_unreadable")
+    if ir_preview:
+        from chem_compute_campaign.autonomous_models import AutonomousPlanningStep
+
+        # Separate identity from any saved general spectroscopy plan. This is
+        # a handoff to the agent, not authority to dispatch or resume a tool.
+        digest = hashlib.sha256((plan.plan_id + ":gaussian-ir-preview").encode()).hexdigest()[:24]
+        plan = plan.model_copy(update={
+            "plan_id": "research-plan." + digest,
+            "planning_status": "ready", "needs_information": [], "clarification_requests": [],
+            "candidate_methods": [], "route_candidates": [],
+            "automatic_boundary": "Read-only analysis handoff; no project execution.",
+            "planning_steps": [AutonomousPlanningStep(
+                step_id="local-gaussian-ir", stage_kind="route_selection", label=ir_preview["next_action"],
+            )],
+        })
     plan_payload = plan.model_dump(mode="json")
+    if ir_preview:
+        plan_payload["analysis_handoff"] = ir_preview
     objective = arguments["_objective"]
     # Scope changes create plan lineage, never rewrite a historical execution.
     continuity = {
@@ -201,7 +284,8 @@ def _orchestrate_captured_research(arguments: JsonDict) -> JsonDict:
         and plan.steps[0].tool_name == "chem_compute_project_workflow"
         and plan.steps[0].arguments.get("execute") is False
     )
-    execute = request.execute_requested and not workflow_preview and not plan.blockers and not plan.needs_information
+    execute = (request.execute_requested and not ir_preview and not workflow_preview
+               and not plan.blockers and not plan.needs_information)
     preserve_history = saved_plan and not execute and (
         saved_plan.get("latest_receipt") or (saved_plan.get("steps") and not plan.steps)
     )
@@ -232,7 +316,10 @@ def _orchestrate_captured_research(arguments: JsonDict) -> JsonDict:
     if request.recipe_id is None:
         plan_payload.pop("recipe_id", None)
         plan_payload.pop("recipe_inputs", None)
-    preview_fields = {}
+    preview_fields = {
+        "execution_skipped_reason": "analysis_handoff", "analysis_handoff": ir_preview,
+        "next_action": ir_preview["next_action"],
+    } if ir_preview else {}
     try:
         _research_validate_step_scope(plan.steps, project_root)
     except (ValueError, OSError, TypeError) as exc:
