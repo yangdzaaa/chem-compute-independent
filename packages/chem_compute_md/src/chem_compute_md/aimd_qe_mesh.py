@@ -1,12 +1,13 @@
 """Compare sealed, fixed-occupation PWscf single points, not MD frame energies."""
 
 import hashlib
+import json
 import math
 from collections import Counter
 from io import StringIO
 
 import numpy as np
-from ase.io.espresso import read_espresso_in, units
+from ase.io.espresso import read_espresso_in, read_fortran_namelist, units
 
 from .aimd_qe_checkpoint import NATIVE_XML, POSITION_TOLERANCE, parse_qe_xml, structure
 
@@ -148,6 +149,51 @@ def _configuration(record, raw):
         composition=dict(Counter(symbols)), potential_sha256=potentials,
         non_position_input_sha256=hashlib.sha256(header.encode()).hexdigest(),
         version=record["reported_version"], executable_sha256=record["executable"]["sha256"],
+    )
+
+
+def force_validation_frame(record, review, raw):
+    """Supply the DFT side of campaign validation, never a model-side atom map."""
+    point = record["parsed_trajectory"].get("qe_single_point") or {}
+    if (review["status"] != "observed" or review["scf"] != "converged"
+            or review["site_label_check"] != "matched"
+            or point.get("scf") != "converged"
+            or point.get("verification") not in ("xml_and_stdout", "stdout_only")):
+        raise ValueError("unconfirmed_single_point_forces")
+    if (review.get("mobility_status") != "source_selective_dynamics_only"
+            or review["periodic_boundary_flags"] != point["periodic_boundary_flags"]):
+        raise ValueError("no_verified_source_mask_for_constraint_comparison")
+    config = _configuration(record, raw)
+    sections, _ = read_fortran_namelist(StringIO(raw.decode()))
+    system = sections["system"]
+    if (system.get("occupations") != "fixed" or system.get("nspin", 1) != 1
+            or system.get("noncolin") or system.get("tot_charge", 0) != 0 or "assume_isolated" in system):
+        raise ValueError("unsupported_local_scf_state")
+    atoms = review["atoms"]
+    if (config["symbols"] != [a["symbol"] for a in atoms]
+            or any(i != a["atom_index"] for i, a in enumerate(atoms))):
+        raise ValueError("force_atom_order_mismatch")
+    settings = {key: config[key] for key in (
+        "non_position_input_sha256", "potential_sha256", "version", "executable_sha256",
+    )}
+    # The local SCF writer uses fixed occupations, default neutral nspin=1,
+    # and 3D periodic electrostatics even when sampling a slab with vacuum.
+    return dict(
+        geometry=dict(
+            species=config["symbols"], positions_angstrom=config["positions_angstrom"],
+            cell_angstrom=config["cell_angstrom"], pbc=[True] * 3,
+        ),
+        active_mask=[a["selective_free_direct"] for a in atoms], mask_basis="direct",
+        forces_ev_per_angstrom=[a["force_ev_per_angstrom"] for a in atoms],
+        force_unit="eV/angstrom", force_basis="raw", converged=True,
+        charge=0, magnetic_state="unpolarized", occupations="fixed",
+        settings_hash=hashlib.sha256(json.dumps(settings, sort_keys=True).encode()).hexdigest(),
+        observation_id="scf", artifact_sha256=record["output_artifacts"]["stdout.log"]["sha256"],
+        receipt_sha256=record["receipt_sha256"], input_deck_sha256=config["input_deck_sha256"],
+        source_poscar_sha256=config["source_poscar_sha256"],
+        source_periodic_boundary_flags=point["periodic_boundary_flags"],
+        scope="Same-frame forces only. Use the actual 3D periodic cell and independently map "
+              "model atoms to these zero-based rows. Direct mask from source, not applied by PWscf.",
     )
 
 

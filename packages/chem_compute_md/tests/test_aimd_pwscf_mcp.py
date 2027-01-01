@@ -898,3 +898,45 @@ def test_single_point_force_review_never_guesses_and_retains_atom_order(tmp_path
         review(_RESULTS.replace("atom    2", "atom    1"))
     with pytest.raises(ValueError, match="native Cartesian"):
         review(_RESULTS.replace("Ry/au", "eV/angstrom"))
+
+
+def test_force_validation_uses_exact_input_and_source_mask_not_qe_constraints(tmp_path):
+    from chem_compute_md.aimd_models import Segment
+    from chem_compute_md.aimd_pwscf import single_point_forces
+    from chem_compute_md.aimd_qe_mesh import force_validation_frame
+
+    source, log = tmp_path / "aimd.in", tmp_path / "stdout.log"
+    header = _INPUT.replace("MODE", "scf").replace("ibrav", "occupations = 'fixed', ibrav")
+    raw = (header.split("ATOMIC_POSITIONS")[0] + "K_POINTS gamma\nATOMIC_POSITIONS angstrom\n"
+           "O 0 0 0\nH 1.5875316 0 0\n").encode()
+    source.write_bytes(raw)
+    log.write_text(_HEADER + _RESULTS + "\n JOB DONE.\n")
+    mask = dict(
+        symbols=["O", "H"], selective_free_direct=[[False]*3, [False, True, False]],
+        periodic_boundary_flags=[True, True, False], source_poscar_sha256="a"*64, applied_to_pwscf=False,
+    )
+    segment = Segment(format="qe_pw_output", path=log, input_path=source)
+    review = single_point_forces(segment, None, mask)
+    record = dict(
+        parsed_trajectory=dict(qe_single_point=dict(
+            scf="converged", verification="stdout_only", periodic_boundary_flags=[True, True, False],
+        )),
+        output_artifacts={name: dict(sha256=hashlib.sha256(data).hexdigest()) for name, data in (
+            ("aimd.in", raw), ("O.upf", b"O"), ("H.upf", b"H"), ("stdout.log", log.read_bytes())
+        )},
+        run_id="test", attempt=1, reported_version="7.4.1", executable={"sha256": "b"*64},
+        receipt_sha256="c"*64, qe_source_mobility=mask,
+    )
+    frame = force_validation_frame(record, review, raw)
+    assert frame["geometry"]["positions_angstrom"][1][0] == 1.5875316
+    assert frame["geometry"]["pbc"] == [True]*3
+    assert frame["active_mask"] == mask["selective_free_direct"] and frame["mask_basis"] == "direct"
+    assert frame["force_basis"] == "raw" and frame["force_unit"] == "eV/angstrom"
+    assert frame["forces_ev_per_angstrom"][0][0] > 0
+    assert frame["forces_ev_per_angstrom"] == [a["force_ev_per_angstrom"] for a in review["atoms"]]
+    with pytest.raises(ValueError, match="input_deck_changed"):
+        force_validation_frame(record, review, raw + b"\n")
+    with pytest.raises(ValueError, match="no_verified_source_mask"):
+        force_validation_frame(record, single_point_forces(segment, None), raw)
+    with pytest.raises(ValueError, match="unconfirmed_single_point"):
+        force_validation_frame(record, dict(review, status="review"), raw)

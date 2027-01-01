@@ -24,7 +24,9 @@ def tools() -> list[ToolSpec]:
             description=(
                 "Prepare, start once, observe or resume bounded local CP2K Quickstep or Quantum ESPRESSO "
                 "PWscf single-point, NVE/NVT MD or fixed-cell optimization. Execute with a prepared "
-                "input hash and immutable attempt ID. Supports controlled PWscf MD stop. QE single-point status reports qe_force_review; compare energies "
+                "input hash and immutable attempt ID. Supports controlled PWscf MD stop. QE single-point status reports qe_force_review. "
+                "With sealed Selective Dynamics use its validation_dft as chem_compute_campaign_evidence_matrix "
+                "validation.frames[].dft for raw same-frame forces (mask_basis=direct, 3D PBC). Compare energies "
                 "with compare_qe_to={run_id,attempt,receipt_sha256,kind}. Use kind=configuration for "
                 "two poses on the same grid or mesh (default) for a sampling check. "
                 "For md_analysis_aimd use trajectory_ingest.project_root and ordered "

@@ -1253,6 +1253,7 @@ def local_aimd_run(arguments, *, check_path, qe_source_mobility=None):
                 and current["task"] == "single_point"
             ):
                 from .aimd_pwscf import single_point_forces
+                from .aimd_qe_mesh import force_validation_frame
 
                 try:
                     segment = Segment(format="qe_pw_output", path=path / _LOG, input_path=path / _DECK)
@@ -1261,6 +1262,13 @@ def local_aimd_run(arguments, *, check_path, qe_source_mobility=None):
                         if NATIVE_XML in current["output_artifacts"] else None
                     )
                     review = single_point_forces(segment, xml, current.get("qe_source_mobility"))
+                    if review.get("atoms"):
+                        try:
+                            review["validation_dft"] = force_validation_frame(
+                                current, review, _read(path / _DECK, _LIMIT)
+                            )
+                        except (ValueError, KeyError, OSError) as exc:
+                            review["validation_diagnostic"] = str(exc)
                     if not _artifacts_unchanged(path, current):
                         return _state(path)
                     current["qe_force_review"] = review
