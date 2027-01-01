@@ -309,3 +309,37 @@ def test_selected_species_change_blocks_inventory_table_and_free_energy(invoke):
         row.pop("source")
     assert invoke(FREE, doc)["rows"][0]["delta_g_ev"] == pytest.approx(-0.875)
     assert invoke(MISSING, inventory)["status"] == "PASS"
+
+
+def test_current_reference_required_for_inventory_table_and_replacement(invoke):
+    inventory = pathways()
+    names = ["A", "B", "C"]
+    inventory["hypotheses"] = [dict(inventory["hypotheses"][0], name=n) for n in names]
+    expected = inventory["reference_requirements"]["ref"]
+    expected.update(energy_kind="G", temperature_k=300)
+    ref = inventory["nodes"][2]
+    ref.update(expected, energy_hartree=-2)
+    table = dict(nodes=[ref], reference_requirements={"ref": expected})
+    matrix = skill_example("chem-reaction-kinetics", MATRIX, case="reference-replacement")
+    demand = matrix["efficiency"]["reuse"][0]
+    demand.update(expected)
+    for source in (
+        dict(state=" STALE "), dict(state="expired"), dict(integrity_passed=False),
+        dict(artifact_sha256="a" * 64, observed_sha256="b" * 64),
+        dict(selected_frame={"status": "withdrawn"}), dict(selected_frame={"verified": False}),
+        dict(selected_frame={"status": "same_connectivity", "electronic_converged": False}),
+        dict(method="other"), dict(geometry_hash="other"), dict(charge=1),
+        dict(multiplicity=2), dict(temperature_k=310),
+    ):
+        ref["source"] = demand["source"] = source
+        result = invoke(MISSING, inventory)
+        assert result["missing"] == ["ref"] and result["affected_hypotheses"] == {"ref": names}, source
+        assert not invoke(TABLE, table)["table"], source
+        assert invoke(MATRIX, matrix)["efficiency"]["verified_reuse"]["final_rate"] == 0, source
+    ref["source"] = demand["source"] = dict(
+        attempts=[dict(state="expired")], selected_frame={"status": "same_connectivity"},
+        integrity_passed=True, artifact_sha256="a" * 64, observed_sha256="a" * 64,
+    )
+    assert invoke(MISSING, inventory)["status"] == "PASS"
+    assert invoke(TABLE, table)["table"][0]["energy_hartree"] == -2
+    assert invoke(MATRIX, matrix)["efficiency"]["verified_reuse"]["final_rate"] == 0.5

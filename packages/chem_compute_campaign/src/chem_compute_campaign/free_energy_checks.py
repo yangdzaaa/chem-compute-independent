@@ -352,9 +352,24 @@ def reaction_identity_issue(row: Mapping[str, object]) -> str | None:
         for selected in (source.get("summary"), source.get("selected_frame")):
             if isinstance(selected, Mapping) and (issue := species_metric_issue(selected)):
                 return issue
+        # A selected frame can carry its own convergence record. A positive
+        # graph comparison is not an energy status; still check its other fields.
+        frame = source.get("selected_frame")
+        if isinstance(frame, Mapping):
+            if frame.get("status") == "same_connectivity":
+                frame = {k: v for k, v in frame.items() if k != "status"}
+            if issue := energy_evidence_issue(frame, allow_dissociation=True):
+                return issue
+        states = {str(source.get(key, "")).strip().lower() for key in ("state", "status")}
         if (source.get("acceptance_withdrawn", False) is not False
-                or str(source.get("state", "")).strip().lower() in {"withdrawn", "retracted", "revoked"}):
+                or states.intersection({"withdrawn", "retracted", "revoked"})):
             return "reference_acceptance_withdrawn"
+        if states.intersection({"stale", "expired"}):
+            return "reference_not_current"
+        if (source.get("integrity_passed", True) is not True
+                or ("artifact_sha256" in source and "observed_sha256" in source
+                    and source["artifact_sha256"] != source["observed_sha256"])):
+            return "reference_integrity_failed"
         if source.get("accepted", True) is not True:
             return "reference_not_accepted"
         if source.get("identity_retained", True) is not True and row.get("intact_target") is not False:
