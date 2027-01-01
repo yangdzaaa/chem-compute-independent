@@ -534,6 +534,8 @@ def tools() -> list[ToolSpec]:
                 "Set subjects[].reaction_context to bind every layer and its completion to the declared "
                 "facet, site, conditions and stoichiometric basis. Omit it for deliberately distinct contexts. "
                 " Reports unscorable layers, grouped errors, paired baselines and measured-only Pareto ranks. "
+                " For multiple objectives compare joint_test.blind_front predicted vs measured IDs and precision "
+                "on fully labelled test subjects; no hits means hold even with low MAE. "
                 " Optional completion={budget:{cost_unit,total,spent,reserved},layer_costs,max_parents} "
                 "reviews cheapest missing training bundles without model ranking. For a complete return "
                 "set previous_panel={receipt_path,expected_file_sha256}; repeat the same subjects, layer "

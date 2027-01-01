@@ -30,6 +30,7 @@ from chem_compute_ml.matrix_regression import (
     electronic_features,
     electronic_identity,
 )
+from chem_compute_ml.multiobjective_regression import blind_front
 from chem_compute_ml.regression_acquisition import _pareto_ranks
 from chem_compute_ml.split_calibration import components
 
@@ -782,8 +783,21 @@ def fit_sparse_multiobjective(raw: JsonDict, *, previous: JsonDict | None = None
     if comparison and not panel.objectives:
         joint_test = [sid for sid in joint_test if sid in comparison["rows"]]
     joint_groups = len({groups[sid] for sid in joint_test})
+    joint = dict(complete_subjects=joint_test, independent_groups=joint_groups)
     if joint_groups < 2:
         panel_reasons.append("insufficient_joint_test_groups")
+    elif len(panel.objectives) >= 2 and all(layers[k]["status"] == "evaluated" for k in keys):
+        # Keep the full partition: dropping partially observed subjects can
+        # disconnect relatives and inflate the independent group count.
+        common = set(joint_test)
+        predictions = {
+            k: {p["sample_id"]: p for p in layers[k]["test_predictions"] if p["sample_id"] in common}
+            for k in keys
+        }
+        front = blind_front(panel.objectives, predictions, joint_test, joint_groups)
+        joint["blind_front"] = front
+        if not front["recall"]:
+            panel_reasons.append("no_measured_front_hit_on_joint_test")
     if not panel.objectives:
         panel_reasons.append("contrast_only_no_ranking")
     rank: Callable[[list[str], list[list[float]]], dict[str, int]] = _pareto_ranks
@@ -791,7 +805,7 @@ def fit_sparse_multiobjective(raw: JsonDict, *, previous: JsonDict | None = None
         method="sparse_multiobjective_v1", seed=panel.seed, trees=panel.trees,
         features=features, groups=groups, folds={k: folds[k] for k in training},
         test_subjects=held, calibration_subjects=calibration, layers=layers,
-        joint_test=dict(complete_subjects=joint_test, independent_groups=joint_groups),
+        joint_test=joint,
         subject_sha256=subject_sha,
         fitted_layers=[k for k, layer in layers.items() if layer["status"] == "evaluated"],
         observation_count=sum(len(v) for v in labels.values()),

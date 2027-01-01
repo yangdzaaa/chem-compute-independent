@@ -408,9 +408,13 @@ def _blind_interval_coverage(predictions, rows):
 def _blind_front(directions, predictions, rows):
     test = [row for row in rows if row.split == "test"]
     identities = [row.sample_id for row in test]
-    group_count = len(set(components(test)))
+    return blind_front(directions, predictions, identities, len(set(components(test))))
+
+
+def blind_front(directions, predictions, identities, group_count):
+    """Compare point fronts on exactly the same fully labelled test rows."""
     if group_count < 2:
-        return dict(status="insufficient_blind_groups", rows=len(test), groups=group_count)
+        return dict(status="insufficient_blind_groups", rows=len(identities), groups=group_count)
     if any(set(identities) != by_id.keys() for by_id in predictions.values()):
         raise ValueError("multiobjective_blind_prediction_identity_mismatch")
     fronts = {}
@@ -424,7 +428,7 @@ def _blind_front(directions, predictions, rows):
         fronts[field] = {sample for sample, rank in ranks.items() if rank == 0}
     reference = fronts["label"]
     return dict(
-        status="descriptive", rows=len(test), groups=group_count, objectives=directions,
+        status="descriptive", rows=len(identities), groups=group_count, objectives=directions,
         measured_front=sorted(reference), predicted_front=sorted(fronts["prediction"]),
         baseline_front=sorted(fronts["baseline_prediction"]),
         recall=len(fronts["prediction"] & reference) / len(reference),

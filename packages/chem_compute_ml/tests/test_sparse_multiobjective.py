@@ -283,6 +283,30 @@ def test_expansion_needs_blind_pairs_tolerance_and_complete_subjects(panel):
     assert "no_complete_measured_subject" in result["expansion"]["panel_reasons"]
 
 
+def test_sparse_blind_front_checks_shared_rows_without_reordering_measurements(panel):
+    x = nonlinear_panel(panel)
+    initial = fit_sparse_multiobjective(x)
+    front = initial["joint_test"]["blind_front"]
+    assert front["predicted_front"] == front["measured_front"] == ["x12"]
+    assert front["baseline_precision"] == 0.5
+    for layer in x["layers"]:
+        a, b = layer["observations"][-2:]
+        a["label"], b["label"] = b["label"], a["label"]
+    # An incomplete test subject must not leak into the shared front.
+    x["subjects"].append(dict(
+        x["subjects"][-1], sample_id="extra", task_id="extra", source_sha256=digest("extra"),
+    ))
+    rows = x["layers"][0]["observations"]
+    rows.append(dict(rows[-1], sample_id="extra", label=-20.0,
+                     label_evidence=dict(rows[-1]["label_evidence"], observation_id="extra")))
+    result = fit_sparse_multiobjective(x)
+    assert result["observed_pareto_ranks"] == initial["observed_pareto_ranks"]
+    front = result["joint_test"]["blind_front"]
+    assert front["rows"] == 2 and front["predicted_front"] == ["x12"]
+    assert front["measured_front"] == ["x13"] and front["recall"] == 0
+    assert "no_measured_front_hit_on_joint_test" in result["expansion"]["panel_reasons"]
+
+
 def test_disjoint_test_subjects_do_not_validate_joint_decisions(panel):
     x = nonlinear_panel(panel)
     high = x["layers"][1]
