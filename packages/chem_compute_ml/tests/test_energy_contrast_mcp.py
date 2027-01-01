@@ -78,6 +78,28 @@ def test_shared_material_oof_and_test_energy_contrast(
     assert changed["rows"]["s08"]["prediction"] == rows["s08"]["prediction"]
 
 
+def test_review_pairs_only_distinct_facets_with_common_context(
+    workflow: tuple[Path, Invoke, Invoke, Invoke],
+) -> None:
+    _, ml, _, _ = workflow
+    panel = _panel()
+    for i in (8, 9):
+        panel["subjects"][i].update(material_id="Pt", element="Pt")
+    for layer in panel["layers"]:
+        records = {r["sample_id"]: r for r in layer["observations"]}
+        records["s09"]["reaction_context"]["facet"] = "100"
+        records["s09"]["label"] = 0.2 if layer["key"] == "A" else 0.6
+    panel["energy_contrast"]["degeneracy_ev"] = .05
+    comparison = ml(panel)["receipt"]["energy_contrast"]
+    review, = comparison["facet_review"]
+    assert review["observed"] == "switch" and review["material_id"] == "Pt"
+    assert review["facet_sample_ids"] == {"111": ["s08"], "100": ["s09"]}
+    assert comparison["rows"]["s09"]["reaction_context"]["facet"] == "100"
+    for layer in panel["layers"]:
+        next(r for r in layer["observations"] if r["sample_id"] == "s09")["reaction_context"]["site"] = "top"
+    assert not ml(panel)["receipt"]["energy_contrast"]["facet_review"]
+
+
 def test_incompatible_reference_and_incomplete_context_cannot_pair(
     workflow: tuple[Path, Invoke, Invoke, Invoke],
 ) -> None:

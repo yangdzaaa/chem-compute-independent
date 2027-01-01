@@ -120,6 +120,13 @@
    不是在配对差值上重新拟合。残差为预测差减实测差。单层预测区间不能相减作为差值的校准区间。
    这些核查只比较声明，不核实配平或外部计算；不能据此声称动力学速率、活性或产物选择性。
 
+5. 问同一金属换晶面会不会换序时，同材料各面用相同 material_id、不同 sample_id，统一位点类型、条件和计量。
+   查 `energy_contrast.facet_review` 的 observed 与 predicted：switch 指有两个晶面分别明确支持相反方向，
+   unresolved 不证明换序；同面多个样本标 ambiguous_facet_replicates，不擅自择一。按 facet_sample_ids 回查
+   rows 的带符号差值和 reaction_context；opposite_sample_ids 是明确判反的样本。先查 test，再分开看
+   留组训练折。此清单只标出可配对的多晶面组中的换序、判反或不确定情形，清单为空不证明没有换序。
+   若要复算，先核对既有两支原始证据和预算；复核两个晶面各两个分支并非只需两项新计算，不自动加账。
+
 需要手算线性对照时，把 `"include_ridge_equations":true` 放进 `energy_contrast`。
 在 `receipt.energy_contrast.ridge_equations` 查看列顺序、原单位、斜率单位，以及
 `partitions` 的各折公式。按对应行的 `fold:N` 或 `test` 取截距，加上每项斜率乘未标准化特征，

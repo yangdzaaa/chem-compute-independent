@@ -947,6 +947,47 @@ def saved_layer_model(panel: JsonDict, key: str, expected: str) -> tuple[JsonDic
     )
 
 
+def _facet_review(rows: dict[str, JsonDict]) -> list[JsonDict]:
+    """Identify within-material order reversals, not a ranking or a job list."""
+    def order(directions: set[str | None]) -> str:
+        if {"left_lower", "right_lower"} <= directions:
+            return "switch"
+        if None in directions:
+            return "unscored"
+        return "unresolved" if "unresolved" in directions else "same_order"
+
+    grouped: dict[tuple, list[JsonDict]] = defaultdict(list)
+    for row in rows.values():
+        ctx = row["reaction_context"]
+        key = (row["material_id"], row["element"], row["split"], ctx["site"], ctx["conditions"],
+               ctx["stoichiometric_basis"])
+        grouped[key].append(row)
+
+    review = []
+    for (material, element, split, site, conditions, basis), members in grouped.items():
+        facets: dict[str, list[str]] = defaultdict(list)
+        for row in members:
+            facets[row["reaction_context"]["facet"]].append(row["sample_id"])
+        if len(facets) < 2:
+            continue
+
+        observed, predicted = (
+            order({row.get(field) for row in members}) if len(facets) == len(members)
+            else "ambiguous_facet_replicates"
+            for field in ("observed_direction", "predicted_direction")
+        )
+        wrong = [row["sample_id"] for row in members if
+                 {row["observed_direction"], row.get("predicted_direction")} == {"left_lower", "right_lower"}]
+        if observed == predicted == "same_order" and not wrong:
+            continue
+        review.append(dict(
+            material_id=material, element=element, split=split, site=site, conditions=conditions,
+            stoichiometric_basis=basis, facet_sample_ids=dict(facets), observed=observed,
+            predicted=predicted, opposite_sample_ids=wrong,
+        ))
+    return review
+
+
 def _energy_contrast(
     contrast: EnergyContrast, subjects: list[SparseSubject], layers: dict[str, JsonDict],
     labels: dict[str, dict[str, SparseObservation]], groups: dict[str, str],
@@ -996,9 +1037,11 @@ def _energy_contrast(
         if issues:
             excluded[sid] = issues
             continue
+        assert first.reaction_context is not None  # _context_issues checked both branches
         delta = subtract(first.label, second.label)
         point: JsonDict = dict(sample_id=sid, material_id=subject.material_id, parent_id=subject.parent_id,
                      group=groups[sid], split=subject.split, label=delta, observed_direction=direction(delta))
+        point.update(element=subject.element, reaction_context=first.reaction_context.model_dump())
         observations[sid] = point
         if subject.split == "calibration":
             point["unscored"] = "reserved_calibration"
@@ -1027,9 +1070,12 @@ def _energy_contrast(
     return dict(
         **contrast.model_dump(), operation="left_minus_right", unit="eV", incompatibilities=reasons,
         status="paired" if observations else "no_compatible_pairs",
+        facet_review=_facet_review(observations),
         rows=observations, excluded=excluded, oof=summary(paired["train"]), test=summary(paired["test"]),
         scope="Differences of separately fitted layer predictions, training medians and ridge baselines. "
-              "Shared declared context only; balance not verified. Not rates, activity or selectivity.",
+              "Shared declared context only; balance not verified. Facet review flags switches, sign errors "
+              "and uncertain comparisons among paired samples only; not a new budget or job list. "
+              "Not rates, activity or selectivity.",
     )
 
 
