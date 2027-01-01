@@ -18,6 +18,7 @@ from .aimd_sampling_export import _write_new_bundle, static_geometry, static_ord
 from .archive_bytes import read_pinned
 from .bias_report import _style
 from .interface_profile_statistics import Record, capture_profile, summarize
+from .msd_comparison import ObservationKeys, observation_keys
 
 _LIMIT = 32 * 1024**2
 _RDF_PAIR_FIELDS = ("reference_atoms", "eligible_neighbors_per_reference", "matches_reference_selection")
@@ -679,7 +680,7 @@ def compare_profiles(
     if motion_only and not msd_comparison:
         msd_comparison = dict(basis="nonaffine", component="total")
     rows: list[Record] = []
-    sample_sets: dict[str, set[str]] = {}
+    sample_sets: dict[str, list[ObservationKeys]] = {}
     reference_sites = None
     files: list[tuple[str, Any]] = []
     traces: list[tuple[str, Record]] = []
@@ -764,13 +765,7 @@ def compare_profiles(
                     reference_sites = sites
                 row["matches_reference_selection"] = sites == reference_sites
             if radial or msd_comparison:
-                from .msd_comparison import observation_keys
-
-                sample_sets[label] = {
-                    digest
-                    for run in profile["replicas"]
-                    for digest in observation_keys(run)
-                }
+                sample_sets[label] = [observation_keys(run) for run in profile["replicas"]]
                 row["shared_source_with"] = []
             if export_snapshots:
                 snapshots, row["snapshot_index"] = _snapshots(
@@ -784,7 +779,9 @@ def compare_profiles(
         row["source"] = sources[i]
         row["shared_geometry"] = []
         for prior in rows:
-            if (radial or msd_comparison) and sample_sets[label] & sample_sets[prior["label"]]:
+            if (radial or msd_comparison) and any(
+                a.overlaps(b) for a in sample_sets[label] for b in sample_sets[prior["label"]]
+            ):
                 row["shared_source_with"].append(prior["label"])
                 prior["shared_source_with"].append(label)
             fingerprints = {r.get("sampled_geometry_sha256") for r in prior["runs"]} - {None}

@@ -547,3 +547,37 @@ def test_windows_share_one_curve_not_replicas(power, expected_pct):
     first, last = signed["window_sensitivity"]["windows"]
     assert first["slope_nm2_ps"] < 0 and first["candidate_diffusion_cm2_s"] is None
     assert last["change_vs_first_pct"] is None
+
+
+@pytest.mark.parametrize(("offset", "spacing"), [(5, 1), (0, 2)])
+def test_offset_or_decimated_msd_copy_keeps_curves_not_replica_sem(tmp_path, offset, spacing):
+    from chem_compute_md.interface import analyze_segments
+    from chem_compute_md.interface_report import compare_profiles
+    from chem_compute_md.msd_comparison import compare_msd
+
+    _inputs(tmp_path)
+    source = tmp_path / "walk-a.trr"
+    copy = tmp_path / "cut.trr"
+    md = pytest.importorskip("mdtraj")
+    with md.open(str(source)) as reader:
+        offsets = reader.offsets
+    data = source.read_bytes()
+    copy.write_bytes(b"".join(
+        data[offsets[i]:offsets[i+1]] for i in range(offset, 60, spacing)
+    ))
+    args = dict(
+        topology=str(tmp_path / "top.gro"), detail="msd", discard_ps=0, stride=1,
+        block_frames=5, msd_block_max_lag_frames=4, msd_directional=dict(mobile_atoms=[1, 2]),
+    )
+    full = analyze_segments([str(source)], seed=11, chunk_frames=3, **args)
+    part = analyze_segments([str(copy)], seed=12, chunk_frames=20, **args)
+    assert full["block_msd"]["first_block_geometry_sha256"] != part["block_msd"]["first_block_geometry_sha256"]
+    settings = dict(basis="lab", component="total", shared_lags_only=True)
+    result = compare_msd([full, part], **settings)
+    assert result["status"] == "shared_replica_samples"
+    assert len(result["replicas"]) == 2 and not {"sem_nm2", "msd_nm2"} & result.keys()
+    report = compare_profiles(
+        [full, part], [dict(label="Full"), dict(label="Cut")], tmp_path / "report",
+        msd_comparison=settings,
+    )
+    assert report["conditions"][0]["shared_source_with"] == ["Cut"]

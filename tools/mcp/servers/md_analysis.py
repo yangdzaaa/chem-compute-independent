@@ -409,7 +409,7 @@ def tools() -> list[ToolSpec]:
                         "center":{"type":"integer","minimum":0,"description":"Zero-based center. Any atom within radius includes its whole molecule. For XTC/TRR detail=msd with extract and a complete molecular partition, indexed_snapshots[].shell is a finite cluster including the center molecule, in topology order (nm). Otherwise requires a surface atom, complete molecules and stride=1. Density mode reports exchange between saved observations and time-weighted C/N shell exposure."},"radius_nm":{"type":"number","exclusiveMinimum":0}},required=["center","radius_nm"]),
                     "replicas": {
                         "type": "array", "maxItems": 63,
-                        "description": "Independent repeats with common topology and selections, optionally with separate observation grids and final steps. Do not reuse segments or identical sampled coordinate and cell sequences across replicas, even after resegmentation. Supply each OpenMM receipt separately.",
+                        "description": "Independent repeats with common topology and selections, optionally with separate observation grids and final steps. Do not reuse segments or identical sampled coordinate and cell sequences across replicas, even after resegmentation. Supply each OpenMM receipt separately. MSD checks the first 32 selected XTC/TRR frames for shifted or regularly subsampled copies of a whole first block. No match does not establish independence.",
                         "items": object_schema(
                             {
                                 "paths": {"type": "array", "items": {"type": "string"}, "minItems": 1},

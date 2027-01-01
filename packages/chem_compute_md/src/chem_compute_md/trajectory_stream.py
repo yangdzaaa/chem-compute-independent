@@ -1582,6 +1582,15 @@ def density(
         # of chunking, filenames and restart boundaries. No extra frame reads.
         # Keep the raw digest above independent of imaging. A wrapped copy
         # may differ in every file yet contain the exact same periodic sites.
+        # Bound the extra hashing and receipt size. Never splice a new suffix
+        # onto a legacy checkpoint that lacks the beginning of the witness.
+        if lag is not None and selected < 32:
+            witnesses = msd_state.get("sample_prefix_sha256", [])
+            if len(witnesses) == selected:
+                msd_state["sample_prefix_sha256"] = witnesses + [
+                    sampled_geometry_digest("", coords[i:i+1], cell[i:i+1])
+                    for i in range(min(len(coords), 32 - selected))
+                ]
         if lag is not None and selected < width:
             from chem_compute_md.joint_blocks import periodic_prefix
 
@@ -2037,7 +2046,7 @@ def density(
         from chem_compute_md.msd_sites import record_sites
 
         record_sites(result["block_msd"], options, stride, direction, tracers, centers)
-        for key in ("first_block_geometry_sha256", "first_block_wrapped_sha256"):
+        for key in ("first_block_geometry_sha256", "first_block_wrapped_sha256", "sample_prefix_sha256"):
             if prefix := msd_state.get(key):
                 result["block_msd"][key] = prefix
         if step_clock and "step_interval" in cadence:

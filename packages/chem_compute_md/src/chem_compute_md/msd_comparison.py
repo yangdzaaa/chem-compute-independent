@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 
@@ -175,7 +175,30 @@ def _window_sensitivity(curve: Record, windows: list[list[float]]) -> Record:
     )
 
 
-def observation_keys(run: Record) -> set[str]:
+class ObservationKeys(NamedTuple):
+    sources: set[str]
+    samples: list[str]
+    width: int
+
+    def contains_block(self, other: ObservationKeys) -> bool:
+        """Match an entire first MSD block at a constant stride, not one shared start."""
+        n = other.width
+        if not 2 <= n <= min(len(self.samples), len(other.samples)):
+            return False
+        block = other.samples[:n]
+        if len(set(block)) < 2:
+            return False
+        return any(
+            self.samples[start:start+n*stride:stride] == block
+            for start, sample in enumerate(self.samples) if sample == block[0]
+            for stride in range(1, (len(self.samples) - 1 - start) // (n - 1) + 1)
+        )
+
+    def overlaps(self, other: ObservationKeys) -> bool:
+        return bool(self.sources & other.sources) or self.contains_block(other) or other.contains_block(self)
+
+
+def observation_keys(run: Record) -> ObservationKeys:
     """Positive evidence of reuse only. A different digest cannot prove independence."""
     segments = run.get("verified_segments_sha256", [])
     binding = run.get("openmm_binding") or run.get("gromacs_binding")
@@ -185,7 +208,10 @@ def observation_keys(run: Record) -> set[str]:
     for key in ("first_block_geometry_sha256", "first_block_wrapped_sha256"):
         if prefix := run.get("block_msd", {}).get(key):
             keys.add("first_block:" + prefix)
-    return keys
+    block = run.get("block_msd", {})
+    samples = block.get("sample_prefix_sha256", [])[:32]
+    origins = block.get("origins_per_block")
+    return ObservationKeys(keys, samples, origins[0] + 1 if samples and origins else 0)
 
 
 def condition_lags(rows: list[Record]) -> Record:
@@ -362,11 +388,11 @@ def compare_msd(
             [members[j]["seed"], members[i]["seed"]]
             for i, keys in enumerate(evidence)
             for j in range(i)
-            if keys & evidence[j]
+            if keys.overlaps(evidence[j])
         ]
         if overlaps:
             result["scope"] += (
-                " Shared verified trajectory segment or matching first sampled MSD block (raw or wrapped). "
+                " Shared verified segment or matching first MSD block (raw, wrapped or regularly subsampled). "
                 "Individual curves only; do not treat these seeds as independent."
             )
             return dict(
