@@ -80,6 +80,27 @@ def vasp_task_family_matrix(arguments: JsonDict) -> JsonDict:
     }
 
 
+def _zero_coverage_control(candidate: LocalModelCandidate) -> bool:
+    """A bare member of a coverage series needs both a declaration and matching atom roles."""
+    if candidate.operation != "adsorbate_coverage_enumeration":
+        return False
+    meta = candidate.metadata
+    count = meta.get("coverage_site_count")
+    fraction = meta.get("coverage_fraction")
+    density = meta.get("adsorbates_per_nm2")
+    sites = meta.get("site_ids")
+    bare = all(atom.role == "substrate" for atom in candidate.structure.atom_identity)
+    if not bare and 0 not in (count, fraction, density) and sites != []:
+        return False
+    if not (
+        bare and type(count) is int and count == 0 and sites == []
+        and type(fraction) in (int, float) and fraction == 0
+        and type(density) in (int, float) and density == 0
+    ):
+        raise ValueError("modeling_candidate_zero_coverage_metadata_or_roles_mismatch")
+    return True
+
+
 def _modeling_candidate(
     arguments: JsonDict, *, direct_masks: list[list[bool]] | None = None,
 ) -> tuple[bytes, JsonDict, JsonDict]:
@@ -127,7 +148,11 @@ def _modeling_candidate(
             details["candidate_warnings"] = list(candidate.warnings)
         settings: JsonDict = {"periodic_boundary_flags": physical}
     else:
-        if (candidate.operation, family) not in {
+        zero_coverage = _zero_coverage_control(candidate)
+        if zero_coverage:
+            if family != "slab" or optional_string(arguments.get("system_type")) not in (None, "slab"):
+                raise ValueError("zero_coverage_control_requires_slab")
+        elif (candidate.operation, family) not in {
             ("slab_generation", "slab"), ("adsorbate_coverage_enumeration", "adsorption"),
         }:
             raise ValueError("modeling_candidate_requires_matching_slab_or_adsorption_task")
@@ -150,6 +175,8 @@ def _modeling_candidate(
         if not substrate or (family == "adsorption" and not adsorbate):
             raise ValueError("modeling_candidate_requires_identified_surface_groups")
         details = {"adsorbate_indices_1based": adsorbate, "slab_indices_1based": substrate}
+        if zero_coverage:
+            details.update(zero_coverage_control=True, source_structure_ref=candidate.source_structure_ref)
         settings = {"periodic_boundary_flags": physical, "adsorbate_indices": adsorbate, "slab_indices": substrate}
     try:
         buf = StringIO()

@@ -114,7 +114,8 @@ def vasp_structure_selection_properties() -> JsonDict:
                 "the resulting lattice periodicity is already mapped. "
                 "Local slab or adsorption: pass one unchanged candidates[i] from "
                 "vasp_modeling_slab_candidates or vasp_modeling_adsorbate_candidates instead "
-                "of structure_path. Confirm periodic_boundary_flags=[true,true,false] for a "
+                "of structure_path. Use task_family=slab for an explicit zero-coverage substrate-only "
+                "control and adsorption for occupied candidates. Confirm periodic_boundary_flags=[true,true,false] for a "
                 "slab simulated in a three-periodic cell. Returns inline POSCAR preview."
             ),
             "required": ["structure", "candidate_id", "operation", "output_sha256"],

@@ -116,7 +116,7 @@ def test_copper_slab_and_co_candidate_to_input_bundle(tmp_path):
             pbc=(False, False, False),
         )
 
-        def generate(source):
+        def generate(source, coverages):
             return run(
                 "vasp_modeling_adsorbate_candidates",
                 request_id="co",
@@ -127,12 +127,12 @@ def test_copper_slab_and_co_candidate_to_input_bundle(tmp_path):
                 orientation_anchor_index=0,
                 distance_angstrom=1.8,
                 surface_supercell=[3, 3, 1],
-                coverage_fractions=[1 / 9],
-                max_configurations=2,
+                coverage_fractions=coverages,
+                max_configurations=len(coverages),
                 retain_equivalent_seeds=True,
-            )["candidates"][0]
+            )["candidates"]
 
-        candidate = generate(slab["structure"])
+        candidate = generate(slab["structure"], [1 / 9])[0]
         options["task_family"] = "adsorption"
         plan = run(recommend, **options, modeling_candidate=candidate)
         assert plan["modeling_source"]["adsorbate_indices_1based"] == [28, 29]
@@ -172,7 +172,41 @@ def test_copper_slab_and_co_candidate_to_input_bundle(tmp_path):
         source = LocalStructureSnapshot.model_validate(slab["structure"])
         bottom = int(np.argmin(np.asarray(source.fractional_coordinates)[:, 2]))
         fixed = source.model_copy(update={"constraints": ((bottom,),)})
-        constrained = generate(fixed.model_dump(mode="json"))
+        control, constrained, dense = generate(fixed.model_dump(mode="json"), [0, 1 / 9, 2 / 9])
+        slab_options = dict(options, task_family="slab")
+        for c, opts in (
+            (control, options),
+            (control, dict(slab_options, system_type="slab_adsorbate")),
+            (control, dict(slab_options, adsorbate_indices=[1])),
+            (dict(control, metadata={}), slab_options),
+            (dict(control, metadata={**control["metadata"], "coverage_site_count": False}), slab_options),
+            (dict(control, metadata=dense["metadata"]), slab_options),
+            (dict(dense, metadata=control["metadata"]), slab_options),
+            (dict(dense, metadata=control["metadata"]), options),
+        ):
+            assert run(recommend, **opts, modeling_candidate=c)["status"] == "BLOCK"
+        meshes = []
+        for n, c in enumerate([control, constrained, dense]):
+            opts = options if n else slab_options
+            entry = run(recommend, **opts, modeling_candidate=c)
+            identity = entry["modeling_source"]
+            assert identity.get("zero_coverage_control", False) == (n == 0)
+            assert identity["slab_indices_1based"] == list(range(1, 28))
+            assert identity["adsorbate_indices_1based"] == list(range(28, 28 + 2 * n))
+            preview_params = entry["application_plan"]["preview_parameters"]
+            preview_atoms = read(StringIO(preview_params["poscar_content"]), format="vasp")
+            assert preview_atoms.get_chemical_symbols() == ["Cu"] * 27 + ["C", "O"] * n
+            assert preview_atoms.constraints[0].get_indices().tolist() == list(range(9))
+            np.testing.assert_allclose(
+                preview_atoms.get_scaled_positions(wrap=False)[:27],
+                control["structure"]["fractional_coordinates"], atol=1e-12,
+            )
+            compiled = run(compiler, **args, **preview_params)
+            assert compiled["status"] == "preview" and not destination.exists()
+            assert compiled["task_family"] == opts["task_family"]
+            assert compiled["structure_identity"]["planned_sha256"] == entry["structure_sha256"]
+            meshes.append(compiled["kpoints_plan"]["verification"]["actual"]["mesh"])
+        assert meshes[0] == meshes[1] == meshes[2]
         ready = run(recommend, **options, modeling_candidate=constrained)
         handoff = ready["application_plan"]["preview_parameters"]
         assert "selective_dynamics_policy" not in handoff
