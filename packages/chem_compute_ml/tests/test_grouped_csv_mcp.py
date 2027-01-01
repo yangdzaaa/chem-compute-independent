@@ -634,3 +634,42 @@ def test_aligned_mixed_export_preserves_primary_records_without_model(
         assert ml(dict(parity, scope="out_of_fold"))["receipt"]["export"]["evaluated_rows"] == 16
         receipt["candidates"].pop()
         assert "aligned_csv_candidate_mismatch" in ml(dict(parity, **_save(tmp_path / "lost.json", fit)))["message"]
+
+
+def test_candidate_export_keeps_supported_bounds_without_chemistry_columns(tmp_path: Path) -> None:
+    settings, rows = _table(tmp_path / "training.csv")
+    context = dict(element="Ni", species="H", reference="half H2", settings_hash="fixture")
+    for i, row in enumerate(rows):
+        row.update(**context, split="train" if i < 16 else "calibration" if i < 24 else "test")
+    settings.update(export_model=True, coverage=.5)
+    _write(settings, rows)
+    candidates = [dict(sample_id=k, width=x, width_unit="eV", strain=x*x, strain_unit="1")
+                  for k, x in [("001", .65), ("1e4", 11.)]]
+    pool = dict(csv_path=str(tmp_path / "new.csv"), target=settings["target"], export_format="csv")
+    _write(dict(rows=pool), candidates)
+    with _server(tmp_path) as ml:
+        trained = ml(settings)
+        query = dict(
+            operation="predict_grouped_v1", artifact=_save(tmp_path / "trained.json", trained),
+            expected_sha256=trained["receipt"]["artifact_sha256"], candidates=pool, features=settings["features"],
+            interval_policy="supported_only", interval_contexts={r["sample_id"]: context for r in candidates},
+            cache_policy="use",
+        )
+        complete = ml(query)["receipt"]
+        compact = ml(dict(query, compact=True))["receipt"]
+        assert "predictions" not in compact
+        exported = compact["candidate_table"]["export"]["content"]
+        assert exported == complete["candidate_table"]["export"]["content"]
+        supported, outside = list(csv.DictReader(io.StringIO(exported)))
+        assert supported["sample_id"] == "id:001" and supported["unit"] == "unit:eV"
+        assert supported["interval_status"] == "empirical_radius" and float(supported["interval_nominal"]) == .5
+        for bound in ("lower", "upper"):
+            assert float(supported["interval_" + bound]) == complete["predictions"][0][bound]
+            assert not outside["interval_" + bound]
+        assert outside["interval_status"] == "withheld" and outside["sample_id"] == "id:1e4"
+        assert "descriptor_support_outside_or_unverified" in json.loads(outside["interval_reasons"])
+        diagnostic = ml(dict(query, interval_policy="diagnostic", interval_contexts={}))["receipt"]
+        assert "lower" in diagnostic["predictions"][1]
+        content = diagnostic["candidate_table"]["export"]["content"]
+        assert "interval_lower" not in content
+        assert all(row["interval_status"] == "diagnostic_only" for row in csv.DictReader(io.StringIO(content)))

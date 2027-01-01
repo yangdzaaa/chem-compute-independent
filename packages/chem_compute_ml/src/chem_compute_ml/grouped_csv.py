@@ -569,12 +569,20 @@ def candidate_export(receipt: JsonDict, audit: JsonDict, offset: int) -> JsonDic
     if any(row.get("structure_sha256") for row in audit["records"]):
         structural.append("structure_sha256")
     context = any("training_element_status" in row for row in audit["records"])
+    # Explicit supported_only decisions may use separately supplied contexts.
+    # Keep them when compact mode removes predictions; don't expose the
+    # default diagnostic bounds as supported candidate intervals.
+    intervals = any("interval_evidence" in row for row in receipt["predictions"])
+    diagnostic = not intervals and any("lower" in row for row in receipt["predictions"])
+    show_status = context or intervals or diagnostic
     writer.writerow([
         "csv_record_number", *keys, "source_sha256", "target", "unit", "prediction",
         "parent_scope", "training_family_overlap", "linked_partitions", "descriptor_support",
         "outside_features", "nearest_distance", "file_sha256", "model_sha256",
         *(["joined_input_sha256"] if joined else []), *structural,
-        *(["element", "species", "training_element_status", "interval_status", "interval_reasons"] if context else []),
+        *(["element", "species", "training_element_status"] if context else []),
+        *(["interval_status", "interval_reasons"] if show_status else []),
+        *(["interval_nominal", "interval_lower", "interval_upper"] if intervals else []),
     ])
     for index, (row, prediction, domain) in enumerate(zip(
         audit["records"], receipt["predictions"], receipt["domain"], strict=True,
@@ -595,9 +603,12 @@ def candidate_export(receipt: JsonDict, audit: JsonDict, offset: int) -> JsonDic
             *("sha256:" + row[k] if row.get(k) else "" for k in structural),
             *([
                 *("id:" + row[k] if row.get(k) else "" for k in ("element", "species")),
-                row.get("training_element_status", "unknown"), evidence.get("status", "not_assessed"),
-                json.dumps(evidence.get("reasons", [])),
+                row.get("training_element_status", "unknown"),
             ] if context else []),
+            *([evidence.get("status", "diagnostic_only" if diagnostic else "not_assessed"), json.dumps(evidence.get("reasons", []))]
+              if show_status else []),
+            *([receipt["calibration"].get("nominal"), prediction.get("lower"), prediction.get("upper")]
+              if intervals else []),
         ])
         if data.tell() > MAX_TABLE_BYTES:
             raise ValueError("candidate_export_too_large_use_smaller_page")
@@ -608,5 +619,7 @@ def candidate_export(receipt: JsonDict, audit: JsonDict, offset: int) -> JsonDic
         format="csv", media_type="text/csv", content=content, sha256=hashlib.sha256(content.encode()).hexdigest(),
         scope=("Requested review IDs only. " if audit.get("review_only") else "Current prediction page only. ")
               + "Typed text prefixes protect spreadsheet identifiers. "
-              "No observations, validation, selection or submission.",
+              "No observations, validation, selection or submission."
+              + (" Nominal group coverage is not verified on these candidates. Bounds use target units."
+                 if intervals else ""),
     )

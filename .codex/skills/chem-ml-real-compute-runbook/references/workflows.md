@@ -287,7 +287,7 @@ request["additional_batches"].append({**source, "labels": new_labels})
 ```
 
 - `candidate_table.export.content` 仅列当前页预测。另一个独立候选表也可使用 `export_format="csv"`，此时去掉 `from_training_table`、明确提供原 `features`，只交无响应列的候选表。
-- **只要点预测表**：在上例 `request` 中加 `"compact":true`。CSV 字节不变；不重复返回 `predictions`、`domain` 和 `candidate_table.records`。表的行数见 `candidate_table.export.rows`；`count` 和 `domain_summary` 仍指完整候选池。需要逐行区间和详细依据时去掉 `compact`。
+- **只要点预测表**：在上例 `request` 中加 `"compact":true`。CSV 字节不变；不重复返回 `predictions`、`domain` 和 `candidate_table.records`。表的行数见 `candidate_table.export.rows`；`count` 和 `domain_summary` 仍指完整候选池。显式使用 `interval_policy="supported_only"` 时表中保留状态和原因；只有有支持的行给出目标单位下的上下界。`interval_nominal` 是校准时设定的名义组覆盖率，并非新候选已验证的覆盖率。默认诊断性区间只标 `diagnostic_only`，上下界不写入表。
 - 合并多张描述符 CSV 时，`joined_input_sha256` 绑定主表和所有附表；任一来源变化请从第一页重新核对。
   `compact=true` 分页或只看指定 ID 时，附表返回 `record_numbers_by_primary_record`：
   主表逻辑记录号（字符串）→ 此附表逻辑记录号，包括本页和另行指定复核的行。表头均计为 1。
