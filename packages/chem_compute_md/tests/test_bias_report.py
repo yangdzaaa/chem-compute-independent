@@ -109,7 +109,7 @@ def test_pmf_report_stdio(tmp_path):
         assert source["time_range_ps"] == [0, 127] and source["samples"] == 128
         assert source["effective_samples"] > 0
     assert result["sources"][0]["duplicates_removed"] == 1
-    _, alternate = _read(tmp_path / "wham", wham)
+    wham_rows, alternate = _read(tmp_path / "wham", wham)
     assert "colvar_segment_state" not in alternate["result"]
     assert alternate["result"]["probability_mass"] == pytest.approx(np.insert(mass, 2, 0))
     assert [int(row["counts"]) for row in rows] == [32, 96, 0, 96, 32]
@@ -121,6 +121,8 @@ def test_pmf_report_stdio(tmp_path):
         pmf - pmf[0], abs=1e-9
     )
     assert float(rows[0]["relative_block_ci95_high_kj_mol"]) == 0
+    _check_relative(root, rows, "block")
+    _check_relative(tmp_path / "wham", wham_rows, "block")
     plot = ScientificPlot.model_validate_json((root / "pmf.plot.json").read_bytes())
     assert plot.datasets[0].source.source_sha256 == receipt["file_sha256"]["analysis.json"]
     axis = build_figure(plot).axes[0]
@@ -157,6 +159,7 @@ def test_rbias_uses_source_units_and_density(tmp_path):
     reply = write_profile_report(dest, options, result, {}, False)
     rows, analysis = _read(dest, reply["report"])
     assert reply["weight_ess"] == pytest.approx(1.6)
+    assert not (dest / "pmf-relative.png").exists()
     assert reply["report"]["cv_unit"] == "nm"
     assert analysis["inputs"]["colvar"]["energy_unit"] == "kcal/mol"
     assert float(rows[0]["probability_mass"]) == pytest.approx(0.25)
@@ -184,3 +187,60 @@ def test_replica_intervals_do_not_describe_pooled_pmf(tmp_path):
     assert float(rows[1]["relative_replica_sem_kj_mol"]) == pytest.approx(RT * np.log(3))
     plot = ScientificPlot.model_validate_json((dest / "pmf.plot.json").read_bytes())
     assert all(p.error is None and p.error_low is None for p in plot.datasets[0].points)
+    mean = _check_relative(dest, rows, "replica")
+    assert mean[1].y == pytest.approx(0, abs=1e-8)
+    assert mean[1].error_high == pytest.approx(12.706204736 * RT * np.log(3))
+
+
+def _check_relative(root, rows, kind):
+    plot = ScientificPlot.model_validate_json((root / "pmf-relative.plot.json").read_bytes())
+    assert f"2 {kind}s" in plot.title and "95%" in plot.title
+    assert "bin 0" in plot.y_axis.label and plot.y_axis.unit == "kJ/mol"
+    dataset = plot.datasets[0]
+    assert (
+        dataset.source.source_sha256 == hashlib.sha256((root / "pmf.csv").read_bytes()).hexdigest()
+    )
+    assert (root / "pmf-relative.png").read_bytes().startswith(b"\x89PNG")
+    axis = build_figure(plot).axes[0]
+    bars = axis.collections[-1].get_segments()
+    prefix = f"relative_{kind}"
+    for point, row, bar in zip(dataset.points, rows, bars, strict=True):
+        assert point.x == float(row[f"center [{dataset.x_unit}]"])
+        if not row[f"{prefix}_mean_kj_mol"]:
+            assert point.y is point.error_low is point.error_high is None and not len(bar)
+            continue
+        assert point.y == float(row[f"{prefix}_mean_kj_mol"])
+        limits = [float(row[f"{prefix}_ci95_{key}_kj_mol"]) for key in ("low", "high")]
+        np.testing.assert_allclose(bar, [[point.x, limits[0]], [point.x, limits[1]]], atol=1e-12)
+    return dataset.points
+
+
+def test_partial_replica_support_is_a_gap_only_in_relative_plot(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools" / "mcp"))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    from mcp_router_call import chem_compute_call_tool
+
+    windows = []
+    for index, counts in enumerate(((15, 8, 3, 9), (5, 2, 7, 9), (4, 0, 18, 14), (12, 0, 1, 4))):
+        values = np.repeat((-160, -70, 10, 129), counts)
+        windows.append(dict(center=(-160, 129)[index % 2], k=0.0001, samples=values.tolist()))
+    opts = dict(
+        temperature_k=300,
+        cv_unit="deg",
+        period=360,
+        windows=windows,
+        reference_bin=0,
+        edges=[-180, -110, -15, 45, 180],
+        project_root=str(tmp_path),
+        execute=True,
+        report=dict(destination="pmf"),
+    )
+    response = chem_compute_call_tool(dict(server="md-analysis", tool=TOOL, arguments=opts))
+    assert response["status"] == "ok", str(response)[:400]
+    root = tmp_path / "pmf"
+    rows, _ = _read(root, response["result"]["report"])
+    assert rows[1]["contributing_replicas"] == "1"
+    assert float(rows[1]["pmf_kj_mol"]) > 0
+    points = _check_relative(root, rows, "replica")
+    assert points[1].x == -62.5 and points[1].y is None
+    assert points[2].y < 0 and float(rows[2]["pmf_kj_mol"]) == 0

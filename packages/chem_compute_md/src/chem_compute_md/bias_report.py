@@ -113,6 +113,53 @@ def _plot(result: Record, centers: list[float], digest: str) -> ScientificPlot:
     )
 
 
+def _relative_plot(result: Record, base: ScientificPlot, table: bytes) -> ScientificPlot:
+    """Intervals describe aligned differences, not the minimum-shifted pooled PMF."""
+    stats = result.get("replica_uncertainty", result)
+    kind = "replica" if "replica_uncertainty" in result else "block"
+    n = len(stats["replicas"]) if kind == "replica" else stats["blocks"]
+    reference = stats["reference_bin"]
+    key = "relative_mean_kj_mol" if kind == "replica" else "relative_block_mean_kj_mol"
+    points = []
+    for point, mean, interval in zip(
+        base.datasets[0].points, stats[key], stats["relative_ci95_kj_mol"], strict=True
+    ):
+        points.append(
+            dict(
+                point_id=point.point_id,
+                x=point.x,
+                y=mean,
+                error_low=mean - interval[0] if interval else None,
+                error_high=interval[1] - mean if interval else None,
+            )
+        )
+    return ScientificPlot.model_validate(
+        dict(
+            figure_id="pmf-relative",
+            title=f"Mean PMF difference ({n} {kind}s, Student 95% CI)",
+            x_axis=base.x_axis,
+            y_axis=dict(label=f"PMF difference from bin {reference}", unit="kJ/mol"),
+            style=_style(),
+            datasets=[
+                dict(
+                    dataset_id="pmf-relative",
+                    label=f"Mean over {kind}s",
+                    x_unit=result["cv_unit"],
+                    y_unit="kJ/mol",
+                    points=points,
+                    style=dict(color="#924714", marker="circle", marker_size_pt=5, width_pt=1.6),
+                    source=dict(
+                        engine=result["method"],
+                        source_sha256=hashlib.sha256(table).hexdigest(),
+                        source_ref=dict(file="pmf.csv", column=f"relative_{kind}_mean_kj_mol"),
+                        data_note=f"{stats['interval_method']}. Zero-based reference bin {reference}; requires support in all {n} {kind}s. Gaps are incomplete support. Intervals assume independent {kind}s and do not describe the pooled PMF.",
+                    ),
+                )
+            ],
+        )
+    )
+
+
 def _surface_table(result: Record) -> bytes:
     stream = io.StringIO(newline="")
     writer = csv.writer(stream)
@@ -241,14 +288,23 @@ def write_profile_report(
     else:
         centers = [(lo + hi) / 2 for lo, hi in pairwise(result["edges"])]
         plot = _plot(result, centers, hashlib.sha256(data).hexdigest())
+        table = _table(result, centers)
         files.extend(
             [
-                ("pmf.csv", _table(result, centers)),
+                ("pmf.csv", table),
                 ("pmf.plot.json", plot.model_dump_json(exclude_none=False).encode()),
                 ("pmf.png", render_plot(plot, dpi=160)),
             ]
         )
         stats = result.get("replica_uncertainty", result)
+        if "relative_ci95_kj_mol" in stats:
+            relative = _relative_plot(result, plot, table)
+            files.extend(
+                [
+                    ("pmf-relative.plot.json", relative.model_dump_json().encode()),
+                    ("pmf-relative.png", render_plot(relative, dpi=160)),
+                ]
+            )
         grid = dict(
             cv_unit=result["cv_unit"],
             period=result["period"],
