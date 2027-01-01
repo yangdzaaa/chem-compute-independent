@@ -630,7 +630,11 @@ def trajectory(initial, final, p, snapshots):
     events = []
     step_max = []
     path = 0.0
-    displacement = np.zeros_like(prev)
+    stable = _group(p.get("stable_indices", slab), len(initial))
+    if not set(stable) <= set(slab):
+        raise ValueError("stable_indices_must_be_in_slab")
+    drift = np.zeros(3)
+    aligned = np.zeros_like(prev)
     fmax = []
     changed = False
     separated = False
@@ -643,7 +647,16 @@ def trajectory(initial, final, p, snapshots):
         a = initial.copy()
         a.positions[:] = sample["positions"]
         vectors, lengths = find_mic(a.positions - prev, a.cell, a.pbc)
-        displacement += vectors
+        # Independent shortest images can straddle opposite sides of the
+        # half-cell cut during rigid translation. As in VASP endpoint alignment,
+        # unwrap the stable rows around one shift before averaging. Accumulate
+        # relative increments, not a wrapped endpoint, to retain multi-step hops.
+        anchor = vectors[stable[0]]
+        relative, _ = find_mic(vectors[stable] - anchor, a.cell, a.pbc)
+        translation, _ = find_mic(anchor + relative.mean(axis=0), a.cell, a.pbc)
+        drift += translation
+        aligned += find_mic(vectors - translation, a.cell, a.pbc)[0]
+        # Raw path diagnostics remain in the original simulation frame.
         step_max.append(float(lengths.max()))
         path += float(np.linalg.norm(vectors))
         current = describe(a, p)
@@ -703,11 +716,6 @@ def trajectory(initial, final, p, snapshots):
             )
         previous = current
         prev = a.positions
-    stable = _group(p.get("stable_indices", slab), len(a))
-    if not set(stable) <= set(slab):
-        raise ValueError("stable_indices_must_be_in_slab")
-    drift = displacement[stable].mean(axis=0)
-    aligned = displacement - drift
     shift = np.average(aligned[ads], axis=0, weights=a.get_masses()[ads])
 
     def rmsd(ids):

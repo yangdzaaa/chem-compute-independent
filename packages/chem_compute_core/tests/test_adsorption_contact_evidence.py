@@ -239,3 +239,37 @@ def test_initial_clash_outside_required_bridge_cannot_qualify_relaxed_pose(tmp_p
     assert row["endpoint_identity"]["retain_original_label"] is False
     assert row["endpoint_identity"]["original_species_status"] == "declared_checks_passed"
     assert comparison["retain_original_label"] is False
+
+
+def test_half_cell_drift_separates_layer_motion_from_reconstruction(tmp_path):
+    args, atoms = _args(tmp_path, "NCO")
+    atoms.set_constraint()
+    args["fixed_layer_indices"] = []
+    args["adsorption"]["layers"] = [[2], [0, 1]]
+    full = dict(path=_save(tmp_path, "full", atoms), target_indices=list(range(6)))
+    clean = dict(path=_save(tmp_path, "clean", atoms[[2, 0, 1]]),
+                 target_indices=[2, 0, 1], clean_slab=True)
+    # A tiny differential displacement straddles the MIC cut at ±7 Å.
+    atoms.positions += [7, 0, 0]
+    atoms.positions[0, 0] -= 0.001
+    atoms.positions[1, 0] += 0.001
+    atoms.positions[1] -= atoms.cell[0]
+    atoms.positions[3:] += atoms.cell[1]
+    with _router(tmp_path) as run:
+        path = _save(tmp_path, "drift", atoms)
+        for reference in (full, clean):
+            row = run(PREFLIGHT, dict(args, structure_path=path, reference=reference))
+            review = row["reference_comparison"]
+            assert review["substrate_rmsd_A"] == pytest.approx(0.001 * np.sqrt(2 / 3))
+            assert abs(review["substrate_drift_A"][0]) == pytest.approx(7)
+            assert review["layer_rmsd_A"] == pytest.approx([0, 0.001], abs=1e-10)
+            assert not review["events"]
+            if reference is full:
+                assert review["site_migration_A"] < 1e-10
+                assert review["adsorbate_rmsd_A"] < 1e-10
+        atoms.positions[1, 0] += 1.4
+        path = _save(tmp_path, "rebuilt", atoms)
+        row = run(PREFLIGHT, dict(args, structure_path=path, reference=clean))
+        review = row["reference_comparison"]
+        assert review["events"] == [{"changes": ["possible_reconstruction"]}]
+        assert review["substrate_rmsd_A"] > 0.2
