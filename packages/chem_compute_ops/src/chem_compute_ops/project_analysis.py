@@ -85,6 +85,16 @@ class ProjectAnalysisService:
 
         params=request["parameters"]
         engine=request["engine"]
+        workload = "workload_review" in params
+        if workload:
+            # Resolve the pinned selection with coordinates for in-memory deck
+            # comparison only. Never enter a writer or follow-up dispatch.
+            if (params.get("review_only") is not True or "selection" not in params
+                    or {"optimization_selection", "optimization_source", "single_point_selection",
+                        "template_source", "checkpoint", "freeze_coordinates", "modredundant",
+                        "preview_scene", "basis_block", "ecp_block"} & params.keys()):
+                raise ValueError("workload_requires_review_only_selection_and_plain_optimization")
+            params = dict(params, review_only=False)
         checkpoint = params.get("checkpoint", False)
         if "old_checkpoint" in params or ("checkpoint" in params and engine != "gaussian"):
             raise ValueError("candidate_requires_new_gaussian_checkpoint_only")
@@ -151,6 +161,15 @@ class ProjectAnalysisService:
                     "blockers": ["candidate_explicit_masses_require_geometry_only_mass_sha256"],
                 }}
         writer = writers[engine]
+        if workload:
+            from .molecular_summaries import optimization_workload
+
+            plan = optimization_workload(self, request, params, rows, writer, suffix)
+            return {"status": "ok", "result": {
+                **metadata, "review_only": True, "status": "complete", "workload": plan,
+                "source_path": request["source_path"], "source_sha256": digest, "engine": engine,
+                "scientifically_qualified": False,
+            }}
         if "template_source" in params:
             allowed = {"template_source", "smiles", "charge", "multiplicity", "rmsd_angstrom",
                        "expected_sha256", "atom_maps", "degeneracies", "skip_invalid_frames",

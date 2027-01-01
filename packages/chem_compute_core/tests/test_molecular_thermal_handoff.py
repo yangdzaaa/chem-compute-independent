@@ -8594,6 +8594,80 @@ def test_cross_engine_oh_candidate_respects_spin_multiplicity_alias(analysis, so
     assert again["artifact"]["sha256"] == job["artifact"]["sha256"]
 
 
+@pytest.mark.parametrize("engine", ["orca", "gaussian"])
+def test_review_optimization_workload_rechecks_decks_and_outputs_without_dispatch(analysis, engine):
+    root, call = analysis
+    stem = "inventory-" + engine
+    source = root / (stem + ".xyz")
+    source.write_text("".join(f"2\nOH\nO 0 0 0\nH {length} 0 0\n" for length in (0.94, 0.97, 1.04)))
+    options = _example(engine, "optimized_inputs")["parameters"]
+    del options["optimization_source"]
+    policy = {key: options.pop(key) for key in ("electronic_model", "single_point_model", "spin_tolerance")}
+    policy.update(sources=[], geometry_review={"rmsd_angstrom": 0.001})
+    route = "keywords" if engine == "orca" else "route"
+    options[route] = "HF def2-SVP Opt" if engine == "orca" else "#p HF/def2-SVP Opt"
+    options.update(rmsd_angstrom=0.001, charge=0, multiplicity=2)
+
+    def invoke(**changes):
+        return call(operation="conformer_inputs", source_path=source.name, output_stem=stem,
+                    engine=engine, parameters={**options, **changes})
+
+    review = invoke(review_only=True)
+    options["selection"] = review["selection"]
+
+    def audit():
+        result = invoke(review_only=True, workload_review=policy)
+        assert result["review_only"] and not result["scientifically_qualified"]
+        return result["workload"]
+
+    empty = audit()
+    assert empty["identical_input_count"] == 0 and empty["unresolved_optimization_count"] == 3
+    assert not list(root.glob(stem + "-*"))
+    assert invoke(workload_review=policy)["status"] == "blocked"
+    prepared = invoke()
+    expected = [row["candidate_id"] for row in prepared["candidates"]]
+    assert len(expected) == 3
+    spec = _example(engine, "thermal_sources")["parameters"]["sources"][0]
+    # Two distinct starting geometries reach the same optimized geometry.
+    for i in (1, 0):
+        name = f"{stem}-{i}.out"
+        (root / name).write_text(_outputs(engine, expected[i])[0][0])
+        policy["sources"].append(dict(spec, candidate_id=expected[i], path=name))
+    partial = audit()
+    assert partial == audit()
+    assert partial["identical_input_count"] == 3 and partial["ready_optimization_count"] == 2
+    assert partial["reviewed_representative_input_ids"] == [expected[1]]
+    assert partial["additional_job_upper_bounds"] == {"optimization": 1, "frequency": 2, "single_point": 2}
+    assert partial["candidates"][2]["reason"] == "no_output_supplied"
+    assert partial["next_action"] == "check_active_jobs_and_recover_logs_before_submission"
+    first = root / policy["sources"][0]["path"]
+    first.write_text(_outputs(engine, expected[0])[0][0])
+    wrong = audit()
+    assert wrong["ready_optimization_count"] == 1
+    assert wrong["candidates"][1]["reason"] == "candidate_title_missing_or_mismatched"
+    first.write_text(_outputs(engine, expected[1])[0][0])
+    name = stem + "-last.out"
+    (root / name).write_text(_outputs(engine, expected[2])[0][0].replace("0.97", "1.04"))
+    policy["sources"].append(dict(spec, candidate_id=expected[2], path=name))
+    complete = audit()
+    assert complete["ready_optimization_count"] == 3
+    assert complete["additional_job_upper_bounds"] == {"optimization": 0, "frequency": 2, "single_point": 2}
+    before = {path: path.read_bytes() for path in root.glob(stem + "-*")}
+    for model in ("electronic_model", "single_point_model"):
+        policy[model].update(environment="Water", solvation_model="CPCM")
+    options[route] += " CPCM(Water)" if engine == "orca" else " SCRF=(CPCM,Solvent=Water)"
+    changed = audit()
+    assert changed["ready_optimization_count"] == changed["identical_input_count"] == 0
+    assert {c["input_status"] for c in changed["candidates"]} == {"conflict"}
+    assert before == {path: path.read_bytes() for path in root.glob(stem + "-*")}
+    # New, matching solution decks must not rescue the old gas-phase logs.
+    stem += "-water"
+    assert invoke()["status"] == "complete"
+    stale = audit()
+    assert stale["identical_input_count"] == 3 and stale["ready_optimization_count"] == 0
+    assert {row["reason"] for row in stale["candidates"]} == {"solvation_keywords_not_confirmed"}
+
+
 def test_gas_conformer_research_task_pins_reject_changed_temperature(analysis):
     """Read two synthetic Opt/Freq files, compare pinned revisions, then invalidate one."""
     from importlib.util import find_spec

@@ -47,6 +47,10 @@ def tools() -> list[ToolSpec]:
                 "Multiwfn operations use CHEM_COMPUTE_MULTIWFN_EXECUTABLE on the destination computer. "
                 "Request distinct orbital_ids in source spin notation. Integration also returns "
                 "integral_e for e/bohr^3 or e/angstrom^3 and squared_norm for bohr^-3/2. "
+                "For conformer_inputs, audit an explicit Opt selection without writing: keep deck settings and "
+                "output_stem, set parameters.review_only=true and workload_review={electronic_model, "
+                "geometry_review:{rmsd_angstrom}, sources:[{candidate_id,engine,path,level}]} "
+                "with optional spin_tolerance and single_point_model. Missing logs do not authorize resubmission. "
                 "Use capabilities first for supported operations and explicit parameters."),
             input_schema=object_schema({
                 "operation": {"type": "string", "enum": OPERATIONS},

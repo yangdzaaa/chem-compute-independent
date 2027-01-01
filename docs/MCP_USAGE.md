@@ -245,6 +245,24 @@ XYZ 只含元素和坐标，优化时还须由 Codex 提供 SMILES 拓扑，原�
 衔接到 Gaussian 输入生成和上传，见下文。运行环境需安装 `structure` 依赖；Intel Mac 使用项目
 固定的 RDKit 2025.9.3，不需要在开发机安装注册项目 MCP。
 
+### 构象优化工作量核对
+
+在 `visualization_molecular_analysis(operation="conformer_inputs")` 中保留已复核的
+`parameters.selection`、普通单步 Opt 的路由与资源、原始结构路径和 `output_stem`。
+设置 `parameters.review_only=true`，再加 `parameters.workload_review`。例如以下是 ORCA
+气相优化的核对设置，模型须与输入一致；`candidate_id` 用已选初始构象的完整标识：
+
+```json
+{"electronic_model":{"method":"HF","basis":"def2-SVP","environment":"gas"},
+ "geometry_review":{"rmsd_angstrom":0.05,"symmetry_aware":true},
+ "sources":[{"engine":"orca","path":"results/opt.out","level":"FINAL","candidate_id":"<完整候选标识>"}]}
+```
+
+没有日志可传 `sources=[]`。需要单点时另传同介质的 `single_point_model`，需要自旋检查时给
+`spin_tolerance`。输入字节相同不等于优化成功；程序按已提供的日志核对标题、模型、收敛与几何，
+按日志顺序对优化后的结构再次去重。返回的 `workload.additional_job_upper_bounds` 只统计每个角色至多一次、
+保留已核实代表的情形，不含重试。不查队列、不扣除已有频率或单点结果、不提交。缺日志先查在途任务并回收输出，不能据此重投。
+
 ## 中途查看与保存结果
 
 ### 直接查看已有量化计算结果

@@ -1624,3 +1624,111 @@ def optimization_frame(
             analysis_id=current["analysis_id"],
         )
     return content, origins, settings
+
+
+def optimization_workload(service, request, params, rows, writer, suffix):
+    """Read-only inventory for reviewed Opt decks, not a scheduler or a result cache."""
+    from chem_compute_core.molecular_analysis import finite
+    from chem_compute_core.molecular_irc import check_model
+
+    policy = params["workload_review"]
+    engine = request["engine"]
+    if (not isinstance(policy, dict) or not isinstance(policy.get("sources"), list)
+            or not isinstance(policy.get("electronic_model"), dict)
+            or not isinstance(policy.get("geometry_review"), dict)
+            or policy.keys() - {"sources", "electronic_model", "geometry_review", "spin_tolerance",
+                                "single_point_model"}):
+        raise ValueError("explicit_optimization_workload_policy_required")
+    geometry = policy["geometry_review"]
+    if (geometry.keys() - {"rmsd_angstrom", "symmetry_aware"}
+            or not finite(geometry.get("rmsd_angstrom")) or geometry["rmsd_angstrom"] <= 0
+            or type(geometry.get("symmetry_aware", False)) is not bool):
+        raise ValueError("explicit_optimization_rmsd_policy_required")
+    high = policy.get("single_point_model")
+    if "single_point_model" in policy and (not isinstance(high, dict)
+            or not high.get("method") or not high.get("basis")
+            or any(high.get(k) != policy["electronic_model"].get(k) for k in ("environment", "solvation_model"))):
+        raise ValueError("explicit_correlated_model_same_environment_required")
+    route = params["keywords" if engine == "orca" else "route"]
+    if (not isinstance(route, str) or len(route.splitlines()) != 1 or "opt" not in route.lower().split()
+            or any(word in route.lower() for word in ("freq", "irc", "modredundant"))):
+        raise ValueError("workload_requires_plain_optimization_route")
+    check_model(route, policy["electronic_model"])
+    options = {k: v for k, v in policy.items() if k != "sources"}
+    resources = ("nprocs", "maxcore_mb") if engine == "orca" else ("nprocshared", "memory")
+    options.update({k: params[k] for k in ("smiles", "charge", "multiplicity", *resources)})
+    inventory = {}
+    for row in rows:
+        key = row["candidate_id"]
+        path = request["output_stem"] + "-" + key[:16] + "." + suffix
+        expected = hashlib.sha256(writer(row, params).encode()).hexdigest()
+        try:
+            observed = service.files.get(path, content=False)["hash"]
+        except ProjectFileError as exc:
+            if exc.status_code != 404:
+                raise
+            observed = None
+        inventory[key] = {
+            "candidate_id": key, "frame_index": row["frame_index"], "input_path": path,
+            "expected_input_sha256": expected, "observed_input_sha256": observed,
+            "input_status": "missing" if observed is None else "identical" if expected == observed else "conflict",
+            "optimization_status": "unresolved", "reason": "no_output_supplied",
+        }
+
+    # Only explicitly assigned logs with a matching deck can enter the
+    # ordinary title, state, route, graph, convergence and geometry review.
+    sources = []
+    seen = set()
+    for spec in policy["sources"]:
+        if (not isinstance(spec, dict) or spec.get("engine") != engine
+                or spec.get("candidate_id") not in inventory or spec["candidate_id"] in seen):
+            raise ValueError("one_output_per_selected_candidate_required")
+        key = spec["candidate_id"]
+        seen.add(key)
+        if inventory[key]["input_status"] != "identical":
+            inventory[key]["reason"] = "verify_original_input_before_result_reuse"
+        else:
+            sources.append(spec)
+    group = {}
+    if sources:
+        summary = summaries(service, {
+            "output_stem": request["output_stem"],
+            "parameters": {"sources": sources, "optimization_review": {engine: options}},
+        })
+        group = summary["geometry_review"][engine]
+        for spec, record in zip(sources, summary["rows"], strict=True):
+            entry = inventory[spec["candidate_id"]]
+            review = record["optimization"]
+            if review["status"] != "ready":
+                entry["reason"] = review["reason"]
+            elif review["followup_request"]["parameters"]["optimization_source"].get("candidate_id") != entry["candidate_id"]:
+                entry["reason"] = "candidate_title_missing_or_mismatched"
+                group = {"reason": "verify_optimization_sources_before_grouping"}
+            elif review["optimization_route"].split() != route.split():
+                entry["reason"] = "optimization_route_mismatch"
+                group = {"reason": "resolve_mixed_optimization_routes_before_grouping"}
+            else:
+                entry.pop("reason")
+                entry.update(optimization_status="ready_for_followup", optimized_candidate_id=review["candidate_id"],
+                             optimization_source=review["followup_request"]["parameters"]["optimization_source"])
+    items = list(inventory.values())
+    ready = sum(entry["optimization_status"] == "ready_for_followup" for entry in items)
+    unresolved = len(items) - ready
+    reps = [sources[i - 1]["candidate_id"] for i in group.get("representative_outputs", [])]
+    # Additional optimizations may converge to the same minimum. No child
+    # outputs or active jobs are inventoried here, so no positive lower bound.
+    upper = len(reps) + unresolved if reps else len(items)
+    return {
+        "candidates": items, "selected_count": len(items),
+        "identical_input_count": sum(item["input_status"] == "identical" for item in items),
+        "ready_optimization_count": ready, "unresolved_optimization_count": unresolved,
+        "reviewed_representative_input_ids": reps, "geometry_review_blocker": group.get("reason"),
+        "additional_job_upper_bounds": {
+            "optimization": unresolved, "frequency": upper,
+            "single_point": upper if "single_point_model" in policy else 0,
+        },
+        "next_action": "check_active_jobs_and_recover_logs_before_submission" if unresolved
+                       else "review_existing_child_outputs_before_submission",
+        "scope": "supplied_optimization_evidence_only_no_scheduler_or_child_output_check",
+        "bounds_assume": "reviewed_representatives_first_one_job_per_role_excluding_retries",
+    }
