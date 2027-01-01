@@ -1572,6 +1572,12 @@ def density(
         coords = xyz[take]
         # Save one exact prefix of the existing geometry chain, independent
         # of chunking, filenames and restart boundaries. No extra frame reads.
+        # Keep the raw digest above independent of imaging. A wrapped copy
+        # may differ in every file yet contain the exact same periodic sites.
+        if lag is not None and selected < width:
+            from chem_compute_md.joint_blocks import periodic_prefix
+
+            periodic_prefix(msd_state, selected, width, coords, cell)
         if lag is not None and selected < width <= selected + len(coords):
             cut = width - selected
             fingerprint = sampled_geometry_digest(fingerprint, coords[:cut], cell[:cut])
@@ -1999,8 +2005,9 @@ def density(
         from chem_compute_md.msd_sites import record_sites
 
         record_sites(result["block_msd"], options, stride, direction, tracers, centers)
-        if prefix := msd_state.get("first_block_geometry_sha256"):
-            result["block_msd"]["first_block_geometry_sha256"] = prefix
+        for key in ("first_block_geometry_sha256", "first_block_wrapped_sha256"):
+            if prefix := msd_state.get(key):
+                result["block_msd"][key] = prefix
         if step_clock and "step_interval" in cadence:
             gap = cadence["step_interval"]
             selected_grid = _selected_grid(last, raw, selected, stride, gap, step_clock)

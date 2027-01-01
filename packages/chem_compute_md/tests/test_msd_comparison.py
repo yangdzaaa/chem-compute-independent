@@ -424,7 +424,8 @@ def test_saved_conditions_keep_distinct_clocks_and_compare_only_physical_lags(tm
     assert condition_lags([a, b]) == dict(status="no_shared_lags", lag_ps=[])
 
 
-def test_truncated_copy_is_not_a_second_msd_replicate(tmp_path):
+@pytest.mark.parametrize("reimage", [False, True])
+def test_truncated_copy_is_not_a_second_msd_replicate(tmp_path, reimage):
     from chem_compute_md.interface import analyze_segments
     from chem_compute_md.interface_report import compare_profiles
     from chem_compute_md.msd_comparison import compare_msd
@@ -434,7 +435,13 @@ def test_truncated_copy_is_not_a_second_msd_replicate(tmp_path):
     truncated = tmp_path / "prefix.trr"
     md = pytest.importorskip("mdtraj")
     with md.open(str(source)) as reader:
-        truncated.write_bytes(source.read_bytes()[: reader.offsets[60]])
+        if reimage:
+            xyz, time, step, box = reader.read(n_frames=60)[:4]
+            xyz[::2, 1, 0] -= box[::2, 0, 0]
+            with md.open(str(truncated), "w") as writer:
+                writer.write(xyz, time=time, step=step, box=box)
+        else:
+            truncated.write_bytes(source.read_bytes()[: reader.offsets[60]])
     options = dict(
         detail="msd",
         topology=str(tmp_path / "top.gro"),
@@ -447,6 +454,10 @@ def test_truncated_copy_is_not_a_second_msd_replicate(tmp_path):
     first = analyze_segments([str(source)], seed=11, chunk_frames=2, **options)
     second = analyze_segments([str(truncated)], seed=19, chunk_frames=20, **options)
     assert first["sampled_geometry_sha256"] != second["sampled_geometry_sha256"]
+    if reimage:
+        left, right = first["block_msd"], second["block_msd"]
+        assert left["first_block_geometry_sha256"] != right["first_block_geometry_sha256"]
+        assert left["first_block_wrapped_sha256"] == right["first_block_wrapped_sha256"]
     settings = dict(basis="lab", component="total")
     report = compare_profiles(
         [dict(detail="msd", replicas=[first, second])],

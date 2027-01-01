@@ -1461,6 +1461,14 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
             [result], [{"label":report["label"]}], destination, selection=selection,
             save_resume_state=save_state, **comparison
         )
+    if result.get("detail") == "msd" and motion:
+        for item in [result, *result.get("profile_report", {}).get("conditions", [])]:
+            comparison_result = item.get("msd_comparison", {})
+            if comparison_result.get("status") == "shared_replica_samples":
+                result["weighting"] = comparison_result["weighting"]
+                result["limitations"] = (
+                    "Shared MSD samples: compare individual curves only; no independent replica SEM or pooled fit."
+                )
     if checkpoint or save_state:
         updated = result.pop("resume_state", None)
         if "resume_file" in result.get("profile_report", {}):

@@ -175,6 +175,23 @@ def sampled_geometry_digest(
     return prefix.hex()
 
 
+def periodic_prefix(state: dict, selected: int, width: int, xyz: NDArray, cells: NDArray) -> None:
+    """A second, exact first-block witness for orthorhombic XDR image changes."""
+    previous = state.pop("pending_wrapped_sha256", None) if selected else ""
+    if previous is None:  # Legacy partial block, or a non-axis-aligned cell earlier in this block.
+        return
+    count = min(width - selected, len(xyz))
+    cells = cells[:count]
+    lengths = np.diagonal(cells, axis1=1, axis2=2)
+    if np.any(lengths <= 0) or np.count_nonzero(cells) != lengths.size:
+        return
+    # Match wrapping at the decoded coordinate precision, with no tolerance
+    # or binning. Never substitute these images into the displacements.
+    digest = sampled_geometry_digest(previous, xyz[:count] % lengths[:, None].astype(xyz.dtype), cells)
+    key = "first_block_wrapped_sha256" if selected + count == width else "pending_wrapped_sha256"
+    state[key] = digest
+
+
 def replica_hashes(
     sources: list[list[tuple[Path, _Stamp]]], known: list[list[str] | None]
 ) -> list[set[str]]:

@@ -129,8 +129,9 @@ def observation_keys(run: Record) -> set[str]:
     if binding and binding.get("status") in ("verified", "verified_prefix"):
         segments = binding["segments_sha256"][: binding["verified_segments"]]
     keys = set(segments)
-    if prefix := run.get("block_msd", {}).get("first_block_geometry_sha256"):
-        keys.add("first_block:" + prefix)
+    for key in ("first_block_geometry_sha256", "first_block_wrapped_sha256"):
+        if prefix := run.get("block_msd", {}).get(key):
+            keys.add("first_block:" + prefix)
     return keys
 
 
@@ -293,7 +294,7 @@ def compare_msd(
         ]
         if overlaps:
             result["scope"] += (
-                " Shared verified trajectory segment or identical first sampled MSD block. "
+                " Shared verified trajectory segment or matching first sampled MSD block (raw or wrapped). "
                 "Individual curves only; do not treat these seeds as independent."
             )
             return dict(

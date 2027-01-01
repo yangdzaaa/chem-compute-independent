@@ -399,7 +399,7 @@ OpenMM 8.6 的 [DCDReporter](https://github.com/openmm/openmm/blob/master/wrappe
 
 **能否把两组扩散结果当作独立对照？** 先看各条件 `shared_geometry`（相同采样几何摘要）和 `shared_source_with`（MSD 回执中有共同的已核对轨迹段或相同的首个完整采样块）。例如同一种子的 10 ps 进度和续算后的 20 ps 全程，整体摘要会改变，但共用前一段，不能作两次重复。共用文件未必选中相同帧；两列都空也不能证明独立，尤其是旧简档没有分段摘要、重分段或共用初始构型时。逐个核对种子、初始化、平衡和时窗。用同一物理滞后窗比较各副本斜率，再移动窗口复查斜率及双对数指数。三维总 MSD 的斜率（nm²/ps）乘 0.01 再除以 6 是 cm²/s 候选值；重叠时间原点不是独立重复。
 
-**同源截短副本。** XTC/TRR 的有方向分块 MSD 会记录首个完整块全部采样坐标与晶胞的链式摘要。即使文件重分段、截短后换了名字和种子，也可识别相同前缀。副本间发现首块相同或已核对轨迹段复用时，`msd_comparison.status="shared_replica_samples"`，用 `shared_seed_pairs` 定位；保留各自曲线和诊断，不给副本均值、独立 SEM 或合并拟合交接。导出 CSV 看 `comparison_status`。未记录该摘要的旧简档、起始位置或抽稀不同的截取、任意中间重叠不一定能检出；须回看原始文件与续算记录。
+**同源截短副本。** XTC/TRR 的有方向分块 MSD 会记录首个完整块全部采样坐标与晶胞的链式摘要。即使文件重分段、截短后换了名字和种子，也可识别相同前缀。对轴对齐正交盒，还逐帧按解码精度将坐标取模后核对首块（`first_block_wrapped_sha256`），只用于识别同一轨迹的不同周期镜像，不改位移计算。斜盒或重新编码引入舍入差时仍可能漏检，不能把重新包裹后的文件当作独立样本。副本间发现首块相同或已核对轨迹段复用时，`msd_comparison.status="shared_replica_samples"`，用 `shared_seed_pairs` 定位；保留各自曲线和诊断，不给副本均值、独立 SEM 或合并拟合交接。导出 CSV 看 `comparison_status`。未记录该摘要的旧简档、起始位置或抽稀不同的截取、任意中间重叠不一定能检出；须回看原始文件与续算记录。
 
 等间隔密度轨迹可用 `msd_block_max_lag_frames=1` 生成 `block_msd`。省略不均匀时间网格参数，声明 `block_frames` 大于所需滞后。每块内的时间原点单独统计，跨段保留尚未凑满的块。实验室 MSD 含变盒仿射运动，去仿射 MSD 累积到达晶胞中的最短镜像位移。查看 `image_sampling` 的近半盒跳跃和 `adjacent_block_dependence` 的相邻块相关。后者少于八对或序列恒定时留空，误差仍依赖块独立假设。扩散状态为未评估。启用 `rdf_edges_nm` 或 `orientation` 后，用 `observable_segment_page={"offset":0,"limit":1}` 从相邻检查点回查该段 RDF、累计配位或取向均值。RDF 使用逐帧逆体积，取向以该层命中次数归一。
 
