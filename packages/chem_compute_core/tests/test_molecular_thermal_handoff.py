@@ -9424,7 +9424,22 @@ def test_pyscf_gas_rrho_uses_native_final_geometry_and_modes(analysis):
     members.pop()
     assert review(temperature_k=310)["status"] == "blocked"
     target = dict(temperature_k=320, recompute_rrho_at_temperature=True)
-    warmer = review(**target)
+    plan = call(tool="chem_compute_research_orchestrate", execute=True,
+                research_question="我手里有两个构象各自完整的同温频率输出,怎样得到气相平衡比例并换温复查?",
+                available_resources=dict(local_outputs={"a": members[1]["path"], "b": members[0]["path"]}))
+    assert not plan["side_effects_executed"] and not plan["plan"]["steps"]
+    route = plan["analysis_handoff"]
+    assert not route["comparison_performed"] and route["missing_or_ambiguous"] == ["environment"]
+    # Match archived input/exit receipts to the pinned file, not order or label.
+    request = route["gas_template"]
+    pinned = {m["expected_sha256"]: m for m in route["member_templates"].values()}
+    entries = [dict(pinned[m["expected_sha256"]], pyscf_fragment=m["pyscf_fragment"],
+                    exit_code=m["exit_code"], degeneracy=m["degeneracy"]) for m in members]
+    request["parameters"].update(params, species=dict(formic=dict(spec, conformers=entries)))
+    original = call(**request)
+    assert original["conformers"][1]["weight"] == pytest.approx(5.05685283e-5, rel=1e-5)
+    request["parameters"].update(target)
+    warmer = call(**request)
     a, b = warmer["conformers"]
     assert warmer["status"] == "complete" and not warmer["scientifically_qualified"]
     assert b["observed_temperature_k"] == 298.15 and b["printed_g_hartree"] == second["printed_g_hartree"]
@@ -9434,6 +9449,8 @@ def test_pyscf_gas_rrho_uses_native_final_geometry_and_modes(analysis):
     assert a["g_hartree"] == pytest.approx(-188.749943119, abs=1e-8)
     assert b["h_hartree"] == pytest.approx(-188.709999388, abs=1e-8)
     assert b["relative_g_kj_mol"] == pytest.approx(24.5126654, abs=2e-5)
+    # Independent two-state 1/(1+exp(deltaG/RT)), unit degeneracies.
+    assert b["weight"] == pytest.approx(9.97132286e-5, rel=1e-5)
     assert b["sha256"] == second["sha256"] and b["stationary_identity"] == second["stationary_identity"]
     assert review(**target, target="1M")["status"] == "blocked"
     assert review(**target, basis="6-31g")["status"] == "blocked"

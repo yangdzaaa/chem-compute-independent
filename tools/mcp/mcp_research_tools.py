@@ -250,8 +250,8 @@ def _conformer_order_preview(scope: JsonDict) -> JsonDict | None:
 def _local_molecular_preview(request: AutonomousResearchRequest, plan: AutonomousResearchPlan) -> JsonDict | None:
     """Resolve existing molecular logs, never an executable project step."""
     from chem_compute_campaign.research_goal_classification import (
-        _ambient_population_review,
         _bond_mode_inventory,
+        _conformer_population_review,
         _imaginary_mode_review,
         _minimum_population_inventory,
         _molecular_output_inventory,
@@ -326,7 +326,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                  r"(?:不要|禁止|不许|do not|don't|never)\s*(?:看|打开|分析|读取?|read|open|analy[sz]e)", question):
         return None
     allowed = {"project_root", "workspace_root", "engine", "backend", "log_path", "local_outputs"}
-    population = reuse and _ambient_population_review(question)
+    population = reuse and _conformer_population_review(question)
     if population and (len(sources) != 2 or "parameters" in scope):
         return None
     log_pair = reuse and (_water_order_review(question) or population) and len(sources) == 2
@@ -679,7 +679,14 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                 "补齐 species、方法基组和热化学条件。该入口不读取水相 RRHO。" + guidance
             )
             if population:
-                handoff["next_action"] += "确认气相后才填 environment=gas。换温度时可核实原表后显式选择 recompute_rrho_at_temperature=true。"
+                handoff["member_templates"] = {
+                    label: {"path": r["path"], "expected_sha256": r["expected_sha256"]}
+                    for label, r in routes.items()
+                }
+                handoff["next_action"] += (
+                    "逐份补齐 member_templates 后放入 species 下同一物种的 conformers 列表,不按顺序认领回执。"
+                    "确认气相后才填 environment=gas。换温度时可核实原表后显式选择 recompute_rrho_at_temperature=true。"
+                )
             else:
                 handoff["gas_template"]["parameters"]["environment"] = "gas"
             if not population and "source_path" in scope:
