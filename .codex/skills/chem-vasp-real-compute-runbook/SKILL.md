@@ -826,6 +826,8 @@ The small example uses atom counts 1, 2 and 3 to exercise composition closure. R
 
 旧目录没有建模清单时，不用补造。数组模式请求 `endpoint_check` 时，`endpoint_summary.raw_energy_indices` 对应可查整胞原始能量的行（`energy_ev`、`energy_source`、`output_sha256`），不一定有吸附能差。单对象的 PASS 也不代表已核位点。无可靠映射但能明确末态原子分组时，用 `structure_adsorption_preflight` 读 CONTCAR，显式给 `adsorbate_indices`、`slab_indices` 和 `adsorption.ranges`；只能报告末态接触，不能判断是否从原位迁移。
 
+跨晶面用各自匹配的裸面分批读。比较 [E(覆盖) − E(该裸面) − N × E(孤立参考)] / N，不减两个覆盖胞总能。`reference_pair_id` 随裸面改变是正常的；用 CSV 的 `isolated_adsorbate_output_sha256`、结构摘要和参考态核对是否共用同一份孤立参考，不能只看分子式或数值。另核对方法、k 点密度、固定层策略和每面积份数；覆盖度不同时差值不只反映晶面。CSV 三方 `geometry_evidence` 区分单点和离子收敛。三份均核验为单点、仅未证明离子收敛时，数组另列 `fixed_geometry_review` 的给定几何电子能差与归一化量；不进弛豫图或增量，不代表优化稳定，也不自动等于相互作用能。单点与弛豫混用时分开核对几何来源。
+
 ## Native vibration readback
 
 `chem_compute_project_analyze` 读有限差分振动归档时，`analysis_result.scalar_scope=finite_difference_series` 表示不把末次位移的能量和力当作未位移结构的端点值。查看 `diagnostic_summary.force_scope_source`：`OUTCAR` 表示已读到执行的 IBRION；`snapshot.INCAR` 是回显不足时按同一快照或核对过摘要的已备输入限定用途，不证明任务已执行。仅有 OSZICAR 时保留原始读数；需要结构能量时用未位移构型的独立静态结果。

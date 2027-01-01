@@ -600,3 +600,43 @@ def test_legacy_folders_keep_raw_energy_separate_from_site_and_energy_gates(tmp_
     [row] = legacy["rows"]
     assert row["energy_ev"] == -12.1 and "adsorption_energy_ev" not in row
     assert row["output_sha256"]["OUTCAR"] == sha256((tmp_path / "single" / "OUTCAR").read_bytes()).hexdigest()
+
+
+def test_static_facets_keep_normalized_terms_separate_from_relaxed_series(tmp_path):
+    from .test_static_output_parse import FINAL_CYCLE, IONIC_MARKER, _static_texts
+
+    args = _series(tmp_path)
+    _, _, two = args["slab_adsorbate"]
+    args["slab_adsorbate"] = [two]
+    initial = _call(args)
+    assert initial["rows"][0]["geometry_evidence"] == "ionic_converged"
+
+    def mark_static(item):
+        out = Path(item["output_directory"]) / "OUTCAR"
+        xml = out.with_name("vasprun.xml")
+        out.write_text(out.read_text().replace(IONIC_MARKER, "").replace(
+            " TOTAL-FORCE", " NSW = 0\n IBRION = -1\n" + FINAL_CYCLE + " TOTAL-FORCE"
+        ))
+        header = _static_texts()[1].split("<calculation>", 1)[0]
+        xml.write_text(header + "<calculation>" + xml.read_text().split("<calculation>", 1)[1])
+
+    mark_static(args["isolated_adsorbate"])
+    mixed = _call(args)
+    [csv_row] = csv.DictReader(io.StringIO(mixed["csv"]))
+    assert csv_row["isolated_adsorbate_geometry_evidence"] == "static"
+    assert csv_row["clean_slab_geometry_evidence"] == csv_row["geometry_evidence"] == "ionic_converged"
+    assert json.loads(csv_row["isolated_adsorbate_output_sha256"]) != initial["references"]["isolated_adsorbate"]["output_sha256"]
+    assert "fixed_geometry_review" not in mixed["rows"][0]
+    mark_static(args["clean_slab"])
+    mark_static(two)
+    static = _call(args)
+    [row] = static["rows"]
+    assert static["status"] == "blocked" and "document" not in static
+    assert "adsorption_energy_ev" not in row and "increment" not in row
+    fixed = row["fixed_geometry_review"]
+    assert fixed["adsorption_energy_ev_per_reference_unit"] == pytest.approx(-.4)
+    assert fixed["reference_units_per_adsorbed_angstrom2"] == pytest.approx(2 / 24)
+    [csv_row] = csv.DictReader(io.StringIO(static["csv"]))
+    assert json.loads(csv_row["fixed_geometry_review"]) == fixed and not csv_row["adsorption_energy_ev"]
+    two["expected_poscar_sha256"] = "0" * 64
+    assert "fixed_geometry_review" not in _call(args)["rows"][0]

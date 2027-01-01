@@ -27,7 +27,14 @@ from chem_mcp_shared import JsonDict
 def _source(run: VaspRealOutputPackage) -> JsonDict:
     data = run.parsed_result.data
     structure = data["contcar_summary"]
+    static = data["outcar_summary"].get("static_observation", {})
+    mode = "unverified"
+    if static.get("mode_verified"):
+        mode = "static"
+    elif data["convergence_summary"]["ionic_converged"]:
+        mode = "ionic_converged"
     return {
+        "geometry_evidence": mode,
         "species": structure["species"],
         "counts": structure["counts"],
         "task_id": run.task_id,
@@ -331,7 +338,16 @@ def comparison(arguments: JsonDict, common: JsonDict) -> JsonDict:
         if counts[covered.task_id] != 1 and "ambiguous_task_id" not in issues:
             row["blockers"].append("ambiguous_task_id")
         delta = report["adsorption_energy_ev"]
-        if issues or area is None or not isinstance(delta, float):
+        # Keep the independent three-single-point difference already calculated
+        # by the single-run analyzer, never as a relaxed adsorption result.
+        static_only = all(
+            source["geometry_evidence"] == "static"
+            for source in (row, references["clean_slab"], references["isolated_adsorbate"])
+        ) and set(issues) == {
+            f"{role}:ionic_convergence_not_proven"
+            for role in ("clean_slab", "isolated_adsorbate", "slab_adsorbate")
+        }
+        if (issues and not static_only) or area is None or not isinstance(delta, float):
             continue
         normalization = dict(
             adsorption_energy_ev=delta,
@@ -343,12 +359,14 @@ def comparison(arguments: JsonDict, common: JsonDict) -> JsonDict:
         runs[i] = covered
         by_directory[covered.output_directory].append((row, normalization))
 
-    # Only otherwise qualified covered calculations enter the identity check. The
+    # Both energy bases require the same output-directory identity check. The
     # references are intentionally shared. Do not deduplicate by numeric values.
     for entries in by_directory.values():
         if len(entries) == 1:
             row, normalization = entries[0]
             if row["blockers"]:
+                if "ambiguous_task_id" not in row["blockers"] and row["geometry_evidence"] == "static":
+                    row["fixed_geometry_review"] = normalization
                 continue
             row.update(status="review", **normalization)
             eligible.append(row)
@@ -371,6 +389,8 @@ def comparison(arguments: JsonDict, common: JsonDict) -> JsonDict:
         "N=0 is the clean slab. Requires one eligible predecessor at the same declared face count for N>1. "
         "Specified endpoints may rearrange; not a derivative, site binding energy or equilibrium prediction.",
         "scope": "Declared tasks, not verified final site occupations. Area averages over declared adsorbed faces. "
+        "fixed_geometry_review: three single points only, outside the relaxation gate and plot. "
+        "Compare facets against their own clean cells and a common isolated reference, not covered totals. "
         "Repeated covered directories: declared_basis_only is a recalculation, not an independent run. "
         "No cross-coverage ranking, thermochemical correction or activity inference.",
         "publication_ready": False,
@@ -407,6 +427,9 @@ def _export(references: JsonDict, rows: list[JsonDict], eligible: list[JsonDict]
         "structure_package_ref",
         "energy_ev",
         "energy_source",
+        "geometry_evidence",
+        "output_sha256",
+        "fixed_geometry_review",
         "species",
         "counts",
         "blockers",
@@ -434,6 +457,8 @@ def _export(references: JsonDict, rows: list[JsonDict], eligible: list[JsonDict]
             "contcar_sha256",
             "energy_ev",
             "energy_source",
+            "geometry_evidence",
+            "output_sha256",
             "species",
             "counts",
         ):
