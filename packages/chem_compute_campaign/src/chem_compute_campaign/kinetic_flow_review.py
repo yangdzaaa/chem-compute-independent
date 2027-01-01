@@ -84,11 +84,19 @@ class FaradaicReview(FaradaicBasis):
         return Input.distinct_kinetic_keys(value)
 
 
+class BatchReplicates(Input):
+    """Explicit independent runs in the same file, in addition to the selected batch."""
+
+    additional_condition_ids: list[Name] = Field(min_length=1)
+    evidence: Name = Field(description="Independent electrolyses, matching protocol, temperature, pH and feed.")
+
+
 class FlowReview(Input):
     """Same boundary, interval and molar unit for all species. No inventory correction."""
 
     model: Literal["flow_review"]
     mode: Literal["flow", "batch_net_amounts"] = "flow"
+    batch_replicates: BatchReplicates | None = None
     source: Name
     boundary: Name
     unit: Name = Field(pattern=r"^(kmol|mol|mmol|umol|µmol|μmol|nmol)(/(s|min|h))?$")
@@ -118,7 +126,6 @@ def _from_table(request, read):
         required.add("internal_standard")
     cfg = request.faradaic
     from_sheet = isinstance(cfg, TableCharge)
-    readings, amounts = set(), {}
     if from_sheet:
         required.update({"potential_v", "potential_scale", "collection_start_s", "collection_end_s",
                          "charge_start_s", "charge_end_s", "absolute_charge_c", "charge_source"})
@@ -126,12 +133,30 @@ def _from_table(request, read):
             required.add("net_amount_mol")
     if len(set(headers)) != len(headers) or set(headers) != required:
         raise ValueError("expected_flow_table_headers")
-    flows, records, conditions, seen = {}, [], set(), set()
+    ids = [table.condition_id]
+    if request.batch_replicates:
+        ids.extend(request.batch_replicates.additional_condition_ids)
+    if len(set(ids)) != len(ids):
+        raise ValueError("duplicate_batch_condition_id")
+    grouped = {key: [] for key in ids}
     for i, row in enumerate(reader, 1):
         if None in row or None in row.values() or not row["condition_id"].strip():
             raise ValueError(f"invalid_flow_row:{i}")
-        if row["condition_id"].strip() != table.condition_id:
-            continue
+        key = row["condition_id"].strip()
+        if key in grouped:
+            grouped[key].append((i, row))
+    return {key: _condition_rows(request, sheet["hash"], key, rows) for key, rows in grouped.items()}
+
+
+def _condition_rows(request, digest, key, rows):
+    if not rows:
+        raise ValueError(f"missing_flow_condition:{key}")
+    batch = request.mode == "batch_net_amounts"
+    recon, cfg = request.outlet_reconstruction, request.faradaic
+    from_sheet = isinstance(cfg, TableCharge)
+    readings, amounts = set(), {}
+    flows, records, conditions, seen = {}, [], set(), set()
+    for i, row in rows:
         if row["unit"].strip() != request.unit or row["boundary"].strip() != request.boundary:
             raise ValueError(f"flow_unit_or_boundary_mismatch:{i}")
         name = row["species"].strip()
@@ -159,7 +184,7 @@ def _from_table(request, read):
             if "net_amount_mol" in row and name in request.products:
                 amounts[name] = float(row["net_amount_mol"])
         records.append(i)
-    source = dict(path=table.path, sha256=sheet["hash"], condition_id=table.condition_id, records=records)
+    source = dict(path=request.flow_table.path, sha256=digest, condition_id=key, records=records)
     if not batch:
         if len(conditions) != 1:
             raise ValueError("missing_flow_condition_or_mixed_temperature_or_standard")
@@ -184,7 +209,7 @@ def _from_table(request, read):
         if not math.isfinite(potential) or not scale:
             raise ValueError("flow_condition_potential_and_scale_required")
         source.update(potential_v=potential, potential_scale=scale, charge_from="flow_table")
-        cfg = FaradaicReview(**cfg.model_dump(exclude={"charge_from"}), condition_id=table.condition_id,
+        cfg = FaradaicReview(**cfg.model_dump(exclude={"charge_from"}), condition_id=key,
                              collection_window_s=[start, end], charge_window_s=[q_start, q_end],
                              absolute_charge_c=charge, charge_source=ref, net_amounts_mol=amounts or None)
     return flows, source, cfg
@@ -289,9 +314,44 @@ def _faradaic(request, rows, table, cfg):
     )
 
 
+def _replicates(request, selected):
+    """Separate equal-run and charge-weighted estimates on the same measured subset."""
+    runs, sources, conditions = {}, set(), set()
+    for key, (_, table, cfg) in selected.items():
+        if cfg.charge_source in sources:
+            raise ValueError("duplicate_batch_charge_source")
+        sources.add(cfg.charge_source)
+        conditions.add((table["potential_v"], table["potential_scale"], tuple(cfg.collection_window_s)))
+        result = _faradaic(request, {}, table, cfg)
+        runs[key] = dict(records=table["records"], charge_source=cfg.charge_source, charge_c=cfg.absolute_charge_c,
+                         fractions=result.get("efficiency_fractions", {}), warnings=result.get("warnings", []),
+                         product_charge_c=result.get("signed_charge_c", {}), unavailable=result.get("reason"))
+    if len(conditions) != 1:
+        raise ValueError("batch_replicates_require_matching_potential_scale_and_window")
+    products = {}
+    for name in request.products:
+        included = [k for k, r in runs.items() if r["fractions"].get(name) is not None]
+        excluded = {k: r["unavailable"] or ("net_consumption" if name in r["fractions"] else "missing_amount")
+                    for k, r in runs.items() if r["fractions"].get(name) is None}
+        summary = products[name] = dict(included=included, excluded=excluded)
+        if len(included) < 2 or "net_consumption" in excluded.values():
+            summary["status"] = "insufficient_repeats" if len(included) < 2 else "net_consumption"
+            continue
+        charge = math.fsum(runs[k]["charge_c"] for k in included)
+        summary.update(
+            status="partial" if excluded else "evaluated", included_charge_c=charge,
+            arithmetic_mean=math.fsum(runs[k]["fractions"][name] for k in included) / len(included),
+            pooled_efficiency=math.fsum(runs[k]["product_charge_c"][name] for k in included) / charge,
+        )
+    return dict(evidence=request.batch_replicates.evidence, runs=runs, products=products,
+                scope="selected_runs_only_independence_declared_not_verified")
+
+
 def review_flows(data, *, read=None):
     request = FlowReview.model_validate(data)
     batch = request.mode == "batch_net_amounts"
+    if request.batch_replicates and not batch:
+        raise ValueError("batch_replicates_require_net_amounts_mode")
     if batch:
         if (request.reactant is not None or request.outlet_reconstruction or request.species or not request.flow_table
                 or request.unit not in MOL or not isinstance(request.faradaic, TableCharge)
@@ -310,13 +370,16 @@ def review_flows(data, *, read=None):
         if read is None:
             raise ValueError("project_flow_table_reader_required")
         try:
-            flows, extra["flow_table"], cfg = _from_table(request, read)
+            selected = _from_table(request, read)
+            flows, extra["flow_table"], cfg = selected[request.flow_table.condition_id]
         except csv.Error as exc:
             raise ValueError("invalid_flow_table_csv") from exc
     ref, products = request.reactant, request.products
     if len(set(products)) != len(products) or ref in products:
         raise ValueError("distinct_flow_reactant_and_products_required")
     if batch:
+        if request.batch_replicates:
+            extra["batch_replicates"] = _replicates(request, selected)
         return dict(type="batch_net_amounts", source=request.source, boundary=request.boundary, unit=request.unit,
                     products=products, solver_invocations=0, **extra,
                     faradaic=_faradaic(request, {}, extra["flow_table"], cfg))

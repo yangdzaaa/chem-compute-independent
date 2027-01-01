@@ -2646,6 +2646,10 @@ run1,cathode,H2,5,umol,-0.4,RHE,0,600,0,600,10,q1
 
 以上为 `handoff`；`net_amount` 使用表中声明的物质的量单位，`net_amounts_mol` 是换算后的口径，不是流率。逐次复用 `flow_table.sha256`，检查 `missing_products`；部分缺测时只核算已报项，不对余项归一化。
 
+**同一电位重复电解，取平均还是合并电荷？** 若另有独立电解 `run2`、`run3`，在上述批次 `handoff` 加 `"batch_replicates":{"additional_condition_ids":["run2","run3"],"evidence":"独立电解，温度、pH、进料、电极与采集协议一致的记录依据"}`。主批次已计入；同文件、同边界、相同电位和标度、相同相对采集窗口才比较。每批 `charge_source` 用单次积分记录的唯一来源标识，不用共用仪器名或同一电解的多次进样。不同标识本身不能证明独立。
+
+读 `batch_replicates.products`：每次实验等权用 `arithmetic_mean`，全部所采电荷的总体效率用 `pooled_efficiency`（产物对应电荷之和除以实测电荷之和）。按产物核对 `included`、`excluded` 及 `runs` 的警告，缺测不填零且不计该次电荷。负净量或不足两次有效读数不报该产物的合并效率。未指定不自动分组。
+
 连续流多温项目 CSV：把前文进出口流量示例的 `species` 整项替换为 `"flow_table":{"path":"flows.csv","condition_id":"cold"}`。UTF-8 表头 `condition_id,temperature_k,boundary,species,formula,inlet,outlet,unit`，可加 `internal_standard` 列（每行重复内标物种名，内标流量也占一行）。同一条件每物种一行，流量须为已换算的绝对摩尔流量，不接受峰面积或组成代替。查另一条件时复用返回的 `flow_table.sha256` 填入请求的 `flow_table` 并换 ID；逐组核实温度、边界、单位、进料、干湿基准、所测物种及内标。内标流量不等或缺失时 `standard_check` 提醒复核，数值仅按原表试算，不自动缩放或断言温度效应；相等也不证明已校准。
 
 只有入口**绝对摩尔流量**和出口摩尔分数时，须有独立依据确认稳态、同边界惰性内标守恒（无补加、损失或积累）。在同一 `flow_review` 增加如下字段；所有物种把 `outlet` 改为 `outlet_mole_fraction`，CSV 还必须带相同的 `internal_standard` 列。示例证据仅适用于合成数据，实际需提供自身依据。

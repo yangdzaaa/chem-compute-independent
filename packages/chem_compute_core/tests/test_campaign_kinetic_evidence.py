@@ -1223,6 +1223,38 @@ def test_batch_net_amounts_without_flows_or_assumed_reactant(run):
     run(dict(data, reactant="CO2"), "batch_requires_net_amount")
 
 
+def test_batch_replicates_use_only_matching_distinct_electrolyses(run):
+    sheet = run.project_root / "repeat.csv"
+    header = ("condition_id,boundary,species,net_amount,unit,potential_v,potential_scale,collection_start_s,"
+              "collection_end_s,charge_start_s,charge_end_s,absolute_charge_c,charge_source")
+    rows = [header]
+    for key, voltage, charge, ref, co, hydrogen in [
+        ("a", -.4, 10, "qa", 20, 5), ("b", -.4, 30, "qb", 15, ""),
+        ("clone", -.4, 10, "qa", 20, 5), ("other", -.3, 10, "qc", 15, 2),
+    ]:
+        for name, amount in [("CO", co), ("H2", hydrogen)]:
+            rows.append(f"{key},cell,{name},{amount},umol,{voltage},RHE,0,60,0,60,{charge},{ref}")
+    sheet.write_text("\n".join(rows))
+    data = dict(model="flow_review", mode="batch_net_amounts", source="synthetic", boundary="cell",
+                unit="umol", products=["CO", "H2"], flow_table=dict(path=sheet.name, condition_id="a"),
+                faradaic=dict(charge_from="flow_table", amount_basis="net_amounts_mol", amount_source="net assay",
+                              electron_equivalents={"CO": 2, "H2": 2}, electron_source="CO2 and H+ reduction"))
+    baseline = run(data)
+    assert "batch_replicates" not in baseline
+    data["flow_table"]["sha256"] = baseline["flow_table"]["sha256"]
+    data["batch_replicates"] = dict(additional_condition_ids=["b"], evidence="independent matched cells")
+    products = run(data)["batch_replicates"]["products"]
+    f = 2e-6 * physical_constants["Faraday constant"][0]
+    assert products["CO"]["arithmetic_mean"] == pytest.approx(f * (20 / 10 + 15 / 30) / 2)
+    assert products["CO"]["pooled_efficiency"] == pytest.approx(f * 35 / 40)
+    assert products["H2"]["status"] == "insufficient_repeats"
+    assert products["H2"]["excluded"] == {"b": "missing_amount"}
+    for key, issue in [("a", "duplicate_batch_condition_id"), ("clone", "duplicate_batch_charge_source"),
+                       ("other", "matching_potential_scale_and_window")]:
+        data["batch_replicates"]["additional_condition_ids"] = [key]
+        run(data, issue)
+
+
 def test_flow_review_project_table_conditions_and_internal_standard(run):
     data = example("flow-review")
     del data["species"]
