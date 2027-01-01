@@ -18,6 +18,7 @@ from chem_compute_campaign.autonomous_values import (
 )
 from chem_compute_campaign.research_decision import ResearchQuestionModel
 from chem_compute_campaign.research_goal_classification import (
+    _conformer_thermal_excluded,
     _gas_conformer_stability,
     _goal_has_term,
     _positive_goal,
@@ -79,7 +80,7 @@ def _quantum_existing_analysis_scope(
         return scope, missing
     scope["engine"] = engine
     goal = _positive_goal(request.research_question)
-    if engine == "gaussian" and (
+    if engine == "gaussian" and not _conformer_thermal_excluded(goal) and (
         _gas_conformer_stability(goal)
         or any(term in goal for term in ("自由能", "free energy", "gibbs", "热化学", "thermochemistry"))
     ):
@@ -454,6 +455,30 @@ def _quantum_material_scopes(
     return branches, missing
 
 
+def conformer_conditions_match(question: str, temperature_k: float, pressure_atm: float) -> bool:
+    """Veto explicit unit-bearing conflicts; never choose conditions from prose."""
+    from scipy.constants import atm, bar, torr, zero_Celsius
+
+    scale_pa = {
+        "atm": atm, "atmosphere": atm, "atmospheres": atm, "标准大气压": atm, "大气压": atm,
+        "pa": 1, "帕": 1, "帕斯卡": 1, "kpa": 1000, "千帕": 1000, "mpa": 1e6, "兆帕": 1e6,
+        "bar": bar, "bars": bar, "巴": bar, "mbar": bar / 1000, "毫巴": bar / 1000,
+        "torr": torr, "托": torr, "mmhg": torr,
+    }
+    number = r"(?<![\d.])([+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:e[+-]?\d+)?)\s*"
+    goal = _positive_goal(question)
+    for value, unit in re.findall(
+        number + r"(kelvin|k|开尔文|开氏度|摄氏度|°\s*c|℃|celsius)(?![a-z])", goal
+    ):
+        kelvin = float(value) + (0 if unit in {"kelvin", "k", "开尔文", "开氏度"} else zero_Celsius)
+        if not math.isclose(kelvin, temperature_k, rel_tol=1e-12):
+            return False
+    return all(
+        math.isclose(float(value) * scale_pa[unit] / atm, pressure_atm, rel_tol=1e-12)
+        for value, unit in re.findall(number + "(" + "|".join(scale_pa) + ")(?![a-z])", goal)
+    )
+
+
 def _conformer_comparison_missing(
     request: AutonomousResearchRequest, materials: Sequence[str],
 ) -> list[str]:
@@ -469,10 +494,6 @@ def _conformer_comparison_missing(
     scope = request.available_resources
     if not branches or scope.get("backend") != "remote" or not _scope_string(scope, "target", "cluster"):
         missing.append("conformer_execution_scope_required")
-    temperatures = re.findall(
-        r"(?<![\d.])([+-]?\d+(?:\.\d+)?)\s*(?:kelvin|k)(?![a-z])",
-        _positive_goal(request.research_question),
-    )
     reference = None
     for branch in branches or [scope]:
         spec = branch.get("scientific_spec")
@@ -483,7 +504,7 @@ def _conformer_comparison_missing(
             missing.append("conformer_conditions_required")
             break
         if (
-            any(float(value) != spec["temperature"] for value in temperatures)
+            not conformer_conditions_match(request.research_question, spec["temperature"], spec["pressure"])
             or scope.get("temperature_k", spec["temperature"]) != spec["temperature"]
             or scope.get("pressure_atm", spec["pressure"]) != spec["pressure"]
             or (reference is not None and any(

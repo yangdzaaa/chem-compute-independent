@@ -435,3 +435,21 @@ def test_conformer_comparison_does_not_launch_from_logs_or_unbound_scope():
     step, = result.steps
     assert step.tool_name == "chem_compute_project_analyze"
     assert step.arguments["analyze_arguments"]["checks"] == ["thermochemistry"]
+
+
+def test_gas_conformer_comparison_respects_declared_units_and_observable():
+    goal = "Compare relative stability of two gas-phase conformers"
+    for pressure in ("2 atmospheres", "1 bar", "100 kPa", "0.2 MPa", "1000 mbar"):
+        result = plan(f"{goal} at 320 Kelvin and {pressure}", ["a.xyz", "b.xyz"],
+                      scientific_spec={"temperature": 320, "pressure": 1})
+        assert "conformer_settings_conflict" in result.needs_information and not result.steps
+    for pressure in ("1 atm", "760 torr", "101325 Pa"):
+        result = plan(f"{goal} at 320 K and {pressure}", ["a.xyz", "b.xyz"],
+                      scientific_spec={"temperature": 320, "pressure": 1})
+        assert "conformer_settings_conflict" not in result.needs_information
+    result = plan(goal + " using electronic energies only, no free energy", ["a.xyz", "b.xyz"])
+    assert result.research_task_kind == "single_point_energy"
+    result = plan(goal + " from Gaussian logs, without calculating free energy", log_path="a.log")
+    read, = result.steps
+    assert read.tool_name == "chem_compute_project_analyze"
+    assert "thermochemistry" not in read.arguments.get("analyze_arguments", {}).get("checks", [])

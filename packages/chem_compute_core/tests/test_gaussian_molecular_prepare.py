@@ -804,6 +804,20 @@ def test_conformer_question_binds_temperature_to_independent_prepare_previews(se
         assert blocked["information_requests"] == ["conformer_settings_conflict"]
         assert not blocked["plan"]["steps"] and not blocked["resume_token"]
     del settings[materials[1]]["scientific_spec"]
+    for conditions in ("320 K、2 atm", "320 开尔文、2 标准大气压", "320 K、1 bar", "25 °C、1 atm"):
+        goal = request["research_question"].replace("320 K", conditions)
+        blocked = server.chem_compute_research_orchestrate(dict(request, research_question=goal))
+        assert blocked["information_requests"] == ["conformer_settings_conflict"]
+        assert not blocked["plan"]["steps"]
+    for conditions in ("320 K、1 atm", "46.85 摄氏度、101.325 kPa"):
+        goal = request["research_question"].replace("320 K", conditions)
+        valid = server.chem_compute_research_orchestrate(dict(request, research_question=goal))
+        assert valid["planning_status"] == "ready"
+    electronic = server.chem_compute_research_orchestrate(dict(
+        request, research_question="比较同一分子两种构象在气相中的相对稳定性,只比较电子能,不计算自由能",
+    ))
+    assert electronic["plan"]["research_task_kind"] == "single_point_energy"
+    assert all("thermochemistry" not in str(step["arguments"]) for step in electronic["plan"]["steps"])
     planned = server.chem_compute_research_orchestrate(request)
     assert planned["planning_status"] == "ready"
     steps = planned["plan"]["steps"]
