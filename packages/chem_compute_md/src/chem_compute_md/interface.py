@@ -885,6 +885,8 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         elif msd_only:
             if not native_bulk:
                 allowed.update({"shell", "extract_turnover"})
+                if water_request is not None:
+                    allowed.add("hbonds")
             allowed.update(
                 {
                     "msd_block_max_lag_frames",
@@ -1541,6 +1543,12 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             raise ValueError("single trajectory requires the resume_state for its own seed")
         options.update(_vectors=_vectors, _bins=_bins, _unwrap=_unwrap)
         crop = options.pop("shell", None) if msd_only else None
+        shell_bonds = options.pop("hbonds", None) if msd_only else None
+        if shell_bonds is not None:
+            if len(turnover or options.get("extract") or []) != 2:
+                raise ValueError("MSD shell hbonds requires two extracted frames")
+            if "dynamics_max_lag_frames" in shell_bonds:
+                raise ValueError("use detail=hydrogen for dynamics, not two shell observations")
         if crop and (
             (options.get("extract") is None and not turnover)
             or not (options.get("molecules") or options.get("molecule_blocks"))
@@ -1669,6 +1677,11 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
                         result["water_shell_change"] = water_shell_change(
                             snapshots, pair, source_hashes, result.get(binding_key), _vectors
                         )
+                        change = result["water_shell_change"]
+                        if shell_bonds is not None and change["status"] == "observed":
+                            from .solvent_shell import annotate_shell_bonds
+
+                            annotate_shell_bonds(change, snapshots, shell_bonds, symbols, _vectors)
         verify_sources()
         return result
     if options.pop("growing", False):

@@ -395,6 +395,8 @@ OpenMM 8.6 的 [DCDReporter](https://github.com/openmm/openmm/blob/master/wrappe
 
 **比较两帧水合壳。** 以 `extract_turnover` 或整数 `extract` 取两帧，给 `shell.nearest_water` 和可靠元素表（无需电荷、自旋）。同一副本的 `water_shell_change` 按时间排序，用整颗水的粒子 ID 区分 `entered`、`left`、`retained`，不按最近水排名或几何置换重配。成员以任一原子入半径为准；`oxygen_id` 对应的中心–O 最小镜像距离是另一观测量，含壳外端点，`before_nm`、`after_nm`、`delta_nm`（后减前）均为 nm。固定拓扑顺序是前提；不同来源片段未经同一轨迹绑定时返回 `unverified_continuity`，不按号认作同一水。两端在壳内不意味着一直未离开，也不代表氢键未变。
 
+**哪些水靠近时氢键数也变了？** 在上述双帧请求中直接加顶层 `hbonds`，沿用已有的 D–H–A 拓扑索引和距离、角度定义，不传滞后参数。仅测试显式提供的三元组，不推测其化学合理性。读 `water_shell_change.frames` 的时间及来源，`hydrogen_network.triples[].present` 按相同先后顺序给出周期最小镜像判定，`edges_per_frame` 合并同一无向 D–A 原子对。逐水对照 `delta_nm` 与 `hbond_edges`（前、后、后减前）；计入壳外伙伴，同一边可能关联两颗水，不能相加。未覆盖该氧返回 null，不是零。进出壳不代表断键或成键；端点不能说明中途过程或因果。全窗占据、相关与驻留另用 `detail=hydrogen` 和相同三元组、时钟。
+
 **只取最近一整个水做量化候选。** 用 `chem_compute_list_tools` 短词 `轨迹 离子 水分子 量化` 定位 `md_analysis_interface`。在上述分子 MSD 抽帧的 `shell` 内显式加 `"nearest_water":{}`；不加时仍只返回整壳。只从半径内已声明为连通整分子且元素恰为 H₂O 的组中选取，排除中心分子。按中心原子到水中**任一原子**的最小周期距离排序，并非固定按氧；精确等距选最小全局原子编号较小的分子。中心分子也完整保留。没有水返回 `no_water_in_radius`，不自动扩大半径。
 
 读 `indexed_snapshots[].shell.nearest_water`。无已核实 OpenMM 元素时需在请求中按**整个拓扑顺序**声明 `symbols`，不能从原子名或距离猜测；`caller_declared` 不等于文件认证。仅对上述人工 Na⁺ 例，可设 `"nearest_water":{"symbols":["O","H","H","O","H","H","Na"],"charge":1,"spin":0,"equilibrated_after_ps":0.4}`。缺净电荷、2S 或指定窗口时 `needs_input` 列出待补项；帧早于指定起点返回 `before_window`。保留原始壳和坐标，不补电子态。候选不证明已平衡。

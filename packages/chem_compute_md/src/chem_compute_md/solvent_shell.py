@@ -383,7 +383,7 @@ def water_shell_change(frames, pair, sources, binding, vectors):
         element_source="verified_openmm" if "symbols" in a["shell"] else "caller_declared",
         scope="Membership by any atom within radius; identity by fixed topology particle IDs. "
               "Minimum-image center-O distances include outside endpoints. "
-              "Two observations, not continuous residence, hydrogen bonds or independent samples.",
+              "Membership alone does not imply continuous residence, hydrogen bonds or independent samples.",
     )
     if not keys:
         return change
@@ -400,3 +400,52 @@ def water_shell_change(frames, pair, sources, binding, vectors):
             before_nm=float(start), after_nm=float(end), delta_nm=float(end - start),
         ))
     return change
+
+
+def annotate_shell_bonds(change, frames, spec, symbols, vectors):
+    """Evaluate declared triples on the same raw endpoints as the shell comparison."""
+    from chem_compute_md.hbond_dynamics import (
+        bond_present,
+        geometry,
+        network_counts,
+        validate_bonds,
+    )
+
+    validate_bonds(spec)
+    ordered = sorted(frames, key=lambda f: f["time_ps"])
+    xyz = np.asarray([f["xyz_nm"] for f in ordered])
+    cells = np.asarray([f["cell_nm"] for f in ordered])
+    owners = {
+        i: k for k, group in enumerate(ordered[0]["whole_molecules"]) for i in group["particle_ids"]
+    }
+    contacts = {}
+    triples = []
+    for triple in spec["triples"]:
+        if len(set(triple)) != 3 or any(i not in owners for i in triple):
+            raise ValueError("shell hbonds requires distinct physical D-H-A topology indices")
+        donor, h, acceptor = triple
+        if owners[donor] != owners[h] or symbols[h] != "H" or "H" in (symbols[donor], symbols[acceptor]):
+            raise ValueError("shell hbonds requires H in the donor molecule and non-H donor/acceptor")
+        present = bond_present(xyz, cells, triple, spec, vectors)
+        triples.append(dict(triple=triple, present=present.tolist()))
+        edge = tuple(sorted((donor, acceptor)))
+        contacts[edge] = contacts.get(edge, False) | present
+
+    degree = {}
+    for edge, present in contacts.items():
+        for atom in edge:
+            degree.setdefault(atom, np.zeros(2, dtype=int))[:] += present
+    change["hydrogen_network"] = dict(
+        geometry=geometry(spec),
+        triples=triples,
+        edges_per_frame=network_counts(contacts, 2)[:, 0].tolist(),
+        scope="Before/after in frame order. Unique undirected D-A edges over supplied triples only, "
+              "including partners outside the shell. Water counts are incident edges, not additive. "
+              "No tested triple for an oxygen means unknown, not zero. No inference between endpoints.",
+    )
+    for group in ("entered", "left", "retained"):
+        for water in change[group]:
+            counts = degree.get(water["oxygen_id"])
+            water["hbond_edges"] = None if counts is None else dict(
+                before=int(counts[0]), after=int(counts[1]), delta=int(counts[1] - counts[0])
+            )

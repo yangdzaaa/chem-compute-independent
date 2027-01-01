@@ -510,3 +510,47 @@ def test_water_change_requires_common_source_for_particle_identity():
     assert linked["trajectory_sha256"] == binding["trajectory_sha256"]
     frames[1]["seed"] += 1
     assert water_shell_change(frames, pair, sources, binding, _vectors)["status"] == "unverified_continuity"
+
+
+def test_shell_bonds_match_indexed_endpoints_not_water_rank(tmp_path):
+    md = pytest.importorskip("mdtraj")
+    gro = tmp_path / "waters.gro"
+    names = ["O", "H1", "H2"] * 2 + ["CL"]
+    lines = [
+        f"{1 + i//3:5d}{'HOH' if i < 6 else 'CL':<5}{name:>5}{i+1:5d}   0.000   0.000   0.000"
+        for i, name in enumerate(names)
+    ]
+    gro.write_text("shell\n7\n" + "\n".join(lines) + "\n2 2 2\n")
+    xyz = np.tile([
+        [1.9, 0, 0], [0, 0, 0], [1.9, 0.1, 0],
+        [0.18, 0, 0], [0.28, 0, 0], [0.18, 0.1, 0], [0.04, 0.15, 0],
+    ], (8, 1, 1))
+    xyz[:3, 3:6, 0] += 0.28
+    path = tmp_path / "pair.xtc"
+    with md.open(str(path), "w") as f:
+        f.write(xyz, time=np.arange(8) * 0.125, step=np.arange(8), box=np.tile(2*np.eye(3), (8, 1, 1)))
+    args = dict(
+        paths=[str(path)], topology=str(gro), discard_ps=0.125, stride=1,
+        detail="msd", block_frames=5, msd_block_max_lag_frames=3, extract=[2, 1],
+        molecules=[WATER, dict(bonds=[[3, 4], [3, 5]], masses_da=[16, 1, 1]), dict(atom_index=6, masses_da=[35.45])],
+        shell=dict(center=6, radius_nm=0.25, nearest_water=dict(symbols=["O", "H", "H"]*2+["Cl"])),
+    )
+    spec = dict(triples=[[0, 1, 3], [0, 2, 3]], max_da_nm=0.32, min_angle_deg=150)
+    prior = analyze_segments(**args)
+    result = analyze_segments(**args, hbonds=spec, resume_state=prior["resume_state"])
+    assert result["new_frames"] == 0
+    change = result["water_shell_change"]
+    assert [f["source_frame"] for f in change["frames"]] == [2, 3]
+    net = change["hydrogen_network"]
+    assert net["edges_per_frame"] == [0, 1]
+    assert net["triples"][0] == dict(triple=[0, 1, 3], present=[False, True])
+    assert net["triples"][1]["present"] == [False, False]
+    for key, oxygen in (("entered", 3), ("retained", 0)):
+        water = change[key][0]
+        assert water["oxygen_id"] == oxygen and water["hbond_edges"] == dict(before=0, after=1, delta=1)
+    unknown = analyze_segments(**args, hbonds=spec | dict(triples=[[0, 1, 6]]))
+    assert unknown["water_shell_change"]["entered"][0]["hbond_edges"] is None
+    with pytest.raises(ValueError, match="donor molecule"):
+        analyze_segments(**args, hbonds=spec | dict(triples=[[0, 4, 3]]))
+    with pytest.raises(ValueError, match="detail=hydrogen"):
+        analyze_segments(**args, hbonds=spec | dict(dynamics_max_lag_frames=2))
