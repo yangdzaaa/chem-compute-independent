@@ -524,7 +524,12 @@ def parse_scontrol_jobs(stdout: str) -> list[JsonDict]:
         logical_lines.append(" ".join(current))
     jobs: list[JsonDict] = []
     for line in logical_lines:
-        fields = dict(re.findall(r"([A-Za-z][A-Za-z0-9_]+)=([^=\s]+)", line))
+        # Consume a whole TRES list, including its internal key=value
+        # pairs, so e.g. mem= doesn't become a separate scheduler field.
+        fields = {}
+        for token in re.findall(r"(?:ReqTRES|AllocTRES)=\S+|[A-Za-z][A-Za-z0-9_]+=[^=\s]+", line):
+            key, _, value = token.partition("=")
+            fields[key] = value
         # WorkDir may contain whitespace. Stop at the next Slurm field, not
         # the first space, before comparing with the pipe-delimited sacct row.
         if "WorkDir" in fields and (directory := re.search(

@@ -75,3 +75,58 @@ def test_array_requeue_after_timeout(application, bound_counter):
     assert history["scheduler_resources"][job]["time"]["elapsed"] == "02:00:00"
     directory = path + "-other"
     assert app.call("status", key)["blockers"] == ["scheduler_job_identity_mismatch"]
+
+
+def test_pending_estimates_are_not_observed_allocations(application):
+    app, runtime, *_ = application
+    prepare_gaussian(app)
+    key = {"task_id": "water"}
+    args, _ = app.hydrate(key)
+    stamp = "2026-01-01T12:00:00"
+    path = args["remote_workdir"]
+    save_task_event(args, action="submit", result={
+        "status": "submitted", "job_id": "77",
+        "scheduler_identity": {"owner": "fixture", "workdir": path, "submit_time": stamp},
+    })
+    requested = "cpu=20,mem=10G,gres/gpu=1"
+    allocated = "cpu=24,mem=12G,gres/gpu=1"
+
+    def executor(**values):
+        if values["tool_id"] == "slurm-sacct:77":
+            return dict(status="completed", exit_code=0, stdout="")
+        assert values["tool_id"] == "slurm-scontrol:77"
+        output = (
+            f"JobId=77 JobState={state} UserId=fixture(100) WorkDir={path} SubmitTime={stamp} "
+            f"StartTime={start} EndTime={end} RunTime={elapsed} Reason={reason} "
+            f"NumTasks=10 NumNodes=1 ReqTRES={requested} {details}"
+        )
+        return dict(status="completed", exit_code=0, stdout=output)
+
+    runtime.executor = executor
+    start, end = "2026-01-01T12:55:00", "2026-01-01T14:55:00"
+    state, reason, elapsed, details = "PENDING", "Resources", "00:00:00", "NumCPUs=20 NodeList=(null)"
+    pending = app.call("status", key)
+    assert pending["status"] == "pending"
+    assert "mem" not in pending["scheduler"]["jobs"]["lookup_by_job"]["77"]
+    row = app.call("tasks")["tasks"][0]
+    queue = row["scheduler"]
+    assert queue["reason"] == "Resources"
+    assert queue["requested"]["cpus"] == "20" and queue["requested"]["tres"] == requested
+    assert queue["allocated"]["cpus"] == queue["allocated"]["tasks"] == "Not provided"
+    assert queue["start_time"] == queue["end_time"] == "Not provided"
+    assert row["scheduler_resources"]["77"]["time"]["estimated_start_utc"] == start + "Z"
+
+    start, end = "2026-01-01T13:00:00", "2026-01-01T15:00:00"
+    details = f"NumCPUs=24 NodeList=n1 AllocTRES={allocated}"
+    state, reason, elapsed = "RUNNING", "None", "00:01:05"
+    assert app.call("status", key)["status"] == "running"
+    active = app.call("tasks")["tasks"][0]["scheduler"]
+    assert active["allocated"]["cpus"] == "24" and active["allocated"]["tres"] == allocated
+    assert active["start_time"] == start + "Z" and active["end_time"] == "Not provided"
+    assert active["elapsed"] == elapsed
+
+    state, reason, elapsed, end = "CANCELLED", "UserRequest", "00:03:00", "2026-01-01T13:03:00"
+    assert app.call("status", key)["status"] == "cancelled"
+    final = app.call("tasks")["tasks"][0]["scheduler"]
+    assert final["elapsed"] == elapsed and final["end_time"] == end + "Z"
+    assert final["reason"] == reason and final["allocated"]["tres"] == allocated

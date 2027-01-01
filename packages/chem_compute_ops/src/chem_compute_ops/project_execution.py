@@ -60,6 +60,7 @@ from chem_compute_ops.remote_observation import (
 )
 from chem_compute_ops.remote_slurm_monitor import (
     SLURM_TERMINAL_STATES,
+    cancelled_before_start,
     confirmed_slurm_state,
     remote_slurm_monitor_snapshot,
 )
@@ -1167,15 +1168,34 @@ def scheduler_resources(row: JsonDict) -> JsonDict:
         if not value or str(value).upper() in {"UNKNOWN", "NONE", "N/A", "(NULL)"}:
             return missing
         return value + "Z" if re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}", value) else value
+    state = confirmed_slurm_state(row)
+    queued = state in {"PENDING", "REQUEUED", "REQUEUE_HOLD", "REQUEUE_FED"}
+    unstarted = queued or cancelled_before_start(row)
+    # scontrol's Num* fields before dispatch describe the request. A
+    # projected start (or active job's time limit) isn't a measured interval.
+    counts = {"cpus": row.get("NumCPUs", missing), "node_count": row.get("NumNodes", missing),
+              "tasks": row.get("NumTasks", missing)}
+    requested = {**(counts if unstarted else {}), "memory": row.get("ReqMem", missing),
+                 "tres": row.get("ReqTRES", missing), "partition": row.get("Partition", missing)}
+    requested["cpus"] = row.get("ReqCPUS", requested.get("cpus", missing))
+    allocated = {
+        "cpus": row.get("AllocCPUS", counts["cpus"]), "nodes": row.get("NodeList", missing),
+        "node_count": row.get("NNodes", counts["node_count"]), "tasks": row.get("NTasks", counts["tasks"]),
+        "tres": row.get("AllocTRES", missing),
+    }
+    if unstarted:
+        allocated = dict.fromkeys(allocated, missing)
+    start, end = utc_value("StartTime"), utc_value("EndTime")
+    terminal = state in SLURM_TERMINAL_STATES or state == "PREEMPTED"
     return {
         "source": source,
-        "requested": {"cpus": row.get("ReqCPUS", missing), "memory": row.get("ReqMem", missing),
-                      "tres": row.get("ReqTRES", missing), "partition": row.get("Partition", missing)},
-        "allocated": {"cpus": row.get("AllocCPUS", row.get("NumCPUs", missing)),
-                      "nodes": row.get("NodeList", missing), "node_count": row.get("NNodes", row.get("NumNodes", missing)),
-                      "tasks": row.get("NTasks", row.get("NumTasks", missing)), "tres": row.get("AllocTRES", missing)},
+        "requested": requested,
+        "allocated": allocated,
         "observed_usage": {"max_rss": row.get("MaxRSS", missing), "total_cpu": row.get("TotalCPU", missing)},
-        "time": {"submit_utc": utc_value("SubmitTime"), "start_utc": utc_value("StartTime"),
-                 "end_utc": utc_value("EndTime"), "elapsed": row.get("Elapsed", row.get("RunTime", missing)),
+        "time": {"submit_utc": utc_value("SubmitTime"), "start_utc": missing if unstarted else start,
+                 "end_utc": end if terminal else missing,
+                 **({"estimated_start_utc": start} if queued and start != missing else {}),
+                 **({"estimated_end_utc": end} if not terminal and state != "UNKNOWN" and end != missing else {}),
+                 "elapsed": row.get("Elapsed", row.get("RunTime", missing)),
                  "elapsed_seconds": row.get("ElapsedRaw", missing), "time_limit": row.get("Timelimit", row.get("TimeLimit", missing))},
     }
