@@ -2172,6 +2172,17 @@ selection, not each page. These are historical attempts, not live job states.
 A failed attempt may have been retried. No submission receipt means the
 submission is unverified, not that the input was never run.
 
+For the latest **recorded** project actions, group rows by `target` and call
+`chem_compute_project_tasks` with `project_root`, `target`, up to 100 unique
+`job_ids`, and `view: "results"`. Require a unique `job_matches` entry with the
+same full `remote_workdir`, target and any retained task ID. Check the original
+receipts and full scheduler identity if the allocation may have changed.
+Never infer a match from a relative suffix. Missing/conflicting bindings
+require reconciliation, not submission. Use the matched card's `next_action`:
+`monitor` for rechecking, `collect` for outstanding retrieval, or `analyze`
+for retrieved outputs. Do not repeat collection because an old snapshot says
+pending. The lookup neither checks the live queue nor authorizes execution.
+
 ```json mcp=chem_compute_campaign_evidence_matrix case=historical-snapshot-read
 {
   "efficiency": {

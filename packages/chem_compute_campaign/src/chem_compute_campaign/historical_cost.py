@@ -324,6 +324,18 @@ class HistoricalSnapshot:
                     if jid is not None:
                         snapshot = records["snapshot"].get(jid) or {}
                         row.update(job_id=jid, allocation_state=state, historical_state=snapshot.get("state"))
+                        # A project may have reused the same ID and relative input
+                        # under a different root. Preserve the original binding
+                        # even when no scheduler or allocation receipt survived.
+                        target, task = _check_job_binding(
+                            records["receipts"][jid], snapshot, allocation, records["reviews"].get(jid)
+                        )
+                        remote = snapshot.get("workdir") or (allocation or {}).get("WorkDir")
+                        if not remote and (root := manifest["metadata"].get("remote_root")):
+                            remote = f"{_remote_path(root).rstrip('/')}/{rel}"
+                        for key, value in (("target", target), ("task_id", task), ("remote_workdir", remote)):
+                            if value:
+                                row[key] = value
                     rows.append(row)
                 counts[reason] += 1
                 total += 1

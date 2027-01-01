@@ -619,3 +619,58 @@ def test_export_selected_window_results_preserves_prior_versions(project):
     assert invoke("tasks", **request, execute=True)["status"] == "blocked"
     assert destination.read_bytes() == body
     assert invoke("tasks", task_id="same", view="results")["task"] == current
+
+
+def test_handoff_to_current_project_requires_exact_archive_root(project, monkeypatch):
+    from chem_compute_ops.project_task_store import latest_task, save_task_event
+
+    server, args = project
+    monkeypatch.delenv("CHEM_COMPUTE_TASK_AUTHORITY_DSN", raising=False)
+    tools = server.build_tools("compute")
+
+    def call(tool, **values):
+        result = server.invoke_mcp_tool("compute", "chem_compute_" + tool, tools, values)
+        assert result["call_status"] == "ok", result.get("error")
+        return result["payload"]
+
+    def history(**spec):
+        return call("campaign_evidence_matrix", efficiency={"history": spec})["efficiency"]["history"]
+
+    inputs = [{"rel": f"Cu_FCC111/{i:04d}_NO"} for i in range(1, 1080)]
+    receipts = [dict(job_id=str(i), target="north", workdir=r["rel"]) for i, r in enumerate(inputs, 1)]
+    stale = [dict(JobId=r["job_id"], WorkDir="/run/" + r["workdir"], JobState="PENDING")
+             for r in receipts[1:]]
+    saved = history(inputs=inputs, receipts=receipts, allocations=stale, remote_root="/run", save_snapshot=True)
+    keys = []
+    for i, receipt in enumerate(receipts[:4], 1):
+        root = "/other" if i == 1 else "/run"
+        key = dict(args, backend="remote", task_id=f"case-{i}", target="north",
+                   remote_root=root, remote_workdir=root + "/" + receipt["workdir"])
+        keys.append(key)
+        job = dict(job_id=receipt["job_id"])
+        save_task_event(key, action="submit", result=dict(job, status="submitted"))
+        if i != 4:
+            save_task_event(key, action="status", result=dict(
+                job, status="completed", scheduler_identity_verified=True, scheduler_terminal_confirmed=True))
+        if i == 3:
+            save_task_event(key, action="collect", result=dict(
+                job, status="collected", output_origin="collected",
+                output_identity={"OUTCAR": {"sha256": "b" * 64, "bytes": 256}}))
+
+    before = [latest_task(key) for key in keys]
+    page = history(snapshot_ref=saved["snapshot_ref"], handoff_limit=5, group_limit=0)
+    assert page["snapshot_io"]["written_bytes"] == 0
+    rows = page["handoff"]
+    assert {r["target"] for r in rows} == {"north"}
+    current = call("project_tasks", project_root=args["project_root"], view="results", target=rows[0]["target"],
+                   job_ids=[r["job_id"] for r in rows], fields=["stage", "next_action"])
+    assert not current["live_state_verified"] and current["missing_job_ids"] == ["5"]
+    cards = {r["task_id"]: r["next_action"] for r in current["tasks"]}
+    actions = {}
+    for row in rows:
+        matches = current["job_matches"][row["job_id"]]
+        if len(matches) == 1 and matches[0]["remote_workdir"] == row["remote_workdir"]:
+            actions[row["job_id"]] = cards[matches[0]["task_id"]]
+    assert rows[0]["remote_workdir"] == "/run/Cu_FCC111/0001_NO"
+    assert actions == {"2": "collect", "3": "analyze", "4": "monitor"}
+    assert before == [latest_task(key) for key in keys]
