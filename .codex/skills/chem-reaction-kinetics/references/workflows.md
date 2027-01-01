@@ -2476,6 +2476,21 @@ To compare product rates, set `temperature_k: 800` and add `"additional_temperat
 
 Keep the parent prediction when handing off `temperature_comparison`: its `provenance` gives the Cantera version, mechanism and file hashes, and `standard_state` gives the feed. Read `sampling` before plotting. For each named gas, `gas_flux_status` distinguishes resolved net production from net consumption and unresolved flux (including zero). Neither a positive number below resolution nor a share in a resolved total proves that an individual product is formed. Check `steady.requested` and `steady.status` separately: passing the endpoint residual is not a stability test.
 
+### Cantera 已有温度扫描结果 · 绘制各物种净生成速率随温度变化的图
+
+只读查询，不需要重新加载机理或运行 Cantera。把原 `cantera_surface` 结果的 **完整** `required_followups[0]` 作为下例的 `prediction` 对象，保留 `temperature_comparison`、单位、机理与来源。先用同一工具的 `handoff: {"cantera_schema":"rate_plot"}` 查字段。
+
+**Fragment:** 复用已有温度点，不拟合活化能。用原预测对象替换空对象；species 按已记录的气体物种名选择，省略则展示全部已记录物种。
+
+```json mcp=chem_compute_campaign_plan_followups case=cantera-rate-plot
+{"task":{"task_family":"microkinetics","task_id":"rate-figure","gate_status":"PASS",
+  "handoff":{"cantera_rate_plot":{"prediction":{},"species":["CO","CO2"]}}}}
+```
+
+读取 `required_followups[0]` 的 `status` 和 `document`。独立恒温点按散点呈现，负值为净消耗。失败点、低于或等于分辨率的通量及未达到所请求稳态容差的点留空，不补零；瞬态仍可按同一时刻比较。图稿的 `datasets[].source.point_sources` 保留原始值、分辨率、稳态检查或失败原因，`analysis_input_identity.isotherms` 保留机理摘要和进料。结果是调用者提供的预测，不是重新鉴定的实验数据。
+
+若状态为 `ok` 或 `partial`，按[可视化 Skill](../../chem-scientific-visualization/SKILL.md)将 `document` 交给 `visualization_scientific_plot` 的 `save`，以相同的项目和图稿路径 `load` 回读，再 `export` 为 SVG。核对 `figure_identity` 和文件摘要；需保留图稿 JSON 才能回查未绘制的数据。`unavailable` 表示没有可绘制点，先检查数据来源与缺失原因。
+
 ### Cantera mapped networks and native comparisons
 
 To cross-check your own open network, use `{"cantera_schema":"mapped"}` and pass it as `cantera_mapped.network`. Supply the reference site density in mol cm⁻² with its source, and partial and standard pressures in bar for every ideal-gas reservoir. The mapping supports neutral monodentate species and multiple conserved site pools, including spillover that preserves each pool inventory. It represents the pools in one ideal Cantera surface phase. The native phase density is the reference site density multiplied by the sum of pool capacities. Returned `coverage` is amount per reference site and each sample reports `pool_balance_error_per_reference_site`. The mapped equilibrium constants use the supplied free energies at the chosen temperature. Supply complete energy inputs for each new temperature. The endpoint derivative tests stationarity at the specified time. Use the internal MKM model for CHE, liquid activities, lateral interactions, coverage-dependent barriers and film transport. Correct the site mapping or use that model for multidentate species. [Cantera 3.1 surface thermodynamics](https://www.cantera.org/3.1/python/thermo.html)

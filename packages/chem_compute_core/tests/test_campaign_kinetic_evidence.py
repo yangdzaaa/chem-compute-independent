@@ -748,6 +748,14 @@ def test_bundled_surface_temperature_rates_match_independent_mcp_runs(run):
     cfg = payload["cantera_surface"]
     cfg.update(temperature_k=800, additional_temperatures_k=[900, 4000, 1000])
     baseline = run(payload)
+    assert run({"cantera_schema": "rate_plot"})["required"] == ["prediction"]
+    request = example("cantera-rate-plot")
+    request["cantera_rate_plot"].update(prediction=baseline, species=["CO2"])
+    figure = run(request)
+    assert figure["solver_invocations"] == 0 and figure["status"] == "partial"
+    dataset, = figure["document"]["datasets"]
+    assert dataset["points"][2]["y"] is None
+    assert "phase_thermo_range" in dataset["source"]["point_sources"]["2"]["reason"]
     comparison = baseline.pop("temperature_comparison")
     assert comparison["failed"] == 1 and comparison["rate_units"] == "kmol_m^-2_s^-1"
     assert comparison["sampling"] == "independent_isotherms_same_initial_coverages_and_fixed_feed"
@@ -771,7 +779,9 @@ def test_bundled_surface_temperature_rates_match_independent_mcp_runs(run):
             assert ratio > 1
 
     cfg.update(additional_temperatures_k=[900], steady_tolerance_s_inv=1e-18)
-    for row in run(payload)["temperature_comparison"]["conditions"]:
+    tight = run(payload)
+    assert run(dict(cantera_rate_plot=dict(prediction=tight)))["status"] == "unavailable"
+    for row in tight["temperature_comparison"]["conditions"]:
         assert row["steady"]["status"] == "unresolved"
         assert row["rate_ratio_to_reference"]["CO2"] is None
     cfg.update(steady_state=False, steady_tolerance_s_inv=1e-7, selectivity_products=["CH4", "CO2"])
@@ -783,7 +793,22 @@ def test_bundled_surface_temperature_rates_match_independent_mcp_runs(run):
         assert row["rate_ratio_to_reference"]["CO2"] > 0
     cfg.update(steady_state=True, selectivity_products=["CO2", "CH4", "AR", "H2"],
                additional_temperatures_k=[1000])
-    cold, hot = run(payload)["temperature_comparison"]["conditions"]
+    recorded = run(payload)
+    cold, hot = recorded["temperature_comparison"]["conditions"]
+    replay = dict(cantera_rate_plot=dict(prediction=recorded, species=["CH4", "H2"]))
+    result = run(replay)
+    assert result["omitted_points"] == 1
+    methane, hydrogen = result["document"]["datasets"]
+    assert methane["points"][0]["y"] == cold["gas_species_net_production"]["CH4"] < 0
+    assert hydrogen["points"][0]["y"] is None
+    assert hydrogen["source"]["point_sources"]["0"]["raw_rate"] == cold["gas_species_net_production"]["H2"]
+    assert hydrogen["points"][1]["y"] == hot["gas_species_net_production"]["H2"]
+    context = hydrogen["source"]["analysis_input_identity"]["isotherms"]
+    assert context["mechanism_file_sha256"] == recorded["provenance"]["mechanism_file_sha256"]
+    assert context["endpoint_kind"] == "steady_solve"
+    changed = deepcopy(replay)
+    changed["cantera_rate_plot"]["prediction"]["units"]["gas_net_interface_production"] = "mol/s"
+    run(changed, "inconsistent_cantera_temperature_comparison")
     assert cold["gas_flux_status"] == dict(
         CO2="net_production", CH4="net_consumption", AR="unresolved", H2="unresolved",
     )

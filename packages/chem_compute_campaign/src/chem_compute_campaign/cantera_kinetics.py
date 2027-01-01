@@ -128,7 +128,11 @@ def cantera_schema(mode):
         return CanteraMappedInput.model_json_schema()
     if mode == "compare":
         return CanteraComparisonInput.model_json_schema()
-    raise ValueError("cantera_schema_requires_surface_mapped_or_compare")
+    if mode == "rate_plot":
+        from .cantera_rate_plot import CanteraRatePlot
+
+        return CanteraRatePlot.model_json_schema()
+    raise ValueError("cantera_schema_requires_surface_mapped_compare_or_rate_plot")
 
 
 def _load_cantera():

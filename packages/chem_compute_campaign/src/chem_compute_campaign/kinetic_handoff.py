@@ -166,6 +166,7 @@ def kinetics_backend_probe():
         "cantera_surface": {"cantera_schema": "surface"},
         "cantera_mapped": {"cantera_schema": "mapped"},
         "cantera_compare": {"cantera_schema": "compare"},
+        "cantera_rate_plot": {"cantera_schema": "rate_plot"},
     }
     backends["catmap"]["data_handoff_schemas"] = {
         "catmap_export": {"catmap_schema": "export"},
@@ -327,6 +328,7 @@ def kinetic_transient(data, *, read_mechanism=None):
         "cantera_surface",
         "cantera_mapped",
         "cantera_compare",
+        "cantera_rate_plot",
         "cantera_schema",
         "catmap_export",
         "catmap_readback",
@@ -350,6 +352,10 @@ def kinetic_transient(data, *, read_mechanism=None):
         from .cantera_kinetics import cantera_schema
 
         return cantera_schema(data["cantera_schema"])
+    if "cantera_rate_plot" in data:
+        from .cantera_rate_plot import rate_plot
+
+        return rate_plot(data["cantera_rate_plot"])
     if "cantera_mapped" in data:
         from .cantera_kinetics import cantera_mapped_transient
 
