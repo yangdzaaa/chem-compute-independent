@@ -479,3 +479,43 @@ def test_reimport_streams_large_hits_and_revalidates_evicted_source(application,
         assert service.execute(request)["document"]["data"]["first"] == ord("B")
     finally:
         path.unlink()
+
+
+def test_candidate_export_shares_one_log_snapshot_between_import_and_state_check(application, monkeypatch):
+    from contextlib import contextmanager
+
+    from chem_compute_campaign.project_analysis import build_analysis_readers
+
+    app, _, root, evidence = application
+    path = root / "trial.out"
+    path.write_text(
+        "! HF def2-SVP Opt\nTotal Charge Charge .... 0\nMultiplicity Mult .... 2\n"
+        "CARTESIAN COORDINATES (ANGSTROEM)\n------------------\n O 0 0 0\n H 0.97 0 0\n\n"
+        " *** SCF CONVERGED AFTER 5 CYCLES ***\n Expectation value of <S**2> : 0.7500\n"
+        "THE OPTIMIZATION HAS CONVERGED\nFINAL ENERGY EVALUATION AT THE STATIONARY POINT\n"
+        "FINAL SINGLE POINT ENERGY -75.0\nOPTIMIZATION RUN DONE\n****ORCA TERMINATED NORMALLY****\n"
+    )
+    files = ProjectFileStore(root, evidence, durable_store=app.durable_store)
+    service = ProjectAnalysisService(files, readers=build_analysis_readers())
+    archived = service.execute(dict(operation="import", engine="orca", source_path=path.name))
+    (cache,) = (evidence / "molecular-analysis").glob("*/*.json")
+    cache.write_bytes(b"{")
+    opened = []
+    original = files.open_binary
+
+    @contextmanager
+    def count(name):
+        opened.append(name)
+        with original(name) as stream:
+            yield stream
+
+    monkeypatch.setattr(files, "open_binary", count)
+    args = dict(operation="export_data", format="xyz", output_path="candidate.extxyz", document=archived["document"],
+                parameters=dict(frame_index=0, optimization_candidate=dict(smiles="[OH]", rmsd_angstrom=0.001)))
+    result = service.execute(args)["result"]
+    assert opened.count(path.name) == 1
+    assert result["frame_origins"][0]["multiplicity"] == 2
+    path.write_text(path.read_text().replace("0.97", "0.98"))
+    with pytest.raises(ValueError, match="optimization_source_revision_mismatch"):
+        service.execute(dict(args, output_path="stale.extxyz"))
+    assert not (root / "stale.extxyz").exists()

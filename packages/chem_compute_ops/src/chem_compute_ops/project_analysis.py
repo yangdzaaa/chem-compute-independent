@@ -180,18 +180,9 @@ class ProjectAnalysisService:
                 raise ValueError("source_changed_during_analysis_read")
         return raw, hashlib.sha256(raw).hexdigest()
 
-    def _import_document(self, request: dict[str, Any]) -> tuple[dict[str, Any], bool]:
-        path, engine = request["source_path"], request["engine"]
-        version, reader = self.readers[engine]
-        options = request.get("parameters") or {}
-        index = request.get("segment_index")
-        read_options = {"segment_index": index} if index is not None else {}
-        if "relaxed_scan" in options:
-            if engine != "orca" or options["relaxed_scan"] is not True or set(options) != {"relaxed_scan"}:
-                raise ValueError("explicit_orca_relaxed_scan_import_required")
-            read_options["relaxed_scan"] = True
-
-        hint = self._last_import
+    def _import_snapshot(
+        self, path: str, index: int | None, hint: _ImportHint | None,
+    ) -> tuple[bytes | None, str, tuple[int, ...]]:
         raw = None
         with self.files.open_binary(path) as stream:
             info = os.fstat(stream.fileno())
@@ -207,7 +198,28 @@ class ProjectAnalysisService:
             else:
                 raw = stream.read()
                 digest = hashlib.sha256(raw).hexdigest()
+        return raw, digest, stamp
 
+    def _import_document(
+        self, request: dict[str, Any], *, snapshot: tuple[bytes, str] | None = None,
+    ) -> tuple[dict[str, Any], bool]:
+        path, engine = request["source_path"], request["engine"]
+        version, reader = self.readers[engine]
+        options = request.get("parameters") or {}
+        index = request.get("segment_index")
+        read_options = {"segment_index": index} if index is not None else {}
+        if "relaxed_scan" in options:
+            if engine != "orca" or options["relaxed_scan"] is not True or set(options) != {"relaxed_scan"}:
+                raise ValueError("explicit_orca_relaxed_scan_import_required")
+            read_options["relaxed_scan"] = True
+
+        hint = self._last_import
+        stamp = None
+        if snapshot is None:
+            raw, digest, stamp = self._import_snapshot(path, index, hint)
+        else:
+            # Only supplied internally, from the same operation's _source read.
+            raw, digest = snapshot
         task = self._task_source(request, digest=digest)[0] if "task_id" in request else {}
 
         def cache_key(selector: int | None) -> str:
@@ -245,6 +257,8 @@ class ProjectAnalysisService:
                 source={"path": path, "sha256": digest, "parser_version": version, **source, **task})
 
         document, reused = self._cached_projection("molecular-analysis", key, parse)
+        if stamp is None:
+            return document, reused
         source = document["source"]
         selected = source.get("segment_index")
         last = None

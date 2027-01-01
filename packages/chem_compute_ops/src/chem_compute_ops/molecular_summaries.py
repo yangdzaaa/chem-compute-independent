@@ -1409,8 +1409,12 @@ def optimization_frame(
     scan = source.get("relaxed_scan") is True
     if scan:
         replay["parameters"] = {"relaxed_scan": True}
-    archived = service.execute(replay)
-    current = archived.get("document", archived.get("result", {}))
+    if replay["operation"] == "import":
+        # The archived arrays and the electronic-state evidence must describe
+        # one immutable snapshot, even if an editor replaces the path later.
+        current, _ = service._import_document(replay, snapshot=(raw, digest))
+    else:
+        current = service.execute(replay).get("result", {})
     if (
         current.get("analysis_id") != document.get("analysis_id", source.get("analysis_id"))
         or current["source"].get("sha256") != digest
