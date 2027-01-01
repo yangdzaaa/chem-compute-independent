@@ -1503,10 +1503,14 @@ def chem_compute_list_tools(arguments: JsonDict, *, catalog: Callable) -> JsonDi
             and any(item["name"] == "chem_compute_project_tasks"
                     for item in [*page["tools"], *page.get("reused_tools", [])])
             and (jobs := _collection_job_ids(arguments.get("query") or ""))):
+        # A copied lookup must not silently follow a new session's defaults.
+        # Request recorded evidence only, not executable task continuations.
+        root = os.environ.get("CHEM_COMPUTE_PROJECT_ROOT", "").strip() or str(Path.cwd())
         page["next_call"] = {
             "tool": "chem_compute_project_tasks",
-            "arguments": {"view": "results", "job_ids": jobs,
-                          "fields": ["target", "next_call", "review.collection", "metrics", "recovery_children"]},
+            "arguments": {"project_root": root, "execution_mode": execution_mode.value,
+                          "view": "results", "job_ids": jobs,
+                          "fields": ["target", "recorded_at_ns", "review.collection", "metrics", "recovery_children"]},
         }
     return page
 

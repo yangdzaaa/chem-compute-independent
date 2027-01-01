@@ -11,6 +11,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from chem_compute_core.execution_mode import active_execution_mode, configured_execution_mode
 from chem_compute_core.file_output import PinnedOutputDirectory, publish_new_bytes, write_new_bytes
 from chem_compute_core.result_fields import select_result_fields
 from chem_compute_core.runtime_support import quote_linux
@@ -690,6 +691,20 @@ class _ProjectTaskActions:
                                          "remote_workdir": context.get("remote_workdir")})
             missing = [job for job, rows in matches.items() if not rows]
             ambiguous = [job for job, rows in matches.items() if len(rows) > 1]
+            if ambiguous and arguments.get("view") == "results":
+                # Recheck just the selected job at its site, not the whole batch.
+                # A site alone cannot disambiguate a reused number on that site.
+                mode = active_execution_mode() or configured_execution_mode()
+                for job in ambiguous:
+                    targets = [item["target"] for item in matches[job]]
+                    for item in matches[job]:
+                        target = item["target"]
+                        if target and targets.count(target) == 1:
+                            item["next_call"] = {"tool": "chem_compute_project_tasks", "arguments": {
+                                "project_root": records[item["task_id"]]["project_root"],
+                                "execution_mode": mode.value, "view": "results", "job_ids": [job],
+                                "target": target, **({"engine": arguments["engine"]} if arguments.get("engine") else {}),
+                            }}
             unique = dict.fromkeys(rows[0]["task_id"] for rows in matches.values() if len(rows) == 1)
             return {
                 "status": "partial" if missing or ambiguous else "ok",

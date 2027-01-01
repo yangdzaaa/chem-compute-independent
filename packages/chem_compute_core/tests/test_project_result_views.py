@@ -554,7 +554,7 @@ def test_project_handoff_by_scheduler_numbers(project, monkeypatch):
             return call_mcp_tool(process, "chem_compute_list_tools", dict(query=text, detail="index", **scope), number)
 
         question = "51_3、51、999 哪些收回了\uff0c还缺什么\uff1f"
-        handoff = discover(question, 11)["next_call"]
+        handoff = discover(question, 11, execution_mode="controlled")["next_call"]
         assert handoff["tool"] == name
         assert handoff["arguments"]["job_ids"] == ["51_3", "51", "999"]
         resumed = call_mcp_tool(process, name, handoff["arguments"], 12)
@@ -575,6 +575,35 @@ def test_project_handoff_by_scheduler_numbers(project, monkeypatch):
         assert not discover(question, 23, stage="submit")["tools"]
         bare = discover("401、405、999 哪些收回了\uff0c还缺什么\uff1f", 24, stage="monitor")
         assert bare["next_call"]["arguments"]["job_ids"] == ["401", "405", "999"]
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+
+    # Replay in a fresh assist session with a different project's same-number job.
+    other = Path(args["project_root"]).parent / "different"
+    other.mkdir()
+    project_task_store.save_task_event(
+        dict(key, project_root=str(other), task_id="foreign"), action="submit_intent",
+        result={"status": "submitted", "job_id": "51_3"},
+    )
+    process = start_mcp_server("compute", env_overrides={
+        "CHEM_COMPUTE_PROJECT_ROOT": str(other), "CHEM_COMPUTE_EXECUTION_MODE": "assist",
+    })
+    try:
+        initialize_mcp(process)
+        local = call_mcp_tool(process, name, dict(job_ids=["51_3"], view="results"), 2)
+        assert [r["task_id"] for r in local["tasks"]] == ["foreign"]
+        saved = call_mcp_tool(process, handoff["tool"], handoff["arguments"], 3)
+        assert [r["task_id"] for r in saved["tasks"]] == ["c"]
+        assert "next_call" not in saved["tasks"][0]
+        for number, match in enumerate(saved["job_matches"]["51"], 4):
+            choice = match["next_call"]
+            assert choice["arguments"]["job_ids"] == ["51"]
+            assert choice["arguments"]["execution_mode"] == "controlled"
+            assert choice["arguments"]["project_root"] == args["project_root"]
+            picked = call_mcp_tool(process, choice["tool"], choice["arguments"], number)
+            assert [r["task_id"] for r in picked["tasks"]] == [match["task_id"]]
+            assert not picked["live_state_verified"] and "next_call" not in picked["tasks"][0]
     finally:
         process.terminate()
         process.wait(timeout=10)
