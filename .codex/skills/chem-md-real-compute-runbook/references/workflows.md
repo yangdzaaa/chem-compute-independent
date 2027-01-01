@@ -830,6 +830,8 @@ shear_xvg 可给 expected_sha256。省略 window_ps 使用全部；显式区间�
 
 **逐种子保留 GROMACS 生产热力学数据。** 从预检到提交、续算和回收，在相同的 `gromacs_pipeline` 或 `pipeline` 中保留 `"collect_thermo":["Temperature","Pressure","Density"]`（也可选 `Volume`，默认不导出）。按生产段实际 `nstenergy` 选择采样间隔，工具不改 MDP。每种量从该种子的生产 EDR 单独导出带单位 XVG，记录 EDR、生产 MDP 和 XVG 哈希；这不是平衡段尾窗检查。`complete` 只复核，不重做导出。收集 `operation="collect"` 返回清单而非下载文件。检查整体状态、`replica_results` 和 `thermo_results`；缺失项见 `missing_terms`。即使 EDR 和 XVG 齐全，若输入 GRO、NVT 种子或生产 MDP/TPR 凭据不符，`reason` 会标明是哪一步无法核实；不可用的种子不给分析输入，也不能把不完整回收说成全部成功。
 
+若生产已结束，只是 `gmx energy` 导出中断，先确认原作业已停止且保留了 `r7_production.thermo-pending`。沿用原目录、输入和 `collect_thermo`，换新 `deffnm`，例如设置 `"resume":{"7":"thermo","9":"complete"}`。逐个列出所有种子：7 只核验并补导未完成的 XVG，9 只复核，不启动 `mdrun`；漏列的种子会从头运行。旧任务没有待导出凭据、来源或已有结果不符时不能这样恢复。
+
 将成功种子的 XVG 原样传入本地项目，取该种子 `thermo_results[i].thermo_inputs.Temperature`，加本地 `path` 即可调用 `md_analysis_energy_table`；其他指标同理，不需重填列名或摘要。**一次对照多个种子**：把完整 `thermo_results` 原样传给 `md_analysis_energy_table`（最多 8 项），配 `path` 和同一 `column="Temperature"`（或其他已导出的指标）；不再传 `gromacs_energy`。可选绝对起点 `production_start_ps`。需要文件时，加 `execute=true` 和 `thermo_report={"destination":"temperatures"}`，得到逐种子完整 CSV、独立曲线、可编辑图和 `analysis.json`。核对 `complete`、`excluded_seeds`、`gromacs_runs` 内的时间范围、行数和样本诊断。回收失败或未请求该列的项不入图；已声明成功但本地 XVG 缺失或校验失败则停下检查文件，不给替代数值。不要把种子当连续时间段拼接，不按种子号推定独立或跨种子自动合并。
 
 **从 GROMACS 计划保留速度和对应拓扑。** 在 `md_system_preflight` 的 `parameters.gromacs_pipeline`、项目准备与 `md_engine_gromacs_run` 的 `pipeline` 中从一开始明确设置 `collect_current=true`。默认关闭，不改变 MDP 和既有脚本的回收量。只用于无偏、定胞生产段；NPT 平衡后生产应设 `pcoupl=no`，显式给出 `nstvout`。例如 `dt=0.002`、`nstxout-compressed=10`、`nstxout=5`、`nstvout=5`、`nstfout=0` 时，XTC 每 0.02 ps 记录位置，另从 TRR 每 0.01 ps 读取速度。`nstxout` 和 `nstfout` 必须是 0 或速度间隔的正整数倍，确保每个 TRR 记录有速度；速度样本 16–250000 条。采样间隔应按体系验证，不能把 XTC 当速度或以位置差分替代实测速度。
@@ -1176,11 +1178,13 @@ OpenMM 本地双种子调用共用解析后的输入，每个种子独立构造�
 
 #### OpenMM 多副本直接计算溶剂质心 MSD
 
-对已完成的无偏 GRO/TOP 运行，保留原 `md_engine_openmm_run` 的输入、协议和种子，在请求中加入 `"msd_handoff":{"molecule_type":"SOL","block_frames":4,"msd_block_max_lag_frames":3,"fit_ps":[0.002,0.006]}`，名称必须是 TOP 中真实的 `[ moleculetype ]`，不是 GRO 残基名。这里假设每 0.002 ps 存帧，极短窗只用于检查交接。这里的 `fit_ps` 仅请求均值斜率和对数指数诊断，不直接给出扩散系数；省略即不拟合。每块的分子数乘帧数不超过 16384。仅支持正质量、由实际键或约束连通的完整分子。
+对无偏 GRO/TOP 运行，保留原 `md_engine_openmm_run` 的输入、协议和种子，在请求中加入 `"msd_handoff":{"molecule_type":"SOL","block_frames":4,"msd_block_max_lag_frames":3,"fit_ps":[0.002,0.006]}`，名称必须是 TOP 中真实的 `[ moleculetype ]`，不是 GRO 残基名。这里假设每 0.002 ps 存帧，极短窗只用于检查交接。这里的 `fit_ps` 仅请求均值斜率和对数指数诊断，不直接给出扩散系数；省略即不拟合。每块的分子数乘帧数不超过 16384。仅支持正质量、由实际键或约束连通的完整分子。
 
 1. `execute=false` 检查 `msd_plan.molecule_blocks`：全局起始索引、重复数、分子内零基键和实际粒子质量（Da）。不要按元素名猜质量。
-2. 已有完整输出时改为 `execute=true, max_segments=0`，禁用末帧导出且不传 `advance_seeds`。核验并读取检查点，不重新最小化、积分或追加段。新运行也可一开始就传 `msd_handoff`，全部副本齐备后才返回 `analysis_inputs`。
+2. 只核验已有段时改为 `execute=true, max_segments=0`，禁用末帧导出且不传 `advance_seeds`。核验并读取检查点，不重新最小化、积分或追加段。新运行也可一开始就传 `msd_handoff`，全部副本齐备后才返回 `analysis_inputs`。
 3. 把 `analysis_inputs` 原样交给 `md_analysis_interface`，不要把分块模板逐副本展开。核对各副本 `openmm_binding.status`（核验轨迹和时钟，不认证手工改过的选组），检查 `msd_comparison` 的分子数、误差、滞后支持和有无扩散区间。此处使用全部生产帧，不认定已平衡；可按上文加只写新目录的 `profile_report`。
+
+生产途中也可传 `msd_handoff`。若所有种子进度相同、检查点父链已核验，且每条至少有一个完整块，将 `progress_msd_inputs` 交给 `md_analysis_interface`。下一批用新输入（完成后用 `analysis_inputs`）加上前一次分析返回的 `resume_state`，保持分子选择和分块不变。中途结果只描述已保存的帧，不代表生产完成或扩散系数。
 
 要检查其中一个分子的内部形变，不用再抄录整张键图。沿用新回执的 `analysis_inputs`，保留 `molecule_blocks`、`molecule_blocks_sha256` 和每个种子的 `openmm_binding`，移除 `block_frames`、`msd_block_max_lag_frames`、`msd_comparison`，改为 `detail="alignment"` 并传 `alignment`。例如从 0 起的两个三原子分子，第二个用 `[3,4,5]`；长链可只给同一分子的非共线子集，按全局零基下标，键图仍包含中间原子。模板摘要绑定原 GRO、系综及 TOP 解析出的实际键和约束。换模板、跨分子或缺少副本绑定会报错。质量用于识别模板，拟合仍为原子等权；刚性约束分子的 RMSD 接近零不代表扩散慢。
 
