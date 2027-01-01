@@ -1050,8 +1050,14 @@ def _matching_descriptions(
             matches.append(name)
         elif all(term in text or term in inputs[name] for term in terms):
             parameter_matches.append(name)
-    if not matches and not parameter_matches and len(terms) == 1 and re.search(r"[一-鿿]", terms[0]):
-        return _question_matches(terms[0], names, descriptions, inputs)
+    if not matches and not parameter_matches and terms:
+        question = " ".join(terms)
+        # Chinese prose often pads an inline engine name with spaces. Keep
+        # keyword lists as AND searches and every identifier mandatory.
+        if len(terms) > 1 and re.search(r"是不是|是否|怎么|如何|为何|为什么|[吗呢?\uff1f]", question):
+            question = re.sub(r"(?<=[一-鿿]) (?=[a-z0-9_])|(?<=[a-z0-9_]) (?=[一-鿿])", "", question)
+        if " " not in question and re.search(r"[一-鿿]", question):
+            return _question_matches(question, names, descriptions, inputs)
     return tuple(matches + parameter_matches)
 
 

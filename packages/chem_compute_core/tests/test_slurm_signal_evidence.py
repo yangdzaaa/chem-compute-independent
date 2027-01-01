@@ -253,7 +253,18 @@ def test_failure_comparison_through_stdio(tmp_path):
     args.update(project_root=str(tmp_path), receipt_detail="full")
     process = _source_status_server(tmp_path, evidence)
     try:
-        result = call_mcp_tool(process, tool, args, 1)
+        def discover(query):
+            return call_mcp_tool(process, "chem_compute_list_tools", {"query": query, "detail": "index"}, next(ids))["tools"]
+
+        ids = iter(range(10, 20))
+        card, = discover("这几份挂掉的 VASP 是不是同一个问题")
+        assert card["name"] == tool and card["call_with"] == "direct"
+        assert "repeated_signals" in card["description"] and "task_ids" in card["description"]
+        for query in ("这几个 VASP 作业失败的原因相同吗", "这批VASP故障的首发信号相同吗"):
+            assert discover(query) == [card]
+        for query in ("这几份 VASP 发票是不是同一个问题", "这几份挂掉的 TYPO 是不是同一个问题", "故障 VASP 未知字段"):
+            assert not discover(query)
+        result = call_mcp_tool(process, card["name"], args, 1)
         group, = result["repeated_signals"]
         assert result["counts"]["failed"] == 3
         assert group["cross_node"] and not group["root_cause_confirmed"]

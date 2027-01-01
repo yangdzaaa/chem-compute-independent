@@ -414,6 +414,10 @@ _DISCOVERY_HINTS = {
         "构象复用与溶剂变化重算核对: conformer_inputs, parameters.review_only=true, "
         "workload_review。先核对原始输出。"
     ),
+    "chem_compute_project_status": (
+        "挂掉的 VASP 作业是否属于同类问题: 用 task_ids 或 status_scope=project 查看 repeated_signals。"
+        "对照失败阶段、首发信号与节点。共同症状不能证明故障原因相同。"
+    ),
     "chem_compute_project_tasks": (
         "任务未收齐或还没收完: 先查项目记录 view=results, fields 包含 next_call, review。"
     ),
