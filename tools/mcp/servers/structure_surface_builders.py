@@ -47,7 +47,7 @@ def _directed_pose(
 ) -> tuple[str, list[list[float]], JsonDict]:
     import numpy as np
     from ase import Atoms
-    from chem_compute_core.project_structure_candidates import orient_adsorbate
+    from chem_compute_core.project_structure_candidates import orient_adsorbate, orient_local_pose
 
     indices = placement.get("site_indices")
     if (
@@ -71,12 +71,16 @@ def _directed_pose(
     symbols, positions = zip(*adsorbates, strict=True)
     molecule = Atoms(list(symbols), positions=positions)
     direction = placement.get("direction")
-    orientation = orient_adsorbate(
-        molecule,
-        binding,
-        placement.get("molecule_axis"),
-        normal if direction == "surface_normal" else direction,
-    )
+    if "azimuth_angles_deg" in placement:
+        angle, = placement["azimuth_angles_deg"]
+        orientation = orient_local_pose(molecule, binding, dict(placement, azimuth_degrees=angle), frame)
+    else:
+        orientation = orient_adsorbate(
+            molecule,
+            binding,
+            placement.get("molecule_axis"),
+            normal if direction == "surface_normal" else direction,
+        )
     target = np.asarray(anchor) + height * np.asarray(normal)
     molecule.translate(target - molecule.positions[binding])
     site = {1: "top", 2: "bridge", 3: "hollow", 4: "hollow"}[len(indices)]
@@ -391,6 +395,16 @@ def _build_adsorption_sites(arguments: JsonDict, stack: ExitStack) -> JsonDict:
             for atom_index in layer["source_atom_indices"]
         }
     pose = None
+    angles = None
+    if placement is not None and {"azimuth_angles_deg", "molecule_tangent"} & placement.keys():
+        angles = placement.get("azimuth_angles_deg")
+        if (
+            not isinstance(angles, list) or not 1 <= len(angles) <= 72
+            or any(type(a) not in (float, int) or not math.isfinite(a) for a in angles)
+            or "local_frame" not in placement or "molecule_tangent" not in placement
+        ):
+            raise ValueError("local_azimuth_scan_requires_frame_tangent_and_1_to_72_finite_angles")
+        placement = dict(placement, azimuth_angles_deg=angles[:1])
     if placement is not None:
         site, directed_positions, pose = _directed_pose(
             slab, adsorbates, placement, surface, height
@@ -398,7 +412,13 @@ def _build_adsorption_sites(arguments: JsonDict, stack: ExitStack) -> JsonDict:
         site_types = [site]
     else:
         adsorbates = automatic_offsets(adsorbates, record)
-    site_types, request_to_candidate = unique_site_requests(site_types)
+    if angles:
+        # Retain even coincident seeds. Geometry equivalence is evaluated after
+        # independent constraint, contact and periodic clearance checks.
+        site_types *= len(angles)
+        request_to_candidate = list(range(len(angles)))
+    else:
+        site_types, request_to_candidate = unique_site_requests(site_types)
     record_hash = stable_json_hash(record)
     output_dir.mkdir(parents=True, exist_ok=True)
     manifest = output_dir / "adsorption_candidates.json"
@@ -410,6 +430,9 @@ def _build_adsorption_sites(arguments: JsonDict, stack: ExitStack) -> JsonDict:
     if surface is None:
         horizontal, _ = adsorption_measurement_frame(slab)
     for index, site in enumerate(site_types):
+        if angles and index:
+            placement = dict(placement, azimuth_angles_deg=[angles[index]])
+            _, directed_positions, pose = _directed_pose(slab, adsorbates, placement, surface, height)
         candidate = clone_structure(slab)
         candidate["atom_identity"] = [
             {
@@ -494,7 +517,10 @@ def _build_adsorption_sites(arguments: JsonDict, stack: ExitStack) -> JsonDict:
             for source_index in fixed_source_indices:
                 candidate["selective_flags"][source_index] = [False, False, False]
         path = stage / paths[index].name
-        write_poscar(path, candidate, f"adsorption candidate {site}")
+        # POSCAR hash binds the manifest even when a linear molecule is
+        # unchanged by rotation, or two requests differ by a whole turn.
+        tag = f" rotation {index}" if angles else ""
+        write_poscar(path, candidate, f"adsorption candidate {site}{tag}")
         normalized = normalize_structure_order(candidate)
         parsed_output = parse_poscar(path)
         identity_map, output_adsorbate_indices, output_fixed_indices = (

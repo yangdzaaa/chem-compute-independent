@@ -426,3 +426,42 @@ def test_sidewall_clearance_uses_local_height_and_still_detects_periodic_contact
     collision = review("clash", 6)
     assert collision["nearest_adsorbate_slab_distance"] == pytest.approx(0.35)
     assert "adsorbate_slab_distance_too_short" in collision["problems"]
+
+
+def test_azimuth_scan_retains_each_water_seed_and_replays_one_parent(tmp_path):
+    from _mcp_test_helpers import skill_example
+    from ase.io import read
+    from test_modeling_offline_handoffs import _router
+
+    slab = tmp_path / "POSCAR.bare"
+    slab.write_text(
+        "synthetic step\n1\n12 0 0\n0 16 0\n0 0 24\nMg O\n4 4\nCartesian\n"
+        "3 5 6\n5.8 5 6\n3 2.6 4.2\n5.8 2.6 4.2\n4.4 3.6 6\n3 5 4\n5.8 5 4\n3 2.6 2.2\n"
+    )
+    (tmp_path / "H2O.xyz").write_text("3\nwater\nO 0 0 0\nH .757 0 .586\nH -.757 0 .586\n")
+    bare = read(slab, format="vasp")
+
+    def args(tool, case):
+        example = skill_example("chem-scientific-modeling", tool, case=case, reference="interface-poses.md")
+        return json.loads(json.dumps(example["arguments"]).replace("/project/", str(tmp_path) + "/"))
+
+    batch = "structure_adsorption_batch_preflight"
+    builder = "structure_build_adsorption_sites"
+    with _router(tmp_path) as run:
+        result = run(builder, args(builder, "facet_azimuths"))
+        group = args(batch, "facet_equivalence")
+        assert [c["path"] for c in result["candidates"]] == group["structure_paths"]
+        report = run(batch, group)
+        assert report["status"] == "ok" and report["geometry_ready_paths"] == group["structure_paths"]
+        assert report["equivalence"]["groups"] == [[0, 2, 4], [1, 3]]
+        assert report["equivalence"]["duplicate_fraction"] == pytest.approx(0.6)
+        for i, row in enumerate(report["results"]):
+            assert row["directed_site"]["reference_azimuth_degrees"] == 90 * i
+            assert row["adsorption"]["coverage_per_A2"] == pytest.approx(1 / 192)
+            assert row["adsorption"]["image_min_A"] == pytest.approx(12 if i % 2 else 10.486)
+            candidate = read(row["structure_path"], format="vasp")
+            np.testing.assert_allclose(candidate.cell, bare.cell)
+            np.testing.assert_allclose(candidate.positions[:8], bare.positions)
+        group["adsorption"]["preserve_adsorbate_order"] = True
+        ordered = run(batch, group)
+        assert ordered["equivalence"]["groups"] == [[0, 4], [1], [2], [3]]

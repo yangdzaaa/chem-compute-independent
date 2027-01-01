@@ -631,6 +631,14 @@ def geometry_tools(_handlers) -> list[ToolSpec]:
                         "type": "object",
                         "description": "Explicit site and rigid orientation. Omit site_types. Indices are zero-based in each original input.",
                         "properties": {
+                            "azimuth_angles_deg": {
+                                "type": "array", "minItems": 1, "maxItems": 72, "items": {"type": "number"},
+                                "description": "Visit each requested rotation about the local outward normal, in order. Requires local_frame, molecule_tangent and direction=surface_normal. Compare the resulting manifest with structure_adsorption_batch_preflight using adsorption.symprec_A.",
+                            },
+                            "molecule_tangent": {
+                                "type": "array", "minItems": 3, "maxItems": 3, "items": {"type": "number"},
+                                "description": "Input Cartesian vector projected perpendicular to molecule_axis; aligns with the frame tangent at zero azimuth. Supply with azimuth_angles_deg.",
+                            },
                             "local_frame": {
                                 "type": "object",
                                 "description": "Optional curved wall or step on a periodic POSCAR. Three slab rows define origin (a site atom), tangent and facet; outward_hint selects the normal sign.",

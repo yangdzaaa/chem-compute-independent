@@ -133,6 +133,16 @@ def _directed_site(candidate: JsonDict, source: JsonDict, mapping: list[int]) ->
                 mapping[substrate[i]] for i in placement["local_frame"]["frame_indices"]
             ],
         )
+    orientation = pose["orientation"]
+    if "azimuth_angles_deg" in placement or "azimuth_degrees" in orientation:
+        if (
+            not local or placement["direction"] != "surface_normal"
+            or orientation.get("mode") != "local_site.v1"
+            or orientation.get("molecule_tangent") != placement["molecule_tangent"]
+            or placement.get("azimuth_angles_deg") != [orientation["azimuth_degrees"]]
+        ):
+            raise ValueError("candidate_placement_azimuth_mismatch")
+        local["reference_azimuth_degrees"] = orientation["azimuth_degrees"]
     target = np.asarray(anchor) + np.asarray(normal) * params["height"]
     direction = placement["direction"]
     for field, reported, expected in (

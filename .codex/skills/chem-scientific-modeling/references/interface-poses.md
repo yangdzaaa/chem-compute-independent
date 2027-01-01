@@ -1,6 +1,6 @@
 # 曲面和台阶上的局部位姿
 
-先检查原始结构的晶胞、周期方向、层约束和原子顺序。管壁侧面、缺陷边缘或台阶不能直接用全局 z 高度描述。工作区结构候选的 `adsorbate` 操作可选 `height_reference="local_site"`。对于三维周期 POSCAR，可在现有定向吸附 MCP 指定局部法向。非三维周期结构或需控制完整方位角时，使用下方工作区候选接口。
+先检查原始结构的晶胞、周期方向、层约束和原子顺序。管壁侧面、缺陷边缘或台阶不能直接用全局 z 高度描述。工作区结构候选的 `adsorbate` 操作可选 `height_reference="local_site"`。对于三维周期 POSCAR，可在现有定向吸附 MCP 指定局部法向。非三维周期结构使用下方工作区候选接口。
 
 ## 曲面和氧化物台阶 · 局部吸附位姿，配对导出裸态和吸附态
 
@@ -11,6 +11,24 @@
 ```
 
 首个框架原子必须属于结合位点，另两个依次定切向和切平面。用下方 `structure_adsorption_preflight` 对照清单和输出 POSCAR，核对 `directed_site.bare_sha256`、`frame_indices` 和 `atom_identity_map` 的母体、分子来源，不能按元素猜氧原子归属。`directed_site.local_heights` 沿初始局部法向、以当前位点中心为零测结合原子、质心和最低原子高度（Å）。局部模式的高度筛查取该最低值，`height_summary.min_height_above_slab` 仍是全局对照。最短跨组距离、周期镜像及真空需另查。给出完整初末映射时 `motion` 扣除位点平移，但不消除局部表面转动。刚体初猜和几何诊断不等于位点或能量验收。
+
+## 取向不同的合理构型 · 等价吸附位姿去重与覆盖度
+
+例：在同一 MgO 台阶顶位预筛水分子的转角，不想算一堆等价构型。合成裸态使用 12×16×24 Å 正交胞，Mg 依次在 (3,5,6)、(5.8,5,6)、(3,2.6,4.2)、(5.8,2.6,4.2)，O 依次在 (4.4,3.6,6)、(3,5,4)、(5.8,5,4)、(3,2.6,2.2)。水分子 O 在原点，H 坐标为 (±0.757,0,0.586) Å，+z 是分角线，+x 是分子切向。将分角线对准局部外法向，0° 时分子切向对准框架第一切向。更换分子后需重新指定这两个向量。
+
+```json mcp=structure_build_adsorption_sites case=facet_azimuths
+{"server":"structure","tool":"structure_build_adsorption_sites","arguments":{"slab_path":"/project/POSCAR.bare","adsorbate_path":"/project/H2O.xyz","output_dir":"/project/water","placement":{"site_indices":[0],"local_frame":{"frame_indices":[0,1,2],"outward_hint":[0,0,1]},"molecule_index":0,"molecule_axis":[0,0,1],"molecule_tangent":[1,0,0],"direction":"surface_normal","azimuth_angles_deg":[0,90,180,270,360]},"height":2.0}}
+```
+
+依次把返回的 `candidates[].path`、`manifest_path` 交给下例。每个角度单独保留来源，不能只靠文件哈希去重。检查各行的 `directed_site.reference_azimuth_degrees` 和 `bare_sha256`。每个新位点另用新目录；每份清单分别核对。下例半径比只适用于示范，顶位 Mg 是 0，水的 O 在第 8 行（从 0 数），实际取 `atom_identity_map`。
+
+```json mcp=structure_adsorption_batch_preflight case=facet_equivalence
+{"server":"structure","tool":"structure_adsorption_batch_preflight","arguments":{"structure_paths":["/project/water/POSCAR.ads_00_top","/project/water/POSCAR.ads_01_top","/project/water/POSCAR.ads_02_top","/project/water/POSCAR.ads_03_top","/project/water/POSCAR.ads_04_top"],"candidate_manifest_path":"/project/water/adsorption_candidates.json","adsorbate_bond_pairs":[[8,9],[8,10]],"adsorption":{"symprec_A":0.0001,"proper_rotations_only":true,"required_contacts":[[8,0]],"ranges":{"Mg-Mg":[0.45,1.2],"Mg-O":[0.5,1.3],"O-O":[0.5,1.3],"H-Mg":[0.5,1.2],"H-O":[0.65,1.3],"H-H":[0.5,1.2]}}}}
+```
+
+先核对 `problems`、`review_reasons`、`adsorption.image_min_A`、`coverage_per_A2`（每投影面积，不是位点占有率）。再按 `equivalence.groups` 的原始零基索引各取通过检查的一项，保留其余文件供复核；`skipped` 不是等价省略。氢可交换时 0/180/360° 与 90/270° 各成一组；若同位素或标签要求固定顺序，设 `preserve_adsorbate_order=true`。初态等价不能证明弛豫后合并、稳定性或能量相同。
+
+只导出代表构型时，在新目录对同一裸态、同一位点重放 `azimuth_angles_deg=[0,90]`，用新清单回读两份 POSCAR 并核对裸态摘要、映射和坐标。换成桥位 [0,1] 并要求水 O 同时接触两个 Mg 时，本例还会接近基底 O（索引 4）。此时几何分组仍可读，但应先复核额外接触，不直接把各组首项送去计算。
 
 ## 从裸态生成一组可复核的初始几何
 

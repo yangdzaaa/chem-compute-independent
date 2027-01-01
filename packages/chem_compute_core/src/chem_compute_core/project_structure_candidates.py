@@ -319,7 +319,7 @@ def orient_adsorbate(
     }
 
 
-def _orient_local_pose(
+def orient_local_pose(
     molecule: Any, index: int, parameters: Mapping[str, Any], placement: Mapping[str, Any]
 ) -> dict[str, Any]:
     """Fix tilt and twist independently with two ordered vectors in each frame."""
@@ -430,7 +430,7 @@ def _place_adsorbate_candidate(
     orientation: dict[str, Any] = {"mode": "preserve_supplied_geometry"}
     if molecule_axis is not None:
         orientation = (
-            _orient_local_pose(adsorbate, index, parameters, placement)
+            orient_local_pose(adsorbate, index, parameters, placement)
             if reference == "local_site"
             else orient_adsorbate(adsorbate, index, molecule_axis, direction)
         )

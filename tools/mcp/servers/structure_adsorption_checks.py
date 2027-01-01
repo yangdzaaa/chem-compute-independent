@@ -635,6 +635,8 @@ def _batch_equivalence(rows: list[JsonDict], policy: JsonDict) -> JsonDict:
             tuple(row["slab_indices"]),
             labels,
             row.get("mapped_adsorbate", {}).get("record_sha256"),
+            row.get("directed_site", {}).get("bare_sha256"),
+            tuple(row["adsorption"]["normal"]),
         )
         # Each path was checked separately. Only compare identical inputs once
         # in the quadratic distance/matching step, then restore all row indices.
@@ -644,8 +646,12 @@ def _batch_equivalence(rows: list[JsonDict], policy: JsonDict) -> JsonDict:
     for items in partitions.values():
         members, frames = zip(*items.values(), strict=True)
         try:
+            # Use the same normal as the contact review, including local
+            # facets. The default cell normal can identify the opposite face.
+            first = rows[members[0][0]]
             report = equivalence(
-                frames, {**policy, "adsorbate_indices": rows[members[0][0]]["adsorbate_indices"]}
+                frames,
+                {**policy, "adsorbate_indices": first["adsorbate_indices"], "normal": first["adsorption"]["normal"]},
             )
             if report["status"] != "ok":
                 raise ValueError(report["reason"])
