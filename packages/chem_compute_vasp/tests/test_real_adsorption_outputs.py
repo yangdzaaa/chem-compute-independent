@@ -57,6 +57,18 @@ def _write_run(
     return run_dir
 
 
+def _sync_force_positions(directory: Path):
+    """Changing a test cell or atom order also changes its Cartesian force table."""
+    from ase.io import read
+
+    path = directory / "OUTCAR"
+    lines = path.read_text().splitlines()
+    for index, position in enumerate(read(directory / "CONTCAR", format="vasp").positions, 3):
+        fields = lines[index].split()
+        lines[index] = " ".join([fields[0], *map(str, position), *fields[-3:]])
+    path.write_text("\n".join(lines) + "\n")
+
+
 def _parse_run(root: Path, label: str, energy: float, *, converged: bool = True, atoms=(0, 1, 2)):
     run_dir = _write_run(root, label, energy, converged=converged, atoms=atoms)
     return _parse_directory(run_dir, label, atom_count=len(atoms))
@@ -351,6 +363,8 @@ def test_site_masks_follow_reordered_substrate_not_just_frozen_counts(tmp_path):
             if role == "isolated_adsorbate":
                 lines[9] = lines[9].replace("F F F", "T T T")
             file.write_text("\n".join(lines) + "\n")
+        if role == "slab_adsorbate":
+            _sync_force_positions(path)
         packages[role] = _parse_directory(path, role, atom_count=len(atoms))
 
     def review():

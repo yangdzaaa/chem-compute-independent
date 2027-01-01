@@ -988,12 +988,16 @@ def terminal_geometry_review(
     Never reject that trial merely for differing from its preceding force frame.
     """
     settings = outcar.get("ionic_settings") or {}
+    optimizer = settings.get("IBRION", incar.get("IBRION"))
+    # A sparse archive may still contain a complete table followed by the
+    # optimizer's stop marker. Expose contradictions, never infer success.
+    unnumbered = not step.get("force_table_is_final")
     if (
         not outcar.get("completed") or not outcar.get("source_unchanged")
         or outcar.get("truncated") or outcar.get("run_header_count", 0) > 1
         or not step.get("ionic_accuracy_reached") or not step.get("force_table_complete")
-        or not step.get("force_table_is_final")
-        or str(settings.get("IBRION", incar.get("IBRION"))) not in {"1", "2", "3"}
+        or (unnumbered and (step.get("ionic_iteration") is not None or outcar.get("last_ionic_iteration") is not None))
+        or (optimizer is not None and str(optimizer) not in {"1", "2", "3"})
         or str(settings.get("NSW", incar.get("NSW"))) == "0" or "IMAGES" in incar
     ):
         return None
@@ -1004,6 +1008,11 @@ def terminal_geometry_review(
         issues.extend(_check_relaxation_geometry(frame, original, final, allow_cell_change=variable))
     except (ValueError, IndexError, KeyError, OSError, RuntimeError, StopIteration, TypeError, ArithmeticError):
         issues = ["relaxation_final_force_geometry_unavailable"]
+    if (unnumbered or optimizer is None) and not any(
+        b in {"relaxation_final_force_geometry_mismatch", "relaxation_final_force_cell_mismatch"}
+        for b in issues
+    ):
+        return None
     return {
         "status": "needs_review" if issues else "matched",
         "blockers": issues,

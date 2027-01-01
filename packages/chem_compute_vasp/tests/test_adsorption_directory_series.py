@@ -12,7 +12,7 @@ from jsonschema import validate
 from packages.chem_compute_core.tests._mcp_router_helpers import load_chem_mcp_server
 from packages.chem_compute_core.tests._mcp_test_helpers import skill_example
 
-from .test_real_adsorption_outputs import _write_run
+from .test_real_adsorption_outputs import _sync_force_positions, _write_run
 
 
 def _inputs(root):
@@ -81,6 +81,7 @@ def _series(root):
             lines[2:5] = ["3 0 0", "1 20 0", "1 0 4"]
             path.write_text("\n".join(lines) + "\n")
             role["expected_" + name.lower() + "_sha256"] = sha256(path.read_bytes()).hexdigest()
+        _sync_force_positions(Path(role["output_directory"]))
     missing = dict(covered, task_id="missing", output_directory=str(root / "missing"))
     args.update(
         slab_adsorbate=[single, missing, covered], periodic_boundary_flags=[True, False, True]
@@ -219,6 +220,7 @@ def test_reordered_blocks_match_effective_u_not_slot_or_gas_spin(tmp_path):
         lines[9], lines[10] = lines[10], lines[9]
         path.write_text("\n".join(lines) + "\n")
         single["expected_" + name.lower() + "_sha256"] = sha256(path.read_bytes()).hexdigest()
+    _sync_force_positions(Path(single["output_directory"]))
     _observed_method(args["clean_slab"], [("Pt", 1)], channels=dict(LDAUL="2", LDAUU="4", LDAUJ=".5"))
     _observed_method(args["isolated_adsorbate"], [("C", 1)], spin=2)
     _observed_method(single, [("C", 1), ("Pt", 1)],
@@ -711,6 +713,7 @@ def test_two_surface_difference_uses_each_clean_slab_and_one_isolated_source(tmp
             path = Path(role["output_directory"]) / name
             path.write_text(path.read_text().replace("3 0 0", "6 0 0"))
             role["expected_" + name.lower() + "_sha256"] = sha256(path.read_bytes()).hexdigest()
+        _sync_force_positions(Path(role["output_directory"]))
     # The clean cell has a different total, not just a different footprint.
     for name in ("OUTCAR", "vasprun.xml"):
         path = Path(other["clean_slab"]["output_directory"]) / name
@@ -740,3 +743,38 @@ def test_two_surface_difference_uses_each_clean_slab_and_one_isolated_source(tmp
     _observed_method(two, [("Pt", 1), ("C", 2)], gga="91")
     conflict = compare()
     assert "adsorption_method_mismatch:GGA" in conflict["blockers"] and "difference" not in conflict
+
+
+def test_energy_only_checks_force_frame_without_manifest_or_endpoint_request(tmp_path):
+    args = _series(tmp_path)
+    item = args["slab_adsorbate"][0]
+    folder = Path(item["output_directory"])
+    final = folder / "CONTCAR"
+    lines = final.read_text().splitlines()
+    lines[10] = ".6 .5 .5 T T T"
+    final.write_text("\n".join(lines) + "\n")
+    item["expected_contcar_sha256"] = sha256(final.read_bytes()).hexdigest()
+    item["expected_output_sha256"] = {
+        n: sha256((folder / n).read_bytes()).hexdigest() for n in ("OUTCAR", "vasprun.xml")
+    }
+
+    batch = _call(args)
+    row = batch["rows"][0]
+    assert row["energy_ev"] == -12.1 and "adsorption_energy_ev" not in row
+    assert "slab_adsorbate:relaxation_final_force_geometry_mismatch" in row["blockers"]
+    assert row["endpoint_frame"]["max_position_delta_ang"] == pytest.approx(.3)
+    assert json.loads(next(csv.DictReader(io.StringIO(batch["csv"])))["endpoint_frame"]) == row["endpoint_frame"]
+    single = {k: v for k, v in item.items() if k not in ("isolated_reference_units", "adsorbed_faces")}
+    report = _call(dict(args, slab_adsorbate=single))["report"]
+    assert report["endpoint_frame"] == row["endpoint_frame"]
+    assert report["energy_terms_ev"]["slab_adsorbate"] == -12.1
+    assert report["adsorption_energy_ev"] is None
+
+    # A sparse archive with no IBRION or iteration headers can still
+    # contradict CONTCAR, but it cannot establish a reusable matched frame.
+    diagnosis = _call(dict(workdir=str(folder)), "vasp_diagnose_convergence")
+    assert "relaxation_final_force_geometry_mismatch" in diagnosis["structure_issues"]
+    assert diagnosis["terminal_geometry_review"]["status"] == "needs_review"
+    final.write_bytes((folder / "POSCAR").read_bytes())
+    aligned = _call(dict(workdir=str(folder)), "vasp_diagnose_convergence")
+    assert not aligned["structure_issues"] and aligned["terminal_geometry_review"] is None

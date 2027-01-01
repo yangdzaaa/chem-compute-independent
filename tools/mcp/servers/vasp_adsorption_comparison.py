@@ -409,8 +409,8 @@ def comparison(
                 VaspRealOutputDirectoryRequest.model_validate(run), check_endpoint=inspect,
             )
             row.update(_source(covered))
-            if inspect:
-                row["endpoint_frame"] = covered.parsed_result.data["outcar_summary"]["endpoint_frame"]
+            if frame := covered.parsed_result.data["outcar_summary"].get("endpoint_frame"):
+                row["endpoint_frame"] = frame
             if item["output_directory"] != covered.output_directory:
                 row["requested_output_directory"] = item["output_directory"]
             if item.get("candidate_manifest_path"):
@@ -568,8 +568,10 @@ def _export(references: JsonDict, rows: list[JsonDict], eligible: list[JsonDict]
     ]
     if any("initial_site" in row for row in rows):
         fields.extend(("initial_site", "initial_site_type", "initial_slab_atoms_1based"))
+    if any("endpoint_frame" in row for row in rows):
+        fields.append("endpoint_frame")
     if any("final_site" in row for row in rows):
-        fields.extend(("endpoint_frame", "final_site", "final_contact_assessment"))
+        fields.extend(("final_site", "final_contact_assessment"))
     table = StringIO()
     writer = csv.writer(table, lineterminator="\n")
     shared = {

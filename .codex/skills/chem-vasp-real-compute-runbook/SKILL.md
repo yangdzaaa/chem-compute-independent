@@ -828,13 +828,13 @@ The small example uses atom counts 1, 2 and 3 to exercise composition closure. R
 
 问“优化后还是原位吗”时，初始标签不是答案。数组模式下，对 a/b 周期表面、确认 POSCAR→CONTCAR 原子顺序未变的各项提供相对路径 `candidate_manifest_path` 和两个结构的预期 SHA256；顶层加 `endpoint_check`，含 `same_order=true` 和 `ranges`（沿用 `structure_adsorption_preflight`，按排序元素对给距离/共价半径和的上下界，须按体系设定）。对照 `initial_site` 与 `final_site` 的初末接触（从 0 编号）、`endpoint_identity.events` 与 `retain_original_label`。末态单锚点接触一个或两个基底原子分别记为 `top_like`、`bridge_like`，不是精确位置或化学键证明。断键、失去接触或映射可疑的行保留能量，不能当作原吸附态的位点排名。需重排对照时用结构入口另给映射，疑似脱附或解离结合中间帧复查。
 
-即使 CONTCAR 哈希符合，也可能是旧坐标。带构建清单的数组端点检查中，先看 `endpoint_frame`：`matched` 表示已核对离子停止、原子顺序下的周期坐标及晶胞（`cell_source` 标明有无 OUTCAR 晶胞）。`unconfirmed`、`missing`、`conflict` 分别表示未证实收敛、缺可靠末帧、明确矛盾。此时 `final_site.contcar_only` 如存在只说明文件中的接触，不把它和原始能量配成优化位点结果。固定几何单点仍看 `fixed_geometry_review`，不作优化末态。
+即使 CONTCAR 哈希符合，也可能是旧坐标。即使未提供构建清单，也要查看单项 `report.endpoint_frame` 或数组 `rows[].endpoint_frame`：`matched` 表示已核对离子停止、原子顺序下的周期坐标及晶胞（`cell_source` 标明有无 OUTCAR 晶胞）。`unconfirmed`、`missing`、`conflict` 分别表示未证实收敛、缺可靠末帧、明确矛盾。有明确冲突时只读单项 `energy_terms_ev` 或数组 `energy_ev`，不要作位点归因。缺证据不等于已证实冲突。带清单的端点检查中，`final_site.contcar_only` 如存在只说明文件中的接触。固定几何单点仍看 `fixed_geometry_review`，不作优化末态。
 
 查 `endpoint_summary` 的原表行号：`by_final_contacts` 按末态接触分组，相似接触不代表相同结构；`original_label_review_indices` 列出不能直接沿用原标签的项，`energy_review_indices` 单列能量可查的项，两者可重叠。图上有待复核标签时不连覆盖度曲线，`none` 表示无接触，`split?` 和 `map?` 分别提示疑似解离与映射歧义。
 
 要查不同起点是否落到重合末态，在 `endpoint_check` 里显式给 `symprec_A`（Å，按几何精度选）。查看 `endpoint_summary.geometry_equivalence.groups` 的原始行号和 `skipped`。只对已绑定、连通性检查通过且仍有接触的末态，在同份数、面数及相容结构来源和原子次序下匹配完整 CONTCAR；考虑周期平移、保持表面法向的正旋转及约束，不做镜像或吸附物原子换号。CSV 的 `final_site.geometry_group_indices` 及图中点来源保留同组记录。接触类型相同或能量相等不代表重合；同组不同能量先查磁态、计算条件和收敛，不平均。孤立组不保证独立位点，组大小也不是物理简并度。
 
-已在项目中导入的目录可用 `chem_compute_project_tasks` 的 `view="results"`、`fields=["vasp_adsorption_run"]` 获取逐项 `run`。保留 `expected_output_sha256` 中的 OUTCAR、vasprun.xml 摘要和结构摘要，按实际情况填写 `run_label`、原子数与独立执行依据。查询后输出若变动，旧回执不再给吸附能差，仍可检查当前各项原始能量。要分析新版本，重新导入或按新来源独立指定目录；不要把新读数归到旧回执。
+已在项目中导入的目录可用 `chem_compute_project_tasks` 的 `view="results"`、`fields=["vasp_adsorption_run"]` 获取逐项 `run`。先检查 `scientific_warnings` 中是否有 `relaxation_final_force_geometry_mismatch`；`files_match_at_lookup` 只核对文件是否变动，不核对文件间的几何一致性。保留 `expected_output_sha256` 中的 OUTCAR、vasprun.xml 摘要和结构摘要，按实际情况填写 `run_label`、原子数与独立执行依据。查询后输出若变动，旧回执不再给吸附能差，仍可检查当前各项原始能量。要分析新版本，重新导入或按新来源独立指定目录；不要把新读数归到旧回执。
 
 旧目录没有建模清单时，不用补造。数组模式请求 `endpoint_check` 时，`endpoint_summary.raw_energy_indices` 对应可查整胞原始能量的行（`energy_ev`、`energy_source`、`output_sha256`），不一定有吸附能差。单对象的 PASS 也不代表已核位点。无可靠映射但能明确末态原子分组时，用 `structure_adsorption_preflight` 读 CONTCAR，显式给 `adsorbate_indices`、`slab_indices` 和 `adsorption.ranges`；只能报告末态接触，不能判断是否从原位迁移。
 

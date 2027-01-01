@@ -429,7 +429,8 @@ def parse_vasp_real_output_directory(
     # The parser receipt keeps the raw force series. Project only its last
     # complete table without a second traversal of the entire OUTCAR.
     forces = ForceMetrics(lattice=constraints.lattice)
-    if check_endpoint:
+    inspect_frame = check_endpoint or request.run_label == "slab_adsorbate"
+    if inspect_frame:
         # Capture the ordered coordinates in the same pass as the energy and
         # forces. Enable cell tracking even without directional constraints.
         forces.track_positions = True
@@ -456,12 +457,14 @@ def parse_vasp_real_output_directory(
     blockers.extend(outcar_blockers)
     structure_issues = _structure_identity_blockers(poscar_text, contcar)
     blockers.extend(structure_issues)
-    if check_endpoint:
+    if inspect_frame:
         frame = outcar["endpoint_frame"] = _endpoint_frame(
             outcar, forces, outcar_text, poscar_text, contcar,
             payloads.get("CONTCAR", b"").decode("utf-8", errors="replace"), vasprun,
         )
-        if frame["status"] in {"conflict", "missing"}:
+        # An explicit conflict invalidates attribution even without a site
+        # manifest. Missing evidence alone is not a new energy-only gate.
+        if frame["status"] == "conflict" or (check_endpoint and frame["status"] == "missing"):
             blockers.append(frame["reason"])
     constraint_info = {}
     if (adsorption and not structure_issues and contcar["valid"]
@@ -811,7 +814,7 @@ def _endpoint_frame(
             issues.append("outcar_species_order_mismatch")
         order = xml.get("adsorption_species_blocks")
         if order and _species_conflict(layout, order["species"], order["counts"]):
-            issues.append("vasprun_species_order_mismatch")
+            issues.append("xml_species_blocks_mismatch")
     except (ImportError, ValueError, IndexError, KeyError, OSError, RuntimeError, StopIteration, TypeError, ArithmeticError):
         return {"status": "missing", "reason": "terminal_force_geometry_unavailable"}
     status = "matched"

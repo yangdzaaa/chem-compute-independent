@@ -332,6 +332,7 @@ def analyze_vasp_real_adsorption_outputs(
         "analysis_id": analysis_id,
         "task_id": request.task_id,
         "energy_terms_ev": energies,
+        "endpoint_frame": request.slab_adsorbate.parsed_result.data["outcar_summary"].get("endpoint_frame"),
         "method_review": method_review,
         "surface_review": surface,
         "isolated_reference_units": units,
