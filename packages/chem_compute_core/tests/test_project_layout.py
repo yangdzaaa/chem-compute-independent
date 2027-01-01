@@ -553,3 +553,55 @@ def test_overview_preserves_human_ledger_and_does_not_claim_latest_is_qualified(
     assert content in overview
     assert "当前运行" in overview and "最近结束" in overview and "已验收可复用" in overview
     assert "有效结果以任务验收记录为准" in overview
+
+
+def test_registered_run_is_not_a_second_project(project):
+    from urllib.parse import quote
+
+    server, args, _ = project
+    root = Path(args["project_root"])
+    overview = root / "00_项目概览.md"
+    overview.write_text("# 人工说明\n")
+    source = root / "water.gjf"
+    source.write_text("%nprocshared=1\n%mem=1GB\n#p hf/sto-3g sp\n\nwater\n\n0 1\n"
+                      "O 0.0 0.0 0.0\nH 0.0 0.0 0.95\nH 0.9 0.0 -0.3\n\n")
+
+    def prepare(directory, task, **extra):
+        return server.chem_compute_project_prepare({
+            "project_root": str(directory), "task_id": task, "display_name": "水单点",
+            "engine": "gaussian", "backend": "local", "input_path": source.name,
+            "input_file": source.name, "execute": True, **extra,
+        })
+
+    first = prepare(root, "first")
+    assert first["status"] == "prepared", first
+    run = Path(first["workdir"])
+    assert prepare(root, "first")["workdir"] == str(run)
+
+    def snapshot():
+        return {path: path.read_bytes() if path.is_file() else None for path in root.rglob("*")}
+
+    original = snapshot()
+    for execute in (False, True):
+        blocked = prepare(run, "second", execute=execute)
+        assert blocked["blockers"] == ["project_root_is_registered_run"], blocked
+        assert blocked["execution_performed"] is False
+        assert blocked["suggested_arguments"] == {
+            "project_root": str(root), "input_path": "03_计算/水单点_01/water.gjf",
+        }
+        assert snapshot() == original
+
+    second = prepare(root, "second", input_path=blocked["suggested_arguments"]["input_path"])
+    assert second["status"] == "prepared", second
+    assert Path(second["workdir"]) == run.with_name("水单点_02")
+    text = overview.read_text()
+    assert text.startswith("# 人工说明") and str(root) not in text
+    for path in (run, Path(second["workdir"])):
+        assert f"[{path.name}]({quote(path.relative_to(root).as_posix())}/)" in text
+        assert (path / source.name).read_bytes() == source.read_bytes()
+
+    # Directory naming alone cannot reserve a path for another project.
+    unrelated = run.with_name("水单点_03")
+    unrelated.mkdir()
+    (unrelated / source.name).write_bytes(source.read_bytes())
+    assert prepare(unrelated, "independent")["status"] == "prepared"

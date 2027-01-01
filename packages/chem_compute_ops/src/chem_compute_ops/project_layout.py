@@ -17,6 +17,7 @@ from copy import deepcopy
 from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 from typing import Any
+from urllib.parse import quote
 
 from chem_compute_core.durable_state import DurableStateKey, DurableStateWriteRequest
 
@@ -248,8 +249,41 @@ def _assert_remote_path_available(
             raise ValueError("layout_legacy_remote_name_collision_requires_review")
 
 
+class RegisteredRunRoot(ValueError):
+    """A calculation directory cannot silently become a second project."""
+
+    def __init__(self, project: Path, root: Path, arguments: dict[str, Any]) -> None:
+        super().__init__("project_root_is_registered_run")
+        self.project = str(project)
+        self.input_hint = {}
+        for key in ("input_path", "source_directory", "input_file"):
+            if value := arguments.get(key):
+                candidate = root / value
+                if candidate.is_relative_to(root) and ".." not in candidate.parts:
+                    field = "input_path" if key == "input_file" else key
+                    self.input_hint[field] = candidate.relative_to(project).as_posix()
+                break
+
+
+def _check_run_root(root: Path, arguments: dict[str, Any]) -> None:
+    from chem_compute_ops.project_authorization import project_authorization_scope
+
+    # The segment only narrows the lookup. A lookalike tree or a copied
+    # directory is not a binding in this project's task authority.
+    for folder in root.parents:
+        if folder.name != "03_计算":
+            continue
+        project = folder.parent
+        with project_authorization_scope(str(project), read_only=True):
+            _, _, current = layout_state({**arguments, "project_root": str(project)}, read_only=True)
+        if current and any(run.get("local") == str(root) for run in current.payload.get("runs", {}).values()):
+            raise RegisteredRunRoot(project, root, arguments)
+
+
 def allocate_run(arguments: dict[str, Any], *, persist: bool=True, read_authority: bool=True, revise_remote: bool=False) -> Any:
     root = Path(arguments["project_root"]).resolve()
+    if persist or read_authority:
+        _check_run_root(root, arguments)
     identity = str(arguments["task_id"])
     local_base, remote_base = run_names(arguments)
     supplied = arguments.get("workdir") or arguments.get("local_bundle_dir")
@@ -548,6 +582,20 @@ def next_stage_paths(source: Any, arguments: dict[str, Any], stage: Any) -> Any:
     return recovery_paths(args, arguments)
 
 
+def _run_link(root: Path, record: dict[str, Any]) -> str:
+    context = record.get("context") or {}
+    run = context.get("workdir") or context.get("local_bundle_dir")
+    if run:
+        try:
+            path = directory_path(root, run, role="03_计算", existing_bundle=True)
+            relative = path.relative_to(root).as_posix()
+            title = re.sub(r"[\\|\[\]<>\r\n]", "_", path.name)
+            return f"[{title}]({quote(relative)}/)"
+        except (ValueError, OSError):
+            pass
+    return str(record["task_id"]).replace("|", "\\|").replace("\n", " ")
+
+
 def _update_overview_locked(arguments: dict[str, Any]) -> Any:
     """Replace only the machine-owned block, preserving all human prose."""
     from chem_compute_ops.project_task_store import (
@@ -620,9 +668,9 @@ def _update_overview_locked(arguments: dict[str, Any]) -> Any:
             "", "未覆盖范围: " + cell(objective["scope_manifest"].get("uncovered_scope", [])),
             "具体阻碍: " + cell(objective["scope_manifest"].get("blocking_unknowns", [])),
             "总目标下一步: " + card["next_action"],
-            f"完整详情: `chem_compute_research_list_plans(project_root={root}, objective_ref={objective['objective_ref']})`", "",
+            f"完整详情: `chem_compute_research_list_plans(project_root=<项目根目录>, objective_ref={objective['objective_ref']})`", "",
         ])
-    lines.extend(["## 计算状态", "", "| 任务 | 当前运行 | 最近结束 | 已验收可复用 | 目标/分支/问题 | 作业号 |", "|---|---|---|---|---|---|"])
+    lines.extend(["## 计算状态", "", "| 任务 | 当前运行 | 最近结束 | 已验收可复用 | 目标/分支/问题 | 作业号 | 运行目录 / 任务号 |", "|---|---|---|---|---|---|---|"])
     for record in sorted(records, key=lambda r: r["task_id"]):
         card = task_recovery_card(record)
         stage = card.get("stage", "unknown")
@@ -634,7 +682,8 @@ def _update_overview_locked(arguments: dict[str, Any]) -> Any:
         lines.append(f"| {name} | {stage if stage in {'prepared', 'submitted', 'running'} else '—'} | "
                      f"{stage if record['task_id'] == recent else '—'} | "
                      f"{'是' if stage == 'scientifically_qualified' else '未验收'} | "
-                     f"{cell(card.get('objective_ref', 'legacy_unbound'))} / {cell(card.get('branch_ref', ''))} / {cell(card.get('research_question_ref', ''))} | {cell(card['job_ids'])} |")
+                     f"{cell(card.get('objective_ref', 'legacy_unbound'))} / {cell(card.get('branch_ref', ''))} / {cell(card.get('research_question_ref', ''))} | {cell(card['job_ids'])} | "
+                     f"{_run_link(root, record)} |")
     lines.extend(["", "编号表示运行次序; 有效结果以任务验收记录为准。", end])
     path = root / "00_项目概览.md"
     original = text = path.read_text(encoding="utf-8")

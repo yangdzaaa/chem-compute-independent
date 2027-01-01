@@ -831,13 +831,20 @@ def project_task_call(handler: Any, *, action_name: str | None = None) -> Any:
             return _finish(action, hydrated, _early_failure(action, arguments, execute, exc))
         if hydrated.get("project_root") and hydrated.get("task_id") and action in {"prepare", "submit"}:
             try:
-                from chem_compute_ops.project_layout import bind_project_paths
+                from chem_compute_ops.project_layout import RegisteredRunRoot, bind_project_paths
 
                 if not (record and record.get("job_ids") and not execute):
                     hydrated = bind_project_paths(
                         hydrated, action=action, record=record, persist=execute,
                         read_authority=not offline_preview,
                     )
+            except RegisteredRunRoot as exc:
+                # Never publish a failed operation into the misidentified root.
+                return _blocked_projection(action, hydrated, {
+                    "blockers": [str(exc)],
+                    "next_step": "所选目录是已登记的计算运行目录。请使用原项目根目录和项目相对输入路径。",
+                    "suggested_arguments": {"project_root": exc.project, **exc.input_hint},
+                }, execution_mode=mode)
             except (ValueError, OSError) as exc:
                 return _finish(action, hydrated, _early_failure(action, arguments, execute, exc))
         reservation = None
