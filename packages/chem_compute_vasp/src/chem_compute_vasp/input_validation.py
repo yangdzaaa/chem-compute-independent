@@ -14,6 +14,48 @@ from chem_compute_core.runtime_support import JsonDict, quote_linux
 from chem_compute_vasp.text_output import collect_outcar_error_markers, detect_nelm_reached
 
 
+def ldau_species_settings(tags: Mapping[str, str], poscar: JsonDict) -> JsonDict | None:
+    """Map declared DFT+U arrays by ordered POSCAR block, not distinct element."""
+    if tags.get("LDAU", "").strip(".").upper() not in {"TRUE", "T", "1", "YES"}:
+        return None
+    symbols, counts = poscar["symbols"], poscar["counts"]
+    blocks: list[JsonDict] = []
+    first = 1
+    spinor = any(tags.get(key, "").strip(".").upper() in {"TRUE", "T", "1", "YES"}
+                 for key in ("LNONCOLLINEAR", "LSORBIT"))
+    components = 3 if spinor else 1
+    for index, (symbol, count) in enumerate(zip(symbols, counts, strict=True), 1):
+        last = first + count - 1
+        row = {"block_1based": index, "symbol": symbol, "atoms_1based": [first, last]}
+        if "MAGMOM" in tags:
+            row["magmom_components_1based"] = [(first - 1) * components + 1, last * components]
+        blocks.append(row)
+        first = last + 1
+
+    for key in ("LDAUL", "LDAUU", "LDAUJ"):
+        if key not in tags:
+            continue  # Do not assert defaults for an unspecified array.
+        offset = 0
+        for token in tags[key].split():
+            prefix, sep, raw = token.rpartition("*")
+            if ((sep and not re.fullmatch(r"[0-9]{1,10}", prefix))
+                    or not re.fullmatch(r"[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[EdDe][+-]?\d+)?", raw)):
+                raise ValueError(f"invalid_species_value:{key}")
+            repeat = int(prefix or "1")
+            value = float(raw.upper().replace("D", "E"))
+            if not math.isfinite(value) or repeat < 1:
+                raise ValueError(f"invalid_species_value:{key}")
+            if repeat > len(blocks) - offset:
+                raise ValueError(f"species_block_count_mismatch:{key}")
+            for block in blocks[offset:offset + repeat]:
+                block[key] = value
+            offset += repeat
+        if offset != len(blocks):
+            raise ValueError(f"species_block_count_mismatch:{key}")
+    return {"basis": "POSCAR", "blocks": blocks,
+            **{k: tags[k] for k in ("LDAUTYPE", "MAGMOM") if k in tags}}
+
+
 def valid_stack_limit(value: object) -> bool:
     return value is None or (isinstance(value, str) and bool(re.fullmatch(r"unlimited|[1-9][0-9]{0,8}", value)))
 

@@ -24,6 +24,7 @@ from chem_compute_vasp.incar_annotations import (
     render_annotated_incar,
 )
 from chem_compute_vasp.incar_catalog import DEFAULT_VASP_VERSION, TAG_CATALOG_SOURCE
+from chem_compute_vasp.input_validation import ldau_species_settings
 from chem_compute_vasp.input_validation import normalize_task_family as normalize_task_family
 from chem_compute_vasp.input_validation import (
     parse_potcar_metadata_bytes as parse_potcar_metadata_bytes,
@@ -772,6 +773,7 @@ def _validate_and_publish_inputs(
             ) from None
         except AuthorizationTicketRootPolicyError as exc:
             raise _InputCompilationBlocked({"status": "BLOCK", "blockers": [exc.code]}) from None
+    species_settings = None
     expected = arguments.get("expected_collinear_moments_mu_b")
     if expected is not None and not {"POSCAR", "INCAR"}.issubset(planned):
         raise _InputCompilationBlocked({
@@ -780,7 +782,8 @@ def _validate_and_publish_inputs(
         })
     if "POSCAR" in planned and "INCAR" in planned:
         structure = parse_poscar_summary_text(planned["POSCAR"].decode("utf-8", "replace"))
-        tags = incar_values(planned["INCAR"].decode("utf-8", "replace"))
+        text = planned["INCAR"].decode("utf-8", "replace")
+        tags = incar_values(re.sub(r"\\[ \t]*\r?\n", " ", text))
         if expected is not None and not structure:
             raise _InputCompilationBlocked({
                 "status": "BLOCK", "blockers": ["expected_magmom_requires_structure_and_incar"],
@@ -794,6 +797,14 @@ def _validate_and_publish_inputs(
                 "status": "BLOCK", "blockers": [blocker], "files_written": False,
                 "atom_count": structure["atom_count"], "can_promote_to_success": False,
             })
+        if structure:
+            try:
+                species_settings = ldau_species_settings(tags, structure)
+            except ValueError as exc:
+                raise _InputCompilationBlocked({
+                    "status": "BLOCK", "blockers": [str(exc)], "files_written": False,
+                    "species_blocks": structure["symbols"], "can_promote_to_success": False,
+                }) from None
     if (
         write
         and arguments.get("require_task_reasons") is True
@@ -862,7 +873,7 @@ def _validate_and_publish_inputs(
             ) from None
         except AuthorizationTicketRootPolicyError as exc:
             raise _InputCompilationBlocked({"status": "BLOCK", "blockers": [exc.code]}) from None
-    return publication, order
+    return publication, order, species_settings
 
 
 def _compile_input_bundle(arguments: JsonDict, *, batch_child: bool = False) -> JsonDict:
@@ -1094,7 +1105,7 @@ def _compile_input_bundle(arguments: JsonDict, *, batch_child: bool = False) -> 
                 planned_fixed_indices=fixed if not write else None,
             )
     require_complete = batch_child or inline_poscar is not None or native_potcar or potcar_assembly is not None
-    publication, order = _validate_and_publish_inputs(
+    publication, order, species_settings = _validate_and_publish_inputs(
         arguments,
         workdir_path,
         workdir,
@@ -1190,6 +1201,7 @@ def _compile_input_bundle(arguments: JsonDict, *, batch_child: bool = False) -> 
         },
         "vaspkit_executions": vaspkit_executions,
         "potcar_order": potcar_summary,
+        **({"species_settings": species_settings} if species_settings else {}),
         **({"potcar_assembly": potcar_assembly} if potcar_assembly is not None else {}),
         "input_summary": input_summary,
         "submit_handoff": submit_handoff,

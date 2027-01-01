@@ -182,3 +182,59 @@ def test_builder_receipt_replays_row_mapping_with_partial_flags(tmp_path, monkey
     assert call(recommend, **settings, defect_source=source)["blockers"] == ["defect_parent_identity_changed"]
     doped.write_text(doped.read_text().replace("T F T", "F F F"))
     assert call(compiler, **args)["blockers"] == ["structure_identity_changed"]
+
+
+def test_ldau_groups_preserve_repeated_symbols_and_spin_components(tmp_path):
+    from _mcp_test_helpers import skill_example
+    from pymatgen.io.vasp.inputs import Incar, Poscar
+
+    request = skill_example("chem-vasp-real-compute-runbook", "vasp_input_bundle_compile",
+                            case="repeated_ldau_groups")
+    output = tmp_path / "relax"
+    args = dict(request["arguments"], project_root=str(tmp_path), workdir=str(output))
+    tags = args["incar_overrides"]
+    compiler = request["tool"]
+    preview = call(compiler, **args)
+    assert preview["status"] == "preview", preview.get("blockers")
+    settings = preview["species_settings"]
+    blocks = settings["blocks"]
+    assert [b["symbol"] for b in blocks] == ["Fe", "O", "Fe"]
+    assert [b["atoms_1based"] for b in blocks] == [[1, 1], [2, 3], [4, 4]]
+    assert [b["magmom_components_1based"] for b in blocks] == [[1, 1], [2, 3], [4, 4]]
+    assert [b["LDAUU"] for b in blocks] == [4, 0, 5]
+    assert [b["LDAUJ"] for b in blocks] == [0, 0, 0]
+    assert [b["LDAUL"] for b in blocks] == [2, -1, 2]
+    reasons = {key: f"合成输入示例复核 {key}" for key in preview["missing_incar_parameter_reasons"]}
+    for tag, bad in (("LDAUU", "4 0"), ("LDAUL", "2 2*-1 2"), ("LDAUJ", "999999999*0")):
+        bad_args = dict(args, incar_overrides={**tags, tag: bad}, parameter_reasons=reasons, write=True)
+        blocked = call(compiler, **bad_args)
+        assert blocked["blockers"] == [f"species_block_count_mismatch:{tag}"]
+        assert blocked["species_blocks"] == ["Fe", "O", "Fe"]
+        assert not output.exists()
+    spinor = dict(tags, LNONCOLLINEAR=".TRUE.", ISPIN=1, MAGMOM="2*0 5 8*0 -5")
+    del spinor["LDAUJ"]
+    vector = call(compiler, **dict(args, incar_overrides=spinor))
+    rows = vector["species_settings"]["blocks"]
+    assert [b["magmom_components_1based"] for b in rows] == [[1, 3], [4, 9], [10, 12]]
+    assert all("LDAUJ" not in b for b in rows)
+    disabled = call(compiler, **dict(args, incar_overrides=dict(tags, LDAU=".FALSE.", LDAUU="4 0")))
+    assert disabled["status"] == "preview" and "species_settings" not in disabled
+    saved = call(compiler, **dict(args, write=True, parameter_reasons=reasons))
+    assert saved["status"] == "partial" and saved["species_settings"] == settings
+    assert not (output / "POTCAR").exists()
+    parsed = Poscar.from_file(output / "POSCAR", check_for_potcar=False)
+    assert parsed.site_symbols == ["Fe", "O", "Fe"]
+    assert [list(row) for row in parsed.selective_dynamics] == [[False]*3, [False, False, True], [True]*3, [True]*3]
+    native = Incar.from_file(output / "INCAR")
+    assert native["MAGMOM"] == [5, 0, 0, -5] and native["LDAUU"] == [4, 0, 5]
+    check = "vasp_validate_input_set"
+    result = call(check, workdir=str(output), expected_poscar_sha256=saved["structure_identity"]["planned_sha256"],
+                  expected_collinear_moments_mu_b=native["MAGMOM"])
+    assert result["input_settings"]["species_settings"] == settings
+    assert result["input_settings"]["collinear_seed_matches"]
+    assert "missing_required_files" in result["problems"]
+    path = output / "INCAR"
+    path.write_text(path.read_text().replace("LDAUU = 4 0 5", "LDAUU = 4 0"))
+    invalid = call(check, workdir=str(output))
+    assert "species_block_count_mismatch:LDAUU" in invalid["problems"]
+    assert "species_settings" not in invalid["input_settings"]

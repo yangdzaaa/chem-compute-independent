@@ -15,8 +15,8 @@ from chem_compute_vasp.band_path import (
     validate_kpoints_line_path,
 )
 from chem_compute_vasp.calculation_analysis import incar_values
+from chem_compute_vasp.input_validation import ldau_species_settings, parse_potcar_metadata_bytes
 from chem_compute_vasp.input_validation import parse_potcar_metadata as parse_potcar_metadata
-from chem_compute_vasp.input_validation import parse_potcar_metadata_bytes
 from chem_compute_vasp.magnetic_seeds import magmom_blocker
 from chem_compute_vasp.periodic_sampling import boundary_geometry, grid_problems, periodic_flags
 from chem_compute_vasp.text_output import parse_poscar_summary_text
@@ -228,6 +228,12 @@ def vasp_validate_input_set(arguments: JsonDict) -> JsonDict:
         moment_issue = "expected_magmom_requires_structure_and_incar"
     if moment_issue:
         problems.append(moment_issue)
+    species_settings = None
+    if poscar and incar:
+        try:
+            species_settings = ldau_species_settings(incar, poscar)
+        except ValueError as exc:
+            problems.append(str(exc))
     remote_file_metadata = arguments.get("remote_file_metadata")
     if missing and isinstance(remote_file_metadata, dict):
         missing = [
@@ -284,6 +290,7 @@ def vasp_validate_input_set(arguments: JsonDict) -> JsonDict:
         for key in ("cartesian", "fractional", "selective_flags", "atom_symbols"):
             structure_summary.pop(key, None)
     controls = {
+        "LDAUTYPE", "LDAUL", "LDAUU", "LDAUJ",
         "MAGMOM", "LDIPOL", "IDIPOL", "NFREE", "NEDOS", "LORBIT",
         "ENCUT", "EDIFF", "EDIFFG", "NELM", "NSW", "IBRION", "ISIF", "ISMEAR", "SIGMA",
         "ISPIN", "LNONCOLLINEAR", "LSORBIT", "LDAU", "GGA", "METAGGA", "IVDW", "NELECT",
@@ -307,6 +314,7 @@ def vasp_validate_input_set(arguments: JsonDict) -> JsonDict:
             "kpoints": grid,
             "kpoints_check": comparison,
             "constraints": constraints,
+            **({"species_settings": species_settings} if species_settings and not moment_issue else {}),
             "potcar": {
                 "source": source,
                 "symbols": potcar["symbols"] or None,

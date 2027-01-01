@@ -185,6 +185,17 @@ Use `configuration_statistics` for distinct configurations of the same cell with
 带电候选不走中性预览；电荷、电子数和修正方案须单独核对。
 仅生成输入不能证明缺陷形成能、位点占据或催化活性。
 
+显式启用 LDAU 时，先看编译预览的 `species_settings.blocks`，落盘后用
+`vasp_validate_input_set.input_settings.species_settings` 回查，无需重录参数。
+每行对应一个 POSCAR 物种块；`atoms_1based` 与 `magmom_components_1based` 是含首尾的区间，
+后者按展开重复记号后的分量计数，非共线每原子三个分量。
+LDAUL/U/J 各按块核对，未填的不推断。以下四原子、三块的数值仅用于检验对应关系，
+并非 U 值建议。即使长度正确，也须根据原子来源确认取值；未读 POTCAR 时未验证实际势顺序。
+
+```json mcp=vasp_input_bundle_compile case=repeated_ldau_groups
+{"server":"vasp","tool":"vasp_input_bundle_compile","arguments":{"workdir":"/project/relax","task_family":"relax","poscar_content":"Fe O Fe\n1\n6 0 0\n0 6 0\n0 0 6\nFe O Fe\n1 2 1\nSelective dynamics\nDirect\n0 0 0 F F F\n.3 .3 .3 F F T\n.5 .5 .5 T T T\n.8 .8 .8 T T T\n","defer_potcar":true,"kpoints":[3,3,3],"incar_overrides":{"ISPIN":2,"MAGMOM":"5 2*0 -5","LDAU":".TRUE.","LDAUTYPE":2,"LDAUL":"2 -1 2","LDAUU":"4 0 5","LDAUJ":"3*0"}}}
+```
+
 Use `method_readback` to compare explicit reviewed tags to INCAR at preflight and OUTCAR at acceptance. A missing echo remains a blocker for a requested tag. Recover the matching input and output of the specific attempt. Review each restart directory separately if the log contains more than one run.
 In a static defect pair, check the executed settings for both defect and pristine energies before interpreting formation energy. Hubbard arrays, spin axes and other supported method echoes must agree where both logs report them. A charged defect still needs a documented correction and the corresponding band-edge reference.
 
