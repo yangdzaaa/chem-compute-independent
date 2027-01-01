@@ -1830,6 +1830,45 @@ class _ProjectVaspActions:
         from chem_compute_campaign.periodic_handoff import check_static_sources
         from chem_compute_vasp.calculation_analysis import free_energy_components
 
+        if any("qe_electronic" in state for state in arguments["states"]):
+            from chem_compute_campaign.free_energy_checks import (
+                check_energy_context,
+                check_static_series,
+            )
+            from chem_compute_md.aimd_qe_adsorption import QeElectronic, electronic_row
+            from mcp_tool_registry import build_tools, dispatch_tools
+
+            if set(arguments) != {"project_root", "states"} or any(
+                set(state) != {"qe_electronic"} for state in arguments["states"]
+            ):
+                raise ValueError("choose_qe_electronic_or_signed_free_energy")
+            reader = dispatch_tools("md-engine", build_tools)["md_engine_aimd_run"].handler
+
+            def read_status(pin):
+                return reader(dict(project_root=arguments["project_root"], operation="status",
+                                   run_id=pin.run_id, attempt=pin.attempt))
+
+            rows, checks, groups = [], {}, {}
+            for state in arguments["states"]:
+                row = electronic_row(QeElectronic.model_validate(state["qe_electronic"]), read_status)
+                name = row["state_id"]
+                if name in checks:
+                    raise ValueError("duplicate_qe_state")
+                check_static_sources(row)
+                check_elements(name, row["net_formula"], row["reference_formulas"], row["reference_stoichiometry"])
+                checks[name] = dict(identity="input_atom_mapping", element_balance="balanced")
+                groups.setdefault(row["reference_pair_sha256"], []).append(row)
+                rows.append(row)
+            for linked in groups.values():
+                check_energy_context(linked, require_gibbs=False)
+                check_static_series(linked)
+            return dict(
+                status="ok", unit="eV", energy_kind="electronic", rows=rows,
+                state_checks=checks, publication_ready=False, same_reference_pair=len(groups) == 1,
+                comparison_groups={key: [r["state_id"] for r in linked] for key, linked in groups.items()},
+                comparison_scope="Only within the same sealed support and adsorbate reference pair.",
+            )
+
         def read_archive(location, method, stage):
             request = dict(project_root=arguments["project_root"], stage=stage)
             if (isinstance(location, dict) and set(location) == {"task_id"}
@@ -1946,11 +1985,14 @@ def project_vasp_tools(executor, *, facade=None):
 
 def _project_vasp_action_tools(actions):
     from chem_compute_campaign.free_energy_profile import CHEProfile, SiteComparison
+    from chem_compute_md.aimd_qe_adsorption import QeElectronic
     from mcp_schemas import neb_restart_schema
     from project_monitor_catalog import submission_monitor_options_schema
 
     profile_schema = CHEProfile.model_json_schema()
     profile_definitions = profile_schema.pop("$defs")
+    qe_schema = QeElectronic.model_json_schema()
+    profile_definitions.update(qe_schema.pop("$defs"))
 
     tracked_assess = project_task_call(guarded(actions.assess), action_name="assess")
     common = {
@@ -2127,16 +2169,19 @@ def _project_vasp_action_tools(actions):
         ),
         ToolSpec(
             "chem_compute_project_free_energy",
-            "Sum three signed finite VASP eV components with evidence references. Any per-state reference_stoichiometry must match the supplied reference coefficients. Pass trajectory with complete initial and final undirected bond pairs for identity checks and net_formula plus reference_formulas for elemental balance. Omitted checks remain not_evaluated.",
+            "Use project_root and states with only qe_electronic to subtract pinned QE single points "
+            "(covered - support - one molecule in a box or frozen periodic layer); this does not calculate G. "
+            "Otherwise sum three signed finite VASP eV components with evidence references. Any per-state reference_stoichiometry must match the supplied reference coefficients. Pass trajectory with complete initial and final undirected bond pairs for identity checks and net_formula plus reference_formulas for elemental balance. Omitted checks remain not_evaluated.",
             {"$defs": profile_definitions, **object_schema(
                 {
                     "states": {"type": "array", "items": {"type": "object", "properties": {
+                        "qe_electronic": qe_schema,
                         "vasp_static": {"type": "object", "description": "Use task_id or source_dir with scientific_spec."},
                         "vasp_adsorbate_harmonics": {"type": "object", "description": "Bound local frequency source instead of delta_frequency_ev."},
                         "adsorbate_indices_1based": {"description": "Ordered VASP indices for local adsorbate modes."},
                     }},
                         "description": "For a VASP archive row set vasp_static to {task_id} or {source_dir, scientific_spec}; omit static_sources and delta_static_ev. Supply signed delta_reference_ev with evidence OR omit it when all used references have thermal_correction. Use delta_frequency_ev with evidence OR vasp_adsorbate_harmonics (same location format) and adsorbate_indices_1based for the local vibrational Helmholtz term including ZPE, with the support frozen."},
-                    "project_root": {"type": "string", "description": "Project containing all vasp_sources."},
+                    "project_root": {"type": "string", "description": "Project containing the pinned sources."},
                     "vasp_sources": object_schema({
                         "method_version": {"type": "string", "minLength": 1},
                         "energy_reference": {"type": "string", "minLength": 1},
@@ -2155,8 +2200,13 @@ def _project_vasp_action_tools(actions):
                         "Return fixed-charge CHE levels and an editable plot, retaining the baseline rows."
                     )},
                 },
-                required=["states", "reference_stoichiometry", "method_profile", "temperature_k"],
-            )},
+                required=["states"],
+            ), "oneOf": [
+                {"required": ["project_root"], "maxProperties": 2,
+                 "properties": {"states": {"minItems": 1, "items": {"required": ["qe_electronic"], "maxProperties": 1}}}},
+                {"required": ["reference_stoichiometry", "method_profile", "temperature_k"],
+                 "properties": {"states": {"items": {"not": {"required": ["qe_electronic"]}}}}},
+            ]},
             guarded(actions.free_energy),
         ),
     ]
