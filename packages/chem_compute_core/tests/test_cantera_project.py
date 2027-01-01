@@ -154,3 +154,50 @@ def test_project_mechanism_matches_public_cantera_and_requires_local_data(tmp_pa
         assert legacy["solver_invocations"] == 0
         source = legacy["document"]["datasets"][0]["source"]
         assert source["analysis_input_identity"]["isotherms"]["surface_evidence"] == "prediction_only"
+
+
+def test_carbon_share_reads_mechanism_counts_not_species_names(tmp_path):
+    pytest.importorskip("cantera")
+    # Synthetic propane cracking with opaque gas names and an unchanged vacant site.
+    project = tmp_path / "project"
+    project.mkdir()
+    mechanism = project / "split.yaml"
+    formulas = dict(A=dict(C=3, H=8), B=dict(C=1, H=4), D=dict(C=2, H=4), X=dict(Pt=1))
+    doc = dict(
+        phases=[dict(name="gas", thermo="ideal-gas", elements=["C", "H"], species=["A", "B", "D"]),
+                dict(name="site", thermo="ideal-surface", kinetics="surface", elements=["Pt"], species=["X"],
+                     **{"site-density": 2.7e-8, "adjacent-phases": ["gas"]})],
+        species=[dict(name=k, composition=v, thermo={"model": "constant-cp", "cp0": 30000.})
+                 for k, v in formulas.items()],
+        reactions=[{"equation": "A + X => B + D + X", "rate-constant": dict(A=1e6, b=0., Ea=1e7)}],
+    )
+    mechanism.write_text(json.dumps(doc))
+    cfg = dict(mechanism=dict(path=mechanism.name, sha256=sha256(mechanism.read_bytes()).hexdigest()),
+               gas_phase="gas", surface_phase="site", temperature_k=800, additional_temperatures_k=[1000],
+               pressure_pa=101325, gas_mole_fractions={"A": 1}, surface_coverages={"X": 1},
+               time_s=1e-4, selectivity_products=["B", "D"])
+    env = dict(CHEM_COMPUTE_PROJECT_ROOT=str(project), CHEM_COMPUTE_EVIDENCE_ROOT=str(tmp_path / "data"))
+    with start_mcp_server("compute", env_overrides=env) as server:
+        initialize_mcp(server)
+        ids = count(2)
+
+        def call(**handoff):
+            task = dict(task_id="split", task_family="microkinetics", gate_status="PASS", handoff=handoff)
+            return call_mcp_tool(server, TOOL, dict(task=task), next(ids))
+
+        result, = call(cantera_surface=cfg)["required_followups"]
+        mechanism.unlink()
+        assert result["product_carbon_atoms"] == {"B": 1, "D": 2}
+        request = dict(prediction=result, metric="carbon_share", species=["B"])
+        plot, = call(cantera_rate_plot=request)["required_followups"]
+        assert plot["solver_invocations"] == 0 and plot["denominator_species"] == ["B", "D"]
+        series, = plot["document"]["datasets"]
+        for point, row in zip(series["points"], result["temperature_comparison"]["conditions"], strict=True):
+            assert row["selectivity"] == {"B": .5, "D": .5} and point["y"] == pytest.approx(1/3)
+            assert abs(row["element_balance_error"]["C"]) < 1e-16
+        result["product_carbon_atoms"].update(B=2, D=1)
+        assert "inconsistent_cantera_product_carbon_atoms" in call(cantera_rate_plot=request)["caveats"]
+        del result["product_carbon_atoms"]
+        assert "cantera_carbon_share_requires_recorded_product_carbon_atoms" in call(cantera_rate_plot=request)["caveats"]
+        request.update(metric="selectivity")
+        assert call(cantera_rate_plot=request)["status"] == "ok"

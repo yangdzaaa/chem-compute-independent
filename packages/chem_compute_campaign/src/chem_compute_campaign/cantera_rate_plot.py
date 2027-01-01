@@ -18,11 +18,14 @@ from pydantic import BaseModel, ConfigDict, Field
 from .kinetic_handoff import Input, Name
 from .kinetics_inference_forward import digest
 
+_CARBON = "carbon_atom_share_of_listed_net_gas_products"
+
 
 class CanteraRatePlot(Input):
-    metric: Literal["net_rate", "selectivity"] = Field(
+    metric: Literal["net_rate", "selectivity", "carbon_share"] = Field(
         default="net_rate",
-        description="Selectivity uses the full recorded gas product list, not just the displayed species.",
+        description="Selectivity is molar. carbon_share weights all listed carbon products by mechanism C counts. "
+        "Neither denominator is narrowed by the displayed species.",
     )
     prediction: dict = Field(description="Original cantera_surface required_followups[0] with temperature_comparison")
     species: list[Name] | None = Field(
@@ -66,6 +69,7 @@ class _Endpoint(_Recorded):
     temperature_k: float = Field(gt=0)
     transient_horizon_s: float | None = Field(default=None, gt=0)
     surface_source_sha256: str | None = Field(default=None, pattern="^[0-9a-f]{64}$")
+    carbon_source_sha256: str | None = None
     steady: _Steady
     selectivity: dict[str, float] | None = None
     element_balance_error: dict[str, float] | None = None
@@ -111,6 +115,7 @@ class _Prediction(_Recorded):
     temperature_comparison: _Comparison
     history: list[_Sample] = Field(min_length=1)
     initial_coverages: dict[str, float]
+    product_carbon_atoms: dict[str, Annotated[float, Field(ge=0)]] | None = None
     selectivity_basis: str | None = None
     units: dict[str, str]
     provenance: _Provenance
@@ -150,6 +155,14 @@ def _check_shares(row, products):
     if (not expected or expected.keys() != row.selectivity.keys()
             or any(not math.isclose(row.selectivity[k], v, rel_tol=1e-12) for k, v in expected.items())):
         raise ValueError("inconsistent_cantera_recorded_selectivity")
+
+
+def _carbon_split(row: _Endpoint, counts: dict[str, float]) -> tuple[dict[str, float] | None, float]:
+    from .cantera_kinetics import _selectivity
+
+    rates = {k: row.gas_species_net_production[k] * n for k, n in counts.items()}
+    floors = {k: row.gas_flux_resolution[k] * n for k, n in counts.items()}
+    return _selectivity(counts, rates, floors), math.fsum(rates.values())
 
 
 def rate_plot(data):
@@ -207,8 +220,22 @@ def rate_plot(data):
             or inlet.gas_flux_resolution.keys() != extras
         ):
             raise ValueError("inconsistent_cantera_fixed_feed")
-    names = request.species or list(recorded)
-    available = recorded if request.metric == "selectivity" else recorded | feed.keys()
+    carbon = request.metric == "carbon_share"
+    shares = request.metric != "net_rate"
+    products = list(recorded)
+    if carbon:
+        counts = result.product_carbon_atoms
+        if counts is None or counts.keys() != recorded or not pinned:
+            raise ValueError("cantera_carbon_share_requires_recorded_product_carbon_atoms")
+        checksum = digest([surface_id, counts])
+        if any(row.carbon_source_sha256 != checksum for row in rows if isinstance(row, _Endpoint)):
+            raise ValueError("inconsistent_cantera_product_carbon_atoms")
+        products = [k for k in recorded if counts[k] > 0]
+        if len(products) < 2:
+            raise ValueError("cantera_carbon_share_requires_two_listed_carbon_products")
+        splits = {row.temperature_k: _carbon_split(row, counts) for row in rows if isinstance(row, _Endpoint)}
+    names = request.species or products
+    available = set(products) if shares else recorded | feed.keys()
     if len(set(names)) != len(names) or not set(names) <= available:
         raise ValueError("select_distinct_recorded_cantera_gas_species")
     steady = grid.endpoint_kind == "steady_solve"
@@ -221,13 +248,14 @@ def rate_plot(data):
         horizon_evidence="reference_history_only" if legacy else "reference_history_and_each_evaluated_row",
         **grid.model_dump(exclude={"conditions"}),
     )
-    shares = request.metric == "selectivity"
+    if carbon:
+        context.update(product_carbon_atoms=counts, carbon_rate_units="kmol_C_m^-2_s^-1")
     if shares:
         if result.selectivity_basis != "molar_net_interface_gas_production":
             raise ValueError("cantera_recorded_molar_selectivity_basis_required")
         for row in rows:
             _check_shares(row, recorded)
-        context.update(selectivity_basis=result.selectivity_basis, denominator_species=sorted(recorded),
+        context.update(selectivity_basis=_CARBON if carbon else result.selectivity_basis, denominator_species=sorted(products),
                        element_balance_error_unit=result.units.get("element_balance_error"))
     identity = digest(request.prediction)
     datasets = []
@@ -240,15 +268,20 @@ def rate_plot(data):
             value, source = _point(row, name, steady, result.rates if j == 0 else None)
             source["feed_mole_fraction"] = composition.get(name)
             if shares and isinstance(row, _Endpoint):
-                fraction = row.selectivity[name] if row.selectivity else None
+                if carbon:
+                    split, total = splits[row.temperature_k]
+                    fraction = split[name] if split else None
+                    source.update(carbon_share=fraction, listed_carbon_rate_sum=total)
+                else:
+                    fraction = row.selectivity[name] if row.selectivity else None
+                    source.update(recorded_share=fraction, listed_net_rate_sum=math.fsum(row.gas_species_net_production.values()))
                 if len(recorded) < 2:
                     source["reason"] = "competing_products_not_recorded"
                 elif fraction is None:
-                    source["reason"] = "no_recorded_selectivity"
+                    source["reason"] = "nonpositive_or_unresolved_carbon_basis" if carbon else "no_recorded_selectivity"
                 value = fraction if value is not None and "reason" not in source else None
                 source.update(
-                    recorded_share=fraction, plotted=value is not None,
-                    listed_net_rate_sum=math.fsum(row.gas_species_net_production.values()),
+                    plotted=value is not None,
                     element_balance_error=row.element_balance_error,
                 )
             omitted += value is None
@@ -263,6 +296,7 @@ def rate_plot(data):
                                 series_sha256=digest([identity, name, context, sources])),
                 analysis_input_identity=dict(isotherms=context), point_sources=sources,
                 data_note=(
+                    "Carbon share of listed net gas products, not feed conversion or yield." if carbon else
                     "Recorded molar share of listed net gas products, not conversion or yield." if shares else
                     "Independent isotherms. Missing markers: failed or unresolved. Negative: consumption."
                 ),
@@ -278,10 +312,11 @@ def rate_plot(data):
     title += f"\nFeed (mol/mol): {feed_label} | {result.standard_state.gas_pressure_pa:g} Pa"
     label = "Net gas rate"
     if shares:
-        basis = " + ".join(sorted(recorded))
-        label = f"Net molar share: {basis}" if len(basis) <= 14 else "Listed product molar share"
+        basis = " + ".join(sorted(products))
+        kind = "carbon" if carbon else "molar"
+        label = f"Net {kind} share: {basis}" if len(basis) <= 14 else f"Listed product {kind} share"
     plot = ScientificPlot(
-        figure_id=f"cantera-{identity[:16]}" + ("-shares" if shares else ""), title=title, kind="scatter",
+        figure_id=f"cantera-{identity[:16]}" + ("-carbon" if carbon else "-shares" if shares else ""), title=title, kind="scatter",
         x_axis=PlotAxis(label="Temperature", unit="K"),
         y_axis=PlotAxis(label=label, unit=unit), datasets=datasets,
     )
@@ -290,7 +325,7 @@ def rate_plot(data):
         type="cantera_rate_plot", status=status, omitted_points=omitted, solver_invocations=0,
         document=plot.model_dump(mode="json"), figure_identity=plot.identity(),
         scientific_qualification="not_assessed",
-        **(dict(selectivity_basis=result.selectivity_basis, denominator_species=sorted(recorded),
+        **(dict(selectivity_basis=context["selectivity_basis"], denominator_species=sorted(products),
                 conversion_unavailable="fixed_reservoirs_without_inlet_and_outlet_flows") if shares else {}),
     )
 
@@ -305,9 +340,10 @@ def rate_csv(document: ScientificPlot) -> str:
     context = first.analysis_input_identity["isotherms"]
     prediction = first.source_ref["prediction_sha256"]
     shares = "denominator_species" in context
+    carbon = context.get("selectivity_basis") == _CARBON
     unit = "fraction" if shares else "kmol m^-2 s^-1"
     state = _StandardState.model_validate(context["standard_state"])
-    if (document.figure_id != f"cantera-{prediction[:16]}" + ("-shares" if shares else "")
+    if (document.figure_id != f"cantera-{prediction[:16]}" + ("-carbon" if carbon else "-shares" if shares else "")
             or context["rate_units"] != "kmol_m^-2_s^-1"
             or document.x_axis.unit != "K" or document.y_axis.unit != unit):
         raise ValueError("expected_cantera_temperature_comparison")
@@ -324,6 +360,8 @@ def rate_csv(document: ScientificPlot) -> str:
         mechanism_file_sha256=context["mechanism_file_sha256"], cantera_version=context["cantera_version"],
         prediction_sha256=prediction, figure_identity=document.identity(),
     )
+    if carbon:
+        common.update(product_carbon_atoms=context["product_carbon_atoms"], carbon_rate_units=context["carbon_rate_units"])
     rows = []
     for dataset in document.datasets:
         source = dataset.source
@@ -333,6 +371,7 @@ def rate_csv(document: ScientificPlot) -> str:
         checksum = source.source_ref.get("series_sha256")
         if (source.engine != "Cantera" or source.source_ref["prediction_sha256"] != prediction
                 or source.analysis_input_identity["isotherms"] != context
+                or (carbon and checksum is None)
                 or (checksum is not None and checksum != digest([prediction, name, context, points]))
                 or (dataset.style.x_scale, dataset.style.y_scale, dataset.style.x_offset, dataset.style.y_offset)
                 != (1, 1, 0, 0)
@@ -342,7 +381,8 @@ def rate_csv(document: ScientificPlot) -> str:
             if point.point_id is None:
                 raise ValueError("missing_cantera_plot_point_id")
             raw = points[point.point_id]
-            expected = raw["recorded_share" if shares else "raw_rate"] if raw.get("plotted") else None
+            field = "carbon_share" if carbon else "recorded_share" if shares else "raw_rate"
+            expected = raw[field] if raw.get("plotted") else None
             if point.x != raw["temperature_k"] or point.y != expected:
                 raise ValueError("inconsistent_cantera_plot_point")
             rows.append(dict(
@@ -351,6 +391,8 @@ def rate_csv(document: ScientificPlot) -> str:
                 gas_flux_status=raw.get("gas_flux_status"), recorded_share=raw.get("recorded_share"),
                 listed_net_rate_sum=raw.get("listed_net_rate_sum"), status=raw["status"],
                 reason=raw.get("reason"), steady=raw.get("steady"), **common,
+                **(dict(carbon_share=raw.get("carbon_share"), listed_carbon_rate_sum=raw.get("listed_carbon_rate_sum"))
+                   if carbon else {}),
             ))
     output = io.StringIO(newline="")
     writer = csv.DictWriter(output, fieldnames=list(rows[0]))

@@ -1,6 +1,7 @@
 """Bounded Cantera surface-phase runs with explicit provenance."""
 
 import math
+from collections.abc import Collection, Mapping
 from hashlib import sha256
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -309,7 +310,9 @@ def _rates(surface, gas, inventory, tolerance):
     }
 
 
-def _selectivity(products, gas_rates, flux_resolution):
+def _selectivity(
+    products: Collection[str], gas_rates: Mapping[str, float], flux_resolution: Mapping[str, float],
+) -> dict[str, float] | None:
     fluxes = {name: gas_rates[name] for name in products}
     total = math.fsum(fluxes.values())
     resolution = math.fsum(flux_resolution[name] for name in products)
@@ -398,6 +401,7 @@ def _temperature_row(result, baseline, products):
     # Keep feed consumption observable without adding reactants to the
     # product denominator or duplicating the rates of co-fed products.
     extra = sorted(feed.keys() - statuses.keys())
+    surface_id = surface_source_digest(result)
     return dict(
         temperature_k=result["temperature_k"], status="evaluated",
         feed=dict(
@@ -406,7 +410,8 @@ def _temperature_row(result, baseline, products):
             gas_flux_resolution={name: rates["gas_flux_resolution"][name] for name in extra},
         ),
         transient_horizon_s=result["history"][-1]["time_s"],
-        surface_source_sha256=surface_source_digest(result),
+        surface_source_sha256=surface_id,
+        carbon_source_sha256=digest([surface_id, result["product_carbon_atoms"]]),
         steady=result["steady"], coverage=result["coverage"],
         gas_species_net_production={name: production[name] for name in products},
         gas_flux_resolution={name: rates["gas_flux_resolution"][name] for name in products},
@@ -547,6 +552,10 @@ def _surface_endpoint(config, ct, project):
             final_rates["gas_flux_resolution"],
         ),
         "selectivity_basis": "molar_net_interface_gas_production",
+        # Names can be aliases. Record explicit zeros as distinct from missing composition.
+        "product_carbon_atoms": {
+            name: gas.species(name).composition.get("C", 0.0) for name in config.selectivity_products
+        },
         "non_equilibrium": {
             "status": "reservoir_driven" if gas_driven_flux else "net_flux_unresolved",
             "gas_net_interface_fluxes": gas_driven_flux,
