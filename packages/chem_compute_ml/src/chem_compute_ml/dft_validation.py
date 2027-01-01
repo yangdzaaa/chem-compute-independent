@@ -118,6 +118,9 @@ def check_panel_constraints(
 
 
 def _endpoint_label(key, value):
+    if key == "site":
+        # A multi-adsorbate site is unknown if any component is unlabelled.
+        return _state_label(value)
     if key == "dissociated":
         return type(value) is bool
     if isinstance(value, str):

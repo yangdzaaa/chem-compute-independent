@@ -1923,6 +1923,30 @@ def test_independent_endpoint_metrics_require_typed_observations_in_both_routes(
         assert result["bond_length_angstrom_error"] == pytest.approx(0.1)
 
 
+@pytest.mark.parametrize(("predicted", "observed", "correct"), [
+    ([None], [None], None),
+    ({"N": "top", "O": ["unknown"]}, {"N": "top", "O": ["unknown"]}, None),
+    (["top", "bridge"], ["top", None], None),
+    (["top", False], ["top", 0], None),
+    ({"N": "top", "O": [0]}, {"N": "top", "O": [0]}, True),
+    (["top", "bridge"], ["top", "hollow"], False),
+])
+def test_composite_site_needs_complete_labels_in_both_routes(call, predicted, observed, correct):
+    from chem_compute_ml.dft_validation import validate_predictions
+
+    row = batch()["aligned_frames"][0]
+    row.update(endpoint=True, stable_substrate=[0])
+    row["ml"].update(site=predicted, dissociated=False)
+    row["dft"].update(independent_label=True, site=observed, dissociated=False)
+    matrix = validate_predictions({"frames": [row]})
+    assert matrix["independent_endpoints"]["site_correct"]["n"] == int(correct is not None)
+    assert matrix["independent_endpoints"]["dissociated_correct"] == {"n": 1, "accuracy": 1}
+    mapped = call(dict(result_rows=[], aligned_frames=[row]))["aligned"]["frames"][0]
+    for result in (matrix["frames"][0], mapped):
+        assert result["site_correct"] is correct
+        assert result["dissociated_correct"] is True
+
+
 def test_optimizer_state_limits_endpoint_scoring_without_losing_frame_evidence(call):
     from chem_compute_ml.dft_validation import validate_predictions
 
