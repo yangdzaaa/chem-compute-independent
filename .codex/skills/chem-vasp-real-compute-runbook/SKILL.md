@@ -431,6 +431,8 @@ ISIF 3–8 允许晶胞形状或体积变化，监控按末态晶胞核对冻结
 
 只有 OSZICAR、没有 OUTCAR 时，同一短报另看 `step_review.oszicar`。默认列最后五个换行结束的离子记录，也可用 `ionic_iterations` 指定最后一段的步号。按 `electronic_line`、`footer_line` 回原文件；`printed_n` 是末行打印的 N，不是实际读到的 `observed_electronic_rows`。只有明确且无冲突的 INCAR NELM 才给 `at_configured_nelm`。触顶区间不含 `pending`，`incomplete_line` 不闭合新步。离子步号回退或重复时另起一段。缺失的电子记录不补零，不能据此断言收敛、认定卡住或改 ALGO。
 
+同一个 OUTCAR 先看短报 `step_review.outcar_window`：`ionic_iterations`、`force_table_lines_1based` 分别给出当前连续窗口首尾离子步及力表行号。看边界前一步、`numbering` 和 `parameter_changes`（前后打印值）；步号连续但优化器改变也要分开。只用 `trajectory_health.progress.wall_seconds` 统计此窗口有 LOOP+ 记录的实际秒数，不把整段采样数当作连续步数。多份 OUTCAR 拼接时只分析末次运行；`recovery_evidence.restart_source_conflict` 表示多次启动或步号重复回退，不能把留在目录里的 CONTCAR 和电子检查点直接当作本次续算来源。先分开核对；被覆盖的历史需要另找留档，不能由现有步号补推。
+
 分两段续跑时，请用户明确前后工作目录，不按文件日期排序。例如两段都检查第 2 步：
 
 ```json mcp=vasp_recovery_advice case=relax_continuation

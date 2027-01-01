@@ -516,3 +516,58 @@ def test_variable_cell_snapshot_recommends_its_own_static_grid_without_staging(t
     assert _call(compiler, **child, workdir=str(tmp_path / "trial"))["status"] == "preview"
     del invalid["recovery_frame"]
     assert _call(tool, **invalid)["blockers"] == ["recovery_frame_mismatch"]
+
+
+@pytest.mark.parametrize("second", ["vasp.6.4.3\nIteration 1( 1)\n", "Iteration 1( 1)\n", "repeat"])
+def test_mixed_outcar_does_not_offer_prior_contcar_for_restart(tmp_path, second):
+    from .test_ionic_health import frame
+
+    run_files(tmp_path, [.8, .6], stop="")
+    (tmp_path / "OSZICAR").unlink()
+    log = tmp_path / "OUTCAR"
+    original = log.read_text()
+    log.write_text(original + (frame(2, .3) if second == "repeat" else second))
+    report = _call(workdir=str(tmp_path), compact=True, ionic_iterations=[1, 2])
+    evidence = report["recovery_evidence"]
+    assert evidence["contcar_structure_and_constraints_valid"]
+    assert evidence["restart_source_conflict"] == (
+        "outcar_multiple_run_headers" if second.startswith("vasp") else "outcar_ionic_iteration_reset"
+    )
+    assert not report["restart_eligible"] and "previous_workdir" in report["recommendations"][0]
+    plan = _call("vasp_restart_plan", workdir=str(tmp_path), backend="local")
+    assert plan["status"] == "blocked" and "CONTCAR" not in plan["copy_files"]
+    if second == "repeat":
+        review = report["step_review"]
+        assert review["outcar_window"]["numbering"] == "reset_or_duplicate"
+        [last] = review["frames"]
+        assert last["active_max_force_ev_per_ang"] == pytest.approx(.3)
+        assert last["scf_converged"] and last["wall_seconds"] == 2.
+    else:
+        assert not report["step_review"]["frames"]
+    log.write_text(original)
+    assert _call(workdir=str(tmp_path), compact=True)["restart_eligible"]
+
+
+def test_window_locates_gap_and_changed_optimizer_without_pooling_wall_time(tmp_path):
+    from .test_ionic_health import frame
+
+    run_files(tmp_path, [.7, .5], stop="")
+    (tmp_path / "OSZICAR").unlink()
+    log = tmp_path / "OUTCAR"
+    original = log.read_text()
+    for change, start in (("", 5), ("IBRION = 1\n", 3)):
+        text = original + change + frame(start, .3) + frame(start + 1, .2)
+        log.write_text(text)
+        result = _call(workdir=str(tmp_path), compact=True)
+        window = result["step_review"]["outcar_window"]
+        lines = [i for i, line in enumerate(text.splitlines(), 1) if "TOTAL-FORCE" in line]
+        assert window["force_table_lines_1based"] == lines[-2:]
+        assert window["earlier_force_tables_in_last_run"] == window["previous_ionic_iteration"] == 2
+        assert window["ionic_iterations"] == [start, start + 1]
+        assert window["numbering"] == ("consecutive" if change else "gap")
+        if change:
+            assert window["parameter_changes"] == {"IBRION": ["2", "1"]}
+        health = result["diagnosis"]["trajectory_health"]
+        assert health["progress"]["wall_seconds"]["observed_sum"] == 4.
+        assert health["complete_steps"] == 4
+        assert "restart_source_conflict" not in result["recovery_evidence"]

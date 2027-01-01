@@ -869,6 +869,53 @@ def _oszicar_review(
     }
 
 
+def _mixed_outcar_reason(diagnosis: JsonDict) -> str | None:
+    """A remaining CONTCAR can belong to the earlier run, even before the new first force."""
+    if ((diagnosis.get("outcar_summary") or {}).get("run_header_count") or 0) > 1:
+        return "outcar_multiple_run_headers"
+    health = diagnosis.get("trajectory_health") or {}
+    previous = None
+    for segment in health.get("segments", []):
+        first = segment["frames"][0]["ionic_iteration"]
+        if previous and first and first <= previous:
+            return "outcar_ionic_iteration_reset"
+        previous = segment["frames"][-1]["ionic_iteration"]
+    pending = (health.get("outcar_iteration_without_force_frame") or {}).get("ionic_iteration")
+    if previous and pending and pending <= previous:
+        return "outcar_ionic_iteration_reset"
+    return None
+
+
+def _window_source(health: JsonDict, size: int) -> JsonDict:
+    """Locate the same sample used for SCF, motion and LOOP+ statistics, not the display tail."""
+    segments = health["segments"]
+    current = segments[-1]
+    rows = current["frames"]
+    first = rows[-size]
+    source: JsonDict = {
+        "force_table_lines_1based": [first.get("force_table_line"), rows[-1].get("force_table_line")],
+        "ionic_iterations": [first["ionic_iteration"], rows[-1]["ionic_iteration"]],
+        "earlier_force_tables_in_last_run": health["complete_steps"] - size,
+    }
+    if len(rows) > size:
+        previous = rows[-size - 1]
+    elif len(segments) > 1:
+        previous = segments[-2]["frames"][-1]
+        old, new = segments[-2]["parameters"], current["parameters"]
+        source["parameter_changes"] = {
+            k: [old.get(k), new.get(k)] for k in sorted(old.keys() | new.keys()) if old.get(k) != new.get(k)
+        }
+    else:
+        return source
+    before, after = previous["ionic_iteration"], first["ionic_iteration"]
+    source["previous_ionic_iteration"] = before
+    source["numbering"] = (
+        "unknown" if not before or not after else "reset_or_duplicate" if after <= before
+        else "gap" if after != before + 1 else "consecutive"
+    )
+    return source
+
+
 def _step_review(diagnosis: JsonDict, steps: list[int] | None, workdir: Path) -> JsonDict:
     health = diagnosis.get("trajectory_health") or {}
     segment = health["segments"][-1] if health.get("current_segment_has_frames") else {}
@@ -891,6 +938,8 @@ def _step_review(diagnosis: JsonDict, steps: list[int] | None, workdir: Path) ->
         "frames": rows,
         "outside_window_or_missing": sorted(set(steps or []) - {r["ionic_iteration"] for r in rows}),
     }
+    if size:
+        result["outcar_window"] = _window_source(health, size)
     if size and not (workdir / "POSCAR").is_file():
         result["active_force_limitation"] = "original_poscar_missing"
         result["follow_up"] = {
@@ -1093,7 +1142,8 @@ def vasp_recovery_advice(
     # Structural integrity is a separate observation from matching the final
     # evaluated frame. Only the combined check may feed restart decisions.
     structure_valid = "CONTCAR" in files and valid_contcar(workdir)
-    geometry_valid = structure_valid and not diagnosis.get("structure_issues")
+    mixed = _mixed_outcar_reason(diagnosis)
+    geometry_valid = structure_valid and not diagnosis.get("structure_issues") and not mixed
     health = diagnosis.get("trajectory_health") or {}
     trajectory = recovery_assessment(diagnosis, stdout=workdir / "vasp.out")
     if bonds and adsorbate_indices_1based:
@@ -1147,7 +1197,7 @@ def vasp_recovery_advice(
             0,
             "restore available disk space and keep original files; review a separate recovery directory",
         )
-    if not geometry_valid:
+    if not geometry_valid and not mixed:
         recommendations.insert(
             0,
             "do not copy invalid or unavailable CONTCAR; check the last complete SCF-converged geometry against POSCAR before reuse",
@@ -1155,7 +1205,12 @@ def vasp_recovery_advice(
     if any(item["status"] == "do_not_reuse" for item in checkpoints.values()):
         recommendations.insert(0, "Exclude invalid checkpoints from the restart.")
     limits = diagnosis["iteration_limits"]
-    if failure_class in {"partial_progress", "unknown"} and not markers and not diagnosis.get("structure_issues"):
+    if mixed:
+        recommendations.insert(
+            0, "Separate OUTCAR runs at the header or ionic numbering reset. Verify which run wrote "
+            "CONTCAR and checkpoints before reuse; compare separate directories with previous_workdir.",
+        )
+    elif failure_class in {"partial_progress", "unknown"} and not markers and not diagnosis.get("structure_issues"):
         if limits["force_frame_explicit_scf_failures"]:
             recommendations.insert(0, "Review failed SCF frames before interpreting force trends or changing the optimizer.")
         elif not diagnosis.get("oszicar_summary") and (
@@ -1175,6 +1230,7 @@ def vasp_recovery_advice(
         )
     recovery_evidence = {
         "contcar_structure_and_constraints_valid": structure_valid,
+        **({"restart_source_conflict": mixed} if mixed else {}),
         "terminal_geometry_review": diagnosis.get("terminal_geometry_review"),
         "observed_artifacts_only": True,
         "observed_mode_before_integrity_checks": observed_mode,
