@@ -418,6 +418,8 @@ VASP 常规新任务提交示例，所有路径和软件名均由实际环境确
 
 项目状态回执保留调度快照时间和来源。作业字段缺失时可从另一个成功来源补齐；作业号、状态、ExitCode、WorkDir 或活动队列记录冲突时保持 `unknown`，回执提供一次有界只读复核建议。
 
+VASP 逐文件回收中断时，查看 `chem_compute_project_collect` 的 `vasp_collection.transfers`（含 `parse=true` 联合回收）。用原目录和文件清单重试，已核实的文件不再下载。核对各项 `status`、`verified`、`bytes_present`、`bytes_received` 及续传起点 `resume_offset`。同级 `transfer_summary.transferred_bytes` 是本次新收到的文件数据（包含未完成的片段，缺测时为 null），并非压缩后的网络流量；`verified_bytes` 是已核验的完整文件总量，包含复用文件，不要跨重试相加。
+
 回收和远端 VASP 分析可显式传入 `remote_root`。同一根目录用于解析远端路径、读取文件和核对下载哈希；文件必须位于该根目录内。解析后的收敛结论与 Slurm 的终态分别返回。
 
 通过 `chem_compute_project_submit` 提交单个远端 Slurm 任务时，若返回了已确认的 job ID 并保存了任务记录，项目入口会在当前 Codex 会话可绑定时自动启动只读后台监视器。可用 `background_monitor=false` 关闭，或用 `background_monitor=true` 明确开启；SDK 调用从每次请求的宿主元数据读取会话 ID，`codex_thread_id` 参数不能替代缺失的宿主绑定，`monitor_max_seconds` 和 `monitor_poll_seconds` 可调整监视时限与查询间隔。预览、本机任务、非 Slurm 后端、提交状态不确定或没有可靠 job ID 时不会建立 Slurm 监视。返回的 `background_monitor` 状态与 `monitor_id` 用于查看和管理监视器。监视注册失败不会重提作业，应保留 job ID 并单独修复监视；Slurm 终态不等于结果解析、科学收敛或科学资格通过。原生数组按精确子任务 ID 登记，`chem_compute_real_run_submit` 可复用相同登记函数；直接 domain 或 SSH 提交后，调用方必须取得精确 job ID 并显式注册。后台监视按任务类型只读查询 Slurm 与所需引擎输出，通知策略选中的事件才进入注册会话，不提交、取消或重启作业。MCP 启动时扫描外部证据目录中的活动注册，恢复已死亡的 worker；可用 `recover`/`recover_all` 显式触发恢复。到期表示监控结束且任务未确认完成，不表示作业完成。

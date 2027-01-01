@@ -243,6 +243,31 @@ def _project_facade_collect_vasp_outputs(
         "remote_workdir": remote_workdir,
         "hash_verification": "sha256",
     }
+    if create_observation and result.get("collection_strategy") == "per_file_remote_transfer":
+        # The combined collect+parse path drops delegated command details.
+        # Keep transfer progress separately from the verified artifact set.
+        attempts = {item["name"]: item for item in result["transfers"]}
+        files = {item["name"]: item for item in artifacts}
+        verified = {item["name"] for item in collected}
+        progress = []
+        for name in expected_artifacts:
+            item = files.get(name, {})
+            if name in attempts:
+                transfer = attempts[name]
+                row = {key: transfer[key] for key in (
+                    "status", "transfer_status", "failure_class", "retryable", "next_action",
+                    "bytes_received", "bytes_present", "resume_offset", "expected_bytes",
+                    "other_source_partial", "source_sha256", "attempts", "transfer_seconds",
+                ) if key in transfer}
+            elif item.get("transfer_status") == "reused":
+                row = {"status": "reused", "bytes_present": item["size"], "bytes_received": 0,
+                       "source_sha256": item["remote_sha256"]}
+            else:
+                row = {"status": "deferred" if name in result["deferred"] else "blocked", "bytes_received": 0}
+            progress.append({"name": name, "verified": name in verified, **row})
+        collection.update(transfers=progress, transfer_summary={
+            **summary, "verified_bytes": sum(item["size"] for item in collected),
+        })
     if observation is not None and not blockers:
         collection["collection_observation"] = observation
     return collection, sorted(set(blockers))
@@ -538,6 +563,10 @@ def _project_facade_collect_vasp_read_only_outputs(
             }
         )
 
+    # File size counts old prefixes again on a resume and excludes interrupted
+    # staging bytes. Use this call's measured payload, not estimated wire traffic.
+    received = [transfer.get("bytes_received") for transfer in transfer_results]
+    measured = all(type(value) is int and value >= 0 for value in received)
     status = (
         "collected" if not blockers and len(artifacts) == len(expected_artifacts) else "blocked"
     )
@@ -556,6 +585,9 @@ def _project_facade_collect_vasp_read_only_outputs(
             "remote_archive_strategy": None,
             "transfer_summary": {
                 **_project_collection_transfer_summary(artifacts),
+                "scope": "received_payload_this_call",
+                "transferred_bytes": sum(received) if measured else None,
+                "verified_bytes": sum(item["size"] for item in artifacts),
                 "elapsed_seconds": time.monotonic() - started,
                 "transfer_seconds": sum(t["transfer_seconds"] for t in transfer_results),
             },

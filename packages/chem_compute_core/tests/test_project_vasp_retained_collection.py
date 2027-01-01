@@ -796,3 +796,104 @@ def test_result_window_reopens_prior_day_across_sites_after_later_edits(retained
     assert invoke("tasks", dict(query, result_window=dict(start=start[:-6], end=end)))["status"] == "blocked"
     assert invoke("tasks", dict(query, job_ids=["123"]))["status"] == "blocked"
     assert case.calls == before
+
+
+@pytest.mark.parametrize("changed", [False, True])
+def test_collect_resumes_xml_with_actual_transfer_receipts(retained_case, monkeypatch, tmp_path, changed):
+    import shlex
+
+    case = retained_case
+    transfer = load_mcp_module("mcp_transfer")
+    module = load_mcp_module("mcp_project_results")
+    remote = tmp_path / "remote"
+    remote.mkdir()
+    names = ["OUTCAR", "INCAR", "OSZICAR", "vasprun.xml"]
+    (remote / "OUTCAR").write_bytes((
+        Path(__file__).resolve().parents[2] / "chem_compute_vasp/tests/fixtures/outcar_minimal_converged.txt"
+    ).read_bytes())
+    (remote / "INCAR").write_text("NSW = 0\n")
+    (remote / "OSZICAR").write_text(" 1 F= -.123456E+02 E0= -.123456E+02 d E =0.0\n")
+    xml = remote / "vasprun.xml"
+    xml.write_bytes(b"<old>calculation</old>")
+    args = dict(case.arguments, task_id="xml-resume", remote_root=str(tmp_path), remote_workdir=str(remote),
+                local_dir="03_计算/restart", artifact_names=names, parse=True)
+    case.tasks.save_task_event(args, action="submit", result={"status": "submitted", "job_id": "431"})
+    case.tasks.save_task_event(args, action="status", result={
+        "status": "completed", "job_id": "431", "scheduler_terminal_confirmed": True,
+    })
+    sent, parsed, receipts = [], [], []
+
+    def probe(**kw):
+        result = subprocess.run(shlex.split(kw["remote_command"]), capture_output=True, text=True)
+        return dict(status="completed" if not result.returncode else "failed", stdout=result.stdout, stderr=result.stderr)
+
+    def fetch(**kw):
+        staged = Path(kw["expected_outputs"][0])
+        data = (remote / staged.name).read_bytes()
+        offset = staged.stat().st_size if staged.exists() else 0
+        sent.append((staged.name, offset))
+        if len(sent) == 4:
+            assert staged.name == xml.name
+            staged.write_bytes(data[:6])
+            raise subprocess.TimeoutExpired(kw["command"], 15)
+        if offset:
+            assert shlex.split(kw["stdin_text"]) == ["reget", str(xml), str(staged)]
+        with staged.open("ab") as stream:
+            stream.write(data[offset:])
+        return {"status": "completed"}
+
+    def download(request):
+        result = transfer.remote_transfer_get(request, process_executor=fetch, remote_executor=probe)
+        receipts.append(result)
+        return result
+
+    def delegate(**kw):
+        assert kw["tool"] == "vasp_diagnose_convergence"
+        parsed.append(kw["tool"])
+        return case.real_delegate(**kw)
+
+    def checksum(request):
+        return dict(status="completed", stdout=hashlib.sha256(Path(request["path"]).read_bytes()).hexdigest())
+
+    monkeypatch.setattr(module, "remote_transfer_get", download)
+    monkeypatch.setattr(module, "remote_checksum", checksum)
+    monkeypatch.setattr(module, "lifecycle_delegate_tool", delegate)
+    tools = case.server.build_tools("compute")
+
+    def run():
+        response = case.server.invoke_mcp_tool("compute", "chem_compute_project_collect", tools, args)
+        assert response["call_status"] == "ok", response.get("error")
+        return response["payload"]
+
+    partial = run()
+    assert receipts, partial.get("blockers")
+    assert partial["status"] == "blocked" and not parsed, partial.get("blockers")
+    assert receipts[-1]["bytes_received"] == 6 and not (case.project / args["local_dir"] / xml.name).exists()
+    if changed:
+        xml.write_bytes(b"<new>calculation</new>")
+    done = run()
+    assert done["status"] == "ok", done.get("blockers")
+    assert sent == [(name, 0) for name in names] + [(xml.name, 0 if changed else 6)]
+    assert (case.project / args["local_dir"] / xml.name).read_bytes() == xml.read_bytes()
+    assert len(parsed) == 1 and isinstance(done["analysis_result"]["energy_ev"], float)
+    interrupted = partial["vasp_collection"]
+    final = done["vasp_collection"]
+    verified = sum((remote / name).stat().st_size for name in names[:3])
+    assert interrupted["transfer_summary"]["transferred_bytes"] == verified + 6
+    assert interrupted["transfer_summary"]["verified_bytes"] == verified
+    failed = interrupted["transfers"][-1]
+    assert failed["status"] == "timeout" and failed["bytes_present"] == 6 and not failed["verified"]
+    assert final["transfer_summary"]["transferred_bytes"] == len(xml.read_bytes()) - sent[-1][1]
+    assert final["transfer_summary"]["verified_bytes"] == verified + len(xml.read_bytes())
+    assert [row["name"] for row in final["transfers"]] == names
+    assert all(row["status"] == "reused" and row["bytes_received"] == 0 for row in final["transfers"][:3])
+    assert all(row["verified"] for row in final["transfers"])
+    assert final["transfers"][-1]["resume_offset"] == sent[-1][1]
+    assert final["transfers"][-1]["other_source_partial"] is changed
+    assert (failed["source_sha256"] != final["transfers"][-1]["source_sha256"]) is changed
+    replay = case.server.invoke_mcp_tool("compute", "chem_compute_project_tasks", tools, {
+        "project_root": str(case.project), "record_ref": partial["task_record_ref"], "view": "full",
+        "fields": ["operation_results.analyze.vasp_collection.transfers"],
+    })
+    assert replay["payload"]["task"]["operation_results"]["analyze"]["vasp_collection"]["transfers"] == interrupted["transfers"]
+    assert len(parsed) == 1 and len(sent) == 5
