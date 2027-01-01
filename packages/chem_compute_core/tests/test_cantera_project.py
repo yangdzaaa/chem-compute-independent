@@ -70,6 +70,23 @@ def test_project_mechanism_matches_public_cantera_and_requires_local_data(tmp_pa
         reference["path"] = path
         mechanism.write_bytes(raw + b"\n")
         call(error="mechanism_sha256_mismatch")
+        # Replot the old receipt, not the changed project file. Displaying
+        # CO alone must not renormalize it to 100% or imply CH4 conversion.
+        request = dict(cantera_rate_plot=dict(prediction=result, metric="selectivity", species=["CO"]))
+        plot = call(request)
+        assert plot["solver_invocations"] == 0 and plot["denominator_species"] == ["CO", "CO2"]
+        assert plot["conversion_unavailable"] == "fixed_reservoirs_without_inlet_and_outlet_flows"
+        series, = plot["document"]["datasets"]
+        assert series["y_unit"] == "fraction"
+        for point, row in zip(series["points"], result["temperature_comparison"]["conditions"], strict=True):
+            rates = row["gas_species_net_production"]
+            assert point["y"] == pytest.approx(rates["CO"] / (rates["CO"] + rates["CO2"]))
+            audit = series["source"]["point_sources"][point["point_id"]]
+            assert audit["element_balance_error"] == row["element_balance_error"]
+            assert audit["listed_net_rate_sum"] == pytest.approx(sum(rates.values()))
+        result["temperature_comparison"]["conditions"][0]["selectivity"]["CO"] = 1
+        call(request, error="inconsistent_cantera_recorded_selectivity")
+        result["temperature_comparison"]["conditions"][0]["selectivity"]["CO"] = series["points"][0]["y"]
         for data, reason in (
             (raw + b"\nextensions: []\n", "unsupported_or_external"),
             (raw + b"\ndescription: duplicate\n", "invalid_single_yaml"),

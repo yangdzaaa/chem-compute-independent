@@ -1,5 +1,6 @@
 """Read a supplied Cantera temperature comparison without reloading its mechanism."""
 
+import math
 from typing import Annotated, Literal
 
 from chem_compute_core.scientific_plot import (
@@ -17,6 +18,10 @@ from .kinetics_inference_forward import digest
 
 
 class CanteraRatePlot(Input):
+    metric: Literal["net_rate", "selectivity"] = Field(
+        default="net_rate",
+        description="Selectivity uses the full recorded gas product list, not just the displayed species.",
+    )
     prediction: dict = Field(description="Original cantera_surface required_followups[0] with temperature_comparison")
     species: list[Name] | None = Field(default=None, min_length=1, description="Default: all recorded gas rates")
 
@@ -38,6 +43,8 @@ class _Endpoint(_Recorded):
     status: Literal["evaluated"]
     temperature_k: float = Field(gt=0)
     steady: _Steady
+    selectivity: dict[str, float] | None = None
+    element_balance_error: dict[str, float] | None = None
     gas_species_net_production: dict[str, float] = Field(min_length=1)
     gas_flux_resolution: dict[str, Annotated[float, Field(ge=0)]]
     gas_flux_status: dict[str, Literal["unresolved", "net_production", "net_consumption"]]
@@ -74,6 +81,7 @@ class _Prediction(_Recorded):
     temperature_k: float
     endpoint_kind: str
     temperature_comparison: _Comparison
+    selectivity_basis: str | None = None
     units: dict[str, str]
     provenance: _Provenance
     standard_state: dict
@@ -95,6 +103,19 @@ def _point(row, name, steady):
         status="evaluated", raw_rate=value, gas_flux_resolution=floor, gas_flux_status=status,
         steady=check.model_dump(), plotted=visible,
     )
+
+
+def _check_shares(row, products):
+    # Check against the solver's own rule. Never invent a missing share or
+    # silently turn a displayed subset into a different denominator.
+    from .cantera_kinetics import _selectivity
+
+    if isinstance(row, _Failure) or row.selectivity is None:
+        return
+    expected = _selectivity(products, row.gas_species_net_production, row.gas_flux_resolution)
+    if (not expected or expected.keys() != row.selectivity.keys()
+            or any(not math.isclose(row.selectivity[k], v, rel_tol=1e-12) for k, v in expected.items())):
+        raise ValueError("inconsistent_cantera_recorded_selectivity")
 
 
 def rate_plot(data):
@@ -131,15 +152,35 @@ def rate_plot(data):
         gas_phase=result.gas_phase, surface_phase=result.surface_phase, standard_state=result.standard_state,
         **grid.model_dump(exclude={"conditions"}),
     )
+    shares = request.metric == "selectivity"
+    if shares:
+        if result.selectivity_basis != "molar_net_interface_gas_production":
+            raise ValueError("cantera_recorded_molar_selectivity_basis_required")
+        for row in rows:
+            _check_shares(row, recorded)
+        context.update(selectivity_basis=result.selectivity_basis, denominator_species=sorted(recorded),
+                       element_balance_error_unit=result.units.get("element_balance_error"))
     identity = digest(request.prediction)
     datasets = []
     omitted = 0
-    unit = grid.rate_units.replace("_", " ")
+    unit = "fraction" if shares else grid.rate_units.replace("_", " ")
     markers = ("circle", "square", "triangle", "diamond", "cross")
     for i, name in enumerate(names):
         points, sources = [], {}
         for j, row in enumerate(rows):
             value, source = _point(row, name, steady)
+            if shares and isinstance(row, _Endpoint):
+                fraction = row.selectivity[name] if row.selectivity else None
+                if len(recorded) < 2:
+                    source["reason"] = "competing_products_not_recorded"
+                elif fraction is None:
+                    source["reason"] = "no_recorded_selectivity"
+                value = fraction if value is not None and "reason" not in source else None
+                source.update(
+                    recorded_share=fraction, plotted=value is not None,
+                    listed_net_rate_sum=math.fsum(row.gas_species_net_production.values()),
+                    element_balance_error=row.element_balance_error,
+                )
             omitted += value is None
             points.append(PlotPoint(point_id=str(j), x=row.temperature_k, y=value))
             sources[str(j)] = dict(temperature_k=row.temperature_k, **source)
@@ -150,21 +191,30 @@ def rate_plot(data):
                 engine=result.engine, output_origin="caller_supplied_prediction",
                 source_ref=dict(species=name, prediction_sha256=identity),
                 analysis_input_identity=dict(isotherms=context), point_sources=sources,
-                data_note="Independent isotherms. Missing markers: failed or unresolved. Negative: consumption.",
+                data_note=(
+                    "Recorded molar share of listed net gas products, not conversion or yield." if shares else
+                    "Independent isotherms. Missing markers: failed or unresolved. Negative: consumption."
+                ),
             ),
         ))
     endpoint = "Steady solve" if steady else f"Transient at {grid.transient_horizon_s:g} s"
     title = f"{result.mechanism.rsplit('/', 1)[-1]} | {endpoint}"
     if omitted:
         title += f" | {omitted} missing or unresolved"
+    label = "Net gas rate"
+    if shares:
+        basis = " + ".join(sorted(recorded))
+        label = f"Net molar share: {basis}" if len(basis) <= 14 else "Listed product molar share"
     plot = ScientificPlot(
-        figure_id=f"cantera-{identity[:16]}", title=title, kind="scatter",
+        figure_id=f"cantera-{identity[:16]}" + ("-shares" if shares else ""), title=title, kind="scatter",
         x_axis=PlotAxis(label="Temperature", unit="K"),
-        y_axis=PlotAxis(label="Net gas rate", unit=unit), datasets=datasets,
+        y_axis=PlotAxis(label=label, unit=unit), datasets=datasets,
     )
     status = "unavailable" if omitted == len(names) * len(rows) else "partial" if omitted else "ok"
     return dict(
         type="cantera_rate_plot", status=status, omitted_points=omitted, solver_invocations=0,
         document=plot.model_dump(mode="json"), figure_identity=plot.identity(),
         scientific_qualification="not_assessed",
+        **(dict(selectivity_basis=result.selectivity_basis, denominator_species=sorted(recorded),
+                conversion_unavailable="fixed_reservoirs_without_inlet_and_outlet_flows") if shares else {}),
     )

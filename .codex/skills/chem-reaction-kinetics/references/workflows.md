@@ -2476,11 +2476,11 @@ To compare product rates, set `temperature_k: 800` and add `"additional_temperat
 
 Keep the parent prediction when handing off `temperature_comparison`: its `provenance` gives the Cantera version, mechanism and file hashes, and `standard_state` gives the feed. Read `sampling` before plotting. For each named gas, `gas_flux_status` distinguishes resolved net production from net consumption and unresolved flux (including zero). Neither a positive number below resolution nor a share in a resolved total proves that an individual product is formed. Check `steady.requested` and `steady.status` separately: passing the endpoint residual is not a stability test.
 
-### Cantera 已有温度扫描结果 · 绘制各物种净生成速率随温度变化的图
+### Cantera 已有温度扫描结果 · 各物种净生成速率图与竞争产物选择性（甲烷生成 CO 和 CO2 的份额与转化率边界）
 
 只读查询，不需要重新加载机理或运行 Cantera。把原 `cantera_surface` 结果的 **完整** `required_followups[0]` 作为下例的 `prediction` 对象，保留 `temperature_comparison`、单位、机理与来源。先用同一工具的 `handoff: {"cantera_schema":"rate_plot"}` 查字段。
 
-**Fragment:** 复用已有温度点，不拟合活化能。用原预测对象替换空对象；species 按已记录的气体物种名选择，省略则展示全部已记录物种。
+**Fragment:** 复用已有温度点，不拟合活化能。用原预测对象替换空对象。默认画速率；在 cantera_rate_plot 中加 metric="selectivity" 看甲烷生成 CO 和 CO2 等竞争产物的摩尔份额。species 只筛显示物种，不改变原分母；不能用净界面速率代替转化率。
 
 ```json mcp=chem_compute_campaign_plan_followups case=cantera-rate-plot
 {"task":{"task_family":"microkinetics","task_id":"rate-figure","gate_status":"PASS",
@@ -2488,6 +2488,10 @@ Keep the parent prediction when handing off `temperature_comparison`: its `prove
 ```
 
 读取 `required_followups[0]` 的 `status` 和 `document`。独立恒温点按散点呈现，负值为净消耗。失败点、低于或等于分辨率的通量及未达到所请求稳态容差的点留空，不补零；瞬态仍可按同一时刻比较。图稿的 `datasets[].source.point_sources` 保留原始值、分辨率、稳态检查或失败原因，`analysis_input_identity.isotherms` 保留机理摘要和进料。结果是调用者提供的预测，不是重新鉴定的实验数据。
+
+要画原来记录的选择性，在 `cantera_rate_plot` 内设 `"metric":"selectivity"`。先核对返回的 `denominator_species` 与问题指定的产物全集。分母为这些气体的界面净生成速率之和，`point_sources` 保留分母、单项速率和全相元素平衡误差。只显示 CO 时仍用原分母。若只记录一个产物、原份额不可用或该物种通量未分辨，保留缺口，不把唯一记录当成 100% 选择性。
+
+例如，只有 CO、CO₂ 两种指定产物时，CO 摩尔份额为 `r_CO/(r_CO+r_CO2)`，两者均为可分辨的正净生成时才比较 `r_CO/r_CO2`。二者各含一个碳，故此例两者之间的碳份额与摩尔份额相同；多碳产物不等价。先核对同一底物、其他含碳来源和遗漏产物。全相守恒不代表瞬态无表面积累。固定气体储库没有反应器进出口流量，不能由此推出甲烷转化率、收率或实验选择性。
 
 若状态为 `ok` 或 `partial`，按[可视化 Skill](../../chem-scientific-visualization/SKILL.md)将 `document` 交给 `visualization_scientific_plot` 的 `save`，以相同的项目和图稿路径 `load` 回读，再 `export` 为 SVG。核对 `figure_identity` 和文件摘要；需保留图稿 JSON 才能回查未绘制的数据。`unavailable` 表示没有可绘制点，先检查数据来源与缺失原因。
 
