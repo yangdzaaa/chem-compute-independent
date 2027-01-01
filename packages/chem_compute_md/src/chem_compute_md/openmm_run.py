@@ -864,6 +864,10 @@ def _advance(
                 gro_source=analysis_topology if key == "final_gro" else None,
                 top=topology_info["topology_sources"][0]["path"] if key == "final_gro" else None,
             )
+            if key == "final_gro":
+                from .openmm_gro import velocity_scope
+
+                run[key].update(velocity_scope(sim.system, topology_info["atom_blocks"]))
             if not run[key]["reused"]:
                 activity["files_written"] = True
         except (

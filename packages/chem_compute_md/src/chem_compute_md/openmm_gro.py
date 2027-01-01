@@ -10,6 +10,36 @@ import numpy as np
 from numpy.typing import NDArray
 
 
+def velocity_scope(system: Any, blocks: list[dict[str, Any]]) -> dict[str, Any]:
+    """Report virtual slots in TOP order without expanding repeated solvents."""
+    excluded = []
+    for block in blocks:
+        start = block["start_index"]
+        size = block["atoms_per_molecule"]
+        local = [i for i in range(size) if system.isVirtualSite(start + i)]
+        if local:
+            excluded.append(
+                dict(
+                    name=block["name"],
+                    start_index=start,
+                    count=block["count"],
+                    atoms_per_molecule=size,
+                    virtual_sites_local=local,
+                )
+            )
+    if not excluded:
+        return {}
+    return dict(
+        velocity_scope=(
+            "Half-step velocities apply only to positive-mass particles. Virtual-site "
+            "slots are preserved checkpoint placeholders, not measured velocities. "
+            "Do not use them for currents or velocity statistics. Both start_index "
+            "and virtual_sites_local are zero-based; repeat with atoms_per_molecule stride."
+        ),
+        virtual_site_blocks=excluded,
+    )
+
+
 def write_final_gro(
     staging: Path,
     source: Path,

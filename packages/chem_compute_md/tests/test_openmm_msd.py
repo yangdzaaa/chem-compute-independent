@@ -361,8 +361,19 @@ def test_water_with_virtual_site_msd(tmp_path, monkeypatch):
     top.write_text(
         source.replace("[ exclusions ]", "[ virtual_sites3 ]\n4 1 2 3 1 0.1 0.1\n[ exclusions ]")
     )
-    run = engine()
+    run = engine(export_final_gro=True)
     assert run["status"] == "ok", str(run)[:500]
+    exported = run["replicas"][0]["final_gro"]
+    assert "not measured velocities" in exported["velocity_scope"]
+    assert "half-step" in exported["velocity_convention"]
+    assert exported["virtual_site_blocks"] == [
+        dict(name="WATBOX", start_index=0, count=2, atoms_per_molecule=4, virtual_sites_local=[3])
+    ]
+    original = Path(exported["path"]).read_bytes()
+    replay = engine(export_final_gro=True)
+    assert not replay["execution_performed"] and not replay["files_written"]
+    assert replay["replicas"][0]["final_gro"] == exported | dict(reused=True)
+    assert Path(exported["path"]).read_bytes() == original
     inputs = run["analysis_inputs"]
     assert inputs == engine(max_segments=0)["analysis_inputs"]
     (template,) = inputs["molecule_blocks"]
