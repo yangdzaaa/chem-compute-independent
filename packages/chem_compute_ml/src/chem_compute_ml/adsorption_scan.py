@@ -35,6 +35,7 @@ def scan_positions(a, p, scan):
     for name in (
         "derivative_tolerance_eV_A",
         "minimum_tie_tolerance_eV",
+        "min_lateral_image_distance",
         "lateral_limit_eV_A",
         "torque_limit_eV",
         "repulsion_eV_A",
@@ -126,6 +127,18 @@ def evaluate_scan(rows, scan):
             zero_crossings_A=[],
             plateau=dict(status="unknown"),
         )
+    image_limit = scan.get("min_lateral_image_distance")
+
+    def image_check(row):
+        if image_limit is None:
+            return "not_requested"
+        distance = row["adsorption"].get("image_min_A")
+        if distance is None:
+            pbc = row.get("geometry", {}).get("pbc")
+            return "not_applicable" if pbc is not None and not any(pbc[:2]) else "unavailable"
+        return "below_limit" if distance < image_limit else "meets_limit"
+
+    needs_image_review = {"below_limit", "unavailable"}
     samples = rows[: len(z)]
     energies = np.array([r["energy_ev"] for r in samples])
     derivative_energy = (
@@ -159,6 +172,8 @@ def evaluate_scan(rows, scan):
                 "internal_max_eV_A": raw.get("internal_max"),
                 "review_actions": row["force_metrics"].get("advice", []),
                 "min_distance_A": g["min_distance_A"],
+                "image_min_A": g.get("image_min_A"),
+                "lateral_image_check": image_check(row),
                 "contacts": g["contacts"],
                 "bonds": g["bonds"],
             }
@@ -193,6 +208,7 @@ def evaluate_scan(rows, scan):
                 and all(r["within_limit"] is not False for r in limits.values())
                 and g["contacts"]
                 and contact_complete
+                and points[i]["lateral_image_check"] not in needs_image_review
                 and row.get("scan_constraint_compatible") is not False
                 and not {"bonds", "contacts"}.intersection(g["incomplete"])
                 and not g["short"]
@@ -205,6 +221,7 @@ def evaluate_scan(rows, scan):
                     "height_A": g["com_height_A"],
                     "curvature_eV_A2": float(curvature[i - 1]),
                     "force_bracket": bracket,
+                    "lateral_image_check": points[i]["lateral_image_check"],
                     "checks": limits,
                     "fragment_contacts_complete": contact_complete,
                     "needs_dft": True,
@@ -253,6 +270,12 @@ def evaluate_scan(rows, scan):
             max_fragment_force_eV_A=float(peak_fragment),
             spread_eV=float(np.ptp(energies[-k:])),
         )
+        # A flat tail of this periodic cell is still observed. It need not be
+        # a usable reference for the caller's specified lateral isolation.
+        if image_limit is not None:
+            plateau["lateral_image_checks"] = [point["lateral_image_check"] for point in points[-k:]]
+            if needs_image_review.intersection(plateau["lateral_image_checks"]):
+                plateau["well_depth_qualified"] = False
         if plateau["well_depth_qualified"]:
             for item in minima:
                 i = item["index"]
@@ -298,6 +321,8 @@ def evaluate_scan(rows, scan):
                 constraint_compatible=row.get("scan_constraint_compatible"),
                 max_fixed_fractional_shift=row.get("scan_fixed_fractional_shift"),
                 delta_eV=delta,
+                image_min_A=g.get("image_min_A"),
+                lateral_image_check=image_check(row),
                 delta_plus_trapezoid_work_eV=work,
                 connectivity_changed=changed,
                 identity=dict(
@@ -313,6 +338,7 @@ def evaluate_scan(rows, scan):
                 review_actions=row["force_metrics"].get("advice", []),
                 retain_for_review=bool(
                     changed is not False
+                    or image_check(row) in needs_image_review
                     or delta is None
                     or delta < 0
                     or g["short"]
@@ -348,6 +374,8 @@ def evaluate_scan(rows, scan):
         if derivative_limit is not None and abs(point["force_plus_gradient_eV_A"]) > derivative_limit
     ]
     alternatives.extend(conflicts)
+    alternatives.extend(point["candidate_id"] for point in points
+                        if point["lateral_image_check"] in needs_image_review)
     alternatives.extend(point["candidate_id"] for point in points
                         if point["constraint_compatible"] is False)
     alternatives.extend(points[entry["index"]]["candidate_id"] for entry in minima
@@ -385,6 +413,7 @@ def evaluate_scan(rows, scan):
     repulsion_brackets = crossings(repulsion) if repulsion is not None else None
     return {
         "points": points,
+        "min_lateral_image_distance": image_limit,
         "status": "evaluated",
         "plateau": plateau,
         "retain_alternatives": list(dict.fromkeys(alternatives)),

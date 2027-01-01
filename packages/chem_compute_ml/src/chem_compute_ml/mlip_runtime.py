@@ -546,6 +546,11 @@ def tools() -> list[ToolSpec]:
             specification.input_schema["properties"]["height_scan"] = {
                 "type":"object","required":["offsets_A","budget"],
                 "properties": {
+                    "min_lateral_image_distance": {
+                        "type": "number", "minimum": 0,
+                        "description": "Optional minimum adsorbate self-image clearance in Å along periodic a/b "
+                                       "translations. Retain failing poses as alternatives, not isolated minima.",
+                    },
                     "minimum_tie_tolerance_eV": {
                         "type": "number", "minimum": 0,
                         "description": "Retain sampled height points within this tolerance of the lowest reported energy.",

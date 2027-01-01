@@ -272,6 +272,20 @@ def test_scan_plateau_and_alternatives():
     assert result["plateau"]["status"] == "supported"
     assert result["local_minima"][0]["well_depth_eV"] == 2
     assert result["retain_alternatives"] == ["5"]
+    # The N-O fragment spans a boundary: the repeat length is 6 Å, but
+    # the nearest self image is only 4.8 Å away. A flat tail still exists.
+    crowded = evaluate_scan(rows, dict(scan, min_lateral_image_distance=5))
+    assert crowded["plateau"]["status"] == "supported"
+    assert not crowded["plateau"]["well_depth_qualified"]
+    assert crowded["points"][1]["image_min_A"] == pytest.approx(4.8)
+    assert crowded["points"][1]["force_plus_gradient_eV_A"] == 0
+    assert crowded["local_minima"][0]["lateral_image_check"] == "below_limit"
+    assert not crowded["local_minima"][0]["candidate_for_review"]
+    assert crowded["local_minima"][0]["well_depth_eV"] is None
+    assert set(crowded["retain_alternatives"]) == set("012345")
+    assert crowded["perturbations"][0]["lateral_image_check"] == "below_limit"
+    isolated = evaluate_scan(rows, dict(scan, min_lateral_image_distance=4.8))
+    assert isolated["local_minima"][0]["well_depth_eV"] == 2
     for r in rows:
         r["force_metrics"]["normal"] = [0, 0, 1]
         r["force_metrics"]["raw"]["torque_eV"] = [0, 0, 0.1 / np.deg2rad(20)]
