@@ -567,6 +567,8 @@ def _inspect_topology(
         forces=[type(f).__name__ for f in system.getForces()],
         energy_evaluated=False,
     )
+    if not source_names:
+        observed["gro_openmm_aliases"] = True
     if frames > 1:
         observed["legacy_gro_input"] = dict(
             frame_count=frames,

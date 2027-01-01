@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +41,17 @@ def velocity_scope(system: Any, blocks: list[dict[str, Any]]) -> dict[str, Any]:
     )
 
 
+def _labels(top: Any) -> Iterator[bytes]:
+    """Resolved by the same OpenMM reader that checked the complete GRO column."""
+    for name, count in top._molecules:
+        for _ in range(count):
+            for fields in top._moleculeTypes[name].atoms:
+                pair = f"{fields[3]:<5}{fields[4]:>5}"
+                if len(pair) != 10 or not pair.isascii() or not pair.isprintable():
+                    raise ValueError("TOP residue or atom name cannot fit GRO identifiers")
+                yield pair.encode("ascii")
+
+
 def write_final_gro(
     staging: Path,
     source: Path,
@@ -48,8 +60,10 @@ def write_final_gro(
     velocities: NDArray[np.float64],
     box: NDArray[np.float64],
     time_ps: float,
+    *,
+    label_top: Any = None,
 ) -> dict[str, Any]:
-    """Keep the input's fixed identifiers, not OpenMM's normalized names or guessed elements."""
+    """Keep serials and use native TOP labels rather than OpenMM atom aliases."""
     data = source.read_bytes()
     if hashlib.sha256(data).hexdigest() != run["input_identity"]["coordinate_sha256"]:
         raise ValueError("source GRO changed since input preparation")
@@ -58,6 +72,7 @@ def write_final_gro(
     lines = data.splitlines()
     if len(lines) != len(positions) + 3:
         raise ValueError("final GRO export requires a single input frame")
+    labels = _labels(label_top) if label_top is not None else None
     with staging.open("wb") as stream:
         stream.write(
             f"OpenMM seed {run['seed']} step {run['last_step']} t= {time_ps}\n{len(positions)}\n".encode(
@@ -68,12 +83,15 @@ def write_final_gro(
             prefix = record[:20]
             if not prefix.isascii() or len(prefix) != 20:
                 raise ValueError("expected 20 ASCII columns of GRO atom identifiers")
+            if labels is not None:
+                prefix = prefix[:5] + next(labels) + prefix[15:]
             fields = "".join(f"{x:8.3f}" for x in xyz) + "".join(f"{x:8.4f}" for x in v)
             if len(fields) != 48:
                 raise ValueError("position or velocity exceeds GRO fixed width")
             stream.write(prefix + fields.encode("ascii") + b"\n")
         stream.write(_box_line(box))
     return dict(
+        **({"label_source": "resolved_top_replacing_openmm_aliases"} if labels is not None else {}),
         velocity_unit="nm/ps",
         velocity_convention="OpenMM LangevinMiddle leapfrog half-step, not on-step",
         position_resolution_nm=0.001,

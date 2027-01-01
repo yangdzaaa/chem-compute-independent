@@ -550,3 +550,100 @@ def test_native_gromacs_water_names(tmp_path, monkeypatch, unicode_path):
     np.testing.assert_allclose(
         result["block_msd"]["nonaffine_msd_nm2"], _reference(md, paths), atol=1e-14
     )
+
+
+def test_openmm_aliases_to_grompp(tmp_path, monkeypatch):
+    """Handoff uses resolved labels, not a grompp warning override."""
+    import shlex
+    import shutil
+    import subprocess
+
+    pytest.importorskip("openmm")
+    pytest.importorskip("mdtraj")
+    from openmm import app, unit
+    from packages.chem_compute_md.tests.test_gromacs_pipeline_submit import request
+
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(tmp_path))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools" / "mcp"))
+    from mcp_router_call import chem_compute_call_tool
+
+    def call(tool, arguments):
+        return chem_compute_call_tool(dict(server="md-engine", tool=tool, arguments=arguments))[
+            "result"
+        ]
+
+    args = _inputs(tmp_path)
+    args.update(max_segments=2, seeds=[11])
+    args["protocol"]["production_ensemble"] = "nvt"
+    top, gro = Path(args["topology"]), Path(args["coordinate"])
+    original = gro.read_bytes()
+    text = top.read_text().replace("HOH O ", "SOL OW ").replace("HOH H", "SOL HW")
+    top.write_text(
+        text.split("[ constraints ]")[0]
+        + "[ settles ]\n1 1 0.1 0.1633\n[ exclusions ]\n1 2 3\n2 1 3\n3 1 2\n[ system ]"
+        + text.split("[ system ]")[1]
+    )
+    plan = request(tmp_path, tmp_path / "run")["pipeline"]
+    plan["mdp"]["em"] += "\nrcoulomb=.8\nrvdw=.8\nrlist=.8\ncoulombtype=PME\n"
+
+    def preflight(path):
+        return call(
+            "md_system_preflight",
+            dict(
+                coordinate_ref=str(path),
+                topology_ref=str(top),
+                system_asset_ref="water",
+                backend_profile_ref="gmx",
+                box_ref="water-box",
+                force_field_ref="water-top",
+                parameters=dict(
+                    openmm_check=True, gromacs_pipeline=dict(mdp=plan["mdp"], seeds=[7])
+                ),
+            ),
+        )
+
+    original_check = preflight(gro)
+    assert original_check["status"] == "BLOCK" and "aliases" in original_check["diagnostic"]
+    run = call(ENGINE, args)
+    assert run["status"] == "ok"
+    old = Path(run["replicas"][0]["segments"][-1]["checkpoint_path"]).parent.parent / "final.gro"
+    old.write_bytes(original)
+    args["export_final_gro"] = True
+    replay = call(ENGINE, args)
+    assert replay["files_written"] and not replay["execution_performed"]
+    exported = replay["replicas"][0]["final_gro"]
+    assert exported["label_source"] == "resolved_top_replacing_openmm_aliases"
+    final = Path(exported["path"])
+    assert final.parent == old.parent and old.read_bytes() == gro.read_bytes() == original
+    assert call(ENGINE, args)["replicas"][0]["final_gro"]["reused"]
+    parsed = app.GromacsGroFile(str(final))
+    assert parsed.atomNames == ["OW", "HW1", "HW2"] * 2
+    assert parsed.residueNames == ["SOL"] * 6
+    checked = preflight(final)
+    assert checked["status"] == "PASS"
+    script = checked["pipeline"]["replicas"][0]["bash"]
+    first = next(line for line in script.splitlines() if line.startswith("gmx grompp "))
+    assert "-maxwarn" not in first
+    if shutil.which("gmx"):
+        shutil.copyfile(final, tmp_path / final.name)
+        (tmp_path / "r7_em.mdp").write_text(plan["mdp"]["em"])
+        subprocess.run(shlex.split(first), cwd=tmp_path, check=True, timeout=30)
+        subprocess.run(
+            ["gmx", "editconf", "-f", "r7_em.tpr", "-o", "from_tpr.gro"],
+            cwd=tmp_path,
+            check=True,
+            timeout=30,
+        )
+        check = app.GromacsGroFile(str(tmp_path / "from_tpr.gro"))
+        assert check.atomNames == parsed.atomNames
+        np.testing.assert_allclose(
+            check.getPositions(asNumpy=True).value_in_unit(unit.nanometer),
+            parsed.getPositions(asNumpy=True).value_in_unit(unit.nanometer),
+            atol=0.00051,
+        )
+        np.testing.assert_allclose(
+            check.getPeriodicBoxVectors().value_in_unit(unit.nanometer),
+            parsed.getPeriodicBoxVectors().value_in_unit(unit.nanometer),
+            atol=0.000006,
+        )

@@ -1130,10 +1130,10 @@ OpenMM 本地双种子调用共用解析后的输入，每个种子独立构造�
 }
 ```
 
-`export_final_gro` 默认关闭，限单帧 GRO 配套 TOP；不要求猜测元素。GRO 原子名整列须按序匹配 TOP 原名（如 OW/HW1/HW2）或 OpenMM 规范名。若有 `virtual_site_blocks`，相应速度列只是占位，不能当作实测速率；半步速度仅适用于正质量粒子。核对 `final_gro.status=verified`，用 `structure_inputs` 覆盖原请求的坐标和拓扑，**更换输出目录并设 execute=false** 复核新起点。保留原 TOP 与各级 include、核对 `topology_sources`。原生产段仍用原 `interface_inputs` 分析，不替换其拓扑或时钟。若文件冲突或固定列溢出会报告 blocked，保留检查点，不截断数字。
+`export_final_gro` 默认关闭，限单帧 GRO 配套 TOP；不要求猜测元素。GRO 原子名整列须按序匹配 TOP 原名（如 OW/HW1/HW2）或 OpenMM 规范名。若仅规范名匹配，导出按已核对的 TOP 顺序恢复原生残基名和原子名（`label_source=resolved_top_replacing_openmm_aliases`），另存 `final.top.gro`，不改旧档；从已有完整检查点重调即可补导出。勿用 `-maxwarn` 绕过名字冲突。若有 `virtual_site_blocks`，相应速度列只是占位，不能当作实测速率；半步速度仅适用于正质量粒子。核对 `final_gro.status=verified`，用 `structure_inputs` 覆盖原请求的坐标和拓扑，**更换输出目录并设 execute=false** 复核新起点。保留原 TOP 与各级 include、核对 `topology_sources`。原生产段仍用原 `interface_inputs` 分析，不替换其拓扑或时钟。若文件冲突或固定列溢出会报告 blocked，保留检查点，不截断数字。
 
 若要用末帧开始新的 GROMACS 计算，将 `structure_inputs.coordinate`、`structure_inputs.topology` 分别传给 `md_system_preflight` 的 `coordinate_ref`、`topology_ref`，并在 `parameters` 中同时给出 `openmm_check=true` 和 `gromacs_pipeline`。对本地路径的独立 GRO/TOP 文件对，核对 `pipeline.staging.engine_inputs.expected_input_identity` 与导出摘要，再将 `engine_inputs` 合入 `md_engine_gromacs_run` 的 `operation=preview` 请求。预览不会暂存或提交；项目准备前先把项目外的原件导入项目，含 include 的 TOP 须核对并另行暂存依赖。这不是延续 OpenMM 检查点。
-按 [GROMACS GRO 约定](https://manual.gromacs.org/2022/reference-manual/file-formats.html#gro) 保存输入标识、末步晶胞及坐标（nm，分辨率 0.001）、检查点速度（nm/ps，分辨率 0.0001）。标题时间对应坐标；[LangevinMiddle](https://docs.openmm.org/latest/api-python/generated/openmm.openmm.LangevinMiddleIntegrator.html) 返回半步速度，不是整步速度。新 OpenMM 运行最小化后重新生成速度，从零计时。跨引擎使用前复核半步约定、约束、偏置、温压耦合及参数并重编 TPR；这不是连续重启或无损交接。只核查（max_segments=0）或选择部分种子推进时，两种导出均须关闭。
+按 [GROMACS GRO 约定](https://manual.gromacs.org/2022/reference-manual/file-formats.html#gro) 保留输入残基号与原子号，保存末步晶胞及坐标（nm，分辨率 0.001）、检查点速度（nm/ps，分辨率 0.0001）。标题时间对应坐标；[LangevinMiddle](https://docs.openmm.org/latest/api-python/generated/openmm.openmm.LangevinMiddleIntegrator.html) 返回半步速度，不是整步速度。新 OpenMM 运行最小化后重新生成速度，从零计时。跨引擎使用前复核半步约定、约束、偏置、温压耦合及参数并重编 TPR；这不是连续重启或无损交接。只核查（max_segments=0）或选择部分种子推进时，两种导出均须关闭。
 
 已完成的同一运行可开启导出重调，无须重新积分。`max_segments` 默认每种子每次新算一段。`execution_performed` 表示本次启动了最小化或积分，`execution_completed` 表示所有种子已跑完，`files_written` 表示本次写入了检查点段或构型。只补导出时可见 `false / true / true`，再读同一结果则为 `false / true / false`。若 `complete=true` 且 `final_frame.status=blocked`，按诊断检查环境和同名文件，程序保留原文件。核实来源并解决冲突后复用原参数重试。若检查点本身损坏，先恢复原始段及对应记录。
 

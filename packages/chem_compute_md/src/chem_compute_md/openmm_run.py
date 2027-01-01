@@ -582,7 +582,9 @@ def _explicit_elements(topology, amber):
     return [element.atomic_number for element in elements]
 
 
-def _export_final_frame(seed_dir, numbers, run, sim, protocol, *, gro_source=None, top=None):
+def _export_final_frame(
+    seed_dir, numbers, run, sim, protocol, *, gro_source=None, top=None, label_top=None
+):
     """Publish the last saved structure only after matching it to the live checkpoint."""
     import mdtraj as md
     import numpy as np
@@ -613,7 +615,9 @@ def _export_final_frame(seed_dir, numbers, run, sim, protocol, *, gro_source=Non
         or not np.array_equal(boxes[0], cell.astype(np.float32))
     ):
         raise ValueError("final TRR frame disagrees with OpenMM checkpoint")
-    path = seed_dir / ("final.gro" if gro_source is not None else "final.extxyz")
+    # Do not collide with an earlier, already archived export retaining OpenMM aliases.
+    gro_name = "final.top.gro" if label_top is not None else "final.gro"
+    path = seed_dir / (gro_name if gro_source is not None else "final.extxyz")
     with TemporaryDirectory(prefix=".openmm-", dir=seed_dir) as temporary:
         staging = Path(temporary) / path.name
         if gro_source is not None:
@@ -622,7 +626,9 @@ def _export_final_frame(seed_dir, numbers, run, sim, protocol, *, gro_source=Non
             velocities = state.getVelocities(asNumpy=True).value_in_unit(
                 unit.nanometer / unit.picosecond
             )
-            extra = write_final_gro(staging, gro_source, run, positions, velocities, cell, time_ps)
+            extra = write_final_gro(
+                staging, gro_source, run, positions, velocities, cell, time_ps, label_top=label_top
+            )
             extra.update(
                 length_unit="nm", structure_inputs=dict(coordinate=str(path), topology=top)
             )
@@ -895,6 +901,9 @@ def _advance(
                 sim,
                 protocol,
                 gro_source=analysis_topology if key == "final_gro" else None,
+                label_top=prepared[1]
+                if key == "final_gro" and topology_info.get("gro_openmm_aliases")
+                else None,
                 top=topology_info["topology_sources"][0]["path"] if key == "final_gro" else None,
             )
             if key == "final_gro":

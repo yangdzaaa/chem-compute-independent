@@ -214,7 +214,7 @@ def tools() -> list[ToolSpec]:
                     },
                     "export_final_gro": {
                         "type": "boolean", "default": False,
-                        "description": "GRO/TOP only. Export verified final coordinates, box and checkpoint leapfrog velocities for new inputs, not restart. New OpenMM runs reinitialize velocities. Requires positive max_segments without advance_seeds.",
+                        "description": "GRO/TOP only. Export verified final coordinates, box and checkpoint leapfrog velocities with TOP names for new inputs, not restart. New OpenMM runs reinitialize velocities. Requires positive max_segments without advance_seeds.",
                     },
                     "export_final_frame": {
                         "type": "boolean", "default": False,
@@ -579,6 +579,12 @@ def md_system_preflight(arguments: JsonDict) -> JsonDict:
             coordinate = str(refs["coordinate_ref"])
             topology = str(refs["topology_ref"])
             spec = parameters["gromacs_pipeline"]
+            if details.get("openmm", {}).get("gro_openmm_aliases"):
+                raise ValueError(
+                    "OpenMM aliases differ from TOP atom names; grompp may reject this GRO. "
+                    "Use the TOP names in order, or re-export the completed OpenMM run with "
+                    "export_final_gro=true and use final_gro.structure_inputs."
+                )
             if parameters.get("openmm_check") is True and "openmm" in details and (
                 Path(coordinate).name != coordinate or Path(topology).name != topology
             ):
