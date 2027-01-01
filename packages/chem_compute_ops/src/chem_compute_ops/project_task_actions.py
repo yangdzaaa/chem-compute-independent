@@ -792,6 +792,8 @@ class _ProjectTaskActions:
                 return self.blocked("task_record_missing")
             if target and (record.get("context") or {}).get("target") != target:
                 return self.blocked("task_record_target_mismatch")
+            if arguments.get("engine") and (record.get("context") or {}).get("engine") != arguments["engine"]:
+                return self.blocked("task_record_engine_mismatch")
             if arguments.get("view") == "annotate":
                 note = str(arguments.get("note") or "").strip()
                 labels = arguments.get("labels") or {}

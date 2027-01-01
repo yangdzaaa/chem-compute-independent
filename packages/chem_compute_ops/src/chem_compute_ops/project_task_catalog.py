@@ -125,7 +125,10 @@ def project_task_tools(executor: Any, *, facade: Any=None) -> Any:
                     "target": {"type": "string", "description": "Exact recorded site for task pages and task/job ID "
                                "lookups. Keep target with the cursor. Same numbers across sites or different "
                                "partitions alone do not establish duplicate submission."},
-                    "engine": {"type": "string"}, "project_lease_path": {"type": "string"},
+                    "engine": {"type": "string", "description": "Exact recorded engine for task pages, task/job IDs "
+                               "and task record_ref. For conditions use review_filter.labels in results if recorded; "
+                               "verify output_identity in full rather than matching filenames."},
+                    "project_lease_path": {"type": "string"},
                     "lease_id": {"type": "string"},
                     "labels": {
                         "type": "object", "minProperties": 1, "maxProperties": 32,

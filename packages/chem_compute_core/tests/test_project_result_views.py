@@ -792,3 +792,53 @@ def test_handoff_to_current_project_requires_exact_archive_root(project, monkeyp
     assert rows[0]["remote_workdir"] == "/run/Cu_FCC111/0001_NO"
     assert actions == {"2": "collect", "3": "analyze", "4": "monitor"}
     assert before == [latest_task(key) for key in keys]
+
+
+def test_reopen_molecular_labels_keeps_engine_scope_for_single_task_and_revision(project):
+    import hashlib
+
+    server, args = project
+    root = Path(args["project_root"])
+    tools = server.build_tools("compute")
+
+    def invoke(name, **kw):
+        reply = server.invoke_mcp_tool("compute", "chem_compute_project_" + name, tools,
+                                      dict(project_root=str(root), **kw), execution_mode="assist")
+        assert reply["call_status"] == "ok", reply.get("error")
+        return reply["payload"]
+
+    outputs = {}
+    for phase, energy in (("gas", -12.34), ("water", -12.39)):
+        (root / phase).mkdir()
+        path = root / phase / "sample.log"
+        path.write_text(f" SCF Done: E(RHF) = {energy} A.U. after 5 cycles\n Normal termination of Gaussian 16\n")
+        outputs[phase] = str(path.relative_to(root))
+    result = invoke("analyze", engine="gaussian", backend="local", execute=True,
+                    local_outputs=outputs, analyze_arguments={"use_cclib": False})
+    assert result["recorded_count"] == 2
+    assert invoke("analyze", engine="vasp", backend="local", execute=True, task_family="relax",
+                  local_outputs={"surface": "a"})["recorded_count"] == 1
+    for task in ("gas", "water", "surface"):
+        assert invoke("tasks", task_id=task, view="annotate", note="conditions",
+                      labels={"molecule": "sample", "phase": task})["status"] == "recorded"
+
+    tools = server.build_tools("compute")
+    query = dict(view="results", engine="gaussian", limit=1, review_filter={"labels": {"molecule": ["sample"]}})
+    first = invoke("tasks", **query)
+    second = invoke("tasks", **query, cursor=first["next_cursor"])
+    rows = first["tasks"] + second["tasks"]
+    assert {r["review"]["labels"]["phase"]: r["review"]["observations"]["last_scf_energy_hartree"]
+            for r in rows} == {"gas": -12.34, "water": -12.39}
+    ref = rows[0]["task_record_ref"]
+    task = rows[0]["task_id"]
+    # Advance the current card so the selected revision now goes through history replay.
+    assert invoke("tasks", task_id=task, view="annotate", note="reviewed")["status"] == "recorded"
+    saved = invoke("tasks", view="full", engine="gaussian", record_ref=ref)["task"]
+    assert saved["task_id"] == task and saved["output_identity"]
+    assert {item["sha256"] for item in saved["output_identity"].values()} == {
+        hashlib.sha256((root / outputs[task]).read_bytes()).hexdigest()
+    }
+    for selector in (dict(task_id=task), dict(record_ref=ref)):
+        wrong = invoke("tasks", view="full", engine="vasp", **selector)
+        assert wrong["status"] == "blocked" and "task" not in wrong
+        assert wrong["blockers"] == ["task_record_engine_mismatch"]
