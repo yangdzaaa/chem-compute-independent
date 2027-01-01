@@ -387,6 +387,27 @@ def test_builder_to_initial_site_ticks_and_reopened_energy_plot(tmp_path, monkey
     figure = build_figure(plot)
     figure.canvas.draw()
     assert figure.axes[0].title.get_window_extent().y1 <= figure.bbox.y1
+    # The two initial sites reached the same geometry at different energies.
+    assert "geometry_equivalence" not in summary
+    args["endpoint_check"]["symprec_A"] = 1e-4
+    matched = _call(args)
+    geometry = matched["endpoint_summary"]["geometry_equivalence"]
+    assert geometry["groups"] == [[1, 2]]
+    assert geometry["skipped"] == [{"index": 3, "reason": "unverified"}]
+    assert [r["energy_ev"] for r in matched["rows"]] == [r["energy_ev"] for r in result["rows"]]
+    assert matched["rows"][1]["final_site"]["geometry_group_indices"] == [1, 2]
+    # A periodic image still matches, but a height change at the same contact type does not.
+    from ase.io import write
+
+    atoms = read(moved, format="vasp")
+    atoms.positions[-1] += atoms.cell[0]
+    for dz, expected in ((0., [[1, 2]]), (.05, [[1], [2]])):
+        atoms.positions[-1, 2] += dz
+        write(moved, atoms, format="vasp", direct=True)
+        items[0]["expected_contcar_sha256"] = sha256(moved.read_bytes()).hexdigest()
+        check = _call(args)["endpoint_summary"]
+        assert check["by_final_contacts"]["bridge_like"] == [1, 2]
+        assert check["geometry_equivalence"]["groups"] == expected
     items[0]["expected_contcar_sha256"] = "0" * 64
     assert _call(args)["rows"][0]["final_site"]["reason"] == "final_hash_unverified"
     items[1]["candidate_manifest_path"] = str(project / "one" / "poses" / "adsorption_candidates.json")

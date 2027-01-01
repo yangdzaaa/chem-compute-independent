@@ -103,7 +103,9 @@ def _initial_site(row: JsonDict, item: JsonDict) -> JsonDict:
         return dict(unverified, reason="candidate_manifest_or_mapping_unverified")
 
 
-def _endpoint(row: JsonDict, item: JsonDict, check: JsonDict, flags: list[bool]) -> JsonDict:
+def _endpoint(
+    row: JsonDict, item: JsonDict, check: JsonDict, flags: list[bool], frames: dict[int, JsonDict],
+) -> JsonDict:
     """Reuse the mapped geometry review. Never inherit a site from the initial task label."""
     from chem_compute_vasp.electronic_descriptors import digest_at, file_stamp
 
@@ -155,6 +157,9 @@ def _endpoint(row: JsonDict, item: JsonDict, check: JsonDict, flags: list[bool])
             assessment = {1: "top_like", 2: "bridge_like"}.get(len(contacts), "coordination_review")
         else:
             assessment = "coordination_review"
+        if ("symprec_A" in check and assessment in {"top_like", "bridge_like", "coordination_review"}
+                and contacts and identity["original_species_status"] == "declared_checks_passed"):
+            frames[row["index"]] = review
         return dict(
             assessment=assessment, endpoint_identity=identity, index_base=0,
             contacts=contacts, initial_contacts=comparison.get("initial", {}).get("contacts"),
@@ -177,12 +182,52 @@ def _label_review(row: JsonDict) -> bool:
             or initial not in {"top", "bridge"} or final.get("assessment") != f"{initial}_like")
 
 
-def _endpoint_summary(rows: list[JsonDict]) -> JsonDict:
+def _geometry_groups(rows: list[JsonDict], frames: dict[int, JsonDict], tolerance: float) -> JsonDict:
+    """Compare checked end structures, not initial site names, contacts or energy tolerances."""
+    from servers.structure_adsorption_checks import _batch_equivalence
+
+    policy = dict(symprec_A=tolerance, proper_rotations_only=True, preserve_adsorbate_order=True)
+    groups = []
+    skipped = []
+    partitions = defaultdict(list)
+    for row in rows:
+        index = row["index"]
+        if index not in frames:
+            skipped.append(dict(index=index, reason=row.get("final_site", {}).get("assessment", "unverified")))
+            continue
+        partitions[row["isolated_reference_units"], row["adsorbed_faces"]].append(index)
+    for indices in partitions.values():
+        # Use a stable representative order even if the original request is reversed.
+        indices.sort(key=lambda i: frames[i]["source_poscar_sha256"])
+        try:
+            result = _batch_equivalence([frames[i] for i in indices], policy)
+        except (ImportError, ValueError, RuntimeError, ArithmeticError, OSError):
+            skipped.extend(dict(index=i, reason="symmetry_review_unavailable") for i in indices)
+            continue
+        for entry in result["skipped"]:
+            skipped.append(dict(index=indices[entry["index"]], reason=entry["reason"]))
+        for members in result["groups"]:
+            group = sorted(indices[i] for i in members)
+            groups.append(group)
+            for i in group:
+                rows[i-1]["final_site"]["geometry_group_indices"] = group
+    return dict(
+        **policy, groups=sorted(groups), skipped=sorted(skipped, key=lambda e: e["index"]),
+        status="not_evaluated" if not groups else "partial" if skipped else "ok",
+        scope="One-based rows. Candidate matches to a representative within compatible cell, mask, "
+              "source and atom-order partitions. Not an independent-site count or physical degeneracy. "
+              "Review energy discrepancies within groups; no task removed or energy averaged.",
+    )
+
+
+def _endpoint_summary(rows: list[JsonDict], frames: dict[int, JsonDict], check: JsonDict) -> JsonDict:
     groups: dict[str, list[int]] = defaultdict(list)
     for row in rows:
         groups[row.get("final_site", {}).get("assessment", "unverified")].append(row["index"])
     return dict(
         by_final_contacts=dict(groups),
+        **({"geometry_equivalence": _geometry_groups(rows, frames, check["symprec_A"])}
+           if "symprec_A" in check else {}),
         original_label_review_indices=[r["index"] for r in rows if _label_review(r)],
         raw_energy_indices=[r["index"] for r in rows if r.get("energy_ev") is not None],
         energy_review_indices=[r["index"] for r in rows if r["status"] == "review"],
@@ -338,6 +383,7 @@ def comparison(
     eligible: list[JsonDict] = []
     if runs is None:
         runs = {}
+    frames: dict[int, JsonDict] = {}
     by_directory: dict[str, list[tuple[JsonDict, JsonDict]]] = defaultdict(list)
     for i, item in enumerate(items, 1):
         units, faces = item["isolated_reference_units"], item.get("adsorbed_faces")
@@ -367,7 +413,7 @@ def comparison(
                         == site["source_sha256"]
                     ]
             if "endpoint_check" in arguments:
-                row["final_site"] = _endpoint(row, item, arguments["endpoint_check"], flags)
+                row["final_site"] = _endpoint(row, item, arguments["endpoint_check"], flags, frames)
             settings = {
                 **common,
                 **{k: item[k] for k in ("structure_package_ref", "coverage_known") if k in item},
@@ -453,7 +499,8 @@ def comparison(
         "tool": "vasp_real_adsorption_qualify",
         "references": references,
         "rows": rows,
-        **({"endpoint_summary": _endpoint_summary(rows)} if "endpoint_check" in arguments else {}),
+        **({"endpoint_summary": _endpoint_summary(rows, frames, arguments["endpoint_check"])}
+           if "endpoint_check" in arguments else {}),
         "energy_convention": "electronic_free_energy_TOTEN_or_e_fr_energy",
         "increment_convention": "E(N) - E(N-1) - E(isolated), eV for one added reference unit. "
         "N=0 is the clean slab. Requires one eligible predecessor at the same declared face count for N>1. "

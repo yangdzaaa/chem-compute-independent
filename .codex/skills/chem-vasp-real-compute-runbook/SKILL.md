@@ -824,6 +824,8 @@ The small example uses atom counts 1, 2 and 3 to exercise composition closure. R
 
 查 `endpoint_summary` 的原表行号：`by_final_contacts` 按末态接触分组，相似接触不代表相同结构；`original_label_review_indices` 列出不能直接沿用原标签的项，`energy_review_indices` 单列能量可查的项，两者可重叠。图上有待复核标签时不连覆盖度曲线，`none` 表示无接触，`split?` 和 `map?` 分别提示疑似解离与映射歧义。
 
+要查不同起点是否落到重合末态，在 `endpoint_check` 里显式给 `symprec_A`（Å，按几何精度选）。查看 `endpoint_summary.geometry_equivalence.groups` 的原始行号和 `skipped`。只对已绑定、连通性检查通过且仍有接触的末态，在同份数、面数及相容结构来源和原子次序下匹配完整 CONTCAR；考虑周期平移、保持表面法向的正旋转及约束，不做镜像或吸附物原子换号。CSV 的 `final_site.geometry_group_indices` 及图中点来源保留同组记录。接触类型相同或能量相等不代表重合；同组不同能量先查磁态、计算条件和收敛，不平均。孤立组不保证独立位点，组大小也不是物理简并度。
+
 旧目录没有建模清单时，不用补造。数组模式请求 `endpoint_check` 时，`endpoint_summary.raw_energy_indices` 对应可查整胞原始能量的行（`energy_ev`、`energy_source`、`output_sha256`），不一定有吸附能差。单对象的 PASS 也不代表已核位点。无可靠映射但能明确末态原子分组时，用 `structure_adsorption_preflight` 读 CONTCAR，显式给 `adsorbate_indices`、`slab_indices` 和 `adsorption.ranges`；只能报告末态接触，不能判断是否从原位迁移。
 
 跨晶面用各自匹配的裸面分批读。比较 [E(覆盖) − E(该裸面) − N × E(孤立参考)] / N，不减两个覆盖胞总能。`reference_pair_id` 随裸面改变是正常的；用 CSV 的 `isolated_adsorbate_output_sha256`、结构摘要和参考态核对是否共用同一份孤立参考，不能只看分子式或数值。另核对方法、k 点密度、固定层策略和每面积份数；覆盖度不同时差值不只反映晶面。CSV 三方 `geometry_evidence` 区分单点和离子收敛。三份均核验为单点、仅未证明离子收敛时，数组另列 `fixed_geometry_review` 的给定几何电子能差与归一化量；不进弛豫图或增量，不代表优化稳定，也不自动等于相互作用能。单点与弛豫混用时分开核对几何来源。

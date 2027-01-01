@@ -2616,6 +2616,12 @@ def execution_tools(_handlers) -> list[ToolSpec]:
                     },
                     "periodic_boundary_flags": _periodic_boundary_schema(),
                     "endpoint_check": object_schema({
+                        "symprec_A": {
+                            "type": "number", "exclusiveMinimum": 0,
+                            "description": "Optional tolerance in angstrom for matching mapped, intact, contacting "
+                                           "CONTCAR geometries under slab translations and proper rotations. "
+                                           "Preserve adsorbate order. Advisory groups only, not site degeneracy.",
+                        },
                         "same_order": {"const": True, "description": "Declare unchanged POSCAR to CONTCAR row order."},
                         "ranges": {
                             "type": "object", "minProperties": 1,
