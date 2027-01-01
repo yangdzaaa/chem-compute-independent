@@ -1473,6 +1473,10 @@ Use native PWscf stdout with total energy in Ry, [Cartesian forces in Ry/au](htt
 }
 ```
 
+After ingestion run `inspect` on `qe.db`. In `segments.items[i].companions.pwscf.input_metadata.sites`, look up each atom's `atom_types_1based` value in `species_labels_in_type_order` (type 2 means the second label, e.g. Fe2). Each `explicit_cartesian_if_pos` entry gives `atom_1based` and the x/y/z `if_pos` flags: 0 fixes that component, 1 permits motion. These are input constraints, not measured motion.
+
+Check `pwscf.site_label_check` (`matched` or `incomplete`) separately from `pwscf.force_type_check` (`observed_rows_match_input` or `no_force_table`). Without a paired input both report `no_input`; do not infer labels or constraints from element symbols.
+
 In CP2K segments `input_path` records the literal input's run type, ensemble and explicit timestep. Compare the timestep to the ingest declaration and the run type to available native log or energy evidence. Input files that use preprocessing report unresolved metadata. Supply a resolved input copy for crosschecks. CP2K input metadata alone does not establish convergence or validate same-element atom permutations.
 
 Before recovery, use `inspect_engine_run` to audit a literal CP2K input or explicit-cell QE input. Map declared file references to local copies in `artifacts`. CP2K reports literal basis, potential and `EXT_RESTART` file references. For QE, check the `ATOMIC_SPECIES` filenames and preserve the declared `prefix`, `outdir` and `restart_mode`. The optional native log reads the first and last 256 KiB for the version, available progress markers and terminal text. A terminal marker provides neither an exit code nor a geometry or SCF match. Log pseudopotential filenames and local file digests document separate evidence. Preserve the original pseudopotential source and the execution receipt. [CP2K EXT_RESTART](https://manual.cp2k.org/cp2k-2025_1-branch/CP2K_INPUT/EXT_RESTART.html) · [Quantum ESPRESSO INPUT_PW](https://www.quantum-espresso.org/Doc/INPUT_PW.html)
