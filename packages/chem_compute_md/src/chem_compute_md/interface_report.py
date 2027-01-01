@@ -279,6 +279,24 @@ def _snapshots(
     return files, index
 
 
+def _rdf_selection(radial: Record) -> tuple:
+    """Keep pair direction, ignoring index order and site-summary display order."""
+    return tuple(
+        (
+            frozenset(radial[group]),
+            frozenset(tuple(sorted(site.items())) for site in radial["site_summary"][group]),
+        )
+        for group in ("reference", "neighbors")
+    )
+
+
+def _series_label(row: Record, data: Record) -> str:
+    label = row["label"]
+    if row.get("matches_reference_selection") is False:
+        label += " [different sites]"
+    return label if data["sem_kind"] == "unavailable" else f"{label} ({data['sem_kind']} SEM)"
+
+
 def _plot(rows: list[Record], key: str) -> ScientificPlot:
     radial = key in {"g_r", "coordination"}
     y_label = {"g_r": "g(r)", "coordination": "Coordination number"}.get(
@@ -309,9 +327,7 @@ def _plot(rows: list[Record], key: str) -> ScientificPlot:
         datasets.append(
             dict(
                 dataset_id=f"condition-{i}",
-                label=row["label"]
-                if data["sem_kind"] == "unavailable"
-                else f"{row['label']} ({data['sem_kind']} SEM)",
+                label=_series_label(row, data),
                 x_unit="nm",
                 y_unit=unit,
                 points=points,
@@ -381,7 +397,7 @@ def _population_files(rows: list[Record]) -> list[tuple[str, bytes]]:
         groups.setdefault((cutoff, inclusive), []).append(
             dict(
                 dataset_id=f"condition-{i}",
-                label=row["label"] + (" (replica SEM)" if data["sem_kind"] == "replica" else ""),
+                label=_series_label(row, data),
                 x_unit="1",
                 y_unit="1",
                 points=points,
@@ -470,6 +486,11 @@ def _csv(rows: list[Record]) -> bytes:
     stream = io.StringIO(newline="")
     writer = csv.writer(stream)
     if rows[0].get("detail") == "rdf":
+        pair_fields = (
+            ["reference_atoms", "eligible_neighbors_per_reference", "matches_reference_selection"]
+            if "matches_reference_selection" in rows[0]
+            else []
+        )
         writer.writerow(
             [
                 "condition",
@@ -483,6 +504,7 @@ def _csv(rows: list[Record]) -> bytes:
                 "coordination_at_right",
                 "coordination_sem",
                 "sem_kind",
+                *pair_fields,
                 *(
                     ["geometry", "layer_left_nm", "layer_right_nm", "upper_inclusive"]
                     if "layer_nm" in rows[0]
@@ -508,6 +530,7 @@ def _csv(rows: list[Record]) -> bytes:
                         cn["mean"][j],
                         cn["sem"][j],
                         g["sem_kind"],
+                        *(row[k] for k in pair_fields),
                         *(
                             [row["geometry"], *row["layer_nm"], row["upper_inclusive"]]
                             if "layer_nm" in row
@@ -607,6 +630,7 @@ def compare_profiles(
         msd_comparison = dict(basis="nonaffine", component="total")
     rows: list[Record] = []
     sample_sets: dict[str, set[str]] = {}
+    reference_sites = None
     files: list[tuple[str, Any]] = []
     traces: list[tuple[str, Record]] = []
     for i, label in enumerate(labels):
@@ -684,6 +708,11 @@ def compare_profiles(
                 from .msd_comparison import compare_msd
 
                 row["msd_comparison"] = compare_msd(profile["replicas"], **msd_comparison)
+            if radial:
+                sites = _rdf_selection(profile["replicas"][0]["rdf"])
+                if not rows:
+                    reference_sites = sites
+                row["matches_reference_selection"] = sites == reference_sites
             if radial or msd_comparison:
                 from .msd_comparison import observation_keys
 
@@ -773,7 +802,12 @@ def compare_profiles(
             interpretation="Homogeneous reference. Directed counts, no self. Whole measured shells "
             "only; g(r) displayed at midpoint, cumulative coordination at upper edge. "
             "Elapsed uses left-held exposure. Equal replica means; SEM requires independent seeds. "
-            "Check group identity and conditions; no automated peak or shell assignment.",
+            "matches_reference_selection compares directed atom index sets and site counts "
+            "against the first condition, not chemical equivalence. Swapping groups may leave "
+            "g(r) unchanged but change coordination per reference atom. Per-run eligible "
+            "neighbor density (1/nm³) uses the weighted mean inverse volume. Compare shell "
+            "edges, sampling windows, temperature and system density separately; none are "
+            "assumed matched. No automated peak or shell assignment.",
         )
     if alignment_only:
         summary.update(detail="alignment", interpretation=rows[0]["alignment_scope"])

@@ -235,3 +235,50 @@ def test_tiled_pairs_exclude_only_self():
     xyz[:, 100:, 0] = 0.25
     counts = pair_counts(xyz, CELLS[:1], ids, ids, EDGES, _vectors, same_group=True)
     np.testing.assert_array_equal(counts, [2 * 100 * 99, 2 * 100 * 100, 0])
+
+
+def test_reversing_sites_is_not_a_coordination_change(tmp_path):
+    from chem_compute_md.interface_profile_statistics import capture_profile
+    from chem_compute_md.interface_report import compare_profiles
+
+    args = _fixture(tmp_path)
+
+    def profile(ref, neighbors):
+        sites = dict(reference=ref, neighbors=neighbors, coordination_cutoff_nm=0.5)
+        return capture_profile(analyze_segments(**(args | dict(rdf_sites=sites))))
+
+    labels = ["A", "B", "reordered", "same-group"]
+    dest = tmp_path / "comparison"
+    result = compare_profiles(
+        [
+            profile([0], [1, 2, 3]),
+            profile([1, 2, 3], [0]),
+            profile([0], [2, 3, 1]),
+            profile([1, 2, 3], [1, 2, 3]),
+        ],
+        [dict(label=name) for name in labels],
+        dest,
+        profile_weighting="elapsed",
+    )
+    a, b, _, same = rows = result["conditions"]
+    assert [r["matches_reference_selection"] for r in rows] == [True, False, True, False]
+    assert [r["eligible_neighbors_per_reference"] for r in rows] == [3, 1, 3, 2]
+    assert b["reference_atoms"] == 3 and "A" in b["shared_geometry"]
+    assert a["g_r"] == b["g_r"]
+    np.testing.assert_allclose(a["coordination"]["mean"], 3 * np.array(b["coordination"]["mean"]))
+    assert same["coordination"]["sem_kind"] == "unavailable"
+    inv_v = np.average(1 / np.linalg.det(CELLS[:-1]), weights=np.diff(T))
+    for row in rows:
+        assert row["runs"][0]["eligible_neighbor_density_nm3"] == pytest.approx(
+            row["eligible_neighbors_per_reference"] * inv_v
+        )
+    with (dest / "rdf.csv").open() as f:
+        table = list(csv.DictReader(f))
+    assert {r["condition"] for r in table if r["matches_reference_selection"] == "False"} == {
+        "B", "same-group"
+    }
+    for name in ("coordination", "g_r", "coordination-population"):
+        graph = json.loads((dest / f"{name}.plot.json").read_text())
+        assert ["different sites" in d["label"] for d in graph["datasets"]] == [
+            False, True, False, True
+        ]

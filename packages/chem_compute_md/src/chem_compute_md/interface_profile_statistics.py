@@ -348,7 +348,9 @@ def _population(runs: list[Record], weighting: str, edges: Vector, pairs: int, n
     )
 
 
-def _radial(runs: list[Record], weighting: str, target_edges: list[float] | None) -> Record:
+def _radial(
+    runs: list[Record], weighting: str, target_edges: list[float] | None, metadata: list[Record]
+) -> Record:
     from .bulk_rdf import curves
 
     source = runs[0]["rdf"]
@@ -360,7 +362,7 @@ def _radial(runs: list[Record], weighting: str, target_edges: list[float] | None
     if edges[0] != 0 or pairs < 1:
         raise ValueError("invalid RDF grid or group sizes")
     members = []
-    for run in runs:
+    for run, meta in zip(runs, metadata, strict=True):
         radial = run["rdf"]
         if radial["ordered_pairs_per_frame"] != pairs or any(
             source[k] != radial[k]
@@ -390,6 +392,9 @@ def _radial(runs: list[Record], weighting: str, target_edges: list[float] | None
             for key in native
         ):
             raise ValueError("stored RDF is inconsistent with measured pair or volume exposure")
+        # Per-reference density used by g(r), not bulk mass density. The
+        # inverse volume is averaged with the same weights as the pair counts.
+        meta["eligible_neighbor_density_nm3"] = (pairs // nref) * (exposure / weight)
         merged = np.add.reduceat(counts, indices)
         members.append(curves(target, merged, pairs, nref, exposure, weight))
     result: Record = dict(
@@ -398,6 +403,8 @@ def _radial(runs: list[Record], weighting: str, target_edges: list[float] | None
         native_edges_nm=edges.tolist(),
         weighting=weighting,
         site_summary=source["site_summary"],
+        reference_atoms=nref,
+        eligible_neighbors_per_reference=pairs // nref,
         ordered_pairs_per_frame=pairs,
         same_group=source["same_group"],
     )
@@ -467,7 +474,7 @@ def summarize(
             if "neighbor_exchange" in run["rdf"]:
                 meta["neighbor_exchange"] = run["rdf"]["neighbor_exchange"]
                 meta["reference_atom"] = run["rdf"]["reference"][0]
-        return dict(summary, **_radial(runs, weighting, target_edges))
+        return dict(summary, **_radial(runs, weighting, target_edges, summary["runs"]))
     if profile.get("detail") in ("msd", "alignment"):
         if target_edges is not None or weighting != "frame" or sem != "block":
             raise ValueError("standalone MSD or alignment has no density bins or density weighting")
