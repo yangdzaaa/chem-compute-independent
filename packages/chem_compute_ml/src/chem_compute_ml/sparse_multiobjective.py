@@ -993,7 +993,45 @@ def saved_layer(panel: JsonDict, key: str, *, review_only: bool = False) -> tupl
     return layer, obs
 
 
-def _contrast_completion(panel: JsonDict, budget: AcquisitionBalance) -> JsonDict:
+class ContrastTaskReceipt(_Record):
+    """Caller-declared current task and charge, not a verified label or scheduler lookup."""
+
+    panel_receipt_sha256: str = Field(pattern="^[a-f0-9]{64}$")
+    task_id: ExactIdentifier
+    sample_id: ExactIdentifier
+    layer: ExactIdentifier
+    status: Literal["running", "pending", "failed", "completed"]
+    accounting: Literal["reserved", "spent", "released"]
+
+
+class ContrastCompletionBudget(AcquisitionBalance):
+    task_receipts: list[ContrastTaskReceipt] = Field(
+        default_factory=list, min_length=1, max_length=256, exclude_if=lambda v: not v,
+        description="Optional per-branch snapshot included in cumulative balance. Continue only named pairs.",
+    )
+
+
+def _contrast_tasks(panel: JsonDict, gaps: JsonDict, budget: ContrastCompletionBudget) -> JsonDict:
+    tasks: JsonDict = {}
+    seen = set()
+    for task in budget.task_receipts:
+        sid = task.sample_id
+        if (task.panel_receipt_sha256 != panel["receipt_sha256"]
+                or task.layer not in gaps.get(sid, {}).get("missing_layers", [])):
+            raise ValueError("contrast_task_requires_current_training_gap")
+        if task.task_id in seen or task.layer in tasks.get(sid, {}):
+            raise ValueError("duplicate_contrast_task_or_branch")
+        if task.accounting == "released" and task.status != "failed":
+            raise ValueError("contrast_task_requires_charge_or_reservation")
+        seen.add(task.task_id)
+        tasks.setdefault(sid, {})[task.layer] = task.status
+    for category in ("spent", "reserved"):
+        if sum(t.accounting == category for t in budget.task_receipts) > getattr(budget, category):
+            raise ValueError("contrast_tasks_not_in_balance:" + category)
+    return tasks
+
+
+def _contrast_completion(panel: JsonDict, budget: ContrastCompletionBudget) -> JsonDict:
     """Count recoverable training pairs only, never predicted accuracy gains."""
     audit = panel.get("table_audit", {})
     if budget.cost_unit != "covered_states" or "missing_branches" not in audit:
@@ -1001,29 +1039,59 @@ def _contrast_completion(panel: JsonDict, budget: AcquisitionBalance) -> JsonDic
     keys = audit["column_keys"]
     labels = {k: {r["sample_id"] for r in panel["layers"][k]["observations"]} for k in keys}
     gaps = {r["sample_id"]: r for r in audit["missing_branches"] if r["split"] == "train"}
+    tasks = _contrast_tasks(panel, gaps, budget)
+    available = max(0, budget.total - budget.spent - budget.reserved)
     pending = []
+    continuation: JsonDict = {}
     for sid in panel["folds"]:
         missing = sorted(k for k in keys if sid not in labels[k])
         if missing != sorted(gaps.get(sid, {}).get("missing_layers", [])):
             raise ValueError("contrast_csv_gap_inventory_mismatch:" + sid)
+        if tasks:
+            if sid not in tasks:
+                continue
+            work = tasks[sid]
+            missing = [k for k in missing if k not in work]
+            status = ("failed_requires_review" if "failed" in work.values() else
+                      "awaiting_label_import" if "completed" in work.values() else
+                      "continue_pair" if missing else "awaiting_tasks")
+            continuation[sid] = dict(
+                status="budget_exhausted" if status == "continue_pair" and not available else status,
+                task_status=work, unobserved_layers=gaps[sid]["missing_layers"],
+                to_calculate=missing if status == "continue_pair" and available else [],
+            )
+            if status != "continue_pair":
+                continue
         if missing:
             pending.append((len(missing), sid, missing))
-    available = max(0, budget.total - budget.spent - budget.reserved)
     choices = _affordable_bundles(pending, panel["groups"], available, len(gaps))
     selected = [dict(gaps[sid], cost=cost) for cost, sid, _ in choices]
+    if tasks:
+        for item in selected:
+            item.update(continuation[item["sample_id"]])
+            item["missing_layers"] = item["to_calculate"]
     cost = sum(r["cost"] for r in selected)
     # Multiple sites on one facet need not all become paired with a single return.
     facets = {(r["material_id"], r["reaction_context"]["facet"]) for r in gaps.values()}
     chosen = {r["sample_id"] for r in selected}
     remaining = {(r["material_id"], r["reaction_context"]["facet"]) for sid, r in gaps.items() if sid not in chosen}
+    if not pending:
+        status = "awaiting_task_review" if tasks else "complete"
+    elif not selected:
+        status = "insufficient_budget" if available else "budget_exhausted"
+    else:
+        status = "review_only"
     return dict(
-        status="review_only" if selected else "complete" if not pending else
-               "insufficient_budget" if available else "budget_exhausted",
+        **({"task_review": continuation} if tasks else {}),
+        status=status,
         budget=budget.model_dump(), remaining_before_plan=available, planned_cost=cost,
         remaining_after_plan=available - cost, selected=selected,
-        unpaired_training_rows=len(pending), potential_new_pairs=len(selected),
+        unpaired_training_rows=len(gaps), potential_new_pairs=len(selected),
         incomplete_training_facets=len(facets), potential_completed_facets=len(facets - remaining),
-        scope="Missing training labels only, one covered state per empty cell. Cheapest complete rows, "
+        scope=("Declared tasks only; cumulative charges counted once. No retries or reassignment. "
+               "A task is not a label. Gains require successful comparable returns from every branch. "
+               if tasks else "") +
+              "Missing training labels only, one covered state per empty cell. Cheapest complete rows, "
               "then sample ID, one per family. A material/facet completes only if all its rows pair. "
               "Conditional on comparable returns. No assumed accuracy gain, authorization or reservation.",
     )
@@ -1268,7 +1336,12 @@ def _compare_contrasts(panel: JsonDict, base: JsonDict, completion: JsonDict | N
         if completion is not None:
             cost = len(gap["missing_layers"])
             available = completion["remaining_before_plan"]
-            item.update(cost=cost, affordable_alone=cost <= available,
+            if "task_review" in completion:
+                task = completion["task_review"].get(sid, {})
+                item.update(task_review_status=task.get("status", "outside_task_scope"),
+                            to_calculate=task.get("to_calculate", []))
+                cost = len(item["to_calculate"])
+            item.update(cost=cost, affordable_alone=0 < cost <= available,
                         in_coverage_plan=any(r["sample_id"] == sid for r in completion["selected"]))
         alternatives[sid] = item
     if alternatives:
@@ -1283,7 +1356,7 @@ def _compare_contrasts(panel: JsonDict, base: JsonDict, completion: JsonDict | N
 
 def review_sparse_panel(
     panel: JsonDict, balance: AcquisitionBalance | None = None, *, material: str | None = None,
-    source: tuple[CsvReference, bytes] | None = None, completion_budget: AcquisitionBalance | None = None,
+    source: tuple[CsvReference, bytes] | None = None, completion_budget: ContrastCompletionBudget | None = None,
     compare_to: JsonDict | None = None,
 ) -> JsonDict:
     """Review the retained split and budget, never generate a new fit or acquisition."""

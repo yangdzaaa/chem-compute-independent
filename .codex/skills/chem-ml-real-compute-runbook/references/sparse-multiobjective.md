@@ -165,6 +165,13 @@ potential_new_pairs 是可新增配对行数，potential_completed_facets 是可
 只有回算可比且成功才有这些增益，不保证精度，不预留或提交。勿与四态复核 contrast_review_budget 混用。
 按下段回填后，改用新回执和更新后的累计预算复核，不要沿用旧名额。
 
+**已在途的配对**：在上述预算内加 `task_receipts`，每个在途或已处理的分支提供一条当前声明，例如
+`[{"panel_receipt_sha256":"<原面板 receipt_sha256>","sample_id":"Nb-111","layer":"NOH","task_id":"sim-1","status":"running","accounting":"reserved"}]`。
+总额 2、已花 0、预留 1（已含此任务）时，仅续算该训练行的 NHO；只读 `selected`，不再叠加其他备选。
+`unobserved_layers` 仍含 NOH：任务状态不是标签。pending/running 必须已计入 reserved 或 spent；
+failed 还可声明 released，需另审，既不自动重试也不改派。completed 须先核实导入，再按新面板查询。
+只接受当前训练缺口，面板更新后须重新核对关联。不会查询调度器或验证外部账单。
+
 **只补空白分支**：核对 `table_audit.missing_branches` 的晶面、条件、已有列和缺列；按材料重开时看
 `contrast_trace.missing_branches`（旧版未留此索引时同时提供原 source_table）。确认新值与原表同一方法、
 设置、参考、能量定义及单位，不能拿代理势、不同孤立物参照或空值代替。另存完整 CSV，仅填训练行原先

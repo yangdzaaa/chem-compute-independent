@@ -433,7 +433,7 @@ def test_paired_csv_keeps_ids_missing_and_common_holdout(
     previous = query["previous_panel"]
     gap, = receipt["table_audit"]["missing_branches"]
     assert gap["sample_id"] == "s1" and gap["missing_layers"] == ["NHO"]
-    budget = dict(cost_unit="covered_states", total=3, reserved=1, spent=1)
+    budget: JsonDict = dict(cost_unit="covered_states", total=3, reserved=1, spent=1)
     plan = ml(dict(operation=query["operation"], previous_panel=previous, review_only=True,
                    contrast_completion_budget=budget))["receipt"]["contrast_completion"]
     assert plan["potential_new_pairs"] == plan["potential_completed_facets"] == 1
@@ -482,14 +482,15 @@ def test_paired_csv_keeps_ids_missing_and_common_holdout(
     features.append(dict(name="d", unit="eV", source="fixture"))
     extended = project / "extended.json"
 
-    def compare() -> JsonDict:
-        extended.write_text(json.dumps(invoke()))
+    def compare(*, refresh: bool = False) -> JsonDict:
+        if refresh:
+            extended.write_text(json.dumps(invoke()))
         return ml(dict(
             operation=query["operation"], review_only=True, compare_to=previous, contrast_completion_budget=budget,
             previous_panel=dict(receipt_path=str(extended), expected_file_sha256=hashlib.sha256(extended.read_bytes()).hexdigest()),
         ))
 
-    reviewed = compare()
+    reviewed = compare(refresh=True)
     assert not reviewed["training_executed"]
     comparison = reviewed["receipt"]["contrast_comparison"]
     assert list(comparison["unlabelled"]) == ["Au"]
@@ -503,5 +504,24 @@ def test_paired_csv_keeps_ids_missing_and_common_holdout(
         for group in stats["groups"].values():
             for row in group["rows"]:
                 assert row["baseline"] == contrast["rows"][row["sample_id"]]["prediction"]
+    # One actual reservation accounts for one of the two unobserved states.
+    task = dict(sample_id="Au", layer="NOH", task_id="sim-1", status="running", accounting="reserved",
+                panel_receipt_sha256=reviewed["receipt"]["source_receipt_sha256"])
+    budget.update(task_receipts=[task])
+    live = compare()["receipt"]
+    plan = live["contrast_completion"]
+    assert plan["selected"][0]["missing_layers"] == ["NHO"]
+    assert plan["remaining_before_plan"] == plan["planned_cost"] == 1
+    assert live["contrast_comparison"]["unlabelled"]["Au"]["affordable_alone"]
+    task.update(status="failed", accounting="spent")
+    failed = compare()["receipt"]
+    assert not failed["contrast_completion"]["selected"]
+    assert failed["contrast_completion"]["task_review"]["Au"]["status"] == "failed_requires_review"
+    assert not failed["contrast_comparison"]["unlabelled"]["Au"]["affordable_alone"]
+    task.update(status="running", accounting="reserved")
+    budget.update(reserved=0)
+    assert "contrast_tasks_not_in_balance" in compare()["message"]
+    budget.update(reserved=1)
+    budget.pop("task_receipts")
     rows[2]["NHO"] = ""
-    assert "contrast_comparison_unpaired" in compare()["message"]
+    assert "contrast_comparison_unpaired" in compare(refresh=True)["message"]

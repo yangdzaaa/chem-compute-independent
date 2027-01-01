@@ -66,6 +66,7 @@ from chem_compute_ml.prediction_evaluation import (
 from chem_compute_ml.ranking_archive import MlRankingSnapshot, build_ml_ranking_snapshot
 from chem_compute_ml.regression_acquisition import AcquisitionFeedback
 from chem_compute_ml.sparse_multiobjective import (
+    ContrastCompletionBudget,
     ContrastTable,
     SparseMultiobjective,
     expand_contrast_csv,
@@ -582,7 +583,9 @@ def tools() -> list[ToolSpec]:
                 "of (not in addition to) coverage. Agreement is not validation. "
                 "For missing paired CSV branches add contrast_completion_budget={cost_unit:covered_states,"
                 "total,spent,reserved} to review_only. Read contrast_completion.selected, potential_new_pairs "
-                "and potential_completed_facets. Training blanks only; no promised accuracy gain. "
+                "and potential_completed_facets. Optional task_receipts in that budget restrict continuation to "
+                "named pairs. Include current charges once. Failed attempts require review, not retries. "
+                "Training blanks only; no promised accuracy gain. "
                 "For a saved contrast without completion, add contrast_review_budget={cost_unit:covered_states,"
                 "total,spent,reserved} to review_only=true. contrast_review.selected audits existing labels "
                 "in four-state training bundles only, not held-out groups or missing labels. "
@@ -794,6 +797,8 @@ def _evaluation_schema() -> JsonDict:
         if model in (SparseMultiobjective, ContrastTable):
             body["properties"]["previous_panel"] = SavedRegression.model_json_schema()
         if model is SparseMultiobjective:
+            contrast_budget = ContrastCompletionBudget.model_json_schema()
+            regression["$defs"].update(contrast_budget.pop("$defs"))
             variants.append(dict(
                 type="object", title="SparsePanelReview", additionalProperties=False,
                 properties=dict(operation={"const": "sparse_multiobjective_v1"}, review_only={"const": True},
@@ -801,7 +806,7 @@ def _evaluation_schema() -> JsonDict:
                                 compare_to=SavedRegression.model_json_schema(),
                                 contrast_material_id={"type": "string", "minLength": 1},
                                 source_table=CsvReference.model_json_schema(),
-                                contrast_completion_budget=AcquisitionBalance.model_json_schema(),
+                                contrast_completion_budget=contrast_budget,
                                 contrast_review_budget=AcquisitionBalance.model_json_schema()),
                 required=["operation", "previous_panel", "review_only"],
             ))
@@ -1199,7 +1204,7 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                         balance = (AcquisitionBalance.model_validate(raw["contrast_review_budget"])
                                    if "contrast_review_budget" in raw else None)
                         material = raw.get("contrast_material_id")
-                        completion_budget = (AcquisitionBalance.model_validate(raw["contrast_completion_budget"])
+                        completion_budget = (ContrastCompletionBudget.model_validate(raw["contrast_completion_budget"])
                                              if "contrast_completion_budget" in raw else None)
                         baseline = previous_sparse_panel(project, raw["compare_to"]) if "compare_to" in raw else None
                         if sum(x is not None for x in (material, balance, completion_budget or baseline)) > 1:
