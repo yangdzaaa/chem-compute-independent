@@ -483,3 +483,66 @@ def annotate_shell_bonds(change, frames, spec, symbols, vectors):
             water["hbond_edges"] = None if counts is None else dict(
                 before=int(counts[0]), after=int(counts[1]), delta=int(counts[1] - counts[0])
             )
+
+
+def fixed_molecule(frames, request, sources, binding, symbols, element_source):
+    """Select the declared bonded group containing one global ID, never a nearest site."""
+    center = request["center"]
+    rows = []
+    ids = None
+    trusted = element_source in {"caller_declared", "verified_openmm"}
+    for f in frames:
+        group = next((g for g in f["whole_molecules"] if center in g["particle_ids"]), None)
+        if group is None or (ids is not None and group["particle_ids"] != ids):
+            raise ValueError("fixed_molecule requires the same declared group for the center")
+        ids = group["particle_ids"]
+        segment = f["source_segment"]
+        source = (
+            f"{sources[segment + 1]}:seed={f['seed']}:segment={segment}:"
+            f"frame={f['source_frame']}:topology={sources[0]}"
+        )
+        if binding:
+            source += ":trajectory=" + binding["trajectory_sha256"]
+        sample = dict(
+            time_ps=f["time_ps"], joined_frame=f["joined_frame"], step=f["step"],
+            particle_ids=ids, positions=group["positions_nm"], cell=f["cell_nm"],
+        )
+        if trusted:
+            sample["symbols"] = [symbols[i] for i in ids]
+        rows.append(dict(source=source, topology=f["topology"], frame=sample))
+    result = dict(
+        center=center, particle_ids=ids, length_unit="nm", element_source=element_source,
+        samples=rows, scope="Isolated bonded images in extract order. Not nearest water, "
+        "independent samples, electronic-state inference or a passing source gate.",
+    )
+    if not rows or len(ids) < 2:
+        return dict(result, status="no_multiatom_extract")
+    if len({f["source_segment"] for f in frames}) > 1 and not binding:
+        return dict(result, status="unverified_continuity")
+    keys = ("charge", "spin", "equilibrated_after_ps", "cutoff_angstrom")
+    missing = [k for k in keys if k not in request]
+    if not trusted:
+        missing.append("topology_symbols")
+    if missing:
+        return dict(result, status="needs_input", missing=missing)
+    if any(f["time_ps"] < request["equilibrated_after_ps"] for f in frames):
+        return dict(result, status="before_window")
+    if len({f["joined_frame"] for f in frames}) != len(frames):
+        return dict(result, status="repeated_frame")
+    items = []
+    for row in rows:
+        sample = row["frame"]
+        handoff = dict(
+            source=row["source"], topology=row["topology"], center=center,
+            neighbors=[i for i in ids if i != center], length_unit="nm", pbc=[False] * 3,
+            frames=[sample], frame_time_ps=sample["time_ps"], target="dft", exports=["pyscf"],
+            **{k: request[k] for k in keys},
+        )
+        items.append(dict(
+            task_family="md_interface", task_id=f"center-{center}-frame-{sample['joined_frame']}",
+            handoff=handoff,
+        ))
+    result["batch"] = dict(
+        task_family="bridge_batch", items=items, detail_ids=[item["task_id"] for item in items]
+    )
+    return dict(result, status="candidate")

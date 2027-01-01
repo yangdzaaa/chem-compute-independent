@@ -595,3 +595,38 @@ def test_shell_bonds_match_indexed_endpoints_not_water_rank(tmp_path):
         analyze_segments(**args, hbonds=spec | dict(triples=[[0, 4, 3]]))
     with pytest.raises(ValueError, match="detail=hydrogen"):
         analyze_segments(**args, hbonds=spec | dict(dynamics_max_lag_frames=2))
+
+
+def test_fixed_molecule_from_extract_is_not_a_nearest_water_request(tmp_path):
+    _water(tmp_path, 0, ["water.trr"], center=True)
+    args = dict(
+        paths=[str(tmp_path / "water.trr")], topology=str(tmp_path / "water.gro"),
+        detail="msd", discard_ps=0, stride=1, block_frames=5, msd_block_max_lag_frames=3,
+        molecules=[WATER], extract=[4, 0, 2],
+    )
+    initial = analyze_segments(**args, fixed_molecule=dict(center=0))
+    geometry = initial["fixed_molecule"]
+    assert geometry["particle_ids"] == [0, 1, 2]
+    assert "batch" not in geometry and "topology_symbols" in geometry["missing"]
+    assert [s["frame"]["step"] for s in geometry["samples"]] == [4, 0, 2]
+    for sample, snapshot in zip(geometry["samples"], initial["indexed_snapshots"], strict=True):
+        assert sample["frame"]["positions"] == snapshot["whole_molecules"][0]["positions_nm"]
+        assert "symbols" not in sample["frame"]
+    options = dict(center=0, charge=0, spin=0, cutoff_angstrom=1.25, equilibrated_after_ps=0)
+    args.update(
+        topology_symbols=["O", "H", "H"], fixed_molecule=options,
+    )
+    selected = analyze_segments(**args)["fixed_molecule"]
+    items = selected["batch"]["items"]
+    assert [item["task_id"] for item in items] == selected["batch"]["detail_ids"]
+    assert [i["handoff"]["frame_time_ps"] for i in items] == [0.5, 0, 0.25]
+    for item, sample in zip(items, selected["samples"], strict=True):
+        assert "gate_status" not in item and item["task_family"] == "md_interface"
+        handoff = item["handoff"]
+        assert handoff["frames"] == [sample["frame"]]
+        assert sample["frame"]["symbols"] == ["O", "H", "H"]
+        assert handoff["source"] == sample["source"]
+        assert handoff["pbc"] == [False] * 3 and handoff["length_unit"] == "nm"
+    options["equilibrated_after_ps"] = 0.1
+    early = analyze_segments(**args)["fixed_molecule"]
+    assert early["status"] == "before_window" and "batch" not in early

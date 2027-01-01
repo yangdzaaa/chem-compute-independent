@@ -397,6 +397,10 @@ OpenMM 8.6 的 [DCDReporter](https://github.com/openmm/openmm/blob/master/wrappe
 
 例如中性单重态水 O,H,H（ID 0,1,2），在 `chem_compute_campaign_plan_followups` 的 `md_interface` handoff 中记录来源轨迹摘要及拓扑，按时间升序传 `frames`：各帧取 `time_ps`、`joined_frame`、`step`、`cell=cell_nm` 和同一水的 `particle_ids`、`symbols`、`positions=positions_nm`。设 `length_unit="nm"`、`center=0`、`neighbors=[1,2]`、`cutoff_angstrom=1.25`，据实指定 `equilibrated_after_ps`；只对抽出的孤立分子设 `pbc=[false,false,false]`、`charge=0`、`spin=0`（2S）、`target="dft"`、`exports=["pyscf"]`。不要由力场分数电荷猜总电荷或自旋。将返回的 `fragments.pyscf` 传给 `local_run_python_env`，已换算为 Å，勿重复乘十。短轨迹选帧不证明平衡；气相定构型单点不含溶剂环境。
 
+**同一颗水取多帧，不重抄坐标。** 在单条 XTC/TRR 分子 MSD 请求中，给 `extract` 和顶层 `fixed_molecule`，后者只填 `center`（分子内一个全局原子索引）即可。按原抽帧顺序查 `fixed_molecule.samples[].frame`、粒子 ID 和来源；既不用半径，也不逐帧找最近水。跨段须有轨迹绑定才能将同号分子交给下游。未核实元素时只读几何，另按可靠拓扑给全体系 `topology_symbols`。
+
+若要生成孤立分子 PySCF 候选，在 `fixed_molecule` 内再明确 `charge`、`spin`（2S）、`equilibrated_after_ps`、`cutoff_angstrom`（仅用于分子内部接触计数，不裁原子）。有重复帧或所选帧早于声明起点时保留观测、不替换帧。核对 `fixed_molecule.batch.items` 中的来源、步时和电子态，按实际来源任务回执补每项 `gate_status`，不要凭几何自动填通过。将整个 `batch` 作为 `chem_compute_campaign_plan_followups` 的 `task`。逐项取 `details[task_id].required_followups[0].fragments.pyscf`，已为 Å。复查时给对应 `handoff.output_files.pyscf` 补原日志 path、sha256、fragment_sha256 和 exit_code，核对打印输入和模型；同一分子的连续帧不是独立样本，刚性水孤立单点的微小差值不代表溶液能量趋势。
+
 **截取溶质和整分子近邻。** 上述 XTC/TRR 分子抽帧可增设 `"shell":{"center":6,"radius_nm":0.25}`（示意值）。先给全体系分子划分；单原子离子可用 `atom_index`。按中心原子到每个分子最近原子的周期距离选取，半径不超过最小盒高的一半，不是质心距离或自动判定的第一壳。每个 `indexed_snapshots[].shell` 包含中心所在整分子，每个近邻按最近原子平移整个键图、只留一个周期像。`members` 给出分子序号、最近原子和距离；仅含中心分子时没有近邻。取 `shell.particle_ids` 顺序的全部 `positions_nm` 和已核实的元素交接，不要用半径内的原子列表裁断分子。原始 `xyz_nm` 和分子 MSD 不随裁切变化。
 
 例如在双水快照旁**人为添加** Na⁺ 测试位点 6，若选出 `[0,1,2,6]`（O,H,H,Na），以该帧时间和 `center=6,neighbors=[0,1,2]`、`cutoff_angstrom=2.5`、`length_unit="nm"` 交接；即使只接触 0 和 2，也要保留 1。仅对这个明确设为 Na⁺·H₂O 的孤立簇用 `charge=1,spin=0`、非周期边界。未知总电荷或 2S 时先保留几何，不猜测。截断簇不含外部溶剂与周期环境，衍生坐标不能当原始含盐轨迹。

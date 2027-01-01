@@ -850,6 +850,13 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         raise ValueError("nearest_water requires molecular MSD extracts")
     native_bulk = standalone and ("native" in options or "aimd" in options)
 
+    fixed = options.pop("fixed_molecule", None)
+    if fixed is not None and (
+        not msd_only or native_bulk or replicas
+        or not (options.get("extract") or options.get("extract_turnover"))
+        or not (options.get("molecules") or options.get("molecule_blocks"))
+    ):
+        raise ValueError("fixed_molecule requires molecular MSD extracts from one XTC/TRR run")
     slab = options.pop("slab_exchange", None)
     if slab is not None:
         if not msd_only or native_bulk or replicas or any(
@@ -1468,7 +1475,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
     from chem_compute_md.joint_blocks import bind_block_sources, observe_block_sources
 
     exchange = rdf_only and options.get("rdf_sites", {}).get("neighbor_exchange")
-    if binding is not None or water_request is not None or turnover or exchange or slab is not None:
+    if binding is not None or fixed is not None or water_request is not None or turnover or exchange or slab is not None:
         bound_sources = observe_block_sources(topology, paths)
     if binding is not None:
         bound_clock = options.get("step_clock")
@@ -1481,7 +1488,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
 
         if binding is None:
             frames = run["rdf"].get("turnover_frames") if exchange else None
-            if water_request is not None or turnover or slab is not None:
+            if fixed is not None or water_request is not None or turnover or slab is not None:
                 frames = run["indexed_snapshots"]
             if not frames:
                 return {}
@@ -1678,6 +1685,13 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             centers.annotate_snapshots(
                 result, symbols if element_source == "verified_openmm" else None, _vectors
             )
+            if fixed is not None:
+                from .solvent_shell import fixed_molecule
+
+                result["fixed_molecule"] = fixed_molecule(
+                    result["indexed_snapshots"], fixed, source_hashes, result.get(binding_key),
+                    symbols, element_source,
+                )
             if crop:
                 from .solvent_shell import snapshot_shell
 

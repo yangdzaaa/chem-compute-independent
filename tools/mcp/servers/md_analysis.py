@@ -383,6 +383,14 @@ def tools() -> list[ToolSpec]:
                     "thermo":thermo,
                     "topology_symbols":{"type":"array","minItems":1,"items":{"type":"string","minLength":1},
                         "description":"Ordered physical elements for XTC/TRR detail=msd or rdf. Overrides inferred labels, not masses. Must agree with nearest_water.symbols and bound OpenMM atomic numbers."},
+                    "fixed_molecule": object_schema({
+                        "center": atom_index,
+                        "charge": {"type": "integer"},
+                        "spin": {"type": "integer", "minimum": 0, "description": "2S of isolated molecule."},
+                        "equilibrated_after_ps": {"type": "number"},
+                        "cutoff_angstrom": {"type": "number", "exclusiveMinimum": 0,
+                            "description": "md_interface contact count only, never crops the molecule."},
+                    }, required=["center"]) | {"description": "固定分子跨帧提取。One molecular MSD run: extract the whole bonded group containing this global atom, without any radius or nearest-water ranking. Optional isolated PySCF bridge_batch draft requires confirmed elements and all four explicit fields. Supply actual source gate per item after review. No execution."},
                     "shell":object_schema({
                         "nearest_water": object_schema({
                             "symbols": {"type":"array","minItems":1,"items":{"type":"string","minLength":1},
