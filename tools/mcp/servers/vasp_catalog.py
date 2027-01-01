@@ -11,26 +11,12 @@ from vasp_run_inspection import trajectory_bonds_schema
 from servers.adsorption_policy_schema import adsorption_policy_schema_properties
 from servers.parser_checkpoint_inspection import parser_checkpoint_inspection_tool
 from servers.vasp_electrochemistry_tools import tools as vasp_electrochemistry_tools
+from servers.vasp_force_identity import recovery_frame_schema
 from servers.vasp_input_publication import tools as vasp_input_publication_tools
 from servers.vasp_modeling_tools import vasp_modeling_tools
 from servers.vasp_submission_archive import tools as vasp_submission_archive_tools
 from servers.vasp_submission_materialization import tools as vasp_submission_materialization_tools
 from servers.vasp_submission_outputs import tools as vasp_submission_output_tools
-
-
-def _recovery_frame_schema() -> JsonDict:
-    digest = {"type": "string", "pattern": "^[0-9a-f]{64}$"}
-    fields = {
-        "poscar_sha256": digest, "outcar_sha256": digest, "review_sha256": digest,
-        "ionic_iteration": {"type": "integer", "minimum": 1},
-        "force_table_line": {"type": "integer", "minimum": 1},
-        "parent_convergence": {"enum": ["converged", "not_converged", "unknown"]},
-    }
-    return {
-        **object_schema(fields, required=list(fields)),
-        "description": "原样沿用 vasp_recovery_advice 的候选来源记录。Keep the reviewed inline geometry "
-                       "and source hashes together in runbook.md, not as convergence or restart approval.",
-    }
 
 
 def _expected_moments_schema() -> JsonDict:
@@ -2148,7 +2134,7 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
                         "recovery_frame and expected_structure_sha256 from geometry_candidate.preview.arguments "
                         "instead of structure_path. Confirm periodic_boundary_flags for a compilation preview.",
                     },
-                    "recovery_frame": _recovery_frame_schema(),
+                    "recovery_frame": recovery_frame_schema(),
                     "supercell_matrix": _supercell_matrix(),
                     "defect_source": {
                         "type": "object", "additionalProperties": False,
@@ -2323,7 +2309,7 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
                     },
                     "poscar_path": {"type": "string"},
                     "poscar_content": {"type": "string"},
-                    "recovery_frame": _recovery_frame_schema(),
+                    "recovery_frame": recovery_frame_schema(),
                     "supercell_source": object_schema({
                         "path": {"type": "string", "minLength": 1},
                         "source_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},

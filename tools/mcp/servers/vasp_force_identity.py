@@ -7,7 +7,7 @@ import json
 import re
 from pathlib import Path
 
-from chem_mcp_shared import JsonDict
+from chem_mcp_shared import JsonDict, object_schema
 
 from servers.authorization import assert_no_reparse_path
 
@@ -152,6 +152,21 @@ def continuation_review(previous: JsonDict, current: JsonDict) -> JsonDict:
     except (ValueError, IndexError, KeyError, OSError, RuntimeError, StopIteration, TypeError, ArithmeticError):
         issues.append("continuation_geometry_unavailable")
     return dict(review, status="unverified" if issues else "structure_matched", blockers=issues)
+
+
+def recovery_frame_schema() -> JsonDict:
+    digest = {"type": "string", "pattern": "^[0-9a-f]{64}$"}
+    fields = {
+        "poscar_sha256": digest, "outcar_sha256": digest, "review_sha256": digest,
+        "ionic_iteration": {"type": "integer", "minimum": 1},
+        "force_table_line": {"type": "integer", "minimum": 1},
+        "parent_convergence": {"enum": ["converged", "not_converged", "unknown"]},
+    }
+    return {
+        **object_schema(fields, required=list(fields)),
+        "description": "原样沿用 vasp_recovery_advice 的候选来源记录。Keep the reviewed inline geometry "
+                       "and source hashes together in runbook.md, not as convergence or restart approval.",
+    }
 
 
 def frame_digest(metadata: JsonDict, structure_sha256: str) -> str:

@@ -565,7 +565,9 @@ ISIF 3–8 允许晶胞形状或体积变化，监控按末态晶胞核对冻结
 
 `geometry_preview` 只返回 QE 几何卡，或将引擎换成 `cp2k` 获取 XYZ。核对原子顺序和 Å 单位，XYZ 必须配合 `geometry_source.cell_angstrom`。原 Direct 自由方向保留在 `selective_free_direct`，单点不继承冻结、速度或力投影。不能以此转入优化或 MD。边界不是三维周期时，不用全 true 代替实际设置。
 
-继续准备时把 `geometry_source.geometry` 原样传给 `protocol.geometry`，保留文件摘要，按 MD 运行案例补齐版本、方法引用和带摘要的真实基组、赝势等。确认闭壳层 PBE 和 Γ 点适用性。不要沿用 VASP 的电荷、自旋或势参数，不跨引擎直接比较绝对总能。
+如果选用 `vasp_recovery_advice` 的中间帧，不用先落盘。删除上例中的 `vasp_path`，把同一份 `geometry_candidate.preview.arguments` 的 `poscar_content`、`expected_structure_sha256`、`recovery_frame` 三项放入 `protocol.geometry`，另行明确三个物理周期方向均为真。只用于已选定的小体系单点（最多 32 个原子），不重读原工作目录，不代表离子收敛。保存并重开时原样沿用 `geometry_source.geometry`，目标程序仍需独立的版本、方法和本地资源。
+
+继续准备时按 `prepare_review.required_protocol_fields_to_supply` 核对待补的字段（相对于 `protocol`，按元素列出；截断能用 Ry），把 `geometry_source.geometry` 原样传给 `protocol.geometry`，保留文件摘要，按 MD 运行案例补齐版本、方法引用和带摘要的真实基组、赝势等。确认闭壳层 PBE 和 Γ 点适用性。不要沿用 VASP 的电荷、自旋或势参数，不跨引擎直接比较绝对总能。
 
 ## AIMD 轨迹交接
 

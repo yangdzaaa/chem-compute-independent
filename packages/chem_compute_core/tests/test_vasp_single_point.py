@@ -59,6 +59,8 @@ def test_direct_geometry_preview_matches_independent_coordinates_and_pins_source
     receipt = qe["geometry_source"]
     assert receipt["geometry"]["sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
     assert receipt["symbols"] == ["Si", "O", "Si"]
+    fields = qe["prepare_review"]["required_protocol_fields_to_supply"]
+    assert fields.count("method.kinds.Si.potential.sha256") == 1 and "method.kinds.O.mass_amu" in fields
     assert receipt["selective_free_direct"] == [[False]*3, [True, False, True], [True]*3]
     lines = qe["geometry_text"].splitlines()
     assert lines[0] == "CELL_PARAMETERS angstrom" and lines[4] == "ATOMIC_POSITIONS angstrom"
@@ -133,3 +135,90 @@ def test_prepare_with_pinned_geometry_still_requires_real_assets(tmp_path, engin
     full["protocol"]["geometry"]["vasp_path"] = "../POSCAR"
     assert _call(full)["blockers"] == ["vasp_geometry_invalid"]
     assert list(tmp_path.iterdir()) == [source]
+
+
+@pytest.mark.parametrize("engine", ["qe", "cp2k"])
+def test_recovered_frame_preview_reopens_as_the_same_native_single_point(tmp_path, engine, monkeypatch):
+    import json
+
+    from packages.chem_compute_vasp.tests.test_relaxation_segments import _call as vasp
+    from packages.chem_compute_vasp.tests.test_relaxation_segments import _run
+
+    from chem_compute_md import aimd_local_run
+
+    folder = tmp_path / "relax"
+    _run(folder, [0., .2, .4], [.7, .3, .1], stop="")
+    poscar, outcar = folder / "POSCAR", folder / "OUTCAR"
+    poscar.write_text(poscar.read_text().replace("Cu H\n1 1", "H\n2")
+                      .replace("T T T", "T F F").replace("0 5 0", "1 5 0"))
+    outcar.write_text(outcar.read_text().replace("VRHFIN =Cu:\n", "")
+                      .replace("ions per type = 1 1", "ions per type = 2").replace("0 5 0", "1 5 0"))
+    selected = vasp(workdir=str(folder), compact=True, candidate_iteration=2)["geometry_candidate"]
+    frame = selected["preview"]["arguments"]
+    selection = {key: frame[key] for key in ("recovery_frame", "poscar_content", "expected_structure_sha256")}
+    selection["periodic_boundary_flags"] = [True] * 3
+    folder.rename(tmp_path / "archive")
+    args = _request(tmp_path)
+    args["protocol"].update(geometry=selection, method={"engine": engine})
+    [tool] = load_chem_mcp_server().chem_compute_list_tools({**REQUEST, "detail": "input"})["tools"]
+    schema = Draft202012Validator(tool["inputSchema"])
+    schema.validate(args)
+    preview = _call(args)
+    assert preview["state"] == "geometry_preview" and not preview["execution_performed"]
+    assert "input_sha256" not in preview
+    receipt = json.loads(json.dumps(preview["geometry_source"]))
+    assert receipt["geometry"] == selection
+    assert receipt["selective_free_direct"] == [[False]*3, [True, False, False]]
+    assert not receipt["source_files_rechecked"] and receipt["selected_ionic_convergence"] == "not_assessed"
+    assert receipt["cell_angstrom"] == [[5, 0, 0], [1, 5, 0], [0, 0, 5]]
+    assert receipt["symbols"] == ["H", "H"]
+    assert np.allclose([float(x) for x in preview["geometry_text"].splitlines()[-1].split()[1:]], [.2, 0, 1])
+    for key, value in (
+        ("vasp_path", "archive/POSCAR"), ("periodic_boundary_flags", [True, True, False]),
+    ):
+        args["protocol"]["geometry"] = {**selection, key: value}
+        assert not schema.is_valid(args)
+    for key, value in (
+        ("poscar_content", selection["poscar_content"].replace("0.2 ", "0.3 ")),
+        ("recovery_frame", dict(selection["recovery_frame"], ionic_iteration=1)),
+    ):
+        args["protocol"]["geometry"] = {**selection, key: value}
+        assert _call(args)["diagnostic"] == "recovery_frame_mismatch"
+
+    decks = []
+    render = aimd_local_run.render
+
+    def observe(*args, **kwargs):
+        result = render(*args, **kwargs)
+        decks.append(result[0])
+        return result
+
+    monkeypatch.setattr(aimd_local_run, "render", observe)
+    full = skill_example("chem-md-real-compute-runbook", TOOL, case="local-aimd-prepare", reference="cases.md")
+    full["project_root"] = str(tmp_path)
+    if engine == "qe":
+        qe = skill_example("chem-md-real-compute-runbook", TOOL, case="local-qe-nvt-prepare", reference="cases.md")
+        full["protocol"].update(method=qe["protocol"]["method"], expected_version=qe["protocol"]["expected_version"],
+                                method_ref="qe-single-point-h2")
+    full["protocol"]["geometry"] = receipt["geometry"]
+    review = preview["prepare_review"]
+    assert review["operation"] == "prepare" and review["engine"] == engine
+    assert review["units"]["cutoffs"] == "Ry" and review["units"]["cell_and_positions"] == "angstrom"
+    for field in review["required_protocol_fields_to_supply"]:
+        value = full["protocol"]
+        for key in field.split("."):
+            value = value[key]
+        assert value
+    schema.validate(full)
+    prepared = _call(full)
+    assert prepared["geometry_source"] == receipt
+    assert prepared["status"] == "blocked" and "input_sha256" not in prepared
+    assert ("BASIS_MOLOPT" if engine == "cp2k" else "H.upf") in prepared["diagnostic"]
+    [deck] = decks
+    if engine == "qe":
+        atoms = read(io.StringIO(deck), format="espresso-in")
+        assert np.allclose(atoms.cell.array, receipt["cell_angstrom"])
+        assert np.allclose(atoms.positions[1], [.2, 0, 1]) and not atoms.constraints
+    else:
+        assert "B 1 5 0" in deck and "H 0.2 0 1" in deck and "FIXED_ATOMS" not in deck
+    assert list(tmp_path.iterdir()) == [tmp_path / "archive"]

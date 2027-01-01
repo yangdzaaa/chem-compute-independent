@@ -30,7 +30,9 @@ def tools() -> list[ToolSpec]:
                 "segments include the final native step for sealed replay. "
                 "VASP POSCAR/CONTCAR 单点复算: prepare with protocol.task=single_point, "
                 "geometry.vasp_path, periodic_boundary_flags=[true,true,true] and only method.engine "
-                "for a geometry preview. Pin geometry.sha256 before full prepare/run."
+                "for a geometry preview. Pin geometry.sha256 before full prepare/run. "
+                "Or replace vasp_path with poscar_content, expected_structure_sha256 and recovery_frame "
+                "from one VASP geometry_candidate.preview.arguments snapshot. Keep all three axes periodic."
             ),
             input_schema={"type": "object", **with_vasp_geometry(REQUEST.json_schema())},
             handler=md_engine_aimd_run,
@@ -64,7 +66,7 @@ def md_engine_aimd_run(arguments):
     protocol = arguments.get("protocol")
     geometry = protocol.get("geometry") if isinstance(protocol, dict) else None
     source = None
-    if isinstance(geometry, dict) and "vasp_path" in geometry:
+    if isinstance(geometry, dict) and ("vasp_path" in geometry or "recovery_frame" in geometry):
         from servers.vasp_single_point import resolve_single_point
 
         try:
