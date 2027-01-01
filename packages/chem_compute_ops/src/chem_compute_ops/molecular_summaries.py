@@ -494,6 +494,31 @@ def frequency_upgrade_template(path: str, digest: str) -> dict[str, Any]:
     }}
 
 
+def _parent_order(
+    parent: dict[str, Any], frequency: dict[str, Any], count: int, *, reopen: bool,
+) -> dict[str, Any]:
+    """Compose explicit deck → file maps; thermal references index the parent in frequency order."""
+    if "atom_map" not in frequency:
+        return parent
+    direct = list(range(count))
+    freq = frequency["atom_map"]
+    source = parent.get("atom_map", direct)
+    for order in (freq, source):
+        if (not isinstance(order, list) or any(type(i) is not int for i in order)
+                or sorted(order) != direct):
+            raise ValueError("followup_atom_map_not_bijective")
+    if freq == direct:
+        return parent
+    if reopen:
+        # In the linked thermal record, source[freq[i]] is the original
+        # optimization row for graph site i. Restore it for deck regeneration.
+        return {**parent, "atom_map": [source[j] for j in freq]}
+    mapped = direct.copy()
+    for i, j in enumerate(freq):
+        mapped[j] = source[i]
+    return {**parent, "atom_map": mapped}
+
+
 def _frequency_plan(service: Any, policy: dict[str, Any]) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     """Reopen a frequency-only review without inventing old input files or their digests."""
     pin = policy["frequency_summary"]
@@ -558,6 +583,7 @@ def _frequency_plan(service: Any, policy: dict[str, Any]) -> tuple[dict[str, Any
         source = {"engine": engine, "level": level, "candidate_id": title}
         parent = member["optimization"]
         opt = {k: parent[k] for k in source_keys if k in parent}
+        opt = _parent_order(opt, data, len(molecule["atomnos"]), reopen=True)
         planned.append({
             "candidate_id": title, "followup_parameters": {**common, "optimization_source": opt},
             "review_sources": {"frequency": source}, "archived_frequency": data,
@@ -661,6 +687,10 @@ def _review_children(
             _population_routes(engine, {"route": frequency["route"], "optimization": binding},
                                compare_dispersion=True)
             z, reference = frequency["frames"][-1]
+            if "atom_map" in member:
+                # SP maps use graph order, not the raw frequency print order.
+                order = member["atom_map"]
+                z, reference = [z[i] for i in order], [reference[i] for i in order]
             state = frequency["state"]
             check_minimum_modes(frequency, np.asarray(reference, dtype=float), "followup")
         except ValueError as exc:
@@ -912,6 +942,7 @@ def _link_followups(service: Any, rows: list[dict[str, Any]], policy: Any) -> di
             conformers.append(member)
             matches.append({"candidate_id": title, "outputs": indices})
             continue
+        parent = _parent_order(parent, paired["frequency"], len(candidate["atomnos"]), reopen=False)
         member = {
             **paired["frequency"], "degeneracy": weights[title],
             "optimization": {**parent, "max_rmsd_angstrom": item["optimization_rmsd_limit"] if archived else limit},
@@ -1293,7 +1324,7 @@ def summaries(service, request):
             parsing_spec.pop("mode_source", None)
             parsing_spec.setdefault("include_evidence", True)
         if (isinstance(parsing_spec, dict) and ("followup_review" in p or (reviewing and "atom_map" in spec))
-                and parsing_spec.get("level") in ("SCF", "FINAL")):
+                and (parsing_spec.get("level") in ("SCF", "FINAL") or "atom_map" in spec)):
             parsing_spec.setdefault("include_evidence", True)
         operation = identity(parsing_spec)
         operation_keys[key] = operation

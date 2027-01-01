@@ -7798,3 +7798,103 @@ def test_minimum_upgrade_does_not_promote_wrong_or_imaginary_frequency(analysis,
     resume["parameters"]["sources"].extend([sources[0], sources[1], sources[3]])
     done = call(**resume, output_path=stem + "-ready.json")
     assert done["followup_status"] == "linked" and "corrected" in done["ensemble_templates"]
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+@pytest.mark.parametrize("water", [False,True])
+def test_frequency_maps_compose_from_deck_then_reopen_for_sp(analysis, engine, water):
+    root, call = analysis
+    stem = engine + ("-asymmetric-water" if water else "-three-orders")
+    spec = _example(engine, "thermal_sources")["parameters"]["sources"][0]
+    options = _example(engine, "optimized_inputs")["parameters"]
+    del options["optimization_source"]
+    options.update(smiles="O" if water else "OF", charge=0, multiplicity=1)
+
+    def output(text, order):
+        text = _hof_output(engine, text, order)
+        if water:
+            text = text.replace("9 0 1.43 0 0", "1 0 1.02 0 0").replace("F 1.43 0 0", "H 1.02 0 0")
+        return text
+
+    parent = root / (stem + "-parent.out")
+    parent.write_text(output(_outputs(engine, "a" * 64)[0][0], [2, 0, 1]))
+    report = call(
+        operation="output_summaries",
+        output_stem=stem,
+        parameters=dict(
+            sources=[dict(spec, path=parent.name, atom_map=[1, 2, 0], include_evidence=True)],
+            optimization_review={engine: options},
+        ),
+    )
+    (item,) = call(**report["rows"][0]["optimization"]["followup_request"])["candidates"]
+    tag = item["candidate_id"]
+    _, freq, sp = _outputs(engine, tag)[0]
+    freq = freq.replace("Frequencies -- 3500.00", "Frequencies -- 870.00 1250.00 3500.00").replace(
+        "5: 3500.00 cm**-1",
+        "5: 0.00 cm**-1\n6: 870.00 cm**-1\n7: 1250.00 cm**-1\n8: 3500.00 cm**-1",
+    )
+    spfile = root / (stem + "-sp.out")
+    spfile.write_text(output(sp, [2, 0, 1]))
+    logfile = root / (stem + "-freq.out")
+    logfile.write_text(output(freq, [0, 2, 1] if water else [1, 2, 0]))
+    # Deck sites index each file independently. The two H have unequal distances.
+    freq_map = [0, 2, 1] if water else [2, 0, 1]
+    parent_in_freq_order = [1, 0, 2] if water else [2, 0, 1]
+    source = dict(item["review_sources"]["frequency"], path=logfile.name)
+    point = dict(item["review_sources"]["single_point"], path=spfile.name, atom_map=[1, 2, 0])
+    policy = dict(candidates=[item], degeneracies={tag: 1}, max_rmsd_angstrom=0.001)
+
+    def review(sources, plan=policy, **save):
+        return call(
+            operation="output_summaries",
+            parameters=dict(sources=sources, include_thermal_sources=True, followup_review=plan),
+            **save,
+        )
+
+    missing = review([source, point])["followup_review"]
+    assert missing["reason"] == (
+        "optimization_frequency_geometry_mismatch"
+        if water
+        else "optimization_frequency_atoms_or_geometry_invalid"
+    )
+    source["atom_map"] = freq_map
+    result = review([source, point])["followup_review"]
+    assert result["status"] == "linked", result
+    (member,) = result["conformers"]
+    assert member["optimization"]["atom_map"] == parent_in_freq_order
+    assert member["atom_map"] == freq_map and member["single_point"]["atom_map"] == [1, 2, 0]
+    low, high, settings = _frequency_plan(call, engine, [item], stem + "-low")
+    saved = review([source], dict(policy, candidates=low), output_path=stem + ".json")
+    upgrade = call(operation="load", path=saved["path"])["single_point_template"]
+    upgrade["parameters"]["followup_review"].update(
+        single_point_completion=high,
+        max_rmsd_angstrom=0.001,
+        resources={
+            k: v
+            for k, v in settings.items()
+            if k in ("memory", "nprocshared", "nprocs", "maxcore_mb")
+        },
+    )
+    partial = call(**upgrade, output_path=stem + "-partial.json")
+    prepared = call(
+        operation="conformer_inputs",
+        engine=engine,
+        source_path=partial["path"],
+        output_stem=stem + "-new",
+        parameters=dict(single_point_selection=partial["single_point_selection"]),
+    )
+    (job,) = prepared["candidates"]
+    assert job["artifacts"]["single_point"]["sha256"] == item["artifacts"]["single_point"]["sha256"]
+    resume = prepared["resume_template"]
+    resume["parameters"]["sources"].append(point)
+    linked = call(**resume, output_path=stem + "-linked.json")
+    corrected = linked["ensemble_templates"]["corrected"]
+    params = corrected["parameters"]
+    params.update(temperature_k=298.15, reference="1atm", target="1atm")
+    params["species"]["molecule"]["rmsd_angstrom"] = 0.001
+    params["single_point_model"]["max_rmsd_angstrom"] = 0.001
+    table = call(operation="reaction_free_energies", **corrected)
+    (row,) = table["conformers"]
+    assert row["status"] == "used", row
+    assert row["g_hartree"] == pytest.approx(-75.19)
+    assert row["atom_map"] == freq_map and row["optimization"]["atom_map"] == parent_in_freq_order

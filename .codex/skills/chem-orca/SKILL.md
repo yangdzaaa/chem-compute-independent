@@ -596,3 +596,5 @@ Multiwfn `crosscheck` 的来源项可给 `geometry={"path":"xtbopt.xyz","sha256"
 不指定 `selection` 而直接写入显式冻结的构象输入时，`symmetry_aware:true` 仅允许保持整组冻结内坐标不变的原子置换（正、反编号等价）。例如只冻结一条甲基 C–H 键与冻结该甲基全部三条 C–H 键的可交换氢不同。已指定 `selection` 时只写所选帧，之前按无约束对称性筛去的帧不会自动补入。
 
 **极小值链的频率复核。** `followup_review` 即使只收频率，也要核对优化几何、电子态、方法和频率清单。同一 ORCA 振动段含多个标注温度时，这里不选取任何一个 G。补单点时 `frequency_rejected` 是母优化与频率未通过极小值配对，不是单点失败；查原因及有证据的 `imaginary_cm1`（cm⁻¹）。其余可用缺项仍可单独准备。直接候选清单的 `resume_template` 不续用被拒频率或其单点，复核后另补相应来源；若绑定旧摘要，则先修正来源并重新建摘要。只比较电子能或核验过渡态请走相应独立入口。
+
+**母优化、Freq、SP 实际打印行序不同。** 在 `output_summaries` 的 `followup_review` 链里，各来源的 `atom_map[i]` 表示目标分子图（加氢后）第 i 个原子在该来源中的零基行号，三份输出独立给映射。没变序的来源不用填，不按元素自动配对。例：图顺序 O/F/H，母优化和 SP 打印 H/O/F 则各填 [1,2,0]；Freq 打印 F/H/O 则填 [2,0,1]。返回的 `conformers` 已按反应热表契约换算：`optimization.atom_map` 是 Freq 行到母优化行，外层和 `single_point.atom_map` 仍是图到各自行号。重开配对摘要后直接用模板，不再手排一次。
