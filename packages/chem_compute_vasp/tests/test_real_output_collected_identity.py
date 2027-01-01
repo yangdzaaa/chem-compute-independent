@@ -85,8 +85,26 @@ def test_unbound_parser_receipt_is_stable_for_complete_force_fixture(collected_c
     def digest():
         return sha256(json.dumps(parsed, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
+    assert digest() == "9ef9035b85c82aca2d4c7905edd8116f7417a4ba444102be81322698d4a4b840"
+    receipt = package.parser_receipt
+    assert receipt.ref().ref_id == (
+        "parser-receipt.0dc849fbf445436b6ddd4fe62996f427ab19eb44813b0371e4877a1b303f2b31"
+    )
+    # Exposing the lattice for per-area comparisons changes the parsed result
+    # and its receipt. Verify the entire immediately preceding payload as well.
+    assert parsed["data"]["contcar_summary"].pop("lattice_angstrom") == [
+        [3.0, 0.0, 0.0], [0.0, 3.0, 0.0], [0.0, 0.0, 3.0],
+    ]
     assert digest() == "894f50cb2af6c2459e730502c030a8e1acb413a28633aadea536f95d6b255f13"
-    assert package.parser_receipt.ref().ref_id == (
+    previous = receipt.from_parsed_result(
+        engine=receipt.engine, parsed_result=package.parsed_result.model_validate(parsed),
+        artifact_refs=receipt.artifact_refs, source_artifacts=package.artifact_receipts,
+        evidence_ref=receipt.evidence_ref, gate_ref=receipt.gate_ref, provenance_ref=receipt.provenance_ref,
+        evidence_level=receipt.evidence_level, claim_eligibility_ceiling=receipt.claim_eligibility_ceiling,
+        status=receipt.status, limitations=receipt.limitations,
+    )
+    assert previous.model_validate_json(previous.model_dump_json(), strict=True) == previous
+    assert previous.ref().ref_id == (
         "parser-receipt.0af31d603703a647ec6aad16733034dbe7bfe07dfac28f20c26283d16c6636b8"
     )
     # Only the three new source fields differ from the original receipt's payload.
