@@ -89,7 +89,7 @@ def test_gaussian_sp_from_pending_to_collected_history(application, monkeypatch,
             )
             wrapper = call_mcp_tool(process, "chem_compute_call_tool", request, index)
             assert wrapper["call_status"] == "ok", wrapper
-            return wrapper["result"]["result"]
+            return wrapper["result"].get("result", wrapper["result"])
 
         def summary(index, **changes):
             spec = dict(
@@ -127,10 +127,17 @@ def test_gaussian_sp_from_pending_to_collected_history(application, monkeypatch,
             summary(5, analysis_id="analysis.stale")["reason"] == "task_analysis_identity_mismatch"
         )
         assert summary(6, path="water.123.out")["reason"] == "task_output_identity_mismatch"
+        reopen = dict(operation="from_task", task_id="water")
+        assert invoke(7, **reopen, source_path=row["path"]) == doc
+        wrong = invoke(8, **reopen, source_path="inputs/water.gjf")
+        assert wrong.get("blockers") == ["task_output_identity_mismatch"]
         file.rename(root / file.name)
-        assert summary(7)["status"] == "blocked"
+        assert summary(9)["status"] == "blocked"
+        assert invoke(10, **reopen) == doc  # Stored arrays remain usable without the log.
         file.write_bytes(log.replace(b"74.96", b"72.96"))
-        assert summary(8)["reason"] == "task_output_identity_mismatch"
+        assert summary(11)["reason"] == "task_output_identity_mismatch"
+        stale = invoke(12, **reopen, source_path=row["path"])
+        assert stale.get("blockers") == ["task_output_identity_mismatch"]
 
     # Cross-check both the parser's cache identity and the public task
     # identity. A path from a different bundle cannot stand in for this log.

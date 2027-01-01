@@ -36,6 +36,7 @@ def task_segment(parsed: dict[str, Any]) -> int | None:
 
 def registered_log(
     service: Any, request: dict[str, Any], task: dict[str, Any], record: dict[str, Any], result: dict[str, Any],
+    *, verify_bytes: bool = False,
 ) -> tuple[str, str]:
     """Identify one saved output without scanning for alternatives or selecting a last file."""
     missing = "task_complete_scientific_arrays_unavailable_reanalyze_or_import_output"
@@ -99,6 +100,8 @@ def registered_log(
     try:
         with service.files.open_binary(relative) as stream:
             if os.fstat(stream.fileno()).st_size != expected["bytes"]:
+                raise ValueError("task_output_identity_mismatch")
+            if verify_bytes and hashlib.file_digest(stream, "sha256").hexdigest() != expected["sha256"]:
                 raise ValueError("task_output_identity_mismatch")
     except ProjectFileError as exc:
         # An independent local analysis may have a generated working directory

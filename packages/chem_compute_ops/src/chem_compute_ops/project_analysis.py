@@ -584,7 +584,7 @@ class ProjectAnalysisService:
                 result["plot"] = save_irc_plot(self, request, engine, result)
             return self._finish(request, {**result, "engine": engine})
         if operation == "from_task":
-            from .molecular_summaries import import_task_arrays, task_segment
+            from .molecular_summaries import import_task_arrays, registered_log, task_segment
 
             task, record, result, parsed = self._task_source(request)
             cclib = parsed.get("cclib") or {}
@@ -597,6 +597,10 @@ class ProjectAnalysisService:
             if not data.get("atomcoords"):
                 document = import_task_arrays(self, request, task, record, result, parsed)
             else:
+                # Archived arrays need no file unless the caller also chose
+                # a specific source. In that case verify the same revision.
+                if "source_path" in request:
+                    registered_log(self, request, task, record, result, verify_bytes=True)
                 document = molecular.result_document(data, engine=task["engine"] or "unknown",
                     source={"task_id": request["task_id"], "task_analysis_id": record.get("analysis_id"),
                         "segment_index": task_segment(parsed),
