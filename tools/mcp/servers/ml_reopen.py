@@ -17,7 +17,7 @@ from chem_compute_ml.grouped_csv import (
     check_training_table,
     expand_pool,
 )
-from chem_compute_ml.grouped_parity import grouped_parity
+from chem_compute_ml.grouped_parity import budget_guidance, grouped_parity
 from chem_compute_ml.grouped_regression import GroupedRegression, _dataset_version, label_provenance
 from chem_compute_ml.json_records import parse_json_record
 from chem_compute_ml.matrix_regression import digest
@@ -453,7 +453,11 @@ def _structure_reader(project: Path) -> Callable[[str, str], JsonDict]:
 
 def _training_snapshot(content: bytes, kind: str, expected: str) -> JsonDict:
     """Retain only the verified model and training inputs, not plots or evaluation rows."""
-    return _validated_training(_receipt(_parse(content, kind)), expected)
+    receipt = _receipt(_parse(content, kind))
+    snapshot = _validated_training(receipt, expected)
+    if snapshot["request"].get("compare_baselines") and snapshot["table_audit"]:
+        snapshot["budget_guidance"] = budget_guidance(receipt)
+    return snapshot
 
 
 def _validated_training(receipt: JsonDict, expected: str) -> JsonDict:
@@ -575,6 +579,8 @@ def reopen_regression(project: Path, request: JsonDict) -> tuple[JsonDict, JsonD
     if isinstance(request.get("candidates"), dict):
         pool = CandidateCsv.model_validate(request["candidates"])
         request, audit = expand_pool(request, batch, pool, partial(read_table, project), receipt, _structure_reader(project))
+        if pool.follow_up:
+            audit["budget_guidance"] = receipt["budget_guidance"]
         extra["candidate_table"] = audit
     return dict(request, artifact=artifact), dict(
         **extra,

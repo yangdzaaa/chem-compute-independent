@@ -225,6 +225,17 @@ def test_emt_receipt_feedback_by_sample_not_result_order(workflow: tuple[Path, I
     assert reused["csv_preview"]["remaining_candidates"] == 12
     archive["feedback"] = _save(project / "corrupt.json", record)
     assert "evidence_mismatch" in route(body)["message"]
+    # Tensile extrapolation: the forest wins OOF but loses to nearest on the fixed test.
+    for row in rows:
+        if row["split"] != "candidate":
+            row["split"] = "test" if row["a"] >= 3.8 else ("calibration" if row["split"] == "calibration" else "train")
+    extrapolation = prepare()
+    report = ml(extrapolation["arguments"]["request"])["receipt"]["candidate_table"]
+    guide = report["budget_guidance"]
+    assert guide["training_fold_guidance"] == "requires_independent_evidence"
+    assert guide["model_driven_expansion"] == "stop_test_baseline_not_improved"
+    assert guide["test_baseline_group_mae"]["nearest"] < guide["test_group_mae"]
+    assert not guide["automatic_budget_granted"] and len(report["follow_up"]["selected"]) == 2
     for row in rows:
         row["reference"] = "aqueous"
     assert "matching_neutral_periodic" in route(prepare())["message"]
@@ -247,6 +258,7 @@ def _check_round(ml: Invoke, project: Path, prior: JsonDict, feedback: JsonDict,
     assert result["training_fold_guidance"] == "requires_independent_evidence"
     assert not result["observed_improvement"] and result["error_direction"] == "higher"
     assert result["model_driven_expansion"] == "pause_no_fixed_test_improvement"
+    assert report["budget_guidance"]["model_driven_expansion"] == result["model_driven_expansion"]
     assert "requires_independent_test" in ml(dict(query, scope="out_of_fold"))["message"]
     wrong = _save(project / "wrong-parent.json", current)
     assert "evidence_mismatch" in ml(dict(query, compare_to=wrong))["message"]

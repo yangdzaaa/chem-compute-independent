@@ -469,6 +469,8 @@ def tools() -> list[ToolSpec]:
                 " With acquisition or joint selection, top-level selection_structures takes the original DOS"
                 " workdir and samples plus explicit preview settings. Its receipt binds each selected POSCAR"
                 " to canonical and read-only VASP preview calls, never execution."
+                " For candidates.follow_up inspect candidate_table.budget_guidance before further calculations:"
+                " fixed-test baseline stops are advisory; the training-only review list is unchanged."
                 " For candidates.follow_up set selection_structures.samples=mixed_csv, workdir and"
                 " expected_plan_sha256 from candidate_table.follow_up, with relative poscar_path and"
                 " exact POSCAR structure_sha256 in the original training CSV."

@@ -22,6 +22,8 @@ from chem_compute_ml.feature_explanation_statistics import (
     group_means,
 )
 from chem_compute_ml.grouped_regression import (
+    GroupedRegression,
+    _compare_baselines,
     _dataset_version,
     _group_error,
     reporting_atomic_numbers,
@@ -439,6 +441,77 @@ def _check_metrics(saved: JsonDict | None, summary: JsonDict) -> None:
         raise ValueError("saved_regression_evaluation_metric_mismatch")
 
 
+def budget_guidance(receipt: JsonDict, weights: dict[str, float] | None = None) -> JsonDict:
+    """Audit the retained test separately from training-fold advice. Never select with test labels."""
+    weights = weights or {}
+    training = (receipt.get("artifact") or {}).get("model_driven_expansion", "unassessed")
+    advice = dict(
+        training_fold_guidance=training, timing=receipt["dataset_version"]["timing"],
+        label_context_declared=bool(receipt.get("label_context")),
+        independent_validation=False, automatic_budget_granted=False,
+        scope="Advisory only. Reused or retrospective groups are not fresh blind evidence. "
+              "Review paired feedback_round before expansion. A separate exploration rationale remains possible.",
+    )
+    if not receipt["request"].get("coverage"):
+        return dict(advice, model_driven_expansion=(
+            training if training == "stop_baseline_not_improved" else "pause_no_fixed_test"
+        ))
+    # Older/partial evidence must not disable otherwise valid prediction or plotting.
+    try:
+        batch = GroupedRegression.model_validate(receipt["request"])
+        ids = components(batch.rows)
+        tests = {r.sample_id: (g, r.label) for r, g in zip(batch.rows, ids, strict=True) if r.split == "test"}
+        train = {r.sample_id: r.label for r in batch.rows if r.split == "train"}
+        records = receipt.get("calibration", {}).get("tests", receipt.get("test_predictions"))
+        if (not isinstance(records, list) or not tests or len(records) != len(tests)
+                or {r["sample_id"] for r in records} != tests.keys()
+                or any(r["split"] != "test" or (r["group"], r["label"]) != tests[r["sample_id"]]
+                       or train[r["nearest_sample_id"]] != r["nearest_prediction"]
+                       or not all(finite_number(r[k]) for k in (
+                           "prediction", "baseline_prediction", "ridge_prediction", "nearest_prediction",
+                       )) for r in records)):
+            raise ValueError("unverified_test_rows")
+        check = _group_error(records)
+        _compare_baselines(check, records)
+        if check != receipt["test_group_validation"]:
+            raise ValueError("unverified_test_metrics")
+    except (KeyError, ValueError, TypeError, ArithmeticError, ImportError, AttributeError):
+        return dict(advice, model_driven_expansion="pause_unverified_test_baselines")
+    scores = check["baseline_group_mae_by_method"]
+    model_mae = check["group_mae"]
+    if weights:
+        import numpy as np
+
+        groups = np.asarray([row["group"] for row in records])
+        relative = np.asarray([weights.get(row["sample_id"], 1.0) for row in records])
+
+        means: Callable[..., Any] = group_means
+
+        def weighted(field: str) -> float:
+            errors = np.asarray([abs(row[field] - row["label"]) for row in records])
+            return float(means(errors, groups, relative).mean())
+
+        scores = dict(training_median=weighted("baseline_prediction"), ridge=weighted("ridge_prediction"),
+                      nearest=weighted("nearest_prediction"))
+        model_mae = weighted("prediction")
+    best = min(scores, key=scores.__getitem__)
+    if check["groups"] < 2:
+        decision = "insufficient_independent_groups"
+    elif training == "stop_baseline_not_improved":
+        decision = training
+    elif model_mae >= scores[best]:
+        decision = "stop_test_baseline_not_improved"
+    elif advice["timing"] == "temporal_overlap":
+        decision = "pause_temporal_overlap"
+    elif not advice["label_context_declared"]:
+        decision = "pause_unverified_label_context"
+    else:
+        decision = "requires_independent_evidence"
+    return dict(advice, model_driven_expansion=decision, test_groups=check["groups"],
+                test_group_mae=model_mae, test_baseline_group_mae=scores, best_test_baseline=best,
+                unit=batch.target.unit)
+
+
 def _feedback_link(current: JsonDict, previous: JsonDict) -> JsonDict:
     """Allow one recorded append-only feedback transition on an unchanged independent test."""
     for run in (current, previous):
@@ -814,6 +887,8 @@ def grouped_parity(
         report["intervals"] = _interval_summary(points)
         if comparison:
             report["model_comparison"]["intervals"] = _interval_summary(points, "comparison_")
+    if scope == "independent_test" and receipt["request"].get("compare_baselines"):
+        report["budget_guidance"] = budget_guidance(receipt, weights)
     if link:
         previous_baseline = np.array([abs(r["comparison_training_median"] - r["label"]) for r in points])
         link["previous_median_errors"] = summarize(previous_baseline, groups, relative)
@@ -823,13 +898,19 @@ def grouped_parity(
         )
         delta = link["group_mae_change"]
         baseline = receipt["artifact"].get("model_driven_expansion", "unassessed")
+        guidance = report.get("budget_guidance", {})
+        test_advice = guidance.get("model_driven_expansion")
         groups_tested = overall["model"]["groups"]
         if groups_tested < 2:
             advice = "insufficient_independent_groups"
         elif baseline == "stop_baseline_not_improved":
             advice = "stop_baseline_not_improved"
+        elif test_advice == "stop_test_baseline_not_improved":
+            advice = test_advice
         elif delta >= 0:
             advice = "pause_no_fixed_test_improvement"
+        elif test_advice and test_advice != "requires_independent_evidence":
+            advice = test_advice
         else:
             advice = "review_fresh_validation_and_budget_before_expanding"
         link.update(
@@ -840,6 +921,8 @@ def grouped_parity(
             interpretation="Equal-group MAE, current minus previous. Descriptive only; reused test, no causal "
                            "or significance claim. Exploration remains possible. No budget or execution granted.",
         )
+        if guidance:
+            guidance.update(model_driven_expansion=advice, group_mae_change=delta)
         report["feedback_round"] = link
     single_group_folds = sorted({row["fold"] for row in points if row["training_groups"] == 1})
     if single_group_folds:
