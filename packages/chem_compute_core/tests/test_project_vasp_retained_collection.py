@@ -1674,8 +1674,31 @@ def test_local_import_reopens_adsorption_runs_without_using_generated_workdir(re
         args[role] = dict(run, expected_atom_count=expected[role]["expected_atom_count"],
                           execution_evidence_ref=expected[role]["execution_evidence_ref"])
     assert _call(args)["report"]["adsorption_energy_ev"] == pytest.approx(-0.8)
+    # A coherent replacement after lookup still passes energy cross-checks.
+    # Only an independent analysis can use it, never the old project pins.
     path = case.project / "clean_slab/OUTCAR"
-    path.write_bytes(path.read_bytes().replace(b"-10.", b"-12."))
+    xml = path.with_name("vasprun.xml")
+    for role in roles:
+        assert args[role]["expected_output_sha256"] == {
+            name: hashlib.sha256((case.project / role / name).read_bytes()).hexdigest()
+            for name in ("OUTCAR", "vasprun.xml")
+        }
+    for source in (path, xml):
+        source.write_bytes(source.read_bytes().replace(b"-10.", b"-12."))
+    report = _call(args)["report"]
+    assert report["adsorption_energy_ev"] is None and report["energy_terms_ev"]["clean_slab"] == -12
+    assert {"clean_slab:outcar_hash_mismatch", "clean_slab:vasprun_xml_hash_mismatch"} <= set(report["blockers"])
+    manual = _call(dict(expected, isolated_reference_units=2))
+    assert manual["report"]["adsorption_energy_ev"] == pytest.approx(1.2)
+    covered = dict(args["slab_adsorbate"], isolated_reference_units=2, adsorbed_faces=1)
+    series = dict(args, periodic_boundary_flags=[True, True, False], slab_adsorbate=[covered])
+    del series["isolated_reference_units"]
+    covered_xml = case.project / "slab_adsorbate/vasprun.xml"
+    covered_xml.write_bytes(covered_xml.read_bytes() + b"\n")
+    [row] = _call(series)["rows"]
+    assert "slab_adsorbate:vasprun_xml_hash_mismatch" in row["blockers"]
+    assert "adsorption_energy_ev" not in row
+    covered_xml.write_bytes(covered_xml.read_bytes()[:-1])
     changed = invoke("tasks", **query, if_task_version=page["task_version"])
     checks = {row["task_id"]: row["vasp_adsorption_run"] for row in changed["tasks"]}
     assert checks["clean_slab"] == {"status": "recheck_import"}

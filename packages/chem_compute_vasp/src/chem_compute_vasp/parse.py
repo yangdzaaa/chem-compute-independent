@@ -73,6 +73,7 @@ class VaspRealOutputDirectoryRequest(BaseModel):
     output_directory: str = Field(min_length=1)
     expected_contcar_sha256: str | None = Field(default=None, pattern=_SHA256_PATTERN)
     expected_poscar_sha256: str | None = Field(default=None, pattern=_SHA256_PATTERN)
+    expected_output_sha256: dict[str, str] | None = None
     expected_atom_count: int | None = Field(default=None, ge=1)
     execution_evidence_ref: str | None = Field(default=None, min_length=1)
 
@@ -458,6 +459,13 @@ def parse_vasp_real_output_directory(
         "poscar_sha256": _artifact_sha256(artifacts_by_filename, "POSCAR"),
         "contcar_sha256": _artifact_sha256(artifacts_by_filename, "CONTCAR"),
     }
+    # The project lookup precedes analysis. Compare its pins to the artifact
+    # receipts for the bytes parsed above, never a second read of the paths.
+    if request.expected_output_sha256 is not None:
+        for name, tag in (("OUTCAR", "outcar"), ("vasprun.xml", "vasprun_xml")):
+            expected = request.expected_output_sha256.get(name, "").lower()
+            if _artifact_sha256(artifacts_by_filename, name) != expected:
+                blockers.append(f"{tag}_hash_mismatch")
     if request.expected_poscar_sha256 is None:
         blockers.append("poscar_hash_unbound")
     elif structure_hashes["poscar_sha256"] is None:
@@ -541,6 +549,8 @@ def parse_vasp_real_output_directory(
             "structure_hashes": structure_hashes,
             "expected_contcar_sha256": request.expected_contcar_sha256,
             "expected_poscar_sha256": request.expected_poscar_sha256,
+            **({"expected_output_sha256": request.expected_output_sha256}
+               if request.expected_output_sha256 is not None else {}),
             "energy_summary": _energy_summary(outcar, vasprun),
             "force_summary": {
                 "outcar_max_force_ev_per_ang": outcar["max_force_ev_per_ang"],

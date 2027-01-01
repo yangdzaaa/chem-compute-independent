@@ -1190,6 +1190,7 @@ def vasp_adsorption_run(record: JsonDict, card: JsonDict) -> JsonDict:
         "run": {
             "task_id": record["task_id"], "run_label": record["task_id"], "output_directory": str(directory),
             "expected_contcar_sha256": files["CONTCAR"]["sha256"],
+            "expected_output_sha256": {name: files[name]["sha256"] for name in ("OUTCAR", "vasprun.xml")},
             **({"expected_poscar_sha256": files["POSCAR"]["sha256"]} if "POSCAR" in files else {}),
         },
         "still_required": ["role", "expected_atom_count", "execution_evidence_ref"],

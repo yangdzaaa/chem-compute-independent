@@ -2580,6 +2580,7 @@ def execution_tools(_handlers) -> list[ToolSpec]:
                 "Read VASP clean slab, isolated adsorbate and covered outputs; check hashes/convergence. "
                 "Review adsorption site migration and average or incremental energies by coverage. "
                 "用 compare_surface 比较不同晶面的归一化吸附能差。"
+                "Keep expected_output_sha256 from each project vasp_adsorption_run. "
                 "Geometry and electronic energies only, no automatic site ranking."
             ),
             input_schema=_surface_option(object_schema(
@@ -2604,6 +2605,10 @@ def execution_tools(_handlers) -> list[ToolSpec]:
                                 },
                                 "output_directory": {"type": "string", "minLength": 1},
                                 "expected_contcar_sha256": {"type": "string"},
+                                "expected_output_sha256": object_schema({
+                                    name: {"type": "string", "pattern": "^[0-9a-fA-F]{64}$"}
+                                    for name in ("OUTCAR", "vasprun.xml")
+                                }, required=["OUTCAR", "vasprun.xml"]),
                                 "expected_poscar_sha256": {"type": "string"},
                                 "execution_evidence_ref": {"type": "string"},
                                 "expected_atom_count": {"type": "integer", "minimum": 1},
