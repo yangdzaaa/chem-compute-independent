@@ -754,7 +754,8 @@ def _task_review(record: JsonDict, bound: JsonDict | None, *, replay: bool = Fal
                              ("vasp_kpoints_mismatch", "kpoints_mismatch")):
         if warning in warnings:
             flags.append(finding)
-    if record.get("submission_uncertain") or record.get("scheduler_exit_conflicts"):
+    if (record.get("submission_uncertain") or record.get("scheduler_exit_conflicts")
+            or any(row["needs_reconciliation"] for row in _pending_cancellations(record).values())):
         flags.append("reconcile")
     if failed_stage := _scheduler_failure_stage(record):
         flags.append("scheduler_" + failed_stage)
@@ -838,6 +839,37 @@ def _task_review(record: JsonDict, bound: JsonDict | None, *, replay: bool = Fal
     return review
 
 
+def _pending_cancellations(record: JsonDict) -> JsonDict:
+    """A request is not a terminal state. Do not attach it to a reused job ID."""
+    if record.get("scheduler_terminal_confirmed") or not record.get("job_ids"):
+        return {}
+    identity = record.get("scheduler_identity") or record.get("historical_job") or {}
+    job = str(identity.get("job_id") or "")
+    if job not in record["job_ids"]:
+        return {}
+    operations = record.get("operation_results") or {}
+    direct = operations.get("cancel") or {}
+    checked = operations.get("cancel:" + job) or {}
+    if not isinstance(direct, dict) or not isinstance(checked, dict):
+        return {}
+    receipt = direct if direct.get("job_id") == job else checked
+    status = receipt.get("status")
+    if status == "dispatch_reserved":
+        status = "cancel_unconfirmed"
+    if (status not in ("cancel_requested", "cancel_unconfirmed") or receipt.get("job_id") != job
+            or not re.fullmatch(r"cancel\.[0-9a-f]{32}", str(receipt.get("run_id")))
+            or receipt.get("scheduler_request_sent") is False):
+        return {}
+    allocation = receipt.get("allocation") or {}
+    if not isinstance(allocation, dict) or not (allocation.get("submit_time") or allocation.get("sluid")):
+        return {}
+    if any(str(identity.get(key)) != str(value) for key, value in allocation.items()):
+        return {}
+    return {job: {"status": status, "run_id": receipt["run_id"],
+                  "needs_reconciliation": status == "cancel_unconfirmed"
+                  and checked.get("run_id") != receipt["run_id"]}}
+
+
 def _scheduler_failure_stage(record: JsonDict) -> str | None:
     # Old records may carry the terminal stage only until the first collection.
     if not record.get("job_ids") or record.get("scheduler_terminal_confirmed") is not True:
@@ -868,7 +900,7 @@ def recorded_result_card(record: JsonDict, *, include_next_call: bool = False) -
         "job_ids": card["job_ids"],
         "stage": card["stage"],
         "next_action": card["next_action"],
-        **{key: card[key] for key in ("failure_codes", "failure_domain", "scheduler_failure_stage") if key in card},
+        **{key: card[key] for key in ("failure_codes", "failure_domain", "scheduler_failure_stage", "pending_cancellations") if key in card},
         "last_action": record.get("action"),
         "last_status": record.get("status"),
         "blockers": record.get("blockers") or [],
@@ -1013,7 +1045,8 @@ def _recovery_card(record: JsonDict, analysis: JsonDict | None) -> JsonDict:
     if stage == "prepared" and isinstance(native_check, dict) and native_check.get("can_submit") is not True:
         next_action = "configure"
     conflicts = record.get("scheduler_exit_conflicts") or {}
-    if record.get("submission_uncertain") or conflicts:
+    cancellations = _pending_cancellations(record)
+    if record.get("submission_uncertain") or conflicts or any(row["needs_reconciliation"] for row in cancellations.values()):
         next_action = "reconcile"
     diagnosis = record.get("failure_diagnosis") or {}
     observations = diagnosis.get("observations") if isinstance(diagnosis, dict) else []
@@ -1079,6 +1112,7 @@ def _recovery_card(record: JsonDict, analysis: JsonDict | None) -> JsonDict:
         ),
         **({"failure_codes": failure_codes} if failure_codes else {}),
         **({"scheduler_exit_conflicts": conflicts} if conflicts else {}),
+        **({"pending_cancellations": cancellations} if cancellations else {}),
         **intent,
         "authorization_scope": scope,
         "history_is_authorization": False,

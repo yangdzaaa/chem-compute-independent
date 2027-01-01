@@ -858,6 +858,23 @@ class ProjectApplication:
                 card.update(next_action="prepare", submission_state="check_stale")
             elif not can_submit and state == "prepared":
                 card.update(next_action="configure", submission_state="configuration_required")
+            if pending_cancel := card.get("pending_cancellations"):
+                if "reconcile" not in actions:
+                    actions.append("reconcile")
+                if "cancel" in actions and set(jobs) == set(pending_cancel):
+                    from chem_compute_ops.project_task_actions import (
+                        SLURM_ALLOCATION_ID,
+                        _recovery_receipt,
+                    )
+
+                    # Only the live reservation blocks dispatch. A copied record
+                    # or historical request alone must not disable an action.
+                    directory, _ = task_directory_for_event({**self.configuration, "task_id": full["task_id"]})
+                    if all(SLURM_ALLOCATION_ID.fullmatch(job) and (
+                        _recovery_receipt(directory / f"cancel-{job}.reservation", job, "cancel") or {}
+                    ).get("run_id") == item["run_id"] for job, item in pending_cancel.items()):
+                        actions.remove("cancel")
+                        action_reasons["cancel"] = "取消请求尚未确认终态。请核对调度记录。不要重复发送。"
             check_status = "stale" if stale else ("blocked" if check.get("blockers") else (
                 "ready" if check.get("can_submit") is True and plan.get("check_id") else
                 "configuration_required" if plan.get("check_id") else "not_checked"))
