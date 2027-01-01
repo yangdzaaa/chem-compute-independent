@@ -90,6 +90,14 @@ prepare an explicit revision. Do not substitute a sibling POSCAR.
 
 在同一终态和模型上算 `mf.Hessian().kernel()`，用 `pyscf.hessian.thermo.harmonic_analysis(..., imaginary_freq=False)` 投影平移和转动，保留带符号波数与所用质量。非线性水分子应有 3 个振动模式；梯度收敛且三者显著为正才支持该模型下的局部极小值。谐频不是实测峰位，未计算偶极导数就没有 IR 强度。只作峰位示意时可将 `freq_wavenumber` 按 `frequency` 交给 `spectroscopy_broaden_ir`，按全体峰位选择范围，不要假定 4000 cm⁻¹ 足够；缺强度的单位峰高不可拿来比强弱。
 
+### 室温下，两个初始构象是否对应不同极小值，哪个更稳？
+
+先说明温度和介质的假设。气相中性单重态甲酸的低成本复核例：用 PySCF RHF/6-31G*，按 Å 输入 C(0,0,0)、羟基 O(1.34,0,0)、羰基 O(−0.59,1.05,0)、碳上 H(−0.58,−0.92,0)、羟基 H(1.66,±0.90,0)。两种起点分别做上述无约束优化，逐步 SCF 收敛阈值 1e−11 Ha，最终最大绝对梯度分量小于 1e−5 Ha/Bohr。此模型是探索示例，不覆盖用户指定条件。
+
+1. 比较**终态**。按相同原子顺序保留显式氢，核对连接关系、对称等价原子配准后的全原子 RMSD 和 H–C–O–H 二面角（0° 与 360° 等价）。本例只看重原子会漏掉羟基翻转。复用 `conformer_inputs` 的几何预览时用 `review_only=true`，本例 `smiles="C(O)=O"`、`symmetry_aware=true`、`rmsd_angstrom=0.1`，按 `selection.frame_indices` 追溯原帧。该接口需要 Gaussian 或 ORCA 目标格式，仅预览，不写输入、不将 PySCF 结果当成其收据。收敛到同一构象的重复起点不增加简并度。
+2. 对每个不同终态检查 9 个正振动模式。用 `from pyscf.hessian import thermo`，将上一步谐频结果的 **`freq_au` 而非 cm⁻¹** 交给 `thermo.thermo(mf, modes["freq_au"], temperature=298.15, pressure=101325)`（K、Pa）。读取 `G_tot[0]`（Eh，已含电子能），复核 G = H − TS。只在质量、物种、电子态、模型、介质、温压和热修正一致时对唯一构象做差，分开报 ΔE 和 ΔG。
+3. 有虚频先看方向，必要时沿模式扰动并重新优化；有合格几何但无频率时先补该点 Hessian。缺温度但已有完整同态模式、质量、几何和电子能时可重算热项，不必重新优化。近简并或有软模式时检查模型和转子处理的敏感性。两点气相 RRHO 比较不代表溶液或实验丰度。
+
 ### 从振动模式到红外强度
 
 “水的哪条红外带最强？”不能只看频率。对上面的孤立中性水，可用同一 PySCF 模型做双谐近似：势能取二阶，偶极矩取一阶。要求实际计算 IR 强度时不要用等高曲线代替。
