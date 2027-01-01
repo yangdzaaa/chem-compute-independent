@@ -397,6 +397,7 @@ H₂ 的热力学差，不是平衡吸附等温线。
 - 选 `"cleavage"` 时缺物种，查 `path_plot.unresolved_steps` 和相应步骤的 `state_issues`，不返回该路径的 `document`。参考冲突时也不画跨基准的路径。已算出的独立态和其它分支仍可查看。路径图可以显示上坡反应，是否存在可行电位另看该条件下的 `pathways[].status`。
 - 将 `che_profile.document` 交给 `visualization_scientific_plot` 的 `validate`、`save` 和 `export`，核对 `figure_identity`。点位可追溯至热校正分项及来源；横平台之间的断开不表示存在或不存在活化势垒。
 - 取已存路径的步骤数据时，用同一绘图工具传 `operation:"export", format:"csv", project_root, path, output_stem`，无须再次传图。每种条件各一组：`relative_g_ev` 相对起始组合，`step_delta_g_ev` 是本步带符号反应自由能（初始行留空），包含同列出的静态、频率、参照、电子和质子分项。按路径原计量，非势垒。表仅复核图内账本与平台，不替代原计算核验。
+- 比较不同 pH 时先核对每条图例的电位及标度。`max dG` 和 CSV 的 `is_largest_step` 表示本条件下自由能变化最大的步骤（含并列），即使都下坡也存在最大值。它不等于限制电位对应步或速率控制步。`U-independent uphill`、`potential_independent_uphill=True` 表示固定 pH 时该步不消耗或释放电子且上坡，调电位不能消除该上坡。旧图缺 `electrons_consumed` 时该判据留空，不能根据某一电位下的零修正推断零电子。
 
 逐个读取 `che_profile.series[].pathways`。在 0.60 V vs RHE，pH 0 与 7 下两步均为 −0.10 eV，限制电位上界为 0.70 V，两个步骤并列。把 OOH* 的静态项分别改为 4.32、3.92 eV，保持振动项 +0.10 eV，较差步骤分别为形成、释放，均为 +0.10 eV，上界降至 0.50 V。该 0.20 eV 扰动只用于敏感性检查。
 

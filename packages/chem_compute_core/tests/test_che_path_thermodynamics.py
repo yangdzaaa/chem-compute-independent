@@ -142,7 +142,35 @@ def test_separate_proton_and_electron_and_chemical_limit(invoke):
             {"step_id": "e", "stoichiometry": {"H*+": -1, "H*": 1}},
         ]}],
     )
-    acid, neutral = [s["pathways"][0] for s in invoke(FREE, doc)["che_profile"]["series"]]
+    import csv
+    import io
+
+    from chem_compute_campaign.free_energy_plot import path_levels_csv
+    from chem_compute_core.scientific_plot import ScientificPlot
+
+    doc["che_profile"]["plot_path_id"] = "split"
+    profile = invoke(FREE, doc)["che_profile"]
+    acid, neutral = [s["pathways"][0] for s in profile["series"]]
+    plot = ScientificPlot.model_validate(profile["document"])
+    assert "max dG: p" in plot.datasets[-1].label
+    assert "U-independent uphill: p" in plot.datasets[-1].label
+    rows = list(csv.DictReader(io.StringIO(path_levels_csv(plot))))
+    start, proton, electron = rows[-3:]
+    assert start["potential_independent_uphill"] == start["is_largest_step"] == ""
+    assert proton["potential_scale"] == "SHE" and float(proton["ph"]) == 7
+    assert proton["is_largest_step"] == proton["potential_independent_uphill"] == "True"
+    assert float(proton["electrons_consumed"]) == 0 and float(electron["electrons_consumed"]) == 1
+    assert electron["potential_independent_uphill"] == electron["is_largest_step"] == "False"
+    old = plot.model_copy(deep=True)
+    for series in old.datasets:
+        for point in series.source.point_sources.values():
+            point.pop("electrons_consumed", None)
+    legacy = list(csv.DictReader(io.StringIO(path_levels_csv(old))))
+    assert legacy[-2]["is_largest_step"] == "True"
+    assert legacy[-2]["potential_independent_uphill"] == legacy[-2]["electrons_consumed"] == ""
+    plot.datasets[-1].source.point_sources["1"]["electrons_consumed"] = 1
+    with pytest.raises(ValueError, match="che_path_plot_source_mismatch"):
+        path_levels_csv(plot)
     assert [s["delta_g_ev"] for s in acid["steps"]] == pytest.approx([-0.1, -0.2])
     assert acid["limiting_potential_v"] == pytest.approx(0.4)
     assert neutral["status"] == "no_feasible_potential" and neutral["limiting_potential_v"] is None
