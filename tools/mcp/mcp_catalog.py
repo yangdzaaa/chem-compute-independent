@@ -1497,6 +1497,8 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
                 "{task_family: microkinetics, schema: lattice_kmc}. Run with task_id, "
                 "task_family=microkinetics, passing source gate and handoff containing "
                 "model=lattice_kmc, document, options.event_budget and optional checkpoint."
+                " For measured inlet/outlet molar flows use microkinetics schema=flow_review and"
+                " handoff.model=flow_review for listed shares and the tracked carbon gap, not a prediction."
                 " For MKM fitting use schema=fit_kinetics or pass handoff with model=fit_kinetics,"
                 " document, max_forward_solves and optional checkpoint."
                 " For model=open, discover schema=potential_protocol for potential or bulk activity"

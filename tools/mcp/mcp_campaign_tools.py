@@ -817,6 +817,10 @@ def chem_compute_campaign_plan_followups(arguments: JsonDict) -> JsonDict:
         from chem_compute_campaign.kinetic_handoff import kinetics_backend_probe
 
         return {"status": "ok", **kinetics_backend_probe(), "can_promote_to_success": False}
+    if task == {"task_family": "microkinetics", "schema": "flow_review"}:
+        from chem_compute_campaign.kinetic_flow_review import FlowReview
+
+        return {"status": "ok", "schema": FlowReview.model_json_schema(), "can_promote_to_success": False}
     if task == {"task_family": "microkinetics", "schema": "external_kinetics_replay"}:
         from chem_compute_campaign.kinetic_handoff import Network
 
@@ -897,6 +901,11 @@ def chem_compute_campaign_plan_followups(arguments: JsonDict) -> JsonDict:
                     if selected.get("selection") == "exact_frame_time_ps"
                     else "sample_mode_only_not_sampling_convergence"
                 )
+            elif isinstance(task["handoff"], dict) and task["handoff"].get("model") == "flow_review":
+                from chem_compute_campaign.kinetic_flow_review import review_flows
+
+                followups.append(review_flows(task["handoff"]))
+                caveats.append("reported_flows_only_check_boundary_accumulation_and_untracked_streams")
             elif isinstance(task["handoff"], dict) and task["handoff"].get("model") == "fit_kinetics":
                 from chem_compute_campaign.kinetic_measurement_table import (
                     bind_table,

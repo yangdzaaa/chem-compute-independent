@@ -2538,11 +2538,24 @@ Keep the parent prediction when handing off `temperature_comparison`: its `prove
 仅当采用梯形公式时使用。按每一段的实际时差对带符号气相净速率积分，`net_amount_per_area` 单位 kmol/m²；入口已有 CO 时，负值表示该窗内净消耗，不再扣一次进料。仅使用参考温度的瞬态样本，后续稳态解不作为末样本。核对 `sample_times_s` 和 `max_sample_gap_s`；稀疏采样可能漏掉尖峰或反号，应加密复算验证。`integrated_flux_resolution_per_area` 只是对通量分辨率同法积分，不是积分误差界。不能据此推得总产量、收率或转化率。
 
 <a id="flow-basis"></a>
-### 进出口流量：核对论文的选择性分母
+### 进出口流量：核对论文的产物摩尔份额、碳基选择性分母与碳缺口
 
 先找论文原式、产物清单和检测范围。实测流量直接按原式复算，不填入 `cantera_rate_plot.prediction`，也不用电子当量代替碳数。稳态下对齐同一系统边界、时间和干湿基准，分别用进出口总摩尔流量乘对应摩尔分数，不能直接相减摩尔分数。每个物种记 `ΔF = F出 − F入`；若有积累，流量差不等于净生成速率。
 
 合成示例（mmol/min，入口→出口）：CO₂ 100→60，CH₄ 10→22，C₂H₄ 0→10。CH₄ 净增是 12 而非 22。三种分母给出不同答案：
+
+用 `chem_compute_campaign_plan_followups` 传 `{"task":{"task_family":"microkinetics","schema":"flow_review"}}` 查看输入。按同一时间窗、边界和单位列出所有已测物种，未测流量不填零。
+
+```json mcp=chem_compute_campaign_plan_followups case=flow-review
+{"task":{"task_family":"microkinetics","task_id":"flows","gate_status":"PASS",
+ "handoff":{"model":"flow_review","source":"synthetic example","boundary":"reactor, steady interval",
+ "unit":"mmol/min","reactant":"CO2","products":["CH4","C2H4"],"species":{
+ "CO2":{"formula":"CO2","inlet":100,"outlet":60},
+ "CH4":{"formula":"CH4","inlet":10,"outlet":22},
+ "C2H4":{"formula":"C2H4","inlet":0,"outlet":10}}}}}
+```
+
+查 `required_followups[0]` 的 `listed_molar_share`、`listed_carbon_share`、`listed_carbon_per_consumed_reference` 各自的 `status`、`denominator` 和 `values`（小数，不是百分数）。非含碳产物只参与摩尔份额。`tracked_carbon_in_minus_out` 是全部已测物种的碳流入减流出，含未列入 `products` 的物流。数值可算不表示超过测量误差。
 
 | 口径 | 分母 | CH₄ | C₂H₄ |
 |---|---|---|---|

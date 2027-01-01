@@ -1041,3 +1041,45 @@ def test_cantera_flux_uses_exact_saved_progress_not_later_steady_solution(run):
         rates["forward_rates_of_progress"][i] += 0.002
     rejected = run(dict(cantera_reaction_flux=dict(request, time_s=1e-5)))
     assert rejected["reason"] == "cantera_saved_progress_mismatch" and "contributions" not in rejected
+
+
+def test_flow_review_denominators_and_tracked_carbon(run):
+    data = example("flow-review")
+    result = run(data)
+    assert result["listed_molar_share"]["values"] == {"CH4": 12/22, "C2H4": 10/22}
+    assert result["listed_carbon_share"]["values"] == {"CH4": 12/32, "C2H4": 20/32}
+    assert result["listed_carbon_per_consumed_reference"]["values"] == {"CH4": .3, "C2H4": .5}
+    assert result["tracked_carbon_in_minus_out"] == 8 and result["carbon_unit"] == "mmol_C/min"
+    assert result["species"]["CH4"]["net"] == 12 and result["solver_invocations"] == 0
+
+    # Synthetic second boundary: net ethanol consumption 4, other measured
+    # carbon (methanol) counted in the ledger but not in the chosen split.
+    other = dict(data, unit="mol/h", reactant="feed", products=["A", "B", "H2"], species={
+        "feed": dict(formula="C2H5OH", inlet=6, outlet=2),
+        "A": dict(formula="CO", inlet=2, outlet=5),
+        "B": dict(formula="C2H4", inlet=0, outlet=2),
+        "H2": dict(formula="H2", inlet=0, outlet=1),
+        "other": dict(formula="CH3OH", inlet=0, outlet=1),
+    })
+    second = run(other)
+    assert second["listed_molar_share"]["denominator"] == 6
+    assert second["listed_carbon_share"]["values"] == {"A": 3/7, "B": 4/7}
+    assert second["listed_carbon_per_consumed_reference"]["values"] == {"A": 3/8, "B": 4/8}
+    assert second["tracked_carbon_in_minus_out"] == 0 and "not_carbon_closure" in second["scope"]
+
+    data["species"]["CH4"]["outlet"] = 9
+    negative = run(data)
+    assert negative["listed_carbon_share"]["status"] == "negative_net_product"
+    assert negative["listed_carbon_per_consumed_reference"]["values"] is None
+    assert negative["species"]["CH4"]["net"] == -1
+    data["species"]["CH4"]["outlet"] = 10
+    data["species"]["C2H4"]["outlet"] = 0
+    zero = run(data)
+    assert zero["listed_molar_share"]["values"] is None
+    assert zero["listed_carbon_share"]["status"] == "unresolved_denominator"
+    assert zero["listed_carbon_per_consumed_reference"]["values"] == {"CH4": 0, "C2H4": 0}
+    data["species"]["CO2"]["outlet"] = 100
+    assert run(data)["listed_carbon_per_consumed_reference"]["status"] == "no_net_reference_consumption"
+    run(dict(data, unit="g/s"), "unit")
+    run(dict(data, products=["CH4", "CH4"]), "distinct_flow_reactant")
+    run(dict(data, products=["unmeasured"]), "missing_species_flow")
