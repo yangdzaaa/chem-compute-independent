@@ -1222,6 +1222,42 @@ def test_chinese_question_discovery_stdio(tmp_path):
         assert [first["tools"][0]["server"], second["tools"][0]["server"]] == args["search_servers"]
 
 
+def test_inline_smiles_ir_discovery_preserves_original_question_stdio(tmp_path):
+    env = dict(CHEM_COMPUTE_PROJECT_ROOT=str(tmp_path), CHEM_COMPUTE_EVIDENCE_ROOT=str(tmp_path))
+    with start_mcp_server("compute", env_overrides=env) as process:
+        initialize_mcp(process)
+        ids = iter(range(2, 20))
+
+        def names(query):
+            page = call_mcp_tool(process, "chem_compute_list_tools", dict(query=query, detail="index"), next(ids))
+            return [row["name"] for row in page["tools"]]
+
+        tool = "chem_compute_research_orchestrate"
+        for smiles, question in (
+            ("CCO", "用乙醇 SMILES: CCO 算一支红外吸收峰\uff0c还缺什么\uff1f"),
+            ("Oc1ccccc1", "只有 SMILES: Oc1ccccc1 想获得 O-H 红外峰,如何开始?"),
+        ):
+            assert names(question)[0] == tool
+            plan = call_mcp_tool(process, tool, dict(
+                research_question=question, available_resources={"backend": "local"}, project_root=str(tmp_path),
+            ), next(ids))
+            assert not plan["side_effects_executed"]
+            assert plan["analysis_handoff"]["search_template"]["arguments"]["smiles"] == smiles
+        for suffix in ("CO", "和 CCC", "电荷为正", "温度 320 K"):
+            plan = call_mcp_tool(process, tool, dict(
+                research_question=f"SMILES: CCO {suffix} 想看红外峰?",
+                available_resources={"backend": "local"}, project_root=str(tmp_path),
+            ), next(ids))
+            assert "analysis_handoff" not in plan
+        assert names("SMILES=CC(=O)O,怎么计算 IR 峰?")[0] == tool
+        assert names("SMILES: CO,能看红外峰吗?")[0] == tool
+        assert names("已有 Gaussian 日志,怎样看红外吸收峰?")[0] == tool
+        assert names("帮我把两种构象的理论红外和我测的光谱放一张图,我想知道峰有没有重叠")[0] == "spectroscopy_compare_experiment"
+        assert names(question + "unknown_parameter") == []
+        assert names("SMILES: CCO 如何修红外遥控器?") == []
+        assert names("红外吸收峰 unknown_parameter") == []
+
+
 def test_schema_versions_detect_defaults_names_and_stage_changes(monkeypatch, tmp_path):
     module = load_mcp_module("mcp_discovery")
     server = load_chem_mcp_server()

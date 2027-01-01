@@ -1962,6 +1962,7 @@ def research_tools(_handlers) -> list[ToolSpec]:
             name="chem_compute_research_orchestrate",
             description=(
                 "Single internal orchestration entry for Codex. "
+                "分子红外吸收峰:SMILES 起步先核查极小值、振动模式和偶极导数;已有频率输出或日志用 log_path 复核红外峰位和强度。"
                 "室温或常温下的构象布居、占比与相对丰度:先核查频率、自由能、简并度和补算缺项。"
                 "比较红外光谱或谱图时区分峰位偏移、同位素位移与显示缩放。 "
                 "Turn the user's research question, characterization, materials, and allowed resources into an inspectable plan. "

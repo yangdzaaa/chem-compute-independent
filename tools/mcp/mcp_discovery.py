@@ -1037,11 +1037,20 @@ def _question_text(terms: list[str]) -> str:
     question = " ".join(terms)
     # An explicitly labelled molecule is query data, not a required tool
     # name. Limit this to discovery; never rewrite the case-sensitive input.
-    if "smiles" in question and re.search(r"极小值|构象|振动频率|振动峰", question):
-        question = re.sub(
-            r"(?<![a-z0-9_])smiles\s*[:=\uff1a]\s*[a-z0-9@+%#=:/\\()\[\]*-]{1,512}(?=$|[,;\uff0c\u3002\uff1b\uff1f?])",
-            "smiles", question,
-        )
+    if "smiles" in question:
+        ir = re.search(r"(?:红外|(?<![a-z0-9_])ir)\s*(?:吸收)?(?:峰|强度|光谱)", question)
+        if ir or re.search(r"极小值|构象|振动频率|振动峰", question):
+            # Whitespace can delimit an embedded SMILES before Chinese prose.
+            # Keep any following identifier mandatory (including unknown fields).
+            # The explicit molecular label is independent evidence for a short
+            # query like 红外峰, whose two bigrams otherwise overlap.
+            question, count = re.subn(
+                r"(?<![a-z0-9_])smiles\s*[:=\uff1a]\s*[a-z0-9@+%#=:/\\()\[\]*-]{1,512}"
+                r"(?: +(?=[一-鿿])| *(?=$|[,;\uff0c\u3002\uff1b\uff1f?]))",
+                "smiles分子" if ir else "smiles", question,
+            )
+            if count:
+                question = re.sub(r"(?<=[一-鿿]) (?=smiles)", "", question)
     if len(terms) > 1 and re.search(r"是不是|是否|怎么|如何|为何|为什么|哪些|能不能|[吗呢?\uff1f]", question):
         question = re.sub(r"(?<=[一-鿿]) (?=[a-z0-9_])|(?<=[a-z0-9_]) (?=[一-鿿])", "", question)
     if " " in question or not re.search(r"[一-鿿]", question):

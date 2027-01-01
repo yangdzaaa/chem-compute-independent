@@ -188,8 +188,21 @@ def _conformer_search_preview(question: str, scope: JsonDict, *, minimum: bool, 
     smiles = scope.get("smiles")
     if labels:
         value = question[labels[0].end():]
-        if len(labels) != 1 or not (token := re.match(r"([^\s,;\uff0c\u3002\uff1b\uff1f?]+)(?:\s*[,;\uff0c\u3002\uff1b\uff1f?]|\s*$)", value)):
+        if len(labels) != 1:
             return None
+        token = re.match(r"([^\s,;\uff0c\u3002\uff1b\uff1f?]+)(?:\s*[,;\uff0c\u3002\uff1b\uff1f?]|\s*$)", value)
+        if not token:
+            # Whitespace plus Chinese IR prose, not a second molecule or an
+            # unparsed parameter. Preserve the original case-sensitive token.
+            token = re.fullmatch(r"(\S+)[ \t]+([一-鿿].*)", value)
+            if not minimum or not token:
+                return None
+            prose = re.sub(r"(?<![A-Za-z])(?:[CHONSPF][-\u2010-\u2014\u2212][CHONSPF]|IR)(?![A-Za-z])",
+                           "", token[2])
+            if (not re.search(r"红外|(?<![a-z])ir(?![a-z])", token[2], re.I)
+                    or not re.fullmatch(r"[一-鿿 ,;\uff0c\u3002\uff1b\uff1f?]+", prose)
+                    or re.search(r"^(?:和|与|及|还有)|溶剂|溶液|温度|压力|电荷|自旋|多重度|基组|约束", prose)):
+                return None
         if "smiles" in scope and smiles != token[1]:
             return None
         smiles = token[1]
