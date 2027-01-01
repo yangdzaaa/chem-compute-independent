@@ -401,6 +401,27 @@ OpenMM 8.6 的 [DCDReporter](https://github.com/openmm/openmm/blob/master/wrappe
 
 例如在双水快照旁**人为添加** Na⁺ 测试位点 6，若选出 `[0,1,2,6]`（O,H,H,Na），以该帧时间和 `center=6,neighbors=[0,1,2]`、`cutoff_angstrom=2.5`、`length_unit="nm"` 交接；即使只接触 0 和 2，也要保留 1。仅对这个明确设为 Na⁺·H₂O 的孤立簇用 `charge=1,spin=0`、非周期边界。未知总电荷或 2S 时先保留几何，不猜测。截断簇不含外部溶剂与周期环境，衍生坐标不能当原始含盐轨迹。
 
+### 近邻变了是换水还是排名变化
+
+已知两个时刻时只需一次查询。复用同一副本的分子 MSD 分析参数（OpenMM 可从回执的 `analysis_inputs` 取），保留拓扑、分子定义、轨迹绑定、窗口和步幅。调用 `chem_compute_call_tool`，选 `server="md-analysis"`、`tool="md_analysis_interface"`。在 `arguments` 中设 `detail="msd"`、`extract` 为这两帧在当前采样窗口中的零基索引，`shell` 内给中心原子全局索引 `center`、选定的 `radius_nm` 和 `"nearest_water":{}`。无已核实元素时另给全拓扑的 `nearest_water.symbols`。无需电子态。以下是与 `arguments` 同级的 `fields` 值：
+
+```json
+[
+  "indexed_snapshots.time_ps",
+  "indexed_snapshots.joined_frame",
+  "indexed_snapshots.shell.nearest_water.water",
+  "water_shell_change"
+]
+```
+
+按时间对齐两条快照与 `water_shell_change.frames` 的来源，确认 `water_shell_change.status="observed"`。若已有 `water`，`nearest_water.status="needs_input"` 仅说明量化候选尚缺参数，不妨碍读取几何。最近水看 `water.particle_ids` 整组，不看 `nearest_particle_id`（一颗水的两个氢也可能互换远近）。`distance_nm` 是到最近原子的距离，不一定是到氧的距离。
+
+- 最近水换了，但 `entered`、`left` 都空：只观察到排名变化，两颗水都还在壳内。
+- 最近水没换，但 `left` 非空：有别的水离壳。即使中心到该水氧的距离略缩短，最近的氢也可能退到半径外。只有退出不能说有另一颗补入。排名和成员也可能同时变化，分开报告。
+- `no_water_in_radius` 表示半径内没有候选，不扩大半径补齐；缺元素或跨段身份未验证时不能据缺失字段判断换水。
+
+不知道何时变化时，先一次 `extract` 多帧，以上述字段中的前三项加 `indexed_snapshots.shell.members.particle_ids` 扫描。成员表含中心和可能的非水分子；最近水或成员集合变化的相邻观测，再取原窗口对应的两帧按上法确认。不要把 `joined_frame` 当作抽稀后的索引。只报告观测时刻之间的净变化，不推断帧间过程或驻留寿命。
+
 **比较两帧水合壳。** 以 `extract_turnover` 或整数 `extract` 取两帧，给 `shell.nearest_water` 和可靠元素表（无需电荷、自旋）。同一副本的 `water_shell_change` 按时间排序，用整颗水的粒子 ID 区分 `entered`、`left`、`retained`，不按最近水排名或几何置换重配。成员以任一原子入半径为准；`oxygen_id` 对应的中心–O 最小镜像距离是另一观测量，含壳外端点，`before_nm`、`after_nm`、`delta_nm`（后减前）均为 nm。固定拓扑顺序是前提；不同来源片段未经同一轨迹绑定时返回 `unverified_continuity`，不按号认作同一水。两端在壳内不意味着一直未离开，也不代表氢键未变。
 
 **哪些水靠近时氢键数也变了？** 在上述双帧请求中直接加顶层 `hbonds`，沿用已有的 D–H–A 拓扑索引和距离、角度定义，不传滞后参数。仅测试显式提供的三元组，不推测其化学合理性。读 `water_shell_change.frames` 的时间及来源，`hydrogen_network.triples[].present` 按相同先后顺序给出周期最小镜像判定，`edges_per_frame` 合并同一无向 D–A 原子对。逐水对照 `delta_nm` 与 `hbond_edges`（前、后、后减前）；计入壳外伙伴，同一边可能关联两颗水，不能相加。未覆盖该氧返回 null，不是零。进出壳不代表断键或成键；端点不能说明中途过程或因果。全窗占据、相关与驻留另用 `detail=hydrogen` 和相同三元组、时钟。
