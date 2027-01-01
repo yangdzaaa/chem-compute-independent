@@ -993,6 +993,39 @@ def _mcp_discovery_view(
     )
 
 
+def _question_matches(
+    question: str,
+    names: list[str],
+    descriptions: dict[str, str],
+    inputs: dict[str, frozenset[str]],
+) -> tuple[str, ...]:
+    """Conservative fallback for a single unsegmented Chinese query, never a route."""
+    # Generic question words and actions aren't independent evidence of a topic.
+    content = re.sub(
+        r"是否|怎么|如何|可以|需要|应该|已有|查看|检查|提取|支持|使用|推荐", " ", question
+    )
+    pairs = [(m.start(), m[1]) for m in re.finditer(r"(?=([一-鿿]{2}))", content)]
+    if len(pairs) < 2:
+        return ()
+    identifiers = re.findall(r"[a-z0-9_]+", question)
+    matches = []
+    for name in names:
+        text = f"{name} {descriptions[name]}".casefold()
+        if not all(term in text or term in inputs[name] for term in identifiers):
+            continue
+        # Two distinct, non-overlapping pairs in both the question and the
+        # description. One shared word, repeated words or a single Han character
+        # cannot by themselves turn an unrelated question into a match.
+        hits = [(i, pair, text.find(pair), text.rfind(pair)) for i, pair in pairs if pair in text]
+        if any(
+            j >= i + 2 and left != right and (end_b >= start_a + 2 or end_a >= start_b + 2)
+            for i, left, start_a, end_a in hits
+            for j, right, start_b, end_b in hits
+        ):
+            matches.append(name)
+    return tuple(matches)
+
+
 def _matching_descriptions(
     descriptions: dict[str, str],
     inputs: dict[str, frozenset[str]],
@@ -1013,6 +1046,8 @@ def _matching_descriptions(
             matches.append(name)
         elif all(term in text or term in inputs[name] for term in terms):
             parameter_matches.append(name)
+    if not matches and not parameter_matches and len(terms) == 1 and re.search(r"[一-鿿]", terms[0]):
+        return _question_matches(terms[0], names, descriptions, inputs)
     return tuple(matches + parameter_matches)
 
 

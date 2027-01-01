@@ -242,7 +242,7 @@ def router_discovery_tools(_handlers) -> list[ToolSpec]:
                     },
                     "query": {
                         "type": "string", "minLength": 1, "maxLength": 128,
-                        "description": "Match all words in tool name, description or exact input field and operation names. Omit tool and tools.",
+                        "description": "Match all words in tool name, description or exact input field and operation names. An unsegmented Chinese question can also match distinct phrases in a description. Omit tool and tools.",
                     },
                     "selections": {
                         "type": "object", "minProperties": 1, "maxProperties": 32,
