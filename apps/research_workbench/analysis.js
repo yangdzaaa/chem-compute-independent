@@ -264,12 +264,78 @@ $("plot-text").addEventListener("input",()=>{
 });
 $("plot-text").addEventListener("change",commitPlotText);
 $("document").addEventListener("change",rebindPlotDraft);
+// Keep only the shape of the verified document, not a second trajectory.
+// Do not add UI metadata to the server's binding.
+const exportShapes = new WeakMap();
+let preset = null;
+function noteExportShape(owner, doc){
+  if (doc?.schema_version !== "chem.compute.molecular-analysis.v1") return;
+  const data = doc.data, frames = data?.atomcoords ?? data?.frames;
+  const count = Array.isArray(frames) && data?.atomnos?.length ? frames.length : 0;
+  exportShapes.set(owner, {count, segment:segmentScope(doc.source)});
+}
+function exportOwner(){
+  if ($("operation").value !== "export_data" || $("document").value !== savedText) return null;
+  const task = $("task").value.trim(), path = pathValue("path"), source = pathValue("source");
+  if (revision?.path === path && !task && !source) return revision;
+  if (!analysisBinding || path || $("engine").value !== analysisBinding.engine) return null;
+  const sameTask = !source && task && task === analysisBinding.task_id;
+  return (sameLog() || sameTask) ? analysisBinding : null;
+}
+function clearPreset(){
+  if (preset && $("output").value === preset.output) $("output").value = "";
+  if (preset && $("parameters").value === preset.parameters) $("parameters").value = "{}";
+  preset = null;
+  $("export-choice").value = "";
+}
+function updateExport(){
+  const owner = exportOwner(), shape = exportShapes.get(owner);
+  if (preset && preset.owner !== owner) clearPreset();
+  $("export-tools").hidden = !shape;
+  if (!shape) return;
+  const {count,segment} = shape;
+  $("export-all").hidden = !count;
+  $("export-all").textContent = "XYZ 全部帧（" + count + "）";
+  $("export-last").hidden = count < 2;
+  const custom = (pathValue("output") && $("output").value !== preset?.output) ||
+    ($("parameters").value !== preset?.parameters && !/^\s*(?:\{\s*\})?\s*$/.test($("parameters").value)) ||
+    !/^\s*(?:\{\s*\})?\s*$/.test($("options").value);
+  $("export-choice").disabled = pending || !!custom;
+  const note = custom ? "已保留手填内容，清空“保存到”及自定义参数和附加选项后可预填。" : "只预填，核对后点击执行。";
+  $("export-note").textContent = note + (segment ? ` 第 ${segment.index+1} 段。` : "") +
+    (count ? ` 末帧索引 ${count-1}（从 0 起），不代表收敛。` : "");
+}
+$("export-choice").addEventListener("change",()=>{
+  const owner = exportOwner(), shape = exportShapes.get(owner), choice = $("export-choice").value;
+  if (!shape || $("export-choice").disabled) return;
+  if (!choice) { clearPreset(); updateExport(); return; }
+  const name = (owner.path || owner.source_path || owner.task_id).split(/[\\/]/).pop();
+  const stem = name.replace(/\.(?:json|log|out|fchk?|hess)$/i,"").replace(/[^\p{L}\p{N} ._-]/gu,"_");
+  const segment = shape.segment ? ".segment-" + (shape.segment.index+1) : "";
+  const suffix = {json:"analysis.json", xlsx:"xlsx", xyz:"frames.xyz", last:"last.xyz"}[choice];
+  const output = (Array.from(stem).slice(0,44).join("").replace(/^[ .]+|[ .]+$/g,"") || "result") + segment + "." + suffix;
+  const parameters = choice === "last" ? JSON.stringify({frame_index:shape.count-1},null,2) : "{}";
+  $("output").value = output;
+  $("parameters").value = parameters;
+  preset = {owner,choice,output,parameters};
+  updateExport();
+});
+for (const id of ["output","parameters","options"]) $(id).addEventListener("input",()=>{
+  // A hand-edited frame index no longer describes the suggested .last.xyz.
+  // A renamed file, in contrast, should still use the requested frame.
+  if (preset && id === "output") preset.output = null;
+  if (preset && (id === "parameters" || (id === "options" && preset.output))) clearPreset();
+  updateExport();
+});
 function fileVersion(path, hash, doc){
   const source = doc?.schema_version === "chem.compute.molecular-analysis.v1" ? doc.source : null;
   const recorded = source?.task_id ? "任务 " + source.task_id : source?.path;
-  return {path, hash, plot:isPlot(doc), recorded};
+  const version = {path, hash, plot:isPlot(doc), recorded};
+  noteExportShape(version, doc);
+  return version;
 }
 function updateControls(){
+  updateExport();
   $("plot-item").disabled = $("plot-text").disabled = pending;
   const path = pathValue("path");
   $("project").disabled = pending;
@@ -305,12 +371,14 @@ function changeProject(){
   commitPlotText();
   generation++;
   if (active) drafts.set(active, {
-    values: Object.fromEntries(fields.map(id => [id, $(id).value])), revision, savedText, analysisBinding, taskOutput, logSegment,
+    values: Object.fromEntries(fields.map(id => [id, $(id).value])), revision, savedText, analysisBinding, taskOutput, logSegment, preset,
   });
   active = $("project").value;
   const draft = drafts.get(active);
   drafts.delete(active);
   analysisBinding = draft?.analysisBinding || null;
+  preset = draft?.preset || null;
+  $("export-choice").value = preset?.choice || "";
   logSegment = draft?.logSegment || null;
   taskOutput = draft?.taskOutput || "";
   revision = draft?.revision || null;
@@ -543,6 +611,11 @@ async function execute(body,automaticLog=false){
       }
     }
     const directImport = body.output_path && ["import","from_task"].includes(body.operation);
+    if (response.status === 409 && body.operation === "export_data" && result.error === "file_revision_conflict") {
+      $("status").textContent = "导出文件已存在或版本已变化，未覆盖。请修改“保存到”后再执行。";
+      $("result").textContent = JSON.stringify(result,null,2);
+      return;
+    }
     if (response.status === 409 && (directImport || ["save", "restore"].includes(body.operation))) {
       $("status").textContent = "文件版本冲突，已保留草稿。可另存到新路径，或核对磁盘版本后重新读取。";
       $("result").textContent = JSON.stringify(result,null,2);
@@ -590,6 +663,7 @@ async function execute(body,automaticLog=false){
             binding.source_path !== (body.operation === "import" ? body.source_path : undefined))
           throw new Error("来源与当前项目不一致。");
         analysisBinding = binding;
+        noteExportShape(binding, loaded);
         taskOutput = recordedOutput(loaded.source,binding.task_id);
         logSegment = binding.source_path ? segmentScope(loaded.source) : null;
         $("task").value = binding.task_id || "";

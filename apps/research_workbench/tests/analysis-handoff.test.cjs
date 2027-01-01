@@ -24,7 +24,7 @@ async function open(query, failures=[], data={ atomnos:[1] }) {
       calls.push({ url, body });
       const error = failures.shift();
       if (error) return {ok:false,status:400,json:async()=>({error})};
-      const doc = { analysis_id:"analysis.a", engine:body.engine || "orca", data };
+      const doc = { schema_version:"chem.compute.molecular-analysis.v1", analysis_id:"analysis.a", engine:body.engine || "orca", data };
       const binding = { project_id:url.split("/")[3], engine:doc.engine, analysis_id:doc.analysis_id, segment_index:body.segment_index };
       const result = body.operation === "from_task" ? { result:doc, analysis_binding:{...binding, task_id:body.task_id} }
         : body.operation === "import" ? { document:doc, analysis_binding:{...binding, source_path:body.source_path} }
@@ -635,4 +635,64 @@ test("a saved import pending readback cannot overwrite a different project or a 
   assert.equal(context.location.searchParams.get("file"),"first.json");
   get("project").value="B";context.changeProject();
   assert.equal(get("document").value,"project B");
+});
+
+test("molecular export presets suggest only the bound document, never write or carry frames to a new source", async () => {
+  const data = {atomnos:[1],atomcoords:[[[0,0,0]],[[0,0,1]]]};
+  for (const query of ["file=samples%2Ftrial.log","task=trial","file=trial.json"]) {
+    const {get,calls,context} = await open(query,[],data);
+    const choose = id => { get("export-choice").value=id; get("export-choice").listeners.change(); };
+    assert.equal(get("export-tools").hidden,true);
+    get("operation").value="export_data"; context.chooseOperation(); context.updateControls();
+    assert.equal(get("export-tools").hidden,false);
+    assert.match(get("export-note").textContent,/末帧索引 1.*不代表收敛/);
+    choose("last");
+    const last=context.requestBody();
+    assert.equal(last.output_path,"trial.last.xyz");
+    assert.equal(last.parameters.frame_index,1);
+    assert.equal((last.analysis_binding || last.document_binding).project_id,"A");
+    choose("xyz");
+    assert.equal(context.requestBody().parameters.frame_index,undefined);
+    assert.equal(context.requestBody().output_path,"trial.frames.xyz");
+    choose("xlsx");
+    assert.equal(context.requestBody().format,"xlsx");
+    choose("json");
+    assert.equal(context.requestBody().output_path,"trial.analysis.json");
+    assert.equal(calls.length,1);
+    choose("last");
+    get("task").value="different"; get("task").listeners.input();
+    assert.equal(get("export-tools").hidden,true);
+    assert.equal(get("output").value,"");
+    assert.equal(get("parameters").value,"{}");
+    assert.equal(calls.length,1);
+  }
+});
+
+test("editable export suggestions keep manual fields and invalidate a last-frame name after a frame edit", async () => {
+  const {get,context} = await open("task=sample",[],{atomnos:[1],atomcoords:[[[0,0,0]],[[0,1,0]]]});
+  const pick=()=>{get("export-choice").value="last";get("export-choice").listeners.change();};
+  const write=(id,value)=>{get(id).value=value; get(id).listeners.input();};
+  get("operation").value="export_data"; context.chooseOperation(); context.updateControls(); pick();
+  write("parameters",'{"frame_index":0}');
+  assert.equal(get("output").value,"");
+  assert.equal(get("export-choice").disabled,true);
+  write("output","manual.xyz"); pick();
+  assert.equal(context.requestBody().parameters.frame_index,0);
+  assert.equal(context.requestBody().output_path,"manual.xyz");
+  write("output","");write("parameters","{}"); pick();
+  write("output",""); write("output","renamed.xyz");
+  assert.equal(context.requestBody().parameters.frame_index,1);
+  get("project").value="B"; context.changeProject();
+  assert.equal(get("output").value,"");
+  get("project").value="A"; context.changeProject();
+  assert.equal(get("output").value,"renamed.xyz");
+  assert.equal(context.requestBody().parameters.frame_index,1);
+  assert.equal(get("export-choice").value,"last");
+  write("options",'{"base_sha256":"manual"}');
+  assert.equal(get("export-choice").disabled,true);
+  assert.equal(get("options").value,'{"base_sha256":"manual"}');
+  const empty=await open("task=no-frames");
+  empty.get("operation").value="export_data"; empty.context.updateControls();
+  assert.equal(empty.get("export-all").hidden,true);
+  assert.equal(empty.get("export-last").hidden,true);
 });

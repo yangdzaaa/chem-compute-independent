@@ -20,6 +20,16 @@
 <label>已分析任务<input id="task" placeholder="选择任务后自动带入"></label>
 <label>原始结果路径<input id="source" placeholder="03_计算/water/water.out"></label>
 <label>分析或场景文件<input id="path" placeholder="04_分析/water.analysis.json"></label>
+<div id="export-tools" hidden>
+<label>导出预填<select id="export-choice">
+<option value="">自定义</option>
+<option value="xlsx">Excel 科学量表</option>
+<option value="json">JSON 完整数据</option>
+<option value="xyz" id="export-all">XYZ 全部帧</option>
+<option value="last" id="export-last">XYZ 最后记录帧</option>
+</select></label>
+<small id="export-note"></small>
+</div>
 <label>保存到<input id="output" placeholder="04_分析/water.scene.json"></label>
 <label>出图文件名<input id="stem" placeholder="04_分析/water"></label>
 </div>
