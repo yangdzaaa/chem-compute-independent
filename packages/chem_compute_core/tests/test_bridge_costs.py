@@ -890,6 +890,36 @@ def test_accounting_observations_stdio(tmp_path):
         done = call_mcp_tool(process, tool, request, 23)["efficiency"]
         assert done["dft_core_hours_per_valid"] == 2
         assert done["cost_per_valid_result_bounds"]["gpu_hours"] == [1, 1]
+        # Without SLUID a requeue used to erase the timed-out allocation:
+        # 2 core-hours per valid result instead of requiring separate attempts.
+        for row in (job, older, latest):
+            row.pop("SLUID")
+        older.update(JobState="TIMEOUT", Restarts="0")
+        latest.update(RestartCnt="1")
+        conflict = call_mcp_tool(process, tool, request, 24)
+        assert conflict["reason"] == "scheduler_accounting_observation_identity_mismatch"
+        assert "efficiency" not in conflict
+        # Explicit, distinct allocation receipts retain the first charge.
+        first = dict(task, scheduler_receipt=dict(older, SLUID="first"),
+                     queue_episodes=[dict(episode_id=1, queued_s=0, started_s=10)])
+        first.pop("accepted")
+        first.pop("result_id")
+        retry = dict(task, attempt=2, scheduler_receipt=dict(latest, SLUID="retry"),
+                     queue_episodes=[dict(episode_id=2, queued_s=20, started_s=35)])
+        ledger = dict(request, tasks=[retry, first, first])
+        billed = call_mcp_tool(process, tool, ledger, 27)["efficiency"]
+        assert billed["dft_core_hours_per_valid"] == 3 and billed["unique_valid"] == 1
+        assert billed["queue_s_bounds"] == [25, 25]
+        first["scheduler_receipt"].pop("ElapsedRaw")
+        partial = call_mcp_tool(process, tool, ledger, 28)["efficiency"]
+        assert partial["dft_core_hours_per_valid"] is None
+        assert partial["dft_core_hours_per_valid_bounds"] == [2, None]
+        older.update(JobState="PENDING", Restarts="01", Start="2025-01-01T01:00:00")
+        latest.update(StartTime="2025-01-01T02:00:00")
+        assert call_mcp_tool(process, tool, request, 25)["efficiency"]["dft_core_hours_per_valid"] == 2
+        older["JobState"] = "RUNNING"
+        assert call_mcp_tool(process, tool, request, 26)["reason"] == conflict["reason"]
+        older["Start"] = latest["StartTime"]
         older["WorkDir"] = "/other"
         assert (
             call_mcp_tool(process, tool, request, 8)["reason"]

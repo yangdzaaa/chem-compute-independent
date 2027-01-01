@@ -708,6 +708,21 @@ def _scheduler_observation(job):
                 by_time[stamp] = obs
     if not by_time:
         raise ValueError("scheduler_accounting_observation_missing_at_cutoff")
+    # A newer cumulative sample can supersede an older one only within the
+    # same allocation. Legacy exports may lack SLUID or omit restart counters
+    # on intermediate reads. Never collapse a billed retry into a prior run.
+    if _identity_mismatch(job, *by_time.values()):
+        raise ValueError("scheduler_accounting_observation_identity_mismatch")
+    attempt = {}
+    for sample in by_time.values():
+        if _different_attempt(attempt, sample):
+            raise ValueError("scheduler_accounting_observation_identity_mismatch")
+        if counters := _restart_counts(sample):
+            attempt["restarts"] = next(iter(counters))
+        for field, aliases in _attempt_times(sample):
+            for key in aliases:
+                if _allocation_stamp(sample.get(key)):
+                    attempt.setdefault(field, sample[key])
     return by_time[max(by_time)]
 
 
@@ -725,21 +740,26 @@ def _allocation_stamp(value: object) -> tuple[datetime, int] | None:
     return stamp, min(6, len(match[1] or ""))
 
 
-def _different_attempt(identity: Mapping[str, object], job: Mapping[str, object]) -> bool:
-    """Compare a project scheduler binding, not workflow/segment wall times."""
-    counts = {
+def _restart_counts(source: Mapping[str, object]) -> set[str]:
+    return {
         str(value).lstrip("0") or "0"
-        for source in (identity, job)
         for key in ("restarts", "Restarts", "RestartCnt") if (value := source.get(key)) is not None
         and re.fullmatch("[0-9]+", str(value)) and str(value) not in {"4294967294", "4294967295"}
     }
-    if len(counts) > 1:
+
+
+def _attempt_times(job):
+    yield "submit_time", ("SubmitTime", "Submit")
+    # Backfill forecasts move while a job waits.
+    if _state_label(job.get("JobState")) not in {"PENDING", "REQUEUED", "REQUEUE_FED", "REQUEUE_HOLD"}:
+        yield "start_time", ("StartTime", "Start")
+
+
+def _different_attempt(identity: Mapping[str, object], job: Mapping[str, object]) -> bool:
+    """Compare a project scheduler binding, not workflow/segment wall times."""
+    if len(_restart_counts(identity) | _restart_counts(job)) > 1:
         return True
-    for field, aliases in (("submit_time", ("SubmitTime", "Submit")), ("start_time", ("StartTime", "Start"))):
-        if field == "start_time" and _state_label(job.get("JobState")) in {
-            "PENDING", "REQUEUED", "REQUEUE_FED", "REQUEUE_HOLD",
-        }:
-            continue  # Backfill forecasts move while a job waits.
+    for field, aliases in _attempt_times(job):
         expected = _allocation_stamp(identity.get(field))
         if not expected:
             continue
