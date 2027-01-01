@@ -1122,6 +1122,7 @@ def _adsorption_summary(row):
                     "needs_dft",
                     "height_change_A",
                     "force_drop_fraction",
+                    "active_force_endpoints_eV_A",
                     "endpoint_contact_state",
                     "endpoint_graph_matches_initial",
                     "endpoint_has_more_fragments",

@@ -668,8 +668,12 @@ def trajectory(initial, final, p, snapshots):
         path += float(np.linalg.norm(vectors))
         current = describe(a, p)
         contact_history_complete &= "contacts" not in current["incomplete"]
-        if "active_max" in sample:
-            fmax.append(sample["active_max"])
+        if sample.get("active_max") is not None:
+            value = sample["active_max"]
+            if (not isinstance(value, (float, int, np.floating, np.integer)) or isinstance(value, bool)
+                    or not np.isfinite(float(value)) or value < 0):
+                raise ValueError("invalid_active_force_maximum")
+            fmax.append(float(value))
         changes = []
         known_graphs = "bonds" not in previous["incomplete"] and "bonds" not in current["incomplete"]
         # Both frames use the same atom order and range policy. A missing
@@ -723,6 +727,11 @@ def trajectory(initial, final, p, snapshots):
             )
         previous = current
         prev = a.positions
+    # The first/last recorded force need not belong to the supplied endpoints.
+    first_force = fmax[0] if (
+        samples[0].get("active_max") is not None and np.array_equal(samples[0]["positions"], initial.positions)
+    ) else None
+    final_force = fmax[-1] if samples[-1].get("active_max") is not None else None
     shift = np.average(aligned[ads], axis=0, weights=a.get_masses()[ads])
 
     def rmsd(ids):
@@ -767,8 +776,9 @@ def trajectory(initial, final, p, snapshots):
         "step_max_A": step_max if snapshots else None,
         "configuration_path_A": path if snapshots else None,
         "active_force_max_eV_A": fmax,
-        "force_drop_fraction": 1 - fmax[-1] / fmax[0]
-        if fmax and fmax[0] > p.get("force_floor", 0)
+        "active_force_endpoints_eV_A": {"initial": first_force, "final": final_force},
+        "force_drop_fraction": 1 - final_force / first_force
+        if first_force is not None and final_force is not None and first_force > max(0, p.get("force_floor", 0))
         else None,
         "needs_dft": True,
     }

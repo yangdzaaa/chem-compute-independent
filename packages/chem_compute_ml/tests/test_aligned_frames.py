@@ -531,6 +531,37 @@ def test_endpoint_keeps_intact_graph_after_contact_loss(call):
     assert unknown["pose_changes"]["orientation_change_deg"]["exceeds_limit"] is None
 
 
+def test_endpoint_force_progress_without_contact_or_convergence_claims(call):
+    from ase import Atoms
+    from chem_compute_ml.adsorption import trajectory
+
+    start = Atoms("CuH", positions=[[0, 0, 0], [0, 0, 1.5]], cell=[5, 5, 12], pbc=[True, True, False])
+    final = start.copy()
+    final.positions[1, 2] = 3.
+    policy = dict(adsorbate_indices=[1], ranges={"Cu-H": [.6, 1.25]})
+    snapshots = [dict(positions=a.positions.tolist(), active_max=value) for a, value in ((start, 2.), (final, .5))]
+    health = trajectory(start, final, policy, snapshots)
+    assert health["force_drop_fraction"] == .75
+    for incomplete in (snapshots[:1], snapshots[1:]):
+        assert trajectory(start, final, policy, incomplete)["force_drop_fraction"] is None
+    req = plan()
+    origin = req["abc_plan"]["origins"][0]
+
+    def frame(a):
+        return dict(geometry=dict(species=["Cu", "H"], cell_angstrom=a.cell.tolist(),
+                                  positions_angstrom=a.positions.tolist(), pbc=a.pbc.tolist()),
+                    active_mask=[[False]*3, [True]*3])
+
+    origin.update(adsorbate="H", initial=frame(start), adsorption=policy, relaxed=[
+        dict(**frame(final), initial_hash=digest(frame(start)), trajectory=health,
+             optimizer_steps=1, optimizer_converged=False),
+    ])
+    evidence = call(req)["abc"]["structures"][-1]["endpoint_evidence"]
+    assert evidence["optimizer"]["force_decreased"] and not evidence["optimizer"]["converged"]
+    assert evidence["contact_loss_observed"] and evidence["original_label_retained"]
+    assert evidence["retain_as_alternative"]
+
+
 def test_attempt_history(call):
     req = plan()
     start = call(req)["abc"]["paired"]["origins"][0]["initial_hash"]
