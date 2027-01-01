@@ -402,6 +402,17 @@ def create_workbench_app(service: WorkbenchService) -> Starlette:
         operation, path = body["operation"], body.get("path")
         if operation == "save":
             return JSONResponse(plots.save(path, ScientificPlot.model_validate(body["document"]), base_sha256=body.get("base_sha256")))
+        if operation == "read_revision":
+            # Resolve only through this project's path-scoped revision list.
+            # Return the original bytes, not a normalized or restored document.
+            raw = await run_in_threadpool(project.files.read_revision, path, body["revision_id"])
+            if hashlib.sha256(raw).hexdigest() != body.get("sha256"):
+                return JSONResponse({"error": "plot_revision_mismatch"}, status_code=409)
+            try:
+                await run_in_threadpool(ScientificPlot.model_validate_json, raw)
+            except ValueError:
+                return JSONResponse({"error": "invalid_plot_revision"}, status_code=400)
+            return Response(raw, media_type="application/json", headers={"Cache-Control": "no-store"})
         document, revision = await run_in_threadpool(plots.load, path)
         if operation == "load":
             return JSONResponse({"status": "ok", "document": document.model_dump(mode="json"), "sha256": revision})

@@ -797,3 +797,32 @@ def test_task_download_checks_whole_file_membership_and_limits(setup):
         calls = iter((record, {**record, "calculation_id": "next"}))
         application.task = lambda task: next(calls)
         assert client.get(url, params=params).status_code == 409
+
+
+def test_plot_revision_reads_original_bytes_without_restoring(setup):
+    import json
+
+    service, project, _ = setup
+    path = "one.json"
+    plot = {"schema_version": "chem.compute.scientific-plot.v1", "figure_id": "test", "title": "First",
+            "kind": "line", "x_axis": {"label": "Step"}, "y_axis": {"label": "Energy", "unit": "eV"},
+            "datasets": [{"dataset_id": "a", "label": "Curve A", "points": [{"x": 1, "y": -2}],
+                          "y_unit": "eV", "source": {"task_id": "old"}}]}
+    raw = json.dumps(plot, indent=3).encode() + b"\n"
+    (project.root / path).write_bytes(raw)
+    sha = hashlib.sha256(raw).hexdigest()
+    with TestClient(create_workbench_app(service), base_url="http://127.0.0.1") as client:
+        url = f"/api/projects/{project.id}/plots"
+        assert client.post(url, json={"operation": "save", "path": path, "base_sha256": sha,
+                                      "document": {**plot, "title": "New"}}).status_code == 200
+        versions = project.files.list_revisions(path)
+        current = (project.root / path).read_bytes()
+        old = next(item for item in versions if item["sha256"] == sha)
+        request = {"operation": "read_revision", "path": path, "revision_id": old["id"], "sha256": sha}
+        response = client.post(url, json=request)
+        assert response.status_code == 200 and response.content == raw
+        assert client.post(url, json={**request, "sha256": "f" * 64}).status_code == 409
+        assert client.post(url, json={**request, "path": "unrelated.json"}).status_code == 404
+        assert client.post(url, json={**request, "revision_id": "missing"}).status_code == 404
+        assert project.files.list_revisions(path) == versions
+        assert (project.root / path).read_bytes() == current

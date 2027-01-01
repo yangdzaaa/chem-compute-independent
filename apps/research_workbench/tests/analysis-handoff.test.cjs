@@ -445,3 +445,37 @@ test("native plot saves validate before replacing a version, ordinary JSON still
   assert.equal(sent[2][0],"/api/projects/A/analysis");
   assert.equal(sent[2][1].base_sha256,null);
 });
+
+test("read-only plot history ignores late replies and leaves current draft and version unchanged", async () => {
+  const {get,context}=await open("");
+  const path="series.plot.json", schema_version="chem.compute.scientific-plot.v1";
+  get("path").value=path;
+  context.fetch=async()=>({ok:true,json:async()=>({status:"ok",document:{schema_version},sha256:"current"})});
+  await context.execute({operation:"load",path});
+  const draft=JSON.stringify({schema_version,title:"unsaved"});
+  get("document").value=draft;
+  let select,info;
+  context.document.createElement=()=>({add(){},setAttribute(){},replaceChildren(){},append(){},
+    addEventListener(name,fn){this[name]=fn;},isConnected:true});
+  get("artifacts").append=(a,b)=>{select=a;info=b;};
+  const revisions=["earlier","later"].map(id=>({id,sha256:id,created:"2022-04-05"}));
+  context.fetch=async()=>({ok:true,json:async()=>({status:"ok",revisions:[{id:"delete",sha256:null},...revisions]})});
+  await context.execute({operation:"revisions",path});
+  const pending=[];
+  context.fetch=async(url,init)=>{
+    const body=JSON.parse(init.body);
+    assert.equal(url,"/api/projects/A/plots");
+    assert.deepEqual(body,{operation:"read_revision",path,revision_id:body.sha256,sha256:body.sha256});
+    return new Promise(resolve=>pending.push(()=>resolve({ok:true,blob:async()=>new Blob([JSON.stringify({
+      schema_version,title:body.sha256,x_axis:{unit:"nm"},y_axis:{unit:"f"},datasets:[{label:"IR"}]})])})));
+  };
+  select.value="0";const first=select.change();
+  select.value="1";const second=select.change();
+  pending[1]();await second;
+  pending[0]();await first;
+  assert.match(info.textContent,/只读.*later.*nm.*IR/);
+  assert.equal(JSON.parse(get("result").textContent).title,"later");
+  assert.equal(get("document").value,draft);
+  assert.equal(context.saveRequest().base_sha256,"current");
+  context.clearResults();
+});

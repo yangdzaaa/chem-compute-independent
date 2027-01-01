@@ -50,7 +50,59 @@ function showHint(){
   $("hint").textContent = "路径相对于当前项目。原子、振动模式和结构帧编号从 0 开始；图形和场景保存后可以继续编辑。";
 }
 $("operation").addEventListener("change",chooseOperation);
+let plotDownload = "";
+function releasePlot(){
+  if (plotDownload) URL.revokeObjectURL(plotDownload);
+  plotDownload = "";
+}
+function showPlotHistory(project, path, revisions){
+  // Deletions remain in the raw history but have no file to open.
+  const versions = revisions.filter(item => item?.id && typeof item.sha256 === "string" && item.sha256);
+  if (!versions.length) return;
+  const select = document.createElement("select"), info = document.createElement("span");
+  select.setAttribute("aria-label","只读查看科学图版本");
+  select.add(new Option("只读查看科学图版本…",""));
+  versions.forEach((item,index) => {
+    const label = item.action === "original" ? "原始" : item.action === "restore" ? "恢复" : "记录";
+    const current = item.sha256 === revision.hash ? " · 与已读版相同" : "";
+    select.add(new Option(`${label} · ${new Date(item.created).toLocaleString()} · ${item.sha256.slice(0,10)}${current}`, String(index)));
+  });
+  $("artifacts").append(select, info);
+  const listText = $("result").textContent;
+  let sequence = 0;
+  select.addEventListener("change",async () => {
+    const request = ++sequence;
+    const current = () => select.isConnected && request === sequence && active === project;
+    releasePlot();
+    $("result").textContent = listText;
+    info.replaceChildren();
+    if (!select.value) return;
+    const version = versions[Number(select.value)];
+    info.textContent = "正在读取…";
+    try {
+      const response = await fetch(`/api/projects/${encodeURIComponent(project)}/plots`,{
+        method:"POST",headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({operation:"read_revision",path,revision_id:version.id,sha256:version.sha256})});
+      if (!response.ok) throw new Error("plot_revision_unavailable");
+      const blob = await response.blob();
+      const text = await blob.text(), plot = JSON.parse(text);
+      if (!current()) return;
+      const series = plot.datasets.map(row =>
+        [row.label, row.source?.task_id, row.style?.visible === false ? "隐藏" : ""].filter(Boolean).join(" · "));
+      info.textContent = ["只读，未替换编辑区", plot.title, plot.x_axis.unit, plot.y_axis.unit, ...series].filter(Boolean).join(" ｜ ") + " ";
+      const link = document.createElement("a");
+      link.href = plotDownload = URL.createObjectURL(blob);
+      link.download = path.split("/").pop().replace(/\.json$/i,"") + "." + version.sha256.slice(0,10) + ".json";
+      link.textContent = "下载此版本 JSON";
+      info.append(link);
+      $("result").textContent = text;
+    } catch {
+      if (current()) info.textContent = "未取得有效的科学图版本，已保留编辑区与当前文件。";
+    }
+  });
+}
 function clearResults(){
+  releasePlot();
   $("energies").replaceChildren();
   $("artifacts").replaceChildren();
   $("result").textContent = "";
@@ -433,6 +485,8 @@ async function execute(body,automaticLog=false){
       const link=document.createElement("a");link.href=url;link.textContent=artifact.path;link.download="";$("artifacts").append(link);
       if(/\.(png|gif)$/i.test(artifact.path)){const img=document.createElement("img");img.src=url;img.alt=artifact.path;$("artifacts").append(img);}
     }
+    if (body.operation === "revisions" && revision?.plot && revision.path === body.path && result.revisions?.length)
+      showPlotHistory(project,body.path,result.revisions);
     const plot = result.plot || result.result?.plot;
     const savedSpectrum = spectra.has(body.operation) && ["ok","saved"].includes(result.status) &&
       plot?.status === "saved" && plot.path === body.plot_path;
