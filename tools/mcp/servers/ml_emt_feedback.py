@@ -13,7 +13,15 @@ from chem_compute_ml.grouped_regression import GroupedRegression
 from chem_compute_ml.matrix_regression import digest
 
 from servers.ml_data import _check_dataset_paths
-from servers.ml_reopen import SavedRegression, _read_project_json, _receipt, read_table
+from servers.ml_reopen import (
+    SavedRegression,
+    _read_project_json,
+    _receipt,
+    parity_report,
+    read_feedback,
+    read_table,
+)
+from servers.ml_selection_handoff import EmtReuse, EmtRound
 
 _REFERENCE = "ASE_EMT_neutral_periodic_no_medium_v1"
 
@@ -143,8 +151,49 @@ def _update(
                 original_file_sha256=table.expected_file_sha256, remaining_candidates=remaining)
 
 
+def _reuse(
+    project: Path, archive: EmtRound, binding: JsonDict, method: JsonDict,
+) -> tuple[JsonDict, str]:
+    """Reuse only labels already admitted in a verified before/after round, never an expired raw screen."""
+    report = parity_report(project, dict(
+        operation="grouped_parity_v1", scope="independent_test", feedback_round=True,
+        compare_to=archive.before, feedback_evidence=archive.feedback, **archive.after.model_dump(),
+    ))
+    saved = read_feedback(project, archive.feedback)
+    evidence = saved["evidence"]
+    plan = saved["plan"]
+    if (not isinstance(evidence, dict) or not isinstance(plan, dict)
+            or evidence["calculator"] != method or evidence["reference"] != _REFERENCE
+            or report["feedback_round"]["plan_sha256"] != plan["plan_sha256"]):
+        raise ValueError("emt_reuse_requires_matching_method_and_reference")
+    prior = {row["sample_id"]: row for row in plan["selected"]}
+    source = dict(
+        plan_sha256=plan["plan_sha256"], evidence_sha256=evidence["evidence_sha256"],
+        before_file_sha256=archive.before.expected_file_sha256, after_file_sha256=archive.after.expected_file_sha256,
+        feedback_file_sha256=archive.feedback.expected_file_sha256,
+    )
+    observations = {}
+    for key, item in binding["items"].items():
+        if key not in prior:
+            raise ValueError("emt_reuse_missing_archived_label:" + key)
+        if any(prior[key][k] != item["selection"][k] for k in (
+            "parent_id", "material_id", "task_id", "element", "structure_sha256", "source_sha256",
+        )):
+            raise ValueError("emt_reuse_source_identity_mismatch:" + key)
+        # Replay the original geometry manifest, not the new model's acquisition plan.
+        manifest = _call(project, key, item, plan["plan_sha256"])["arguments"]["manifest"]
+        obs = evidence["observations"][key]
+        if "reused_from" in obs:
+            raise ValueError("emt_reuse_supply_original_calculation_round:" + key)
+        if (obs["manifest_sha256"] != manifest["content_sha256"]
+                or obs["snapshot_sha256"] != manifest["candidates"][0]["structure_sha256"]):
+            raise ValueError("emt_reuse_manifest_mismatch:" + key)
+        observations[key] = dict(obs, reused_from=source)
+    return observations, evidence["results_file_sha256"]
+
+
 def emt_feedback(
-    project: Path, original: JsonDict, artifact: JsonDict, binding: JsonDict, source: Literal["prepare"] | SavedRegression,
+    project: Path, original: JsonDict, artifact: JsonDict, binding: JsonDict, source: Literal["prepare"] | SavedRegression | EmtReuse,
 ) -> JsonDict:
     from servers.vasp_modeling_tools import _emt_identity
 
@@ -159,24 +208,29 @@ def emt_feedback(
     if binding["blocked"] or not binding["items"]:
         raise ValueError("emt_feedback_requires_all_selected_structures")
     items = binding["items"]
-    calls = {key: _call(project, key, item, binding["plan_sha256"]) for key, item in items.items()}
-    if source == "prepare":
-        return dict(calls=calls, calculator=method, executed=False, reference=_REFERENCE)
-    results = _read_project_json(project, source)
-    if results.keys() != calls.keys():
-        raise ValueError("emt_feedback_requires_exact_selected_results")
-    observations = {
-        key: _energy(key, call, results[key], method["model_version"]) for key, call in calls.items()
-    }
+    if isinstance(source, EmtReuse):
+        observations, results_sha = _reuse(project, source.reuse_round, binding, method)
+    else:
+        calls = {key: _call(project, key, item, binding["plan_sha256"]) for key, item in items.items()}
+        if source == "prepare":
+            return dict(calls=calls, calculator=method, executed=False, reference=_REFERENCE)
+        results = _read_project_json(project, source)
+        if results.keys() != calls.keys():
+            raise ValueError("emt_feedback_requires_exact_selected_results")
+        observations = {
+            key: _energy(key, call, results[key], method["model_version"]) for key, call in calls.items()
+        }
+        results_sha = source.expected_file_sha256
     preview = _update(project, original, items, observations, digest(method))
     evidence = dict(
         plan_sha256=binding["plan_sha256"], artifact_sha256=binding["artifact_sha256"],
-        calculator=method, reference=_REFERENCE, results_file_sha256=source.expected_file_sha256,
+        calculator=method, reference=_REFERENCE, results_file_sha256=results_sha,
         observations=observations, original_file_sha256=preview["original_file_sha256"],
         updated_file_sha256=preview["rows"]["expected_file_sha256"],
     )
     return dict(
         **evidence, evidence_sha256=digest(evidence), csv_preview=preview,
+        reused_sample_ids=sorted(observations) if isinstance(source, EmtReuse) else [],
         origin_authenticated=False, files_written=False, retrained=False,
         scope="ASE EMT per-cell potential energies only. Receipt integrity, not issuer authentication or DFT.",
     )

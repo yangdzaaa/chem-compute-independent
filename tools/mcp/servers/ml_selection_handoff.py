@@ -33,6 +33,20 @@ class SelectionSource(BaseModel):
     )
 
 
+class EmtRound(BaseModel):
+    """Archived training pair and the corresponding mixed-table feedback evidence."""
+
+    model_config = SelectionSource.model_config
+    before: SavedRegression
+    after: SavedRegression
+    feedback: SavedRegression
+
+
+class EmtReuse(BaseModel):
+    model_config = SelectionSource.model_config
+    reuse_round: EmtRound
+
+
 class SelectionStructures(BaseModel):
     """Reuse original DOS samples or the pinned mixed CSV. Preview only."""
 
@@ -46,8 +60,8 @@ class SelectionStructures(BaseModel):
         default_factory=list,
         description="Further project-local DOS workdirs with samples. Multibatch previews rehash selected XML.",
     )
-    emt_feedback: Literal["prepare"] | SavedRegression | None = Field(
-        default=None, description="Mixed CSV only. Prepare local EMT calls or check pinned results by sample ID.",
+    emt_feedback: Literal["prepare"] | SavedRegression | EmtReuse | None = Field(
+        default=None, description="Mixed CSV only. Prepare local EMT calls or check pinned results by sample ID, or reuse an accepted round.",
     )
     task_family: Literal["static", "relax"]
     periodic_boundary_flags: list[bool] = Field(min_length=3, max_length=3)

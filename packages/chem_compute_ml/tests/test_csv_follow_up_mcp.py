@@ -192,6 +192,8 @@ def test_emt_receipt_feedback_by_sample_not_result_order(workflow: tuple[Path, I
     assert "exact_selected_results" in submit({first: complete[first]})["message"]
     assert "receipt_mismatch" in submit({first: complete[second], second: complete[first]})["message"]
     assert "successful_local" in submit({**complete, first: dict(complete[first], backend="local_mlip")})["message"]
+    assert "successful_local" in submit({**complete, first: dict(complete[first], unit="eV/atom")})["message"]
+    assert "successful_local" in submit({**complete, first: dict(complete[first], backend_version="unknown")})["message"]
     assert "receipt_mismatch" in submit({**complete, first: dict(complete[first], ranking=[])})["message"]
     returned = submit(complete)
     result = returned["receipt"]["emt_feedback"]
@@ -205,7 +207,24 @@ def test_emt_receipt_feedback_by_sample_not_result_order(workflow: tuple[Path, I
     for key, response in complete.items():
         assert labels[key] == response["prescreen_receipt"]["candidate_scores"][0]["score"]
     record = dict(plan=returned["receipt"]["candidate_table"]["follow_up"], feedback=result)
+    original = _save(project / "original-round.json", record)
     _check_round(ml, project, body["arguments"]["request"]["artifact"], record, again)
+    # A smaller budget: only one of the two previously admitted labels is wanted.
+    archive = dict(
+        before=body["arguments"]["request"]["artifact"], after=_save(project / "refit.json", again),
+        feedback=original,
+    )
+    query = body["arguments"]["request"]
+    query["candidates"]["follow_up"]["budget"] = 1
+    plan = ml(query)["receipt"]["candidate_table"]["follow_up"]
+    opts = body["arguments"]["selection_structures"]
+    opts.update(expected_plan_sha256=plan["plan_sha256"], emt_feedback=dict(reuse_round=archive))
+    reused = route(body)["receipt"]["emt_feedback"]
+    assert reused["reused_sample_ids"] == [first]
+    assert reused["observations"][first]["energy_ev"] == labels[first]
+    assert reused["csv_preview"]["remaining_candidates"] == 12
+    archive["feedback"] = _save(project / "corrupt.json", record)
+    assert "evidence_mismatch" in route(body)["message"]
     for row in rows:
         row["reference"] = "aqueous"
     assert "matching_neutral_periodic" in route(prepare())["message"]

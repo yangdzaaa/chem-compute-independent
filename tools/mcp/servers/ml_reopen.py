@@ -108,6 +108,17 @@ class GroupedParity(SavedRegression):
     plot: Literal["parity", "absolute_error"] = "parity"
 
 
+def read_feedback(project: Path, source: SavedRegression) -> JsonDict:
+    stored = _read_project_json(project, source)
+    if "receipt" in stored:
+        stored = _receipt(stored, operation="predict_grouped_v1")
+    return dict(
+        plan=stored["candidate_table"]["follow_up"] if "candidate_table" in stored else stored["plan"],
+        evidence=stored["emt_feedback"] if "emt_feedback" in stored else stored["feedback"],
+        file_sha256=source.expected_file_sha256,
+    )
+
+
 def parity_report(project: Path, request: JsonDict) -> JsonDict:
     options = GroupedParity.model_validate(request)
     if options.plot == "absolute_error" and options.export_format != "svg":
@@ -133,14 +144,7 @@ def parity_report(project: Path, request: JsonDict) -> JsonDict:
             raise ValueError("feedback_comparison_requires_independent_test_and_parent")
         for fit in (receipt, comparison[0]):
             _validated_training(fit, fit["artifact_sha256"])
-        stored = _read_project_json(project, options.feedback_evidence)
-        if "receipt" in stored:
-            stored = _receipt(stored, operation="predict_grouped_v1")
-        feedback = dict(
-            plan=stored["candidate_table"]["follow_up"] if "candidate_table" in stored else stored["plan"],
-            evidence=stored["emt_feedback"] if "emt_feedback" in stored else stored["feedback"],
-            file_sha256=options.feedback_evidence.expected_file_sha256,
-        )
+        feedback = read_feedback(project, options.feedback_evidence)
     table_sha = None
     if options.source_table is not None:
         source = options.source_table

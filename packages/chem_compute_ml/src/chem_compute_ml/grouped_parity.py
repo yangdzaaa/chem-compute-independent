@@ -532,12 +532,14 @@ def _mixed_feedback_link(current: JsonDict, previous: JsonDict, saved: JsonDict)
             or any(row[k] != source[k] for k in ("species", "rotation_group", "material_class"))
         ):
             raise ValueError("mixed_feedback_label_or_source_mismatch:" + key)
+    reused = sorted(key for key in chosen if "reused_from" in observations[key])
     return dict(
         completed=sorted(chosen), plan_sha256=plan["plan_sha256"], evidence_file_sha256=saved["file_sha256"],
         previous_artifact_sha256=previous["artifact_sha256"], current_artifact_sha256=current["artifact_sha256"],
         training_rows_before=previous["dataset_version"]["partitions"]["train"]["count"],
         training_rows_after=current["dataset_version"]["partitions"]["train"]["count"],
         prior_plan_budget=plan["budget"], prior_plan_count=len(chosen),
+        **({"reused_sample_ids": reused} if reused else {}),
         scope="Retained model and feedback evidence only. Not a fresh test, issuer verification or authorization.",
     )
 
