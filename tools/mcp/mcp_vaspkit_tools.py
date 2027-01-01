@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import posixpath
+import re
 from pathlib import Path, PurePosixPath
 
 from chem_compute_core.text_hygiene import write_text_lf
@@ -398,28 +399,27 @@ def vtst_run_script(arguments: JsonDict) -> JsonDict:
 
 
 def vaspkit_generate_kpoints(arguments: JsonDict) -> JsonDict:
-    workdir = Path(str(arguments["workdir"])).resolve()
-    mode = str(arguments["mode"]).lower().replace("_", "-")
-    mesh = [int(value) for value in arguments.get("mesh") or [1, 1, 1]]
-    if mode in {"gamma", "gamma-only"}:
-        mesh = [1, 1, 1]
-        content = "Gamma\n0\nGamma\n1 1 1\n0 0 0\n"
-    elif mode in {"monkhorst", "monkhorst-pack", "mp"}:
-        content = f"Monkhorst-Pack\n0\nMonkhorst-Pack\n{mesh[0]} {mesh[1]} {mesh[2]}\n0 0 0\n"
-    elif mode in {"slab", "slab-2d", "2d"}:
-        mesh[2] = 1
-        content = f"Slab 2D\n0\nGamma\n{mesh[0]} {mesh[1]} 1\n0 0 0\n"
-    elif mode in {"line", "line-mode", "band"}:
-        from chem_compute_vasp.band_path import render_line_path, validate_kpoints_line_path
+    from chem_compute_vasp.calculation_analysis import incar_values
+    from chem_compute_vasp.periodic_sampling import planned_kspacing_review
+    from servers.vasp_campaign_classification import read_campaign_input_text
+    from servers.vasp_input_checks import vasp_kpoints_plan
 
-        path_rows, problems = validate_kpoints_line_path(
-            arguments.get("line_path", ["G 0 0 0", "X 0.5 0 0", "M 0.5 0.5 0", "G 0 0 0"])
-        )
-        if problems:
-            return {"status": "invalid", "written": False, "content": None, "problems": problems}
-        content = render_line_path(path_rows, 20)
-    else:
-        raise ValueError(f"unsupported KPOINTS mode: {mode}")
+    workdir = Path(str(arguments["workdir"])).resolve()
+    plan = vasp_kpoints_plan({**arguments, "strategy": arguments["mode"]})
+    if plan["status"] != "ok":
+        return {**plan, "written": False}
+    content = plan["content"]
+    # Adding KPOINTS can disable a spacing already set by the user's INCAR.
+    incar = workdir / "INCAR"
+    try:
+        if incar.is_symlink():
+            raise ValueError("incar_link")
+        text = read_campaign_input_text(incar) or ""
+    except ValueError:
+        return {"status": "invalid", "written": False, "content": None,
+                "problems": ["cannot_review_existing_incar"]}
+    tags = incar_values(re.sub(r"\\[ \t]*\r?\n", " ", text))
+    sampling = planned_kspacing_review(tags, plan)
     path = workdir / "KPOINTS"
     if bool(arguments.get("write")):
         workdir.mkdir(parents=True, exist_ok=True)
@@ -427,9 +427,11 @@ def vaspkit_generate_kpoints(arguments: JsonDict) -> JsonDict:
     return {
         "status": "ok",
         "workdir": str(workdir),
-        "mode": mode,
+        "mode": plan["strategy"],
         "provider": "builtin",
-        "mesh": mesh,
+        "mesh": plan["mesh"],
+        "shift": plan["shift"],
+        **({"sampling_review": sampling, "warnings": [sampling["code"]]} if sampling else {}),
         "path": str(path),
         "written": bool(arguments.get("write")),
         "content": content,

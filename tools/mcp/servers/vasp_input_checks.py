@@ -423,6 +423,10 @@ def vasp_kpoints_plan(arguments: JsonDict) -> JsonDict:
         "2d",
     }:
         problems.append("unsupported_kpoints_strategy")
+    if strategy not in {"line", "line-mode", "band"} and (
+        "line_path" in arguments or "points_per_segment" in arguments
+    ):
+        problems.append("band_path_requires_line_mode")
     if strategy == "gamma-only" and (mesh != [1, 1, 1] or any(shift)):
         problems.append("gamma_only_requires_1x1x1_zero_shift_use_gamma_for_mesh")
     flags = periodic_flags(arguments.get("periodic_boundary_flags"))
@@ -466,8 +470,8 @@ def vasp_kpoints_plan(arguments: JsonDict) -> JsonDict:
         "status": "ok",
         "strategy": strategy,
         "mode": mode,
-        "mesh": mesh,
-        "shift": shift,
+        "mesh": None if mode == "Line-mode" else mesh,
+        "shift": None if mode == "Line-mode" else shift,
         "points_per_segment": points if mode == "Line-mode" else None,
         "line_path": line_path if mode == "Line-mode" else None,
         "content": content,

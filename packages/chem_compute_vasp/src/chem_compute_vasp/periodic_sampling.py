@@ -35,6 +35,18 @@ def kspacing_review(
     }
 
 
+def planned_kspacing_review(
+    incar: Mapping[str, Any], plan: Mapping[str, Any],
+) -> dict[str, Any] | None:
+    """Match readback names; native previews do not know their divisions yet."""
+    mode = plan["mode"]
+    return kspacing_review(incar, {
+        "mode": {"Slab-2D": "Gamma", "Monkhorst-Pack": "Monkhorst"}.get(mode, mode),
+        "mesh": plan["mesh"],
+        "shift": plan.get("shift", [0.0] * 3 if plan["mesh"] else None),
+    })
+
+
 def periodic_flags(value: object) -> list[bool] | None:
     if value is None:
         return None

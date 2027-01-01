@@ -83,3 +83,100 @@ def test_band_path_never_reports_a_fictitious_mesh(tmp_path):
     assert result["sampling_review"]["mesh"] is None
     assert result["sampling_review"]["mode"] == "Line-mode"
     assert "0.5 0 0 ! X" in result["files"]["KPOINTS"]["content"]
+
+
+def test_builtin_template_matches_plan_and_readback_on_reuse(tmp_path):
+    from itertools import count
+
+    from _mcp_test_helpers import (
+        call_mcp_tool,
+        initialize_mcp,
+        start_mcp_server,
+        write_minimal_vasp_input_set,
+    )
+
+    wd = tmp_path / "reuse"
+    write_minimal_vasp_input_set(wd)
+    incar = wd / "INCAR"
+    original = incar.read_bytes() + b"kspacing=0.14 ! KSPACING=0.44\n"
+    incar.write_bytes(original)
+    path = wd / "KPOINTS"
+    with start_mcp_server(
+        "compute", env_overrides={"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path)}
+    ) as proc:
+        initialize_mcp(proc)
+        ids = count(3)
+
+        def route(tool, arguments, server="vasp"):
+            reply = call_mcp_tool(
+                proc, "chem_compute_call_tool",
+                dict(server=server, tool=tool, arguments=arguments), next(ids),
+            )
+            assert reply.get("result"), reply
+            return reply["result"]
+
+        def generate(mode, write, **options):
+            return route(
+                "vaspkit_generate_kpoints", dict(workdir=str(wd), mode=mode, write=write, **options),
+                "vaspkit-vtst",
+            )
+
+        for mode, options in (
+            ("gamma", {}), ("gamma_only", {}), ("Gamma", {"mesh": [3, 3, 1]}),
+            ("mp", {"mesh": [4, 2, 1], "shift": [.5, 0, 0]}),
+            ("slab-2d", {"mesh": [3, 3, 1]}),
+        ):
+            before = path.read_bytes()
+            plan = route("vasp_kpoints_plan", dict(strategy=mode, **options))
+            preview = generate(mode, False, **options)
+            assert not preview["written"] and path.read_bytes() == before
+            assert preview["mesh"] == options.get("mesh", [1, 1, 1])
+            assert preview["sampling_review"]["ignored_incar"] == {"KSPACING": "0.14"}
+            written = generate(mode, True, **options)
+            assert written["written"] and _CODE in written["warnings"]
+            assert path.read_text() == preview["content"] == plan["content"] == written["content"]
+            actual = route("vasp_validate_input_set", {"workdir": str(wd)})["input_settings"]
+            assert actual["sampling_review"] == preview["sampling_review"] == written["sampling_review"]
+            assert actual["kpoints"]["mesh"] == preview["mesh"]
+            assert incar.read_bytes() == original
+
+        before = path.read_bytes()
+        for mode, options in (
+            ("gamma-only", {"mesh": [3, 3, 1]}), ("gamma_only", {"shift": [.5, 0, 0]}),
+            ("gamma", {"mesh": []}), ("gamma", {"mesh": [1, 0, 1]}),
+            ("slab", {"mesh": [3, 3, 5]}), ("mp", {"mesh": [3, 3]}),
+            ("line", {"mesh": [3, 3, 1]}), ("gamma", {"line_path": ["G 0 0 0", "X .5 0 0"]}),
+        ):
+            invalid = generate(mode, True, **options)
+            assert not invalid["written"] and invalid["problems"] and invalid["content"] is None
+            assert path.read_bytes() == before and incar.read_bytes() == original
+
+
+def test_split_project_preparation_preserves_sampling_and_blocks_mismatches(tmp_path, monkeypatch):
+    from _mcp_test_helpers import write_minimal_vasp_input_set
+
+    root = tmp_path / "project"
+    source = root / "source"
+    write_minimal_vasp_input_set(source)
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(root))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "evidence"))
+    dest = root / "03_计算" / "grid_01"
+    bundle = dict(poscar_path=str(source / "POSCAR"), potcar_path=str(source / "POTCAR"))
+    sampling = dict(kpoints=[3, 3, 1], kpoints_strategy="gamma", incar_overrides={"KSPACING": "0.17"})
+    prepare = load_chem_mcp_server().chem_compute_project_prepare
+    args = dict(
+        engine="vasp", task_family="static", backend="local", task_id="grid_01",
+        project_root=str(root), local_bundle_dir=str(dest), input_bundle_arguments=bundle,
+        preflight_arguments=sampling, execute=False,
+    )
+    result = prepare(args)
+    assert result["status"] == "planned", result.get("blockers")
+    generation = result["prepare_stages"]["local_generation"]
+    assert generation["kpoints_plan"]["mesh"] == [3, 3, 1]
+    assert generation["sampling_review"]["ignored_incar"] == {"KSPACING": "0.17"}
+    for change in ({"kpoints": [1, 1, 1]}, {"incar_overrides": {"KSPACING": "0.19"}}):
+        blocked = prepare(dict(args, input_bundle_arguments=bundle | change))
+        assert "vasp_compiler_preflight_conflict" in blocked["blockers"]
+    invalid = prepare(dict(args, preflight_arguments=dict(sampling, kpoints_strategy="gamma-only")))
+    assert "invalid_kpoints" in invalid["blockers"]
+    assert not (dest / "KPOINTS").exists()

@@ -408,12 +408,13 @@ def vaspkit_vtst_tools(_handlers: dict[str, Any]) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="vaspkit_generate_kpoints",
-            description="Render a KPOINTS file with the built-in templates. For a mesh computed by the installed VASPKIT, use vaspkit_run_task with task 102 or project prepare with vaspkit_kspacing.",
+            description="Render KPOINTS with built-in templates. gamma preserves the mesh (default 1x1x1); gamma-only requires 1x1x1 and zero shift. For a mesh computed by the installed VASPKIT, use vaspkit_run_task with task 102 or project prepare with vaspkit_kspacing.",
             input_schema=object_schema(
                 {
                     "workdir": {"type": "string"},
                     "mode": {"type": "string"},
                     "mesh": {"type": "array", "items": {"type": "integer"}},
+                    "shift": {"type": "array", "items": {"type": "number"}},
                     "line_path": {"type": "array", "items": {"type": "string"}},
                     "write": {"type": "boolean"},
                 },

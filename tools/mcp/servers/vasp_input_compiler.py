@@ -30,7 +30,7 @@ from chem_compute_vasp.input_validation import (
     parse_potcar_metadata_bytes as parse_potcar_metadata_bytes,
 )
 from chem_compute_vasp.magnetic_seeds import magmom_blocker
-from chem_compute_vasp.periodic_sampling import kspacing_review, periodic_flags
+from chem_compute_vasp.periodic_sampling import periodic_flags, planned_kspacing_review
 from chem_compute_vasp.text_output import parse_poscar_summary_text
 from chem_compute_vasp.vaspkit_runtime import (
     LOCAL_VASPKIT_FIXED_STRUCTURE,
@@ -256,7 +256,9 @@ def _plan_input_providers(arguments, matrix, workdir, family):
         raise _InputCompilationBlocked(
             {"status": "BLOCK", "blockers": ["vasp_dos_requires_brillouin_zone_sampling"], "files_written": False}
         )
-    if not line_mode and (requested_family == "band" or "line_path" in arguments):
+    if not line_mode and (
+        requested_family == "band" or "line_path" in arguments or "points_per_segment" in arguments
+    ):
         raise _InputCompilationBlocked(
             {"status": "BLOCK", "blockers": ["band_path_requires_line_mode"], "files_written": False}
         )
@@ -336,8 +338,7 @@ def _plan_input_providers(arguments, matrix, workdir, family):
                 "strategy": kpoints_strategy,
                 "periodic_boundary_flags": flags,
                 **grid,
-                **({"line_path": arguments["line_path"]} if "line_path" in arguments else {}),
-                "points_per_segment": arguments.get("points_per_segment", 20),
+                **{k: arguments[k] for k in ("line_path", "points_per_segment") if k in arguments},
             }
         )
         if kpoints_plan["status"] != "ok":
@@ -1083,18 +1084,9 @@ def _compile_input_bundle(arguments: JsonDict, *, batch_child: bool = False) -> 
         missing_incar_parameter_reasons = list(
             missing_task_parameter_reasons(tags, parameter_reasons)
         )
-    sampling = None
-    if "KSPACING" in tags and files["KPOINTS"]:
-        # Both the built-in plan and verified VASPKIT mesh already give
-        # the actual divisions. Line-mode plans have no regular grid.
-        mode = kpoints_plan["mode"]
-        sampling = kspacing_review(tags, {
-            "mode": {"Slab-2D": "Gamma", "Monkhorst-Pack": "Monkhorst"}.get(mode, mode),
-            "mesh": None if mode == "Line-mode" else kpoints_plan["mesh"],
-            "shift": None if mode == "Line-mode" else kpoints_plan.get("shift", [0.0] * 3),
-        })
-        if sampling:
-            incar_annotation_warnings.append(sampling["message"])
+    sampling = planned_kspacing_review(tags, kpoints_plan)
+    if sampling:
+        incar_annotation_warnings.append(sampling["message"])
     if missing_incar_parameter_reasons:
         incar_annotation_warnings.append(
             "有活跃 INCAR 设置缺少本任务的选值依据。可通过 parameter_reasons 补充。"

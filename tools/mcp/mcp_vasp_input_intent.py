@@ -56,22 +56,21 @@ def _read_preparation_intent(arguments, *, project_root, workdir, backend):
         if isinstance(arguments.get("input_bundle_arguments"), dict)
         else {}
     )
+    sampling_fields = (
+        "kpoints_strategy", "kpoints", "line_path", "points_per_segment",
+        "vaspkit_kspacing", "expected_kpoints", "incar_overrides",
+    )
     compile_fields = {
+        *sampling_fields,
         "poscar_path",
         "poscar_content",
         "potcar_path",
         "potcar_root",
-        "kpoints_strategy",
-        "kpoints",
-        "line_path",
-        "incar_overrides",
         "parameter_reasons",
         "vasp_version",
         "potential_family",
         "potential_mapping",
         "prefer_vaspkit",
-        "vaspkit_kspacing",
-        "expected_kpoints",
         "vaspkit_incar_template",
         "selective_dynamics_policy",
     }
@@ -85,7 +84,9 @@ def _read_preparation_intent(arguments, *, project_root, workdir, backend):
     # A preflight of existing files must not by itself trigger recompilation.
     # When compiling, preserve the same physical model through both paths.
     if input_bundle_arguments:
-        for key in ("periodic_boundary_flags", "shift", "expected_collinear_moments_mu_b"):
+        for key in (
+            "periodic_boundary_flags", "shift", "expected_collinear_moments_mu_b", *sampling_fields,
+        ):
             if key not in nested_preflight:
                 continue
             if key in input_bundle_arguments and input_bundle_arguments[key] != nested_preflight[key]:

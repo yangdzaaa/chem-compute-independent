@@ -609,7 +609,7 @@ def test_vaspkit_vtst_required_postprocess_tools_parse_fixtures(tmp_path: Path) 
         kpoints = call_mcp_tool(
             process,
             "vaspkit_generate_kpoints",
-            {"workdir": str(tmp_path), "mode": "slab-2d", "mesh": [3, 3, 5], "write": True},
+            {"workdir": str(tmp_path), "mode": "slab-2d", "mesh": [3, 3, 1], "write": True},
             1,
         )
         assert kpoints["status"] == "ok"
