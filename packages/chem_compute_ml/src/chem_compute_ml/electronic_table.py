@@ -13,6 +13,7 @@ from chem_compute_ml.grouped_csv import MAX_TABLE_BYTES
 from chem_compute_ml.matrix_regression import (
     DescriptorMatrix,
     _observation_source,
+    check_dos_site,
     digest,
     electronic_features,
 )
@@ -77,6 +78,7 @@ def _rows(matrix: JsonDict, data: JsonDict, selected: set[str], names: list[str]
                                            or float(row["value"]) != value))
             ):
                 raise ValueError(f"electronic_observation_mismatch:{key}:{feature}")
+            check_dos_site(row, source)
             if key in selected and feature in lookup:
                 component = row["source"]
                 if component in ("chgdiff", "spin_chgdiff") and component not in grids:
@@ -94,6 +96,10 @@ def _rows(matrix: JsonDict, data: JsonDict, selected: set[str], names: list[str]
                     value=value, missing_reason=reason, source_sha256=row["source_sha256"] or None,
                     reference=row["reference"] or None, atoms=json.loads(row["atom_indices_1based"]),
                 )
+                if component in ("dos", "occupied"):
+                    cells[feature].update(
+                        sites=json.loads(row["resolved_sites"]), orbital=row["orbital"], spin=row["spin"],
+                    )
         if key in selected:
             rows[key] = dict(
                 sample_id=key, task_id=task, source_sha256=xml, parent_id=meta.get("parent_id"),
@@ -121,11 +127,30 @@ def project_table(
             or data.get("schema_version") != "vasp.electronic.dataset.v1" or not isinstance(matrix, dict)
             or data["samples"] != matrix["samples"] or data["dos_recipe_sha256"] != matrix["ml_export"]["recipe_sha256"]):
         raise ValueError("electronic_table_requires_detailed_result")
+    if (data["window_ev"] != matrix["window_ev"] or data["near_fermi_ev"] != matrix["near_fermi_ev"]
+            or data["dos_reference"] != matrix["reference"]):
+        raise ValueError("dataset_matrix_mismatch")
     ids = _choose(data["samples"], samples, "sample")
     names = _choose(data["feature_columns"], features, "feature")
     if len(ids) * len(names) > 8192:
         raise ValueError("electronic_table_select_at_most_8192_cells")
     rows = _rows(matrix, data, set(ids), names)
+    facets = {}
+    for group in result["dataset_summary"].get("survey", {}).get("groups", []):
+        for sample in group["samples"]:
+            if sample in facets:
+                raise ValueError("electronic_table_ambiguous_context:" + sample)
+            facets[sample] = group.get("facet") or None
+    for key, record in rows.items():
+        check = data["source_checks"].get(key, {})
+        structure = check.get("structure", {})
+        source = data["sources"][key]
+        record.update(
+            declared_facet=facets.get(key), fermi_ev=source.get("fermi_ev"),
+            resolved_sites=source.get("resolved_sites"), structure_check_reason=structure.get("reason"),
+            site_labels_verified=structure.get("site_labels_verified"),
+            task_identity_verified=check.get("task_identity_verified"),
+        )
     # A complete-looking selection cannot lift a block on its parent.
     spin_density = "spin_chgdiff" in data["feature_source"].values()
     complete = status == "ok" and not spin_density
@@ -169,6 +194,7 @@ def project_table(
     if len(content.encode()) > MAX_TABLE_BYTES:
         raise ValueError("electronic_table_too_large_select_fewer_cells")
     return dict(
+        dos_reference=data["dos_reference"], window_ev=data["window_ev"], near_fermi_ev=data["near_fermi_ev"],
         source_status=status, compatibility=data["compatibility"]["status"], dos_recipe_sha256=data["dos_recipe_sha256"],
         file_sha256=file_sha, observations_sha256=data["observations_sha256"],
         source_blockers=result["dataset_summary"]["blockers"], original_calculation_files_reread=False,

@@ -468,6 +468,12 @@ request["additional_batches"].append({**source, "labels": new_labels})
 - `receipt.rows[].cells` 区分实际性质来源摘要、参考和原子索引，行首摘要是 XML 记录，
   不是所有伴随文件的摘要。核对 `issues`、`source_check`、`source_blockers`；
   声明的母体不代表已验证。工具成功读表不等于原计算成功。
+- 位点 DOS 要保存带 `dataset.detail=true` 的完整返回，不能只传曲线或矩阵。检查
+  `receipt.window_ev`、`near_fermi_ev` 与 `dos_reference`，用 `rows[].resolved_sites`
+  和单元格 `sites/atoms/orbital/spin` 对照投影，别把有限积分窗内的中心当作全带中心。
+  `declared_facet` 为 survey 声明；缺失不得从位点名称猜晶面。
+  即使曲线相同，也要检查 `source_check` 和 `structure_check_reason`，不要把
+  `conflict`、`unknown` 或 `partial` 的读表结果用作训练数据。
 - `spin_chgdiff` 是磁化密度差，不是电荷密度差；单位为 μB/Å³。非共线约定、
   未提供自旋通道或缺少磁化网格时，按实际缺失原因排查，不能填零或用电荷值代替。
   可从 `rows[].density_sources` 核对网格、自旋约定和组合与片段文件摘要。

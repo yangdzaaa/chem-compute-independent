@@ -452,6 +452,26 @@ def test_project_saved_partial_observations_with_zero_and_missing_values(
     assert not response["training_executed"] and not response["receipt"]["training_ready"]
     # Independent synthetic model, to verify the ordinary table prediction handoff.
     descriptors = response["receipt"]
+    assert descriptors["window_ev"] == args["dos_batch"]["window_ev"]
+    row = descriptors["rows"][0]
+    assert row["declared_facet"] == "111"
+    assert row["cells"][center]["spin"] == "unpolarized"
+    assert row["cells"][center]["sites"] == ["metal"]
+    # A repacked long-form table can have a valid digest yet a stale atom or spin assignment.
+    data = full["dataset"]
+    original = data["observations_csv"]
+    records = list(csv.reader(io.StringIO(original)))
+    for field, replacement in (("atom_indices_1based", "[2]"), ("spin", "down")):
+        stream = io.StringIO()
+        writer = csv.writer(stream)
+        writer.writerow(records[0])
+        for record in records[1:]:
+            values = list(record)
+            if record[records[0].index("feature")] == center:
+                values[records[0].index(field)] = replacement
+            writer.writerow(values)
+        data.update(observations_csv=stream.getvalue(), observations_sha256=hashlib.sha256(stream.getvalue().encode()).hexdigest())
+        assert "dos_site_observation_mismatch" in ml(save(full))["message"]
     fitted = ml(dict(
         operation="grouped_regression_v1", export_model=True, features=descriptors["features"],
         target=dict(name="score", unit="1", source="synthetic"), trees=8, folds=3, seed=1,

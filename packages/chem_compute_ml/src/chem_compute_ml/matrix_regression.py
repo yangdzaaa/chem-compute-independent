@@ -6,7 +6,7 @@ import io
 import json
 from itertools import pairwise
 from typing import Literal
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 from chem_compute_core.runtime_support import JsonDict
 from pydantic import Field, model_validator
@@ -454,6 +454,21 @@ def _observation_source(component: str, audit: JsonDict) -> str:
     return value
 
 
+def check_dos_site(row: JsonDict, source: JsonDict) -> None:
+    """Cross-check site projections in detailed observations, not just their numbers."""
+    if row["source"] not in ("dos", "occupied") or not row["value"]:
+        return
+    _, site_key, orbital_key, spin, _ = row["feature"].split(".")
+    site, orbital = unquote(site_key), unquote(orbital_key)
+    sites = [s for s in source["resolved_sites"] if s["site"] == site and s["orbital"] == orbital]
+    atoms = sorted({i for s in sites for i in s["atoms"]})
+    if (row["spin"] != spin or row["orbital"] != orbital or row["reference"] != "E-E_F"
+            or float(row["fermi_ev"]) != source["fermi_ev"]
+            or json.loads(row["resolved_sites"]) != ([site] if sites else [])
+            or json.loads(row["atom_indices_1based"]) != atoms):
+        raise ValueError(f"dos_site_observation_mismatch:{row['sample_id']}:{row['feature']}")
+
+
 def electronic_features(matrix, data):
     features, spec = unpack(matrix)
     if data is None:
@@ -572,6 +587,8 @@ def electronic_features(matrix, data):
                 or ("fermi_ev" in obs and float(obs["fermi_ev"]) != src["fermi_ev"])
             ):
                 raise ValueError(f"dataset_observation_mismatch:{key}:{col}")
+            if "atom_indices_1based" in obs:  # Older exports lack per-cell site metadata.
+                check_dos_site(obs, audit)
             for field, expected in origins.items():
                 if obs.get(field) != expected:
                     raise ValueError(f"candidate_adsorption_metadata_mismatch: {key}:{field}")
