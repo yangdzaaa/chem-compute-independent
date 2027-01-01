@@ -234,7 +234,16 @@ def background_monitor_control(arguments: JsonDict, *, read_only: bool = False) 
     if action == "start":
         return _start(arguments)
     if action == "recover_all":
-        return recover_background_monitors(arguments.get("evidence_root"))
+        if "project_root" not in arguments:
+            return recover_background_monitors(arguments.get("evidence_root"))
+        from servers.authorization import configured_authorization_context
+
+        if not str(arguments["project_root"] or "").strip():
+            raise ValueError("monitor_project_root_required")
+        context = configured_authorization_context(arguments, create_directories=False)
+        return recover_background_monitors(
+            context["evidence_root"], project_root=str(context["project_root"]),
+        )
     monitor_id = str(arguments.get("monitor_id") or "")
     if action == "update" and "project_root" not in arguments:
         arguments = _resolve_delivery_update(arguments, monitor_id)
@@ -267,6 +276,8 @@ def background_monitor_control(arguments: JsonDict, *, read_only: bool = False) 
             state = _read_state(directory)
             if state.get("status") == "delivery_uncertain":
                 _refresh_notification_delivery(directory, state)
+            if state.get("project_root") and state["project_root"] != str(Path(arguments["project_root"]).resolve()):
+                raise ValueError("monitor_recovery_binding_mismatch")
             renew = _explicit_renewal(state, arguments)
             if not _recoverable_monitor(state) and not renew:
                 return {

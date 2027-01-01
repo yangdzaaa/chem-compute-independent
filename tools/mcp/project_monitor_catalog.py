@@ -56,7 +56,7 @@ def background_monitor_tools() -> list[ToolSpec]:
                     },
                     "evidence_root": {"type": "string"},
                     "monitor_kind": {"type": "string", "enum": ["vasp", "slurm"], "default": "vasp"},
-                    "project_root": {"type": "string", "description": "Exact local project root. Required at start. A delivery_mode-only update can omit it for a unique monitor on this SDK thread or an explicitly configured project."},
+                    "project_root": {"type": "string", "description": "Exact local project root. Required at start. For recover_all, limits recovery to this project; omit for all projects. A delivery_mode-only update can omit it for a unique monitor on this SDK thread or an explicitly configured project."},
                     "codex_thread_id": {
                         "type": "string",
                         "description": "Codex thread identifier for event delivery. SDK calls bind this to host-provided request metadata. Slurm mode requires an explicit request binding or caller argument and never infers a chat from shared process environment; only legacy direct VASP calls may use the validated CODEX_THREAD_ID compatibility source.",

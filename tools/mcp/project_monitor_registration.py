@@ -100,7 +100,9 @@ def _recovery_binding_error(state: JsonDict) -> str | None:
     return None
 
 
-def recover_background_monitors(evidence_root: str | Path | None = None) -> JsonDict:
+def recover_background_monitors(
+    evidence_root: str | Path | None = None, *, project_root: str | None = None,
+) -> JsonDict:
     """Scan persisted monitor states and restart active workers after MCP restart."""
     if evidence_root is None:
         # Startup has no project identity. The configured base contains the
@@ -121,7 +123,7 @@ def recover_background_monitors(evidence_root: str | Path | None = None) -> Json
     if direct_root.is_dir() and not direct_root.is_symlink():
         roots.append(direct_root)
     projects_root = evidence_path / "projects"
-    if projects_root.is_dir() and not projects_root.is_symlink():
+    if project_root is None and projects_root.is_dir() and not projects_root.is_symlink():
         for project in sorted(projects_root.iterdir()):
             if not project.is_dir() or project.is_symlink():
                 continue
@@ -137,6 +139,10 @@ def recover_background_monitors(evidence_root: str | Path | None = None) -> Json
     scanned = restarted = 0
     errors: list[str] = []
     for directory in sorted(candidates):
+        # Explicit project recovery receives an already scoped evidence root.
+        # Startup without a project still scans every existing registration.
+        if project_root is not None and directory.parent != direct_root:
+            continue
         try:
             if (not directory.is_relative_to(evidence_path) or not directory.is_dir()
                     or directory.resolve() != directory):
@@ -160,6 +166,11 @@ def recover_background_monitors(evidence_root: str | Path | None = None) -> Json
                     continue
                 state = _read_state(directory)
                 if not _recoverable_monitor(state):
+                    continue
+                if project_root is not None and (
+                    state.get("project_root") != project_root or state.get("monitor_id") != directory.name
+                ):
+                    errors.append(f"{directory.name}:monitor_recovery_binding_mismatch")
                     continue
                 if _finalize_requested_stop(directory, state):
                     continue
