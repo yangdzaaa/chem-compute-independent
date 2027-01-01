@@ -76,6 +76,11 @@ def test_bulk_rdf_groups_and_cutoff(tmp_path):
     args["rdf_sites"] = dict(reference=[1, 2, 3], neighbors=[3, 1, 2])
     result = analyze_segments(**args, chunk_frames=1)
     assert "C" not in result and "N" not in result
+    irregular = analyze_segments(
+        **args, step_clock=dict(dt_ps=0.25, origin_ps=0, first_step=0, max_step_gap=3)
+    )
+    assert irregular["observed_time_range_ps"] == [0, 1.5]
+    assert "rdf_sampling" not in irregular  # max_step_gap is not a uniform grid
     same = result["rdf"]
     assert same["same_group"] and same["ordered_pairs_per_frame"] == 6
     counts, g, coord = _reference(XYZ, [1, 2, 3], [1, 2, 3], np.ones(4))

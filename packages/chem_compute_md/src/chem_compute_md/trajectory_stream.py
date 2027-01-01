@@ -890,6 +890,19 @@ def _elapsed_query(windows, summary, history, atoms, options, project, charges, 
     )
 
 
+def _selected_grid(last, raw, selected, stride, gap, clock):
+    """Uniform saved grid: raw excludes discarded frames but includes stride skips."""
+    start = last - (raw - 1) * gap
+    end = start + (selected - 1) * stride * gap
+    return dict(
+        saved_interval_steps=gap,
+        selected_interval_steps=stride * gap,
+        selected_interval_ps=step_time(stride * gap, dict(clock, origin_ps=0)),
+        selected_step_range=[start, end],
+        selected_time_range_ps=[step_time(start, clock), step_time(end, clock)],
+    )
+
+
 def density(
     paths,
     topology,
@@ -1825,6 +1838,10 @@ def density(
         result.update(fit.finish(stats, selected))
         return result
     if rdf_only:
+        # A maximum gap alone does not validate a uniform sampling interval.
+        gap = cadence.get("step_interval", interval)
+        if step_clock and gap and total > 1:
+            result["rdf_sampling"] = _selected_grid(last, raw, selected, stride, gap, step_clock)
         duration = None
         if tick:
             duration = elapsed["last_time"] - elapsed["first_time"]
@@ -1985,21 +2002,13 @@ def density(
         if prefix := msd_state.get("first_block_geometry_sha256"):
             result["block_msd"]["first_block_geometry_sha256"] = prefix
         if step_clock and "step_interval" in cadence:
-            from chem_compute_md.online import step_time
-
-            # The verified uniform saved grid includes frames skipped by stride.
-            # raw excludes the discarded prefix; only full blocks enter the MSD.
             gap = cadence["step_interval"]
-            start = last - (raw - 1) * gap
-            end = start + (selected - 1) * stride * gap
+            selected_grid = _selected_grid(last, raw, selected, stride, gap, step_clock)
+            start = selected_grid["selected_step_range"][0]
             complete = selected - selected % width
             used_end = start + (complete - 1) * stride * gap
             result["msd_sampling"] = dict(
-                saved_interval_steps=gap,
-                selected_interval_steps=stride * gap,
-                selected_interval_ps=result["block_msd"]["lag_ps"][0],
-                selected_step_range=[start, end],
-                selected_time_range_ps=[step_time(start, step_clock), step_time(end, step_clock)],
+                **selected_grid,
                 complete_block_frames=complete,
                 complete_block_step_range=[start, used_end],
                 complete_block_time_range_ps=[

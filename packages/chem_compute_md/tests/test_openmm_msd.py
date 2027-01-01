@@ -218,6 +218,41 @@ def test_openmm_msd_stdio(tmp_path, monkeypatch):
                 if k not in ("msd_block_max_lag_frames", "block_frames", "msd_comparison")
             } | dict(detail="alignment", alignment=[5, 3, 4], chunk_frames=2)
 
+            # Revisit the same water oxygens, without MSD-specific options or new MD.
+            from chem_compute_md.interface_profile_statistics import capture_profile
+            from chem_compute_md.interface_report import compare_profiles
+
+            radial = {
+                k: v
+                for k, v in fit_inputs.items()
+                if k not in ("molecule_blocks", "molecule_blocks_sha256", "alignment")
+            } | dict(
+                detail="rdf",
+                rdf_sites=dict(reference=[0, 3], neighbors=[0, 3]),
+                rdf_edges_nm=[0, 0.4, 0.8],
+            )
+            full = await analyze(radial)
+            tail = await analyze(radial | dict(discard_ps=0.014, stride=3))
+            a, b = compare_profiles(
+                [capture_profile(full), capture_profile(tail)],
+                [dict(label="full"), dict(label="tail")],
+                None,
+            )["conditions"]
+            assert a["shared_source_with"] == ["tail"] and b["shared_source_with"] == ["full"]
+            assert not a["shared_geometry"]
+            for motion_run, structure, cut in zip(
+                result["replicas"], a["runs"], b["runs"], strict=True
+            ):
+                assert structure["sampled_geometry_sha256"] == motion_run["sampled_geometry_sha256"]
+                assert cut["trajectory_source"]["verified_segments"] == 2
+                assert cut["rdf_sampling"] == dict(
+                    saved_interval_steps=2,
+                    selected_interval_steps=6,
+                    selected_interval_ps=0.006,
+                    selected_step_range=[14, 20],
+                    selected_time_range_ps=[0.014, 0.020],
+                )
+
             async def fit(**updates):
                 reply = await session.call_tool(
                     "chem_compute_call_tool",

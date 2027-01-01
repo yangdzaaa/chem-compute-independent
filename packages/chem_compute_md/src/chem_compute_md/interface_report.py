@@ -681,9 +681,12 @@ def compare_profiles(
                     meta["alignment"] = describe(run)
                     traces.append((label, run))
             if msd_comparison:
-                from .msd_comparison import compare_msd, observation_keys
+                from .msd_comparison import compare_msd
 
                 row["msd_comparison"] = compare_msd(profile["replicas"], **msd_comparison)
+            if radial or msd_comparison:
+                from .msd_comparison import observation_keys
+
                 sample_sets[label] = {
                     digest
                     for run in profile["replicas"]
@@ -702,7 +705,7 @@ def compare_profiles(
         row["source"] = sources[i]
         row["shared_geometry"] = []
         for prior in rows:
-            if msd_comparison and sample_sets[label] & sample_sets[prior["label"]]:
+            if (radial or msd_comparison) and sample_sets[label] & sample_sets[prior["label"]]:
                 row["shared_source_with"].append(prior["label"])
                 prior["shared_source_with"].append(label)
             fingerprints = {r.get("sampled_geometry_sha256") for r in prior["runs"]} - {None}
@@ -785,10 +788,10 @@ def compare_profiles(
             "graphs and masses; atomic hydrogen tracers include rotation and vibration. "
             "Check topology identity, sampling, drift, and replica independence.",
         )
-    if msd_comparison:
+    if radial or msd_comparison:
         summary["interpretation"] += (
-            " shared_source_with flags common verified trajectory segments or identical first "
-            "MSD blocks, not necessarily identical overall windows. Missing or distinct hashes "
+            " shared_source_with flags common verified trajectory segments or, for MSD, "
+            "identical first MSD blocks, not necessarily identical windows. Missing or distinct hashes "
             "do not prove independence."
         )
     if destination is not None:

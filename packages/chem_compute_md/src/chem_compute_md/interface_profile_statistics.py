@@ -72,6 +72,7 @@ def capture_profile(
                 "observed_duration_ps",
                 "validated_step_clock",
                 "msd_sampling",
+                "rdf_sampling",
                 "trajectory_source",
                 "verified_segments_sha256",
                 "duplicates_removed",
@@ -82,7 +83,7 @@ def capture_profile(
             )
             if k in run
         }
-        if "block_msd" in row:
+        if radial or "block_msd" in row:
             for engine in ("openmm", "gromacs"):
                 binding = run.get(f"{engine}_binding", {})
                 if binding.get("trajectory_sha256"):
