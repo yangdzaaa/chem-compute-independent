@@ -13,7 +13,16 @@ from rdkit.Chem import AllChem
 
 @pytest.fixture(scope="module")
 def modeling(tmp_path_factory):
-    tmp_path = tmp_path_factory.mktemp("modeling")
+    yield from _modeling_session(tmp_path_factory.mktemp("modeling"))
+
+
+@pytest.fixture
+def structured_modeling(tmp_path):
+    # Creating 03_计算 activates the managed layout; keep legacy flat-project cases independent.
+    yield from _modeling_session(tmp_path)
+
+
+def _modeling_session(tmp_path):
     root = tmp_path / "project"
     root.mkdir()
     process = start_mcp_server(
@@ -1219,8 +1228,8 @@ def test_ring_component_screening_preview_preserves_product_order(modeling):
     assert review(**preview)["blockers"] == ["candidate_source_revision_mismatch"]
 
 
-def test_smiles_question_to_local_screen_and_quantum_fragments(modeling):
-    root, invoke = modeling
+def test_smiles_question_to_local_screen_and_quantum_fragments(structured_modeling):
+    root, invoke = structured_modeling
 
     def ask(question, **scope):
         return invoke("compute", "chem_compute_research_orchestrate", research_question=question,
