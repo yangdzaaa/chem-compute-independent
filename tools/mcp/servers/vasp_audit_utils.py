@@ -131,8 +131,9 @@ def parse_incar(path: Path) -> JsonDict:
 
     if not path.exists():
         return {"exists": False, "settings": {}}
-    settings = incar_values(path.read_text(encoding="utf-8", errors="replace"))
-    return {"exists": True, "settings": settings}
+    conflicts: set[str] = set()
+    settings = incar_values(path.read_text(encoding="utf-8", errors="replace"), conflicts=conflicts)
+    return {"exists": True, "settings": settings, **({"conflicts": sorted(conflicts)} if conflicts else {})}
 
 
 def parse_kpoints(path: Path) -> JsonDict:

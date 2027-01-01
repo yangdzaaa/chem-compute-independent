@@ -941,38 +941,15 @@ def _static_input_review(workdir: Path, diagnosis: JsonDict, source: JsonDict) -
     """Separate explicit method candidates from spin, occupation and ionic choices."""
     check = diagnosis["method_check"]
     values = source.get("values", {})
-    method = {
-        "ENCUT", "PREC", "EDIFF", "GGA", "METAGGA", "LASPH", "ADDGRID", "IVDW",
-        "LDAU", "LDAUTYPE", "LDAUL", "LDAUU", "LDAUJ", "LMAXMIX",
-        "LHFCALC", "HFSCREEN", "AEXX",
-    }
-    # Never splice an incomplete array/continued assignment into a child input.
-    proposed = {k: v for k, v in values.items() if k in method}
-    if any(not v or len(v) > 1024 or "\\" in v or "\x00" in v for v in proposed.values()):
-        proposed = {}
-    checked = set(check["checked"])
-    echoed = set(check["echo_only"])
+    from servers.vasp_input_checks import parent_method_review
+
     return {
         "scope": "explicit_parent_declarations_not_automatically_applied",
         "requires_user_review": True,
         "expected_structure_sha256": diagnosis["terminal_geometry_review"]["contcar_sha256"],
         "source_outcar_sha256": diagnosis["outcar_summary"]["source_sha256"],
         "incar_sha256": source.get("sha256"),
-        "method_option": {
-            "incar_overrides": proposed,
-            "outcar_checked": sorted(proposed.keys() & checked),
-            "echo_only": sorted(proposed.keys() & echoed),
-            "input_only": sorted(proposed.keys() - checked - echoed),
-        },
-        "separate_choices": {
-            k: v for k, v in values.items()
-            if k in {"ISPIN", "LSORBIT", "LNONCOLLINEAR", "NUPDOWN", "NELECT",
-                     "ISMEAR", "SIGMA", "LDIPOL", "IDIPOL", "DIPOL"} and len(v) <= 128
-        },
-        "initial_magmom_declared": "MAGMOM" in values,
-        "not_in_method_option": sorted(
-            k for k in values.keys() - proposed.keys() if re.fullmatch(r"[A-Z][A-Z0-9_]{0,40}", k)
-        )[:128],
+        **parent_method_review(values, check, observed="outcar"),
         "grid_option": _static_grid_option(workdir / "KPOINTS", diagnosis["trajectory_health"]["kpoints"]),
     }
 

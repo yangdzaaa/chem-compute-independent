@@ -25,6 +25,42 @@ from chem_mcp_shared import JsonDict, normalize_remote_target, optional_string
 from servers.vasp_incar_profiles import DEFAULT_BAND_LINE_PATH
 from servers.vasp_remote_audit import incomplete_snapshot, snapshot_gap
 
+PARENT_METHOD_TAGS = {
+    "ENCUT", "PREC", "EDIFF", "GGA", "METAGGA", "LASPH", "ADDGRID", "IVDW",
+    "LDAU", "LDAUTYPE", "LDAUL", "LDAUU", "LDAUJ", "LMAXMIX",
+    "LHFCALC", "HFSCREEN", "AEXX",
+}
+PARENT_SEPARATE_CHOICES = {
+    "ISPIN", "LSORBIT", "LNONCOLLINEAR", "NUPDOWN", "NELECT", "ISMEAR", "SIGMA",
+    "LDIPOL", "IDIPOL", "DIPOL",
+}
+
+
+def parent_method_review(values: dict[str, str], check: JsonDict, *, observed: str) -> JsonDict:
+    """The same explicit INCAR choices for a static or fixed-density DOS preview."""
+    # Never splice an incomplete array/continued assignment into a child input.
+    proposed = {k: v for k, v in values.items() if k in PARENT_METHOD_TAGS}
+    if any(not v or len(v) > 1024 or "\\" in v or "\x00" in v for v in proposed.values()):
+        proposed = {}
+    checked = set(check["checked"])
+    echoed = set(check["echo_only"])
+    return {
+        "method_option": {
+            "incar_overrides": proposed,
+            f"{observed}_checked": sorted(proposed.keys() & checked),
+            "echo_only": sorted(proposed.keys() & echoed),
+            "input_only": sorted(proposed.keys() - checked - echoed),
+        },
+        "separate_choices": {
+            k: v for k, v in values.items()
+            if k in PARENT_SEPARATE_CHOICES and len(v) <= 128
+        },
+        "initial_magmom_declared": "MAGMOM" in values,
+        "not_in_method_option": sorted(
+            k for k in values.keys() - proposed.keys() if re.fullmatch(r"[A-Z][A-Z0-9_]{0,40}", k)
+        )[:128],
+    }
+
 
 def _constraint_counts(structure: JsonDict | None) -> JsonDict | None:
     if not structure or not structure.get("parseable"):

@@ -45,10 +45,17 @@ def _charge_execution_header(path: Path, settings: JsonDict) -> JsonDict:
     import io
     from xml.etree import ElementTree
 
+    from chem_compute_vasp.calculation_analysis import outcar_method_setting_matches
     from chem_compute_vasp.electronic_descriptors import file_stamp, unchanged
     from chem_compute_vasp.execution_settings import XmlSettings
     from chem_compute_vasp.input_validation import int_or_none
 
+    from servers.vasp_input_checks import PARENT_METHOD_TAGS, PARENT_SEPARATE_CHOICES
+
+    declarations = settings.keys() & (PARENT_METHOD_TAGS | PARENT_SEPARATE_CHOICES)
+    checked: set[str] = set()
+    echoed: set[str] = set()
+    mismatches: set[str] = set()
     unknown = {"status": "unverified"}
     conflict = {"status": "conflict"}
     parsed = XmlSettings()
@@ -66,9 +73,18 @@ def _charge_execution_header(path: Path, settings: JsonDict) -> JsonDict:
                 if tags == ["modeling", "calculation"]:
                     break
                 continue
-            if (len(tags) >= 3 and tags[1] in parsed.values and node.tag == "i"
-                    and node.get("name") in {"NSW", "ICHARG", "LCHARG"}):
-                parsed.record(tags[1], str(node.get("name")), node.text or "")
+            if len(tags) >= 3 and tags[1] in parsed.values and node.tag in {"i", "v"}:
+                name = node.get("name", "")
+                if node.tag == "i" and name in {"NSW", "ICHARG", "LCHARG"}:
+                    parsed.record(tags[1], name, node.text or "")
+                # Compare declarations in the same bounded header pass. Do not
+                # import VASP defaults, nor let a second copy hide a conflict.
+                key = "ENCUT" if name == "ENMAX" and tags[1] == "parameters" else name
+                if key in declarations:
+                    if outcar_method_setting_matches(key, settings[key], (node.text or "").strip()):
+                        (checked if tags[1] == "parameters" else echoed).add(key)
+                    else:
+                        mismatches.add(key)
             node.clear()
             tags.pop()
         else:
@@ -89,7 +105,13 @@ def _charge_execution_header(path: Path, settings: JsonDict) -> JsonDict:
     effective = parsed.values["parameters"]
     if "ICHARG" not in effective or int_or_none(effective.get("NSW")) != 0:
         return unknown
-    return {"status": "observed", "source": "vasprun.xml.parameters", "icharg": int_or_none(effective["ICHARG"])}
+    return {
+        "status": "observed", "source": "vasprun.xml.parameters", "icharg": int_or_none(effective["ICHARG"]),
+        "method_check": {
+            "checked": sorted(checked - mismatches), "echo_only": sorted(echoed - checked - mismatches),
+            "conflicts": sorted(mismatches),
+        },
+    }
 
 
 def _fixed_density_dos(directory: Path, files: dict[str, JsonDict]) -> JsonDict:
@@ -177,7 +199,13 @@ def _electronic_handoff(audit: JsonDict) -> JsonDict | None:
             if geometry["status"] != "mismatch":
                 result["charge_candidate"] = references["CHGCAR"]
             if geometry["status"] == "matched" and {"POSCAR", "POTCAR"} <= references.keys():
-                result["fixed_density_dos_after_review"] = _fixed_density_dos(directory, references)
+                from servers.vasp_input_checks import parent_method_review
+
+                fixed = _fixed_density_dos(directory, references)
+                check = result["charge_execution"].get("method_check")
+                if check and not check["conflicts"] and not audit["parsed"]["incar"].get("conflicts"):
+                    fixed.update(parent_method_review(settings, check, observed="xml"))
+                result["fixed_density_dos_after_review"] = fixed
     pair = ("DOSCAR", "EIGENVAL")
     if static_scf and all(name in references for name in pair):
         with suppress(OSError):

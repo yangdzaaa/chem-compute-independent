@@ -206,7 +206,10 @@ def test_reuse_relaxation_static_and_postprocessing_through_compute(tmp_path):
         recipe = call(request)["application_plan"]
         inputs = root / "01_原始" / "dos"
         values = dict(recipe["preview_parameters"], **fixed["compile_source_parameters"], workdir=str(inputs))
-        values["incar_overrides"].update(ENCUT=450, IVDW=11)
+        option = fixed["method_option"]
+        assert {"ENCUT", "IVDW"} <= set(option["xml_checked"])
+        assert "ICHARG" not in option["incar_overrides"]
+        values["incar_overrides"].update(option["incar_overrides"])
         build = dict(server="vasp", tool=recipe["preview_tool"], arguments=values)
         preview = call(build)
         assert preview["status"] == "preview", preview.get("blockers")
@@ -229,6 +232,12 @@ def test_reuse_relaxation_static_and_postprocessing_through_compute(tmp_path):
         })
         built = call(build)
         assert built["status"] == "compiled", built.get("blockers")
+        from chem_compute_vasp.calculation_analysis import incar_values
+        from pymatgen.io.vasp.inputs import Kpoints
+
+        active = incar_values((inputs / "INCAR").read_text())
+        assert active["ICHARG"] == "11" and float(active["ENCUT"]) == 450 and int(active["IVDW"]) == 11
+        assert list(Kpoints.from_file(inputs / "KPOINTS").kpts[0]) == values["kpoints"]
         assert not (inputs / "CHGCAR").exists()
         child = root / "03_计算" / "fixed_dos_01"
         params = dict(fixed["project_prepare"], project_root=str(root), task_id="fixed_dos",
@@ -357,3 +366,42 @@ def test_static_charge_candidate_uses_explicit_execution_not_assumed_icharg(tmp_
         assert "fixed_density_dos_after_review" not in review(text)
     incar.write_text("ENCUT=450\nNSW=0\nLCHARG=.TRUE.\nICHARG=2\n")
     assert "fixed_density_dos_after_review" not in review(run.replace('name="ICHARG">2', 'name="ICHARG">11'))
+
+
+def test_dos_option_distinguishes_xml_echo_effective_values_and_conflicts(tmp_path):
+    from _mcp_test_helpers import import_vasp_server
+
+    vasp = import_vasp_server()
+    parent = _relaxation(tmp_path)
+    structure = (parent / "CONTCAR").read_text()
+    (parent / "POSCAR").write_text(structure)
+    (parent / "CHGCAR").write_text(structure + "\n1 1 2\n16 16\n")
+    incar = parent / "INCAR"
+    incar.write_text("ENCUT=450;IVDW=11;LDAU=T;LDAUL=2 -1;LDAUU=3 0;LDAUJ=0 0;NSW=0;LCHARG=T\n")
+    run = xml(["Fe", "O"], -3, 1).replace('name="LDAU">F', 'name="LDAU">T').replace(
+        "<incar/>", '<incar><v name="LDAUU">3.0 0.0</v></incar>'
+    )
+
+    def review(text):
+        (parent / "vasprun.xml").write_text(text)
+        return vasp.vasp_task_readiness_audit(
+            dict(workdir=str(parent), task_family="static", stage="postprocess")
+        )["electronic_handoff"]
+
+    option = review(run)["fixed_density_dos_after_review"]["method_option"]
+    assert option["echo_only"] == ["LDAUU"] and option["input_only"] == ["LDAUJ", "LDAUL"]
+    assert option["xml_checked"] == ["ENCUT", "IVDW", "LDAU"]
+    assert option["incar_overrides"]["LDAUU"] == "3 0"
+    for text, key in (
+        (run.replace('name="ENMAX">450', 'name="ENMAX">540'), "ENCUT"),
+        (run.replace("</parameters>", '<v name="LDAUU">0 3</v></parameters>'), "LDAUU"),
+    ):
+        handoff = review(text)
+        assert handoff["charge_execution"]["method_check"]["conflicts"] == [key]
+        assert "method_option" not in handoff["fixed_density_dos_after_review"]
+    incar.write_text("ISPIN=2; " + incar.read_text())
+    spin_conflict = review(run)
+    assert spin_conflict["charge_execution"]["method_check"]["conflicts"] == ["ISPIN"]
+    assert "method_option" not in spin_conflict["fixed_density_dos_after_review"]
+    incar.write_text("ENCUT=540; " + incar.read_text().replace("ISPIN=2; ", ""))
+    assert "method_option" not in review(run)["fixed_density_dos_after_review"]
