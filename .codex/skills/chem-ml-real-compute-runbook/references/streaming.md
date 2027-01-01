@@ -38,6 +38,10 @@
 
 ## 文件和身份
 
+默认 `source_format="jsonl"`。如已有 SQLite 候选库，可改用 `source_format="sqlite"`，将 `source_path` 指向项目内已关闭、不再写入的独立快照，`expected_source_sha256` 是整个数据库文件字节摘要。要求普通表 `CREATE TABLE candidates(position INTEGER PRIMARY KEY, payload TEXT NOT NULL)`。位置从 1 到 `expected_rows` 连续，按位置读取；`payload` 为下述 JSON 文本。位置只用于定位，不代替稳定样本 ID。不能直接读写运行中的数据库；有 WAL、回滚日志或共享内存旁文件时应另行导出已关闭的普通回滚模式快照。不要删除活动日志。
+
+首批用 `max_batches` 限量，重发请求时保持文件、摘要和目录不变。SQLite 也只在完整扫描后全局排序，`top[].line` 对应 `position`。取后续页仍需哈希原文件和核验评分块，但不重算分数或导出 JSONL。改变物理行序后用新目录，按样本 ID 而非位置比较结果。
+
 每行一个非空 UTF-8 JSON 对象。下面展示一行，实际填写可追溯的来源摘要和全库唯一的样本、任务标识。
 
 ```json

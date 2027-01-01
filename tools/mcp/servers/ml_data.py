@@ -49,7 +49,7 @@ def tools() -> list[ToolSpec]:
         ToolSpec(
             name="ml_data_stream_candidates",
             description=(
-                "Score a project-local JSONL pool with pinned numeric grouped RF exports. "
+                "Score a project-local JSONL or SQLite pool with pinned numeric grouped RF exports. "
                 "Write resumable scores and a complete ranking JSON to an existing dedicated "
                 "project directory. Each row requires sample_id, task_id, source_sha256, "
                 "material_id, parent_id, rotation_group and numeric values in features order. "

@@ -265,6 +265,40 @@ def screen(raw, **overrides):
     return screen_file(StreamingRequest.model_validate({**raw, **overrides}))
 
 
+def test_sqlite_resume_matches_jsonl_and_rejects_non_snapshot(tmp_path, fitted):
+    import sqlite3
+    from contextlib import closing
+
+    rows = [candidate(f"pool-{i}", (i % 17) / 2) for i in range(1100)]
+    rows[2]["task_id"] = "tref12"  # test group
+    rows[-1]["parent_id"] = rows[2]["parent_id"]
+    rows[1001] = rows[1]
+    raw = write_pool(tmp_path, rows, fitted)
+    oracle = screen(raw, batch_size=250, top_k=50)
+    db = tmp_path / "snapshot.sqlite"
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute("CREATE TABLE candidates(position INTEGER PRIMARY KEY, payload TEXT NOT NULL)")
+        conn.executemany("INSERT INTO candidates(payload) VALUES (?)", ((json.dumps(r),) for r in rows[::-1]))
+        conn.commit()
+    scores = tmp_path / "sqlite-scores"
+    scores.mkdir()
+    raw.update(source_format="sqlite", source_path=str(db), checkpoint_dir=str(scores),
+               expected_source_sha256=hashlib.sha256(db.read_bytes()).hexdigest())
+    part = screen(raw, batch_size=128, max_batches=1)
+    assert part["status"] == "partial" and "top" not in part
+    complete = screen(raw, batch_size=31, top_k=50)
+    assert complete["reused_rows"] == 128 and complete["eligible_count"] == 1097
+    for key in ("pool_sha256", "ranking_sha256"):
+        assert complete[key] == oracle[key]
+    page = screen(raw, rank_offset=15, top_k=30)
+    assert page["top"] == complete["top"][15:45] and page["new_batches"] == 0
+    assert all(rows[-r["line"]]["sample_id"] == r["sample_id"] for r in page["top"])
+    assert hashlib.sha256(db.read_bytes()).hexdigest() == raw["expected_source_sha256"]
+    (tmp_path / "snapshot.sqlite-wal").touch()
+    with pytest.raises(ValueError, match="requires_closed_rollback_snapshot"):
+        screen(raw)
+
+
 def test_page_reads_only_selected_rows_without_rebuilding(tmp_path, fitted, monkeypatch):
     import chem_compute_ml.streaming_candidates as stream
 

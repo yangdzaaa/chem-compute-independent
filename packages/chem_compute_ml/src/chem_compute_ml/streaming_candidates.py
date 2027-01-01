@@ -66,6 +66,11 @@ class ForestFile(_Record):
 
 class StreamingRequest(_Record):
     source_path: str
+    source_format: Literal["jsonl", "sqlite"] = Field(
+        default="jsonl",
+        description="SQLite: closed snapshot, candidates(position INTEGER PRIMARY KEY, payload TEXT NOT NULL), "
+                    "dense positions 1..expected_rows; payload is one candidate JSON object.",
+    )
     expected_source_sha256: _SHA
     expected_rows: int = Field(ge=1)
     checkpoint_dir: str
@@ -284,8 +289,63 @@ def _fingerprint(s: os.stat_result) -> tuple[int, ...]:
     return (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns, s.st_nlink)
 
 
+class _SqliteRows:
+    """Seekable positions for the same scoring and paging logic as a JSONL input."""
+
+    def __init__(self, db: sqlite3.Connection, count: int):
+        self.db = db
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("PRAGMA query_only=ON")
+        db.execute("PRAGMA cache_size=-2048")
+        db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 2 * _LINE_BYTES)
+        tables = db.execute("PRAGMA main.table_list('candidates')").fetchall()
+        if len(tables) != 1 or tables[0][2:5] != ("table", 2, 0):
+            raise ValueError("stream_sqlite_requires_candidates_table")
+        columns = db.execute("PRAGMA main.table_xinfo('candidates')").fetchall()
+        if ([(r[1], r[2], r[5], r[6]) for r in columns] != [
+            ("position", "INTEGER", 1, 0), ("payload", "TEXT", 0, 0),
+        ] or not columns[1][3]):
+            raise ValueError("stream_sqlite_requires_position_and_payload")
+        # Only accept a rowid alias, not a separate PK index (e.g. PRIMARY KEY DESC).
+        if any(index[3] == "pk" for index in db.execute("PRAGMA main.index_list('candidates')")):
+            raise ValueError("stream_sqlite_requires_position_rowid")
+        # Separate aggregates allow SQLite to use its fast count and two extremal lookups.
+        bounds = db.execute(
+            "SELECT (SELECT count(*) FROM candidates), (SELECT min(position) FROM candidates), "
+            "(SELECT max(position) FROM candidates)"
+        ).fetchone()
+        if bounds != (count, 1, count):
+            raise ValueError("stream_sqlite_requires_dense_positions")
+        self.seek(0)
+
+    def seek(self, offset: int) -> None:
+        self.offset = offset
+        self.cursor = self.db.execute("SELECT payload FROM candidates WHERE position > ? ORDER BY position", (offset,))
+
+    def tell(self) -> int:
+        return self.offset
+
+    def readline(self, limit: int) -> bytes:
+        row = self.cursor.fetchone()
+        if row is None:
+            return b""
+        self.offset += 1
+        if not isinstance(row[0], str):
+            raise ValueError(f"invalid_stream_row:{self.offset}")
+        return (row[0].encode("utf-8") + b"\n")[:limit]
+
+
+_Input = BinaryIO | _SqliteRows
+
+
+def _check_snapshot(path: Path, header: bytes) -> None:
+    if (header[:16] != b"SQLite format 3\x00" or header[18:20] != b"\x01\x01"
+            or any(os.path.lexists(str(path) + suffix) for suffix in ("-wal", "-shm", "-journal"))):
+        raise ValueError("stream_sqlite_requires_closed_rollback_snapshot")
+
+
 @contextmanager
-def _source(path: Path, expected: str, count: int) -> Iterator[BinaryIO]:
+def _source(path: Path, expected: str, count: int, source_format: str) -> Iterator[_Input]:
     with PinnedOutputDirectory(path.parent) as parent:
         fd = os.open(path.name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent.fd)
         with os.fdopen(fd, "rb") as handle:
@@ -297,14 +357,25 @@ def _source(path: Path, expected: str, count: int) -> Iterator[BinaryIO]:
             end = b""
             while block := handle.read(1024 * 1024):
                 content.update(block)
-                lines += block.count(b"\n")
-                end = block[-1:]
+                if source_format == "jsonl":
+                    lines += block.count(b"\n")
+                    end = block[-1:]
             if content.hexdigest() != expected:
                 raise ValueError("source_digest_mismatch")
-            if lines + int(end not in (b"", b"\n")) != count:
-                raise ValueError("source_row_count_mismatch")
             handle.seek(0)
-            yield handle
+            if source_format == "sqlite":
+                header = handle.read(100)
+                _check_snapshot(path, header)
+                parent.verify()
+                if _fingerprint(before) != _fingerprint(path.lstat()):
+                    raise ValueError("stream_source_changed")
+                with closing(sqlite3.connect(path.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+                    yield _SqliteRows(db, count)
+                _check_snapshot(path, header)
+            else:
+                if lines + int(end not in (b"", b"\n")) != count:
+                    raise ValueError("source_row_count_mismatch")
+                yield handle
             parent.verify()
             after = os.stat(path.name, dir_fd=parent.fd, follow_symlinks=False)
             if _fingerprint(before) != _fingerprint(after):
@@ -312,11 +383,12 @@ def _source(path: Path, expected: str, count: int) -> Iterator[BinaryIO]:
 
 
 def _batch(
-    handle: BinaryIO, first: int, count: int, width: int, *, parse: bool = True
+    handle: _Input, first: int, count: int, width: int, *, parse: bool = True
 ) -> tuple[list[_Row], bytes]:
     rows = []
     content = hashlib.sha256()
-    start = offset = handle.tell()
+    offset = handle.tell()
+    consumed = 0
     for line in range(first, first + count):
         raw = handle.readline(_LINE_BYTES + 1)
         if not raw:
@@ -336,9 +408,10 @@ def _batch(
             raise ValueError(f"invalid_stream_row:{line}") from exc
         row.source_sha256 = row.source_sha256.lower()
         row._offset = offset
-        offset += len(raw)
+        offset = handle.tell() if isinstance(handle, _SqliteRows) else offset + len(raw)
+        consumed += len(raw)
         rows.append(row)
-        if offset - start >= _BATCH_BYTES:
+        if consumed >= _BATCH_BYTES:
             break
     return rows, content.digest()
 
@@ -365,7 +438,7 @@ def _chunks(
     request: StreamingRequest,
     models: list[_Forest],
     directory: PinnedOutputDirectory,
-    handle: BinaryIO,
+    handle: _Input,
     binding: str,
     progress: _Progress,
     *,
@@ -425,7 +498,7 @@ def _chunks(
         elif not stage:
             yield first, rows, codec.iter_unpack(data[32:])
         first += count
-    if handle.read(1):
+    if handle.readline(1):
         raise ValueError("source_row_count_mismatch")
     progress.blocks_sha256 = blocks.hexdigest()
 
@@ -557,7 +630,7 @@ def _page(
     request: StreamingRequest,
     directory: PinnedOutputDirectory,
     index: _Index,
-    handle: BinaryIO,
+    handle: _Input,
     progress: _Progress,
 ) -> dict[str, object]:
     page = _page_positions(index, directory, request)
@@ -713,7 +786,7 @@ def _build_index(
     directory: PinnedOutputDirectory,
     models: list[_Forest],
     seen: dict[str, set[str]],
-    handle: BinaryIO,
+    handle: _Input,
     token: str,
     progress: _Progress,
 ) -> _Index | None:
@@ -760,6 +833,8 @@ def _screen(
         dataset_sha256=model.dataset_version.sha256,
         features_sha256=_digest([f.model_dump() for f in request.features]),
     )
+    if request.source_format == "sqlite":
+        binding["source_format"] = "sqlite"
     token = _digest(binding)
     progress = _Progress()
     decisions = {m.model_driven_expansion for m in models}
@@ -791,7 +866,7 @@ def _screen(
     )
     with (
         _source(
-            Path(request.source_path), request.expected_source_sha256, request.expected_rows
+            Path(request.source_path), request.expected_source_sha256, request.expected_rows, request.source_format
         ) as handle,
     ):
         marker = "stream-v1.sha256"
