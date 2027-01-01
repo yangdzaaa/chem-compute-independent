@@ -426,6 +426,15 @@ def test_snapshot_shell_keeps_complete_bonded_images_and_original_ids(tmp_path):
     assert left["before_nm"] == pytest.approx(np.linalg.norm(o - ion))
     assert left["before_nm"] > left["after_nm"] > 0.2
     assert left["delta_nm"] == left["after_nm"] - left["before_nm"]
+    refs = change["turnover_frames"]
+    assert all(ref["topology_sha256"] == change["topology_sha256"] and "step" not in ref for ref in refs)
+    replay = analyze_segments(
+        **{k: v for k, v in args.items() if k != "extract"},
+        extract_turnover=refs, fixed_molecule=dict(center=left["oxygen_id"]),
+        topology_symbols=elements,
+    )["fixed_molecule"]
+    assert replay["particle_ids"] == left["particle_ids"]
+    assert [s["frame"]["joined_frame"] for s in replay["samples"]] == [0, 2]
     assert compare([2, 4], symbols=elements)["entered"][0]["particle_ids"] == [0, 1, 2]
     assert compare([0, 2], 0.3, symbols=elements)["retained"] == [left]
 

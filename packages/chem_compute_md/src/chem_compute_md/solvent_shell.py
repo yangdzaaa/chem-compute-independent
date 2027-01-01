@@ -414,6 +414,10 @@ def water_shell_change(frames, pair, sources, binding, vectors):
     keys = sorted(waters)
     change.update(
         status="observed", entered=[], left=[], retained=[],
+        turnover_frames=[
+            dict(topology_sha256=sources[0], **{k: v for k, v in ref.items() if k != "step"})
+            for ref in change["frames"]
+        ],
         element_source="verified_openmm" if "symbols" in a["shell"] else "caller_declared",
         scope="Membership by any atom within radius; identity by fixed topology particle IDs. "
               "Minimum-image center-O distances include outside endpoints. "

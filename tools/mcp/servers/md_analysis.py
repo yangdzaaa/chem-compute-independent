@@ -529,7 +529,7 @@ def tools() -> list[ToolSpec]:
                                 "times_ps":{**edges,"maxItems":2},
                             },required=["axis","bounds_nm","basis","entered","left","joined_frames","times_ps"]),
                         },required=["seed","source_segment","source_frame","joined_frame","time_ps","segment_sha256","topology_sha256"]),
-                        "description":"Copy rdf.turnover_frames or slab_exchange.changes[].turnover_frames (before and/or after) instead of extract for one XTC/TRR detail=msd. Tracks the original source and exact time across changes in discard_ps or stride. No nearest substitution.",
+                        "description":"Copy rdf.turnover_frames, water_shell_change.turnover_frames or slab_exchange.changes[].turnover_frames (before and/or after) instead of extract for one XTC/TRR detail=msd. Tracks the original source and exact time across changes in discard_ps or stride. No nearest substitution.",
                     },
                     "extract": {**indices, "description": "Zero-based selected frame indices. Density returns indexed raw frames without reconstructing continuous coordinates. Molecular MSD on TRR/XTC also returns whole_molecules (global particle_ids, bonded positions_nm, symbols only if verified against OpenMM atomic numbers)."},
                     "site_tracking": {
