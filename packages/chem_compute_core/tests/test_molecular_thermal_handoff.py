@@ -9830,23 +9830,36 @@ def test_gaussian_scan_dihedral_lowest_frame_retains_axis_on_free_opt(analysis):
                  " D1 150.00 180.00 -150.00 -120.00 -90.00", " Normal termination of Gaussian 16", ""])
     text = "\n".join(rows)
     path.write_text(text)
-    args = dict(operation="import", engine="gaussian", source_path=path.name, parameters=dict(relaxed_scan=True))
-    saved = call(**args, output_path="torsion.json")
-    view = call(operation="trajectory", path=saved["path"])
+    request = dict(tool="chem_compute_research_orchestrate",
+                   research_question="这份二面角扫描里最低点的结构在哪\uff0c能直接拿来优化吗",
+                   available_resources={"log_path": path.name})
+    review = call(**request, execute=True)
+    assert review["status"] == "planned" and not review["side_effects_executed"] and not review["plan"]["steps"]
+    assert review["plan"]["research_task_kind"] == "scan_minimum" and not review["information_requests"]
+    route = review["analysis_handoff"]
+    assert route["tool"] == TOOL and route["server"] == "visualization" and "ir_template" not in route
+    assert "analysis_handoff" not in call(**{**request, "research_question": "这份结构能直接拿来优化吗"})
+    assert "analysis_handoff" not in call(**{**request, "available_resources": {
+        "local_outputs": {"first": path.name, "second": "other.log"},
+    }})
+    args = route["import_request"]
+    assert args["parameters"] == {"relaxed_scan": True}
+    document = call(**args)["document"]
+    view = call(**route["trajectory_template"], document=document)
     low, = [row for row in view["frames"] if row["lowest_sampled"]]
     assert (low["scan_point"], low["frame_index"], low["energy_hartree"]) == (4, 3, -150.22)
     assert low["coordinate"] == pytest.approx(240) and view["coordinate_atoms"] == [0, 1, 2, 3]
     axis, = low["constraints"]
     assert axis["printed_atom_indices"] == [1, 2, 3, 4] and axis["value"] == -120
     assert abs(axis["wrapped_delta_degree"]) < 1e-4 and axis["axis_review"] == "within_0.1_degree"
-    call(operation="export_data", path=saved["path"], format="xlsx", output_path="torsion.xlsx")
+    call(operation="export_data", document=document, format="xlsx", output_path="torsion.xlsx")
     book = load_workbook(root / "torsion.xlsx", read_only=True)
     header, *points = book["Scan constraints"].values
     assert points[3][header.index("target")] == -120 and points[3][header.index("measured")] == pytest.approx(240)
     assert points[3][header.index("axis_review")] == "within_0.1_degree"
     book.close()
     settings = dict(smiles="OO", atom_map=[1, 2, 0, 3], rmsd_angstrom=.001)
-    seed = call(operation="export_data", path=saved["path"], format="xyz", output_path="torsion-low.extxyz",
+    seed = call(**route["candidate_export_template"], document=document, output_path="torsion-low.extxyz",
                 parameters=dict(frame_index=low["frame_index"], optimization_candidate=settings))
     assert seed["frame_origins"][0]["scan_sample"]["constraints"] == [axis]
     assert read(root / seed["path"]).get_dihedral(0, 1, 2, 3) == pytest.approx(240)
@@ -9865,3 +9878,10 @@ def test_gaussian_scan_dihedral_lowest_frame_retains_axis_on_free_opt(analysis):
     path.write_text(text.replace(definition, ""))
     unnamed = call(operation="trajectory", document=call(**args)["document"])
     assert unnamed["coordinate_atoms"] is None and not unnamed["frames"][3]["constraints"]
+    # A handoff names a parser, not an accepted scan. Do not replace missing
+    # evidence with the lowest raw energy, or export a stale reviewed frame.
+    path.write_text(text.replace("Optimization completed.", "Optimization stopped.", 1))
+    assert call(**args)["status"] == "blocked"
+    stale = call(**route["candidate_export_template"], document=document, output_path="torsion-stale.extxyz",
+                 parameters=dict(frame_index=low["frame_index"], optimization_candidate=settings))
+    assert "optimization_source_revision_mismatch" in stale["blockers"]

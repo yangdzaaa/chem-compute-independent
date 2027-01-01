@@ -100,17 +100,21 @@ def chem_compute_research_orchestrate(arguments: JsonDict) -> JsonDict:
         return {**_research_blocked(str(exc)), "plan_persistence": _research_persistence_error(exc)}
 
 
-def _local_ir_preview(request: AutonomousResearchRequest, plan: AutonomousResearchPlan) -> JsonDict | None:
+def _local_molecular_preview(request: AutonomousResearchRequest, plan: AutonomousResearchPlan) -> JsonDict | None:
     """Resolve existing local Gaussian or ORCA logs, never an executable project step."""
+    scan = "scan_minimum" in plan.research_task_kinds
+    kind = "scan_minimum" if scan else "spectroscopy"
     if (request.steps or request.recipe_id or request.materials or plan.steps or plan.blockers
-            or "spectroscopy" not in plan.research_task_kinds
-            or set(plan.research_task_kinds) - {"spectroscopy", "quantum_output_analysis"}):
+            or kind not in plan.research_task_kinds
+            or set(plan.research_task_kinds) - {kind, "quantum_output_analysis"}):
         return None
     scope = request.available_resources
     sources = scope.get("local_outputs", {"log": scope.get("log_path")})
     if not isinstance(sources, dict) or not 1 <= len(sources) <= 100:
         return None
     batch = len(sources) > 1
+    if scan and batch:
+        return None
     question = request.research_question.casefold()
     # A single-log question with several supplied files remains ambiguous.
     if batch and not re.search(
@@ -121,7 +125,7 @@ def _local_ir_preview(request: AutonomousResearchRequest, plan: AutonomousResear
     # Resolve only the missing requirements of the generic new-calculation
     # and two-conformer routes. Never consume a separate clarification.
     resolved = {
-        "materials_or_structure_source", "execution_route_unavailable:spectroscopy",
+        "materials_or_structure_source", f"execution_route_unavailable:{kind}",
         "composite_execution_route_unavailable", "quantum_output_engine_required",
         "quantum_output_source_scope_conflict", "two_distinct_local_conformer_logs_required",
     }
@@ -139,9 +143,10 @@ def _local_ir_preview(request: AutonomousResearchRequest, plan: AutonomousResear
             or scope.get("backend", "local") != "local"
             or ("log_path" in scope) == ("local_outputs" in scope)):
         return None
-    if (not re.search(r"红外|(?<![a-z0-9_])(?:infrared|ir)(?![a-z0-9_])", question)
-            or re.search(r"拉曼|raman|vasp|自由能|收敛|convergence|gibbs|free energy|不看|不要读|不读取|"
-                         r"(?:不要|禁止|不许|do not|don't|never)\s*(?:看|打开|分析|读取?|read|open|analy[sz]e)", question)):
+    if not scan and not re.search(r"红外|(?<![a-z0-9_])(?:infrared|ir)(?![a-z0-9_])", question):
+        return None
+    if re.search(r"拉曼|raman|vasp|自由能|收敛|convergence|gibbs|free energy|不看|不要读|不读取|"
+                         r"(?:不要|禁止|不许|do not|don't|never)\s*(?:看|打开|分析|读取?|read|open|analy[sz]e)", question):
         return None
     if batch and any(not label.strip() or len(label) > 128 for label in sources):
         return None
@@ -173,6 +178,8 @@ def _local_ir_preview(request: AutonomousResearchRequest, plan: AutonomousResear
                 return None
             routes[label] = {"reason": "ir_engine_conflict" if engine else "ir_engine_unidentified"}
             continue
+        if scan:
+            return _scan_minimum_handoff(path) if engine == "gaussian" else None
         routes[label] = _ir_handoff(engine, path)
     if not batch:
         return next(iter(routes.values()))
@@ -188,6 +195,26 @@ def _local_ir_preview(request: AutonomousResearchRequest, plan: AutonomousResear
             "条件核实后可用 spectra_batch 的 sources 和 plot_path 叠图。comparisons 需 pairs 和"
             " assignment_evidence,不能按序号自动配峰。delta_x 为缩放后差值,原始频率和离散强度"
             "分别看 delta_frequency_cm1、delta_intensity_km_mol,不要用归一峰高代替强度。"
+        ),
+    }
+
+
+def _scan_minimum_handoff(path: str) -> JsonDict:
+    """Leave source, scan and candidate validation to the existing molecular operations."""
+    return {
+        "server": "visualization", "tool": "visualization_molecular_analysis",
+        "import_request": {"operation": "import", "engine": "gaussian", "source_path": path,
+                           "parameters": {"relaxed_scan": True}},
+        "trajectory_template": {"operation": "trajectory"},
+        "candidate_export_template": {"operation": "export_data", "format": "xyz"},
+        "next_action": (
+            "同一 project_root 下调用 import_request,将原始 document 传入 trajectory_template。"
+            "只查 frames 中所有 lowest_sampled=true 的 coordinates、energy_hartree、scan_point 和从零起的 frame_index。"
+            "核对段号、normal_termination、completed_prefix 与 constraints.axis_review;未完成时仅限已完成点。"
+            "缺少扫描原子定义时不猜角度,有冲突先核对原表;不能用末帧或中间 SCF 替代。"
+            "若需导出候选,将原始 document 传入 candidate_export_template,指定新的 .extxyz output_path 和"
+            " parameters.frame_index、parameters.optimization_candidate (核实 smiles、rmsd_angstrom 和必要的 atom_map)。"
+            "按返回的 candidate_preview_template 预览无约束 Opt 起点。采样最低不代表自由极小值,不提交计算。"
         ),
     }
 
@@ -292,34 +319,36 @@ def _orchestrate_captured_research(arguments: JsonDict) -> JsonDict:
     except (ValueError, TypeError) as exc:
         return _research_blocked(str(exc))
     try:
-        ir_preview = _local_ir_preview(request, plan)
+        analysis_preview = _local_molecular_preview(request, plan)
     except (ValueError, OSError):
-        return _research_blocked("local_ir_log_unreadable")
-    if ir_preview:
+        return _research_blocked("local_scan_log_unreadable" if "scan_minimum" in plan.research_task_kinds
+                                 else "local_ir_log_unreadable")
+    if analysis_preview:
         from chem_compute_campaign.autonomous_models import AutonomousPlanningStep
 
-        # Separate identity from any saved general spectroscopy plan. This is
+        # Separate identity from any saved general research plan. This is
         # a handoff to the agent, not authority to dispatch or resume a tool.
-        if "independent_sources" in ir_preview:
+        if "independent_sources" in analysis_preview:
             # A previously missing log can arrive without the path list changing.
             engine = "batch"
-            identity = json.dumps(ir_preview, sort_keys=True, ensure_ascii=False)
+            identity = json.dumps(analysis_preview, sort_keys=True, ensure_ascii=False)
         else:
-            engine = ir_preview["import_request"]["engine"]
+            engine = analysis_preview["import_request"]["engine"]
             identity = engine
-        digest = hashlib.sha256((plan.plan_id + f":{identity}-ir-preview").encode()).hexdigest()[:24]
+        review = "scan-minimum" if "trajectory_template" in analysis_preview else "ir"
+        digest = hashlib.sha256((plan.plan_id + f":{identity}-{review}-preview").encode()).hexdigest()[:24]
         plan = plan.model_copy(update={
             "plan_id": "research-plan." + digest,
             "planning_status": "ready", "needs_information": [], "clarification_requests": [],
             "candidate_methods": [], "route_candidates": [],
             "automatic_boundary": "Read-only analysis handoff; no project execution.",
             "planning_steps": [AutonomousPlanningStep(
-                step_id=f"local-{engine}-ir", stage_kind="route_selection", label=ir_preview["next_action"],
+                step_id=f"local-{engine}-{review}", stage_kind="route_selection", label=analysis_preview["next_action"],
             )],
         })
     plan_payload = plan.model_dump(mode="json")
-    if ir_preview:
-        plan_payload["analysis_handoff"] = ir_preview
+    if analysis_preview:
+        plan_payload["analysis_handoff"] = analysis_preview
     objective = arguments["_objective"]
     # Scope changes create plan lineage, never rewrite a historical execution.
     continuity = {
@@ -348,7 +377,7 @@ def _orchestrate_captured_research(arguments: JsonDict) -> JsonDict:
         and plan.steps[0].tool_name == "chem_compute_project_workflow"
         and plan.steps[0].arguments.get("execute") is False
     )
-    execute = (request.execute_requested and not ir_preview and not workflow_preview
+    execute = (request.execute_requested and not analysis_preview and not workflow_preview
                and not plan.blockers and not plan.needs_information)
     preserve_history = saved_plan and not execute and (
         saved_plan.get("latest_receipt") or (saved_plan.get("steps") and not plan.steps)
@@ -381,9 +410,9 @@ def _orchestrate_captured_research(arguments: JsonDict) -> JsonDict:
         plan_payload.pop("recipe_id", None)
         plan_payload.pop("recipe_inputs", None)
     preview_fields = {
-        "execution_skipped_reason": "analysis_handoff", "analysis_handoff": ir_preview,
-        "next_action": ir_preview["next_action"],
-    } if ir_preview else {}
+        "execution_skipped_reason": "analysis_handoff", "analysis_handoff": analysis_preview,
+        "next_action": analysis_preview["next_action"],
+    } if analysis_preview else {}
     try:
         _research_validate_step_scope(plan.steps, project_root)
     except (ValueError, OSError, TypeError) as exc:

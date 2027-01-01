@@ -1937,6 +1937,8 @@ def research_tools(_handlers) -> list[ToolSpec]:
                 "optionally run prepare/submit/monitor/collect/analyze through existing project tools. "
                 "Name the engine and provide input_path for native ORCA inputs. Use log_path for "
                 "existing Gaussian logs or local ORCA outputs, vasp_output_dir for VASP results. "
+                "For a dihedral scan minimum in one Gaussian log, use available_resources.log_path; "
+                "follow analysis_handoff (relaxed_scan import, trajectory, optional candidate export). "
                 "For IR peaks from a single existing Gaussian or ORCA log, use available_resources.log_path; "
                 "follow analysis_handoff (import then ir). This is a preview, not a calculation. "
                 "For independent IR reviews of several logs use labelled local_outputs; follow "

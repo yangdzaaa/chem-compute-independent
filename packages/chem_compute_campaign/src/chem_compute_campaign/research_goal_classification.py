@@ -523,6 +523,12 @@ def _classify_goal(user_goal_text: str) -> _GoalClassification:
         if any(_goal_has_term(goal, term) for term in terms)
     ]
     if (
+        re.search(r"二面角|扭转角?|\b(?:dihedral|torsion(?:al)?)\b", goal)
+        and re.search(r"扫描|\bscans?\b", goal)
+        and re.search(r"最低|最小能|极小值|\b(?:lowest|minimum|minima)\b", goal)
+    ):
+        matches.append(("scan_minimum", "molecular_system", ("lowest_sampled_geometry",)))
+    if (
         _md_energy_analysis_requested(goal)
         and not _new_md_run_requested(goal)
         and not any(kind == "md_trajectory_analysis" for kind, _, _ in matches)
