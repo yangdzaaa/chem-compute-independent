@@ -388,6 +388,20 @@ def test_multiple_signed_adsorbates_use_baseline_once_and_check_shared_reference
     assert checked["restored"]["required_followups"] == [prediction]
 
 
+def test_che_minima_alone_report_all_missing_transition_evidence(interface):
+    batch, free = interface
+    net = two_position_network(free(two_positions()))
+    fields = ("ts", "forward_barrier_ev", "unit", "reference_state", "imaginary_modes", "connectivity_evidence")
+    for step in net["steps"]:
+        for key in fields:
+            del step[key]
+    reply = batch([item("minima", net, "microkinetics")])["details"]["minima"]
+    assert reply["status"] == "BLOCK" and not reply["required_followups"]
+    message = str(reply["caveats"])
+    assert all(f"steps.{i}.{key}" in message for i in (0, 1) for key in fields)
+    assert "eV relative to reactants" in message and "not reaction free energy" in message
+
+
 def test_one_verified_table_feeds_two_networks_and_replays_changed_receipt(interface):
     batch, free = interface
     inputs = two_positions()

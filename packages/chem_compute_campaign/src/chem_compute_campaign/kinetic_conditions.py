@@ -18,6 +18,7 @@ from .kinetic_handoff import Input, Name
 from .open_kinetics import (
     Amount,
     OpenNetworkContext,
+    Reaction,
     _check_barrier_step,
     _integrated_balance,
     net_product_selectivity,
@@ -120,6 +121,22 @@ def _check_reference_barrier(step, species):
 
 
 def _condition_request(data):
+    # CHE reads TS IDs and charge-transfer barriers before model validation.
+    # Report gaps across the whole pathway instead of stopping at KeyError('ts').
+    if "che" in data:
+        missing = [
+            f"steps.{i}.{key}"
+            for i, step in enumerate(data["steps"]) if isinstance(step, dict)
+            for key, field in Reaction.model_fields.items()
+            if field.is_required() and key not in step
+            and not (key == "forward_barrier_ev" and "neb" in step)
+        ]
+        if missing:
+            raise ValueError(
+                "missing_CHE_step_evidence: " + ", ".join(missing)
+                + "; supply activation free energy in eV relative to reactants at the same temperature "
+                "and reference state, not reaction free energy"
+            )
     # Both transforms inspect stoichiometry before the downstream OpenNetwork
     # validation. Use the same Name semantics here, including collision checks.
     steps = []
