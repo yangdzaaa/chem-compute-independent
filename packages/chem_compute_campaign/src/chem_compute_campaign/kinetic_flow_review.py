@@ -336,6 +336,14 @@ def _faradaic(request, rows, table, cfg):
     if not all(map(math.isfinite, [total, gap, *signed.values()])):
         return unavailable("charge_balance_out_of_range")
     warnings = ["missing_product_amounts"] if missing else []
+    rates = {}
+    if request.mode == "batch_net_amounts":
+        # Signed inventory change over this collection window, not a steady or area-specific rate.
+        means = {k: n / duration for k, n in amounts.items()}
+        if all(map(math.isfinite, means.values())):
+            rates["window_mean_net_rates_mol_s"] = means
+        else:
+            warnings.append("window_mean_net_rates_out_of_range")
     negative = [k for k, n in amounts.items() if n < 0]
     if negative:
         warnings.append("net_consumption_not_product_efficiency")
@@ -347,7 +355,7 @@ def _faradaic(request, rows, table, cfg):
         status="review" if warnings else "evaluated", warnings=warnings, source=source,
         **({"missing_products": missing} if missing else {}),
         faraday_c_per_mol=faraday, net_amounts_mol=amounts, signed_charge_c=charge,
-        signed_fractions=signed, net_consumed_products=negative,
+        signed_fractions=signed, net_consumed_products=negative, **rates,
         efficiency_fractions={k: None if k in negative else v for k, v in signed.items()},
         signed_fraction_sum=total, charge_minus_signed_products_c=gap,
         scope="listed_products_only_no_renormalization_or_mechanism_assignment",

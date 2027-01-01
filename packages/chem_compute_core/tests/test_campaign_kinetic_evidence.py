@@ -1199,6 +1199,8 @@ def test_batch_net_amounts_without_flows_or_assumed_reactant(run):
     sheet.write_text(
         "condition_id,boundary,species,net_amount,unit,potential_v,potential_scale,collection_start_s,"
         "collection_end_s,charge_start_s,charge_end_s,absolute_charge_c,charge_source\n"
+        "c,cathode,CO,15,umol,-0.5,RHE,30,330,30,330,20,q3\n"
+        "c,cathode,H2,-1,umol,-0.5,RHE,30,330,30,330,20,q3\n"
         "b,cathode,CO,20,umol,-0.4,RHE,0,600,0,600,10,q2\n"
         "b,cathode,H2,,umol,-0.4,RHE,0,600,0,600,10,q2\n"
         "a,cathode,CO,20,umol,-0.4,RHE,0,600,0,600,10,q1\n"
@@ -1218,6 +1220,12 @@ def test_batch_net_amounts_without_flows_or_assumed_reactant(run):
     assert missing["missing_products"] == ["H2"]
     assert missing["efficiency_fractions"] == pytest.approx({"CO": expected})
     assert missing["source"]["charge_source"] == "q2"
+    assert missing["window_mean_net_rates_mol_s"] == pytest.approx({"CO": 20e-6 / 600})
+    data["flow_table"].update(condition_id="c")
+    faster = run(data)["faradaic"]
+    assert faster["window_mean_net_rates_mol_s"] == pytest.approx({"CO": 15e-6 / 300, "H2": -1e-6 / 300})
+    assert faster["efficiency_fractions"]["CO"] < expected
+    assert faster["efficiency_fractions"]["H2"] is None
     run(dict(data, unit="mmol"), "flow_unit_or_boundary_mismatch")
     run(dict(data, unit="umol/min"), "batch_requires_net_amount")
     run(dict(data, reactant="CO2"), "batch_requires_net_amount")
