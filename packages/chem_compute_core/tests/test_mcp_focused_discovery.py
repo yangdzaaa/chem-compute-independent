@@ -1109,7 +1109,7 @@ def test_catalog_keyword_filter_is_case_insensitive_and_combines_with_stage():
 
 
 def test_chinese_question_discovery_stdio(tmp_path):
-    question = "我想从这条轨迹提取离一个离子最近的完整水分子做量化，应该怎么接"
+    question = "我想从这条轨迹提取离一个离子最近的完整水分子做量化\uff0c应该怎么接"
     env = dict(CHEM_COMPUTE_PROJECT_ROOT=str(tmp_path), CHEM_COMPUTE_EVIDENCE_ROOT=str(tmp_path))
     with start_mcp_server("compute", env_overrides=env) as process:
         initialize_mcp(process)
@@ -1123,10 +1123,10 @@ def test_chinese_question_discovery_stdio(tmp_path):
 
         interface = ["md_analysis_interface"]
         assert names(question) == names("轨迹 离子 水分子 量化") == interface
-        assert names("我想知道结构优化为什么卡住了？") == ["vasp_recovery_advice"]
-        assert names("能按吸附物查看投影态密度吗？") == ["vasp_parse_dos"]
-        assert "ml_train_rank_candidates" in names("怎么用已有分数和预算做候选排序？")
-        for unrelated in ("请查看今天是否会下雨？", "我想提取一个完整的水印", "离子离子"):
+        assert names("我想知道结构优化为什么卡住了\uff1f") == ["vasp_recovery_advice"]
+        assert names("能按吸附物查看投影态密度吗\uff1f") == ["vasp_parse_dos"]
+        assert "ml_train_rank_candidates" in names("怎么用已有分数和预算做候选排序\uff1f")
+        for unrelated in ("请查看今天是否会下雨\uff1f", "我想提取一个完整的水印", "离子离子"):
             assert names(unrelated) == []
         assert names(question, server="md-analysis", stage="analyze", detail="input") == interface
         assert names(question, stage="prepare") == []
@@ -1135,7 +1135,7 @@ def test_chinese_question_discovery_stdio(tmp_path):
         assert names("MD_ANALYSIS_INTERFACE", server="md-analysis") == interface
         assert names("轨迹 离子 未知字段") == names(question + "unknown_parameter") == []
 
-        args = dict(query="怎样设置截断能的收敛测试？", search_servers=["vasp", "remote-cluster"])
+        args = dict(query="怎样设置截断能的收敛测试\uff1f", search_servers=["vasp", "remote-cluster"])
         first = search(**args, limit=1)
         assert first["match_count"] == 2
         second = search(**first["next_call"]["arguments"])
