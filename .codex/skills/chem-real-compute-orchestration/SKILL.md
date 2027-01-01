@@ -1,9 +1,34 @@
 ---
 name: chem-real-compute-orchestration
-description: Use when coordinating Chem Compute real execution across MCP tools, SSH, SLURM, remote transfer, VASP, Gaussian, ORCA, MD, ML, or authorization boundaries.
+description: Route Chem Compute research questions by intent, coordinate MCP jobs, SLURM, transfer, recovery and authorization across engines. 查队列、监控、回收、续算、跨引擎交接与授权范围。仅查状态不加载引擎指南，不提交或重跑。
 ---
 
 # Chem Real Compute Orchestration
+
+## 按研究目的选入口
+
+仅在需要科研计算、查证或分析时使用。只翻译摘要、润色文字或解释普通概念，不因出现“吸附”“能带”等词加载计算指南。先看下面最接近的产物，不要求用户报软件名。
+
+从当前连接的 `chem_compute_list_servers compact=true` 核对 `skill_binding.root` 和名称（见下方 Core Rule）。只读对应入口的开头，再按标题定位所需段落或单个示例，不整套加载。多步任务做到交接点再打开下一项。只做方案不视作授权执行。
+
+| 研究者的说法 | 首选入口 | 分界 |
+| --- | --- | --- |
+| 作业为什么还在排队？能接着跑吗？ | [chem-real-compute-orchestration](../chem-real-compute-orchestration/SKILL.md) | 仅查状态不加载引擎指南，不提交或重跑。 |
+| 切出（111）晶面，把 CO 放到桥位 | [chem-scientific-modeling](../chem-scientific-modeling/SKILL.md) | 只建模不启动优化。 |
+| 从 chk 续算，扫二面角再看虚频 | [chem-gaussian-real-compute-runbook](../chem-gaussian-real-compute-runbook/SKILL.md) | 按 chk、gjf 或 Link1 等线索识别。 |
+| 这个 gbw 能复用吗？频率算完了吗？ | [chem-orca](../chem-orca/SKILL.md) | 按 gbw、%pal 或程序输出头识别。 |
+| 磁性氧化物要不要加 U，怎么验证？ | [vasp-calculation-brain](../vasp-calculation-brain/SKILL.md) | 先选方法与对照；项目操作转下项。 |
+| 检查 INCAR，接着上次的结构续跑 | [chem-vasp-real-compute-runbook](../chem-vasp-real-compute-runbook/SKILL.md) | 已有方案直接走项目流程，不重复读方法库。 |
+| 这段轨迹平衡了吗？扩散系数可靠吗？ | [chem-md-real-compute-runbook](../chem-md-real-compute-runbook/SKILL.md) | 已有势跑轨迹走这里，不默认训练。 |
+| 换个晶面后，机器学习势还准吗？ | [chem-ml-real-compute-runbook](../chem-ml-real-compute-runbook/SKILL.md) | 评估模型而非判断轨迹是否平衡。 |
+| 哪个步骤决定限制电位？ | [chem-electrocatalysis](../chem-electrocatalysis/SKILL.md) | 只算热力学不能推出速率。 |
+| 给定势垒，稳态覆盖度和周转频率是多少？ | [chem-reaction-kinetics](../chem-reaction-kinetics/SKILL.md) | 仅比较吸附能不建动力学网络。 |
+| 吸附后电荷转移了多少？ | [chem-scientific-analysis](../chem-scientific-analysis/SKILL.md) | 要提取或比较数值，不只是画图。 |
+| 把现成的能带和态密度画在一起 | [chem-scientific-visualization](../chem-scientific-visualization/SKILL.md) | 不为重绘启动计算。 |
+| 帮我找这个参数的手册原文 | [chem-knowledge](../chem-knowledge/SKILL.md) | 定位出处，不直接裁定结论。 |
+| 两篇报告结论相反，哪份证据更可靠？ | [chem-scientific-review](../chem-scientific-review/SKILL.md) | 只找出处用知识检索。 |
+
+“优化分子再算频率”本身不能区分程序。先看已有输入、日志与项目约定；仍有影响结果的歧义时，问体系、电荷、自旋、目标或可复用文件，不凭“虚频”猜引擎。周期计算同理，先认清实际后端，不把其他程序的输入当作 VASP 文件。
 
 `remote_cluster_profile` 返回所选站点的连接配置。`evidence=historical_audit` 表示命令提示来自该站的旧记录，`unverified` 表示未找到匹配记录。空列表不能证明软件缺失。没有默认目标时，先查 `remote_targets`，在后续工具中显式选择已核实的目标与目录。
 
@@ -11,7 +36,7 @@ description: Use when coordinating Chem Compute real execution across MCP tools,
 
 选择新方法、解释异常或优化流程时，先查当前工具和已有证据。依据不足用[知识检索](../chem-knowledge/SKILL.md)定位原始手册、论文或实操案例，按[科学审阅](../chem-scientific-review/SKILL.md)核对适用条件。确认省略某一步仍能核实输入身份、作业回执和结果完整性后，优先合并查询和复用已验证结果。常规查询沿用已核实流程，无需重复调研。
 
-结构与吸附构型交给[建模](../chem-scientific-modeling/SKILL.md)，分子任务按 Gaussian 或 [ORCA](../chem-orca/SKILL.md) 分流。输出解释参见[科学分析](../chem-scientific-analysis/SKILL.md)，反应比较参见[电催化](../chem-electrocatalysis/SKILL.md)与[动力学](../chem-reaction-kinetics/SKILL.md)，图表和结论分别用[可视化](../chem-scientific-visualization/SKILL.md)与[科学审阅](../chem-scientific-review/SKILL.md)。只查队列时沿用下方轻量入口，快照不全时不推算可用 GPU 数。
+只查队列时沿用下方轻量入口，快照不全时不推算可用 GPU 数。
 
 先按问题查[判断与复算](references/decisions.md)。JOB01–06 核对任务身份、排队、退出和资源统计，JOB07–11 识别截断、重启与自动修复，JOB12–13 限定下游重算和可交付范围。[审阅笔记索引](references/expert.md)另列入门示例。
 

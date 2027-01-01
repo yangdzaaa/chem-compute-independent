@@ -1,6 +1,6 @@
 ---
 name: chem-orca
-description: Use for ORCA-specific molecular input review, geometry optimization, SCF or frequency diagnostics, thermochemistry, TDDFT, NMR and output checks. ORCA 量子化学计算准备与结果复核。
+description: Use for ORCA-specific molecular input review, geometry optimization, SCF or frequency diagnostics, thermochemistry, TDDFT, NMR and output checks. 分子优化、频率诊断、激发态和磁屏蔽。按 gbw、%pal 或程序输出头识别。
 ---
 
 # ORCA 计算核对

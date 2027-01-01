@@ -1,6 +1,6 @@
 ---
 name: chem-scientific-modeling
-description: Build and edit molecules, crystals, surfaces, adsorption structures and constraints using Chem Compute shared scientific objects.
+description: Build and edit molecules, crystals, surfaces, adsorption structures and constraints using Chem Compute shared scientific objects. 构建分子、晶胞、表面、吸附构型及约束。只建模不启动优化。
 ---
 
 # Scientific structure modeling

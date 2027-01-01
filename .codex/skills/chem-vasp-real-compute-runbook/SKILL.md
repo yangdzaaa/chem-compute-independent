@@ -1,9 +1,11 @@
 ---
 name: chem-vasp-real-compute-runbook
-description: Use for periodic DFT preparation, VASP job execution, monitoring, recovery, convergence, AIMD and charge analysis via Chem Compute MCP. Includes QE and CP2K method checks.
+description: Use for periodic DFT preparation, VASP job execution, monitoring, recovery, convergence, AIMD and charge analysis via Chem Compute MCP. 周期输入检查、实际提交、监控、诊断恢复和验收。已有方案直接走项目流程，不重复读方法库。
 ---
 
 # Chem VASP Real Compute Runbook
+
+已有输入要检查、提交、恢复或验收时从这里开始。若问题是磁序、U 或收敛对照如何设计，先查[方法选择](../vasp-calculation-brain/SKILL.md)。
 
 查看默认站点时，`vasp_profile.remote.target` 为空表示未配置默认目标。只有与已存记录同站时才返回历史模块和命令提示。`evidence=unverified` 时先确认目标，按需用 `vasp_remote_version_smoke` 核实可执行文件。查看后处理环境时，`vaspkit_vtst_profile` 的历史提示也只属于所选站点，实时结果看 `probe_remote=true` 的 `remote.vaspkit_probe`。
 

@@ -19,6 +19,7 @@ def guides(tmp_path):
         "chem-knowledge/guide.py",
         f"{ASSETS}/guide.py",
         "chem-knowledge/SKILL.md",
+        "chem-reaction-kinetics/references/workflows.md",
         *(
             f"{skill}/{path}"
             for skill in ("chem-electrocatalysis", "chem-reaction-kinetics")
@@ -119,6 +120,51 @@ def test_bundled_aliases_match_identifiers_only_in_example_search(guides):
     example = call("--example", hit["id"])
     assert "imaginary" in json.dumps(example["template"]) or "imaginary" in hit["id"]
     assert hit["source"] == "skill_example" and "非原始证据" in hit["notice"]
+    # The full guide now has an actual reaction-order example. Check it,
+    # then exercise the negative case against a near miss in the fixture.
+    order, = call("--examples", "反应级数")
+    assert order["id"].endswith(":local-activity-order")
+    assert order["path"] == "chem-reaction-kinetics/references/workflows.md"
+    (root / order["path"]).write_text(
+        '## 反应速率\n```json mcp=reaction_rate\n{"reaction":"A"}\n```\n'
+    )
+    assert call("--examples", "反应速率")[0]["tool"] == "reaction_rate"
     assert call("--examples", "反应级数") == []
     assert call("--examples", "塔菲尔") == []
     assert not (root / ASSETS / "integration/library.sqlite3").exists()
+
+
+def test_intent_map_is_a_bounded_entry_not_a_model_selection_benchmark():
+    """Check the published handoff, not whether any particular LLM chooses it."""
+    directory = SKILLS / "chem-real-compute-orchestration"
+    index = (directory / "SKILL.md").read_text(encoding="utf-8").split("## 科学判断与证据")[0]
+    assert len(index.encode()) < 6000
+    intents = {
+        "作业为什么还在排队": "chem-real-compute-orchestration",
+        "放到桥位": "chem-scientific-modeling",
+        "从 chk 续算": "chem-gaussian-real-compute-runbook",
+        "gbw 能复用吗": "chem-orca",
+        "要不要加 U": "vasp-calculation-brain",
+        "检查 INCAR": "chem-vasp-real-compute-runbook",
+        "轨迹平衡了吗": "chem-md-real-compute-runbook",
+        "机器学习势还准吗": "chem-ml-real-compute-runbook",
+        "限制电位": "chem-electrocatalysis",
+        "稳态覆盖度": "chem-reaction-kinetics",
+        "电荷转移": "chem-scientific-analysis",
+        "能带和态密度画在一起": "chem-scientific-visualization",
+        "手册原文": "chem-knowledge",
+        "证据更可靠": "chem-scientific-review",
+    }
+    assert set(intents.values()) == {file.parent.name for file in SKILLS.glob("*/SKILL.md")}
+    for question, name in intents.items():
+        row, = (line for line in index.splitlines() if line.startswith("| ") and question in line)
+        assert f"[{name}](../{name}/SKILL.md)" in row
+        with (SKILLS / name / "SKILL.md").open(encoding="utf-8") as stream:
+            assert next(stream).strip() == "---"
+            assert next(stream).strip() == f"name: {name}"
+            description = next(stream).removeprefix("description: ")
+            assert any("一" <= c <= "鿿" for c in description)
+            assert any("a" <= c <= "z" for c in description)
+    assert "只翻译摘要" in index and "不凭“虚频”猜引擎" in index
+    entry = (SKILLS / "chem-reaction-kinetics/SKILL.md").read_text(encoding="utf-8")
+    assert len(entry.encode()) < 10000 and "](references/workflows.md)" in entry

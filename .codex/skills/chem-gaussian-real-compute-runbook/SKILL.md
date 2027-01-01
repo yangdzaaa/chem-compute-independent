@@ -1,6 +1,6 @@
 ---
 name: chem-gaussian-real-compute-runbook
-description: Use for Gaussian molecular inputs, job execution, monitoring, scans, checkpoints, spectra, thermochemistry and scientific assessment via Chem Compute MCP. For ORCA-specific diagnostics use chem-orca.
+description: Use for Gaussian molecular inputs, job execution, monitoring, scans, checkpoints, spectra, thermochemistry and scientific assessment via Chem Compute MCP. 分子扫描、频率、热化学与检查点续算。按 chk、gjf 或 Link1 等线索识别。
 ---
 
 # Chem Gaussian Real Compute Runbook

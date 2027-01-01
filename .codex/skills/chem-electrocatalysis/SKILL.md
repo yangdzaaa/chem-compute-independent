@@ -1,6 +1,6 @@
 ---
 name: chem-electrocatalysis
-description: Use for electrocatalysis, electrode potentials, adsorption energies, CHE, CO2RR, NO3RR, HER/OER/ORR, activity or selectivity comparisons in Chem Compute. 电催化建模与实验比较。
+description: Use for electrocatalysis, electrode potentials, adsorption energies, CHE, CO2RR, NO3RR, HER/OER/ORR, activity or selectivity comparisons in Chem Compute. 吸附自由能、电极电势、限制电位与实验对照。只算热力学不能推出速率。
 ---
 
 # 电催化证据核对
@@ -435,7 +435,7 @@ H₂ 的热力学差，不是平衡吸附等温线。
   "pathways":[{"path_id":"split","steps":[{"step_id":"dissociation","stoichiometry":{"H2_g":-1,"s":-2,"H_s":2}}]}]}}
 ```
 
-两种条件均应返回 −0.030 eV 和空限制电位。只有本例的 Pt 是位点标记，转为动力学输入时用 `sites` 记账，气相、空位、吸附氢的分子式分别为 H₂、空字符串、H。逐行取 `delta_g_ev` 作为基准能量。独立给定正垒 0.76 eV 时逆垒为 0.79 eV。气相压强只在速率中通过活度计入一次。继续执行[动力学对照](../chem-reaction-kinetics/SKILL.md#frozen-hydrogen-dissociation)，跨温测试同时更新各行和网络温度。
+两种条件均应返回 −0.030 eV 和空限制电位。只有本例的 Pt 是位点标记，转为动力学输入时用 `sites` 记账，气相、空位、吸附氢的分子式分别为 H₂、空字符串、H。逐行取 `delta_g_ev` 作为基准能量。独立给定正垒 0.76 eV 时逆垒为 0.79 eV。气相压强只在速率中通过活度计入一次。继续执行[动力学对照](../chem-reaction-kinetics/references/workflows.md#frozen-hydrogen-dissociation)，跨温测试同时更新各行和网络温度。
 
 ## 分步质子和电子转移
 

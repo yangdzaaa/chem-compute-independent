@@ -1,6 +1,6 @@
 ---
 name: chem-md-real-compute-runbook
-description: Use for Chem Compute MCP molecular dynamics preparation, execution, monitoring, collection and statistical assessment, including classical MD, AIMD, MLMD, restart continuity and sampling uncertainty.
+description: Use for Chem Compute MCP molecular dynamics preparation, execution, monitoring, collection and statistical assessment, including classical MD, AIMD, MLMD, restart continuity and sampling uncertainty. 分子动力学、轨迹续接、平衡与采样误差。已有势跑轨迹走这里，不默认训练。
 ---
 
 # Chem MD Real Compute Runbook

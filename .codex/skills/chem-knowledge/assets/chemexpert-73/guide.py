@@ -351,7 +351,10 @@ def skill_sections(examples, selected):
                 if not isinstance(content, dict):
                     continue
                 code = f"{skill}:{name}:{case}"
-                if source.name != "SKILL.md":
+                # Kinetics moved its entry examples intact. Keep existing IDs
+                # unless another document already owns that exact example.
+                moved = relative.as_posix() == "chem-reaction-kinetics/references/workflows.md"
+                if source.name != "SKILL.md" and (not moved or code in cards):
                     code += f":{source.name}"
                 # A bare domain payload is not a direct compute tool. Resolve its
                 # route from this session's catalog, never from a guessed prefix.

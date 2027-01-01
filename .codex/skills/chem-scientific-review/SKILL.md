@@ -1,6 +1,6 @@
 ---
 name: chem-scientific-review
-description: Use when evaluating a scientific claim, auditing a reference, comparing conflicting reports or preparing a human review queue in Chem Compute. 科学审阅、数据复算和证据分级。
+description: Use when evaluating a scientific claim, auditing a reference, comparing conflicting reports or preparing a human review queue in Chem Compute. 核查主张、证据冲突、复算与适用范围。只找出处用知识检索。
 ---
 
 # 科学审阅

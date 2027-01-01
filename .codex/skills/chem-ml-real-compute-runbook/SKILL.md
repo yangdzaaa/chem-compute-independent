@@ -1,6 +1,6 @@
 ---
 name: chem-ml-real-compute-runbook
-description: Use for Chem Compute MCP model selection, MLIP inference, preoptimization, MLMD, training, active learning, descriptors, group splits and independent model validation.
+description: Use for Chem Compute MCP model selection, MLIP inference, preoptimization, MLMD, training, active learning, descriptors, group splits and independent model validation. 机器学习势选择、推理、训练、外推与独立验证。评估模型而非判断轨迹是否平衡。
 ---
 
 # Chem ML Real Compute Runbook

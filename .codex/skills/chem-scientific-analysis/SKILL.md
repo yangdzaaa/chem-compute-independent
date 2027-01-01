@@ -1,6 +1,6 @@
 ---
 name: chem-scientific-analysis
-description: Analyze Chem Compute source-bound electronic structure, charges, bonding, trajectories, wavefunctions and cross-task scientific comparisons.
+description: Analyze Chem Compute source-bound electronic structure, charges, bonding, trajectories, wavefunctions and cross-task scientific comparisons. 从已有输出定量分析电荷、成键、轨迹与波函数。要提取或比较数值，不只是画图。
 ---
 
 # Source-bound scientific analysis

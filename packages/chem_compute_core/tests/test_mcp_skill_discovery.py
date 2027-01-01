@@ -173,6 +173,9 @@ def test_sdk_saved_sweep_schema_follows_guide_without_network_or_snapshot(tmp_pa
             ClientSession(reader, writer) as client,
         ):
             await client.initialize()
+            tools = (await client.list_tools()).tools
+            discovery = next(tool for tool in tools if tool.name == "chem_compute_list_servers")
+            assert "chem-real-compute-orchestration/SKILL.md" in discovery.description
             reply = await client.call_tool("chem_compute_list_servers", {"compact": True})
             binding = reply.structuredContent["skill_binding"]
             entry = Path(binding["root"]) / binding["guide"]

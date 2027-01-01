@@ -188,7 +188,10 @@ def router_discovery_tools(_handlers) -> list[ToolSpec]:
     return [
         ToolSpec(
             name="chem_compute_list_servers",
-            description="List Chem Compute routes. compact=true shares common metadata (Codex default).",
+            description=(
+                "List Chem Compute routes. compact=true (Codex default) includes skill_binding. "
+                "计算入口不明时按返回的 root 查 chem-real-compute-orchestration/SKILL.md 开头。"
+            ),
             input_schema=object_schema({"compact": {"type": "boolean"}}),
             handler=_handlers['chem_compute_list_servers'],
         ),

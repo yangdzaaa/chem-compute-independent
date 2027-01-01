@@ -1,6 +1,6 @@
 ---
 name: chem-scientific-visualization
-description: Create and export publication figures, structure-linked plots and scientific field views in Chem Compute with physical units and shared presets.
+description: Create and export publication figures, structure-linked plots and scientific field views in Chem Compute with physical units and shared presets. 用已有数据作图、标单位、导出矢量图。不为重绘启动计算。
 ---
 
 # Scientific visualization

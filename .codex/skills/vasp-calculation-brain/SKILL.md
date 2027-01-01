@@ -1,6 +1,6 @@
 ---
 name: vasp-calculation-brain
-description: Design, prepare, run, diagnose, and assess VASP calculations, with cluster file and scheduler operations scoped to user authorization. Use for workflows, inputs, convergence, surfaces/adsorption, magnetism/U/SOC, bands/DOS, hybrid/NEB/phonon/AIMD, and result assessment. Not a VASP installer or distributor of licensed software or POTCAR data.
+description: Plan and assess VASP methods, convergence, magnetism, U/SOC, bands, NEB and phonons. Route project execution and recovery to chem-vasp-real-compute-runbook. Not for software installation or POTCAR distribution. 周期计算方案、磁序、U、SOC 与收敛判据。先选方法与对照；项目提交和恢复用实算手册。
 ---
 
 # VASP Calculation Brain

@@ -1,6 +1,6 @@
 ---
 name: chem-knowledge
-description: Use for Chem Compute method and workflow research, local literature, parameters, datasets, original passages, software sources and case retrieval. 查证科研方法、实践脚本与故障经验，追踪出处和版本。
+description: Use for Chem Compute method and workflow research, local literature, parameters, datasets, original passages, software sources and case retrieval. 检索原文、版本、参数依据与实践案例。定位出处，不直接裁定结论。
 ---
 
 # 统一知识库
