@@ -73,6 +73,7 @@ def capture_profile(
                 "validated_step_clock",
                 "msd_sampling",
                 "trajectory_source",
+                "verified_segments_sha256",
                 "duplicates_removed",
                 "sampling_tick_ps",
                 "hydrogen_entry_follow_up",
@@ -89,6 +90,15 @@ def capture_profile(
                         engine=engine, trajectory_sha256=binding["trajectory_sha256"],
                         binding_status=binding.get("status"),
                     )
+                    # A bound progress receipt may also list future segments.
+                    # Only retain the closed files actually verified for this run.
+                    count = binding.get("verified_segments", 0)
+                    segments = binding.get("segments_sha256", [])
+                    if binding.get("status") in ("verified", "verified_prefix") and (
+                        type(count) is int and 0 < count <= len(segments)
+                    ):
+                        row["verified_segments_sha256"] = segments[:count]
+                        row["trajectory_source"]["verified_segments"] = count
         if edges is not None and (
             "residence_lags" in run
             or (
@@ -427,6 +437,7 @@ def summarize(
                     "C",
                     "N",
                     "block_msd",
+                    "verified_segments_sha256",
                     "transport",
                     "layer_CN",
                     "residence_lags",

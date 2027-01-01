@@ -2,6 +2,7 @@
 
 import asyncio
 import csv
+import hashlib
 import json
 from pathlib import Path
 
@@ -295,6 +296,10 @@ def test_openmm_msd_stdio(tmp_path, monkeypatch):
             }
             assert "2 molecular COMs" in (tmp_path / "review/msd-0.plot.json").read_text()
 
+            # The early trajectory and complete trajectory have different overall
+            # digests but reuse the same first production segment for each seed.
+            prefix = json.dumps(early).encode()
+            (tmp_path / "prefix.json").write_bytes(prefix)
             diagnosis = await session.call_tool(
                 "chem_compute_call_tool",
                 dict(
@@ -307,7 +312,12 @@ def test_openmm_msd_stdio(tmp_path, monkeypatch):
                                 label="Water",
                                 path="review/profile-0.json",
                                 sha256=condition["profile_sha256"],
-                            )
+                            ),
+                            dict(
+                                label="First segment",
+                                path="prefix.json",
+                                sha256=hashlib.sha256(prefix).hexdigest(),
+                            ),
                         ],
                         msd_comparison=dict(
                             basis="nonaffine", component="total", fit_ps=[0, 0.006]
@@ -315,9 +325,14 @@ def test_openmm_msd_stdio(tmp_path, monkeypatch):
                     ),
                 ),
             )
-            refit = diagnosis.structuredContent["result"]["profile_report"]["conditions"][0][
-                "msd_comparison"
-            ]
+            complete, initial = diagnosis.structuredContent["result"]["profile_report"]["conditions"]
+            assert complete["shared_geometry"] == initial["shared_geometry"] == []
+            assert complete["shared_source_with"] == ["First segment"]
+            assert initial["shared_source_with"] == ["Water"]
+            for row in complete["runs"]:
+                assert row["trajectory_source"]["verified_segments"] == 2
+                assert "verified_segments_sha256" not in row
+            refit = complete["msd_comparison"]
             # The very short run is a ballistic control, not a D measurement.
             expected = np.polyfit(
                 np.log([0.002, 0.004, 0.006]), np.log(np.mean(estimates, axis=0)), 1

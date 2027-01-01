@@ -606,6 +606,7 @@ def compare_profiles(
     if motion_only and not msd_comparison:
         msd_comparison = dict(basis="nonaffine", component="total")
     rows: list[Record] = []
+    segment_sets: dict[str, set[str]] = {}
     files: list[tuple[str, Any]] = []
     traces: list[tuple[str, Record]] = []
     for i, label in enumerate(labels):
@@ -683,6 +684,12 @@ def compare_profiles(
                 from .msd_comparison import compare_msd
 
                 row["msd_comparison"] = compare_msd(profile["replicas"], **msd_comparison)
+                segment_sets[label] = {
+                    digest
+                    for run in profile["replicas"]
+                    for digest in run.get("verified_segments_sha256", [])
+                }
+                row["shared_source_with"] = []
             if export_snapshots:
                 snapshots, row["snapshot_index"] = _snapshots(
                     result, i, snapshot_topology_data, static_geometry_format, vasp_species_order
@@ -695,6 +702,9 @@ def compare_profiles(
         row["source"] = sources[i]
         row["shared_geometry"] = []
         for prior in rows:
+            if msd_comparison and segment_sets[label] & segment_sets[prior["label"]]:
+                row["shared_source_with"].append(prior["label"])
+                prior["shared_source_with"].append(label)
             fingerprints = {r.get("sampled_geometry_sha256") for r in prior["runs"]} - {None}
             if any(r.get("sampled_geometry_sha256") in fingerprints for r in row["runs"]):
                 row["shared_geometry"].append(prior["label"])
@@ -774,6 +784,11 @@ def compare_profiles(
             interpretation="Check the observable per condition. Molecular COM uses supplied "
             "graphs and masses; atomic hydrogen tracers include rotation and vibration. "
             "Check topology identity, sampling, drift, and replica independence.",
+        )
+    if msd_comparison:
+        summary["interpretation"] += (
+            " shared_source_with flags common verified trajectory segments, not necessarily "
+            "identical selected frames. Missing or distinct segment hashes do not prove independence."
         )
     if destination is not None:
         if save_resume_state:
