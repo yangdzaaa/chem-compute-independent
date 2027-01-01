@@ -2,6 +2,7 @@
 
 import math
 import re
+from typing import Any
 
 _MOLECULES_PER_NM3_PER_MOLAR = 0.602214076
 
@@ -245,6 +246,68 @@ def _packing_coordinates(plan, blocks, position_nm, box):
     return placements
 
 
+def _packing_contacts(
+    plan: dict[str, Any],
+    blocks: list[dict[str, Any]],
+    positions: Any,
+    cell: Any,
+    tolerance_angstrom: float,
+) -> dict[str, Any]:
+    """Screen the initial periodic GRO, not isolated templates or an equilibrated liquid."""
+    import numpy as np
+    from scipy.spatial import cKDTree
+
+    box = np.diag(cell)
+    if np.any(cell != np.diag(box)):
+        raise ValueError("Packmol contact verification requires an orthorhombic GRO box")
+    target = tolerance_angstrom / 10
+    # Explicit screening allowances, not a fitted packing precision. The
+    # default-radius convention is documented under tolerance_precision at
+    # https://m3g.github.io/Packmol.jl/stable/input_files/global_keywords/
+    # Each coordinate can round by half a PDB (0.001 Å) and GRO (0.001 nm)
+    # increment. Opposite rounding on two atoms adds one full increment.
+    rounding = math.sqrt(3) * 0.0011
+    clearance = max(0.0, target * 0.95 - rounding)
+    xyz = positions % box
+    xyz[xyz == box] = 0.0  # Negative sub-ulp coordinates can round up on wrapping.
+    tree = cKDTree(xyz, boxsize=box)
+    owner = np.empty(len(xyz), dtype=np.int64)
+    mobile = 0
+    for block in blocks:
+        first = block["start_index"]
+        count = block["count"]
+        size = block["atoms_per_molecule"]
+        owner[first : block["stop_exclusive"]] = np.repeat(first + np.arange(count) * size, size)
+    for block in blocks:
+        if not plan["packing_regions"][block["name"]]:
+            continue
+        mobile += block["count"]
+        for i in range(block["start_index"], block["stop_exclusive"]):
+            # One neighbor list at a time, including fixed-mobile contacts.
+            for j in tree.query_ball_point(xyz[i], clearance):
+                if owner[i] == owner[j]:
+                    continue
+                delta = xyz[i] - xyz[j]
+                d = float(np.linalg.norm(delta - box * np.rint(delta / box)))
+                if d == 0 or d < clearance:
+                    raise ValueError(
+                        f"Packmol periodic intermolecular contact between atoms {i} and {j} "
+                        f"(zero-based): {d:g} nm; target {target:g} nm, "
+                        f"minimum after allowances {clearance:g} nm; overlaps forbidden"
+                    )
+    return dict(
+        mobile_molecules=mobile,
+        target_nm=target,
+        packing_allowance_nm=0.05 * target,
+        rounding_allowance_nm=rounding,
+        minimum_allowed_nm=clearance,
+        allowance_basis="Screen assumes 5% of target (Packmol default-radius tolerance_precision convention) "
+        "plus worst-case pair rounding for 0.001 angstrom PDB and 0.001 nm GRO.",
+        scope="Independent orthorhombic periodic GRO check. Only intermolecular pairs involving mobile molecules. "
+        "Exact coincidences rejected. Not evidence of solver precision, periodic packing or equilibration.",
+    )
+
+
 def _inspect_topology(
     coordinate,
     topology,
@@ -447,6 +510,9 @@ def _inspect_topology(
         observed["packing_placement"] = dict(
             status="geometric_regions_checked",
             regions=placements,
+            periodic_contacts=_packing_contacts(
+                plan, blocks, positions, cell, recipe["tolerance_angstrom"]
+            ),
             tolerance_nm=0.001,
             definition="Each mobile molecule block is checked against its declared initial region. Fixed template positions require the original PDB.",
         )

@@ -467,3 +467,112 @@ def test_mixed_salts_share_anion_in_distinct_slabs():
     assert plan["net_charge_e"] == 0
     assert plan["region_mol_L"]["CL"] == pytest.approx(4 / (18 * 0.602214076))
     assert [row["count"] for row in plan["packing_regions"]["CL"]] == [2, 2]
+
+
+def test_packmol_periodic_contacts_in_preflight(tmp_path, monkeypatch):
+    pytest.importorskip("openmm")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools" / "mcp"))
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(tmp_path))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    from mcp_router_call import chem_compute_call_tool
+
+    top = tmp_path / "system.top"
+    gro = tmp_path / "input.gro"
+    top.write_text(ARGON_TOP)
+    spec = dict(
+        box_nm=[2, 2, 2],
+        seed=53,
+        tolerance_angstrom=2,
+        components=[dict(name="ARG", count=2, charge_e=0)],
+    )
+
+    def review(x, box="2 2 2", enabled=True):
+        gro.write_text(
+            "test\n2\n    1ARG     AR    1   0.010   0.500   0.500\n"
+            + f"    2ARG     AR    2   {x:.3f}   0.500   0.500\n {box}\n"
+        )
+        args = dict(
+            system_asset_ref="cell",
+            topology_ref=str(top),
+            coordinate_ref=str(gro),
+            force_field_ref="ff",
+            backend_profile_ref="gmx",
+            box_ref="box",
+            parameters=dict(openmm_check=True, packmol=spec, verify_packmol_positions=enabled),
+        )
+        reply = chem_compute_call_tool(
+            dict(server="md-engine", tool="md_system_preflight", arguments=args)
+        )
+        return reply["result"]
+
+    for x, d in [(0.01, 0), (1.99, 0.02), (0.198, 0.188)]:
+        result = review(x)
+        assert result["status"] == "BLOCK"
+        assert "atoms 0 and 1" in result["solution_diagnostic"]
+        assert f"{d:g} nm" in result["solution_diagnostic"]
+    assert review(1.99, enabled=False)["status"] == "PASS"
+    assert review(0.5, box="2 2 2 0 0 0.1 0 0 0")["status"] == "BLOCK"
+    assert review(0.5, box="0 0 0")["status"] == "BLOCK"
+    allowed = review(0.199)
+    assert allowed["status"] == "PASS"
+    guard = allowed["openmm"]["packing_placement"]["periodic_contacts"]
+    assert guard["target_nm"] == 0.2
+    assert guard["minimum_allowed_nm"] == pytest.approx(0.19 - 3**0.5 * 0.0011)
+    assert guard["mobile_molecules"] == 2
+
+
+def test_packmol_water_ions_and_fixed_templates(tmp_path):
+    pytest.importorskip("openmm")
+    from chem_compute_md.solution import topology_check
+    from packages.chem_compute_md.tests.test_openmm_msd import _inputs
+
+    args = _inputs(tmp_path)
+    gro = Path(args["coordinate"])
+    top = Path(args["topology"])
+    original = gro.read_text().replace("water\n6", "water\n10").replace("   2.050", "   0.050")
+    extras = [("EL", 0, 18, 40), ("EL2", 0, 18, 40), ("NA", 1, 11, 23), ("CL", -1, 17, 35)]
+    types = "".join(f"{name} {z} {mass} 0.0 A 0.3 0.1\n" for name, _, z, mass in extras)
+    mols = "".join(
+        f"[ moleculetype ]\n{name} 1\n[ atoms ]\n1 {name} 1 {name} {name} 1 {q} {mass}\n"
+        for name, q, _, mass in extras
+    )
+    top.write_text(
+        top.read_text()
+        .replace("[ moleculetype ]", types + "[ moleculetype ]")
+        .replace("[ system ]", mols + "[ system ]")
+        + "".join(f"{name} 1\n" for name, *_ in extras)
+    )
+    spec = dict(
+        box_nm=[2, 2, 2],
+        seed=51,
+        tolerance_angstrom=2,
+        components=[
+            dict(name="WATBOX", count=2, charge_e=0),
+            dict(name="EL", fixed=True, count=1, charge_e=0),
+            dict(name="EL2", fixed=True, count=1, charge_e=0),
+        ],
+        salts=[
+            dict(
+                name="NaCl",
+                target_mol_L=0.2,
+                ions=[dict(name=name, charge_e=q, coefficient=1) for name, q, *_ in extras[2:]],
+            )
+        ],
+    )
+
+    def inspect(x):
+        added = "".join(
+            f"{i:5d}{name:<5}{name:>5}{i + 4:5d}{coord:8.3f}{1.0:8.3f}{0.75:8.3f}\n"
+            for i, ((name, *_), coord) in enumerate(
+                zip(extras, [0.01, 0.03, x, 1.25], strict=True), 3
+            )
+        )
+        gro.write_text(original.replace(" 2 2 2\n", added + " 2 2 2\n"))
+
+        return topology_check(str(gro), str(top), spec, verify_packmol_positions=True)
+
+    data = inspect(0.5)
+    assert data["constraints"] == 6
+    assert data["packing_placement"]["periodic_contacts"]["mobile_molecules"] == 4
+    with pytest.raises(ValueError, match="periodic intermolecular"):
+        inspect(1.99)
