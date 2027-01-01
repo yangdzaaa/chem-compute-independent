@@ -445,6 +445,14 @@ def test_sparse_completion_reopens_only_selected_missing_labels(panel, call, tmp
         budget=dict(cost_unit="credits", total=14, spent=1, reserved=1),
         layer_costs=dict(high=4, saddle=6), max_parents=2,
     )
+    context = dict(facet="100", site="top", conditions="clean-A", stoichiometric_basis="one-per-cell")
+    for subject in panel["subjects"]:
+        if subject["sample_id"] == "s0":
+            subject["reaction_context"] = context
+    for layer in panel["layers"]:
+        for obs in layer["observations"]:
+            if obs["sample_id"] == "s0":
+                obs["reaction_context"] = context
     old = call(panel)
     first = old["receipt"]
     plan = first["completion"]
@@ -461,6 +469,12 @@ def test_sparse_completion_reopens_only_selected_missing_labels(panel, call, tmp
             label_evidence=dict(kind="dft", method="fixture-path", unit="eV",
                                 artifact_sha256=digest([row, label]), observation_id=row["sample_id"]),
         ))
+    assert plan["selected"][0]["reaction_context"] == context
+    assert "reaction_context" not in plan["selected"][1]
+    for wrong in (None, dict(context, facet="111"), dict(context, conditions="clean-B")):
+        rows[0]["reaction_context"] = wrong
+        assert "sparse_subject_reaction_context_mismatch:s0:saddle" in call(panel)["message"]
+    rows[0]["reaction_context"] = context
     new = call(panel)["receipt"]
     assert new["observation_count"] == 16 and new["layers"]["saddle"]["status"] == "evaluated"
     assert new["completion"]["status"] == "budget_exhausted" and not new["completion"]["selected"]

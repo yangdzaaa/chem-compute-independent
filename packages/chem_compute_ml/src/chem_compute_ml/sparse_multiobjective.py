@@ -34,6 +34,15 @@ from chem_compute_ml.regression_acquisition import _pareto_ranks
 from chem_compute_ml.split_calibration import components
 
 
+class ReactionContext(_Record):
+    """Declared common surface and chemical state, not inferred from a descriptor or a name."""
+
+    facet: ExactIdentifier
+    site: ExactIdentifier
+    conditions: ExactIdentifier
+    stoichiometric_basis: ExactIdentifier
+
+
 class SparseSubject(_Record):
     sample_id: ExactIdentifier
     material_id: GroupKey
@@ -45,6 +54,10 @@ class SparseSubject(_Record):
     element: str | None = None
     species: str | None = None
     values: list[float] | None = Field(default=None, min_length=1, max_length=128)
+    reaction_context: ReactionContext | None = Field(
+        default=None, exclude_if=lambda value: value is None,
+        description="If supplied, require this same declared surface and basis on every layer, including returns.",
+    )
 
 
 class _ElectronicSubject(SparseSubject):
@@ -52,15 +65,6 @@ class _ElectronicSubject(SparseSubject):
 
     structure_sha256: str
     electronic_observation_sha256: str
-
-
-class ReactionContext(_Record):
-    """Declared common surface and chemical state, not inferred from a descriptor or a name."""
-
-    facet: ExactIdentifier
-    site: ExactIdentifier
-    conditions: ExactIdentifier
-    stoichiometric_basis: ExactIdentifier
 
 
 class EnergyContrast(_Record):
@@ -207,6 +211,7 @@ def _observations(
     if not panel.objectives.keys() <= layers.keys():
         raise ValueError("sparse_unknown_objective")
     labels: dict[str, dict[str, SparseObservation]] = {}
+    contexts = {s.sample_id: s.reaction_context for s in panel.subjects if s.reaction_context}
     owners: dict[tuple[str, str], str] = {}
     seen = set()
     for key, layer in layers.items():
@@ -229,6 +234,8 @@ def _observations(
         # Forest leaves and RMSE accumulate squared deviations in double precision.
         bound = sqrt(float_info.max / (4 * max(1, len(rows))))
         for sid, row in rows.items():
+            if sid in contexts and row.reaction_context != contexts[sid]:
+                raise ValueError(f"sparse_subject_reaction_context_mismatch:{sid}:{key}")
             if abs(row.label) > bound:
                 raise ValueError("sparse_label_exceeds_metric_range:" + key)
             evidence = row.label_evidence
@@ -422,7 +429,7 @@ def _evaluate(
     calibrate = support["status"] == "requested"
     rows = [
         dict(
-            **s.model_dump(exclude={"values", "split"}), values=vectors[s.sample_id],
+            **s.model_dump(exclude={"values", "split", "reaction_context"}), values=vectors[s.sample_id],
             split=s.split if calibrate else None,
             reference=layer.reference, settings_hash=layer.settings_hash,
             label=obs[s.sample_id].label, label_evidence=obs[s.sample_id].label_evidence.model_dump(),
@@ -575,6 +582,7 @@ def _completion_plan(
             sample_id=sid, parent_id=s.parent_id, material_id=s.material_id, group=groups[sid],
             descriptor_task_id=s.task_id, source_sha256=s.source_sha256, cost=cost,
             structure_sha256=s.structure_sha256 if isinstance(s, _ElectronicSubject) else None,
+            **({"reaction_context": s.reaction_context.model_dump()} if s.reaction_context else {}),
             missing_layers=missing,
             completion_keys={k: digest([binding, history, sid, k]) for k in missing},
         ))

@@ -505,6 +505,8 @@ def tools() -> list[ToolSpec]:
                 " sparse_multiobjective_v1 fits observed target/fidelity layers on shared subject groups. "
                 "For structure-aware groups supply feature_matrix with dataset or its pinned electronic result. "
                 "Do not supply placeholder group, method or observation IDs. "
+                "Set subjects[].reaction_context to bind every layer and its completion to the declared "
+                "facet, site, conditions and stoichiometric basis. Omit it for deliberately distinct contexts. "
                 " Reports unscorable layers, grouped errors, paired baselines and measured-only Pareto ranks. "
                 " Optional completion={budget:{cost_unit,total,spent,reserved},layer_costs,max_parents} "
                 "reviews cheapest missing training bundles without model ranking. For a complete return "
