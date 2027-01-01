@@ -2561,6 +2561,19 @@ Keep the parent prediction when handing off `temperature_comparison`: its `prove
 
 只比较同温压、进料、初始覆盖度的记录。只允许一组正数 A 同步乘 exp(±h)，从文件推断 `changes` 和 `log_step`。三个目标均为可分辨正值时，`sensitivity` 为 (ln r₊ − ln r₋)/(2h)，不重新求解。对照另一组更小步长核查差分稳定性。正反两个单向反应一起改和只改单向不是同一问题；结果仅代表所选参数组对该时刻目标的响应，不自动判稳态控速步。
 
+### Cantera 温度扫描 · 有限预算只补缺失温度的灵敏度对照
+
+已有一个温度同组完整三份记录时，给原 `cantera_rate_sensitivity` 加 `plan`。从温扫取所需温度，不把内置机理的温扫终点当项目 YAML 对照。按优先顺序列温度，`available` 列出其余已有记录（包括其他温度的完整或部分对照，每份都用上面的 `prediction` 与 `project_mechanism`）。不自动扫描目录。
+
+**Fragment:** 先查参数；补缺计划不执行求解。
+
+```json mcp=chem_compute_campaign_plan_followups case=cantera-missing-temperature-controls
+{"task":{"task_family":"microkinetics","task_id":"review-controls","gate_status":"PASS",
+ "handoff":{"cantera_schema":"rate_sensitivity"}}}
+```
+
+例如 `plan={"temperatures_k":[800,900,1000],"max_solves":3,"available":[]}` 仅适用于除原三份外没有其他记录时。若原三份是 900 K 且 1000 K 也已有三份，务必把后者加入 `available`。读 `temperature_plan.rows`：`recorded` 只表示记录齐备，不表示响应可分辨；`deferred` 表示余量不足以补全该温度。只在获准后将 `proposed` 行的各 `handoffs` 值逐个作为新任务的 `handoff`，保存结果再核对同组同温三份。预算按单温求解次数计算；不自动提交、不补算其他扰动组、不推断稳态。
+
 ### Cantera 瞬态时间窗 · 两产物累计净生成量与进料净消耗
 
 **Fragment:** 以已有 `cantera_surface` 的完整 `required_followups[0]` 替换 `prediction`。先查 `history[].time_s`，选择实际记录过的起止秒数。若想从零算起，运行时在 `sample_times_s` 显式保留 0。通过 `{"cantera_schema":"history_window"}` 查输入。

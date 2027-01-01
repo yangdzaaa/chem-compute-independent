@@ -1126,6 +1126,31 @@ def test_saved_cantera_prefactor_sensitivity(run):
     run(dict(cantera_rate_sensitivity=dict(q, plus=saved("other", 2e6, 100))), "prefactor_only")
     run(dict(cantera_rate_sensitivity=dict(q, plus=q["minus"])), "symmetric")
 
+    # No 800 K rerun. Defer the other temperature until the budget covers its missing roles.
+    plan = dict(temperatures_k=[900, 800], max_solves=2, available=[])
+
+    def preview():
+        result = run(dict(cantera_rate_sensitivity=dict(q, plan=plan)))
+        assert result["solver_invocations"] == 0
+        return result["temperature_plan"]
+
+    missing, known = preview()["rows"]
+    assert missing["status"] == "deferred" and not missing["handoffs"]
+    assert known["status"] == "recorded" and not known["missing"]
+    plan["max_solves"] = 3
+    tasks = preview()["rows"][0]["handoffs"]
+    assert set(tasks) == {"baseline", "minus", "plus"}
+    for role, task in tasks.items():
+        proposal = task["cantera_surface"]
+        assert proposal["temperature_k"] == 900 and proposal["time_s"] == q["time_s"]
+        assert not proposal["additional_temperatures_k"] and not proposal["steady_state"]
+        assert proposal["mechanism"] == q[role]["project_mechanism"]
+    # A declared additional baseline saves one solve, not all three.
+    plan["available"].append(dict(q["baseline"], prediction=dict(q["baseline"]["prediction"], temperature_k=900)))
+    assert preview()["rows"][0]["missing"] == ["minus", "plus"]
+    plan["available"][0]["prediction"]["initial_coverages"] = {"X": .5}
+    run(dict(cantera_rate_sensitivity=dict(q, plan=plan)), "matching_group_and_conditions")
+
     # Use project archives instead of copying the three predictions into every review.
     archived = deepcopy(q)
     for key in ("baseline", "minus", "plus"):

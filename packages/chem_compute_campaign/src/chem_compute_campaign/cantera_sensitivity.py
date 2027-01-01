@@ -21,6 +21,14 @@ class SavedRun(Input):
     project_mechanism: ProjectMechanism = Field(description="Explicit project YAML path and SHA256 used for this run.")
 
 
+class MissingTemperatures(Input):
+    """Read-only, one prefactor group. List desired temperatures in priority order."""
+
+    temperatures_k: list[float] = Field(min_length=1, description="Distinct positive targets from the scan.")
+    available: list[SavedRun] = Field(default_factory=list, description="Other matching baseline or perturbed runs.")
+    max_solves: int = Field(ge=0, description="Only propose whole missing sets fitting this budget. Never run them.")
+
+
 class RateSensitivity(Input):
     """Compare a common exp(±h) scaling of one or more numeric A values at an exact recorded time."""
 
@@ -30,6 +38,7 @@ class RateSensitivity(Input):
     species: Name
     target: Literal["net_production", "net_consumption"]
     time_s: float = Field(gt=0)
+    plan: MissingTemperatures | None = None
 
 
 def _sample(run, request, read_mechanism):
@@ -56,7 +65,7 @@ def _sample(run, request, read_mechanism):
                    standard_state=state.model_dump(), reaction_equations=raw["reaction_equations"])
     evidence = dict(project_mechanism=project.model_dump(), prediction_sha256=digest(raw),
                     raw_rate=signed, target_rate=value, resolution=floor, **binding)
-    return context, json.loads(model), evidence
+    return context, json.loads(model), evidence, raw["steady"]["tolerance_s_inv"] if request.plan else None
 
 
 def _changes(base, minus, plus):
@@ -83,6 +92,63 @@ def _changes(base, minus, plus):
     return changes, step
 
 
+def _temperature_plan(request, samples, reader):
+    from .cantera_kinetics import CanteraSurfaceInput
+
+    plan = request.plan
+    temperatures = plan.temperatures_k
+    if min(temperatures) <= 0 or len(set(temperatures)) != len(temperatures):
+        raise ValueError("distinct_positive_cantera_temperatures_required")
+    context, _, _, tolerance = samples["baseline"]
+    state = context["standard_state"]
+    inputs = {key: getattr(request, key).project_mechanism for key in samples}
+    by_temperature = {context["temperature_k"]: context}
+    known = {(context["temperature_k"], key): item[2]["prediction_sha256"] for key, item in samples.items()}
+    for run in plan.available:
+        other, _, evidence, _ = _sample(run, request, reader)
+        t = other["temperature_k"]
+        role = next((k for k, m in inputs.items() if run.project_mechanism == m), None)
+        if (role is None or not _same_experiment(context, other)
+                or by_temperature.setdefault(t, other) != other):
+            raise ValueError("cantera_plan_requires_matching_group_and_conditions")
+        if known.setdefault((t, role), evidence["prediction_sha256"]) != evidence["prediction_sha256"]:
+            raise ValueError("ambiguous_cantera_temperature_role")
+
+    rows = []
+    remaining = plan.max_solves
+    for t in temperatures:
+        reuse = {key: known[t, key] for key in samples if (t, key) in known}
+        missing = [key for key in samples if key not in reuse]
+        proposed = {}
+        if len(missing) <= remaining:
+            for key in missing:
+                cfg = CanteraSurfaceInput(
+                    mechanism=inputs[key], gas_phase=context["gas_phase"], surface_phase=context["surface_phase"],
+                    temperature_k=t, pressure_pa=state["gas_pressure_pa"], gas_mole_fractions=state["gas_composition"],
+                    surface_coverages=context["initial_coverages"], time_s=request.time_s,
+                    steady_tolerance_s_inv=tolerance, expected_site_density_mol_cm2=state["site_density_mol_cm2"],
+                    selectivity_products=[request.species],
+                )
+                proposed[key] = dict(cantera_surface=cfg.model_dump(mode="json"))
+            remaining -= len(missing)
+        rows.append(dict(temperature_k=t, reused_prediction_sha256=reuse, missing=missing, handoffs=proposed,
+                         status="recorded" if not missing else "proposed" if proposed else "deferred"))
+    return dict(rows=rows, proposed_solves=plan.max_solves - remaining, max_solves=plan.max_solves,
+                scope="supplied_records_only_not_sensitivity_or_convergence", submitted=False)
+
+
+def _same_experiment(base, other):
+    # Re-normalizing saved fractions on TPX assignment can move them by a few ulps.
+    # This tolerance is for plan inventory only, not the actual sensitivity comparison.
+    left, right = base["standard_state"], other["standard_state"]
+    for a, b in [(left["gas_composition"], right["gas_composition"]),
+                 (base["initial_coverages"], other["initial_coverages"])]:
+        if a.keys() != b.keys() or any(not math.isclose(a[k], b[k], rel_tol=2e-15) for k in a):
+            return False
+    return base == dict(other, temperature_k=base["temperature_k"], initial_coverages=base["initial_coverages"],
+                        standard_state=dict(right, gas_composition=left["gas_composition"]))
+
+
 def rate_sensitivity(data, read_mechanism):
     request = RateSensitivity.model_validate(data)
     samples = {k: _sample(getattr(request, k), request, read_mechanism) for k in ("baseline", "minus", "plus")}
@@ -95,6 +161,8 @@ def rate_sensitivity(data, read_mechanism):
                   species=request.species, target=request.target, time_s=request.time_s, condition=context,
                   rate_units="kmol_m^-2_s^-1", sources=evidence, changes=changes, log_step=h,
                   formula="(ln(target_plus)-ln(target_minus))/(2*h)", solver_invocations=0)
+    if request.plan:
+        result["temperature_plan"] = _temperature_plan(request, samples, read_mechanism)
     if any(row["target_rate"] <= row["resolution"] for row in evidence.values()):
         return dict(result, status="unavailable", reason="target_not_positive_above_resolution", sensitivity=None)
     delta = math.log(evidence["plus"]["target_rate"]) - math.log(evidence["minus"]["target_rate"])
