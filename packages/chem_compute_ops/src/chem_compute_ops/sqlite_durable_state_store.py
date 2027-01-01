@@ -91,6 +91,22 @@ def _apply_with_binding(
     return result
 
 
+def _ensure_page_index(connection: sqlite3.Connection) -> None:
+    # Older authorities may already have a matching index under another name.
+    for _, name, _, _, partial in connection.execute("pragma index_list(durable_state_records)"):
+        if partial:
+            continue
+        if name == "durable_state_current_page":
+            return
+        columns = connection.execute("select name from pragma_index_info(?) order by seqno", (name,))
+        if [column for (column,) in columns][:3] == ["scope", "entity_id", "recorded_at"]:
+            return
+    connection.execute(
+        "create index if not exists durable_state_current_page "
+        "on durable_state_records(scope, entity_id, recorded_at)"
+    )
+
+
 class SqliteDurableStateStore:
     def __init__(
         self, *, database_path: Path, read_only: bool = False, initialize: bool = True
@@ -116,6 +132,7 @@ class SqliteDurableStateStore:
                     "and name in ('durable_state_records', 'durable_state_record_history')"
                 ).fetchone()
                 if ready == (2,):
+                    _ensure_page_index(connection)
                     return
                 # Python's sqlite3 does not implicitly start a transaction for
                 # DDL. The table and its one-time backfill must commit together.
@@ -129,9 +146,11 @@ class SqliteDurableStateStore:
                 if "durable_state_record_history" in tables:
                     if "durable_state_records" not in tables:
                         raise DurableStateIntegrityError("durable state tables incomplete")
+                    _ensure_page_index(connection)
                     return
                 connection.execute(_CREATE_TABLE_SQL)
                 connection.execute(_CREATE_HISTORY_TABLE_SQL)
+                _ensure_page_index(connection)
                 connection.execute(
                     """
                     insert or ignore into durable_state_record_history
@@ -263,29 +282,56 @@ class SqliteDurableStateStore:
             conditions.append("json_type(payload_json, ?) = 'text' and json_extract(payload_json, ?) = ?")
             parameters.extend(["$." + field, "$." + field, value])
         filters = " and ".join(conditions)
-        page_filter = filters
-        page_parameters = parameters.copy()
-        # Stored offsets are evidence. Keep the common UTC case in SQL and
-        # normalize other offsets without rounding away microseconds.
+        # Keep logs and analysis payloads out of the keyset sort. The common
+        # unfiltered scan uses the covering index, but old read-only stores need
+        # no migration. Only join the bounded page back to the original records.
         instant = "(case when substr(recorded_at, -6) = '+00:00' then recorded_at else cc_utc(recorded_at) end)"
+        cursor = ""
+        page_parameters = parameters.copy()
         if before:
-            page_filter += f" and ({instant}, entity_id) < (?, ?)"
+            cursor = "where (stamp, entity_id) < (?, ?)"
             page_parameters.extend([_utc_timestamp(before[0]), before[1]])
+        # Count filtered keys in the same CTE instead of parsing every JSON
+        # payload again. Keep the cheap unfiltered count on the primary key.
+        count_filtered = include_total and bool(payload_equals) and sqlite3.sqlite_version_info >= (3, 25)
+        count_column = "count(*) over ()" if count_filtered else "null"
+        count_query = "select count(*) from durable_state_records where " + filters
         try:
             with closing(self._connect()) as connection:
                 connection.create_function("cc_utc", 1, _utc_timestamp, deterministic=True)
+                total = 0
                 if include_total:
-                    # A SELECT alone does not start a sqlite3 transaction.
                     connection.execute("begin")
-                    total = connection.execute(
-                        "select count(*) from durable_state_records where " + filters, parameters
-                    ).fetchone()[0]
-                rows = connection.execute(
-                    "select scope, entity_id, schema_ref, revision, payload_json, payload_sha256, "
-                    "recorded_at from durable_state_records where " + page_filter
-                    + f" order by {instant} desc, entity_id desc limit ?",
-                    [*page_parameters, limit],
-                ).fetchall()
+                    if not count_filtered:
+                        total = connection.execute(count_query, parameters).fetchone()[0]
+                if entity_ids and len(entity_ids) <= limit and not before and not include_total:
+                    # Exact task selections already fit. Avoid revisiting their
+                    # overflow pages to load logs we know we will return.
+                    query = (
+                        "select scope, entity_id, schema_ref, revision, payload_json, payload_sha256, "
+                        f"recorded_at from durable_state_records where {filters} "
+                        f"order by {instant} desc, entity_id desc limit ?"
+                    )
+                else:
+                    query = f"""
+                    with matching as (
+                        select scope, entity_id, {instant} as stamp, {count_column} as matched
+                        from durable_state_records where {filters}
+                    ), page as (
+                        select * from matching {cursor}
+                        order by stamp desc, entity_id desc limit ?
+                    )
+                    select r.scope, r.entity_id, r.schema_ref, r.revision, r.payload_json,
+                           r.payload_sha256, r.recorded_at, page.matched
+                    from page cross join durable_state_records r using(scope, entity_id)
+                    order by page.stamp desc, page.entity_id desc
+                    """
+                rows = connection.execute(query, [*page_parameters, limit]).fetchall()
+                if count_filtered:
+                    if rows:
+                        total = rows[0][-1]
+                    elif before:
+                        total = connection.execute(count_query, parameters).fetchone()[0]
         except sqlite3.Error as exc:
             raise DurableStateIntegrityError("durable state recent page read failed") from exc
         records = [

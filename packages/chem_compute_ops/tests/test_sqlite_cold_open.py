@@ -105,3 +105,50 @@ def test_lost_current_table_cannot_be_replaced_with_empty_state(tmp_path):
         Store(database_path=path)
     assert path.read_bytes() == before
     assert store.read_history(_key()) == [receipt.record]
+
+
+@pytest.mark.parametrize("existing", [False, True])
+def test_page_index_upgrades_only_on_writable_open_and_preserves_history(tmp_path, existing):
+    path = tmp_path / "tasks.sqlite"
+    store = Store(database_path=path)
+    first = store.compare_and_set(_write_request(expected_revision=0, state="running")).record
+    last = store.compare_and_set(_write_request(expected_revision=1, state="failed")).record
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("drop index durable_state_current_page")
+        if existing:
+            db.execute("create index previous_page on durable_state_records(scope,entity_id,recorded_at)")
+    before = path.read_bytes()
+    query = dict(scope=_key().scope, entity_prefix="a", limit=1)
+    for opts in ({"read_only": True}, {"initialize": False}):
+        assert Store(database_path=path, **opts).read_scope_recent_page(**query) == ([last], 1)
+    assert path.read_bytes() == before
+    with ThreadPoolExecutor(max_workers=3) as workers:
+        reopened = list(workers.map(lambda _: Store(database_path=path), range(3)))
+    for instance in reopened:
+        assert instance.read_scope_recent_page(**query) == ([last], 1)
+        assert instance.read_history(_key()) == [first, last]
+    with closing(sqlite3.connect(path)) as db:
+        indexes = [row[1] for row in db.execute("pragma index_list(durable_state_records)") if row[3] == "c"]
+        assert indexes == ["previous_page" if existing else "durable_state_current_page"]
+
+
+def test_filtered_page_counts_before_cursor_and_returns_exact_log(tmp_path):
+    store = Store(database_path=tmp_path / "tasks.sqlite")
+    expected = []
+    for suffix, status in (("b", "failed"), ("c", "running"), ("a", "failed")):
+        req = _write_request(expected_revision=0, state=status)
+        record = store.compare_and_set(req.model_copy(update={
+            "key": req.key.model_copy(update={"entity_id": "batch:" + suffix}),
+            "payload": {**req.payload, "log": suffix * 32_768},
+        })).record
+        if status == "failed":
+            expected.append(record)
+    cursor = None
+    for page in ([expected[0]], [expected[1]], []):
+        rows, total = store.read_scope_recent_page(
+            _key().scope, entity_prefix="batch:", payload_equals={"state": "failed"},
+            before=cursor, limit=1,
+        )
+        assert total == 2 and rows == page
+        if rows:
+            cursor = rows[0].recorded_at.isoformat(), rows[0].key.entity_id
