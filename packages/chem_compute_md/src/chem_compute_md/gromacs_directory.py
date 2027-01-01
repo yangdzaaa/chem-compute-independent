@@ -25,13 +25,45 @@ def _text(root, name):
 
 
 def _verify(root, receipt, names):
-    """Check only names derived from the seed, never follow paths in manifests."""
+    """Verify only caller-selected local basenames, not arbitrary paths listed in receipts."""
     rows = _text(root, receipt).splitlines()
+    verified = {}
     for name in names:
         with _file(root, name).open("rb") as stream:
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
         if rows.count(f"{digest}  {name}") != 1 or sum(r.endswith(f"  {name}") for r in rows) != 1:
             raise ValueError(f"{receipt} mismatch: {name}")
+        verified[name] = digest
+    return verified
+
+
+def _analysis_inputs(root, seed, trajectory, contract, verified):
+    from .gromacs_interface import bind_groups
+    from .gromacs_request_plan import _SAFE_BASENAME_RE
+
+    # The fourth EM input is the original coordinate topology, not the final GRO.
+    prefix = f"r{seed}_"
+    stamp = prefix + "em.sha256"
+    rows = _text(root, stamp).splitlines()
+    gro = rows[3].partition("  ")[2] if len(rows) == 5 else ""
+    if not _SAFE_BASENAME_RE.fullmatch(gro) or ".." in gro or not gro.endswith(".gro"):
+        raise ValueError("missing or unsafe original GRO in EM input receipt")
+    verified.update(_verify(root, stamp, [gro]))
+    nvt = prefix + "nvt.mdp"
+    verified.update(_verify(root, prefix + "nvt.sha256", [nvt]))
+    deck = _text(root, nvt)
+    if hashlib.sha256(deck.encode()).hexdigest() != verified[nvt] or not deck.endswith(
+        f"\ngen-seed = {seed}\n"
+    ):
+        raise ValueError("NVT input seed mismatch")
+    inputs = bind_groups(
+        dict(contract, topology=gro),
+        [dict(seed=seed, paths=[trajectory])],
+        verified,
+        verified[gro],
+        verified[prefix + "production.mdp"],
+    )
+    return dict(inputs, project_root=str(root))
 
 
 def _replica(root, names, seed):
@@ -76,7 +108,7 @@ def _replica(root, names, seed):
         if not artifacts and not data["start_evidence"]:
             data["state"] = "npt_handoff_only"
             return data
-        _verify(
+        verified = _verify(
             root,
             prod + ".sha256",
             [
@@ -86,7 +118,10 @@ def _replica(root, names, seed):
                 prod + ".processed.top",
             ],
         )
-        mdp = _settings("production", _text(root, prod + ".mdp"))
+        deck = _text(root, prod + ".mdp")
+        if hashlib.sha256(deck.encode()).hexdigest() != verified[prod + ".mdp"]:
+            raise ValueError("production MDP changed during inspection")
+        mdp = _settings("production", deck)
         start = int(mdp.get("init-step", 0))
         end = start + int(mdp["nsteps"])
         target_ps = float(mdp.get("tinit", 0)) + end * float(mdp["dt"])
@@ -141,8 +176,16 @@ def _replica(root, names, seed):
         ):
             data["state"] = "target_logged_incomplete_receipts"
         else:
-            _verify(root, prod + ".trajectory.sha256", [prod + "." + suffix, prod + ".gro"])
-            data.update(state="production_complete", trajectory_file=prod + "." + suffix)
+            trajectory = prod + "." + suffix
+            verified.update(_verify(root, prod + ".trajectory.sha256", [trajectory, prod + ".gro"]))
+            data.update(state="production_complete", trajectory_file=trajectory)
+            try:
+                data["interface_inputs"] = _analysis_inputs(
+                    root, seed, trajectory, contract, verified
+                )
+                data["interface_file_sha256"] = verified
+            except (OSError, ValueError) as exc:
+                data["interface_diagnostic"] = str(exc)
     except (OSError, ValueError, OverflowError) as exc:
         data["diagnostic"] = str(exc)
     return data

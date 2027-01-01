@@ -82,6 +82,29 @@ def handoff(
         if profile_only:
             result["charge_profile_exclusions"] = excluded
         return result
+    result["interface_inputs"] = bind_groups(inputs, groups, collected, expected_gro, mdp)
+    if profile_only:
+        # Check the exact processed topology bound at grompp. Old coordinate
+        # receipts predate this collection option, so the trajectory manifest
+        # alone cannot authenticate the topology.
+        tops = {}
+        skipped = list(excluded)
+        for group in groups:
+            seed = group["seed"]
+            top = f"r{seed}_production.processed.top"
+            if top in collected and observed.get((seed, "production", 5)) == [collected[top]]:
+                tops[seed] = top
+            else:
+                skipped.append(dict(seed=seed, reason="unverified_production_topology"))
+        result["charge_profile_exclusions"] = skipped
+        _profile_inputs(result, tops, collected)
+    return result
+
+
+def bind_groups(
+    inputs: JsonDict, groups: list[JsonDict], collected: dict[str, str], expected_gro: str, mdp: str
+) -> JsonDict:
+    """Use one clock and digest convention for verified local and collected files."""
     from .trajectory_sources import interface_trajectory_digest
 
     # A collection identifier, not evidence of independence or equilibration.
@@ -116,27 +139,12 @@ def handoff(
             ),
         )
     first, *rest = groups
-    result["interface_inputs"] = dict(
-        **first, topology=gro, step_clock=clock, step_interval=stride, expected_last_step=last
+    bound_inputs = dict(
+        **first, topology=inputs["topology"], step_clock=clock, step_interval=stride, expected_last_step=last
     )
     if rest:
-        result["interface_inputs"]["replicas"] = rest
-    if profile_only:
-        # Check the exact processed topology bound at grompp. Old coordinate
-        # receipts predate this collection option, so the trajectory manifest
-        # alone cannot authenticate the topology.
-        tops = {}
-        skipped = list(excluded)
-        for group in groups:
-            seed = group["seed"]
-            top = f"r{seed}_production.processed.top"
-            if top in collected and observed.get((seed, "production", 5)) == [collected[top]]:
-                tops[seed] = top
-            else:
-                skipped.append(dict(seed=seed, reason="unverified_production_topology"))
-        result["charge_profile_exclusions"] = skipped
-        _profile_inputs(result, tops, collected)
-    return result
+        bound_inputs["replicas"] = rest
+    return bound_inputs
 
 
 def current_fragment(current: JsonDict, collected: dict[str, str]) -> JsonDict:

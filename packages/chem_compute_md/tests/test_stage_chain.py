@@ -458,6 +458,7 @@ def test_directory_inspection_never_declares_unstarted_or_resubmits(tmp_path, mo
     remaining = script[script.index("echo production:running"):]
     run(script[: -len(remaining)])
     pre = inspect()
+    assert "interface_inputs" not in pre
     assert pre["state"] == "production_inputs_present" and not pre["start_evidence"]
     assert "observed_step" not in pre and "trajectory_file" not in pre
     assert not (directory / "r7_production.launch-claim").exists()
@@ -468,6 +469,20 @@ def test_directory_inspection_never_declares_unstarted_or_resubmits(tmp_path, mo
     assert done["state"] == "production_complete"
     assert done["target_step"] == done["observed_step"] == 100
     assert done["trajectory_file"] == "r7_production.xtc"
+    inputs = done["interface_inputs"]
+    assert inputs["project_root"] == str(directory)
+    assert inputs["topology"] == "input.gro" and inputs["paths"] == ["r7_production.xtc"]
+    assert inputs["step_interval"] == 10 and inputs["expected_last_step"] == 100
+    assert inputs["gromacs_binding"]["last_step"] == 100
+    assert "input.gro" in done["interface_file_sha256"]
+    for name in ("input.gro", "r7_nvt.mdp", "r7_em.sha256"):
+        path = directory / name
+        original = path.read_bytes()
+        path.write_bytes(b"changed")
+        broken = inspect()
+        assert broken["state"] == "production_complete"
+        assert "interface_inputs" not in broken and broken["interface_diagnostic"]
+        path.write_bytes(original)
     xtc = directory / done["trajectory_file"]
     xtc.write_bytes(b"wrong trajectory")
     assert inspect()["state"] == "inconsistent_records"

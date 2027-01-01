@@ -274,7 +274,7 @@ def tools() -> list[ToolSpec]:
                     "parameters": {"type": "object", "properties": {
                         "gromacs_directory": {
                             "type": "string", "minLength": 1,
-                            "description": "Use alone. Inspect staged local pipeline files inside project/evidence root by seed. No scheduler query, launch or inference of never started.",
+                            "description": "Use alone. Inspect staged local pipeline files inside project/evidence root by seed. For completed runs, pass replicas[].interface_inputs to md_analysis_interface with analysis options, or check interface_diagnostic for missing original files. No scheduler query, launch or inference of never started.",
                         },
                         "openmm_final_gro": {
                             "type": "object",
