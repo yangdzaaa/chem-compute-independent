@@ -66,7 +66,9 @@ description: Use for electrocatalysis, electrode potentials, adsorption energies
 
 预期合计 −0.875 eV。删掉末态 O–O 键得到两个片段，改为 `[[1,2],[1,3]]` 时可识别水分子片段，两种情况分别返回 `target_dissociated` 和 `target_water_formed`。保留原始完整态与重排后的观测量，重排态单独命名并重新核对物种。换锚和位点迁移可保持内部连接，若声明了特定位点，还要核对末态 `site`。接触丢失不能单独证明解离。用独立 DFT 终态验证模型的结构判定。
 
-## 混合候选批次与氢吸附参考
+## 混合候选批次与氢吸附参考 · 用已算结果求吸附自由能，先核对表面与分子参照
+
+先写出吸附反应，核对裸表面、吸附物及参照的计量和热修正。下例的半个氢分子只适用于这里的氢吸附反应。换吸附物时按实际反应重选参照，参照不明时先补齐，不直接套用算例。
 
 单独复核已收敛且带有 `dissociated=true` 的 `total_energy` 时，`periodic_review` 可返回电子能并标注 `original_species_metric_eligible=false`。下例中将 H₂ 静态参照单独按此条件送审，保留该数值和来源后原样回填，应阻断 H₂ 参照的使用。换回已核对的完整分子参照才能继续。SCF 失败或缺少输出时没有可回填的电子能。
 

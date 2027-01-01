@@ -183,11 +183,15 @@ ORCA 6.1.1 的 `! Bohrs` 同时影响内嵌 `xyz` 和外部 `xyzfile`。在准�
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"spectra_batch","plot_path":"orca-thermal.plot.json","parameters":{"detail":"compact","ensemble":{"reaction_path":"orca-populations.json","reaction_sha256":"<SHA-256>","species":"reactant","kind":"ir","fwhm":15,"options":{"samples":101,"scale_factor":0.97}}}}}
 ```
 
+### 已有 xTB 构象候选：将 XYZ 转为 ORCA 输入
+
 下例与 Gaussian 的 `candidate_bohr` 使用同一份水分子 XYZ（Å）。ORCA 输入声明 `Bohrs` 时坐标会换算为 Bohr。核对两边的候选编号、原子顺序和换回 Å 的几何。若同时声明 `Angs` 和 `Bohrs`，先修正关键词。候选编号相同只描述同一组输入几何与电子态，不能用来证明两个引擎共享同一波函数。
 
 ```json mcp=visualization_molecular_analysis case=candidate_bohr
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"conformer_inputs","engine":"orca","source_path":"prepare/candidates.extxyz","output_stem":"water-orca","parameters":{"smiles":"O","charge":0,"multiplicity":1,"rmsd_angstrom":0.01,"keywords":"HF STO-3G Opt Bohrs","nprocs":1,"maxcore_mb":512}}}
 ```
+
+### 波函数交叉检查与热化学复核
 
 用 Gaussian Skill 的 `water_molden` 接续验证 GFN2-xTB 初始优化结构和波函数。把回包中两个实际摘要填入下例。这份水样本的占据数合计 8，最高占据轨道为 `restricted:4`。其他波函数先读取各自的占据数和轨道编号。若继续用 CREST 搜索，需为筛选后的几何重新生成波函数。
 

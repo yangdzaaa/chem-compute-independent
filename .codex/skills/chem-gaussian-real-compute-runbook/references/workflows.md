@@ -464,17 +464,23 @@ NMR 的 `experimental` 数组每项给来源、数值、ppm 单位、零基原�
 
 用 `gaussian_prepare_conformers` 执行本地构象准备时，超时或原生程序失败仍返回已执行步骤的 `stages` 与日志摘要。若 CREST 超时，先核对同次 xTB 是否完成及对应输入摘要，再为重跑选择新的工作目录。超时的 CREST 步没有退出码，其日志可包含部分输出。
 
+### 准备 Gaussian 输入前，先用 xTB 预优化初始几何（预览）
+
 只需优化初始几何时可用 `search=false`，只发现和运行 xTB。先预览电荷、多重度和命令，再向项目内的新目录运行。中间几何的元素顺序或源文件在读取中变化时，核对源结构后重新预览。CREST 构象去重按固定原子次序进行刚体旋转对齐，镜像不会作为旋转合并。若需验证键连通性和 SMILES 立体化学，把输出交给 `conformer_inputs`。
 
 ```json mcp=gaussian_prepare_conformers case=xtb_only_preview
 {"structure":"/path/to/project/methanol.xyz","project_root":"/path/to/project","workdir":"/path/to/project/xtb-prepared","charge":0,"multiplicity":1,"search":false,"dry_run":true,"timeout_seconds":30,"export_molden":true}
 ```
 
+### 已有 xTB 构象候选：将 XYZ 转为 Gaussian 输入
+
 完成 `water_molden` 的实际准备后可把 XYZ 候选送入下例。候选与 xTB 末帧用 Å，`Units=Bohr` 会在写入时换算一次。直接编写原始 GJF 时自行使用路由声明的单位。与 ORCA 的 `candidate_bohr` 对照 `source_sha256`、`candidate_id`、原子顺序和换回 Å 的坐标。若单位冲突或引用外部检查点，先修正路由。新几何需重新计算波函数。
 
 ```json mcp=visualization_molecular_analysis case=candidate_bohr
 {"server":"visualization","tool":"visualization_molecular_analysis","arguments":{"project_root":"/path/to/project","operation":"conformer_inputs","engine":"gaussian","source_path":"prepare/candidates.extxyz","output_stem":"water-gaussian","parameters":{"smiles":"O","charge":0,"multiplicity":1,"rmsd_angstrom":0.01,"route":"# HF/STO-3G Opt Units=Bohr","nprocshared":1,"memory":"512MB"}}}
 ```
+
+### 从水分子末帧准备构象与下游输入
 
 从水分子优化结果 `import` 后用 `export_data` 导出末帧 XYZ，核对元素顺序和电荷、自旋。以下预览只用一个线程，`threads` 可设 1 或 2，默认 2，xTB 和可选的 CREST 顺序执行。候选输入需要单行笛卡尔路由，不能从已有检查点读几何或初猜。
 

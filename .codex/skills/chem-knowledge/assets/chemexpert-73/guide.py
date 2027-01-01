@@ -46,6 +46,10 @@ def example_aliases(query):
 
 def ranked(cards, query, skill="", task="", *, examples=False):
     words = terms(query)
+    if examples:
+        # A grammatical pair such as 上的 is not evidence for a subject.
+        # Keep longer phrases intact for literal heading matches.
+        words = {w: weight for w, weight in words.items() if len(w) > 2 or "的" not in w}
     if query and not words:
         return []
     aliases = example_aliases(query) if examples else {}

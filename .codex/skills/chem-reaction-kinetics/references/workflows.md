@@ -15,6 +15,8 @@ Expect `BLOCK` with `frequencies` missing. Add that reference after checking the
 `PASS` for inventory completeness. Omitting the requirements gives `REVIEW`. The scientific gate
 stays unknown. Check method, basis, charge, multiplicity and stationary point independently.
 
+### 核查反应路径缺口：缺失的对照、参考态与势垒节点
+
 ```json mcp=reaction_profile_missing_nodes case=path-evidence
 {"server":"reaction-profile","tool":"reaction_profile_missing_nodes","arguments":{
  "hypotheses":[{"name":"path","required_labels":["R","P","C"],"references":["ref"],
@@ -59,6 +61,8 @@ the inventory. To test shared reference withdrawal, repeat `path-evidence` with
 the completed C node and a second hypothesis named alternative using the same
 reference. Setting `acceptance_withdrawn=true` on ref must list it once as missing
 and show both affected hypotheses. Recheck the source before supplying a valid replacement.
+
+### Reference replacement and task lineage
 
 ```json mcp=chem_compute_campaign_evidence_matrix case=reference-replacement
 {

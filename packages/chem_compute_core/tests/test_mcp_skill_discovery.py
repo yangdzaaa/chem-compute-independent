@@ -68,6 +68,31 @@ def test_nested_names_actions_and_refresh_are_scoped_to_public_inputs():
     assert stale["error"]["code"] == "catalog_version_mismatch"
 
 
+def test_chinese_example_headings_distinguish_intent_from_grammar():
+    assert not guide("--examples", "上的")
+    for question, case in (
+        ("金属表面上的 CO 吸附构型", "auto_sites"),
+        ("中断的任务怎么恢复", "multi_engine_status"),
+        ("核对反应路径缺失的对照", "path-evidence"),
+        ("IRC 反应路径", "linked_path"),
+        ("同一几何上的 ORCA 电子态", "orca_ordered_geometry"),
+        ("xTB → Gaussian", "xtb_only_preview"),
+        ("先用 xTB 优化水分子, 再生成 Gaussian 输入", "xtb_only_preview"),
+        ("已有 xTB 候选转 Gaussian 输入", "candidate_bohr"),
+        ("已有 XYZ 转 ORCA 输入", "candidate_bohr"),
+        ("CO 在 Cu(111) 上的吸附自由能", "adsorption-backfill"),
+        ("吸附自由能接入动力学网格", "adsorption-che-grid"),
+    ):
+        (hit,) = guide("--examples", question, "--limit", "1")
+        assert hit["id"].split(":")[2] == case
+        if case == "candidate_bohr":
+            args = guide("--example", hit["id"])["template"]["arguments"]
+            assert args["engine"] == ("orca" if "ORCA" in question else "gaussian")
+        if case == "multi_engine_status":
+            assert hit["tool"] == "chem_compute_project_status"
+            assert guide("--example", hit["id"])["template"]["engine"] == "all"
+
+
 def test_stdio_guide_to_exact_che_input_and_comparison(tmp_path):
     (hit,) = guide("--examples", "按反应计量求分步自由能和限制电位", "--limit", "1")
     env = {"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path), "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path)}

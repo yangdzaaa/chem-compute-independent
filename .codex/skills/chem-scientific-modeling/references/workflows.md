@@ -62,7 +62,7 @@
 
 核对 `thresholds_angstrom`、实际横向距离及 `constraint_policy_audit`。横向距离默认下限 6 Å，真空间隙下限在任务族吸附入口默认为 10 Å，在单项及批量吸附入口默认为 12 Å。跨入口对照时显式传入相同阈值。高度有正负方向，距离和真空间隙下限需非负，所有阈值须有限。研究孤立吸附时若周期近邻过近，请扩大横向超胞并重新核对冻结行号。
 
-## 周期表面自动候选
+## 周期表面自动候选 · 在金属表面构建 CO 吸附结构，生成不同位点的吸附构型
 
 用三层 Cu(111) 的 POSCAR.slab 和 C 位于 XYZ 原点、O 沿正 z 轴的 CO.xyz，生成三个几何初猜。
 
@@ -184,11 +184,15 @@ SD 吸附物的 `mapped_adsorbate.source_ctab_atoms` 按输入顺序列出同位
 
 ## Cu(111) 和 CO
 
+### 检查本地 Python 建模环境
+
 先用 `structure_python_probe` 复核主要库版本以及 `ase.Atoms`、`pymatgen.core.Structure` 能否导入。离线核对来源时可将已知 POSCAR 作为 `structure_resolve_source_record` 的 `fixture.content`，设置 `fixture.content_format="poscar"`、`write_source_artifact=true` 和新的 `source_artifact_dir`。文本快照保留空白和换行。把返回的 `source_record` 与 `task_family="slab"` 交给 `structure_prepare_canonical_package`，核对原件哈希和规范结构的元素。哈希冲突时保留现存文件，核实原件后在新目录重新建立记录。`fixture_replay` 只代表本地回放。
 
 ```json mcp=structure_python_probe case=local_imports
 {"server":"structure","tool":"structure_python_probe","arguments":{}}
 ```
+
+### 从铜晶胞切出 (111) 晶面
 
 ```json mcp=vasp_modeling_slab_candidates case=cu_surface
 {"server":"vasp","tool":"vasp_modeling_slab_candidates","arguments":{"request_id":"cu111","source_structure":{"structure_id":"Cu","species":["Cu","Cu","Cu","Cu"],"lattice_angstrom":[[3.6,0,0],[0,3.6,0],[0,0,3.6]],"fractional_coordinates":[[0,0,0],[0,0.5,0.5],[0.5,0,0.5],[0.5,0.5,0]],"pbc":[true,true,true],"constraints":[],"atom_identity":[{"source_index":0,"parent_source_index":null,"element":"Cu","role":"unspecified","constraint_identity":"free"},{"source_index":1,"parent_source_index":null,"element":"Cu","role":"unspecified","constraint_identity":"free"},{"source_index":2,"parent_source_index":null,"element":"Cu","role":"unspecified","constraint_identity":"free"},{"source_index":3,"parent_source_index":null,"element":"Cu","role":"unspecified","constraint_identity":"free"}],"content_sha256":"690ce7bd7f56287aa8e1ead323d021d8ae4f1ae5de78908f99d79f93e884d9d9"},"miller_index":[1,1,1],"min_slab_size_angstrom":5,"min_vacuum_size_angstrom":18}}
