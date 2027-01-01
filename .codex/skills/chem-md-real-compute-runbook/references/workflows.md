@@ -42,6 +42,8 @@ LAMMPS 轨迹含 type 列时，查 `lammps_type_evidence` 的检查帧数和 ID�
 
 `profile_report` 自动保留各副本 `orientation.csv` 和取向散点（空箱无点），不混合副本。分母按向量帧数，包含未满块的帧；如给定有效时间格，可用 `profile_weighting="elapsed"` 按前一帧保持至下一帧的向量·ps 加权，末帧不外推。用 `saved_profiles` 及 `profile_edges_nm` 合并相邻整箱时，从余弦和与分母重算而非平均各箱余弦。旧版归档缺少分母，不能据此复原取向；有时间格的旧流式回执首次恢复可能从源文件重算（缺少时长为 `orientation_time_missing`，从最近像切换到键图为 `orientation_images_changed`）。
 
+**短轨迹诊断。** 单条轨迹的 `alignment`、`msd` 与 `md_analysis_diffusion_from_msd` 的精简文本回执会保留判断限制和放得下的观测；长数组回查 `structuredContent` 或 `delivery.next_call`，勿把省略当无数据。受约束水分子拟合后的 RMSD 极小只说明该分子的内部几何基本不变，并不证明液体稳定。MSD 的绝对采样时段见 `msd_sampling`，拟合横轴是滞后时间。即使短窗线性拟合给出了候选值，若只有三个滞后点且双对数斜率接近 2，运动更像弹道段，不能据此报告扩散系数；应另查更长时间窗、平衡和独立采样。
+
 只看构象而不分析表面时，XTC/TRR 用 `detail="alignment"`，给 `paths`、`topology`、`discard_ps`、`stride`、`alignment`，长链仍需 `molecules`。不填 `surface`、C/N、层边界或分块尺寸。建议明确 `step_interval`（原始帧之间积分步数），保留各副本自己的首个采样帧；重叠段须逐帧匹配，缺步应拆开分析。拟合按 `chunk_frames` 分批，检查点保留首帧、每原子的在线矩与完整时间/RMSD 列，不留整段坐标；和其他流式分析一样可用下文 `save_resume_state`、`resume_file` 续算。用报告中的 `max_rmsd_frame` 作为 `extract` 的零基采样序号，可按原种子和检查点回取该构型。报告自动带上述两项拟合曲线，至少保留两帧。
 
 下例九原子链含八根键，拟合只用四个非共线原子。把 `project_root` 换成证据目录，按实际轨迹改采样步距与质量。

@@ -492,6 +492,31 @@ def _gap_summary(data: dict[str, object]) -> dict[str, object]:
     return summary
 
 
+def _md_observations(tool: object, result: dict) -> dict:
+    """Keep diagnostic status next to short observations, never resume state or coordinates."""
+    if tool == "md_analysis_diffusion_from_msd" and isinstance(fit := result.get("msd_fit_diagnostics"), dict):
+        summary = _pick(result, ("status", "estimate_only", "units_validated", "warnings"), 512)
+        summary["msd_fit_diagnostics"] = _pick(fit, (
+            "status", "qualification", "limitations", "fit_count", "actual_fit_window", "slope_unit",
+            "log_log_count", "log_log_exponent", "candidate_diffusion_cm2_s",
+        ), 256, budget=768)
+        return summary
+    if tool != "md_analysis_interface" or result.get("detail") not in ("alignment", "msd"):
+        return {}
+    summary = _pick(result, (
+        "status", "detail", "scientific_qualification_passed", "limitations", "frames", "pending_frames",
+        "time_ps", "msd_sampling",
+    ), 384, budget=896)
+    if isinstance(aligned := result.get("aligned"), dict):
+        summary["aligned"] = _pick(aligned, ("image_policy", "indices", "rmsd_nm", "rmsf_nm"), 320, budget=640)
+    if isinstance(msd := result.get("block_msd"), dict):
+        summary["block_msd"] = _pick(msd, (
+            "diffusion_status", "observable", "completed_blocks", "mobile_atom_indices",
+            "lag_ps", "lab_msd_nm2",
+        ), 256, budget=768)
+    return summary
+
+
 def _receipt_summary(data: dict[str, object]) -> dict[str, object]:
     """Keep a bounded reason beside a pending status in text-only clients."""
     summary = _pick(data, ("status", "call_status", "result_status", "action", "task_id", "job_id"), 128)
@@ -520,6 +545,8 @@ def _receipt_summary(data: dict[str, object]) -> dict[str, object]:
         and isinstance(result, dict) and result.get("warnings")
     ):
         summary["result"] = _pick(result, ("status", "warnings"), 1024)
+    elif isinstance(result, dict) and (observed := _md_observations(data.get("canonical_tool"), result)):
+        summary["result"] = observed
     if _evidence_gap(data):
         summary.update(_gap_summary(data))
     return summary
@@ -773,6 +800,7 @@ def bounded_reply(reply: types.CallToolResult, *, full_text=False, full_receipt=
     preview = _preview(data)
     if isinstance(data.get("result"), dict):
         preview["result"] = _preview(data["result"], snapshot=snapshot)
+        preview["result"].update(_md_observations(data.get("canonical_tool"), data["result"]))
     preview.update(delivery=delivery, can_promote_to_success=False)
     message = dict(**_receipt_summary(data), delivery=delivery)
     compact = _short_reply(message, preview, reply.isError)
