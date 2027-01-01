@@ -73,6 +73,40 @@ def test_no_gate_or_wrong_unit(interface):
     assert plan({})["status"] == "BLOCK"
 
 
+def test_exact_molecular_frame_not_modal_representative(interface):
+    interface.update(
+        target="dft", pbc=[False] * 3, charge=0, spin=0, exports=["pyscf"],
+    )
+    for i, frame in enumerate(interface["frames"]):
+        frame["symbols"] = ["H", "H"]
+        frame["positions"][1][0] = 0.072 + 0.001 * i
+        frame.update(joined_frame=i * 4, step=10 + i * 8)
+    modal = plan(interface)["required_followups"][0]
+    assert modal["time_ps"] == 1
+    result = plan(dict(interface, frame_time_ps=3))
+    assert "single_frame_only_not_sampling_convergence" in result["caveats"]
+    selected = result["required_followups"][0]
+    assert selected["time_ps"] == 3 and selected["input_frame_index"] == 3
+    assert selected["input_frame_count"] == 4 and selected["input_time_window_ps"] == [0, 3]
+    assert selected["counts_scope"] == "selected_frame_only"
+    assert selected["joined_frame"] == 12 and selected["step"] == 34
+    assert selected["coordination_histogram"] == {"1": 1}
+    assert selected["particle_ids"] == [9, 7]
+    assert selected["fragments"]["pyscf"]["atom"][1][1][0] == pytest.approx(0.75)
+    assert selected["fragment_sha256"] != modal["fragment_sha256"]
+    single = dict(interface, frames=interface["frames"][-1:])
+    assert plan(single)["status"] == "BLOCK"
+    only = plan(dict(single, frame_time_ps=3))["required_followups"][0]
+    assert only["fragment_sha256"] == selected["fragment_sha256"]
+    for time in (0, 2.999999):
+        assert plan(dict(interface, frame_time_ps=time))["status"] == "BLOCK"
+    for change in (
+        dict(time_ps=2), dict(joined_frame=8), dict(particle_ids=[7, 9]), dict(particle_ids=[9, 9])
+    ):
+        frames = [*interface["frames"][:3], interface["frames"][3] | change]
+        assert plan(dict(interface, frame_time_ps=1, frames=frames))["status"] == "BLOCK"
+
+
 def test_joint_cn(interface):
     interface.update(neighbors=[7, 11], resolve_elements=["C", "N"])
     for f in interface["frames"]:

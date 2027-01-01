@@ -878,7 +878,11 @@ def chem_compute_campaign_plan_followups(arguments: JsonDict) -> JsonDict:
                         selected, settings, observation, vasp_input_render
                     )
                 followups.append(selected)
-                caveats.append("sample_mode_only_not_sampling_convergence")
+                caveats.append(
+                    "single_frame_only_not_sampling_convergence"
+                    if selected.get("selection") == "exact_frame_time_ps"
+                    else "sample_mode_only_not_sampling_convergence"
+                )
             elif isinstance(task["handoff"], dict) and task["handoff"].get("model") == "fit_kinetics":
                 from chem_compute_campaign.kinetic_measurement_table import (
                     bind_table,

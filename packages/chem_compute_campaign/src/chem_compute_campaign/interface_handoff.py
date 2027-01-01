@@ -21,6 +21,8 @@ Vector = Annotated[list[float], Field(min_length=3, max_length=3)]
 class Frame(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid", allow_inf_nan=False)
     time_ps: float
+    joined_frame: int | None = Field(default=None, ge=0)
+    step: int | None = None
     particle_ids: list[int]
     symbols: list[str]
     positions: list[Vector]
@@ -78,7 +80,8 @@ class InterfaceSample(BaseModel):
     equilibrated_after_ps: float
     target: Literal["dft", "aimd"]
     pbc: list[bool] = Field(min_length=3, max_length=3)
-    frames: list[Frame] = Field(min_length=2)
+    frames: list[Frame] = Field(min_length=1)
+    frame_time_ps: float | None = None
     output_files: dict[Literal["cp2k", "qe", "lammps", "plumed", "pyscf"], OutputFile] = Field(
         default_factory=dict
     )
@@ -194,6 +197,8 @@ def select_snapshot(data):
     if isinstance(data, dict) and "md_analysis" in data:
         from .md_profile import checked_runs, md_replica, snapshot_input
 
+        if "frame_time_ps" in data:
+            raise ValueError("frame_time_ps_requires_direct_frames")
         if "replica_seed" in data:
             data = dict(data)
             seed = data.pop("replica_seed")
@@ -275,10 +280,15 @@ def _scan(data):
     joint = Counter()
     representatives = {}
     previous = -np.inf
+    previous_joined = -1
     for frame in sample.frames:
         if frame.time_ps <= previous:
             raise ValueError("nonmonotonic_time_ps")
         previous = frame.time_ps
+        if frame.joined_frame is not None:
+            if frame.joined_frame <= previous_joined:
+                raise ValueError("nonmonotonic_joined_frame")
+            previous_joined = frame.joined_frame
         if (
             frame.particle_ids != ids
             or frame.symbols != first.symbols
@@ -294,6 +304,10 @@ def _scan(data):
         ):
             raise ValueError("invalid_geometry_or_cell")
         if frame.time_ps < sample.equilibrated_after_ps:
+            continue
+        # Keep checking order, geometry and particle identity across the full
+        # input. A point request must never fall back to a nearby or modal frame.
+        if sample.frame_time_ps is not None and frame.time_ps != sample.frame_time_ps:
             continue
         atoms = Atoms(first.symbols, positions=positions, cell=cell, pbc=sample.pbc)
         distances = atoms.get_distances(
@@ -313,22 +327,39 @@ def _scan(data):
             key = tuple(by_element[e] for e in elements)
             joint[key] += 1
         representatives.setdefault(key, (frame.time_ps, atoms, contacts))
-    if counts.total() < 2:
+    if sample.frame_time_ps is not None:
+        if not representatives:
+            raise ValueError("requested_time_ps_not_in_retained_frames")
+    elif counts.total() < 2:
         raise ValueError("insufficient_post_equilibration_frames")
     return sample, index, counts, joint, representatives
 
 
 def _render(sample, index, counts, joint, representatives, mode=None):
     elements = sample.resolve_elements
-    if mode is None:
-        mode = (joint or counts).most_common(1)[0][0]
-    time, atoms, contacts = representatives[mode]
+    frame_info = {}
+    if sample.frame_time_ps is not None:
+        time, atoms, contacts = next(iter(representatives.values()))
+        selection = "exact_frame_time_ps"
+        position = next(i for i, f in enumerate(sample.frames) if f.time_ps == time)
+        frame_info = {
+            **sample.frames[position].model_dump(include={"joined_frame", "step"}, exclude_none=True),
+            "input_frame_index": position,
+            "input_frame_count": len(sample.frames),
+            "input_time_window_ps": [sample.frames[0].time_ps, sample.frames[-1].time_ps],
+            "counts_scope": "selected_frame_only",
+        }
+    else:
+        if mode is None:
+            mode = (joint or counts).most_common(1)[0][0]
+        time, atoms, contacts = representatives[mode]
+        selection = "first_frame_of_modal_composition" if joint else "first_frame_of_most_frequent_count"
     output = StringIO()
     write(output, atoms, format="vasp", sort=False)
     files = _fragments(sample, atoms, index)
     digests = {k: fragment_hash(v) for k, v in files.items()}
     return {
-        **sample.model_dump(exclude={"frames", "single_points"}),
+        **sample.model_dump(exclude={"frames", "single_points", "frame_time_ps"}),
         "single_points": {name: r.parse(name, files) for name, r in sample.single_points.items()},
         "type": sample.target,
         "time_ps": time,
@@ -339,9 +370,8 @@ def _render(sample, index, counts, joint, representatives, mode=None):
             {"counts": dict(zip(elements, key, strict=True)), "frames": n}
             for key, n in joint.items()
         ],
-        "selection": "first_frame_of_modal_composition"
-        if joint
-        else "first_frame_of_most_frequent_count",
+        "selection": selection,
+        **frame_info,
         "geometry_only": True,
         "fragments": files,
         "fragment_sha256": digests,
