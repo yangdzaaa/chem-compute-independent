@@ -74,6 +74,34 @@ def test_mixed_results_select_failed_partial_and_conflicting_then_retry_only_mis
 
     assert collect(list(payload))["status"] == "partial"
     assert collect(["OUTCAR"])["status"] == "collected"
+    # Reopen without known task IDs. A result-event window alone would miss
+    # interrupted jobs with no collection or analysis event.
+    save_task_event(contexts["live"], action="status", result={
+        "job_ids": ["205"], "status": "unknown", "blockers": ["remote_unreachable"],
+    })
+    question = "我只想把上周那批断掉的作业接着做\uff0c哪些已经有结果\uff0c不需要重算\uff1f"
+    catalog = server.chem_compute_list_tools(dict(server="compute", query=question, detail="index"))
+    lookup, = [row["name"] for row in catalog["tools"] if "view=results" in row["description"]]
+    query = dict(project_root=root, view="results", limit=2, fields=["review", "next_call"])
+    cards = {}
+    while True:
+        response = server.invoke_mcp_tool("compute", lookup, tools, query, execution_mode="assist")
+        assert response["call_status"] == "ok"
+        batch = response["payload"]
+        for row in batch["tasks"]:
+            assert row["task_id"] not in cards
+            cards[row["task_id"]] = row
+        if not batch["has_more"]:
+            break
+        query["cursor"] = batch["next_cursor"]
+    assert cards["good"]["next_action"] == "analyze"
+    assert cards["live"]["blockers"] == ["remote_unreachable"]
+    assert cards["live"]["next_action"] == "monitor"
+    assert cards["pending"]["next_action"] == "collect"
+    assert cards["conflict"]["next_action"] == "reconcile"
+    assert "scheduler_failed" in cards["failure"]["review"]["findings"]
+    assert len(transfers) == 1
+
     page = select()
     assert page["missing_task_ids"] == ["absent"]
     assert page["selection"]["task_ids"] == ["failure", "pending", "conflict"]

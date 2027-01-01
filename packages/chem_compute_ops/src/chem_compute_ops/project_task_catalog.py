@@ -55,6 +55,8 @@ def project_task_tools(executor: Any, *, facade: Any=None) -> Any:
         ),
         ToolSpec(
             "chem_compute_project_tasks",
+            "恢复中断作业、接着做上次的批次: 分页核对已有结果和待处理任务。"
+            "result_window 只查回收和分析事件, 不代表整批。"
             "Read a task card, project page, ordered task_ids or current Slurm job_ids. Use next_call when present. "
             "Use results for stored metrics, result_window for dated collection/analysis events, full for inputs.",
             object_schema(
