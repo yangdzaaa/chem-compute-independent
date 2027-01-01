@@ -828,6 +828,8 @@ The small example uses atom counts 1, 2 and 3 to exercise composition closure. R
 
 跨晶面用各自匹配的裸面分批读。比较 [E(覆盖) − E(该裸面) − N × E(孤立参考)] / N，不减两个覆盖胞总能。`reference_pair_id` 随裸面改变是正常的；用 CSV 的 `isolated_adsorbate_output_sha256`、结构摘要和参考态核对是否共用同一份孤立参考，不能只看分子式或数值。另核对方法、k 点密度、固定层策略和每面积份数；覆盖度不同时差值不只反映晶面。CSV 三方 `geometry_evidence` 区分单点和离子收敛。三份均核验为单点、仅未证明离子收敛时，数组另列 `fixed_geometry_review` 的给定几何电子能差与归一化量；不进弛豫图或增量，不代表优化稳定，也不自动等于相互作用能。单点与弛豫混用时分开核对几何来源。
 
+要直接算两个晶面的差值，取各自的数组请求 A、B，每个只选一个覆盖任务，保留各自的 `clean_slab`、周期轴和结构证据；在 A 顶层加 `compare_surface`，值是 B 的完整请求。工具从原目录读回，无需抄能量。看 `surface_comparison.status` 而非顶层状态（顶层 CSV、图仍只属于 A）。`difference` 是 **B 减 A**，分列每份参考和每吸附面积的吸附能差，可能异号。核对 `same_areal_density` 和 `same_adsorbed_face_count`；不能据此认定晶面效应或稳定性。两侧都必须是已通过弛豫检查或都为三单点，声明方法和参考态相同，孤立参考任务、执行来源及结构和输出摘要一致。冲突时查 `blockers`；仍可在 `rows[0]` 与 `surface_comparison.other_row` 看各自证据。
+
 ## Native vibration readback
 
 `chem_compute_project_analyze` 读有限差分振动归档时，`analysis_result.scalar_scope=finite_difference_series` 表示不把末次位移的能量和力当作未位移结构的端点值。查看 `diagnostic_summary.force_scope_source`：`OUTCAR` 表示已读到执行的 IBRION；`snapshot.INCAR` 是回显不足时按同一快照或核对过摘要的已备输入限定用途，不证明任务已执行。仅有 OSZICAR 时保留原始读数；需要结构能量时用未位移构型的独立静态结果。

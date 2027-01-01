@@ -2560,6 +2560,16 @@ def _campaign_selection_properties() -> JsonDict:
     }
 
 
+def _surface_option(schema: JsonDict) -> JsonDict:
+    """Second independent request, not another covered cell on the first slab."""
+    properties = schema["properties"]
+    series = {**properties["slab_adsorbate"]["oneOf"][1], "maxItems": 1}
+    other = dict(schema, properties={**properties, "slab_adsorbate": series},
+                 description="Other surface with its own clean slab and the same isolated reference. "
+                             "Use one-element slab_adsorbate arrays on both sides. Difference is other minus first.")
+    return dict(schema, properties={**properties, "compare_surface": other})
+
+
 def execution_tools(_handlers) -> list[ToolSpec]:
     return [
         ToolSpec(
@@ -2569,9 +2579,10 @@ def execution_tools(_handlers) -> list[ToolSpec]:
                 "顶位、桥位是否跑位或换位, 区分迁移、疑似解离和失去接触 (待查脱附)。"
                 "Read VASP clean slab, isolated adsorbate and covered outputs; check hashes/convergence. "
                 "Review adsorption site migration and average or incremental energies by coverage. "
+                "用 compare_surface 比较不同晶面的归一化吸附能差。"
                 "Geometry and electronic energies only, no automatic site ranking."
             ),
-            input_schema=object_schema(
+            input_schema=_surface_option(object_schema(
                 {
                     "task_id": {"type": "string"},
                     "clean_slab": {"type": "object"},
@@ -2642,7 +2653,7 @@ def execution_tools(_handlers) -> list[ToolSpec]:
                     "isolated_adsorbate",
                     "slab_adsorbate",
                 ],
-            ),
+            )),
             handler=_handlers["vasp_real_adsorption_qualify"],
         ),
         ToolSpec(

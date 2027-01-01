@@ -91,36 +91,45 @@ def vasp_acceptance_by_family(arguments: JsonDict) -> JsonDict:
     }
 
 
+def _adsorption_inputs(arguments: JsonDict) -> JsonDict:
+    clean_slab = parse_vasp_real_output_directory(
+        VaspRealOutputDirectoryRequest.model_validate(arguments["clean_slab"])
+    )
+    isolated_adsorbate = parse_vasp_real_output_directory(
+        VaspRealOutputDirectoryRequest.model_validate(arguments["isolated_adsorbate"])
+    )
+    return dict(
+        clean_slab=clean_slab,
+        isolated_adsorbate=isolated_adsorbate,
+        reference_state_ref=optional_string(arguments.get("reference_state_ref")),
+        method_profile_ref=optional_string(arguments.get("method_profile_ref")),
+        structure_package_ref=optional_string(arguments.get("structure_package_ref")),
+        vacuum_angstrom=(
+            float(arguments["vacuum_angstrom"])
+            if arguments.get("vacuum_angstrom") is not None
+            else None
+        ),
+        vacuum_minimum_angstrom=(
+            float(arguments["vacuum_minimum_angstrom"])
+            if arguments.get("vacuum_minimum_angstrom") is not None
+            else None
+        ),
+        coverage_known=bool(arguments.get("coverage_known", False)),
+        kpoint_density_ok=bool(arguments.get("kpoint_density_ok", False)),
+        force_threshold_ev_per_ang=float(arguments.get("force_threshold_ev_per_ang", 0.05)),
+    )
+
+
 def vasp_real_adsorption_qualify(arguments: JsonDict) -> JsonDict:
     """Bridge the real-output parser and adsorption qualification into MCP."""
 
     try:
-        clean_slab = parse_vasp_real_output_directory(
-            VaspRealOutputDirectoryRequest.model_validate(arguments["clean_slab"])
-        )
-        isolated_adsorbate = parse_vasp_real_output_directory(
-            VaspRealOutputDirectoryRequest.model_validate(arguments["isolated_adsorbate"])
-        )
-        common: JsonDict = dict(
-            clean_slab=clean_slab,
-            isolated_adsorbate=isolated_adsorbate,
-            reference_state_ref=optional_string(arguments.get("reference_state_ref")),
-            method_profile_ref=optional_string(arguments.get("method_profile_ref")),
-            structure_package_ref=optional_string(arguments.get("structure_package_ref")),
-            vacuum_angstrom=(
-                float(arguments["vacuum_angstrom"])
-                if arguments.get("vacuum_angstrom") is not None
-                else None
-            ),
-            vacuum_minimum_angstrom=(
-                float(arguments["vacuum_minimum_angstrom"])
-                if arguments.get("vacuum_minimum_angstrom") is not None
-                else None
-            ),
-            coverage_known=bool(arguments.get("coverage_known", False)),
-            kpoint_density_ok=bool(arguments.get("kpoint_density_ok", False)),
-            force_threshold_ev_per_ang=float(arguments.get("force_threshold_ev_per_ang", 0.05)),
-        )
+        common = _adsorption_inputs(arguments)
+        if "compare_surface" in arguments:
+            from servers.vasp_adsorption_comparison import compare_surfaces
+
+            other = arguments["compare_surface"]
+            return compare_surfaces(arguments, common, other, _adsorption_inputs(other))
         if isinstance(arguments["slab_adsorbate"], list):
             from servers.vasp_adsorption_comparison import comparison
 

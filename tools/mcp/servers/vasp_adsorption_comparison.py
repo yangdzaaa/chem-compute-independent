@@ -239,7 +239,76 @@ def _increments(rows: list[JsonDict], references: JsonDict, runs: dict[int, Vasp
             step["reason"] = "non_finite_increment"
 
 
-def comparison(arguments: JsonDict, common: JsonDict) -> JsonDict:
+def compare_surfaces(left: JsonDict, first: JsonDict, right: JsonDict, second: JsonDict) -> JsonDict:
+    """Subtract normalized differences only, using the same parsed bytes as the two row reports."""
+    from chem_compute_vasp.adsorption_method import adsorption_method_review
+
+    if any(not isinstance(q["slab_adsorbate"], list) or len(q["slab_adsorbate"]) != 1 for q in (left, right)):
+        raise ValueError("compare_surface_requires_one_covered_run_per_surface")
+    a_runs: dict[int, VaspRealOutputPackage] = {}
+    b_runs: dict[int, VaspRealOutputPackage] = {}
+    result = comparison(left, first, runs=a_runs)
+    other = comparison(right, second, runs=b_runs)
+    result["scope"] = ("Top-level status, CSV and plot cover the first surface only. "
+                       "Use surface_comparison.status for the pair. " + result["scope"])
+    a, b = result["rows"][0], other["rows"][0]
+    ref_a, ref_b = result["references"], other["references"]
+    blockers = []
+    pair = result["surface_comparison"] = dict(
+        status="unavailable", blockers=blockers, other_task_id=other["task_id"],
+        other_references=ref_b, other_row=b, direction="other_minus_first",
+        scope="Differences of adsorption energies, not total energies or surface energies. "
+              "Per reference unit is per molecule only for a one-molecule reference. "
+              "Compare coverage, constraints and final states separately; no facet ranking. "
+              "Declared method profile and explicit XML checks do not establish numerical convergence.",
+    )
+    for key in ("reference_state_ref", "method_profile_ref"):
+        if ref_a[key] != ref_b[key]:
+            blockers.append("different_" + key)
+    gas_a, gas_b = ref_a["isolated_adsorbate"], ref_b["isolated_adsorbate"]
+    # Equal energies or formulas cannot identify a shared gas calculation.
+    if any(gas_a[key] != gas_b[key] for key in (
+        "task_id", "execution_evidence_ref", "poscar_sha256", "contcar_sha256", "output_sha256",
+    )):
+        blockers.append("different_isolated_source")
+    if any(a.get(k) == b.get(k) for k in ("task_id", "output_directory")):
+        blockers.append("covered_run_reused")
+    for role, x, y in (("clean_slab", ref_a["clean_slab"], ref_b["clean_slab"]),
+                       ("isolated_adsorbate", gas_a, gas_b), ("slab_adsorbate", a, b)):
+        if x.get("geometry_evidence") != y.get("geometry_evidence"):
+            blockers.append("different_geometry_evidence:" + role)
+    for name, row in (("first", a), ("other", b)):
+        if row["status"] != "review" and "fixed_geometry_review" not in row:
+            blockers.append(name + "_normalization_unavailable")
+    if a_runs and b_runs:
+        review = adsorption_method_review({
+            "first_clean": first["clean_slab"], "first_covered": a_runs[1],
+            "other_clean": second["clean_slab"], "other_covered": b_runs[1],
+        })
+        if review["blockers"]:
+            pair["method_conflicts"] = review["conflicts"]
+            blockers.extend(review["blockers"])
+    if not blockers:
+        x, y = a.get("fixed_geometry_review", a), b.get("fixed_geometry_review", b)
+        density = "reference_units_per_adsorbed_angstrom2"
+        delta = {key: y[key] - x[key] for key in (
+            "adsorption_energy_ev_per_reference_unit", "adsorption_energy_ev_per_adsorbed_angstrom2",
+        )}
+        if not all(map(math.isfinite, delta.values())):
+            blockers.append("nonfinite_normalized_difference")
+        else:
+            pair.update(
+                status="review", geometry_evidence=a["geometry_evidence"], difference=delta,
+                reference_units_per_adsorbed_angstrom2=dict(first=x[density], other=y[density]),
+                same_areal_density=math.isclose(x[density], y[density]),
+                same_adsorbed_face_count=a["adsorbed_faces"] == b["adsorbed_faces"],
+            )
+    return result
+
+
+def comparison(
+    arguments: JsonDict, common: JsonDict, *, runs: dict[int, VaspRealOutputPackage] | None = None,
+) -> JsonDict:
     import numpy as np
 
     items = arguments["slab_adsorbate"]
@@ -267,7 +336,8 @@ def comparison(arguments: JsonDict, common: JsonDict) -> JsonDict:
     counts = Counter(item["task_id"] for item in items)
     rows: list[JsonDict] = []
     eligible: list[JsonDict] = []
-    runs: dict[int, VaspRealOutputPackage] = {}
+    if runs is None:
+        runs = {}
     by_directory: dict[str, list[tuple[JsonDict, JsonDict]]] = defaultdict(list)
     for i, item in enumerate(items, 1):
         units, faces = item["isolated_reference_units"], item.get("adsorbed_faces")

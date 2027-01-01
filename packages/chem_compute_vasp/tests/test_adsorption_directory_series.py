@@ -640,3 +640,49 @@ def test_static_facets_keep_normalized_terms_separate_from_relaxed_series(tmp_pa
     assert json.loads(csv_row["fixed_geometry_review"]) == fixed and not csv_row["adsorption_energy_ev"]
     two["expected_poscar_sha256"] = "0" * 64
     assert "fixed_geometry_review" not in _call(args)["rows"][0]
+
+
+def test_two_surface_difference_uses_each_clean_slab_and_one_isolated_source(tmp_path):
+    a, b = tmp_path / "a", tmp_path / "b"
+    a.mkdir()
+    b.mkdir()
+    first, other = _series(a), _series(b)
+    one, _, _ = first["slab_adsorbate"]
+    _, _, two = other["slab_adsorbate"]
+    first["slab_adsorbate"] = [one]
+    other.update(task_id="surface.b", slab_adsorbate=[two])
+    other["clean_slab"].update(task_id="clean.b", execution_evidence_ref="exec.clean.b")
+    for role in (two, other["clean_slab"]):
+        for name in ("POSCAR", "CONTCAR"):
+            path = Path(role["output_directory"]) / name
+            path.write_text(path.read_text().replace("3 0 0", "6 0 0"))
+            role["expected_" + name.lower() + "_sha256"] = sha256(path.read_bytes()).hexdigest()
+    # The clean cell has a different total, not just a different footprint.
+    for name in ("OUTCAR", "vasprun.xml"):
+        path = Path(other["clean_slab"]["output_directory"]) / name
+        path.write_text(path.read_text().replace("-10.00000000", "-10.50000000"))
+
+    def compare():
+        result = _call(dict(first, compare_surface=other))
+        assert result["rows"][0]["adsorption_energy_ev"] == pytest.approx(-.6)
+        return result["surface_comparison"]
+
+    result = compare()
+    assert result["status"] == "review" and result["direction"] == "other_minus_first"
+    assert result["other_row"]["adsorption_energy_ev"] == pytest.approx(-.3)
+    assert result["difference"]["adsorption_energy_ev_per_reference_unit"] == pytest.approx(.45)
+    assert result["difference"]["adsorption_energy_ev_per_adsorbed_angstrom2"] == pytest.approx(.6 / 12 - .3 / 48)
+    assert not result["same_areal_density"] and not result["same_adsorbed_face_count"]
+
+    gas = other["isolated_adsorbate"]
+    path = Path(gas["output_directory"]) / "OUTCAR"
+    original = path.read_bytes()
+    path.write_bytes(original + b"\n")
+    conflict = compare()
+    assert conflict["other_references"]["isolated_adsorbate"]["energy_ev"] == -1.5
+    assert conflict["blockers"] == ["different_isolated_source"] and "difference" not in conflict
+    path.write_bytes(original)
+    _observed_method(one, [("Pt", 1), ("C", 1)])
+    _observed_method(two, [("Pt", 1), ("C", 2)], gga="91")
+    conflict = compare()
+    assert "adsorption_method_mismatch:GGA" in conflict["blockers"] and "difference" not in conflict
