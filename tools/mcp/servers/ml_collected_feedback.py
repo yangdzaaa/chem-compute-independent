@@ -100,6 +100,15 @@ def tools() -> list[ToolSpec]:
     ]
 
 
+def _normalize_observation_zeros(value):
+    """JSON hashes distinguish signed zeros; they are the same physical condition."""
+    if isinstance(value, dict):
+        return {key: _normalize_observation_zeros(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_normalize_observation_zeros(item) for item in value]
+    return 0.0 if isinstance(value, float) and value == 0 else value
+
+
 def _derive_collected_reactions(raw_reactions):
     """Reparse sources once and share the exact label rows and trusted projection."""
     rows, projections = [], []
@@ -114,7 +123,13 @@ def _derive_collected_reactions(raw_reactions):
         )
         inputs["states"].sort(key=lambda state: state["state_ref"])
         inputs["reference_state_refs"].sort()
-        observation = durable_state_payload_sha256(inputs)
+        # Normalize only the comparison key, never the signed source or label.
+        # v4/v5 accounting and uncertainty address corrections by term_index.
+        if checked.request.correction_accounting is None:
+            inputs["correction_terms"].sort(
+                key=lambda term: (term["correction_kind"], term["evidence_ref"], term["energy_ev"])
+            )
+        observation = durable_state_payload_sha256(_normalize_observation_zeros(inputs))
         if observation in observations:
             raise ValueError("duplicate collected observation under a different request or edge")
         observations.add(observation)

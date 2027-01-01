@@ -176,6 +176,9 @@ def _prepared(project, arguments):
     "change",
     [
         "output",
+        "missing_output",
+        "wrong_method",
+        "old_version",
         "receipt",
         "input",
         "task_state",
@@ -199,6 +202,12 @@ def test_bad_sources_or_bindings_cannot_create_a_dataset(tmp_path, collected_upd
     selected = next(iter(request["reaction_task_bindings"].values()))
     if change == "output":
         (Path(source["request"]["output_directory"]) / "OUTCAR").write_bytes(b"changed energy")
+    elif change == "missing_output":
+        (Path(source["request"]["output_directory"]) / "OUTCAR").unlink()
+    elif change == "wrong_method":
+        reaction["request"]["method_profile_ref"] = "method.other"
+    elif change == "old_version":
+        source["contract_version"] = "chem_compute_vasp.collected_energy.v0"
     elif change == "receipt":
         source["state"]["total_energy_ev"] += 1
     elif change == "input":
@@ -509,3 +518,39 @@ def test_collected_label_update_exposes_prepare_and_materialize():
     assert "ml_data_prepare_collected_label_update" in selected
     assert selected["ml_data_prepare_collected_label_update"].annotations["readOnlyHint"]
     assert not selected["ml_data_materialize_collected_label_update"].annotations["readOnlyHint"]
+
+
+@pytest.mark.parametrize("change", ["signed_zero", "correction_order"])
+def test_identical_observation_is_not_another_training_row(tmp_path, collected_update, change):
+    _two_conditions(collected_update)
+    request = collected_update["request"]
+    first, second = [r["request"] for r in request["collected_reactions"]]
+    second["ph"] = first["ph"]
+    if change == "signed_zero":
+        second["ph"] = -0.0
+    else:
+        first["correction_terms"] = [
+            {"correction_kind": "zpe", "energy_ev": 0.1, "evidence_ref": "review.zpe"},
+            {"correction_kind": "solvation", "energy_ev": -0.2, "evidence_ref": "review.solvation"},
+        ]
+        second["correction_terms"] = first["correction_terms"][::-1]
+    response = _call(tmp_path, PREPARE, collected_update)
+    assert response["result_status"] != "ok"
+    assert "duplicate collected observation" in response["result"]["message"]
+    assert not Path(request["destination"]).exists()
+
+
+def test_zero_target_survives_collection_and_readback(tmp_path, collected_update):
+    import csv
+
+    request = collected_update["request"]
+    reaction = request["collected_reactions"][0]["request"]
+    reaction["correction_terms"] = [
+        {"correction_kind": "solvation", "energy_ev": -2.0, "evidence_ref": "review.solvation"}
+    ]
+    applied = _call(tmp_path, APPLY, _prepared(tmp_path, collected_update))
+    assert applied["result_status"] == "ok"
+    with Path(request["destination"]).open(newline="") as stream:
+        added = list(csv.DictReader(stream))[-1]
+    assert float(added["reaction_free_energy_ev"]) == 0.0
+    assert added["input_sha256"] in applied["result"]["dataset_update"]["added_label_input_sha256"]
