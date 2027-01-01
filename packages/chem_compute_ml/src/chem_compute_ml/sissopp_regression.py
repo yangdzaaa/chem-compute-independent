@@ -162,9 +162,12 @@ def inspect_inputs(batch, inspection, rows, selected, values, labels, dataset_ve
     columns = [batch.features[i] for i in selected]
     symbols, settings, files = _native_inputs(batch.sissopp, columns, batch.target, values, labels)
     positions = {r.sample_id: i for i, r in enumerate(batch.rows)}
+    # The native CSV already binds selected values and labels, but its
+    # synthetic sampleN names cannot identify a source task or label method.
+    # Bind metadata from fitting rows only, not the entire dataset version.
     row_map = [
-        dict(native_id=f"sample{i}", request_index=positions[row.sample_id], sample_id=row.sample_id,
-             parent_id=row.parent_id, material_id=row.material_id)
+        dict(native_id=f"sample{i}", request_index=positions[row.sample_id],
+             **row.model_dump(mode="json", exclude={"values", "label", "split"}, exclude_none=True))
         for i, row in enumerate(rows)
     ]
     manifest = dict(

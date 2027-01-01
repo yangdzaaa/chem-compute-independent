@@ -80,6 +80,18 @@ def test_synthetic_report_replay_rejects_misbound_or_inconsistent_formula(
 ) -> None:
     root, ml, _, route = workflow
     request = _request(root, offset=5)
+    table = Path(request["rows"]["csv_path"])
+    header, *lines = table.read_text().splitlines()
+    original = "\n".join([
+        header + ",task_id,source_sha256,reference,settings_hash",
+        *(f"{line},job-{i},{i:064x},clean,method-a" for i, line in enumerate(lines)),
+    ])
+
+    def use_table(content: str) -> None:
+        table.write_text(content)
+        request["rows"]["expected_file_sha256"] = hashlib.sha256(table.read_bytes()).hexdigest()
+
+    use_table(original)
     preview = _inspect(root, route, request, include_inputs=True)["receipt"]
     path = root / "train_dim_1_model_0.dat"
     # A minimal synthetic report in the parser's existing dialect, not a native run.
@@ -95,6 +107,16 @@ def test_synthetic_report_replay_rejects_misbound_or_inconsistent_formula(
     compact = _inspect(root, route, request, report=report)
     assert compact["status"] == "ok", str(compact)[:380]
     assert "artifact" not in compact["receipt"]
+    assert preview["row_map"][0]["task_id"] == "job-0"
+    assert preview["row_map"][0]["source_sha256"] == "0"*64
+    assert "row_map" not in compact["receipt"]
+    for old, new in (("job-0,", "rerun,"), ("0"*64, "f"*64), ("method-a", "method-b")):
+        use_table(original.replace(old, new))
+        assert _inspect(root, route, request)["receipt"]["file_sha256"] == preview["file_sha256"]
+        assert "sissopp_input_digest_mismatch" in _inspect(root, route, request, report=report)["message"]
+    use_table(original.replace("job-10,", "test-rerun,"))
+    assert _inspect(root, route, request, report=report)["status"] == "ok"
+    use_table(original)
     assert not compact["training_executed"] and compact["evaluation_executed"]
     assert "withheld" not in compact["receipt"] and "predictions" not in compact["receipt"]["training"]
     checked = _inspect(root, route, request, report=dict(report, evaluate_withheld=True, include_predictions=True))
