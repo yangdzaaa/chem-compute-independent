@@ -224,6 +224,12 @@ Use `field_cache` to inspect a project's rebuildable field cache. Supply `parame
 
 已有 [ir_from_dipoles.py](../chem-real-compute-orchestration/scripts/ir_from_dipoles.py) 的单模式结果时，在同一次调用传 `computed_ir_files`（1–16 个项目相对 JSON 路径）代替 `computed_peaks`，无需抄波数。仅支持原样的 `selected_mode_only` 输出或含 `replay` 与 `xy` 的存档；只取原始离散线，不从曲线极值反推，不接受另加缩放字段。用 `computed_positions` 的路径、摘要和 `mode_1based` 追溯，模式编号仅在各文件内部有效。按需只设置一次 `frequency_scale`。若 `overlapping_indices` 非空，指缩放后中心按各自原图半高全宽画出的区间相交，不代表仪器分辨率或实验指认。回执内的原始计算摘要未在此重验，仍应复核物种、方法和来源。
 
+**不同时间或电位下，峰顶变了还是重叠带在变？** 用同一组 `computed_ir_files` 分别对照两张表。已有完整回执 A、B 就直接复用。先核实条件标签、参比和波数校准、分辨率、采样及基线可比，保留各自 `trace`（来源、摘要、信号种类和 CSV 行号）；按条件顺序排列，不按波数排序。
+
+1. 只在两份回执覆盖同一关注窗口且各自 `matches` 仅一行、极值明确、`computed_positions`（含顺序、摘要、模式、原始与缩放波数、线宽）、`frequency_scale` 和 `tolerance` 两边一致时合看。多峰、平顶或饱和时不取首行硬配。
+2. 再调一次 `spectroscopy_compare_experiment`，保留同一项目、同序理论文件、缩放和容差，不传 CSV 或叠图参数；直接取 `experimental_peaks=[A.matches[0].experimental, B.matches[0].experimental]`。核对返回的 `computed_positions` 未变，把 A、B 的条件与来源按序附回两行。两行实验值之差（B−A）才是表观移动，单行 `delta` 是理论减实验。
+3. `computed_candidate_shared_by_experimental_peaks` 表示跨表共享候选。对照两行 `candidate_indices` 与 `overlapping_indices`：若各有多个候选，最近的 `computed` 切换也不证明模式切换；等距或 `matched=false` 不选边。可同步改变容差检查敏感性，但缩窄到单候选不消除重叠。固定中心、只变相对强度也可能移峰；没有独立证据不推断新键、构象比例或真实中心移动。
+
 要将理论红外与实测谱叠图检查重叠，在上述文件对照中加 `overlay=true`（1–4 个单模式回执，吸光度 CSV 最多 10000 行数据）。把返回的 `overlay_document` 原样给 `visualization_scientific_plot` 的 `operation=save, document=…, project_root=…, path=…`，再用同一项目和路径 `operation=export, formats=["png","pdf"]`。模拟数据应先在首条曲线图例标明模拟。无文档时查 warnings。CSV 保留原采样，除以自身最大值；各理论峰用回执面积（km/mol）与 FWHM（cm⁻¹）重建高斯，显示中心两侧各 4 个 FWHM，除以理论组共同最大峰高。两组纵轴仅为相对显示，非全谱、无布居权重，不再缩放或展宽。
 
 透过率 CSV 保留 `wavenumber_cm1,transmittance` 表头。默认只核对严格谷位，不猜比例。已核实为以参比为基准的透过率且需要吸光度叠图时，另传 `transmittance_to_absorbance="fraction"`（0 < T ≤ 1）或 `"percent"`（0 < %T ≤ 100）。按 A = −log₁₀(T) 或 −log₁₀(%T/100) 后才归一，未倒序、校正基线或平滑；原始读数在首条曲线 `source.spectrum_parameters.raw_transmittance`。遇零值、负值、超范围或平底谷应回查饱和、参比与采样，勿裁值或直接认领峰。
