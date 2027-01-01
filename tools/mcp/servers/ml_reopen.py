@@ -479,6 +479,22 @@ def _validated_training(receipt: JsonDict, expected: str) -> JsonDict:
     return dict(request=raw, artifact=artifact, table_audit=receipt.get("table_audit"))
 
 
+def reopen_explanation(project: Path, request: JsonDict) -> JsonDict:
+    """Use the exact retained request and reference, not any paths named inside the file."""
+    if request.get("regression_receipt") is not None:
+        raise ValueError("saved_explanation_conflicting_regression_receipt")
+    source = SavedRegression.model_validate(request["regression"])
+    receipt = _receipt(_read_project_json(project, source), operation="grouped_regression_v1")
+    original = receipt.get("request")
+    if "matrix" in receipt:
+        raise ValueError("saved_explanation_requires_original_matrix_inputs")
+    if not isinstance(original, dict) or original.get("operation") != "grouped_regression_v1":
+        raise ValueError("saved_explanation_requires_complete_grouped_regression")
+    # Keep the independent canonical receipt and artifact pins, if supplied.
+    # read_batch checks row order, versions and reference evidence before fitting.
+    return dict(request, regression=original, regression_receipt=receipt)
+
+
 def reopen_joint(project: Path, request: JsonDict) -> tuple[JsonDict, JsonDict]:
     """Read the original joint receipt. Never assemble models from different fits."""
     source = SavedJointRegression.model_validate(request["bundle"])

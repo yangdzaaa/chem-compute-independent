@@ -2113,3 +2113,68 @@ def test_thousand_candidate_stdio_pages_and_cross_process_retry(tmp_path, monkey
             f"ranked with boundary IDs={len(json.dumps(ranked_detail).encode())} B "
             f"export={len(exports[0]['export']['content'].encode())} B"
         )
+
+
+def test_saved_grouped_explanation_after_migration(tmp_path):
+    from packages.chem_compute_ml.tests.test_grouped_csv_mcp import _save, _write
+    from packages.chem_compute_ml.tests.test_portable_reopen_mcp import _server
+
+    old, new = tmp_path / "source", tmp_path / "moved"
+    old.mkdir()
+    new.mkdir()
+    train = dict(
+        operation="grouped_regression_v1", seed=43, trees=7, folds=3, export_model=True, coverage=.75,
+        target=dict(name="modulus", unit="GPa", source="synthetic"),
+        features=[dict(name="porosity", unit="1", source="synthetic"),
+                  dict(name="density", unit="g/cm3", source="synthetic")],
+        rows=dict(csv_path=str(old / "observations.csv")),
+    )
+    rows = []
+    for i in range(24):
+        key, x = f"p{i}", 1 + (i % 11) * .11
+        rows.append(dict(
+            sample_id=key, task_id="job" + key, material_id=key, parent_id=key, rotation_group=key,
+            element="Si", species="C", split="train" if i < 12 else "calibration" if i < 18 else "test",
+            porosity=(i % 4) * .05, porosity_unit="1", density=x, density_unit="g/cm3",
+            modulus=120*x - i % 4 + i*.2, modulus_unit="GPa",
+        ))
+    _write(train, rows)
+    with _server(old) as ml:
+        fit = ml(train)
+        model = fit["receipt"]
+        inline = dict(
+            operation="feature_explanation_v1", regression=model["request"], regression_receipt=model,
+            expected_regression_receipt_sha256=digest(model), scope="independent_test", show_cache_status=True,
+            expected_artifact_sha256=model["artifact_sha256"], replay_model=True, source_kind="synthetic",
+            permutation_repeats=3, bootstrap_repeats=0, ablate=False, local_sample_ids=["p20"],
+        )
+        expected = ml(inline)["receipt"]
+    path = new / "saved.json"
+    query = dict(inline, regression=_save(path, fit))
+    del query["regression_receipt"]
+    assert len(json.dumps(query)) * 10 < len(json.dumps(inline))
+    with _server(new) as ml:
+        fresh = ml(query)
+        assert fresh["training_executed"] and fresh["receipt"] == expected
+        report = fresh["receipt"]
+        assert report["scope_evidence"]["reference_prediction_rows_checked"] == 6
+        point, = report["local"]
+        assert point["sample_id"] == "p20" and point["unit"] == "GPa"
+        assert set(point["contributions"]) == {"density", "porosity"}
+        actual = next(r["prediction"] for r in model["calibration"]["tests"] if r["sample_id"] == "p20")
+        assert point["baseline"] + sum(point["contributions"].values()) == pytest.approx(actual)
+        download = dict(query, export_format="csv", expected_analysis_sha256=report["analysis_sha256"])
+        warm = ml(download)
+        assert not warm["training_executed"] and warm["receipt"]["cache_status"] == "hit"
+        table = read_explanation_export(
+            warm["receipt"], expected_sha256=warm["receipt"]["export"]["sha256"],
+            expected_page_sha256=report["page_sha256"],
+        )
+        assert {r["unit"] for r in table} == {"GPa"}
+        for effect, row in zip(report["effects"], table, strict=True):
+            assert json.loads(row["features_json"]) == effect["features"]
+            assert float(row["delta_group_mae"]) == effect["delta_group_mae"]
+        assert "conflicting_regression_receipt" in ml(dict(query, regression_receipt=model))["message"]
+        assert "regression_receipt_digest_mismatch" in ml(dict(query, expected_regression_receipt_sha256="0"*64))["message"]
+        path.write_text("{}")
+        assert "saved_regression_file_digest_mismatch" in ml(download)["message"]

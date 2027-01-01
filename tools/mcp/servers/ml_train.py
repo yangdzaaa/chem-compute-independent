@@ -93,6 +93,7 @@ from servers.ml_reopen import (
     parity_report,
     read_table,
     reopen_electronic,
+    reopen_explanation,
     reopen_joint,
     reopen_prices,
     reopen_regression,
@@ -331,6 +332,9 @@ def tools() -> list[ToolSpec]:
                 " and explicit scope (training, out_of_fold or independent_test)."
                 " In feature_explanation_v1 regression, reuse the original grouped CSV or pinned matrix"
                 " references including additional_batches. Files are checked before analysis cache lookup."
+                " For a saved grouped_regression_v1 result set regression={receipt_path, expected_file_sha256}"
+                " instead of both inline inputs. Uses archived rows, not current source files. A cache miss"
+                " refits to check the reference; a hit reuses the analysis. Keep any required independent pins."
                 " For matrix_regression_v1 and predict_grouped_v1, feature_matrix may be"
                 " {receipt_path, expected_file_sha256} for one successful project-local electronic-post"
                 " JSON result (up to 32 MiB). The same reference works in matrix_regression_v1 additional_batches "
@@ -895,6 +899,8 @@ def _explanation_input(project: Path, raw: JsonDict) -> JsonDict:
     source = raw.get("regression")
     if not isinstance(source, dict):
         return raw
+    if "receipt_path" in source:
+        return reopen_explanation(project, raw)
     if source.get("operation") == "grouped_regression_v1" and isinstance(source.get("rows"), dict):
         table = GroupedCsv.model_validate(source["rows"])
         expanded, audit = expand_csv(source, table, partial(read_table, project))
