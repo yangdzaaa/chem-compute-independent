@@ -457,7 +457,9 @@ def _quantum_material_scopes(
 
 def conformer_conditions_match(question: str, temperature_k: float, pressure_atm: float) -> bool:
     """Veto explicit unit-bearing conflicts; never choose conditions from prose."""
-    from scipy.constants import atm, bar, torr, zero_Celsius
+    # Exact unit definitions, not engine defaults; planning needs no SciPy extra.
+    atm, bar, zero_Celsius = 101325, 100000, 273.15
+    torr = atm / 760
 
     scale_pa = {
         "atm": atm, "atmosphere": atm, "atmospheres": atm, "标准大气压": atm, "大气压": atm,
@@ -473,10 +475,16 @@ def conformer_conditions_match(question: str, temperature_k: float, pressure_atm
         kelvin = float(value) + (0 if unit in {"kelvin", "k", "开尔文", "开氏度"} else zero_Celsius)
         if not math.isclose(kelvin, temperature_k, rel_tol=1e-12):
             return False
-    return all(
-        math.isclose(float(value) * scale_pa[unit] / atm, pressure_atm, rel_tol=1e-12)
-        for value, unit in re.findall(number + "(" + "|".join(scale_pa) + ")(?![a-z])", goal)
-    )
+    for value, unit in re.findall(number + "(" + "|".join(scale_pa) + ")(?![a-z])", question, re.I):
+        # SI milli- and mega- prefixes are distinct even in otherwise English prose.
+        factor = scale_pa[unit.casefold()]
+        if unit.casefold() == "mpa":
+            if unit not in {"mPa", "MPa"}:
+                return False
+            factor = 0.001 if unit == "mPa" else 1e6
+        if not math.isclose(float(value) * factor / atm, pressure_atm, rel_tol=1e-12):
+            return False
+    return True
 
 
 def _conformer_comparison_missing(

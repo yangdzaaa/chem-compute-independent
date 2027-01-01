@@ -813,6 +813,11 @@ def test_conformer_question_binds_temperature_to_independent_prepare_previews(se
         goal = request["research_question"].replace("320 K", conditions)
         valid = server.chem_compute_research_orchestrate(dict(request, research_question=goal))
         assert valid["planning_status"] == "ready"
+    excluded = server.chem_compute_research_orchestrate(dict(
+        request, research_question="比较同一分子两种构象在 320 K、1 atm,不做频率 的气相相对稳定性",
+        execute=True,
+    ))
+    assert not excluded["plan"]["steps"] and not excluded["side_effects_executed"]
     electronic = server.chem_compute_research_orchestrate(dict(
         request, research_question="比较同一分子两种构象在气相中的相对稳定性,只比较电子能,不计算自由能",
     ))

@@ -453,3 +453,27 @@ def test_gas_conformer_comparison_respects_declared_units_and_observable():
     read, = result.steps
     assert read.tool_name == "chem_compute_project_analyze"
     assert "thermochemistry" not in read.arguments.get("analyze_arguments", {}).get("checks", [])
+
+
+@pytest.mark.parametrize("restriction", [
+    "without frequencies", "do not run a frequency calculation", "skip vibrational frequencies",
+    "不要做频率", "不做频率", "不用再跑振动频率",
+])
+def test_frequency_exclusion_is_not_an_implicit_single_point(restriction):
+    goal = f"Compare relative stability of gas-phase conformers at 320 K, {restriction}."
+    result = plan(goal, ["a.xyz", "b.xyz"])
+    assert not result.steps and result.research_task_kind == "ambiguous"
+    existing = plan(goal + " Read existing Gaussian logs.", log_path="a.log")
+    step, = existing.steps
+    assert step.tool_name == "chem_compute_project_analyze"
+
+
+def test_pressure_si_prefixes_remain_distinct(monkeypatch):
+    import sys
+
+    from chem_compute_campaign.autonomous_analysis_scope import conformer_conditions_match
+
+    monkeypatch.setitem(sys.modules, "scipy.constants", None)
+    assert conformer_conditions_match("0.101325 MPa", 320, 1)
+    assert not conformer_conditions_match("0.101325 mPa", 320, 1)
+    assert conformer_conditions_match("101325000 mPa", 320, 1)

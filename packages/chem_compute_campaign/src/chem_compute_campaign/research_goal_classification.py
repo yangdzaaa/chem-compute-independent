@@ -256,11 +256,13 @@ def _gas_conformer_stability(goal: str) -> bool:
 def _conformer_thermal_excluded(goal: str) -> bool:
     return _gas_conformer_stability(goal) and bool(re.search(
         r"只(?:比较|看|算|计算|考虑)?(?:电子能|单点能)|"
-        r"(?:不|无需|不要|不用)(?:计算|算|比较|做|考虑)?(?:吉布斯)?(?:自由能|热化学|频率)|"
+        r"(?:不|无需|不要|不用|禁止)\s*(?:重新|再)?(?:进行|运行|计算|算|比较|做|跑|考虑)?\s*"
+        r"(?:吉布斯|振动)?(?:自由能|热化学|频率)|"
         r"\bonly (?:the )?(?:electronic|single[- ]point) energ(?:y|ies)\b|"
         r"\b(?:electronic|single[- ]point) energ(?:y|ies) only\b|"
-        r"\b(?:without|no|not|do not|don't) (?:calculat(?:e|ing) )?(?:gibbs )?"
-        r"(?:free energ(?:y|ies)|thermochemistry|frequencies)\b", goal,
+        r"\b(?:without|no|not|do not|don't|skip) (?:re)?(?:calculat(?:e|ing) |run(?:ning)? |doing )?"
+        r"(?:(?:a|the|new|vibrational|gibbs) ){0,3}(?:free energ(?:y|ies)|thermochemistry|frequenc(?:y|ies))\b",
+        goal,
     ))
 
 
@@ -286,7 +288,8 @@ def _classify_goal(user_goal_text: str) -> _GoalClassification:
     ):
         goal += " thermochemistry"
     conformer_stability = _gas_conformer_stability(goal)
-    if _conformer_thermal_excluded(goal):
+    # Method exclusions such as "不做频率" are absent from the positive goal.
+    if _conformer_thermal_excluded(user_goal_text.casefold()):
         goal = re.sub(r"自由能|热化学|free energ(?:y|ies)|thermochemistry", " ", goal)
         if re.search(r"电子能|\belectronic energ(?:y|ies)\b", goal):
             goal += " single point energy"
