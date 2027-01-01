@@ -1459,7 +1459,8 @@ def optimization_frame(
     if (
         set(params) != {"optimization_candidate", "frame_index"}
         or not isinstance(options, dict)
-        or set(options) - {"smiles", "rmsd_angstrom", "atom_map", "charge", "multiplicity"}
+        or set(options) - {"smiles", "rmsd_angstrom", "atom_map", "charge", "multiplicity", "source_role"}
+        or options.get("source_role", "optimization") not in ("optimization", "single_point")
         or not isinstance(options.get("smiles"), str)
         or not options["smiles"].strip()
     ):
@@ -1511,6 +1512,9 @@ def optimization_frame(
         if not source.get("path"):
             replay = dict(operation="from_task", engine=engine, task_id=pin["task_id"])
     scan = source.get("relaxed_scan") is True
+    single_point = options.get("source_role") == "single_point"
+    if scan and single_point:
+        raise ValueError("independent_molecular_single_point_required")
     if scan:
         replay["parameters"] = {"relaxed_scan": True}
     if replay["operation"] == "import":
@@ -1541,6 +1545,17 @@ def optimization_frame(
         record = dict(state=[arrays["charge"], arrays["mult"]], custom_isotopes=current["source"]["custom_isotopes"],
                       isotope_masses_amu=arrays.get("atommasses"))
         sampled = trajectory(current)["frames"][index]
+    elif single_point:
+        from chem_compute_core.molecular_reactions import _single_point_alignment
+
+        if scene.frames[index] != arrays["atomcoords"][index]:
+            raise ValueError("edited_frame_not_original_single_point")
+        # Use the ordinary SCF/FINAL evidence gate to verify a fixed-nuclei
+        # job. No energy, method, or stationarity claim is transferred.
+        record = reader(path, raw, segment_index=segment, irc_role="single_point",
+                        summary_level="SCF" if engine == "gaussian" else "FINAL")
+        numbers, final = record["frames"][-1]
+        _single_point_alignment(record, list(range(len(numbers))), scene.atomnos, scene.frames[index], 1e-5)
     else:
         record = reader(path, raw, segment_index=segment, irc_role="optimization")
         numbers, final = record["frames"][-1]
@@ -1572,6 +1587,8 @@ def optimization_frame(
         smiles=options["smiles"],
         rmsd_angstrom=options["rmsd_angstrom"],
     )
+    if single_point:
+        origin["source_role"] = "single_point"
     if scan:
         origin["scan_point"] = sampled["scan_point"]
         origin["energy_hartree"] = sampled["energy_hartree"]
@@ -1585,20 +1602,16 @@ def optimization_frame(
         settings["atom_maps"] = [options["atom_map"]]
     # Confirm the graph and atom order on exactly the bytes to be written.
     list(candidates(content, settings))
+    parent = {**pin, "path": path, "sha256": digest, "engine": engine, "reader": version}
+    origins[0]["single_point_source" if single_point else "optimization_source"] = parent
     origins[0].update(
-        optimization_source={
-            **pin,
-            "path": path,
-            "sha256": digest,
-            "engine": engine,
-            "reader": version,
-        },
         charge=charge,
         multiplicity=mult,
-        state_source="printed_optimization_segment",
+        state_source="printed_single_point_segment" if single_point else "printed_optimization_segment",
         matches_imported_frame=scene.frames[index] == arrays["atomcoords"][index],
         matches_printed_final=scene.frames[index] == final,
-        interpretation="trial_geometry_not_stationary_evidence",
+        interpretation=("fixed_geometry_not_optimization_evidence" if single_point
+                        else "trial_geometry_not_stationary_evidence"),
     )
     if scan:
         origins[0].update(

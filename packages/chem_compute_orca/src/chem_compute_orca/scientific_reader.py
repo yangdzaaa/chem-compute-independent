@@ -51,7 +51,7 @@ from chem_compute_orca.results import (
 if TYPE_CHECKING:
     from chem_compute_core.molecular_log_evidence import LogObservations
 
-VERSION = "orca.scientific-reader.v53"
+VERSION = "orca.scientific-reader.v54"
 
 
 def _summary_thermochemistry(segment: str) -> dict[str, Any]:
@@ -416,6 +416,7 @@ def read_scientific(
                 "energy_hartree": selected[0],
                 "energy_selection": {"level": summary_level, "segment_index": source["segment_index"],
                                      "printed": selected[1]},
+                "custom_isotopes": bool(re.search(r"(?i)\bIsotopes\b|\bM\s*=|\bmass\s*(?:=|\d)", segment)),
                 "echoed_candidate_id": _candidate_title(segment),
                 "s2": _thermal_spin(segment),
             }

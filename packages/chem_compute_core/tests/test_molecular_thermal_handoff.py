@@ -8404,3 +8404,91 @@ def test_orca_summary_keeps_scf_retry_separate_from_normal_exit(analysis):
         assert row["failure_evidence"]["symptoms"][0]["line"] == 2
     retried = result["rows"][2]
     assert retried["energy_hartree"] == -1.12 and retried["thermal_source"]["segment_index"] == 0
+
+
+@pytest.mark.parametrize("source_engine",["gaussian","orca"])
+def test_task_single_point_frame_crosses_engine_without_copying_state(analysis, source_engine):
+    from ase.io import read
+    from ase.units import Bohr
+
+    root, call = analysis
+    target = "orca" if source_engine == "gaussian" else "gaussian"
+    task = f"prior-sp-{source_engine}"
+    directory = root / task
+    directory.mkdir()
+    log = directory / "same.out"
+    (_, _, sp), geometry, _ = _outputs(source_engine, "8" * 64)
+    if source_engine == "gaussian":
+        reordered = geometry.replace("1 8 0 0 0 0", "1 1 0 0.97 0 0").replace(
+            "2 1 0 0.97 0 0", "2 8 0 0 0 0"
+        )
+        sp = sp.replace("Charge = 0 Multiplicity = 2", "Charge = 1 Multiplicity = 3")
+    else:
+        reordered = geometry.replace(" O 0 0 0\n H 0.97 0 0", " H 0.97 0 0\n O 0 0 0")
+        sp = sp.replace("Charge .... 0", "Charge .... 1").replace("Mult .... 2", "Mult .... 3")
+    sp = sp.replace(geometry, reordered).replace("0.7540", "2.0040").replace("0.7500", "2.0000")
+    log.write_text(sp)
+    receipt = call(
+        tool="chem_compute_project_analyze",
+        engine=source_engine,
+        task_id=task,
+        backend="local",
+        log_path=str(log),
+        workdir=str(directory),
+        analysis_kind="log",
+        execute=True,
+    )
+    assert receipt["status"] == "ok", receipt.get("blockers")
+    saved = call(operation="from_task", task_id=task, output_path=task + ".json")
+    options = dict(smiles="[OH+]", rmsd_angstrom=0.001, atom_map=[1, 0])
+    export = dict(
+        operation="export_data",
+        path=saved["path"],
+        format="xyz",
+        output_path=task + ".extxyz",
+        parameters=dict(frame_index=0, optimization_candidate=options),
+    )
+    assert call(**export)["status"] == "blocked"  # Not an optimized parent.
+    options["source_role"] = "single_point"
+    transfer = call(**export)
+    assert "candidate_preview_template" in transfer, transfer
+    (origin,) = transfer["frame_origins"]
+    assert (
+        "optimization_source" not in origin
+        and origin["interpretation"] == "fixed_geometry_not_optimization_evidence"
+    )
+    parent = origin["single_point_source"]
+    assert parent["task_id"] == task and parent["task_analysis_id"] == receipt["analysis_id"]
+    assert parent["sha256"] == hashlib.sha256(log.read_bytes()).hexdigest()
+    assert parent["path"] == log.relative_to(root).as_posix()
+    geometry = read(root / transfer["path"])
+    assert list(geometry.symbols) == ["H", "O"] and geometry.info["cc_geometry"] == "single_point"
+    assert geometry.info["cc_state_source"] == "printed_single_point_segment"
+    plan = dict(transfer["candidate_preview_template"], engine=target, output_stem=task)
+    settings = plan["parameters"]
+    assert settings["charge"] == 1 and settings["multiplicity"] == 3
+    settings.update(review_only=False, selection=call(**plan)["selection"])
+    if target == "gaussian":
+        settings.update(route="#p UHF/def2-SVP SP Units=Bohr", nprocshared=1, memory="512MB")
+    else:
+        settings.update(keywords="UHF def2-SVP SP Bohrs", nprocs=1, maxcore_mb=512)
+    (job,) = call(**plan)["candidates"]
+    assert job["atom_map"] == [1, 0]
+    text = (root / job["artifact"]["path"]).read_text()
+    assert " SP " in text and "1 3\n" in text
+    atoms = [line.split() for line in text.splitlines() if line.startswith(("O ", "H "))]
+    assert [a[0] for a in atoms] == ["O", "H"]
+    assert float(atoms[1][1]) * Bohr == pytest.approx(0.97, abs=1e-10)
+    assert float(atoms[0][1]) == 0.0
+    export["output_path"] = task + "-bad.extxyz"
+    options["multiplicity"] = 1
+    assert call(**export)["blockers"] == ["optimization_electronic_state_mismatch"]
+    del options["multiplicity"]
+    scene = call(operation="scene", path=saved["path"])
+    scene["frames"][0][0][0] = 1.1
+    changed = call(operation="save", path=task + "-changed.json", document=scene)
+    edited = call(**dict(export, path=changed["path"], engine=source_engine))
+    assert edited["blockers"] == ["edited_frame_not_original_single_point"]
+    log.write_text(sp.replace("0.97", "1.17"))
+    assert call(**export)["status"] == "blocked"
+    assert not (root / export["output_path"]).exists()

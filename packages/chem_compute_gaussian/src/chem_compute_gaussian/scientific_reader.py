@@ -28,7 +28,7 @@ from chem_compute_gaussian.toolkit import (
 if TYPE_CHECKING:
     from chem_compute_core.molecular_log_evidence import LogObservations
 
-VERSION = "gaussian.scientific-reader.v50"
+VERSION = "gaussian.scientific-reader.v51"
 
 _NORMAL_END = re.compile(r"(?im)^[ \t]*Normal termination of Gaussian\b[^\r\n]*")
 _LOG_LINE = re.compile(r"[^\r\n]*(?:\r\n|\n|\r)|[^\r\n]+\Z")
@@ -398,6 +398,7 @@ def read_scientific(
                 "energy_hartree": energy,
                 "energy_selection": {**_energy_selection(parsed, summary_level),
                                      "level": summary_level, "segment_index": selected},
+                "custom_isotopes": bool(re.search(r"(?i)\bReadIsotopes\b|\bIso\s*=|\bIsotope\s*=", segment)),
                 "echoed_candidate_id": _candidate_title(segment),
                 **_thermal_spin(stage),
             }
