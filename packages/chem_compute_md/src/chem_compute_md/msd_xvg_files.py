@@ -11,7 +11,7 @@ from typing import Any
 import numpy as np
 from numpy.typing import NDArray
 
-from .local_output import _compact_plot_points, parse_md_artifacts, project_xvg
+from .local_output import _compact_plot_points, parse_project_xvg
 from .msd_fit import (
     _MSD_CM2,
     _TIME_SECONDS,
@@ -49,20 +49,19 @@ def _read(
     common: MsdFitParameters,
     series_index: int | None,
 ) -> tuple[Record, Array | None]:
-    bundle = project_xvg(path, "msd", spec.get("expected_sha256"))
-    source = bundle.artifacts[0]
     params = _native_parameters(spec, common)
-    parsed = parse_md_artifacts(
-        bundle,
+    parsed = parse_project_xvg(
+        path,
+        "msd",
+        spec.get("expected_sha256"),
         msd_fit_parameters=params,
         msd_series_index=spec.get("xvg_series_index", series_index),
-        include_msd_series=True,
-    ).data["files"][0]
+    )
     diagnostic = parsed["msd_fit_diagnostics"]
     row: Record = dict(
         path=spec["path"],
-        source_sha256=source.sha256,
-        byte_size=source.byte_size,
+        source_sha256=parsed["source_sha256"],
+        byte_size=parsed["source_bytes"],
         replica_id=spec.get("replica_id"),
         trajectory_ref=spec.get("trajectory_ref"),
         msd_fit_diagnostics=diagnostic,

@@ -238,3 +238,63 @@ def test_relative_recut_of_disjoint_archives(tmp_path, monkeypatch):
     with (folder / "means.csv").open() as handle:
         rows = list(csv.DictReader(handle))
     assert json.loads(rows[1]["observed_elapsed_ps"]) == [0.2, 0.48]
+
+
+def test_project_energy_receipt_checked_during_single_scan(tmp_path, monkeypatch):
+    from chem_compute_md import local_output
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools" / "mcp"))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "evidence"))
+    from mcp_router_call import chem_compute_call_tool
+
+    source = tmp_path / "pressure.xvg"
+    data = (
+        b'@ xaxis label "Time (ps)"\n@ yaxis label "(bar)"\n@ s0 legend "Pressure"\n0 1\n1 3\n2 5\n'
+    )
+    source.write_bytes(data)
+    digest = hashlib.sha256(data).hexdigest()
+    original = Path.open
+    scans = []
+
+    def watch(path, mode="r", *args, **kwargs):
+        if path == source and "r" in mode:
+            scans.append(path)
+        return original(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", watch)
+
+    def call(publish=False, **pin):
+        request = dict(
+            path=str(tmp_path),
+            column="Pressure",
+            gromacs_energy=[dict(path=source.name, **pin)],
+        )
+        if publish:
+            request.update(execute=True, thermo_report=dict(destination="invalid"))
+        return chem_compute_call_tool(
+            dict(server="md-analysis", tool="md_analysis_energy_table", arguments=request)
+        )
+
+    for pin in ({}, dict(expected_sha256=digest)):
+        result = call(**pin)["result"]
+        assert result["mean"] == 3
+        assert result["gromacs_energy"][0]["source_sha256"] == digest
+    assert scans == [source, source]
+    assert "hash_mismatch" in str(call(publish=True, expected_sha256="0" * 64)["error"])
+    source.write_bytes(data[:-4])
+    assert "hash_mismatch" in str(call(publish=True, expected_sha256=digest)["error"])
+    source.write_bytes(data)
+    scan = local_output.scan_text_log
+
+    def interrupted(path, consume):
+        def truncate(text):
+            consume(text)
+            path.write_bytes(data[:-4])
+
+        return scan(path, truncate)
+
+    monkeypatch.setattr(local_output, "scan_text_log", interrupted)
+    assert "artifact_changed_during_parsing" in str(
+        call(publish=True, expected_sha256=digest)["error"]
+    )
+    assert not (tmp_path / "invalid").exists()

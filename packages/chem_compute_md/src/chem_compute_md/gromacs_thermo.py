@@ -11,7 +11,7 @@ from pathlib import Path
 import numpy as np
 from chem_compute_core.runtime_support import JsonDict
 
-from .local_output import parse_md_artifacts, project_xvg
+from .local_output import parse_project_xvg
 from .sampling_diagnostics import MAX_ROWS, sampling_diagnostics
 from .shear_xvg import SHEAR_COMPONENTS
 from .time_statistics import check_cadence, decimal_time_ps
@@ -75,8 +75,7 @@ def summarize(
         if "source_edr_sha256" in spec and not spec.get("expected_sha256"):
             raise ValueError("EDR provenance requires the corresponding XVG expected_sha256")
         path = resolve(spec["path"])
-        artifact = project_xvg(path, "energy", spec.get("expected_sha256"))
-        parsed = parse_md_artifacts(artifact, include_xvg_rows=True).data["files"][0]
+        parsed = parse_project_xvg(path, "energy", spec.get("expected_sha256"))
         labels = parsed["xvg_labels"]
         time_unit = _axis(labels, column, unit)
         indices = [int(k[1:]) + 1 for k, v in labels.items() if k.startswith("s") and v == column]

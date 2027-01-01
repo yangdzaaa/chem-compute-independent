@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import math
+import os
 import re
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
 from chem_compute_core.contracts import ArtifactBundle, ArtifactReceipt, ParsedResult
-from chem_compute_core.local_engine_files import verify_artifact_file
+from chem_compute_core.local_engine_files import local_reference_path, verify_artifact_file
 from chem_compute_core.log_stream import scan_text_log
 
 from chem_compute_md.msd_fit import MsdFitParameters, xvg_msd_fit
@@ -30,13 +32,18 @@ def _compact_plot_points(points: list[list[float]]) -> list[list[float]]:
     return [points[i] for i in sorted(kept)]
 
 
-def project_xvg(path: Path, kind: str, expected_sha256: str | None = None) -> ArtifactBundle:
-    """Make an analysis receipt for an already project-scoped local file."""
+def _project_xvg_stat(path: Path, kind: str) -> os.stat_result:
     if path.suffix.lower() != ".xvg":
         raise ValueError(f"expected_{kind}_xvg_file")
-    size = path.stat().st_size
-    if not 0 < size <= 64 * 1024**2:
+    before = path.stat()
+    if not 0 < before.st_size <= 64 * 1024**2:
         raise ValueError(f"{kind}_xvg_file_size_out_of_range")
+    return before
+
+
+def project_xvg(path: Path, kind: str, expected_sha256: str | None = None) -> ArtifactBundle:
+    """Make an analysis receipt for an already project-scoped local file."""
+    size = _project_xvg_stat(path, kind).st_size
     if expected_sha256 is None:
         with path.open("rb") as handle:
             expected_sha256 = hashlib.file_digest(handle, "sha256").hexdigest()
@@ -51,6 +58,36 @@ def project_xvg(path: Path, kind: str, expected_sha256: str | None = None) -> Ar
     return ArtifactBundle(run_id=f"run.{kind}", artifacts=[artifact])
 
 
+def parse_project_xvg(
+    path: Path,
+    kind: str,
+    expected_sha256: str | None = None,
+    *,
+    msd_fit_parameters: MsdFitParameters | None = None,
+    msd_series_index: int | None = None,
+) -> dict[str, Any]:
+    """Parse the bytes hashed by the stream, not a second copy of a project file."""
+    path = local_reference_path(str(path))
+    before = _project_xvg_stat(path, kind)
+    (parsed,) = _scan_text_sources(
+        [(path, expected_sha256)],
+        msd_fit_parameters=msd_fit_parameters,
+        msd_series_index=msd_series_index,
+        include_msd_series=msd_fit_parameters is not None,
+        include_xvg_rows=msd_fit_parameters is None,
+    )
+    after = path.stat()
+    if (
+        parsed["source_bytes"] != before.st_size
+        or before.st_ino != after.st_ino
+        or before.st_dev != after.st_dev
+        or before.st_mtime_ns != after.st_mtime_ns
+        or before.st_ctime_ns != after.st_ctime_ns
+    ):
+        raise ValueError("artifact_changed_during_parsing")
+    return parsed
+
+
 def parse_md_artifacts(
     bundle: ArtifactBundle,
     *,
@@ -62,6 +99,48 @@ def parse_md_artifacts(
     include_msd_series: bool = False,
     include_xvg_rows: bool = False,
 ) -> ParsedResult:
+    if len(bundle.artifacts) > 128:
+        raise ValueError("artifact_count_exceeds_128")
+    refs: list[str] = []
+
+    def verified() -> Iterable[tuple[Path, str | None]]:
+        for artifact in bundle.artifacts:
+            path = verify_artifact_file(artifact)
+            if path.suffix.lower() in {".xvg", ".log"}:
+                refs.append(artifact.artifact_id)
+                yield path, artifact.sha256
+
+    files = _scan_text_sources(
+        verified(),
+        include_plot_data=include_plot_data,
+        include_sampling_diagnostics=include_sampling_diagnostics,
+        energy_column=energy_column,
+        msd_fit_parameters=msd_fit_parameters,
+        msd_series_index=msd_series_index,
+        include_msd_series=include_msd_series,
+        include_xvg_rows=include_xvg_rows,
+    )
+    if not files:
+        raise ValueError("supported_md_output_artifacts_missing")
+    return ParsedResult(
+        task_id=bundle.artifacts[0].producer_ref or bundle.run_id,
+        parser_id="md.collected_text.v1",
+        data={"files": files},
+        artifact_refs=refs,
+    )
+
+
+def _scan_text_sources(
+    sources_to_read: Iterable[tuple[Path, str | None]],
+    *,
+    include_plot_data: bool = False,
+    include_sampling_diagnostics: bool = False,
+    energy_column: str | None = None,
+    msd_fit_parameters: MsdFitParameters | None = None,
+    msd_series_index: int | None = None,
+    include_msd_series: bool = False,
+    include_xvg_rows: bool = False,
+) -> list[dict[str, Any]]:
     if msd_series_index is not None and (
         msd_fit_parameters is None or type(msd_series_index) is not int or msd_series_index < 0
     ):
@@ -70,13 +149,7 @@ def parse_md_artifacts(
         include_sampling_diagnostics or include_xvg_rows or msd_fit_parameters is not None
     )
     files = []
-    refs = []
-    if len(bundle.artifacts) > 128:
-        raise ValueError("artifact_count_exceeds_128")
-    for artifact in bundle.artifacts:
-        path = verify_artifact_file(artifact)
-        if path.suffix.lower() not in {".xvg", ".log"}:
-            continue
+    for path, expected_sha256 in sources_to_read:
         summary: dict[str, Any] = {
             "name": path.name,
             "row_count": 0,
@@ -152,8 +225,10 @@ def parse_md_artifacts(
                     summary["mdrun_finished"] = True
 
         receipt = scan_text_log(path, consume)
-        if receipt["source_sha256"] != artifact.sha256.lower() or receipt["truncated"]:
+        if receipt["truncated"]:
             raise ValueError("artifact_changed_during_parsing")
+        if expected_sha256 is not None and receipt["source_sha256"] != expected_sha256.lower():
+            raise ValueError("artifact_hash_mismatch_or_source_changed")
         if path.suffix.lower() == ".xvg" and not summary["row_count"]:
             raise ValueError("xvg_numeric_rows_missing")
         metadata = {k: v for k, v in headers.values.items() if k not in headers.conflicts}
@@ -245,12 +320,4 @@ def parse_md_artifacts(
                 if "units_not_declared" not in warnings:
                     warnings.append("units_not_declared")
         files.append({**summary, **receipt})
-        refs.append(artifact.artifact_id)
-    if not files:
-        raise ValueError("supported_md_output_artifacts_missing")
-    return ParsedResult(
-        task_id=bundle.artifacts[0].producer_ref or bundle.run_id,
-        parser_id="md.collected_text.v1",
-        data={"files": files},
-        artifact_refs=refs,
-    )
+    return files

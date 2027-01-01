@@ -13,7 +13,7 @@ from typing import Any
 
 import numpy as np
 
-from .local_output import parse_md_artifacts, project_xvg
+from .local_output import parse_project_xvg
 
 Record = dict[str, Any]
 SHEAR_COMPONENTS = ("Pres-XY", "Pres-XZ", "Pres-YZ")
@@ -77,8 +77,7 @@ def load_shear(path: Path, source: Record, method: str, options: Record) -> tupl
         )
     if "source_edr_sha256" in source and not source.get("expected_sha256"):
         raise ValueError("EDR provenance requires the matching shear XVG expected_sha256")
-    bundle = project_xvg(path, "shear", source.get("expected_sha256"))
-    parsed = parse_md_artifacts(bundle, include_xvg_rows=True).data["files"][0]
+    parsed = parse_project_xvg(path, "shear", source.get("expected_sha256"))
     series = shear_series(parsed["xvg_rows"], parsed["xvg_labels"])
     time, values = series.pop("time_ps"), series.pop("shear_bar")
     start, stop = 0, len(time)

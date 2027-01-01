@@ -7,6 +7,7 @@ import hashlib
 import io
 import json
 import math
+import os
 from collections.abc import Callable
 from decimal import Decimal
 from pathlib import Path
@@ -57,11 +58,12 @@ def recut(
         name = f"seed-{row['seed']}.csv"
     path = resolve(str(Path(spec["path"]).with_name(name)))
     with path.open("rb") as handle:
-        raw = handle.read(64 * 1024**2 + 1)
-    if len(raw) > 64 * 1024**2:
-        raise ValueError("thermo CSV exceeds 64 MiB")
+        size = os.fstat(handle.fileno()).st_size
+        if size > 64 * 1024**2:
+            raise ValueError("thermo CSV exceeds 64 MiB")
+        raw = handle.read(size + 1)
     digest = hashlib.sha256(raw).hexdigest()
-    if digest != manifest["file_sha256"].get(name):
+    if len(raw) != size or digest != manifest["file_sha256"].get(name):
         raise ValueError("thermo CSV SHA-256 mismatch")
 
     column = source["column"]
@@ -76,6 +78,7 @@ def recut(
             raise ValueError("inconsistent archived production selection")
         data[i] = float(record["time_ps"]), float(record[column])
         n += 1
+    del raw
     times = data[:, 0]
     if (
         n != count
