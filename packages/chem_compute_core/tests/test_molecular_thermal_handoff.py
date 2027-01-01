@@ -9456,3 +9456,36 @@ def test_research_negative_mode_to_two_trial_optimizations(analysis):
     path = root / outputs["mode-water-0"]
     path.write_text(path.read_text() + "\n")
     assert call(**review)["rows"][0]["imaginary_review"]["status"] == "blocked"
+
+
+def test_gaussian_incomplete_opt_metadata_preserves_mode_diagnosis(analysis):
+    from packages.chem_compute_gaussian.tests.test_geometry_convergence import TABLE
+    from packages.chem_compute_gaussian.tests.test_linked_irc_gate import (
+        END,
+        ENERGY,
+        MODES,
+        STATE,
+        STATIONARY,
+        frame,
+    )
+
+    root, call = analysis
+    step = " Step number 1\n"
+    text = " #p HF/STO-3G Opt Freq\n -----\n" + STATE + frame(1.4) + ENERGY + step + TABLE + STATIONARY + MODES + END
+    paths = ["opt-no-step.log", "opt-no-table.log", "opt-complete.log"]
+    for path, raw in zip(paths, [text.replace(step, ""), text.replace(TABLE, ""), text], strict=True):
+        (root / path).write_text(raw)
+    specs = [dict(engine="gaussian", path=path, level="SCF") for path in paths]
+    result = call(operation="output_summaries", parameters=dict(sources=specs, imaginary_review=True))
+    no_step, no_table, valid = [r["imaginary_review"] for r in result["rows"]]
+    assert valid["status"] == "available" and "vibration_request" in valid["modes"][0]
+    for path, review, reason in zip(paths[:2], [no_step, no_table], [
+        "gaussian_optimization_step_number_missing", "gaussian_optimization_convergence_table_missing",
+    ], strict=True):
+        assert review["status"] == "blocked" and review["reason"] == reason, review
+        assert review["recovery"] == "recover_original_log_with_optimization_steps_and_convergence_table"
+        assert review["modes"] == [{"frequency_index": 0, "frequency_cm1": -100.0}]
+        assert review["scientifically_qualified"] is False
+        direct = call(operation="import", engine="gaussian", source_path=path, output_path=path + ".json")
+        assert direct["status"] == "blocked" and direct["blockers"] == [reason]
+        assert not (root / (path + ".json")).exists()

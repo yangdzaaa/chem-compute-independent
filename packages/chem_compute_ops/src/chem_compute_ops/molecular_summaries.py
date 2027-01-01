@@ -1230,6 +1230,10 @@ def _imaginary_review(service: Any, spec: dict[str, Any], row: dict[str, Any]) -
                       preview_count=ready)
     except (ValueError, KeyError, TypeError, IndexError, OSError, AttributeError, OverflowError) as exc:
         review["reason"] = str(exc)
+        if row["engine"] == "gaussian" and str(exc) in {
+            "gaussian_optimization_step_number_missing", "gaussian_optimization_convergence_table_missing",
+        }:
+            review["recovery"] = "recover_original_log_with_optimization_steps_and_convergence_table"
         if row["engine"] == "orca" and "mode_source" not in spec and (
                 str(exc).startswith("orca_scientific_data_unavailable:")
                 or str(exc) == "printed_imaginary_displacement_unavailable"):

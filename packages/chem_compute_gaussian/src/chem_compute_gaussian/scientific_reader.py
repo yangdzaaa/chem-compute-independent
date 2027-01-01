@@ -539,7 +539,19 @@ def read_scientific(
             raise ValueError("fchk_geometry_missing_or_incomplete")
         if geometry["orbital_error"]:
             raise ValueError(geometry["orbital_error"])
-    data = parser(io.StringIO(segment), loglevel=logging.CRITICAL).parse()
+    logfile = parser(io.StringIO(segment), loglevel=logging.CRITICAL)
+    try:
+        data = logfile.parse()
+    except (AssertionError, AttributeError) as exc:
+        # cclib starts optdone at an Opt completion/stop, but needs the earlier
+        # Step number and (for completion) convergence table to index that step.
+        # Never invent a step or return the half-populated parser arrays.
+        if parser is Gaussian and hasattr(logfile, "optdone"):
+            if isinstance(exc, AttributeError) and exc.name == "geovalues":
+                raise ValueError("gaussian_optimization_convergence_table_missing") from exc
+            if (isinstance(exc, AssertionError) or exc.name == "optstatus") and not getattr(logfile, "optstatus", None):
+                raise ValueError("gaussian_optimization_step_number_missing") from exc
+        raise
     if data is None:
         raise ValueError("gaussian_scientific_data_unavailable")
     values = scientific_json(data.getattributes(tolists=True))
