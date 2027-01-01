@@ -154,6 +154,41 @@ def file_observation(path: Path) -> list[int]:
             value.st_mtime_ns, value.st_ctime_ns]
 
 
+def _changed_collection_files(
+    project: Path, workdir: Path, identities: JsonDict, versions: dict[str, list[int]],
+) -> list[str]:
+    """Check the group after hashing/publishing siblings, never reuse a previous call's digest."""
+    changed = []
+    rehashed = False
+    for name, expected in identities.items():
+        path = workdir / name
+        try:
+            assert_no_reparse_path(project, path)
+            current = file_observation(path)
+            # POSIX ctime records rewrites even when mtime and size are restored.
+            # On Windows ctime can denote creation, so keep the full readback.
+            if versions[name] != current or os.name == "nt":
+                rehashed = True
+                versions[name] = current
+                if file_identity(path) != expected:
+                    changed.append(name)
+        except (OSError, RuntimeError, ValueError):
+            changed.append(name)
+    if rehashed:
+        # A late rehash can itself take time. Do not chase a moving target.
+        for name in identities:
+            if name in changed:
+                continue
+            try:
+                path = workdir / name
+                assert_no_reparse_path(project, path)
+                if file_observation(path) != versions[name]:
+                    changed.append(name)
+            except (OSError, RuntimeError, ValueError):
+                changed.append(name)
+    return changed
+
+
 def source_observations_current(project: Path, observations: JsonDict) -> bool:
     try:
         for relative, expected in observations.items():
@@ -733,6 +768,7 @@ class ProjectExecutionRuntime:
             return _blocked("collection_destination_outside_project")
         if arguments.get("execute") is not True:
             return {"status": "planned", "artifact_names": names, "collect_executed": False}
+        versions: dict[str, list[int]] = {}
         if arguments.get("backend") == "local":
             from chem_compute_ops.project_local_run import observe_local_run
 
@@ -750,6 +786,7 @@ class ProjectExecutionRuntime:
                         continue
                     try:
                         assert_no_reparse_path(project, path)
+                        versions[name] = file_observation(path)
                         actual = file_identity(path)
                     except (OSError, ValueError):
                         actual = None
@@ -757,6 +794,8 @@ class ProjectExecutionRuntime:
                         blocked.append("local_run_output_identity_changed:" + name)
                     else:
                         identities[name] = actual
+                blocked.extend("local_run_output_identity_changed:" + name
+                               for name in _changed_collection_files(project, workdir, identities, versions))
                 if blocked or not identities:
                     return _blocked(*(blocked[:1] or ["collected_outputs_missing"]),
                                     **({"output_failures": blocked} if blocked else {}))
@@ -772,7 +811,12 @@ class ProjectExecutionRuntime:
             if not present:
                 return _blocked("collected_outputs_missing")
             try:
-                identity = {name: file_identity(workdir / name) for name in present}
+                identity = {}
+                for name in present:
+                    versions[name] = file_observation(workdir / name)
+                    identity[name] = file_identity(workdir / name)
+                if _changed_collection_files(project, workdir, identity, versions):
+                    return _blocked("collection_local_file_changed", next_action="collect")
             except (OSError, ValueError):
                 return _blocked("collection_local_file_changed", next_action="collect")
             return {"status": "collected", "output_identity": identity, "output_origin": "local_import",
@@ -810,7 +854,10 @@ class ProjectExecutionRuntime:
             for name, (digest, size) in manifest.items():
                 destination = workdir / name
                 assert_no_reparse_path(project, destination)
-                reused = destination.is_file() and file_identity(destination) == {"sha256": digest, "bytes": size}
+                reused = destination.is_file()
+                if reused:
+                    versions[name] = file_observation(destination)
+                    reused = file_identity(destination) == {"sha256": digest, "bytes": size}
                 if destination.exists() and not reused:
                     return _blocked("collected_output_conflict:" + name)
                 if not reused:
@@ -883,20 +930,19 @@ class ProjectExecutionRuntime:
             # A failed client can still have delivered a complete subset.
             for item in artifacts:
                 name = item["name"]
-                if name not in identity:
+                if name not in identity or item["reused"]:
                     continue
                 staged = Path(temporary) / name
                 destination = Path(item["local_path"])
                 reason = None
                 try:
                     assert_no_reparse_path(project, destination)
-                    if item["reused"]:
-                        if pending and file_identity(destination) != identity[name]:
-                            reason = "collected_output_conflict"
-                    elif staged.is_symlink() or not staged.is_file():
+                    if staged.is_symlink() or not staged.is_file():
                         reason = "artifact_transfer_failed"
                     elif not _publish_verified_output(staged, destination, identity[name]):
                         reason = "artifact_transfer_hash_mismatch"
+                    else:
+                        versions[name] = file_observation(destination)
                 except (FileExistsError, ValueError):
                     reason = "collected_output_conflict"
                 except OSError:
@@ -904,6 +950,9 @@ class ProjectExecutionRuntime:
                 if reason:
                     failures.append(reason + ":" + name)
                     identity.pop(name)
+            for name in _changed_collection_files(project, workdir, identity, versions):
+                failures.append("collected_output_conflict:" + name)
+                identity.pop(name)
             artifacts = [item for item in artifacts if item["name"] in identity]
             if not identity:
                 return _interrupted_collection(_blocked("artifact_transfer_failed"), present,
