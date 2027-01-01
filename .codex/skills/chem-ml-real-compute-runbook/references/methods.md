@@ -435,9 +435,12 @@ lost before export. Recheck older archives with `ase_label_file`; if the mask
 was omitted inspect `ase_review.source_cartesian_move_mask` before revising.
 Both labelled and blind ExtXYZ exports preserve recorded mobility. Keep the
 raw forces (including fixed atoms); use `get_forces(apply_constraint=False)`.
-A static POSCAR preview can transfer whole fixed atoms but must not turn
-partial Cartesian masks into Direct flags. Inspect `constraints_transferred`
-and `preview_blockers`. A held-out geometry stays held out.
+A static POSCAR preview preserves whole fixed atoms through species reordering.
+Partial xyz axes are converted only if the free displacement subspace is
+representable by Direct flags; the axis numbers can change. Check
+`atom_mapping.output_to_source`, `output_cartesian_move_mask` and
+`constraints_transferred`. Nonempty `unmapped_output_indices` means the POSCAR
+is incomplete; review `preview_blockers`. A held-out geometry stays held out.
 
 For a **label-free evaluation page**, use the MACE partition example below with
 `section="dataset_prediction_extxyz"` and `dataset_split="test"` or `"validation"`.

@@ -280,11 +280,37 @@ def _audit_move_mask(project: Path, ml: Invoke) -> None:
     preview = dict(task_family="static", periodic_boundary_flags=[True] * 3, kpoints=[1] * 3)
     blind = ml(dict(query, section="dataset_prediction_extxyz", seed_preview=preview))["value"]
     assert blind["items"][1]["structure_review"]["output_fixed_indices"] == [0]
-    assert "partial_cartesian_mask_requires_review" in blind["items"][2]["structure_review"]["preview_blockers"]
+    review = blind["items"][2]["structure_review"]
+    assert review["constraints_transferred"]
+    restored = read(io.StringIO(review["poscar_content"]), format="vasp")
+    assert isinstance(restored, Atoms)
+    assert restored.constraints[0].mask.tolist() == [True, False, True]
     assert not blind["labels_included"]
     exported = read(io.StringIO(blind["extxyz"]), format="extxyz", index=":")
     assert isinstance(exported, list) and not exported[0].constraints
     assert exported[2].constraints[1].mask.tolist() == [True, False, True]
+    for skew in (True, False):
+        variant = deepcopy(partial["frame"])
+        variant["cartesian_move_mask"][0] = [False] * 3
+        variant["geometry"]["cell_angstrom"] = (
+            [[9, 0, 0], [2, 9, 0], [0, 0, 9]] if skew else [[0, 0, 9], [9, 0, 0], [0, 9, 0]]
+        )
+        variant["source"]["electronic_state"] = dict(charge=0, multiplicity=1)
+        receipt = ml(dict(operation="revise_dataset", frames=dict(inline=[variant])))["receipt"]
+        page = ml(dict(query, section="dataset_prediction_extxyz", receipt=receipt,
+                       frame_ids=["step-1"], seed_preview=preview))["value"]
+        review = page["items"][0]["structure_review"]
+        assert review["output_fixed_indices"] == [0]
+        if skew:
+            assert "partial_cartesian_mask_requires_review" in review["preview_blockers"]
+            assert review["unmapped_output_indices"] == [1] and "application_plan" not in review
+        else:
+            params = review["application_plan"]["preview_parameters"]
+            assert not params["write"] and review["constraints_transferred"]
+            # Cartesian y coincides with the third lattice vector, not the second.
+            restored = read(io.StringIO(params["poscar_content"]), format="vasp")
+            assert isinstance(restored, Atoms)
+            assert restored.constraints[0].mask.tolist() == [True, True, False]
     # Older archives did not retain the move mask. Recheck the original without editing the archive.
     legacy = dict(partial["frame"])
     legacy.pop("cartesian_move_mask")

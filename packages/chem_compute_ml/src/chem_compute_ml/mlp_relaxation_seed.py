@@ -96,7 +96,9 @@ def _endpoint_force_max(result: JsonDict, fixed: list[int], count: int) -> float
     return fmax
 
 
-def _ordered_poscar(atoms: Any, fixed: list[int]) -> tuple[str, str, JsonDict, list[int]]:
+def _ordered_poscar(
+    atoms: Any, fixed: list[int], direct_partial: dict[int, list[bool]] | None = None,
+) -> tuple[str, str, JsonDict, list[int]]:
     from ase.constraints import FixAtoms
     from ase.io.vasp import write_vasp
 
@@ -108,10 +110,23 @@ def _ordered_poscar(atoms: Any, fixed: list[int]) -> tuple[str, str, JsonDict, l
     output_fixed = sorted(mapping["source_to_output"][i] for i in fixed)
     if sorted(i for c in ordered.constraints for i in c.get_indices().tolist()) != output_fixed:
         raise MlpError("relaxation_fixed_index_mapping_changed")
+    if direct_partial:
+        from ase.constraints import FixScaled
+
+        freeze_scaled: Callable[..., Any] = FixScaled
+        ordered.set_constraint([*ordered.constraints, *(
+            freeze_scaled(mapping["source_to_output"][i], mask=flags) for i, flags in direct_partial.items()
+        )])
     stream = StringIO()
     serialize: Callable[..., Any] = write_vasp
     serialize(stream, ordered, direct=True, sort=False, vasp5=True)
     content = stream.getvalue()
+    if direct_partial:
+        from ase.io.vasp import read_vasp
+        from chem_compute_core.project_constraints import verify_constrained_export
+
+        parse: Callable[..., Any] = read_vasp
+        verify_constrained_export(ordered, parse(StringIO(content)), "vasp")
     structure_sha = sha256(content.encode()).hexdigest()
     return content, structure_sha, mapping, output_fixed
 
@@ -129,9 +144,23 @@ def holdout_preview(frame: JsonDict, preview: SeedPreview) -> JsonDict:
     source = frame["source"]
     state = source.get("electronic_state")
     mask = frame.get("cartesian_move_mask")
-    partial = mask is not None and any(any(row) and not all(row) for row in mask)
-    fixed = [] if mask is None or partial else [i for i, row in enumerate(mask) if not any(row)]
-    content, structure_sha, mapping, output_fixed = _ordered_poscar(geometry.to_ase(), fixed)
+    atoms = geometry.to_ase()
+    fixed = [i for i, row in enumerate(mask or []) if not any(row)]
+    partial = {i: row for i, row in enumerate(mask or []) if any(row) and not all(row)}
+    direct: dict[int, list[bool]] = {}
+    unmapped = []
+    if partial:
+        import numpy as np
+        from chem_compute_core.project_constraints import transformed_mask
+
+        transform = np.linalg.inv(atoms.cell.array)
+        for i, row in partial.items():
+            flags = transformed_mask([not movable for movable in row], transform)
+            if flags is None or preview.task_family != "static":
+                unmapped.append(i)
+            else:
+                direct[i] = flags
+    content, structure_sha, mapping, output_fixed = _ordered_poscar(atoms, fixed, direct)
     order = frame.get("label_to_geometry") or list(range(len(geometry.species)))
     mapping["output_to_stored_force"] = [order.index(i) for i in mapping["output_to_source"]]
     upstream = source.get("upstream_source_to_label_atom_index")
@@ -149,12 +178,13 @@ def holdout_preview(frame: JsonDict, preview: SeedPreview) -> JsonDict:
                "Inspect the geometry, electronic state and sampling; not a new blind test or training input.",
     )
     if mask is not None:
-        result.update(constraints_available=True, constraints_transferred=not partial,
+        result.update(constraints_available=True, constraints_transferred=not unmapped,
                       output_cartesian_move_mask=[mask[i] for i in mapping["output_to_source"]],
                       output_fixed_indices=output_fixed,
-                      review="Cartesian mobility in POSCAR order; partial Cartesian axes cannot be copied "
-                             "as Direct flags. No potential or method transferred.")
-    blockers = ["partial_cartesian_mask_requires_review"] if partial else []
+                      unmapped_output_indices=[mapping["source_to_output"][i] for i in unmapped],
+                      review="Cartesian mobility in POSCAR order. Only equivalent Direct constraints are "
+                             "encoded; review any unmapped axes. No potential or method transferred.")
+    blockers = ["partial_cartesian_mask_requires_review"] if unmapped else []
     if not state or state["charge"] != 0 or state["multiplicity"] != 1:
         blockers.append("review_charge_and_spin_before_vasp")
     if blockers:
