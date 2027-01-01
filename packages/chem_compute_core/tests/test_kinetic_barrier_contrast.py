@@ -440,7 +440,7 @@ def test_local_apparent_activation_from_signed_saved_rates(monkeypatch, tmp_path
                          reference="product-control.md")["task"]
     item, = task.pop("items")
     handoff = item["handoff"]
-    handoff.pop("steady_review")
+    review = handoff.pop("steady_review")
     handoff["sample_times_s"] = [15, 20]
     temperatures = handoff["condition_sweep"]["temperatures"]
     temperatures.append(dict(temperatures[0], temperature_k=330, evidence="synthetic-330"))
@@ -481,6 +481,17 @@ def test_local_apparent_activation_from_signed_saved_rates(monkeypatch, tmp_path
     rows = list(csv.DictReader(io.StringIO(sweep_csv(report, stored["snapshot_token"]))))
     assert float(rows[2]["reference_forward_ev"]) == .76 and float(rows[2]["reference_reverse_ev"]) == pytest.approx(.745)
     assert not rows[3]["reference_forward_ev"] and not rows[3]["local_activation_ev"]
+    child = dict(task_id="control", task_family="microkinetics", gate_status="PASS", depends_on=["branch"],
+                 barrier_from_task=dict(task_id="branch", grid_sha256=report["grid_sha256"]),
+                 handoff=dict(model="open", steady_review=review))
+    control = run(dict(task=dict(task, since_token=stored["snapshot_token"], changes=[child])))
+    control_read = dict(task, since_token=control["snapshot_token"],
+                        snapshot_page=dict(inspect=dict(task_id="control", kinetic_sweep=opts)))
+    child_report, receipt = sweep_artifact(control_read, tmp_path, table=True)
+    assert receipt["solver_invocations"] == 0
+    assert receipt["local_activation_ev"]["reference_task_id"] == "branch"
+    center = child_report["local_activation_ev"]["points"][1]
+    assert center["reference_barrier"] == with_barrier["points"][1]["reference_barrier"]
     opts["transition_state"] = "unknown"
     missing = run(dict(task=read))["kinetic_sweep"]["local_activation_ev"]
     assert missing["value"] == result["value"]

@@ -125,6 +125,8 @@ def sweep_csv(report: dict[str, Any], token: str) -> str:
     references = {}
     if response and "reference_ts" in response:
         shared.update(reference_ts=response["reference_ts"], barrier_basis=response["barrier_basis"])
+        if "reference_task_id" in response:
+            shared["reference_task_id"] = response["reference_task_id"]
         fields.extend(["reference_forward_ev", "reference_reverse_ev", "reference_barrier"])
         references = {p["index"]: p["reference_barrier"] for p in response["points"] if "reference_barrier" in p}
     if "barrier_contrast" in report:

@@ -652,8 +652,8 @@ class Snapshot:
             pages = self._load_records(keys - {key}, recover=True) or {}
             selected = {**pages, key: record}
             trace = None
-            if (isinstance(result, dict) and result.get("neb_reference")
-                    and not (options.candidate_pages or options.barrier_variant)):
+            if (isinstance(result, dict) and not (options.candidate_pages or options.barrier_variant)
+                    and (result.get("neb_reference") or (options.local_activation_indices and options.transition_state))):
                 from .kinetic_sweep_report import neb_trace
 
                 # A local review stores its own request, not a copy of the bound network.
@@ -661,7 +661,10 @@ class Snapshot:
                 owner = selected.get(baseline)
                 if owner is None and baseline in record["parents"]:
                     owner = (self._load_records([baseline], recover=True) or {}).get(baseline)
-                trace = neb_trace(token, result, baseline, owner)
+                if owner is not None and options.local_activation_indices and options.transition_state:
+                    selected[baseline] = owner
+                if result.get("neb_reference"):
+                    trace = neb_trace(token, result, baseline, owner)
             reply["kinetic_sweep"] = recorded_sweep(options, key, keys, selected, neb_trace=trace)
             reply["snapshot_io"]["read_bytes"] = self.bytes_read
         if "md_elapsed" in request:

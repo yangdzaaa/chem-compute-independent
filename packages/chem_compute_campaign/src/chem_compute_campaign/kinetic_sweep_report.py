@@ -491,7 +491,19 @@ def recorded_sweep(
         response = _local_response(options, rows)
         if reference_ts:
             response.update(reference_ts=reference_ts, barrier_basis="network_input_before_potential_and_coverage")
-            handoff = records[anchor].get("item", {}).get("handoff", {})
+            record = records[anchor]
+            if source := base.get("control_source"):
+                # Joined review pages share one input grid, not necessarily the
+                # same offset or baseline task ID. Read that grid only once.
+                parent = source["baseline_task_id"]
+                owner = records.get(parent, {})
+                network = _page(owner)
+                if (network and record["parents"] == {parent: source["baseline_digest"]}
+                        and network["grid_sha256"] == source["baseline_grid_sha256"]
+                        and _identity(network, owner) == source.get("baseline_source_sha256")):
+                    record = owner
+                    response["reference_task_id"] = parent
+            handoff = record.get("item", {}).get("handoff", {})
             for point in response["points"]:
                 if point["status"] == "evaluated":
                     point["reference_barrier"] = _reference_barrier(reference_ts, rows[point["index"]], handoff)
