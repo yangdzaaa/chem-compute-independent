@@ -908,10 +908,11 @@ def _advance(
                 top=topology_info["topology_sources"][0]["path"] if key == "final_gro" else None,
             )
             if key == "final_gro":
-                from .openmm_gro import velocity_scope
+                from .openmm_gro import nonbonded_settings, velocity_scope
 
                 run[key].update(
                     velocity_scope(sim.system, topology_info["atom_blocks"]),
+                    **nonbonded_settings(sim.system),
                     nonbonded_method=topology_info["nonbonded_method"],
                     cutoff_nm=topology_info["cutoff_nm"],
                 )

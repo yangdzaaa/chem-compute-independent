@@ -94,6 +94,50 @@ def _pipeline(arguments: JsonDict, operation: str) -> tuple[JsonDict, dict[str, 
     return workflow, digests
 
 
+def _production_nonbonded(source: JsonDict, identity: JsonDict, production: JsonDict) -> JsonDict:
+    """Compare supplied declarations only; never fill omitted MDP or export fields."""
+    periodic = identity["export_nonbonded_method"] == "CutoffPeriodic"
+    method = production.get("coulombtype")
+    rf = source.get("reaction_field_dielectric") if periodic else None
+    correction = source.get("use_dispersion_correction") if periodic else None
+    if type(rf) not in (float, int) or not 0 < rf < math.inf:
+        rf = None
+    if type(correction) is not bool:
+        correction = None
+    identity["export_reaction_field_dielectric"] = rf
+    identity["export_use_dispersion_correction"] = correction
+
+    def compare(key: str, value: float | None) -> str:
+        try:
+            target = float(production[key])
+        except (KeyError, ValueError):
+            return "unknown"
+        if key == "epsilon-rf" and target == 0 and value is not None:
+            # GROMACS denotes infinite dielectric by zero.
+            return "different"
+        if value is None or not 0 < target < math.inf:
+            return "unknown"
+        return "same_value" if target == value else "different"
+
+    mode = "unknown"
+    if periodic and method in ("pme", "ewald", "pme-switch", "pme-user", "p3m-ad"):
+        mode = "different"
+    elif periodic and method == "reaction-field":
+        mode = "same_family_only"
+    disp = {"no": False, "ener": True, "enerpres": True}.get(production.get("dispcorr"))
+    comparison = dict(
+        electrostatics=mode,
+        rcoulomb=compare("rcoulomb", identity["export_cutoff_nm"]),
+        rvdw=compare("rvdw", identity["export_cutoff_nm"]),
+        dispersion_energy="unknown"
+        if correction is None or disp is None
+        else ("same_switch_only" if disp == correction else "different"),
+    )
+    if method == "reaction-field":
+        comparison["epsilon-rf"] = compare("epsilon-rf", rf)
+    return comparison
+
+
 def openmm_input_review(checked: JsonDict, spec: JsonDict, receipt: Any) -> JsonDict:
     """Compare local files against declared export bytes, not a force-field label."""
     from chem_compute_md.stage_chain import STAGES, _settings
@@ -125,26 +169,56 @@ def openmm_input_review(checked: JsonDict, spec: JsonDict, receipt: Any) -> Json
     method = source.get("nonbonded_method")
     cutoff = source.get("cutoff_nm")
     identity["export_nonbonded_method"] = method if method == "CutoffPeriodic" else None
-    identity["export_cutoff_nm"] = cutoff if type(cutoff) in (float, int) and cutoff > 0 else None
+    identity["export_cutoff_nm"] = (
+        cutoff if type(cutoff) in (float, int) and 0 < cutoff < math.inf else None
+    )
     # Report only explicit MDP terms; absent options are not GROMACS defaults.
-    terms = {"coulombtype", "coulomb-modifier", "rcoulomb", "vdwtype", "vdw-modifier", "rvdw"}
+    terms = {
+        "coulombtype",
+        "coulomb-modifier",
+        "rcoulomb",
+        "vdwtype",
+        "vdw-type",
+        "vdw-modifier",
+        "rvdw",
+        "dispcorr",
+        "epsilon-rf",
+        "epsilon-r",
+    }
     declared = {
         stage: {k: v for k, v in _settings(stage, spec["mdp"][stage]).items() if k in terms}
         for stage in STAGES
     }
     identity["declared_nonbonded"] = declared
     production = declared["production"]
+    comparison = _production_nonbonded(source, identity, production)
+    identity["production_nonbonded_comparison"] = comparison
+    different = [k for k, v in comparison.items() if v == "different"]
+    unknown = [k for k, v in comparison.items() if v == "unknown"]
+    if different:
+        warnings.append("Production settings differ: " + ", ".join(different) + ".")
+    if unknown:
+        warnings.append("Insufficient declarations: " + ", ".join(unknown) + ".")
 
     def short(key: str) -> str:
         value = production.get(key, "")
         return value if re.fullmatch(r"[a-z0-9.+-]{1,32}", value) else "unspecified/see MDP"
 
+    correction = identity["export_use_dispersion_correction"]
     warnings.append(
         f"Supplied OpenMM method: {identity['export_nonbonded_method'] or 'unknown'}, "
         f"cutoff (nm): {identity['export_cutoff_nm'] or 'unknown'}; "
-        f"GROMACS production coulombtype={short('coulombtype')}, rcoulomb={short('rcoulomb')}, "
-        f"vdwtype={short('vdwtype')}, rvdw={short('rvdw')}. "
-        "Check processed TOP and TPR before comparing trajectories."
+        f"RF dielectric={identity['export_reaction_field_dielectric'] or 'unknown'}, "
+        f"dispersion correction={correction if correction is not None else 'unknown'}; "
+        f"GROMACS production MDP only: coulombtype={short('coulombtype')}, rcoulomb={short('rcoulomb')}, "
+        f"vdwtype={short('vdw-type' if 'vdw-type' in production else 'vdwtype')}, "
+        f"rvdw={short('rvdw')}, DispCorr={short('dispcorr')}. "
+        + (
+            "CutoffPeriodic uses reaction field; equal cutoffs do not imply equal models. "
+            if method == "CutoffPeriodic"
+            else ""
+        )
+        + "Check processed TOP and TPR before comparing trajectories."
     )
     return dict(identity=identity, warnings=warnings)
 

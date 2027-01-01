@@ -890,3 +890,45 @@ def test_preflight_summary_distinguishes_rebuild_from_checkpoint(tmp_path):
             assert "coulombtype=cut-off" in other["warnings"][-1]
 
     asyncio.run(invoke())
+
+
+def test_declared_nonbonded_comparison_is_not_tpr_equivalence():
+    mm = pytest.importorskip("openmm")
+    from chem_compute_md.gromacs_request_plan import openmm_input_review
+    from chem_compute_md.openmm_gro import nonbonded_settings
+
+    plan = skill_example(
+        "chem-md-real-compute-runbook", "md_system_preflight", case="gromacs_contiguous_trr"
+    )["parameters"]["gromacs_pipeline"]
+    original = plan["mdp"]["production"]
+    system = mm.System()
+    force = mm.NonbondedForce()
+    force.setNonbondedMethod(force.CutoffPeriodic)
+    force.setReactionFieldDielectric(51.0)
+    force.setUseDispersionCorrection(True)
+    system.addForce(force)
+    old = dict(status="verified", nonbonded_method="CutoffPeriodic", cutoff_nm=0.8)
+    new = old | nonbonded_settings(system)
+    assert new["reaction_field_dielectric"] == 51 and new["use_dispersion_correction"] is True
+
+    def compare(receipt, deck):
+        plan["mdp"]["production"] = deck
+        checked = dict(coordinate_sha256="1" * 64, topology_sha256="2" * 64)
+        out = openmm_input_review(checked, plan, receipt)
+        assert not out["identity"]["hamiltonian_equivalence_verified"]
+        assert plan["mdp"]["production"] == deck
+        return out["identity"]["production_nonbonded_comparison"]
+
+    pme = original + "\nDispCorr=no\nvdw-type=Cut-off\n"
+    legacy = compare(old, pme)
+    assert legacy["electrostatics"] == "different"
+    assert legacy["dispersion_energy"] == "unknown"
+    assert compare(new, original)["dispersion_energy"] == "unknown"
+    assert compare(new, pme)["dispersion_energy"] == "different"
+    rf = original.replace("PME", "Reaction-Field") + "\nDispCorr=EnerPres\nepsilon-rf=51\n"
+    match = compare(new, rf)
+    assert match["electrostatics"] == "same_family_only"
+    assert match["epsilon-rf"] == "same_value"
+    assert match["dispersion_energy"] == "same_switch_only"
+    assert compare(new, rf.replace("rf=51", "rf=0"))["epsilon-rf"] == "different"
+    assert compare({}, pme)["electrostatics"] == "unknown"

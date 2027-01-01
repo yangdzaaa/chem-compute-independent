@@ -11,6 +11,21 @@ import numpy as np
 from numpy.typing import NDArray
 
 
+def nonbonded_settings(system: Any) -> dict[str, Any]:
+    """Read the production System, not the later topology-only NoCutoff check."""
+    from openmm import CustomNonbondedForce, NonbondedForce
+
+    forces = system.getForces()
+    terms = [f for f in forces if isinstance(f, NonbondedForce)]
+    if len(terms) != 1 or terms[0].getNonbondedMethod() != NonbondedForce.CutoffPeriodic:
+        return {}
+    force = terms[0]
+    settings = dict(reaction_field_dielectric=force.getReactionFieldDielectric())
+    if not any(isinstance(f, CustomNonbondedForce) for f in forces):
+        settings["use_dispersion_correction"] = force.getUseDispersionCorrection()
+    return settings
+
+
 def velocity_scope(system: Any, blocks: list[dict[str, Any]]) -> dict[str, Any]:
     """Report virtual slots in TOP order without expanding repeated solvents."""
     excluded = []
