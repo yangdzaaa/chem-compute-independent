@@ -872,14 +872,10 @@ def _build_index(
     return None
 
 
-def _review_page(
-    request: StreamingRequest, options: PageReview, handle: _Input, report: JsonDict,
-    previous: JsonDict | None = None,
-) -> JsonDict:
-    """Check both pages against one full-source family scan. Keep scores cached."""
-    pages = [report] if previous is None else [previous, report]
-    top = {point["sample_id"]: point for page in pages for point in page["top"]}
-    sources = {}
+def _family_rows(
+    request: StreamingRequest, options: PageReview, handle: _Input, top: JsonDict,
+) -> tuple[dict[str, _Row], dict[str, str]]:
+    sources: dict[str, _Row] = {}
     families: dict[str, str] = {}
     excluded = set(options.exclude_sample_ids)
     with closing(sqlite3.connect("")) as db:
@@ -899,7 +895,7 @@ def _review_page(
             ))
             for line, row in enumerate(rows, first):
                 if row.sample_id in top and top[row.sample_id]["line"] == line:
-                    sources[row.sample_id] = row.model_dump(exclude={"values"})
+                    sources[row.sample_id] = row
             first += len(rows)
         db.executescript("CREATE INDEX owner ON links(id,tag); CREATE INDEX edge ON links(tag,id);")
         if any(not db.execute("SELECT 1 FROM links WHERE id=?", (key,)).fetchone() for key in excluded):
@@ -922,6 +918,71 @@ def _review_page(
             visited.update(members)
             if not blocked:
                 families.update(dict.fromkeys(members, key))
+    return sources, families
+
+
+def nearest_window_review(
+    request: StreamingRequest, candidates: JsonDict, training: JsonDict, plan: JsonDict,
+) -> JsonDict:
+    """Counterfactual only: same complete small pool, family graph and unit budget."""
+    import numpy as np
+
+    from chem_compute_ml.grouped_regression import _fit_baselines, training_element_states
+
+    options = request.follow_up
+    window = request.prediction_window
+    if not options or not window or not training["request"].get("compare_baselines"):
+        raise ValueError("window_audit_requires_retained_baseline_comparison")
+    with _source(
+        Path(request.source_path), request.expected_source_sha256, request.expected_rows, request.source_format
+    ) as handle:
+        rows, families = _family_rows(request, options, handle, candidates)
+    if rows.keys() != candidates.keys() or any(
+        _digest(row.model_dump()) != candidates[k]["row_sha256"] for k, row in rows.items()
+    ):
+        raise ValueError("window_audit_baseline_pool_mismatch")
+    train = [r for r in training["request"]["rows"] if r.get("split") in ("train", None)]
+    states = training_element_states(r.get("element") for r in train)
+    names = [f.name for f in request.features]
+    selected = [names.index(name) for name in training["selected_features"]]
+    scores: dict[str, JsonDict] = {k: {} for k in families}
+    if scores:
+        _fit_baselines(
+            np.asarray([r["values"] for r in train])[:, selected], np.asarray([r["label"] for r in train]),
+            np.asarray([rows[k].values for k in scores])[:, selected], list(scores.values()),
+            [r["sample_id"] for r in train],
+        )
+    sign = 1 if request.direction == "minimize" else -1
+    ranked = sorted(
+        (k for k, v in scores.items() if window.minimum <= v["nearest_prediction"] <= window.maximum),
+        key=lambda k: (sign * scores[k]["nearest_prediction"], k),
+    )
+    status, alternative = family_review(training["artifact"]["model_driven_expansion"], options.budget, ranked, families)
+    chosen = plan["review_sample_ids"]
+    return dict(
+        status=status, budget=options.budget, review_sample_ids=alternative,
+        selected_features=training["selected_features"],
+        comparison={
+            k: dict(**candidates[k], **scores[k], element=rows[k].element,
+                    training_element_status=states.get(rows[k].element, "unknown"),
+                    model_selected=k in chosen, nearest_selected=k in alternative,
+                    nearest_in_window=k in ranked, model_in_window=window.minimum <= candidates[k]["prediction"] <= window.maximum)
+            for k in sorted(set(chosen + alternative))
+        },
+        scope="Alternative, not additional. Same family exclusions and budget. Train-only standardized "
+              "1NN; inspect disagreements before spending. No new plan, independent validation or authorization.",
+    )
+
+
+def _review_page(
+    request: StreamingRequest, options: PageReview, handle: _Input, report: JsonDict,
+    previous: JsonDict | None = None,
+) -> JsonDict:
+    """Check both pages against one full-source family scan. Keep scores cached."""
+    pages = [report] if previous is None else [previous, report]
+    top = {point["sample_id"]: point for page in pages for point in page["top"]}
+    rows, families = _family_rows(request, options, handle, top)
+    sources = {key: row.model_dump(exclude={"values"}) for key, row in rows.items()}
     if previous is not None and request.resume_review:
         reviewed = _plan_review(previous, request.resume_review.previous, sources, families)
         chosen = reviewed["review_sample_ids"]

@@ -1250,3 +1250,38 @@ def test_window_audit_distinguishes_selection_and_threshold_misses(tmp_path, mon
         assert not complete["budget_guidance"]["automatic_budget_granted"]
         labels[1]["row_sha256"] = labels[0]["row_sha256"]
         assert run(args)["blockers"] == ["window_audit_candidate_mismatch:b"]
+
+
+def test_window_nearest_alternative_uses_train_only_and_same_family_budget(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools/mcp"))
+    from chem_compute_core.execution_mode import execution_mode_scope
+    from chem_compute_ml.grouped_regression import grouped_regression
+    from servers.ml_data import ml_data_stream_candidates as run
+
+    request = training() | dict(compare_baselines=True)
+    for row in request["rows"]:
+        row.update(reference="bulk", settings_hash="toy", label=22 + abs(row["values"][0] - 3))
+    fit = grouped_regression(request)
+    path = tmp_path / "fit.json"
+    path.write_text(json.dumps(fit))
+    rows = [candidate("a", 12), candidate("b", 12), candidate("c", 5), candidate("d", 7),
+            candidate("bridge") | dict(parent_id="pa", material_id="mb")]
+    raw = write_pool(tmp_path, rows, fit) | dict(top_k=10, prediction_window=dict(minimum=23, maximum=30))
+    page = screen(raw)
+    raw["follow_up"] = dict(expected_ranking_file_sha256=page["ranking_file_sha256"], budget=2,
+                            exclude_sample_ids=["d"])
+    plan = screen(raw)["follow_up"]
+    audit = dict(
+        target=page["target"], label_context=page["label_context"], evidence_kind="synthetic",
+        training=dict(receipt_path=str(path), expected_file_sha256=hashlib.sha256(path.read_bytes()).hexdigest()),
+        expected_plan_sha256=plan["plan_sha256"], observations=[], compare_nearest=True,
+    )
+    with execution_mode_scope("assist"):
+        reply = run(dict(project_root=str(tmp_path), request=raw, window_audit=audit))
+    assert reply["follow_up"] == plan
+    review = reply["window_audit"]["nearest_review"]
+    # a/b both exactly match a held feature, but only train IDs may compete.
+    assert review["review_sample_ids"] == ["a", "c"]
+    assert review["comparison"]["a"]["nearest_sample_id"] == "ref7"
+    assert review["comparison"]["a"]["nearest_prediction"] == 26
+    assert review["comparison"]["c"]["nearest_sample_id"] == "ref5"

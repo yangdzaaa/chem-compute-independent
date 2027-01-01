@@ -9,7 +9,11 @@ from chem_compute_ml.candidate_eligibility import ExactIdentifier
 from chem_compute_ml.grouped_parity import budget_guidance
 from chem_compute_ml.grouped_regression import Column, training_element_states
 from chem_compute_ml.matrix_regression import digest
-from chem_compute_ml.streaming_candidates import StreamingRequest, screen_file
+from chem_compute_ml.streaming_candidates import (
+    StreamingRequest,
+    nearest_window_review,
+    screen_file,
+)
 from pydantic import BaseModel, ConfigDict, Field
 
 from servers.ml_reopen import SavedRegression, _read, _validated_training
@@ -35,6 +39,9 @@ class WindowAudit(BaseModel):
     evidence_kind: Literal["synthetic", "replay"]
     target: Column
     label_context: dict[str, ExactIdentifier]
+    compare_nearest: bool = Field(
+        default=False, description="Compare a same-budget train-only 1NN alternative when training used compare_baselines.",
+    )
     observations: Annotated[list[WindowObservation], Field(max_length=1000)] | Literal["static_results"]
 
 
@@ -149,4 +156,6 @@ def audit_window(project: Path, request: StreamingRequest, page: JsonDict, audit
         scope=scope + " Recall requires labels for every eligible "
               "candidate and at least one hit. Not whole-library accuracy, independent evidence or spending authority.",
     )
+    if audit.compare_nearest:
+        result["nearest_review"] = nearest_window_review(request, candidates, training, plan)
     return dict(result, pool_ranking_path=pool["ranking_path"], report_sha256=digest(result))

@@ -73,6 +73,7 @@ def tools() -> list[ToolSpec]:
                 "and mesh, returning separate observations and per-item issues. "
                 "Optional window_audit checks declared labels against a complete pinned window review "
                 "and the saved training baselines (one model, up to 1000 eligible IDs). "
+                "With training compare_baselines, window_audit.compare_nearest compares a same-budget 1NN list. "
                 "Set window_audit.observations='static_results' to use selected XML reread in the same call "
                 "(total_energy in eV/cell, source and reference vasp.final_energy.v1, matching settings_hash). "
                 "No training or dispatch. Repeat a partial request to continue. "
