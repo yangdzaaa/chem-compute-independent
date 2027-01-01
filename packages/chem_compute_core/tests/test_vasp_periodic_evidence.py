@@ -1089,6 +1089,13 @@ def test_charge_envelope_stdio(tmp_path, route, public_vasp_route):
     result = run()
     assert result["charge_envelope"]["transitions"][0]["above_vbm_ev"] == pytest.approx(.7)
     assert result["charge_envelope"]["lines"][0]["chemical_range_at_vbm_ev"] == pytest.approx([.3, 2.3])
+    parent = zero / "bulk/POSCAR"
+    original = parent.read_text()
+    parent.write_text(original.replace("0.0 0 0", "0.1 0 0"))
+    conflict = run()
+    assert conflict["blockers"] == ["different_defect_reference_or_composition"]
+    assert "charge_envelope" not in conflict and len(conflict["rows"]) == 2
+    parent.write_text(original)
     scan["phase_constraints"] = [dict(coefficients={"H": 2}, upper_ev=-4, reference="H2")]
     bound = run()["charge_envelope"]
     assert bound["lines"][0]["chemical_range_at_vbm_ev"] == pytest.approx([.3,1.3])
@@ -1675,3 +1682,57 @@ def test_surface_phase_selected_ph_reopens_with_same_scale_basis_and_signed_coun
     spec["phases"][1]["reference_ref"] = "other-standard-state"
     rejected = call(request["tool"], **args)
     assert rejected["status"] == "needs_attention" and "potential_series" not in rejected
+
+
+def test_neutral_vacancy_site_comparison(tmp_path):
+    import json
+
+    from _mcp_test_helpers import skill_example
+    from test_modeling_offline_handoffs import _router
+
+    example = skill_example("chem-vasp-real-compute-runbook", "vasp_task_family_check", case="vacancy_sites")
+    args = dict(example["arguments"], workdir=str(tmp_path))
+    parent = "synthetic\n1\n6 0 0\n0 6 0\n0 0 6\nMg O\n2 2\nCartesian\n0 0 0\n3 3 3\n2 0 0\n3 5 3\n"
+    with _router(tmp_path) as run:
+        for label, site, energy in (("A", 2, -14.3), ("B", 3, -14.55)):
+            root = tmp_path / label
+            bulk = root / "bulk"
+            for folder, electrons, e in ((root, 10, energy), (bulk, 16, -21)):
+                write_minimal_vasp_input_set(folder)
+                (folder / "POTCAR").write_text("".join(
+                    f"TITEL = PAW_PBE {symbol} 01Jan2000\nVRHFIN ={symbol}: s1\nZVAL = {z}.0\nEnd of Dataset\n"
+                    for symbol, z in [("Mg", 2), ("O", 6)]
+                ))
+                (folder / "OUTCAR").write_text(
+                    f"ENCUT = 400\nEDIFF = 1E-5\nNELECT = {electrons}\nIteration 1( 1)\n"
+                    f"aborting loop because EDIFF is reached\nfree energy TOTEN = {e} eV\n"
+                    "General timing and accounting informations\n"
+                )
+            (bulk / "POSCAR").write_text(parent)
+            built = run("structure_build_defect", dict(
+                structure_path=str(bulk / "POSCAR"), output_path=str(root / "vac.vasp"),
+                defect_type="vacancy", site_index=site,
+            ))
+            (root / "POSCAR").write_bytes((root / "vac.vasp").read_bytes())
+            (root / "defect.json").write_text(json.dumps(built))
+        result = run(example["tool"], args)
+        comparison = result["comparison"]
+        assert comparison["site_indices_zero_based"] == {"A": 2, "B": 3}
+        assert comparison["relative_mev_per_cell"] == {"A": 250, "B": 0}
+        assert not comparison["source_run_verified"]
+        report = result["rows"][0]["details"]["formation"]
+        assert report["formation_energy_ev"] == pytest.approx(1.7)
+        assert report["atom_count_deltas"] == {"O": -1}
+        assert report["sources"]["defect"]["composition"] == {"Mg": 2, "O": 1}
+        args["formation"].update(chemical_potentials_ev={"O": -4}, chemical_potential_set_ref="other",
+                                 reference_state_refs=["synthetic:other"])
+        changed = run(example["tool"], args)
+        assert changed["comparison"] == comparison
+        assert changed["rows"][0]["details"]["formation"]["formation_energy_ev"] == pytest.approx(2.7)
+        (bulk / "POSCAR").write_text(parent.replace("3 5 3", "4 4 3"))
+        mismatch = run(example["tool"], args)
+        assert mismatch["blockers"] == ["different_defect_reference_or_composition"]
+        assert "comparison" not in mismatch and len(mismatch["rows"]) == 2
+        (bulk / "POSCAR").write_text(parent)
+        (root / "defect.json").write_bytes((tmp_path / "A/defect.json").read_bytes())
+        assert run(example["tool"], args)["blockers"] == ["defect_builder_receipt_mismatch"]

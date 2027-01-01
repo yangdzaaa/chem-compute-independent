@@ -669,7 +669,7 @@ def readiness_and_summary_tools(_handlers) -> list[ToolSpec]:
                     "workers": {"type":"integer","minimum":1,"maximum":4,"description":"Bound local series or convergence point parallelism. Defaults to serial."},
                     "compare_static": {
                         "type": "boolean",
-                        "description": "Review static series at identical geometry and settings except MAGMOM seeds. Require matching electron counts and method echoes.",
+                        "description": "Review static series at identical geometry and settings except MAGMOM seeds. Require matching electron counts and method echoes. With defect formation, compare distinct neutral vacancy sites from one parent; save each structure_build_defect result as defect.json beside its unchanged POSCAR.",
                     },
                     "method_readback": {
                         "type": "object", "minProperties": 1, "maxProperties": 40,

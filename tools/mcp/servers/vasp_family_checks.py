@@ -195,11 +195,11 @@ def _charge_envelope(rows, scan, refs, root: Path):
             report["sources"]["pristine"], report["atom_count_deltas"], report["method_sha256"],
             report.get("thermal_reference"),
         )
-        if reference is not None and reference != key:
-            raise ValueError("different_defect_reference_or_composition")
         observed_lattice = report["supercell_lattice_angstrom"]
         if lattice is not None and not np.allclose(lattice, observed_lattice, rtol=0, atol=1e-7):
             raise ValueError("charge_state_supercell_mismatch:" + row["label"])
+        if reference is not None and reference != key:
+            raise ValueError("different_defect_reference_or_composition")
         lattice = observed_lattice
         reference = key
         q = report["reference_inputs"]["charge_state"]
@@ -378,6 +378,57 @@ def _check_defect_band_edges(rows, evidence, pristine_directory, gap, vbm):
                 or observed_gap is None or observed_gap <= 0 or not math.isclose(observed_gap, gap, abs_tol=tolerance, rel_tol=0)
                 or not math.isclose(band["vbm"], vbm, abs_tol=tolerance, rel_tol=0)):
             raise ValueError("defect_pristine_band_edges_mismatch:" + row["label"])
+
+
+def _vacancy_comparison(rows, formation):
+    """Compare neutral static sites only after replaying each vacancy on one parent."""
+    import json
+
+    from servers.vasp_defect_source import bind
+
+    if len(rows) < 2:
+        raise ValueError("two_static_runs_required")
+    reference = None
+    energies, sites = {}, {}
+    for row in rows:
+        label = row["label"]
+        report = row["details"]["formation"]
+        inputs = report["reference_inputs"]
+        if inputs["charge_state"] or inputs.get("correction_terms_ev") or "thermal" in formation:
+            raise ValueError("site_comparison_requires_uncorrected_neutral_static_pairs")
+        defect, parent = (report["sources"][k] for k in ("defect", "pristine"))
+        key = (parent, report["atom_count_deltas"], report["method_sha256"], defect["effective_settings"])
+        if reference is not None and key != reference:
+            raise ValueError("different_defect_reference_or_composition")
+        reference = key
+        if parent["warnings"] or defect["warnings"]:
+            raise ValueError("static_readback_incomplete:" + label)
+        root = Path(row["workdir"])
+        metadata = root / "defect.json"
+        if not metadata.is_file() or metadata.is_symlink() or metadata.stat().st_size > 8_000_000:
+            raise ValueError("vacancy_builder_receipt_required:" + label)
+        data = json.loads(metadata.read_bytes())
+        receipt = data.get("builder_receipt") if isinstance(data, dict) else None
+        if (not isinstance(receipt, dict) or receipt.get("operation") != "build_defect_candidate"
+                or receipt.get("tool_backend") != "chem-structure.local-builder"
+                or not isinstance(receipt.get("operation_parameters"), dict)
+                or receipt["operation_parameters"].get("defect_type") != "vacancy"):
+            raise ValueError("vacancy_builder_receipt_required:" + label)
+        source = dict(parent_path=Path(formation["pristine_directory"]) / "POSCAR", builder_receipt=receipt)
+        bound = bind(root, source, (root / "POSCAR").read_bytes())
+        if (bound["parent_sha256"] != parent["poscar_sha256"]
+                or receipt["output_hash"] != "sha256:" + defect["poscar_sha256"]):
+            raise ValueError("defect_structure_changed:" + label)
+        site = bound["defect"]
+        if report["atom_count_deltas"] != {site["target_species"]: -1} or site["site_index"] in sites.values():
+            raise ValueError("distinct_single_vacancy_sites_required:" + label)
+        sites[label] = site["site_index"]
+        energies[label] = defect["toten_ev"]
+    minimum = min(energies.values())
+    return dict(status="review", energy_kind="TOTEN", site_indices_zero_based=sites,
+                scope="neutral vacancy differences only; common parent and reservoir terms cancel",
+                relative_mev_per_cell={k: (e-minimum)*1000 for k,e in energies.items()},
+                source_run_verified=False, final_spin_identity_verified=False)
 
 
 def _static_comparison(rows, axes=None):
@@ -634,7 +685,10 @@ def vasp_task_family_check(arguments: JsonDict) -> JsonDict:
                 batch.update(status="needs_attention", blockers=[str(exc)])
         if (compare or axes) and not retry:
             try:
-                batch["comparison"] = _static_comparison(rows, axes)
+                if compare and "formation" in shared:
+                    batch["comparison"] = _vacancy_comparison(rows, shared["formation"])
+                else:
+                    batch["comparison"] = _static_comparison(rows, axes)
             except (OSError, ValueError, KeyError, TypeError) as exc:
                 batch.update(status="needs_attention", blockers=[str(exc)])
         return batch
@@ -1703,7 +1757,10 @@ def _formation_pair(root: Path, params: JsonDict) -> JsonDict:
         if not tags or int(tags.get("NSW", "0")) != 0 or (settings is not None and settings != signature):
             raise ValueError("defect_reference_settings_mismatch")
         settings = signature
-        atoms = read_vasp(path / "POSCAR")
+        with (path / "POSCAR").open() as handle:
+            poscar_sha256 = hashlib.sha256(handle.buffer.read()).hexdigest()
+            handle.seek(0)
+            atoms = read_vasp(handle)
         if cell is not None and not np.allclose(cell, atoms.cell, rtol=0, atol=1e-7):
             raise ValueError("defect_reference_cell_mismatch")
         cell = atoms.cell
@@ -1750,6 +1807,7 @@ def _formation_pair(root: Path, params: JsonDict) -> JsonDict:
                 or (nelect is not None and not math.isclose(float(nelect), actual, abs_tol=1e-6))):
             raise ValueError("charge_state_nelect_mismatch")
         sources[role] = dict(outcar_sha256=summary["source_sha256"], nelect=actual,
+                             poscar_sha256=poscar_sha256, composition=dict(composition),
                              toten_ev=summary["total_energy_ev"], warnings=review["warnings"],
                              potential_datasets=datasets, effective_settings=readback)
     defect_potentials, pristine_potentials = (potential_signatures[role] for role in ("defect", "pristine"))
