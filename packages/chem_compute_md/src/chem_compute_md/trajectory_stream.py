@@ -3,10 +3,12 @@
 import hashlib
 import json
 from bisect import bisect_left, bisect_right
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from fractions import Fraction
 from functools import partial
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 from numpy.typing import NDArray
@@ -40,6 +42,32 @@ def xdr_discard_step(discard_ps: float, clock: Mapping[str, float] | None) -> in
     return grid_start(discard_ps, origin, dt)
 
 
+@contextmanager
+def _open_xdr(md: Any, path: str | Path) -> Iterator[Any]:
+    """Keep real source identities when MDTraj rejects non-ASCII project paths."""
+    try:
+        reader = md.open(str(path), "r")
+    except UnicodeEncodeError:
+        source = Path(path)
+        suffix = source.suffix.lower()
+        if str(path).isascii() or suffix not in {".xtc", ".trr"}:
+            raise
+        # A read-only descriptor pins this file, not a directory. No staging
+        # copy or filesystem symlink; the alias expires with the handle.
+        loader = md.formats.XTCTrajectoryFile if suffix == ".xtc" else md.formats.TRRTrajectoryFile
+        with source.open("rb") as handle:
+            alias = Path("/dev/fd") / str(handle.fileno())
+            if not alias.exists() or not alias.samefile(source):
+                raise ValueError(
+                    "MDTraj requires a verified ASCII path for this XDR file"
+                ) from None
+            with loader(str(alias), "r") as reader:
+                yield reader
+    else:
+        with reader:
+            yield reader
+
+
 def _read(stream, count, atoms, read_stats=None):
     try:
         xyz, t, s, box = stream.read(n_frames=count)[:4]
@@ -60,7 +88,7 @@ def _overlap(md, prior, current, t, atoms, chunk, read=_read):
     for path, offset, count, first, last in prior:
         if t > last:
             continue
-        with md.open(path, "r") as previous:
+        with _open_xdr(md, path) as previous:
             lo, hi = offset, offset + count
             if t > first:
                 while lo < hi:
@@ -195,7 +223,7 @@ def blocks(
         if Path(path).suffix.lower() not in {".xtc", ".trr"}:
             raise ValueError("supply ordered XTC/TRR files")
         records = check_trr_records(path, atoms) if Path(path).suffix.lower() == ".trr" else None
-        with md.open(path, "r") as f:
+        with _open_xdr(md, path) as f:
             try:
                 count = len(f)
             except IndexError as exc:
@@ -276,7 +304,7 @@ def _rolling(
                 trr = Path(path).suffix.lower() == ".trr"
                 if trr:
                     check_trr_records(path, atoms, first_only=True)
-                with md.open(path, "r") as stream:
+                with _open_xdr(md, path) as stream:
                     start = read(stream, 1, atoms)[1][0]
                 if start <= previous:
                     # A forward read can validate overlap before a torn tail
@@ -290,7 +318,7 @@ def _rolling(
                     else:
                         if trr:
                             check_trr_records(path, atoms, allow_partial=True)
-                        with md.open(path, "r") as stream:
+                        with _open_xdr(md, path) as stream:
                             skip = _overlap(
                                 md,
                                 history,
@@ -495,7 +523,7 @@ def _read_indices(path, indices, atoms, open_cursor, counters, left_time=None, c
 
     import mdtraj as md
 
-    with md.open(path, "r") as stream:
+    with _open_xdr(md, path) as stream:
         current = 0
         for index in indices:
             if index != current:
@@ -524,7 +552,7 @@ def _read_span(path, start, stop, atoms, open_cursor, counters, left_time=None, 
 
     import mdtraj as md
 
-    with md.open(path, "r") as stream:
+    with _open_xdr(md, path) as stream:
         if left_time is not None:
 
             def time_at(index):

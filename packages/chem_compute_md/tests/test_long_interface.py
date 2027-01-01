@@ -1888,3 +1888,36 @@ ALL 1
         top.write_text(top.read_text().replace("MW 4 -0.8476 0", "MW 4 -0.8476 0 MW 0 0"))
         ref["topology_sha256"] = hashlib.sha256(top.read_bytes()).hexdigest()
         assert "alchemical" in str(analyze(params))
+
+
+@pytest.mark.parametrize("suffix", ["xtc", "trr"])
+def test_unicode_project_xdr_uses_original_sources(series, tmp_path, suffix):
+    import json
+    from pathlib import Path
+
+    base, write = series
+    source = [
+        Path(write("first." + suffix, range(5))),
+        Path(write("second." + suffix, range(4, 8))),
+    ]
+    original = analyze_segments([str(p) for p in source], **base, detail="density")
+    project = tmp_path / "03_计算"
+    project.mkdir()
+    paths = [str(path.rename(project / ("生产" + path.name))) for path in source]
+    topology = Path(base["topology"]).rename(project / "输入.gro")
+    base["topology"] = str(topology)
+    before = {p: p.stat() for p in project.iterdir()}
+    first = analyze_segments(paths[:1], **base, detail="density")
+    resumed = analyze_segments(paths, **base, detail="density", resume_state=first["resume_state"])
+    reopened = analyze_segments(paths, **base, detail="density")
+    for result in (resumed, reopened):
+        assert result["duplicates_removed"] == 1
+        assert result["frames"] == original["frames"] == 8
+        assert result["sampled_geometry_sha256"] == original["sampled_geometry_sha256"]
+        assert result["C"] == original["C"] and result["N"] == original["N"]
+        assert "/dev/fd/" not in json.dumps(result)
+    assert resumed["new_frames"] == 3
+    assert {p for p in project.iterdir()} == set(before)
+    for p, previous in before.items():
+        assert p.stat().st_mode == previous.st_mode
+        assert p.stat().st_mtime_ns == previous.st_mtime_ns
