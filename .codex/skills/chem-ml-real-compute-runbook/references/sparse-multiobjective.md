@@ -123,6 +123,15 @@
 检查 table_audit 的文件摘要和 record_sample_ids，以及 energy_contrast.excluded。证据只定位到 CSV、样本与列，
 不查原始计算。保存回执后仍可按下述步骤复核四态。
 
+**按材料追查错判**：将完整回执存入项目，只传 `operation="sparse_multiobjective_v1"`、`review_only=true`、
+`previous_panel={receipt_path,expected_file_sha256}` 和 `contrast_material_id="Ni"`（用表中的 material_id）。
+读 `contrast_trace` 的 csv_sha256、reference、left、right、degeneracy_ev 和 facet_review。
+rows 仅列可配对的记录：csv_record_number 从表头 1 起计，label_columns 是两个原标签，label 是前者减后者；
+结合 reaction_context、split、fold、预测与实测方向说明**哪一面**判反，另一面可能只是对照。训练折错判不是独立测试。
+需要特征和原行时另附 `source_table={csv_path,expected_file_sha256}`，核对 source_table_checked 和 source_record。
+不附表时只读存档。表的列序、行序或内容已变，不能把旧行号套给新表；另存新版本并重新导入。
+此查询不指定复算预算，不改标签或筛选名单。
+
 已有同一主体、同一参考和同一计量口径的两条反应或过渡态标签时，仍用上面的
 `sparse_multiobjective_v1`。不要把原始总能、吸附能或不同物种的裸能量直接当作反应自由能。
 先在上游核对反应物、配平、计量单位、电荷和储库修正，固定比较阈值；不能建立共同基准时只报告不可比。

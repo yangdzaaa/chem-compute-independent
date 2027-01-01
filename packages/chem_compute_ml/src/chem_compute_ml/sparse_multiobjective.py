@@ -14,7 +14,7 @@ from pydantic import Field
 
 from chem_compute_ml.acquisition_continuation import AcquisitionBalance
 from chem_compute_ml.candidate_eligibility import ExactIdentifier, GroupKey
-from chem_compute_ml.grouped_csv import ContrastCsv, _parse
+from chem_compute_ml.grouped_csv import ContrastCsv, CsvReference, _parse
 from chem_compute_ml.grouped_regression import (
     Column,
     LabelEvidence,
@@ -963,7 +963,71 @@ def _review_covered_states(panel: JsonDict, balance: AcquisitionBalance) -> Json
     )
 
 
-def review_sparse_panel(panel: JsonDict, balance: AcquisitionBalance | None = None) -> JsonDict:
+def _contrast_trace(panel: JsonDict, material: str, source: tuple[CsvReference, bytes] | None) -> JsonDict:
+    """Project the saved evidence, never join an updated table to old predictions."""
+    audit = panel.get("table_audit", {})
+    contrast = panel.get("energy_contrast", {})
+    if "record_sample_ids" not in audit or "rows" not in contrast:
+        raise ValueError("contrast_trace_requires_saved_contrast_csv")
+    keys = [contrast["left"], contrast["right"]]
+    ids = audit["record_sample_ids"]
+    if audit["column_keys"] != keys or len(set(ids)) != len(ids) or set(ids) != panel["groups"].keys():
+        raise ValueError("contrast_trace_table_identity_mismatch")
+    layers = panel["layers"]
+    observations = {k: {r["sample_id"]: r for r in layers[k]["observations"]} for k in keys}
+    rows = []
+    for number, sid in enumerate(ids, 2):
+        point = contrast["rows"].get(sid)
+        if not point or point["material_id"] != material:
+            continue
+        labels = {}
+        for k in keys:
+            obs = observations[k][sid]
+            pin = obs["label_evidence"]
+            if (pin["artifact_sha256"] != audit["file_sha256"] or pin["observation_id"] != digest([sid, k])
+                    or obs["reaction_context"] != point["reaction_context"]):
+                raise ValueError("contrast_trace_label_mismatch")
+            labels[k] = obs["label"]
+        rows.append(dict(**point, csv_record_number=number, label_columns=labels))
+    if not rows:
+        raise ValueError("contrast_trace_no_paired_rows_for_material")
+    first = layers[keys[0]]
+    method = first["target"]["source"]
+    declarations = {k: first[k] for k in ("reference", "settings_hash", "energy_kind", "fidelity")}
+    if source is not None:
+        if source[0].expected_file_sha256 != audit["file_sha256"]:
+            raise ValueError("contrast_trace_requires_original_table")
+        table = ContrastCsv(
+            **source[0].model_dump(), method=method,
+            kind=first["observations"][0]["label_evidence"]["kind"], **declarations,
+        )
+        records, checked = _parse(
+            [Column.model_validate(c) for c in panel["features"]], table, source[1],
+            [Column.model_validate(layers[k]["target"]) for k in keys],
+        )
+        if checked["rows_sha256"] != audit["rows_sha256"] or [r["sample_id"] for r in records] != ids:
+            raise ValueError("contrast_trace_source_records_mismatch")
+        for row in rows:
+            raw = records[row["csv_record_number"] - 2]
+            if (raw["labels"] != row["label_columns"] or raw["material_id"] != material
+                    or any(raw[k] != v for k, v in row["reaction_context"].items())):
+                raise ValueError("contrast_trace_source_label_mismatch")
+            row["source_record"] = raw
+    return dict(
+        **declarations, method=method, material_id=material, csv_sha256=audit["file_sha256"],
+        **{k: contrast[k] for k in ("left", "right", "operation", "unit", "degeneracy_ev")},
+        rows=rows, source_table_checked=source is not None,
+        **({"features": panel["features"]} if source is not None else {}),
+        facet_review=[item for item in contrast["facet_review"] if item["material_id"] == material],
+        scope="Paired observations only. CSV records count the header as 1. Train predictions are out of fold. "
+              "CSV identity is not verification of calculations, activity or generalization.",
+    )
+
+
+def review_sparse_panel(
+    panel: JsonDict, balance: AcquisitionBalance | None = None, *, material: str | None = None,
+    source: tuple[CsvReference, bytes] | None = None,
+) -> JsonDict:
     """Review the retained split and budget, never generate a new fit or acquisition."""
     inventory = {}
     for key in panel["layers"]:
@@ -983,13 +1047,14 @@ def review_sparse_panel(panel: JsonDict, balance: AcquisitionBalance | None = No
     return dict(
         source_receipt_sha256=panel["receipt_sha256"], label_inventory=inventory,
         **({"contrast_review": _review_covered_states(panel, balance)} if balance else {}),
+        **({"contrast_trace": _contrast_trace(panel, material, source)} if material is not None else {}),
         expansion=panel["expansion"], joint_test=panel["joint_test"], needs_labels=panel["needs_labels"],
         retained_plan=({k: plan[k] for k in (
             "status", "remaining_before_plan", "planned_cost", "remaining_after_plan", "cost_unit", "selected",
         )} if plan else None),
         scope="Review only. Labels can be retained even without an evaluable model. Hold means no model-based "
               "narrowing; any retained selection is for missing measurements only. Not a new budget, validation "
-              "or authorization. Declared groups and observation pins checked; original files not reread.",
+              "or authorization. Declared groups and observation pins checked; original calculation files not reread.",
     )
 
 

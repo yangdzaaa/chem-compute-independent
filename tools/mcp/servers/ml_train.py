@@ -566,6 +566,9 @@ def tools() -> list[ToolSpec]:
                 " paired observation reaction_context match. Supply degeneracy_ev before evaluation;"
                 " omit objectives to disable ranks. Inspect energy_contrast.facet_review for same-material "
                 "branch switches, sign errors and unresolved facets by sample ID. Not a new budget. "
+                "On review_only with a saved contrast CSV, set contrast_material_id to trace paired labels, "
+                "CSV record numbers and sign errors. Optional source_table={csv_path,expected_file_sha256} "
+                "checks the original bytes. Request separately from budget review. "
                 "For a saved contrast without completion, add contrast_review_budget={cost_unit:covered_states,"
                 "total,spent,reserved} to review_only=true. contrast_review.selected audits existing labels "
                 "in four-state training bundles only, not held-out groups or missing labels. "
@@ -777,6 +780,8 @@ def _evaluation_schema() -> JsonDict:
                 type="object", title="SparsePanelReview", additionalProperties=False,
                 properties=dict(operation={"const": "sparse_multiobjective_v1"}, review_only={"const": True},
                                 previous_panel=SavedRegression.model_json_schema(),
+                                contrast_material_id={"type": "string", "minLength": 1},
+                                source_table=CsvReference.model_json_schema(),
                                 contrast_review_budget=AcquisitionBalance.model_json_schema()),
                 required=["operation", "previous_panel", "review_only"],
             ))
@@ -1168,12 +1173,22 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                     parent = previous_sparse_panel(project, raw["previous_panel"]) if "previous_panel" in raw else None
                     if "review_only" in raw:
                         allowed = {"operation", "previous_panel", "review_only", "contrast_review_budget"}
+                        allowed.update({"contrast_material_id", "source_table"})
                         if raw["review_only"] is not True or not parent or set(raw) - allowed:
                             raise ValueError("sparse_review_requires_only_previous_panel")
                         balance = (AcquisitionBalance.model_validate(raw["contrast_review_budget"])
                                    if "contrast_review_budget" in raw else None)
-                        return _preview_result(operation, mode, receipt=review_sparse_panel(parent, balance),
-                                               independent_validation=False)
+                        material = raw.get("contrast_material_id")
+                        if material is not None and balance is not None:
+                            raise ValueError("contrast_trace_separate_from_budget_review")
+                        content = None
+                        if "source_table" in raw:
+                            table_ref = CsvReference.model_validate(raw["source_table"])
+                            if not material:
+                                raise ValueError("contrast_trace_requires_material_and_original_table")
+                            content = (table_ref, read_table(project, table_ref))
+                        review = review_sparse_panel(parent, balance, material=material, source=content)
+                        return _preview_result(operation, mode, receipt=review, independent_validation=False)
                     if "completion_preview" in raw:
                         return _preview_result(operation, mode, receipt=sparse_preview(project, raw, parent))
                     table_audit = None

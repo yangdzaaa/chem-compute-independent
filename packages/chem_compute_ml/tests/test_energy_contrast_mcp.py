@@ -369,7 +369,20 @@ def test_paired_csv_keeps_ids_missing_and_common_holdout(
                               kind="electronic_structure", energy_kind="reaction_energy"),
         ))
 
-    receipt = invoke()["receipt"]
+    output = invoke()
+    receipt = output["receipt"]
+    saved = project / "paired.json"
+    saved.write_text(json.dumps(output))
+    query = dict(
+        operation="sparse_multiobjective_v1", review_only=True, contrast_material_id="Ni",
+        previous_panel=dict(receipt_path=str(saved), expected_file_sha256=hashlib.sha256(saved.read_bytes()).hexdigest()),
+    )
+    source = dict(csv_path=str(path), expected_file_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+    trace = ml(dict(query, source_table=source))["receipt"]["contrast_trace"]
+    assert trace["degeneracy_ev"] == .01 and trace["reference"] == "shared"
+    assert [r["csv_record_number"] for r in trace["rows"]] == [4, 5]
+    assert trace["rows"][0]["label_columns"] == {"NHO": 1, "NOH": 3}
+    assert trace["rows"][0]["source_record"]["facet"] == "111"
     paired = receipt["energy_contrast"]
     assert paired["rows"]["s0"]["label"] == 1 and paired["excluded"] == {"s1": ["missing:NHO"]}
     assert receipt["folds"]["s0"] == receipt["folds"]["s1"]
@@ -377,5 +390,8 @@ def test_paired_csv_keeps_ids_missing_and_common_holdout(
     assert receipt["table_audit"]["source_verified"] is False
     rows.reverse()
     assert invoke()["receipt"]["energy_contrast"] == paired
+    assert "grouped_csv_digest_mismatch" in ml(dict(query, source_table=source))["message"]
+    archived = ml(query)["receipt"]["contrast_trace"]
+    assert not archived["source_table_checked"] and archived["csv_sha256"] == source["expected_file_sha256"]
     rows[0]["NHO_unit"] = "meV"
     assert "grouped_csv_unit_mismatch" in invoke()["message"]
