@@ -1377,7 +1377,8 @@ def _repair_summary(records, closed):
     for key in sorted(groups):
         history = [groups[key][number] for number in sorted(groups[key])]
         last = history[-1]
-        complete = last.get("followup_complete") is True and last["attempt"] == len(history)
+        missing = last["attempt"] - len(history)
+        complete = last.get("followup_complete") is True and not missing
         if _unresolved_record(last):
             complete = False
         if last.get("followup_until_s") is not None:
@@ -1390,7 +1391,9 @@ def _repair_summary(records, closed):
             recurred = True
         elif complete and all(r.get("recurred") is False for r in history):
             recurred = False
-        costs = _stats(history, "core_hours")
+        # Missing retry receipts have unknown cost, not zero. Keep the observed
+        # charge as a lower bound even when the follow-up window has elapsed.
+        hours = _cost_bounds(history, "core_hours", not missing)
         faults.append(
             dict(
                 fault_id=last["fault_id"],
@@ -1400,17 +1403,25 @@ def _repair_summary(records, closed):
                 followup_until_s=last.get("followup_until_s"),
                 accepted=decision if complete else None,
                 recurred=recurred,
-                core_hours=None if costs["unknown"] else costs["sum"],
+                missing_attempts=missing,
+                core_hours=hours[1],
+                core_hours_bounds=hours,
                 intervention_seconds=_cost_bounds(history, "human_s", complete),
             )
         )
+    missing_total = sum(f["missing_attempts"] for f in faults)
+    observed_hours = _stats(attempts, "core_hours")
     return {
         "attempts": len(attempts),
+        "missing_attempts": missing_total,
         "faults": faults,
         "pending": sum(not f["followup_complete"] for f in faults),
         "scientific_success": _outcomes([f["accepted"] for f in faults], closed),
         "same_failure": _outcomes([f["recurred"] for f in faults], closed),
-        "core_hours": _stats(attempts, "core_hours"),
+        "core_hours": observed_hours,
+        "core_hours_bounds": _cost_bounds(
+            attempts, "core_hours", closed and not missing_total, exact=observed_hours
+        ),
         "intervention_seconds": _stats(attempts, "human_s"),
         "intervention_seconds_bounds": _cost_bounds(
             attempts, "human_s", closed and all(f["followup_complete"] for f in faults)

@@ -1787,6 +1787,23 @@ def test_receipt_types_and_repair_followup_replay_stdio(tmp_path):
         assert complete["diagnostics"]["timeout"]["intervention_seconds_bounds"] == [3, 3]
         assert complete["repairs"]["scientific_success"]["final_rate"] == 1
         assert complete["repairs"]["core_hours"]["sum"] == 6
+        assert complete["repairs"]["core_hours_bounds"] == [6, 6]
+
+        first = dict(repair, recurred=True, accepted=False)
+        third = dict(last, attempt=3)
+        gap = report(repairs=[third, first, third])["efficiency"]["repairs"]
+        fault, = gap["faults"]
+        assert gap["attempts"] == 2 and gap["missing_attempts"] == fault["missing_attempts"] == 1
+        assert gap["core_hours"]["sum"] == 6 and fault["core_hours"] is None
+        assert gap["core_hours_bounds"] == fault["core_hours_bounds"] == [6, None]
+        assert gap["scientific_success"]["final_rate"] is None
+        assert gap["same_failure"]["final_rate"] == 1
+
+        filled = report(repairs=[third, first, last, third])["efficiency"]["repairs"]
+        assert filled["missing_attempts"] == 0 and filled["faults"][0]["core_hours"] == 8
+        assert filled["core_hours_bounds"] == [8, 8]
+        assert filled["scientific_success"]["final_rate"] == 1
+        assert filled["same_failure"]["final_rate"] == 1
         assert complete["workflows"][0]["reused"] == ["g"]
 
 
