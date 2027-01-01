@@ -1424,3 +1424,67 @@ def paired_export(args, comparisons, aligned, abc=None):
     aligned["scope"] = (
         "Screening observations only. Direct DFT arm, independent acceptance and measured costs are not inferred."
     )
+
+
+def review_initial_screen(batch):
+    """Review a single ordered local screen without fabricating a DFT reference."""
+    from ase import Atoms
+    from ase.constraints import FixAtoms
+
+    from chem_compute_ml.adsorption import describe, force_metrics
+    from chem_compute_ml.mlp_fitting_data import MlpGeometry
+
+    predictions = batch["initial_predictions"]
+    group, policy = batch["comparison_group"], batch["adsorption"]
+    if not is_identifier(group) or not isinstance(predictions, dict) or not 2 <= len(predictions) <= 16:
+        raise ValueError("expected_one_screen_of_two_to_sixteen_candidates")
+    frames, rows, identity = {}, [], None
+    for key, ml in predictions.items():
+        source = _initial_source({"candidate_id": key}, ml)
+        geo = MlpGeometry.model_validate(ml["geometry"])
+        mask = np.asarray(ml["active_mask"])
+        size = len(geo.species)
+        if (
+            not is_identifier(key) or not is_identifier(ml["weight_ref"])
+            or len(geo.positions_angstrom) != size or not raw_prediction(ml, size)
+            or mask.shape != (size, 3) or mask.dtype != bool or not np.all(mask == mask[:, :1])
+            or not compatible_energy_units(ml) or not isfinite(ml["energy_ev"])
+            or isinstance(ml["energy_ev"], bool)
+        ):
+            raise ValueError("invalid_initial_screen_frame")
+        signature = (
+            source["manifest_sha256"], source["receipt_sha256"], source["atom_identity_sha256"],
+            ml["weight_ref"], ml["weights_sha256"],
+            geo.species, geo.pbc, geo.cell_angstrom, mask.tobytes(),
+        )
+        if identity is not None and signature != identity:
+            raise ValueError("initial_screen_batch_or_atom_layout_mismatch")
+        identity = signature
+        fixed = np.flatnonzero(~mask[:, 0]).tolist()
+        atoms = Atoms(geo.species, positions=geo.positions_angstrom, cell=geo.cell_angstrom,
+                      pbc=geo.pbc, constraint=FixAtoms(indices=fixed))
+        try:
+            geometry = describe(atoms, policy)
+            metrics = force_metrics(atoms, policy, ml["forces_ev_per_angstrom"])
+        except (IndexError, ZeroDivisionError, np.linalg.LinAlgError) as exc:
+            raise ValueError("invalid_initial_screen_geometry_or_policy") from exc
+        frames[key] = dict(
+            source=source, fixed_indices=fixed, active_dof=int(mask.sum()),
+            anchors=geometry["anchors"], incomplete=geometry["incomplete"],
+            contacts=geometry["contacts"], normal=metrics["normal"], advice=metrics["advice"],
+        )
+        for basis in ("raw", "active"):
+            part = metrics[basis]
+            frames[key][basis] = {
+                field: part[field] for field in ("adsorbate", "slab", "surface", "layers", "net", "normal")
+            }
+            frames[key][basis]["anchor_forces"] = [
+                dict(index=i, species=geo.species[i], vector=part["forces"][i]) for i in geometry["anchors"]
+            ]
+        rows.append(dict(ml, status="ok", model=ml["weight_ref"], comparison_group=group, candidate_id=key))
+    return dict(
+        comparison_group=group, frames=frames, adsorption=policy, force_unit="eV/angstrom",
+        atom_index_base=0, species=list(geo.species),
+        scope="Submitted single points only. Contact-based anchors may be incomplete. "
+              "Energy ranking is not a force threshold or DFT validation. Electronic state unverified.",
+    ), rows

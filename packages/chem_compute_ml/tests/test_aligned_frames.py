@@ -2130,3 +2130,46 @@ def test_bad_frame(call, key):
     assert not any(
         c.get("dft_check", {}).get("status") == "compared" for c in result["comparisons"]
     )
+
+
+def test_initial_screen_preserves_ranking_and_splits_constrained_forces(call):
+    predictions = {}
+    for key, height in (("far", 4), ("near", 2)):
+        forces = [[0, 0, -5], [0, 0, 2], [0, 0, 3]]
+        ml = dict(
+            weight_ref="screen", weights_sha256=label_digest("screen"),
+            geometry=dict(
+                species=["Cu", "Cu", "O"], pbc=[True, True, False],
+                positions_angstrom=[[0, 0, 0], [2, 0, 0], [0, 0, height]],
+                cell_angstrom=[[6, 0, 0], [0, 6, 0], [0, 0, 12]],
+            ),
+            active_mask=[[False]*3, [True]*3, [True]*3],
+            force_basis="raw", forces_ev_per_angstrom=forces, force_unit="eV/angstrom",
+            energy_ev=height, energy_unit="eV",
+            screening_source=dict(
+                candidate_id=key, forces_sha256=label_digest(forces),
+                atom_identity_sha256=label_digest("ordered"), structure_sha256=label_digest(key),
+                manifest_sha256=label_digest("manifest"), receipt_sha256=label_digest("receipt"),
+            ),
+        )
+        predictions[key] = dict(ml, screening_sha256=label_digest(ml))
+    args = dict(result_rows=[], top_k=1, initial_screen=dict(
+        comparison_group="Cu2O", initial_predictions=predictions,
+        adsorption=dict(adsorbate_indices=[2], ranges={"Cu-O": [0.8, 1.2]}),
+    ))
+    review = call(args)
+    assert review["comparisons"][0]["dft_review"]["candidate_ids"] == ["near"]
+    frames = review["initial_screen"]["frames"]
+    assert frames["far"]["raw"]["anchor_forces"] == []
+    near = frames["near"]
+    assert near["active_dof"] == 6 and near["fixed_indices"] == [0]
+    assert near["raw"]["slab"]["atom"] == 0 and near["active"]["slab"]["atom"] == 1
+    assert near["raw"]["anchor_forces"] == [dict(index=2, species="O", vector=[0, 0, 3])]
+    predictions["near"]["forces_ev_per_angstrom"].reverse()
+    assert call(args)["blockers"] == ["initial_screening_prediction_mismatch"]
+    predictions["near"]["forces_ev_per_angstrom"].reverse()
+    ml = predictions["near"]
+    ml["screening_source"]["atom_identity_sha256"] = label_digest("swapped")
+    del ml["screening_sha256"]
+    ml["screening_sha256"] = label_digest(ml)
+    assert call(args)["blockers"] == ["initial_screen_batch_or_atom_layout_mismatch"]

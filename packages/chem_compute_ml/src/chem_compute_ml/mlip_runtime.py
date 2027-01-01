@@ -377,6 +377,23 @@ def tools() -> list[ToolSpec]:
                         "candidate_id strings. Match DFT and screen IDs without numeric conversion. "
                         "Keep one weight digest, head, model_modal and config_sha256 per model within each group.",
                     },
+                    "initial_screen": object_schema(
+                        {
+                            "comparison_group": {"type": "string"},
+                            "initial_predictions": {
+                                "type": "object", "minProperties": 2, "maxProperties": 16,
+                                "description": "Set result_rows=[]; pass intact initial_predictions from one "
+                                "structure screen (same atom IDs and fixed atoms; up to 128 atoms). "
+                                "Ranks only these single points, not the full manifest.",
+                            },
+                            "adsorption": {
+                                "type": "object", "required": ["adsorbate_indices"],
+                                "description": "Shared zero-based mlip_score_structure adsorption policy. "
+                                "Use ranges to identify anchors. Review raw and active forces by candidate.",
+                            },
+                        },
+                        required=["comparison_group", "initial_predictions", "adsorption"],
+                    ),
                     "atomic_delta_page": object_schema(
                         {
                             side: object_schema({

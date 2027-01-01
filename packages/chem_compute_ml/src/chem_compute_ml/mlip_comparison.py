@@ -98,6 +98,15 @@ def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:
             if arguments.get("result_rows") or set(arguments) - {"result_rows", "atomic_detail_page"}:
                 raise ValueError("atomic_detail_page_requires_standalone_read")
             return read_atomic_results(arguments["atomic_detail_page"])
+        if "initial_screen" in arguments:
+            from chem_compute_ml.aligned_validation import review_initial_screen
+
+            if arguments.get("result_rows") or set(arguments) - {
+                "result_rows", "initial_screen", "top_k", "tie_tolerance_ev",
+            }:
+                raise ValueError("initial_screen_requires_standalone_review")
+            audits["initial_screen"], mapped = review_initial_screen(arguments["initial_screen"])
+            arguments = dict(arguments, result_rows=mapped)
         if "abc_plan" in arguments:
             from chem_compute_ml.aligned_validation import plan_branches
 

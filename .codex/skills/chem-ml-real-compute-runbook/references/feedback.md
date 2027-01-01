@@ -138,3 +138,9 @@
 - 传入验证集预测回执时，若冻结表按分组列连接后只有一组（如同一轨迹的相邻帧），`metric_evidence` 和预算 `round_decision` 会标注 `validation_scope=single_group_descriptive_only`，保留实测值和阈值，但 `meets_target=null`。仍可在预算内选样；不要把预算耗尽或同轨迹低误差解释为独立达标。未标注本身也不能证明独立。
 - 可选 `baseline` 含同口径的 `metric`、`value`、`direction`（`minimize` 或 `maximize`）及 `evidence_ref`。评估指标未优于基线，或至少两轮有序前列与当前及独立复核完全一致时，读取 `snapshot.bridge.round_decision.stop_reason`，停止派发。成本、基线和独立复核由调用方提供，需自行核实证据可比性。没有复核时省略 `stability`。
 - 恢复时先用 `ml_train_validate_ranking` 重放原快照及摘要，刷新费用、在途与失效名单后再重新排名。重放历史预算不能证明当前仍有余额。分组原则见 [GroupKFold](https://scikit-learn.org/stable/modules/generated/sklearn.model_selection.GroupKFold.html)，成本建模可参考 [BoTorch](https://botorch.org/docs/tutorials/cost_aware_bayesian_optimization/)。这里采用确定性预算筛选，不估算成本模型。
+
+### 还没有 DFT 参考时，按初始力复核同组成构型
+
+在同一批结构单点筛选中用 `initial_force_ids` 指定候选。将返回的 `initial_predictions` 字典原样传给 `mlip_compare_model_agreement` 的 `initial_screen.initial_predictions`，同级给出 `comparison_group` 和 `adsorption`（与 `mlip_score_structure` 的零基索引、法向和接触范围约定相同）。顶层给 `result_rows=[]`、`top_k`。只比较此次传入的 2–16 个同一收据、晶胞、元素顺序、原子身份与固定原子一致的单点，每帧至多 128 原子。要求全固定或全自由原子，不猜部分自由度的投影基。
+
+按候选 ID 关联 `comparisons[].model_comparisons[模型].ranking` 和 `initial_screen.frames[ID]`。核对 `source` 中的结构、原子身份和力摘要。对照原始力 `raw` 和去除固定原子贡献后的 `active`，分别读吸附物、基底、表面、各层统计以及 `anchor_forces`（接触的吸附物原子）。未指定完整接触范围时查 `incomplete`；锚点空列表不等于零力。能量排名不因力而重排，不代表 DFT 已验证或授权补算。
