@@ -2,7 +2,7 @@
 
 import math
 import re
-from typing import Any
+from typing import Any, BinaryIO
 
 _MOLECULES_PER_NM3_PER_MOLAR = 0.602214076
 
@@ -223,6 +223,27 @@ def packing(spec, coordinate):
     )
 
 
+def check_gro_numbers(source: BinaryIO) -> None:
+    """Catch nonfinite literals that editconf and grompp can pass through into a TPR.
+
+    Only inspect numeric columns of the initial GRO frame. Leave other format
+    checks to the readers. In particular a title, residue or atom can contain NAN.
+    """
+    source.readline()
+    try:
+        count = int(source.readline())
+    except ValueError:
+        return
+    for index, line in enumerate(source):
+        values = line[20:] if index < count else line
+        lower = values.lower()
+        if b"nan" in lower or b"inf" in lower:
+            where = f"atom {index + 1} position or velocity" if index < count else "box"
+            raise ValueError(f"nonfinite GRO {where}; check the packing output before grompp")
+        if index >= count:
+            break
+
+
 def topology_check(
     coordinate, topology, recipe=None, cutoff_nm=None, *, verify_packmol_positions=False
 ):
@@ -374,6 +395,8 @@ def _inspect_topology(
         if recipe or verify_packmol_positions:
             raise ValueError("Packmol molecule and coordinate checks require GRO/TOP")
         return _inspect_amber(coordinate_path, top_path, cutoff_nm, prepare_run, charge_audit)
+    with coordinate_path.open("rb") as source:
+        check_gro_numbers(source)
     gro = GromacsGroFile(coordinate)
     frames = gro.getNumFrames()
     if frames != 1 and not (frames > 1 and legacy_gro_verification):

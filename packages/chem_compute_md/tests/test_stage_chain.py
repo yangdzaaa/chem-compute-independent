@@ -270,3 +270,68 @@ def test_resume(tmp_path):
 @pytest.mark.parametrize("options", [{"seeds": [1, 1]}, {"resume": "em"}, {"mdp": {}}])
 def test_invalid(options):
     assert plan(**options)["status"] == "BLOCK"
+
+
+def test_nonfinite_gro_project_and_staged_guard(tmp_path, monkeypatch):
+    from packages.chem_compute_core.tests._mcp_router_helpers import load_chem_mcp_server
+    from packages.chem_compute_md.tests.test_gromacs_pipeline_submit import request
+
+    root = tmp_path / "project"
+    root.mkdir()
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "evidence"))
+    monkeypatch.setenv("CHEM_COMPUTE_EXECUTION_MODE", "assist")
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(root))
+    server = load_chem_mcp_server()
+    tools = server.build_tools("compute")
+    pipeline = request(root, root)["pipeline"]
+    (root / "system.top").write_text("fixture\n")
+    gro = root / "input.gro"
+    before_grompp, _, _ = plan()["pipeline"]["replicas"][0]["bash"].partition("gmx grompp")
+
+    def prepare(task):
+        return server.invoke_mcp_tool(
+            "compute",
+            "chem_compute_project_prepare",
+            tools,
+            dict(
+                task_id=task,
+                execute=True,
+                input_path=gro.name,
+                engine="md",
+                backend="local",
+                parameters=dict(gromacs_pipeline=pipeline),
+                deffnm="heat",
+                task_family="gromacs_staged_pipeline",
+                resources=dict(
+                    nodes=1, ntasks=1, partition="local", walltime="00:05:00", mem="256M"
+                ),
+            ),
+        )
+
+    def guard():
+        return subprocess.run(
+            ["bash", "-ec", before_grompp], cwd=root, capture_output=True, text=True, check=False
+        )
+
+    # Title and identifiers can contain NaN / Inf without invalidating a GRO.
+    valid = (
+        "nanostructure information\n1\n"
+        "    1NAN    INF    1   0.500   0.600   0.700  0.0000  0.0000  0.0000\n"
+        " 2.00000 2.00000 2.00000\n"
+    )
+    for task, original, bad in (
+        ("position", "   0.500", "     nan"),
+        ("velocity", "  0.0000", "    -Inf"),
+        ("cell", " 2.00000", "     NAN"),
+    ):
+        broken = valid.replace(original, bad, 1)
+        gro.write_text(broken)
+        response = prepare(task)
+        assert "nonfinite GRO" in str(response), str(response)[:600]
+        failure = guard()
+        assert failure.returncode == 67 and "INVALID_GRO_NUMBERS" in failure.stderr
+        assert gro.read_text() == broken
+        assert not (root / "r7_em.mdp").exists()
+    gro.write_text(valid)
+    assert prepare("finite")["payload"]["status"] == "prepared"
+    assert guard().returncode == 0

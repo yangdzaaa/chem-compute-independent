@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 from collections.abc import Callable
 from pathlib import Path
@@ -90,7 +91,10 @@ class MdProjectEngine(NativeProjectEngine):
             coordinate, topology = pipeline["coordinate"], pipeline["topology"]
             if not all(contents.get(name) for name in (coordinate, topology)):
                 raise ValueError("gromacs_pipeline_coordinates_or_topology_missing")
+            from chem_compute_md.solution import check_gro_numbers
+
             workflow = _workflow(pipeline)
+            check_gro_numbers(io.BytesIO(contents[coordinate]))
             blockers = resource_blockers(arguments)
             return {
                 "blockers": [],

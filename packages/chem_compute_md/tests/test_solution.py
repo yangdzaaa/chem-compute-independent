@@ -511,7 +511,7 @@ def test_packmol_periodic_contacts_in_preflight(tmp_path, monkeypatch):
     def review(x, box="2 2 2", enabled=True):
         gro.write_text(
             "test\n2\n    1ARG     AR    1   0.010   0.500   0.500\n"
-            + f"    2ARG     AR    2   {x:.3f}   0.500   0.500\n {box}\n"
+            + f"    2ARG     AR    2{x:8.3f}   0.500   0.500\n {box}\n"
         )
         args = dict(
             system_asset_ref="cell",
@@ -527,6 +527,11 @@ def test_packmol_periodic_contacts_in_preflight(tmp_path, monkeypatch):
         )
         return reply["result"]
 
+    # gmx editconf can return success with a NaN copied from a packed PDB.
+    for enabled in (False, True):
+        invalid = review(float("nan"), enabled=enabled)
+        assert invalid["status"] == "BLOCK"
+        assert "openmm" not in invalid and not invalid["runnable_system_verified"]
     for x, d in [(0.01, 0), (1.99, 0.02), (0.198, 0.188)]:
         result = review(x)
         assert result["status"] == "BLOCK"

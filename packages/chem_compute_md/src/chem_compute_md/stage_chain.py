@@ -491,6 +491,13 @@ def stage_plan(options, coordinate, topology):
                     [
                         f"test -s {gro}",
                         f"if compgen -G '{base}.*' >/dev/null; then echo '{base}: output exists' >&2; exit 66; fi",
+                        # GROMACS can copy NaN coordinates into a valid-looking TPR.
+                        # Check only GRO numeric fields; atom names and titles are opaque.
+                        "LC_ALL=C awk 'NR==2 {n=$1+3} NR>=3 && NR<=n {"
+                        "v=(NR==n ? $0 : substr($0,21)); "
+                        "if (tolower(v) ~ /nan|inf/) {print FILENAME, NR; exit 1} "
+                        "if (NR==n) exit}' "
+                        f"{gro} >&2 || {{ echo {base}_INVALID_GRO_NUMBERS >&2; exit 67; }}",
                         f"printf '%s' {shlex.quote(source)} > {base}.mdp",
                         f"gmx grompp -f {base}.mdp -c {gro} -r {gro} -p {topology}{state} -po {base}.processed.mdp -pp {base}.processed.top -o {base}.tpr",
                         f"{input_hashes} > {base}.sha256",
