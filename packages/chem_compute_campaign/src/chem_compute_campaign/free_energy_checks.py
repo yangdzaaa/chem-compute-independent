@@ -349,9 +349,9 @@ def reaction_identity_issue(row: Mapping[str, object]) -> str | None:
                 or evidence.get("hydrogen_transfers")
             ):
                 return "target_reaction_identity_unverified"
-        summary = source.get("summary")
-        if isinstance(summary, Mapping) and (issue := species_metric_issue(summary)):
-            return issue
+        for selected in (source.get("summary"), source.get("selected_frame")):
+            if isinstance(selected, Mapping) and (issue := species_metric_issue(selected)):
+                return issue
         if (source.get("acceptance_withdrawn", False) is not False
                 or str(source.get("state", "")).strip().lower() in {"withdrawn", "retracted", "revoked"}):
             return "reference_acceptance_withdrawn"

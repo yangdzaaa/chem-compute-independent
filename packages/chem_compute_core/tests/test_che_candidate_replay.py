@@ -431,3 +431,49 @@ def test_one_verified_table_feeds_two_networks_and_replays_changed_receipt(inter
         assert "dependency_failed" in str(blocked[key]["caveats"])
         assert not blocked[key]["required_followups"]
     assert predict(source, 0.01) == baseline
+
+
+def test_desorbed_selected_frame_stays_an_observation_not_an_adsorption_label(interface, tmp_path):
+    from test_modeling_offline_handoffs import _example, _router
+
+    batch, free = interface
+    initial, final = tmp_path / "POSCAR", tmp_path / "CONTCAR"
+    initial.write_text(
+        "H on Cu\n1\n12 0 0\n0 12 0\n0 0 24\nCu H\n2 1\nCartesian\n"
+        "3 3 4\n6 3 4\n3 3 5.5\n"
+    )
+    final.write_text(initial.read_text().replace("3 3 5.5", "3 3 9.5"))
+    policy = _example("structure_adsorption_batch_preflight", "oh_endpoints", tmp_path)["adsorption"]
+    with _router(tmp_path) as run:
+        frame = run("structure_adsorption_preflight", dict(
+            structure_path=str(final), adsorbate_indices=[2], slab_indices=[0, 1],
+            reference=dict(path=str(initial), target_indices=[0, 1, 2]), adsorption=policy,
+        ))
+    assert "contact_loss_check_desorption" in frame["endpoint_identity"]["events"], frame["endpoint_identity"]
+    assert frame["endpoint_identity"]["retain_original_label"] is False
+
+    args = components()
+    point = args["states"][0]["static_sources"]["adsorbed"]
+    point["attempts"] = [frame]
+    point["source"] = {"selected_frame": dict(
+        original_species_metric_eligible=True,
+        endpoint_identity=dict(classification="intact", retain_original_label=True,
+                               original_species_status="declared_checks_passed",
+                               changes=[], evidence_gaps=[], geometry_blockers=[]),
+    )}
+    clean = free(args)
+    assert clean["status"] == "ok"
+    point["source"] = {"selected_frame": frame}
+    changed = free(args)
+    raw = batch([item("raw", point)])["details"]["raw"]["required_followups"][0]
+    assert changed["status"] == "blocked" and not changed.get("rows")
+    assert raw["energy_ev"] == point["energy_ev"]
+    assert raw["original_species_metric_eligible"] is False
+    args["states"][0]["static_sources"]["adsorbed"] = raw
+    assert free(args)["status"] == "blocked"
+    replay = deepcopy(clean)
+    replay["rows"][0]["static_sources"]["adsorbed"]["source"] = point["source"]
+    details = batch([item("lost", network(replay), "microkinetics"),
+                     item("good", network(clean), "microkinetics")])["details"]
+    assert details["lost"]["status"] == "BLOCK"
+    check_prediction(details["good"]["required_followups"][0], clean)

@@ -293,6 +293,8 @@ def test_selected_species_change_blocks_inventory_table_and_free_energy(invoke):
         *(dict(identity_review=change) for change in altered),
         dict(selected_frame=dict(altered[0], excluded_from_target=True, target_graph_eligible=False)),
         dict(selected_frame=dict(acceptance_withdrawn=True)),
+        dict(selected_frame={"retain_original_label": False}),
+        dict(selected_frame={"parsed": {"original_species_metric_eligible": False}}),
         dict(species_screen={"balanced": False}),
         dict(selected_frame={"status": "proton_transfer_suspected", "balanced": True}),
         dict(selected_frame={"frame_sha256": "b" * 64}),
