@@ -251,6 +251,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     """Resolve existing molecular logs, never an executable project step."""
     from chem_compute_campaign.research_goal_classification import (
         _ambient_population_review,
+        _bond_mode_inventory,
         _imaginary_mode_review,
         _molecular_output_inventory,
         _optimized_conformer_review,
@@ -372,11 +373,14 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
             or scope.get("backend", "local") != "local"
             or ("log_path" in scope) == ("local_outputs" in scope)):
         return None
+    modes = kind == "spectroscopy" and len(sources) == 2 and _bond_mode_inventory(question)
+    if modes and len({Path(v) for v in sources.values() if isinstance(v, str)}) != 2:
+        return None
     unspecified_shift = False
     if not any((inventory, imaginary, irc, reuse, stability, scan)) and not re.search(
         r"红外|(?<![a-z0-9_])(?:infrared|ir)(?![a-z0-9_])", question,
     ):
-        if not batch or not _peak_shift_inventory(question):
+        if not batch or not (modes or _peak_shift_inventory(question)):
             return None
         unspecified_shift = True
     if not stability and re.search(r"自由能|gibbs|free energy", question):
@@ -395,7 +399,8 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     solvent_logs = []
     conditions: JsonDict = {}
     for label, path in sources.items():
-        if not isinstance(path, str) or not path.lower().endswith((".log", ".out")):
+        hess = modes and isinstance(path, str) and path.lower().endswith(".hess")
+        if not hess and (not isinstance(path, str) or not path.lower().endswith((".log", ".out"))):
             if not batch or stability or reuse or irc:
                 return None
             routes[label] = {"reason": "local_log_path_required" if inventory else "local_ir_log_path_required"}
@@ -403,6 +408,14 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         try:
             with files.open_binary(path) as stream:
                 engine = _quantum_stream_engine(stream)
+                if hess:
+                    # Identify the container only; the native importer validates the mode table.
+                    stream.seek(0)
+                    sections = set(re.findall(
+                        rb"(?m)^[ \t]*\$(atoms|vibrational_frequencies|normal_modes)[ \t]*\r?$",
+                        stream.read(16 * 1024 * 1024).lower(),
+                    ))
+                    engine = "orca" if engine is None and len(sections) == 3 else None
                 if (log_pair or solvent_inventory) and not conflicts and engine is None and requested in (None, "pyscf"):
                     stream.seek(0)
                     header = stream.read(16384)
@@ -660,6 +673,25 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         return next(iter(routes.values()))
     if not any("import_request" in route for route in routes.values()):
         return None
+    if modes:
+        ready = all("import_request" in r and (r["import_request"]["engine"] == "gaussian"
+                    or r["import_request"]["source_path"].lower().endswith(".hess")) for r in routes.values())
+        return {
+            "server": "visualization", "tool": "visualization_molecular_analysis",
+            "independent_sources": routes, "comparison_performed": False,
+            "spectrum_kind_confirmed": not unspecified_shift,
+            **({"mode_template": {"operation": "ir", "parameters": {
+                "fwhm": 10, "stretch_comparison": {"comparison_kind": "mode"}}}} if ready else {}),
+            "next_action": (
+                "按标签分别调用 import_request 核实来源和频率段。ir 在此仅复核振动对应,不推定红外活性。"
+                + ("获准后将两份分别存到新的 output_path。用 mode_template,左文档填 path,右文档填 "
+                   "parameters.stretch_comparison.path。按两侧 data.atomnos 与几何核实左侧零基 bond 和从左到右的"
+                   "完整 atom_map,填入 stretch_comparison。键或原子对应不唯一不猜。仅 stretch_review 为 "
+                   "candidate 时查看两侧 index、投影、重叠、mass_changes 与右减左未缩放波数差,不按峰序配对。"
+                   if ready else "先查 reason;需 Gaussian 频率日志或含原子、频率和模式的 ORCA .hess,不能用 .out 替代。")
+                + "缺方向或质量、模式混合时分列报告。核实电荷、自旋、模型及介质,不把波数差直接归因。"
+            ),
+        }
     if unspecified_shift and not all("import_request" in r for r in routes.values()):
         return None
     stretch = ""

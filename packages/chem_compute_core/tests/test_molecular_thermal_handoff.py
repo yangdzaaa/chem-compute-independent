@@ -10473,16 +10473,39 @@ def test_orca_hess_reweight_mapped_stretch_against_ase(analysis):
         " Atom     2 has atomic number  1 and mass   1.00000\n"
         " Atom     3 has atomic number  9 and mass   19.00000\n Normal termination of Gaussian 16\n"
     )
-    call(operation="import", engine="gaussian", source_path="other.log", output_path="other.json")
-    pair = dict(path="other.json", atom_map=[0, 1, 2], comparison_kind="mode")
-    result = compare(**pair)
+    plan = call(tool="chem_compute_research_orchestrate", research_question="这两份计算里的 O-H 是同一个峰吗",
+                available_resources={"local_outputs": dict(a="oh.hess", b="other.log")}, execute=True)
+    assert not plan["side_effects_executed"] and not plan["plan"]["steps"]
+    assert "analysis_handoff" in plan, plan["plan"]["research_task_kinds"]
+    handoff = plan["analysis_handoff"]
+    assert not handoff["comparison_performed"] and not handoff["spectrum_kind_confirmed"]
+    numbers = []
+    for label in ("a", "b"):
+        route = handoff["independent_sources"][label]
+        numbers.append(call(**route["import_request"])["document"]["data"]["atomnos"])
+        call(**route["import_request"], output_path=f"pair-{label}.json")
+    left, right = numbers
+    assert sorted(left) == sorted(right) == [1, 8, 9]  # Only one of each element here.
+    template = handoff["mode_template"]
+    pair = template["parameters"]["stretch_comparison"]
+    assert pair == dict(comparison_kind="mode")  # No guessed atom map, bond or mode numbers.
+    pair.update(path="pair-b.json", atom_map=[right.index(z) for z in left],
+                bond=[left.index(8), left.index(1)])
+    result = call(**template, path="pair-a.json")
     review = result["stretch_review"]
     assert review["status"] == "candidate", review
     assert not review["mass_changes"] and review["absolute_cartesian_overlap"] > .99
     assert (review["left"]["index"], review["right"]["index"]) == (8, 1)
     assert review["delta_frequency_cm1"] == pytest.approx(3100 - reference.get_frequencies().real[-1])
-    assert compare("weighted", **pair)["stretch_review"]["status"] == "unassigned"
-    assert compare(path="other.json", atom_map=[0, 1, 2])["stretch_review"]["status"] == "unassigned"
+    assert call(**template, path="weighted.json")["stretch_review"]["status"] == "unassigned"
+    assert compare(path="pair-b.json", atom_map=[0, 1, 2])["stretch_review"]["status"] == "unassigned"
+
+    (root / "empty.hess").write_text("$atoms\n0\n$end\n")
+    partial = call(tool="chem_compute_research_orchestrate", research_question="这两份输出里的伸缩峰能对应吗?",
+                   available_resources={"local_outputs": dict(a="empty.hess", b="other.log")})["analysis_handoff"]
+    assert "mode_template" not in partial
+    assert "reason" in partial["independent_sources"]["a"]
+    assert "import_request" in partial["independent_sources"]["b"]
 
 
 def _formamide_endpoint(last, *, reorder=False):

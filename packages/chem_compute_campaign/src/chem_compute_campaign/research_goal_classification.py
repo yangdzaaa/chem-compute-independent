@@ -542,6 +542,8 @@ def _classify_goal(user_goal_text: str) -> _GoalClassification:
         matches = [("conformer_screening", "molecular_system", ("candidate_geometries",))]
     if not matches and _imaginary_mode_review(goal):
         matches.append(("spectroscopy", "molecular_system", ("imaginary_mode_review",)))
+    if not matches and _bond_mode_inventory(goal):
+        matches.append(("spectroscopy", "molecular_system", ("stretch_identity",)))
     if not matches and _peak_shift_inventory(goal):
         matches.append(("spectroscopy", "molecular_system", ("spectral_peak_shift",)))
     water_sp_reuse = (
@@ -681,6 +683,16 @@ def _classify_goal(user_goal_text: str) -> _GoalClassification:
             ),
         },
         target_properties=properties,
+    )
+
+
+def _bond_mode_inventory(goal: str) -> bool:
+    """An explicit bond and a peak correspondence question, not a request to compute."""
+    return bool(
+        re.search(r"伸缩|(?<![a-z])(?:[chonspf]|cl|br)\s*[-\u2010-\u2014\u2212]\s*(?:[chonspf]|cl|br)(?![a-z])|\bstretch(?:ing)?\b", goal)
+        and re.search(r"峰|振动|模式|\b(?:peaks?|modes?|bands?)\b", goal)
+        and re.search(r"同一|相同|对应|配对|匹配|\b(?:same|match(?:ing)?|correspond\w*)\b", goal)
+        and not _new_quantum_run_requested(goal)
     )
 
 
