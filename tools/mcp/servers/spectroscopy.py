@@ -25,7 +25,9 @@ def tools() -> list[ToolSpec]:
         ToolSpec(
             "spectroscopy_broaden_ir",
             "Generate Gaussian-broadened IR data on x_min + i*step through x_max inclusive "
-            "when aligned. Peak intensities are heights, not integrated areas.",
+            "when aligned. Peak intensities are heights, not integrated areas. "
+            "Omitting intensity uses height 1 for a position preview, not predicted IR strength. "
+            "Check warnings for peak centers outside the sampled grid.",
             object_schema(
                 {
                     "peaks": {"type": "array", "items": {"type": "object"}},
@@ -164,9 +166,24 @@ def spectroscopy_broaden_ir(arguments: JsonDict) -> JsonDict:
                 {"blockers": ["invalid_spectrum_peak"]}, status="BLOCK", side_effect_level="P0_readonly"
             )
         xy.append([x, y])
-    return boundary(
-        {"xy": xy, "point_count": len(xy)}, status="ok", side_effect_level="P0_readonly"
-    )
+    # Preserve exploratory curves, but distinguish supplied intensities (even zero)
+    # from placeholders and report peaks whose centers are outside the actual grid.
+    result = {"xy": xy, "point_count": len(xy), "warnings": []}
+    for warning, indices in (
+        ("missing_intensity_unit_height_preview",
+         (i for i, peak in enumerate(peaks) if "intensity" not in peak)),
+        ("peak_center_outside_sampled_grid",
+         (i for i, (freq, _) in enumerate(values) if not xy[0][0] <= freq <= xy[-1][0])),
+    ):
+        sample = []
+        count = 0
+        for count, index in enumerate(indices, 1):
+            if count <= 16:
+                sample.append(index)
+        if count:
+            result["warnings"].append(warning)
+            result[warning] = {"count": count, "first_indices_zero_based": sample}
+    return boundary(result, status="ok", side_effect_level="P0_readonly")
 
 
 def spectroscopy_export_xy(arguments: JsonDict) -> JsonDict:

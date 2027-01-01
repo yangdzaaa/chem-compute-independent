@@ -61,15 +61,34 @@ def test_local_output(interface, tmp_path, engine, text, energy):
         assert "energy_after_backend_termination" in result["caveats"]
 
 
-def test_pyscf_real_dft_fragment_and_output_through_mcp(interface, tmp_path):
-    """Optional integration: export, run and read back through one MCP session."""
-    import json
+@pytest.fixture
+def pyscf_mcp(tmp_path):
     from importlib.util import find_spec
 
-    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+    from _mcp_test_helpers import initialize_mcp, start_mcp_server
 
     if find_spec("pyscf") is None:
         pytest.skip("Requires PySCF in main-python")
+    process = start_mcp_server("compute", env_overrides={
+        "HOME": str(tmp_path), "PYSCF_CONFIG_FILE": "", "PYSCF_EXT_PATH": "",
+        "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path), "PYSCF_DISABLE_EVAL": "1",
+        "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1",
+    })
+
+    try:
+        initialize_mcp(process)
+        yield process
+    finally:
+        process.communicate(timeout=20)
+
+
+def test_pyscf_real_dft_fragment_and_output_through_mcp(interface, tmp_path, pyscf_mcp):
+    """Optional integration: export, run and read back through one MCP session."""
+    import json
+
+    from _mcp_test_helpers import call_mcp_tool
+
+    process = pyscf_mcp
     sample = dict(
         interface, source="synthetic-hydrogen-scan", topology="H2", target="dft",
         exports=["pyscf"], charge=0, spin=0, pbc=[False] * 3,
@@ -77,11 +96,6 @@ def test_pyscf_real_dft_fragment_and_output_through_mcp(interface, tmp_path):
     for i, frame in enumerate(sample["frames"]):
         frame["symbols"] = ["H", "H"]
         frame["positions"][1][0] = 0.073 + i * 0.001  # nm
-    process = start_mcp_server("compute", env_overrides={
-        "HOME": str(tmp_path), "PYSCF_CONFIG_FILE": "", "PYSCF_EXT_PATH": "",
-        "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path), "PYSCF_DISABLE_EVAL": "1",
-        "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1", "OPENBLAS_NUM_THREADS": "1",
-    })
 
     def request(index, **extra):
         return call_mcp_tool(
@@ -90,19 +104,17 @@ def test_pyscf_real_dft_fragment_and_output_through_mcp(interface, tmp_path):
                           handoff=dict(sample, **extra))}, index,
         )
 
-    try:
-        initialize_mcp(process)
-        first = request(2)["required_followups"][0]
-        fragment = first["fragments"]["pyscf"]
-        assert fragment["atom"][1][1][0] == pytest.approx(0.74)
-        catalog = call_mcp_tool(process, "chem_compute_list_tools", {"query": "分子单点能"}, 3)
-        candidate = next(tool for tool in catalog["tools"] if "PySCF" in tool["description"])
-        route = dict(server=candidate["server"], tool=candidate["name"])
-        assert route == dict(server="local-runtime", tool="local_run_python_env")
-        # Pass the exported molecule and explicit model as data, never interpolated code.
-        args = dict(env_id="main-python", workdir=str(tmp_path), timeout_seconds=120,
-                    args=[json.dumps(fragment), "pbe", "def2-svp"], expected_outputs=["h2.log"],
-                    code="""
+    first = request(2)["required_followups"][0]
+    fragment = first["fragments"]["pyscf"]
+    assert fragment["atom"][1][1][0] == pytest.approx(0.74)
+    catalog = call_mcp_tool(process, "chem_compute_list_tools", {"query": "分子单点能"}, 3)
+    candidate = next(tool for tool in catalog["tools"] if "PySCF" in tool["description"])
+    route = dict(server=candidate["server"], tool=candidate["name"])
+    assert route == dict(server="local-runtime", tool="local_run_python_env")
+    # Pass the exported molecule and explicit model as data, never interpolated code.
+    args = dict(env_id="main-python", workdir=str(tmp_path), timeout_seconds=120,
+                args=[json.dumps(fragment), "pbe", "def2-svp"], expected_outputs=["h2.log"],
+                code="""
 import hashlib, json, sys
 from pathlib import Path
 from pyscf import __version__, dft, gto
@@ -122,35 +134,115 @@ if not solver.converged:
 print(json.dumps(dict(energy=energy, version=__version__,
                       sha256=hashlib.sha256(Path("h2.log").read_bytes()).hexdigest())))
 """)
-        run = call_mcp_tool(process, "chem_compute_call_tool", dict(route, arguments=args), 4)
-        assert run["call_status"] == run["result_status"] == "ok", run
-        output = run["result"]
-        assert output["exit_code"] == 0 and output["artifacts"][0]["exists"]
-        details = json.loads(output["stdout"])
-        energy = details["energy"]
-        assert details["version"] and energy == pytest.approx(-1.16002128, abs=1e-6)
-        path = output["artifacts"][0]["path"]
+    run = call_mcp_tool(process, "chem_compute_call_tool", dict(route, arguments=args), 4)
+    assert run["call_status"] == run["result_status"] == "ok", run
+    output = run["result"]
+    assert output["exit_code"] == 0 and output["artifacts"][0]["exists"]
+    details = json.loads(output["stdout"])
+    energy = details["energy"]
+    assert details["version"] and energy == pytest.approx(-1.16002128, abs=1e-6)
+    path = output["artifacts"][0]["path"]
 
-        def read(index, entry):
-            receipt = dict(path=path, sha256=details["sha256"],
-                           fragment_sha256=entry["fragment_sha256"]["pyscf"], exit_code=output["exit_code"])
-            return request(index, output_files={"pyscf": receipt})
+    def read(index, entry):
+        receipt = dict(path=path, sha256=details["sha256"],
+                       fragment_sha256=entry["fragment_sha256"]["pyscf"], exit_code=output["exit_code"])
+        return request(index, output_files={"pyscf": receipt})
 
-        result = read(5, first)
-        assert result["status"] == "ok", result["caveats"]
-        row = result["required_followups"][0]["observations"]["pyscf"]
-        assert row["source_value"] == pytest.approx(energy, abs=1e-12)
-        assert row["source_unit"] == "Ha" and row["printed_input_check"] == "matched"
-        assert row["printed_model"] == {"method": "RKS", "basis": "def2-svp", "xc": "pbe"}
-        assert not row["scientific_qualification"] and not result["can_promote_to_success"]
-        # Both caller-supplied hashes are current, but the log belongs to the original state.
-        sample["spin"] = 2
-        wrong_state = read(7, request(6)["required_followups"][0])
-        assert "pyscf_input_state_mismatch" in wrong_state["caveats"]
-        sample["spin"] = 0
-        sample["frames"][1]["positions"][1][0] = 0.12
-        wrong_geometry = read(9, request(8)["required_followups"][0])
-        assert wrong_geometry["status"] == "BLOCK" and not wrong_geometry["required_followups"]
-        assert "pyscf_input_geometry_mismatch" in wrong_geometry["caveats"]
-    finally:
-        process.communicate(timeout=20)
+    result = read(5, first)
+    assert result["status"] == "ok", result["caveats"]
+    row = result["required_followups"][0]["observations"]["pyscf"]
+    assert row["source_value"] == pytest.approx(energy, abs=1e-12)
+    assert row["source_unit"] == "Ha" and row["printed_input_check"] == "matched"
+    assert row["printed_model"] == {"method": "RKS", "basis": "def2-svp", "xc": "pbe"}
+    assert not row["scientific_qualification"] and not result["can_promote_to_success"]
+    # Both caller-supplied hashes are current, but the log belongs to the original state.
+    sample["spin"] = 2
+    wrong_state = read(7, request(6)["required_followups"][0])
+    assert "pyscf_input_state_mismatch" in wrong_state["caveats"]
+    sample["spin"] = 0
+    sample["frames"][1]["positions"][1][0] = 0.12
+    wrong_geometry = read(9, request(8)["required_followups"][0])
+    assert wrong_geometry["status"] == "BLOCK" and not wrong_geometry["required_followups"]
+    assert "pyscf_input_geometry_mismatch" in wrong_geometry["caveats"]
+
+
+def test_pyscf_water_optimization_to_frequency_preview_via_mcp(tmp_path, pyscf_mcp):
+    """A nonstationary water molecule must not acquire a minimum or IR intensities by default."""
+    import json
+
+    from _mcp_test_helpers import call_mcp_tool
+
+    process = pyscf_mcp
+
+    def invoke(request_id, server, tool, **arguments):
+        reply = call_mcp_tool(process, "chem_compute_call_tool",
+                              dict(server=server, tool=tool, arguments=arguments), request_id)
+        assert reply["call_status"] == reply["result_status"] == "ok", reply
+        return reply["result"]
+
+    found = call_mcp_tool(process, "chem_compute_list_tools", {"query": "分子优化 频率"}, 6)
+    candidate = next(row for row in found["tools"] if row["name"] == "local_run_python_env")
+    assert "PySCF" in candidate["description"]
+
+    def calculate(request_id, limit):
+        run = invoke(request_id, candidate["server"], candidate["name"],
+                     env_id="main-python", workdir=str(tmp_path), timeout_seconds=120,
+                     args=[str(limit)], code="""
+import json, sys
+import numpy as np
+from scipy.optimize import minimize
+from pyscf import __version__, gto, scf
+from pyscf.hessian.thermo import harmonic_analysis
+
+water = gto.M(atom=[("O",(0,0,0)), ("H",(1.1,0,0)), ("H",(-0.2,0.95,0))],
+          unit="Angstrom", basis="def2-svp", charge=0, spin=0, parse_arg=False, verbose=0)
+def evaluate(x):
+    mol = water.set_geom_(x.reshape(-1,3), unit="Bohr", inplace=False)
+    mf = scf.RHF(mol)
+    mf.conv_tol = 1e-12
+    mf.kernel()
+    if not mf.converged:
+        raise RuntimeError("SCF not converged")
+    return mf, mf.nuc_grad_method().kernel().ravel()
+
+def value_gradient(x):
+    mf, grad = evaluate(x)
+    return mf.e_tot, grad
+
+x0 = water.atom_coords(unit="Bohr").ravel()
+gtol = 1e-6
+opt = minimize(value_gradient, x0, method="BFGS", jac=True,
+           options=dict(gtol=gtol, maxiter=int(sys.argv[1])))
+mf, grad = evaluate(opt.x)
+row = dict(version=__version__, model="RHF", basis=mf.mol.basis, spin=mf.mol.spin,
+       charge=mf.mol.charge, energy_ha=mf.e_tot, iterations=opt.nit,
+       optimizer_converged=bool(opt.success), max_gradient_ha_bohr=abs(grad).max(),
+       positions_angstrom=mf.mol.atom_coords(unit="Angstrom").tolist())
+if opt.success and abs(grad).max() <= gtol:
+    modes = harmonic_analysis(mf.mol, mf.Hessian().kernel(), imaginary_freq=False)
+    row.update(frequencies_cm1=modes["freq_wavenumber"].tolist(),
+               masses_u=mf.mol.atom_mass_list(isotope_avg=True).tolist())
+print(json.dumps(row, allow_nan=False))
+""")
+        assert run["exit_code"] == 0
+        return json.loads(run["stdout"])
+
+    partial = calculate(2, 1)
+    assert not partial["optimizer_converged"] and "frequencies_cm1" not in partial
+    final = calculate(3, 40)
+    assert final["optimizer_converged"] and final["max_gradient_ha_bohr"] <= 1e-6
+    assert final["energy_ha"] < partial["energy_ha"]
+    assert final["version"] and (final["model"], final["basis"]) == ("RHF", "def2-svp")
+    assert final["charge"] == final["spin"] == 0
+    modes = final["frequencies_cm1"]
+    assert len(modes) == 3 and min(modes) > 0
+    assert modes == pytest.approx([1750.37, 4148.58, 4244.72], abs=1)
+    peaks = [dict(frequency=f) for f in modes]
+    clipped = invoke(4, "spectroscopy", "spectroscopy_broaden_ir", peaks=peaks, step=20, fwhm=50)
+    assert clipped["peak_center_outside_sampled_grid"]["first_indices_zero_based"] == [1, 2]
+    preview = invoke(5, "spectroscopy", "spectroscopy_broaden_ir",
+                     peaks=peaks, x_min=1000, x_max=5000, step=20, fwhm=50)
+    assert preview["point_count"] == 201
+    assert preview["missing_intensity_unit_height_preview"]["count"] == 3
+    assert "peak_center_outside_sampled_grid" not in preview["warnings"]
+    assert "missing_intensity_unit_height_preview" in preview["warnings"]

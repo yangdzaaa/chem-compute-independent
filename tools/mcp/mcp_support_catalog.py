@@ -201,8 +201,8 @@ def local_runtime_tools(_handlers: dict[str, Any]) -> list[ToolSpec]:
         ToolSpec(
             name="local_run_python_env",
             description=(
-                "Run code, script or module in a registered Python environment. For a molecular single "
-                "point (分子单点能), PySCF is an option if installed. "
+                "Run code, script or module in registered Python. Optional PySCF if installed: molecular "
+                "single point, optimization and frequency (分子单点能、分子优化与频率). "
                 "Choose exactly one entry point and an existing absolute workdir. Verify model support; "
                 "pass geometry as data, not code. No automatic installation or engine selection."
             ),

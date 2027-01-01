@@ -76,6 +76,12 @@ prepare an explicit revision. Do not substitute a sibling POSCAR.
 - 将核实的原子符号和数值坐标、单位、电荷、`spin=2S` 作为 JSON 数据随 `args` 传给固定库调用，绝不拼接用户文本为代码。例中两 H 相距 0.74 Å，电荷和 spin 均为 0，可用 `gto.Mole.build(parse_arg=False, verbose=4, ...)`、`dft.RKS` 和明确的泛函与基组。不要把此闭壳层示例套给开壳层。无需为独立分子伪造轨迹。
 - 独占新建日志，核对退出码、`solver.converged`、打印结构、模型、总能量和单位，保留版本与日志摘要。若已有 `chem_compute_campaign_plan_followups` 的 `fragments.pyscf`，复用它，并把日志路径、SHA-256、片段摘要和退出码放回原 `handoff.output_files.pyscf` 核对 `printed_input_check`。单点不证明极小值，也不是自由能。
 
+### 优化到谐频
+
+以气相中性单重态水为例，若目标是低成本核查几何和振动模式，可在上述已核验的本地环境运行 PySCF 的 RHF/def2-SVP（不代替用户指定方法）。优化全部原子的笛卡尔坐标时，SciPy BFGS 用 Bohr，返回每一步的 SCF 总能量和解析梯度（Ha/Bohr）。逐步检查 SCF 收敛。用最终几何重新计算梯度并核对优化器退出原因；只达到迭代上限时保留几何和诊断，不判为极小值。
+
+在同一终态和模型上算 `mf.Hessian().kernel()`，用 `pyscf.hessian.thermo.harmonic_analysis(..., imaginary_freq=False)` 投影平移和转动，保留带符号波数与所用质量。非线性水分子应有 3 个振动模式；梯度收敛且三者显著为正才支持该模型下的局部极小值。谐频不是实测峰位，未计算偶极导数就没有 IR 强度。只作峰位示意时可将 `freq_wavenumber` 按 `frequency` 交给 `spectroscopy_broaden_ir`，按全体峰位选择范围，不要假定 4000 cm⁻¹ 足够；缺强度的单位峰高不可拿来比强弱。
+
 ## Preserve Research Intent Before Project Tasks
 
 Match the operation before selecting an engine. Keep explicit exclusions in the

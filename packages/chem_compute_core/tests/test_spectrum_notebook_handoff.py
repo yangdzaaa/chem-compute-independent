@@ -16,6 +16,17 @@ def test_decimal_spectrum_grid_preserves_endpoint_and_spacing():
     assert broaden(dict(params, x_min=1e16, x_max=1e16 + 2, step=1))["status"] == "BLOCK"
 
 
+def test_preview_marks_missing_heights_and_centers_beyond_last_sample():
+    broaden = load_mcp_module("servers.spectroscopy").spectroscopy_broaden_ir
+    params = dict(x_min=0, x_max=11, step=5, fwhm=1)
+    peaks = [dict(frequency=0, intensity=0), dict(frequency=5), dict(frequency=11, intensity=2)]
+    row = broaden(dict(params, peaks=peaks))
+    assert row["status"] == "ok" and row["xy"][1][1] == pytest.approx(1)
+    assert row["missing_intensity_unit_height_preview"]["first_indices_zero_based"] == [1]
+    assert row["peak_center_outside_sampled_grid"]["first_indices_zero_based"] == [2]
+    assert not broaden(dict(params, peaks=peaks[:1]))["warnings"]
+
+
 @pytest.mark.parametrize("row", [[1], [1, 2, 3], [None, 1], ["x", 1], [1, float("nan")]])
 def test_xy_rejects_incomplete_or_extra_values_before_writing(tmp_path, row):
     export = load_mcp_module("servers.spectroscopy").spectroscopy_export_xy
