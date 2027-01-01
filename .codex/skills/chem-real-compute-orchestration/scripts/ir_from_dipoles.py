@@ -50,13 +50,26 @@ def replay(spec):
     log, matrix = spec["log"], spec["hessian"]
     record = json.loads(read(log).splitlines()[-1])
     dipoles = json.loads(read(spec["dipoles"]))
-    check(dipoles["inputs"] == {p: spec["sha256"][p] for p in (log, matrix)}, "unlinked dipoles")
-    model = {k: record[k] for k in ("method", "basis", "charge", "spin")}
+    selected = "directions" in spec
+    source = spec["directions"] if selected else matrix
+    check(dipoles["inputs"] == {p: spec["sha256"][p] for p in (log, source)}, "unlinked dipoles")
+    state = record["final"] if selected else record
+    model = dict(method=record["method"], basis=record["basis"], charge=state["charge"], spin=state["spin"])
     check(model == spec["model"] and record["converged"] is True, "model or convergence mismatch")
     n = len(record["initial"]["atom"])
     masses = array(record["masses"], (n,))
     check(n >= 2 and (masses > 0).all(), "positive masses required")
-    coords = array(record["final_A"], (n, 3)) / BOHR
+    if selected:
+        initial = record["initial"]
+        check(
+            state["unit"] == initial["unit"] == "Angstrom"
+            and all(initial[k] == state[k] for k in ("charge", "spin"))
+            and [a[0] for a in initial["atom"]] == [a[0] for a in state["atom"]],
+            "changed state, atom order or units",
+        )
+        coords = array([a[1] for a in state["atom"]], (n, 3)) / BOHR
+    else:
+        coords = array(record["final_A"], (n, 3)) / BOHR
     h = array(np.load(io.BytesIO(read(matrix)), allow_pickle=False), (n, n, 3, 3))
     check(np.allclose(h, h.transpose(1, 0, 3, 2), atol=1e-6), "asymmetric Hessian")
 
@@ -74,10 +87,23 @@ def replay(spec):
         and np.allclose(freq, array(record["frequencies_cm1"], freq.shape), atol=1e-4, rtol=0),
         "check geometry, masses, frequencies and minimum",
     )
-    rows = sorted(dipoles["rows"], key=lambda row: row["mode_1based"])
-    check(len(rows) == len(freq), "incomplete dipole series")
+    if selected:
+        # A selected-mode receipt pins the directions file, not the Hessian.
+        # Link both through the actual vector and the recomputed frequencies.
+        directions = array(np.load(io.BytesIO(read(source)), allow_pickle=False), (len(freq), n, 3))
+        index = dipoles["mode_1based"]
+        check(type(index) is int and 1 <= index <= len(freq), "invalid selected mode")
+        check(
+            np.allclose(directions[index - 1], array(dipoles["q"], (n, 3)), atol=1e-8, rtol=0),
+            "dipole direction mismatch",
+        )
+        rows = [(index - 1, dipoles)]
+    else:
+        series = sorted(dipoles["rows"], key=lambda row: row["mode_1based"])
+        check(len(series) == len(freq), "incomplete dipole series")
+        rows = enumerate(series)
     lines = []
-    for i, row in enumerate(rows):
+    for i, row in rows:
         q = modes["norm_mode"][i]
         given = array(row["q"], q.shape)
         check(
@@ -93,6 +119,18 @@ def replay(spec):
             f"mode {i + 1}: step-sensitive dipole derivative",
         )
         lines.append(dict(mode_1based=i + 1, frequency=float(row["wavenumber_cm1"]), km_mol=values[0][1]))
+    if selected or "fwhm" in spec:
+        width = float(array(spec.get("fwhm"), ()))
+        check(width > 0, "positive common FWHM in cm^-1 required")
+        # spectroscopy_broaden_ir takes Gaussian heights, not integrated areas.
+        area = width * np.sqrt(np.pi / (4 * np.log(2)))
+        peaks = [dict(frequency=r["frequency"], intensity=float(r["km_mol"] / area)) for r in lines]
+        return dict(
+            model=model, sha256=spec["sha256"], lines=lines, total_modes=len(freq),
+            scope="selected_mode_only" if selected else "all_harmonic_modes",
+            normalized=False, population_weighted=False, area_unit="km/mol",
+            broaden_arguments=dict(peaks=peaks, fwhm=width),
+        )
     top = max(line["km_mol"] for line in lines)
     peaks = [
         dict(frequency=line["frequency"], intensity=line["km_mol"] / (top or 1)) for line in lines

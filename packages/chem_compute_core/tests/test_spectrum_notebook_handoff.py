@@ -185,3 +185,58 @@ def test_replay_ir_skill_pairs_dipoles_with_signed_modes(tmp_path, monkeypatch):
     Path("opt.log").write_text("different geometry")
     with pytest.raises(ValueError, match="digest mismatch"):
         check()
+
+
+def test_selected_dipole_receipt_preserves_area_without_promoting_to_full_ir(tmp_path, monkeypatch):
+    import hashlib
+    import runpy
+    from pathlib import Path
+
+    pytest.importorskip("pyscf")
+    import numpy as np
+    from pyscf import gto
+    from pyscf.data.nist import BOHR
+    from pyscf.hessian.thermo import harmonic_analysis
+
+    skill = Path(__file__).resolve().parents[3] / ".codex/skills/chem-real-compute-orchestration"
+    replay = runpy.run_path(str(skill / "scripts/ir_from_dipoles.py"))["replay"]
+    broaden = load_mcp_module("servers.spectroscopy").spectroscopy_broaden_ir
+    monkeypatch.chdir(tmp_path)
+    # Synthetic positive Hessian, three projected vibrations and only one dipole record.
+    atoms = [["O", [0, 0, 0]], ["H", [1, 0, 0]], ["H", [0, .97, 0]]]
+    state = dict(atom=atoms, charge=0, spin=0, unit="Angstrom")
+    model = dict(method="synthetic", basis="spring", charge=0, spin=0)
+    mol = gto.M(atom=atoms, basis="sto-3g", verbose=0, parse_arg=False)
+    h = np.diag(np.arange(1., 10.) / 10).reshape(3, 3, 3, 3).transpose(0, 2, 1, 3)
+    modes = harmonic_analysis(mol, h, mass=np.array([16., 1., 1.]), imaginary_freq=False)
+    freq = modes["freq_wavenumber"].tolist()
+    Path("r.json").write_text(json.dumps(dict(method="synthetic", basis="spring", converged=True,
+        initial=state, final=state, frequencies_cm1=freq, masses=[16, 1, 1])))
+    np.save("h.npy", h)
+    np.save("q.npy", modes["norm_mode"])
+    pins = {p: hashlib.sha256(Path(p).read_bytes()).hexdigest() for p in ("r.json", "q.npy")}
+    receipt = dict(inputs=pins, mode_1based=2, wavenumber_cm1=freq[1], q=modes["norm_mode"][1].tolist(),
+                   values=[dict(step_bohr_sqrt_u=t, plus_D=[0, t*BOHR, 0], minus_D=[0, -t*BOHR, 0],
+                                km_mol=999) for t in (.001, .002)])
+
+    def review(width):
+        Path("d.json").write_text(json.dumps(receipt))
+        digests = {p: hashlib.sha256(Path(p).read_bytes()).hexdigest() for p in (*pins, "h.npy", "d.json")}
+        return replay(dict(log="r.json", hessian="h.npy", dipoles="d.json", directions="q.npy",
+                           model=model, sha256=digests, fwhm=width))
+
+    for width in (10, 20):
+        result = review(width)
+        assert result["scope"] == "selected_mode_only" and result["total_modes"] == 3
+        assert not result["normalized"] and not result["population_weighted"]
+        line, = result["lines"]
+        assert line["mode_1based"] == 2 and line["km_mol"] == pytest.approx(42.255)
+        spectrum = broaden(dict(result["broaden_arguments"], x_min=freq[1]-80, x_max=freq[1]+80, step=.25))
+        x, y = np.array(spectrum["xy"]).T
+        assert np.trapezoid(y, x) == pytest.approx(line["km_mol"])
+    receipt["mode_1based"] = 1
+    with pytest.raises(ValueError, match="direction mismatch"):
+        review(20)
+    receipt["inputs"] = {}
+    with pytest.raises(ValueError, match="unlinked dipoles"):
+        review(20)

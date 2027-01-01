@@ -130,6 +130,10 @@ prepare an explicit revision. Do not substitute a sibling POSCAR.
 
 把已核三文件原样置于授权干净工作目录；用现有 `local_run_python_env` 选有 PySCF 的环境，code 只传已审核的上述 Skill 脚本全文，不加载项目代码。args 仅一个 JSON 字符串，字段 `log,hessian,dipoles` 取三个本地文件名，`sha256` 为三文件名到原回执摘要的映射，`model` 为原方法记录中的 `method,basis,charge,spin`。检查退出码与 stdout 未截断，失败按提示复核缺项、模式混合或步长敏感性，不按排序凑对。保留返回的 `lines`（cm⁻¹、km/mol）和来源，直接将 `peaks` 传入 `spectroscopy_broaden_ir`，统一半高宽、覆盖所有峰位；`spectroscopy_export_xy` 导出的是相对曲线，另记展宽与单位，不是实测吸光度。
 
+**两构象已有频率与偶极，想对比强度而非各谱归一。** 逐构象按上述方式复核，给脚本显式传相同正数 `fwhm` (cm⁻¹)。保留原始 `lines`；将每次返回的 `broaden_arguments` 原样交给 `spectroscopy_broaden_ir`，仅另补两边相同的 `x_min,x_max,step`，不要再改线宽或把 km/mol 当峰高。脚本将面积除以 FWHM × √(π/(4 ln 2)) 得到高斯峰高；保留相同纵轴和足够宽、足够密的网格，复核每条曲线积分与所含强度之和。导出 XY 后以完整四边框叠图。标明模型、波数与展宽，纵轴为强度密度 (km/mol)/(cm⁻¹)。没有布居权重，不从文件数推简并度。
+
+若只补了**选定模式**的偶极，仍用同一脚本，另给 `directions`（全套 PySCF norm_mode 数值 .npy，形状为模式数 × N × 3）并绑定四份摘要。此时 `log` 是末帧 JSON，包含 `method,basis,converged,masses,frequencies_cm1` 和各含 `atom,unit,charge,spin` 的 `initial,final`（坐标 Å，unit=Angstrom）。`dipoles` 是单个上述模式对象，含 `inputs` 绑定 log 与 directions，`q` 符号须与所存方向一致。核对 Hessian 重对角化与两档差分。输出 `scope=selected_mode_only` 表示仅有这一支线，不能冒充完整谱；不同构象须按对应键及位移核对，勿凭相同模式号认领。不同模型、物种或质量不可归因为单纯构象效应。
+
 ## Preserve Research Intent Before Project Tasks
 
 Match the operation before selecting an engine. Keep explicit exclusions in the
