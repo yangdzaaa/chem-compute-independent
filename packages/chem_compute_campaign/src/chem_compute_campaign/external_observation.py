@@ -39,7 +39,45 @@ def fragment_hash(value):
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def _parse(engine, text, count):
+def _pyscf_input(text, fragment):
+    """Cross-check PySCF Mole.dump_input (verbosity 4), not just two caller-supplied hashes."""
+    before, _, after = text.partition("converged SCF energy")
+    if "[INPUT]" in after:
+        raise ValueError("pyscf_input_after_result")
+    if "[INPUT]" not in before:
+        # A terse SCF line remains an observation, not proof of which molecule ran.
+        return {"printed_input_check": "unavailable"}
+    if fragment is None:
+        raise ValueError("pyscf_input_fragment_required")
+    atoms = fragment["atom"]
+    expected = {
+        "num. atoms": len(atoms), "charge": fragment["charge"],
+        "spin (= nelec alpha-beta = 2S)": fragment["spin"],
+    }
+    for label, value in expected.items():
+        fields = re.findall(r"^\[INPUT\] " + re.escape(label) + r" = ([^\n]*)$", before, re.M)
+        if fields != [str(value)]:
+            raise ValueError("pyscf_input_state_mismatch")
+    rows = re.findall(r"^\[INPUT\][ \t]*([0-9]+[ \t]+[^\n]*)$", before, re.M)
+    if len(rows) != len(atoms):
+        raise ValueError("pyscf_input_geometry_incomplete")
+    for index, (line, (symbol, coords)) in enumerate(zip(rows, atoms, strict=True), 1):
+        fields = line.split()
+        if (len(fields) < 6 or fields[:2] != [str(index), symbol] or fields[5] != "AA"
+                or not all(math.isclose(float(x), y, rel_tol=0, abs_tol=1e-10)
+                           for x, y in zip(fields[2:5], coords, strict=True))):
+            raise ValueError("pyscf_input_geometry_mismatch")
+    # Report printed model labels only. Neither these nor the geometry check
+    # establish the adequacy of the model for a particular question.
+    model = {}
+    for label, key in (("method", "method"), ("basis", "basis"), ("XC functionals", "xc")):
+        values = re.findall(r"^" + label + r" = ([A-Za-z0-9_+*(),./-]{1,100})$", before, re.M)
+        if len(values) == 1:
+            model[key] = values[0]
+    return {"printed_input_check": "matched", "printed_model": model}
+
+
+def _parse(engine, text, count, *, pyscf_fragment=None):
     if re.search(
         r"SCF run NOT converged|convergence NOT achieved|SCF not converged|^ERROR:",
         text,
@@ -104,14 +142,15 @@ def _parse(engine, text, count):
     if len(values) != 1 or not math.isfinite(float(values[0]) * factor):
         raise ValueError("unique_finite_energy_required")
     return dict(
-        energy_ev=float(values[0]) * factor, source_unit=unit, source_value=float(values[0])
+        energy_ev=float(values[0]) * factor, source_unit=unit, source_value=float(values[0]),
+        **(_pyscf_input(text, pyscf_fragment) if engine == "pyscf" else {}),
     )
 
 
-def observe(outputs, digests, count):
+def observe(outputs, digests, count, *, pyscf_fragment=None):
     return {
         key: dict(
-            **_parse(key, file.load(digests[key]), count),
+            **_parse(key, file.load(digests[key]), count, pyscf_fragment=pyscf_fragment),
             kind="observation",
             source=file.path,
             sha256=file.sha256,

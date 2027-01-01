@@ -345,7 +345,9 @@ def _render(sample, index, counts, joint, representatives, mode=None):
         "geometry_only": True,
         "fragments": files,
         "fragment_sha256": digests,
-        "observations": observe(sample.output_files, digests, len(sample.neighbors)),
+        "observations": observe(
+            sample.output_files, digests, len(sample.neighbors), pyscf_fragment=files.get("pyscf")
+        ),
         "poscar": output.getvalue(),
         "poscar_unit": "angstrom",
         "requires": [
