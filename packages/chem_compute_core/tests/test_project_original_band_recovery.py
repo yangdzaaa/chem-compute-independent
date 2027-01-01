@@ -115,3 +115,17 @@ def test_archived_band_image_recovers_when_original_is_absent(recorded_band):
     assert retry["status"] == "inputs_recovered" and not retry["submission_performed"]
     assert (Path(retry["workdir"]) / "01/POSCAR").read_bytes() == original
     assert not path.exists()
+
+
+def test_old_band_cannot_substitute_an_unrecorded_image_from_disk(recorded_band):
+    target, ctx, _, identity, folder, _ = recorded_band
+    # Even if an equally named file exists, the old receipt lacks its digest.
+    identity.pop("02/POSCAR")
+    save_task_event({**target, **ctx}, action="status", result={
+        "status": "failed", "job_id": "123", "scheduler_terminal_confirmed": True, "input_identity": identity,
+    })
+    assert (folder / "02/POSCAR").is_file()
+    for execute in (False, True):
+        result = _call(target, "recover", new_task_id="old-band", execute=execute)
+        assert result["status"] == "blocked" and "recovery_input_identity_missing:02/POSCAR" in result["blockers"]
+    assert _call(target, task_id="old-band")["status"] == "blocked"

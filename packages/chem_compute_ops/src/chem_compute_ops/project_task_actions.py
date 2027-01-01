@@ -1800,6 +1800,18 @@ class _ProjectTaskActions:
         if not original.is_relative_to(project):
             return self.blocked("recovery_source_outside_project")
         names = list(record.get("input_identity") or {})
+        # A legacy receipt can omit the final image even if the directory is
+        # still present. Only use the parent's recorded band, not nearby files.
+        band = (record.get("context") or {}).get("neb_path")
+        if isinstance(band, dict) and band.get("contract_version") == "chem_compute_vasp.neb_candidate_path.v1":
+            request = band.get("request")
+            count = request.get("intermediate_image_count") if isinstance(request, dict) else None
+            if type(count) is int and 1 <= count <= 99:
+                sealed = _safe_input_identity(record)
+                for index in range(count + 2):
+                    image_name = f"{index:02d}/POSCAR"
+                    if image_name not in sealed:
+                        return self.blocked("recovery_input_identity_missing:" + image_name)
         inputs: list[tuple[str, bytes]] = []
         remote_potential = None
         for name in names:
