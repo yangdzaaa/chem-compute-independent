@@ -44,9 +44,26 @@ def registered_log(
     directory = (record.get("preparation_plan") or {}).get("local_bundle_dir") or context.get("workdir")
     if (task["engine"] not in ("gaussian", "orca") or context.get("engine") != task["engine"]
             or record.get("output_origin") not in ("local_import", "collected") or not directory
-            or len(outputs) != 1 or (result.get("output_identity") and result["output_identity"] != outputs)):
+            or not outputs or (result.get("output_identity") and result["output_identity"] != outputs)):
         raise ValueError(missing)
-    name, expected = next(iter(outputs.items()))
+    if task["engine"] == "gaussian" and record["output_origin"] == "collected" and result.get("status") == "analyzed":
+        # Native Gaussian collects scheduler stdout/stderr and possibly a
+        # checkpoint alongside the log. Only accept the exact file parsed
+        # in that bundle, never the first .out or a filename/digest search.
+        analysis = result.get("analysis_result") or {}
+        source = analysis.get("source")
+        if not isinstance(source, str) or not analysis.get("source_sha256"):
+            raise ValueError(missing)
+        log = Path(source)
+        name = log.name
+        expected = outputs.get(name)
+        if (not log.is_absolute() or log.parent != Path(directory) or log.suffix.lower() != ".log"
+                or not isinstance(expected, dict) or expected.get("sha256") != analysis["source_sha256"]):
+            raise ValueError("task_output_identity_mismatch")
+    elif len(outputs) == 1:
+        name, expected = next(iter(outputs.items()))
+    else:
+        raise ValueError(missing)
     if (Path(name).name != name or Path(name).suffix.lower() not in {".out", ".log"}
             or not isinstance(expected, dict) or not expected.get("sha256") or type(expected.get("bytes")) is not int):
         raise ValueError(missing)
@@ -54,7 +71,14 @@ def registered_log(
     # A local batch's generated task directory need not contain the imported
     # log. Use only a recorded project source, never a basename search.
     path = Path(directory) / name
-    if result.get("analysis_id") and result["analysis_id"] != task.get("task_analysis_id"):
+    if result.get("status") == "analyzed":
+        # Native parser cache and public task IDs have different scopes.
+        # Use the same dual validation as the historical result card.
+        from chem_compute_ops.project_task_store import _bound_analysis
+
+        if _bound_analysis(record) is not result or record["analysis_id"] != task.get("task_analysis_id"):
+            raise ValueError("task_analysis_identity_mismatch")
+    elif result.get("analysis_id") and result["analysis_id"] != task.get("task_analysis_id"):
         raise ValueError("task_analysis_identity_mismatch")
     if record.get("output_origin") == "local_import":
         analysis = result.get("analysis_result") or {}
