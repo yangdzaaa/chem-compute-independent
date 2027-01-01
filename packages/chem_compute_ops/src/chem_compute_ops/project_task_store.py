@@ -2085,7 +2085,8 @@ def _retained_result_events(arguments: JsonDict, keys: list[tuple[str, str]]) ->
 def read_task_authority_page(
     arguments: JsonDict, *, limit: int = 20, codex_thread_id: str | None = None
 ) -> JsonDict:
-    """Read one project/engine page without materializing the full task history."""
+    """Read one project/engine/site page without materializing the full task history."""
+    target = arguments.get("target") or None
     prefix = _task_authority_key({**arguments, "task_id": "page"}).entity_id.rsplit(":", 1)[0] + ":"
     engine = arguments.get("engine") or None
     before = None
@@ -2096,7 +2097,7 @@ def read_task_authority_page(
                 raise ValueError
             decoded = json.loads(base64.b64decode(cursor, altchars=b"-_", validate=True))
             if (decoded["v"] != 1 or decoded["project"] != prefix or decoded["engine"] != engine
-                    or decoded.get("codex_thread_id") != codex_thread_id):
+                    or decoded.get("target") != target or decoded.get("codex_thread_id") != codex_thread_id):
                 raise ValueError
             if not decoded["entity_id"].startswith(prefix):
                 raise ValueError
@@ -2106,6 +2107,7 @@ def read_task_authority_page(
     records, total = _task_authority_store(arguments, read_only=True).read_scope_recent_page(
         TASK_AUTHORITY_SCOPE, entity_prefix=prefix,
         payload_equals={**({"engine": engine} if engine else {}),
+                        **({"record.context.target": target} if target else {}),
                         **({"codex_thread_id": codex_thread_id} if codex_thread_id else {})},
         before=before, limit=limit + 1,
     )
@@ -2115,7 +2117,7 @@ def read_task_authority_page(
     if has_more:
         last = page[-1]
         next_cursor = base64.urlsafe_b64encode(json.dumps({
-            "v": 1, "project": prefix, "engine": engine, "codex_thread_id": codex_thread_id,
+            "v": 1, "project": prefix, "engine": engine, "target": target, "codex_thread_id": codex_thread_id,
             "recorded_at": last.recorded_at.isoformat(), "entity_id": last.key.entity_id,
         }, sort_keys=True).encode()).decode()
     return {

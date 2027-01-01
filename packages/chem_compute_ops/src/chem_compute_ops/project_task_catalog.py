@@ -59,6 +59,7 @@ def project_task_tools(executor: Any, *, facade: Any=None) -> Any:
             "计算中断后补哪些文件用 vasp_evidence 分查结构、力、能量和电子检查点。"
             "按日期核对项目记录中导入的本地 VASP 目录: 用 vasp_adsorption_run 查缺件和吸附能对照参数。"
             "项目计算进度与待处理任务: 只读翻完各页, 区分补收、诊断和待核结果。"
+            "排队是否重复提交: 按 target 分站核对作业号、目录和重排记录; 先查状态和等待原因, 不自动撤单或重投。"
             "恢复中断作业、接着做上次的批次时先核对已有结果。"
             "区分新增结果与上次已查看的输出: seen_result_refs 对照结果内容, 缺文件看 review.collection。"
             "按提交或入队时间查 review_filter.submission_window, 同批用已绑定 labels。result_window 只查回收和分析事件。"
@@ -112,7 +113,10 @@ def project_task_tools(executor: Any, *, facade: Any=None) -> Any:
                         "source": {"type": "string"}, "destination": {"type": "string"},
                         "reason": {"type": "string", "minLength": 1},
                     }, "required": ["source", "destination", "reason"], "additionalProperties": False}},
-                    "remote_root": {"type": "string"}, "target": {"type": "string"},
+                    "remote_root": {"type": "string"},
+                    "target": {"type": "string", "description": "Exact recorded site for task pages and task/job ID "
+                               "lookups. Keep target with the cursor. Same numbers across sites or different "
+                               "partitions alone do not establish duplicate submission."},
                     "engine": {"type": "string"}, "project_lease_path": {"type": "string"},
                     "lease_id": {"type": "string"},
                     "labels": {

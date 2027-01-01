@@ -531,6 +531,24 @@ def test_project_handoff_by_scheduler_numbers(project, monkeypatch):
         assert [row["task_id"] for row in rows] == ["c", "a"]
         assert rows[1]["context"]["remote_workdir"] == "/scratch/test/a"
         assert rows[1]["input_identity"]["POSCAR"]["sha256"] == "a" * 64
+        # Switching from ambiguous job numbers to task IDs or a site page
+        # must not bring the other site's allocation back into the ledger.
+        site = dict(project_root=args["project_root"], target="north", view="full", fields=["context.target"])
+        first = call_mcp_tool(process, name, dict(site, limit=2), 4)
+        assert first["total"] == 3 and first["has_more"]
+        resume = dict(site, cursor=first["next_cursor"])
+        last = call_mcp_tool(process, name, resume, 5)
+        assert {r["task_id"] for r in first["tasks"] + last["tasks"]} == {"a", "c", "other"}
+        drift = call_mcp_tool(process, name, dict(resume, target="south"), 6)
+        assert drift["blockers"] == ["task_cursor_invalid_or_scope_mismatch"]
+        batch = call_mcp_tool(process, name, dict(site, task_ids=["a", "b"]), 7)
+        assert batch["missing_task_ids"] == ["b"] and [r["task_id"] for r in batch["tasks"]] == ["a"]
+        single = call_mcp_tool(process, name, dict(site, task_id="b"), 8)
+        assert single["blockers"] == ["task_record_target_mismatch"]
+        assert not call_mcp_tool(process, name, dict(site, target="unused"), 9)["tasks"]
+        query_text = "这批排队到底该不该催\uff0c哪些重复了\uff1f"
+        found = call_mcp_tool(process, "chem_compute_list_tools", dict(query=query_text, detail="index"), 10)
+        assert name in {tool["name"] for tool in found["tools"]}
     finally:
         process.terminate()
         process.wait(timeout=10)

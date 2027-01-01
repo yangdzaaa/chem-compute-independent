@@ -638,6 +638,15 @@ class _ProjectTaskActions:
         return {"status": "exported", **receipt}
 
     def _list_records(self, arguments, project_record):
+        target = arguments.get("target")
+        if "target" in arguments and (not isinstance(target, str) or not target.strip()):
+            return self.blocked("task_target_invalid")
+
+        def matches_scope(record):
+            context = record.get("context") or {}
+            return ((not target or context.get("target") == target)
+                    and (not arguments.get("engine") or context.get("engine") == arguments["engine"]))
+
         results = arguments.get("view") == "results"
         if "result_refs" in arguments:
             if arguments.get("view") not in {"results", "export"} or any(key in arguments for key in (
@@ -697,8 +706,7 @@ class _ProjectTaskActions:
             missing = []
             records = selected_latest_tasks(arguments)
             for task_id, record in zip(arguments["task_ids"], records, strict=True):
-                if not record or (arguments.get("engine") and
-                        (record.get("context") or {}).get("engine") != arguments["engine"]):
+                if not record or not matches_scope(record):
                     missing.append(task_id)
                 else:
                     selected.append(project_record(record))
@@ -751,6 +759,8 @@ class _ProjectTaskActions:
         if arguments.get("task_id"):
             if not record:
                 return self.blocked("task_record_missing")
+            if target and (record.get("context") or {}).get("target") != target:
+                return self.blocked("task_record_target_mismatch")
             if arguments.get("view") == "annotate":
                 note = str(arguments.get("note") or "").strip()
                 labels = arguments.get("labels") or {}
@@ -830,7 +840,7 @@ class _ProjectTaskActions:
                     return self.blocked("task_index_scan_limit_exceeded")
                 if directory.is_dir() and not directory.is_symlink() and directory.name not in seen:
                     record = latest_task({**arguments, "task_id": directory.name})
-                    if record and (not arguments.get("engine") or (record.get("context") or {}).get("engine") == arguments["engine"]):
+                    if record and matches_scope(record):
                         records.append(record)
         records.sort(key=lambda r: r["recorded_at_ns"], reverse=True)
         return {
