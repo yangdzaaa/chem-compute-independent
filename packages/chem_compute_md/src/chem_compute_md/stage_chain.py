@@ -296,6 +296,7 @@ def stage_plan(options, coordinate, topology):
         "plumed",
         "production_max_hours",
         "collect_current",
+        "collect_charge_profile",
         "collect_thermo",
         "require_contiguous_time",
     }:
@@ -364,6 +365,11 @@ def stage_plan(options, coordinate, topology):
         or int(settings["production"].get("nstenergy", "1")) <= 0
     ):
         raise ValueError("collect_thermo needs distinct named observables and production energy output")
+    profile = options.get("collect_charge_profile", False)
+    if type(profile) is not bool or (
+        profile and settings["production"].get("free-energy", "no") != "no"
+    ):
+        raise ValueError("collect_charge_profile requires a boolean and non-alchemical production")
     collect_current = options.get("collect_current", False)
     if type(collect_current) is not bool or (collect_current and plumed is not None):
         raise ValueError(
@@ -605,6 +611,9 @@ def stage_plan(options, coordinate, topology):
             dict(
                 seed=seed, bash="\n".join(lines) + "\n", production_prefix=production_base,
                 production_artifacts=artifacts,
+                # Collection only: grompp already wrote the production TOP
+                # and pinned it in the pre-run stamp, even for XTC-only jobs.
+                **({"charge_profile_top": f"{production_base}.processed.top"} if profile else {}),
                 **current,
                 **({"dhdl_path": dhdl_path} if dhdl_path else {}),
             )

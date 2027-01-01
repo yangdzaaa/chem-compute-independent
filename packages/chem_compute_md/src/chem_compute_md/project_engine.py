@@ -35,6 +35,14 @@ def _workflow(pipeline: dict[str, Any]) -> dict[str, Any]:
     )
 
 
+def _collection_pipeline(arguments: Any, pipeline: dict[str, Any]) -> dict[str, Any]:
+    """Opt into the existing processed TOP without replacing prepared task parameters."""
+    extra = arguments.get("collect_arguments") or {}
+    if isinstance(extra, dict) and "collect_charge_profile" in extra:
+        return dict(pipeline, collect_charge_profile=extra["collect_charge_profile"])
+    return pipeline
+
+
 def _pipeline_digest(pipeline: dict[str, Any]) -> str:
     return hashlib.sha256(json.dumps(pipeline, sort_keys=True).encode()).hexdigest()
 
@@ -153,6 +161,8 @@ class MdProjectEngine(NativeProjectEngine):
                 return dict(result, md_handoff_unavailable="missing_input_gro_identity")
             from .gromacs_interface import project_handoff
 
+            pipeline = _collection_pipeline(arguments, pipeline)
+
             return dict(
                 result, workdir=str(Path(arguments["workdir"]).resolve())
             ) | project_handoff(
@@ -212,7 +222,7 @@ class MdProjectEngine(NativeProjectEngine):
         if pipeline := _pipeline(arguments):
             from .gromacs_request_plan import _SAFE_BASENAME_RE, pipeline_artifacts
 
-            workflow = _workflow(pipeline)
+            workflow = _workflow(_collection_pipeline(arguments, pipeline))
             deffnm = arguments.get("deffnm") or "md"
             names = pipeline_artifacts(workflow, deffnm)
             if any(not _SAFE_BASENAME_RE.fullmatch(name) or ".." in name for name in names):

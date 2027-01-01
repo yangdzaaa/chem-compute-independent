@@ -74,7 +74,10 @@ def handoff(
             continue
         excluded.append(dict(seed=seed, reason=reason))
     result: JsonDict = dict(interface_exclusions=excluded)
+    profile_only = pipeline.get("collect_charge_profile") and not pipeline.get("collect_current")
     if not groups:
+        if profile_only:
+            result["charge_profile_exclusions"] = excluded
         return result
     from .trajectory_sources import interface_trajectory_digest
 
@@ -115,6 +118,21 @@ def handoff(
     )
     if rest:
         result["interface_inputs"]["replicas"] = rest
+    if profile_only:
+        # Check the exact processed topology bound at grompp. Old coordinate
+        # receipts predate this collection option, so the trajectory manifest
+        # alone cannot authenticate the topology.
+        tops = {}
+        skipped = list(excluded)
+        for group in groups:
+            seed = group["seed"]
+            top = f"r{seed}_production.processed.top"
+            if top in collected and observed.get((seed, "production", 5)) == [collected[top]]:
+                tops[seed] = top
+            else:
+                skipped.append(dict(seed=seed, reason="unverified_production_topology"))
+        result["charge_profile_exclusions"] = skipped
+        _profile_inputs(result, tops, collected)
     return result
 
 
@@ -141,23 +159,29 @@ def charge_profile_handoff(
     interface: JsonDict, current_rows: list[JsonDict], collected: dict[str, str]
 ) -> None:
     """Pair each verified seed's coordinate trajectory with its own production TOP."""
-    if not current_rows:
+    tops = {row["seed"]: row["trr_current"]["topology"] for row in current_rows}
+    _profile_inputs(interface, tops, collected)
+
+
+def _profile_inputs(
+    interface: JsonDict, tops: dict[int, str], collected: dict[str, str]
+) -> None:
+    if not tops:
         return
     inputs = interface["interface_inputs"]
     fields = ("topology", "step_clock", "step_interval", "expected_last_step")
     common = {key: inputs[key] for key in fields}
-    by_seed = {row["seed"]: row["trr_current"] for row in current_rows}
     profiles = []
     for group in [inputs, *inputs.get("replicas", [])]:
         seed = group["seed"]
-        current = by_seed.get(seed)
-        if not current:
+        top = tops.get(seed)
+        if not top:
             continue
         # The current uses the final GRO. The interface binding instead
         # covers the staged initial GRO and the complete coordinate output.
-        digest = current["expected_sha256"]["topology"]
+        digest = collected[top]
         ref = dict(
-            path=current["topology"],
+            path=top,
             coordinate_sha256=collected[common["topology"]],
             topology_sha256=digest,
             same_atom_order=True,

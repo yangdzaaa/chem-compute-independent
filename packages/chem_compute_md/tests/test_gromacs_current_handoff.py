@@ -79,15 +79,7 @@ def test_pipeline_current_opt_in(tmp_path):
         assert "gromacs_pipeline_invalid" in _gromacs_run_plan(args, run_id="rejected")[1]
 
 
-def test_current_plan_script_manifest_to_conductivity(tmp_path, monkeypatch):
-    xdr = pytest.importorskip("MDAnalysis.lib.formats.libmdaxdr")
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools" / "mcp"))
-    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
-    from mcp_router_call import chem_compute_call_tool
-
-    args = _args(tmp_path / "project")
-    work = tmp_path / "project" / "replicas"
-    work.mkdir(parents=True)
+def _ion_slab(tmp_path):
     _fixture(tmp_path)
     # Add a neutral stationary reference plane. It does not contribute to
     # the ion current, but resolves the two ions into distinct charge slabs.
@@ -106,6 +98,19 @@ def test_current_plan_script_manifest_to_conductivity(tmp_path, monkeypatch):
         + "AU 1\n"
     )
     xyz = np.pad(XYZ.astype("f"), ((0, 0), (0, 1), (0, 0)))
+    return xyz
+
+
+def test_current_plan_script_manifest_to_conductivity(tmp_path, monkeypatch):
+    xdr = pytest.importorskip("MDAnalysis.lib.formats.libmdaxdr")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools" / "mcp"))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    from mcp_router_call import chem_compute_call_tool
+
+    args = _args(tmp_path / "project")
+    work = tmp_path / "project" / "replicas"
+    work.mkdir(parents=True)
+    xyz = _ion_slab(tmp_path)
     plan, blockers = _gromacs_run_plan(args, run_id="synthetic")
     assert not blockers
     for name in plan["artifact_names"]:
@@ -368,3 +373,134 @@ def test_current_plan_script_manifest_to_conductivity(tmp_path, monkeypatch):
     partial = _project_collect(args, work)
     assert partial["replica_results"] == rows[1:]
     assert partial["current_exclusions"] == [dict(seed=7, reason="unverified_production_files")]
+
+
+def test_existing_xtc_only_project_reuses_processed_top(tmp_path, monkeypatch):
+    from packages.chem_compute_core.tests._mcp_router_helpers import load_chem_mcp_server
+    from packages.chem_compute_md.tests.test_gromacs_thermo_pipeline import STUB
+
+    md = pytest.importorskip("mdtraj")
+    root = tmp_path / "project"
+    root.mkdir()
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "evidence"))
+    monkeypatch.setenv("CHEM_COMPUTE_EXECUTION_MODE", "assist")
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(root))
+    xyz = _ion_slab(tmp_path)
+    for name, source in (("input.gro", "ions.gro"), ("system.top", "ions.top")):
+        (root / name).write_bytes((tmp_path / source).read_bytes())
+    server = load_chem_mcp_server()
+    tools = server.build_tools("compute")
+
+    def invoke(action, **args):
+        response = server.invoke_mcp_tool(
+            "compute",
+            f"chem_compute_project_{action}",
+            tools,
+            dict(task_id="layers", execute=True, **args),
+        )
+        assert response["call_status"] == "ok", str(response)[:600]
+        return response["payload"]
+
+    pipeline = request(root, root)["pipeline"]
+    prepared = invoke(
+        "prepare",
+        input_path="input.gro",
+        engine="md",
+        backend="local",
+        parameters=dict(gromacs_pipeline=pipeline),
+        deffnm="water",
+        task_family="gromacs_staged_pipeline",
+        resources=dict(nodes=1, ntasks=1, partition="local", walltime="00:05:00", mem="256M"),
+    )
+    assert prepared["status"] == "prepared", str(prepared)[:700]
+    work = Path(prepared["workdir"])
+    args = request(root, work)
+    args.update(operation="collect", execution_mode="assist", execute=True, deffnm="water")
+    for name in args["expected_input_identity"]:
+        args["expected_input_identity"][name]["sha256"] = hashlib.sha256(
+            (work / name).read_bytes()
+        ).hexdigest()
+    plan, blockers = _gromacs_run_plan(args, run_id="existing")
+    assert not blockers
+    with md.open(str(tmp_path / "saved.xtc"), "w") as stream:
+        steps = np.arange(0, 101, 10, dtype=np.int32)
+        stream.write(xyz[:11], time=steps * 0.002, step=steps, box=np.tile(CELL, (11, 1, 1)))
+    (tmp_path / "saved.xtc").rename(work / "saved.xtc")
+    stub = STUB.replace('echo top > "$2"', '''(echo "; $seed"; cat system.top) > "$2"''').replace(
+        "printf 'Finished mdrun", 'cp saved.xtc "$base.xtc"\n            printf \'Finished mdrun'
+    )
+    for row in plan["pipeline"]["replicas"]:
+        subprocess.run(
+            ["bash", "-ec", stub + f"seed={row['seed']}\n" + row["bash"]], cwd=work, check=True
+        )
+    (work / "water.replicas.tsv").write_text("seed\texit_code\n7\t0\n9\t0\n")
+    assert not list(work.glob("*.trr"))
+    assert "charge_profile_inputs" not in invoke("collect")
+    requested = dict(collect_arguments=dict(collect_charge_profile=True))
+    response = invoke("collect", **requested)
+    assert response["status"] == "collected", str(response)[:500]
+    profiles = response["charge_profile_inputs"]
+    assert [p["seed"] for p in profiles] == [7, 9]
+
+    def isolated(**kwargs):
+        command = shlex.split(kwargs["remote_command"])[-1]
+        done = subprocess.run(
+            ["bash", "-ec", command], cwd=tmp_path, capture_output=True, text=True, check=True
+        )
+        return dict(status="completed", stdout=done.stdout, stderr=done.stderr, exit_code=0)
+
+    monkeypatch.setattr(gromacs_runtime, "run_remote_process", isolated)
+    args["pipeline"]["collect_charge_profile"] = True
+    upgraded, blockers = _gromacs_run_plan(args, run_id="replay")
+    assert not blockers
+    assert upgraded["pipeline"]["replicas"][0]["bash"] == plan["pipeline"]["replicas"][0]["bash"]
+    assert set(upgraded["artifact_names"]) - set(plan["artifact_names"]) == {
+        "r7_production.processed.top",
+        "r9_production.processed.top",
+    }
+    omitted = args | dict(artifact_names=plan["artifact_names"])
+    assert "gromacs_charge_profile_top_missing" in _gromacs_run_plan(omitted, run_id="missing")[1]
+    remote = server.invoke_mcp_tool(
+        "compute",
+        "chem_compute_call_tool",
+        tools,
+        dict(server="md-engine", tool="md_engine_gromacs_run", arguments=args),
+    )["payload"]["result"]
+    assert remote["charge_profile_inputs"] == profiles
+    assert not any("trr_current" in r for r in remote["replica_results"])
+    for item in profiles:
+        payload = server.invoke_mcp_tool(
+            "compute",
+            "chem_compute_call_tool",
+            tools,
+            dict(
+                server="md-analysis",
+                tool="md_analysis_interface",
+                arguments=item
+                | dict(
+                    project_root=str(work),
+                    surface=[2],
+                    carbon=[0],
+                    nitrogen=[1],
+                    edges_nm=[-0.9, 0, 0.9],
+                    block_frames=4,
+                    detail="density",
+                    discard_ps=0,
+                    stride=1,
+                ),
+            ),
+        )["payload"]
+        assert payload["status"] == "ok", str(payload.get("error"))[:500]
+        assert payload["result"]["charge_profile"]["cumulative_e_nm2"] == pytest.approx(
+            [0, -0.2, 0]
+        )
+    (work / "r7_production.processed.top").write_bytes(
+        (work / "r9_production.processed.top").read_bytes()
+    )
+    changed = invoke("collect", **requested)
+    assert changed["charge_profile_inputs"] == profiles[1:]
+    assert changed["charge_profile_exclusions"] == [
+        dict(seed=7, reason="unverified_production_topology")
+    ]
+    args["pipeline"]["mdp"]["production"] += "\nfree-energy=yes\n"
+    assert "gromacs_pipeline_invalid" in _gromacs_run_plan(args, run_id="alchemy")[1]

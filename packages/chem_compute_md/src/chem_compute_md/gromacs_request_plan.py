@@ -131,6 +131,8 @@ def pipeline_artifacts(pipeline: JsonDict, deffnm: str) -> list[str]:
             artifact_names.extend(
                 name for name in replica["production_artifacts"] if name not in artifact_names
             )
+        if (top := replica.get("charge_profile_top")) and top not in artifact_names:
+            artifact_names.append(top)
     return artifact_names
 
 
@@ -240,6 +242,11 @@ def _gromacs_run_plan(arguments: JsonDict, *, run_id: str) -> tuple[JsonDict, li
         for row in pipeline["replicas"]
     ):
         blockers.append("gromacs_thermo_artifacts_missing")
+    if operation == "collect" and pipeline and any(
+        "charge_profile_top" in row and row["charge_profile_top"] not in artifact_names
+        for row in pipeline["replicas"]
+    ):
+        blockers.append("gromacs_charge_profile_top_missing")
     invalid_artifacts = [name for name in artifact_names if not _SAFE_BASENAME_RE.fullmatch(name)]
     if invalid_artifacts:
         blockers.append("gromacs_artifact_name_invalid")

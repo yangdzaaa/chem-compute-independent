@@ -297,6 +297,10 @@ def tools() -> list[ToolSpec]:
                                 "items": {"enum": ["Temperature","Pressure","Density","Volume"]},
                                 "description": "Export one named production XVG per term and seed. After collect, transfer exact files and pass each successful thermo_results entry's thermo_inputs[term] to md_analysis_energy_table with local path. No automatic pooling.",
                             },
+                            "collect_charge_profile": {
+                                "type": "boolean", "default": False,
+                                "description": "Collect each production processed TOP with full XTC/TRR for static charge profiles, including existing runs. No velocities required. Pass one charge_profile_inputs item to md_analysis_interface with project_root and slab settings. Not for charge current or alchemical states.",
+                            },
                             "collect_current": {
                                 "type": "boolean",
                                 "description": "Also collect production TRR, processed TOP and MDP for charge-current analysis. Fixed-cell unbiased production only. Set nstvout explicitly; nstxout and nstfout must be zero or multiples of nstvout. No MDP settings are modified.",
