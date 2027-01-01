@@ -380,7 +380,79 @@ def test_snapshot_shell_keeps_complete_bonded_images_and_original_ids(tmp_path):
     )
     assert empty["indexed_snapshots"][0]["shell"]["particle_ids"] == [3]
     assert empty["block_msd"] == run["block_msd"]
+    assert "nearest_water" not in crop
+
+    def select(radius, **options):
+        selected = analyze_segments(
+            **args,
+            shell=dict(center=3, radius_nm=radius, nearest_water=options),
+            resume_state=run["resume_state"],
+        )
+        return selected["indexed_snapshots"][0]["shell"]["nearest_water"]
+
+    assert select(0.2)["missing"] == ["symbols"]
+    elements = ["O", "H", "H", "Na"]
+    assert select(0.1, symbols=elements)["status"] == "no_water_in_radius"
+    pending = select(0.2, symbols=elements, equilibrated_after_ps=0)
+    assert pending["missing"] == ["charge", "spin"] and "handoff" not in pending
+    assert pending["frame"]["positions"] == crop["positions_nm"]
+    done = select(0.2, symbols=elements, charge=1, spin=0, equilibrated_after_ps=0)
+    assert done["handoff"]["frames"] == [pending["frame"]]
+    assert done["element_source"] == "caller_declared"
     with pytest.raises(ValueError, match="complete molecular partition"):
         analyze_segments(**(args | dict(molecules=[WATER])), shell=dict(center=0, radius_nm=0.2))
     with pytest.raises(ValueError, match="half the minimum"):
         analyze_segments(**args, shell=dict(center=3, radius_nm=1.1))
+
+
+def test_nearest_water_uses_closest_site_and_topology_not_input_group_order():
+    from chem_compute_md.interface import _vectors
+    from chem_compute_md.solvent_shell import snapshot_shell, water_candidates
+
+    # Center plus two waters and a closer oxygen-only group. The first water's
+    # oxygen is farther away but its H crosses the boundary to tie the second O.
+    groups = [
+        dict(particle_ids=[6], positions_nm=[[0, 0, 0]], symbols=["Na"]),
+        dict(
+            particle_ids=[3, 4, 5],
+            positions_nm=[[0.25, 0, 0], [0.35, 0, 0], [0.25, 0.1, 0]],
+            symbols=["O", "H", "H"],
+        ),
+        dict(
+            particle_ids=[0, 1, 2],
+            positions_nm=[[1.65, 0, 0], [1.75, 0, 0], [1.65, 0.1, 0]],
+            symbols=["O", "H", "H"],
+        ),
+        dict(particle_ids=[7], positions_nm=[[0, 0.125, 0]], symbols=["O"]),
+    ]
+    frame = dict(
+        whole_molecules=groups,
+        cell_nm=2 * np.eye(3),
+        time_ps=0.5,
+        step=250,
+        joined_frame=5,
+        source_segment=1,
+        source_frame=0,
+        seed=17,
+        topology="box.gro",
+    )
+    crop = frame["shell"] = snapshot_shell(frame, dict(center=6, radius_nm=0.3), _vectors)
+    options = dict(charge=1, spin=0, equilibrated_after_ps=0.4)
+    sources = {0: "a" * 64, 2: "b" * 64}
+    water_candidates([frame], options, sources, 8)
+    result = crop["nearest_water"]
+    assert result["element_source"] == "verified_openmm"
+    assert result["water"]["nearest_particle_id"] == 1
+    assert result["particle_ids"] == [0, 1, 2, 6] and len(crop["particle_ids"]) == 8
+    h = result["handoff"]
+    assert h["neighbors"] == [0, 1, 2] and h["length_unit"] == "nm" and h["cutoff_angstrom"] == 3
+    assert h["source"] == "b" * 64 + ":seed=17:segment=1:frame=0:topology=" + "a" * 64
+    assert h["frames"][0]["positions"][1][0] == -0.25
+    assert h["frames"][0]["symbols"] == ["O", "H", "H", "Na"]
+    water_candidates([frame], options | dict(equilibrated_after_ps=0.6), sources, 8)
+    assert (
+        crop["nearest_water"]["status"] == "before_window"
+        and "handoff" not in crop["nearest_water"]
+    )
+    with pytest.raises(ValueError, match="conflict"):
+        water_candidates([frame], options | dict(symbols=["O"] * 8), sources, 8)

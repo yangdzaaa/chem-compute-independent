@@ -391,6 +391,12 @@ OpenMM 8.6 的 [DCDReporter](https://github.com/openmm/openmm/blob/master/wrappe
 
 例如在双水快照旁**人为添加** Na⁺ 测试位点 6，若选出 `[0,1,2,6]`（O,H,H,Na），以该帧时间和 `center=6,neighbors=[0,1,2]`、`cutoff_angstrom=2.5`、`length_unit="nm"` 交接；即使只接触 0 和 2，也要保留 1。仅对这个明确设为 Na⁺·H₂O 的孤立簇用 `charge=1,spin=0`、非周期边界。未知总电荷或 2S 时先保留几何，不猜测。截断簇不含外部溶剂与周期环境，衍生坐标不能当原始含盐轨迹。
 
+**只取最近一整个水做量化候选。** 用 `chem_compute_list_tools` 短词 `轨迹 离子 水分子 量化` 定位 `md_analysis_interface`。在上述分子 MSD 抽帧的 `shell` 内显式加 `"nearest_water":{}`；不加时仍只返回整壳。只从半径内已声明为连通整分子且元素恰为 H₂O 的组中选取，排除中心分子。按中心原子到水中**任一原子**的最小周期距离排序，并非固定按氧；精确等距选最小全局原子编号较小的分子。中心分子也完整保留。没有水返回 `no_water_in_radius`，不自动扩大半径。
+
+读 `indexed_snapshots[].shell.nearest_water`。无已核实 OpenMM 元素时需在请求中按**整个拓扑顺序**声明 `symbols`，不能从原子名或距离猜测；`caller_declared` 不等于文件认证。仅对上述人工 Na⁺ 例，可设 `"nearest_water":{"symbols":["O","H","H","O","H","H","Na"],"charge":1,"spin":0,"equilibrated_after_ps":0.4}`。缺净电荷、2S 或指定窗口时 `needs_input` 列出待补项；帧早于指定起点返回 `before_window`。保留原始壳和坐标，不补电子态。候选不证明已平衡。
+
+`status=candidate` 时，直接把其中的 `handoff` 作为 `chem_compute_campaign_plan_followups` 的 `task.handoff`（`task_family=md_interface`），不要再改抄坐标或换算单位。逐帧核对 `source` 中的轨迹段和坐标拓扑 SHA-256、种子及零基段号/帧号；保留力场拓扑与人工衍生说明，坐标文件摘要本身不能证明化学身份。只生成非周期 PySCF 候选，不执行量化。
+
 **逐帧比较。** 不指定时间时至少需两个保留帧，默认只导出最常见配位数（指定元素时为组成）首次出现的一帧。要算不同时间的单点，对同一组直接 `frames` 每次传一个 `frame_time_ps`，原样复制目标帧的 `time_ps`，不插值、不就近匹配；可仅传该帧，仍遵守设定的保留时间窗。未命中时不导出结构；`frame_lookup.retained_neighbors` 仅列出本次提交且在保留窗内的前后邻帧（可单侧或为空），不代表原轨迹全部可用帧。先向用户确认时刻，再用该帧原始 `time_ps` 重试，同步核对来源片段和日志归属。核对返回的 `source`、`joined_frame`、`step`、`time_ps` 和 `particle_ids`；`input_frame_index` 只是本次列表零基下标。来源帧号与步数由调用者从 MD 回执带入，不由 campaign 重读轨迹核实。单帧计数只描述该帧，不表示总体分布。每帧保存单独日志并按各自的 `fragment_sha256` 回读；PySCF 用 `verbose=4`，检查 `printed_input_check="matched"`。相同输入摘要不证明独立计算，平移或旋转导致的坐标差异也不等于内部构象变化。
 
 示例每 0.125 ps 存帧，原始保存间隔先处理跨胞，隔帧取原点与终点。小盒和短拟合窗只做工程对照。默认 `msd_comparison` 为 nonaffine、total（三维）；需要 lab 或平行/法向时显式指定，平行/法向只相对起点晶胞 a×b。只读分析去掉 project_root、profile_report、execute，直接读取 msd_comparison；写报告时读取 profile_report.conditions 中的同名字段，保留独立 MSD 图表，无浓度输出。可用 saved_profiles 从带哈希的 profile-0.json 切换分量，不可事后改选原子。采样时钟、续段重叠、流式回执及拟合交接沿用下文规则。

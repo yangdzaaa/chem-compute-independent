@@ -261,3 +261,83 @@ def shell_summary(
         representative=selected,
         elapsed_mean_coordination=float(np.average(counts[:-1], weights=np.diff(time))),
     )
+
+
+def water_candidates(frames, request, sources, atoms):
+    """Describe one isolated center + H2O per frame; no electronic state inference."""
+    from ase.data import atomic_numbers
+
+    declared = request.get("symbols")
+    if declared is not None and (
+        len(declared) != atoms or not all(atomic_numbers.get(s) for s in declared)
+    ):
+        raise ValueError("nearest_water symbols must cover the topology in particle order")
+    for frame in frames:
+        crop = frame["shell"]
+        ids = crop["particle_ids"]
+        candidate = crop["nearest_water"] = {}
+        labels = crop.get("symbols")
+        if declared is not None:
+            supplied = [declared[i] for i in ids]
+            if labels is not None and labels != supplied:
+                raise ValueError("nearest_water symbols conflict with verified OpenMM elements")
+            labels = supplied
+        if labels is None:
+            candidate.update(status="needs_input", missing=["symbols"])
+            continue
+        elements = dict(zip(ids, labels, strict=True))
+        center = crop["center"]
+        central = next(g for g in crop["members"] if center in g["particle_ids"])
+        waters = [
+            g
+            for g in crop["members"]
+            if g is not central
+            and sorted(elements[i] for i in g["particle_ids"]) == ["H", "H", "O"]
+        ]
+        if not waters:
+            candidate.update(status="no_water_in_radius")
+            continue
+        water = min(waters, key=lambda g: (g["distance_nm"], g["particle_ids"]))
+        keep = set(central["particle_ids"] + water["particle_ids"])
+        selected = [i for i in ids if i in keep]
+        required = ("charge", "spin", "equilibrated_after_ps")
+        missing = [key for key in required if key not in request]
+        candidate.update(
+            status="needs_input" if missing else "candidate",
+            missing=missing,
+            element_source="verified_openmm" if "symbols" in crop else "caller_declared",
+            water=water,
+            particle_ids=selected,
+        )
+        segment = frame["source_segment"]
+        sample = dict(
+            time_ps=frame["time_ps"],
+            step=frame["step"],
+            joined_frame=frame["joined_frame"],
+            cell=frame["cell_nm"],
+            particle_ids=selected,
+            symbols=[elements[i] for i in selected],
+            positions=[p for i, p in zip(ids, crop["positions_nm"], strict=True) if i in keep],
+        )
+        if missing or sample["time_ps"] < request["equilibrated_after_ps"]:
+            candidate.update(length_unit="nm", frame=sample)
+            if not missing:
+                candidate["status"] = "before_window"
+            continue
+        candidate["handoff"] = dict(
+            source=(
+                f"{sources[segment + 1]}:seed={frame['seed']}:segment={segment}:"
+                f"frame={frame['source_frame']}:topology={sources[0]}"
+            ),
+            topology=frame["topology"],
+            length_unit="nm",
+            center=center,
+            neighbors=water["particle_ids"],
+            cutoff_angstrom=crop["radius_nm"] * 10,
+            target="dft",
+            pbc=[False] * 3,
+            frames=[sample],
+            frame_time_ps=sample["time_ps"],
+            exports=["pyscf"],
+            **{k: request[k] for k in required},
+        )

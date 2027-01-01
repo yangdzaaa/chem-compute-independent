@@ -843,6 +843,9 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
     if align_only and ("native" in options or "aimd" in options):
         raise ValueError("streaming alignment requires XTC or TRR")
     standalone = msd_only or rdf_only or hbond_only or align_only
+    water_request = (options.get("shell") or {}).get("nearest_water")
+    if water_request is not None and not msd_only:
+        raise ValueError("nearest_water requires molecular MSD extracts")
     native_bulk = standalone and ("native" in options or "aimd" in options)
 
     if standalone:
@@ -1445,19 +1448,26 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
 
     from chem_compute_md.joint_blocks import bind_block_sources, observe_block_sources
 
-    if binding is not None:
+    if binding is not None or water_request is not None:
         bound_sources = observe_block_sources(topology, paths)
+    if binding is not None:
         bound_clock = options.get("step_clock")
         interval = options.get("step_interval")
         final_step = options.get("expected_last_step")
         prefix_allowed = options.get("growing", False) and final_step is None
 
-    def verify_binding(run: JsonDict) -> None:
+    def verify_binding(run: JsonDict) -> dict[int, str]:
+        from chem_compute_md.joint_blocks import hash_block_sources
+
         if binding is None:
-            return
+            if water_request is None:
+                return {}
+            # Only revisit files actually used by the requested snapshots.
+            indices = sorted({0, *(1 + f["source_segment"] for f in run["indexed_snapshots"])})
+            rows = hash_block_sources([bound_sources[i] for i in indices])
+            return {i: str(row["sha256"]) for i, row in zip(indices, rows, strict=True)}
         if not isinstance(bound_clock, dict) or type(interval) is not int:
             raise ValueError("interface binding requires the complete sampling clock")
-        from chem_compute_md.joint_blocks import hash_block_sources
         from chem_compute_md.trajectory_sources import interface_trajectory_digest
 
         evidence = run.get("joint_blocks", {})
@@ -1505,6 +1515,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             binding, status="verified" if count == len(segments) else "verified_prefix",
             verified_segments=count, seed=seed,
         )
+        return {i: str(row["sha256"]) for i, row in enumerate(rows)}
 
     top = md.load_topology(str(topology))
 
@@ -1594,7 +1605,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             from chem_compute_md.msd_sites import summarize_sites
 
             summarize_sites(result["block_msd"], top)
-        verify_binding(result)
+        source_hashes = verify_binding(result)
         if centers is not None:
             centers.annotate_snapshots(result, top, _vectors)
             if crop:
@@ -1608,6 +1619,10 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
                     raise ValueError("MSD shell requires a complete molecular partition")
                 for frame in result["indexed_snapshots"]:
                     frame["shell"] = snapshot_shell(frame, crop, _vectors)
+                if water_request is not None:
+                    from .solvent_shell import water_candidates
+
+                    water_candidates(result["indexed_snapshots"], water_request, source_hashes, top.n_atoms)
         verify_sources()
         return result
     if options.pop("growing", False):

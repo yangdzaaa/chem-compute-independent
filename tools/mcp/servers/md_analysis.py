@@ -338,7 +338,7 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="md_analysis_interface",
-            description="Read ordered local trajectories with coordinates and periodic box on every record. XTC/TRR or native formats. LAMMPS full and bulk MSD uses xu, xsu or complete image flags without nearest-image aliasing. Only plain wrapped Cartesian restart overlaps can match periodic images, counted in lammps_type_evidence.periodic_restart_frames. Right-handed triclinic or changing cell, one surface layer, normal a cross b. Zero-based indices and frames. Atomic C/N density, SEM, survival, laboratory and nonaffine MSD (detail=msd for bulk tracer atoms without a surface), optional RDF, orientation, fit and H bonds. discard_ps is absolute start time.",
+            description="轨迹抽帧: 离子近邻、完整水分子与量化候选 (shell.nearest_water, PySCF). Read ordered local trajectories with coordinates and periodic box on every record. XTC/TRR or native formats. LAMMPS full and bulk MSD uses xu, xsu or complete image flags without nearest-image aliasing. Only plain wrapped Cartesian restart overlaps can match periodic images, counted in lammps_type_evidence.periodic_restart_frames. Right-handed triclinic or changing cell, one surface layer, normal a cross b. Zero-based indices and frames. Atomic C/N density, SEM, survival, laboratory and nonaffine MSD (detail=msd for bulk tracer atoms without a surface), optional RDF, orientation, fit and H bonds. discard_ps is absolute start time.",
             input_schema=object_schema(
                 {
                     "project_root": {"type":"string","minLength":1},
@@ -376,7 +376,15 @@ def tools() -> list[ToolSpec]:
                     "openmm_binding": openmm_binding, "gromacs_binding": gromacs_binding,
                     "seed": {"type":"integer","minimum":1,"description":"First replica seed, required with replicas."},
                     "thermo":thermo,
-                    "shell":object_schema({"center":{"type":"integer","minimum":0,"description":"Zero-based center. Any atom within radius includes its whole molecule. For XTC/TRR detail=msd with extract and a complete molecular partition, indexed_snapshots[].shell is a finite cluster including the center molecule, in topology order (nm). Otherwise requires a surface atom, complete molecules and stride=1. Density mode reports exchange between saved observations and time-weighted C/N shell exposure."},"radius_nm":{"type":"number","exclusiveMinimum":0}},required=["center","radius_nm"]),
+                    "shell":object_schema({
+                        "nearest_water": object_schema({
+                            "symbols": {"type":"array","minItems":1,"items":{"type":"string","minLength":1},
+                                "description":"Confirmed elements of the entire topology in particle order, unless verified by OpenMM."},
+                            "charge": {"type":"integer","description":"Total charge of the isolated center + one water."},
+                            "spin": {"type":"integer","minimum":0,"description":"2S of that cluster, not multiplicity."},
+                            "equilibrated_after_ps": {"type":"number","description":"User-declared start of the retained window in ps."},
+                        }) | {"description":"Molecular MSD extracts only. Closest complete H2O by nearest atom within radius; exact ties by lowest first particle ID. Copy shell.nearest_water.handoff to md_interface for an isolated PySCF candidate. Never executes it."},
+                        "center":{"type":"integer","minimum":0,"description":"Zero-based center. Any atom within radius includes its whole molecule. For XTC/TRR detail=msd with extract and a complete molecular partition, indexed_snapshots[].shell is a finite cluster including the center molecule, in topology order (nm). Otherwise requires a surface atom, complete molecules and stride=1. Density mode reports exchange between saved observations and time-weighted C/N shell exposure."},"radius_nm":{"type":"number","exclusiveMinimum":0}},required=["center","radius_nm"]),
                     "replicas": {
                         "type": "array", "maxItems": 63,
                         "description": "Independent repeats with common topology and selections, optionally with separate observation grids and final steps. Do not reuse segments or identical sampled coordinate and cell sequences across replicas, even after resegmentation. Supply each OpenMM receipt separately.",
