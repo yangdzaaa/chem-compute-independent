@@ -4679,10 +4679,10 @@ def test_archived_common_reference_with_inverted_order_and_standard_shift(analys
     assert not (root / replay["output_path"]).exists() and not (root / replay["plot_path"]).exists()
 
 
-def _nmr_fast_panel(root, call, engine):
+def _nmr_fast_panel(root, call, engine, *, suffix=""):
     gaussian = engine == "gaussian"
     params = _only_ensemble(root, engine)
-    stem = engine + "-fast"
+    stem = engine + "-fast" + suffix
     members = []
     params["species"] = {
         "pair": dict(
@@ -7194,7 +7194,7 @@ def test_nmr_manual_calibrations_retain_sample_conditions(analysis, engine):
 def test_nmr_archive_exports_paired_chart_and_workbook_without_logs(analysis, engine, detail):
     root, call = analysis
     stem = "paired-nmr-" + engine
-    sources, pair = _nmr_fast_panel(root, call, engine)
+    sources, pair = _nmr_fast_panel(root, call, engine, suffix="-archive")
     pair.update(nmr_exchange="fast", confirm_site_order=True)
     saved = call(
         operation="spectra_batch",
@@ -8039,3 +8039,106 @@ def test_stationary_xyz_recovers_printed_frequency_and_parent_optimization_indic
     product["optimization"]["atom_map"] = [2, 0, 1]
     bad = call(**request)
     assert "reaction_request" not in bad and "structures" not in bad
+
+
+def _solvent_tasks(root, call, engine):
+    gaussian = engine == "gaussian"
+    model = "PCM" if gaussian else "CPCM"
+    jobs = {}
+    for medium, sigma in (("Water", "25.2"), ("Ethanol", "24.2")):
+        task = f"{engine}-nmr-{medium}"
+        jobs[task] = task + ".out"
+        route = f" SCRF=(PCM,Solvent={medium})" if gaussian else f" CPCM({medium})"
+        log = _nmr_log(engine).replace(" NMR", " NMR" + route).replace("25.2", sigma)
+        (root / jobs[task]).write_text(log)
+    receipt = call(
+        tool="chem_compute_project_analyze",
+        engine=engine,
+        backend="local",
+        local_outputs=jobs,
+        execute=True,
+        analysis_kind="log",
+    )
+    assert receipt["status"] == "ok", receipt
+    tasks = call(tool="chem_compute_project_tasks", view="results", task_ids=list(jobs))["tasks"]
+    ids = {v["task_id"]: v["analysis_id"] for v in tasks}
+    return [
+        dict(
+            task_id=task,
+            analysis_id=ids[task],
+            kind="nmr",
+            method="HF",
+            basis="def2-SVP",
+            element="H",
+            isotope="1H",
+            reference_name="synthetic",
+            fwhm=0.1,
+            options=dict(samples=101),
+            environment=task.split("-")[-1],
+            solvation_model=model,
+            reference_method="HF",
+            reference_basis="def2-SVP",
+            reference_ppm=31.2,
+            reference_environment="Chloroform",
+        )
+        for task in jobs
+    ]
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_nmr_sample_medium_is_not_the_external_standard_medium(analysis, engine):
+    root, call = analysis
+    stem = engine + "-two-solvents"
+    sources = _solvent_tasks(root, call, engine)
+    first = sources[0]
+    undeclared = {k: v for k, v in first.items() if k not in ("environment", "solvation_model")}
+    probe = [
+        first,
+        dict(first, environment="Ethanol"),
+        dict(undeclared, environment="gas"),
+        undeclared,
+    ]
+    valid, wrong, gas, unknown = call(
+        operation="spectra_batch", parameters=dict(sources=probe, cache_projections=True)
+    )["rows"]
+    assert valid["status"] == unknown["status"] == "available"
+    assert "sample_environment_checked" not in unknown
+    assert valid["points"] == unknown["points"]
+    for row, reason in [(wrong, "solvation_keywords_not_confirmed"), (gas, "unexpected_solvation")]:
+        assert row["status"] == "blocked" and row["reason"] == reason
+        assert row["sample_shieldings"][0]["shielding_ppm"] == 25.2
+        assert "points" not in row and not row.get("sample_environment_checked")
+    saved = call(
+        operation="spectra_batch",
+        parameters=dict(sources=sources, detail="compact"),
+        output_path=stem + ".json",
+    )
+    for source in sources:
+        path = root / (source["task_id"] + ".out")
+        path.rename(path.with_suffix(".moved"))
+    recipe = call(operation="load", path=saved["path"])["nmr_export_template"]
+    result = call(**recipe, output_path=stem + ".xlsx", plot_path=stem + ".plot.json")
+    assert result["plot"]["status"] == "saved", result
+    plot = call(
+        tool="visualization_scientific_plot", operation="load", path=result["plot"]["path"]
+    )["document"]
+    book = load_workbook(root / result["path"], read_only=True)
+    header, *rows = book["NMR shielding"].values
+    for spec, data, record in zip(sources, plot["datasets"], rows, strict=True):
+        evidence = data["source"]["spectrum_parameters"]
+        assert (
+            evidence["task_analysis_id"]
+            == spec["analysis_id"]
+            == record[header.index("task_analysis_id")]
+        )
+        assert (
+            evidence["sample_environment_checked"] is True
+            and record[header.index("sample_environment_checked")]
+        )
+        assert (
+            "sample " + spec["environment"] in data["label"]
+            and "manual ref in Chloroform" in data["label"]
+        )
+        assert record[header.index("environment")] == spec["environment"]
+        assert record[header.index("manual_reference_environment")] == "Chloroform"
+    book.close()

@@ -17,6 +17,7 @@ def _nmr_conditions(row: dict[str, Any]) -> dict[str, Any]:
     return {
         **{k: row[k] for k in ("case", "route", "task_id", "task_analysis_id", "calculation_id") if k in row},
         "declared_model": {k: spec[k] for k in ("method", "basis", "environment", "solvation_model") if k in spec},
+        **{k: row[k] for k in ("sample_environment_checked", "manual_reference_environment") if k in row},
         "reference_origin": "calculated" if "nmr_reference" in row else "manual",
     }
 
@@ -152,6 +153,10 @@ def spectrum_plot(rows: list[dict[str, Any]], figure_id: str, *, weighted: bool 
                 evidence["raw_sticks"] = row["sticks"]
                 if row.get("kind") == "nmr":
                     evidence.update(_nmr_conditions(row))
+                    if row.get("sample_environment_checked"):
+                        dataset.label += f" · sample {row['request']['environment']}"
+                    if medium := row.get("manual_reference_environment"):
+                        dataset.label += f" · manual ref in {medium}"
                     if len(rows) > 1:
                         sigma = evidence["reference_ppm"]
                         dataset.label += f" · {evidence['reference_origin']} ref shielding {sigma} ppm"

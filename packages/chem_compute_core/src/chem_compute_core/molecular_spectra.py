@@ -954,6 +954,7 @@ def nmr_calibration(row: dict[str, Any]) -> dict[str, Any]:
             "method", "basis", "environment", "solvation_model", "element", "isotope",
             "reference_name", "reference_ppm", "reference_method", "reference_basis",
         )},
+        **({"reference_environment": spec["reference_environment"]} if "reference_environment" in spec else {}),
         "calculated_reference": row.get("nmr_reference"),
     }
 
@@ -1309,7 +1310,9 @@ def _thermal_sources(
     return sources, weighted
 
 
-def _reference_route(text: str, engine: str, model: dict[str, Any]) -> str:
+def _reference_route(
+    text: str, engine: str, model: dict[str, Any], *, manual: bool = False,
+) -> str:
     """Compare one echoed NMR route, not e.g. the method from an earlier optimization."""
     from .molecular_irc import check_model
 
@@ -1322,11 +1325,11 @@ def _reference_route(text: str, engine: str, model: dict[str, Any]) -> str:
         if re.search(r"(?im)^[ \t]*(?:\|\s*\d+>\s*)?%(?:cpcm|basis|method)\b", text):
             raise ValueError("unsupported_nmr_reference_model_block")
         routes = re.findall(r"(?m)^[ \t]*(?:\|\s*\d+>\s*)?(!.*)$", text)
-    if len(routes) != 1 or not re.search(r"\bnmr\b", routes[0], re.I):
+    if len(routes) != 1 or (not manual and not re.search(r"\bnmr\b", routes[0], re.I)):
         raise ValueError("one_printed_nmr_route_required")
     route = " ".join(routes[0].split())
     check_model(route, model)
-    if model["environment"] != "gas" and (not model.get("solvation_model") or not re.search(
+    if model["environment"] != "gas" and ((not manual and not model.get("solvation_model")) or not re.search(
             r"""(?i)\b(?:Solvent\s*=\s*|(?:SMD|CPCM|COSMO)\s*\(\s*)["']?"""
             + re.escape(model["environment"]) + r"""["']?\s*(?:,|\)|$)""", route,
     )):
@@ -1537,6 +1540,20 @@ def batch(p, source, readers, *, cached_projection=None, resolve_task=None):
                 )
             if "reference_source" in s:
                 s = _nmr_standard(s, row, full, text, load)
+                row["sample_environment_checked"] = True
+            elif kind == "nmr" and "environment" in s:
+                # An external shielding calibrates the shift, not the sample's solvent.
+                # Preserve the raw nuclei even if the declared sample model conflicts.
+                row["sample_shieldings"] = _shieldings(text, s["element"], gaussian)
+                model = {k: s[k] for k in ("method", "basis", "environment", "solvation_model") if k in s}
+                row["route"] = _reference_route(full, engine, model, manual=True)
+                row["sample_environment_checked"] = True
+            if kind == "nmr" and "reference_environment" in s:
+                if not isinstance(s["reference_environment"], str) or not s["reference_environment"].strip():
+                    raise ValueError("manual_reference_environment_required")
+                if "reference_source" in s:
+                    raise ValueError("manual_reference_environment_not_calculated_reference")
+                row["manual_reference_environment"] = s["reference_environment"]
             if kind in ("epr", "nmr"):
                 data = dict(magnetic_lines=magnetic(text, s, gaussian, sites=row.get("sample_shieldings")))
                 if "nmr_followup" in row:

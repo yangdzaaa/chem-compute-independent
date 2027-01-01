@@ -567,7 +567,8 @@ def molecular_sheets(book, document):
                 ["case", "role", "element", "atom_index", "shielding_ppm",
                  "shielding_anisotropy_ppm", "shielding_principal_ppm", "declared_isotope",
                  "name", "path", "sha256", "segment", "sample_index", "route", "method", "basis",
-                 "environment", "solvation_model", "task_id", "task_analysis_id", "calculation_id"],
+                 "environment", "solvation_model", "task_id", "task_analysis_id", "calculation_id",
+                 "sample_environment_checked", "manual_reference_environment", "status", "reason"],
                 ({"case": row["case"], "role": role, **info}
                  for row in rows for role, info in _nmr_sources(row)),
             )
