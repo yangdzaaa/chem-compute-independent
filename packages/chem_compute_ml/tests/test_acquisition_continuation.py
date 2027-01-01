@@ -1282,13 +1282,16 @@ def test_three_response_sheets_share_prices_but_not_plans(workflow: tuple[Path, 
         return dict(receipt_path=str(path), expected_file_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
 
     train, pool = _query(ml)
-    pool.update(feature_matrix=matrix(10, 16, 10))
+    pool.pop("feature_matrix")
+    sources = [matrix(start, 8, 10) for start in (10, 18)]
+    pins = [saved(f"matrix-{i}.json", dict(status="ok", feature_matrix=m)) for i, m in enumerate(sources)]
+    pool.update(feature_matrices=pins)
     pool["acquisition"].update(rows="review_csv", count=4, budget=10)
     sheet = ml(pool)["receipt"]["selection_sheet"]
     rows = list(csv.DictReader(io.StringIO(sheet["csv"])))
     for i, row in enumerate(rows):
         sid = row["sample_id"]
-        row.update(pick="x" if i < 4 else "", cost="1", element="Fe", species="O",
+        row.update(pick="x" if i in (0, 1, 9, 10) else "", cost="1", element="Fe", species="O",
                    material_id=sid, parent_id=sid, rotation_group=sid)
     pool["acquisition"]["rows"] = table("priced.csv", rows)
     train["additional_batches"] = []
@@ -1322,8 +1325,15 @@ def test_three_response_sheets_share_prices_but_not_plans(workflow: tuple[Path, 
         answers[1].update(status="running")
         if not i:
             answers[2].update(status="failed")
-        feedback = dict(plan=ref, expected_plan_sha256=plan["plan_sha256"], previous=previous, next_round={})
-        train["additional_batches"].append(dict(feature_matrix=pool["feature_matrix"]))
+            answers[3].update(status="completed", measured_value="1.12", measured_unit="eV",
+                              reference="clean+O", settings_hash="pbe-450")
+            measured["s20"] = 1.12
+        completed = {row["sample_id"][3:] for row in answers if row["status"] == "completed"}
+        batches = [dict(feature_matrix=pin) for m, pin in zip(sources, pins, strict=True)
+                   if completed.intersection(m["samples"])]
+        train["additional_batches"].extend(batches[::-1])
+        feedback = dict(plan=ref, expected_plan_sha256=plan["plan_sha256"], previous=previous,
+                        new_batches=len(batches), next_round={})
         if previous:
             wrong = dict(feedback, outcomes=previous["outcomes"])
             assert "feedback_csv_plan_membership_mismatch" in ml(dict(train, feedback=wrong))["message"]
@@ -1336,12 +1346,19 @@ def test_three_response_sheets_share_prices_but_not_plans(workflow: tuple[Path, 
                 wrong = dict(feedback, outcomes=table("wrong-rows.csv", altered))
                 assert reason in ml(dict(train, feedback=wrong))["message"]
         feedback["outcomes"] = table(f"results-{i}.csv", answers[::-1])
+        if not i:
+            for bad, reason in (
+                (batches[:1] * 2, "feedback_csv_ambiguous_sample:s10"),
+                (batches[1:], "feedback_csv_missing_sample:s10"),
+            ):
+                invalid = dict(train, additional_batches=bad, feedback=dict(feedback, new_batches=len(bad)))
+                assert reason in ml(invalid)["message"]
         fit_result = ml(dict(train, feedback=feedback))
         fit = fit_result["receipt"]
         assert {r["sample_id"]: r["split"] for r in fit["request"]["rows"] if r["split"] != "train"} == held
         assert {r["sample_id"]: r["label"] for r in fit["request"]["rows"] if r["sample_id"] in measured} == measured
         next_round = fit["next_round"]
-        assert next_round["remaining_budget"] == remaining and next_round["retryable_failed"] == ["s12"]
+        assert next_round["remaining_budget"] == remaining and next_round["retryable_failed"] == ["s19"]
         assert len(next_round["open_by_plan"]) == i + 1
         previous = feedback
         if remaining:

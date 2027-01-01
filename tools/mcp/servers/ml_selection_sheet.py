@@ -258,6 +258,37 @@ def _responses(
     )
 
 
+def _assign_measurements(batches: list[JsonDict], labels: list[JsonDict]) -> list[JsonDict]:
+    """Match within this round only. Conversion still verifies every task, hash and feature row."""
+    owners: dict[str, int] = {}
+    measured = {row["sample_id"] for row in labels}
+    for index, batch in enumerate(batches):
+        if not isinstance(batch, dict) or "labels" in batch or "adsorption_study" in batch:
+            raise ValueError("feedback_csv_conflicting_label_sources")
+        if len(batches) == 1 and "reuse_descriptors_sha256" in batch:
+            return [dict(batch, labels=labels)]
+        matrix = batch.get("feature_matrix")
+        samples = matrix.get("samples") if isinstance(matrix, dict) else None
+        if not isinstance(samples, list) or not all(isinstance(s, str) for s in samples):
+            raise ValueError("feedback_csv_requires_matching_matrix:" + str(index + 1))
+        for sid in samples:
+            if sid not in measured:
+                continue
+            if sid in owners:
+                raise ValueError("feedback_csv_ambiguous_sample:" + sid)
+            owners[sid] = index
+    groups: list[list[JsonDict]] = [[] for _ in batches]
+    for label in labels:
+        sid = label["sample_id"]
+        if sid not in owners:
+            raise ValueError("feedback_csv_missing_sample:" + sid)
+        groups[owners[sid]].append(label)
+    for index, group in enumerate(groups):
+        if not group:
+            raise ValueError("feedback_csv_batch_without_measurements:" + str(index + 1))
+    return [dict(batch, labels=groups[i]) for i, batch in enumerate(batches)]
+
+
 def expand_responses(project: Path, raw: JsonDict) -> tuple[JsonDict, list[JsonDict]]:
     """Resolve explicit CSV references only; ordinary feedback still binds every plan and observation."""
     node = raw.get("feedback")
@@ -270,17 +301,14 @@ def expand_responses(project: Path, raw: JsonDict) -> tuple[JsonDict, list[JsonD
             raise ValueError("acquisition_feedback_invalid_batch_count")
         cursor -= count
         if isinstance(node.get("outcomes"), dict):
-            if cursor < 0 or count not in (0, 1) or "adsorption_study" in raw:
-                raise ValueError("feedback_csv_requires_single_matrix_or_status_only")
+            if cursor < 0 or "adsorption_study" in raw:
+                raise ValueError("feedback_csv_requires_matching_matrices_or_status_only")
             source = CsvReference.model_validate(node["outcomes"])
             outcomes, labels, audit = _responses(project, source, node["plan"], raw["target"], bool(raw.get("coverage")))
             if bool(labels) != bool(count):
-                raise ValueError("feedback_csv_use_one_batch_for_measurements_zero_for_status_only")
+                raise ValueError("feedback_csv_use_matching_batches_for_measurements_zero_for_status_only")
             if labels:
-                batch = batches[cursor]
-                if "labels" in batch or "adsorption_study" in batch:
-                    raise ValueError("feedback_csv_conflicting_label_sources")
-                batches[cursor] = dict(batch, labels=labels)
+                batches[cursor:cursor + count] = _assign_measurements(batches[cursor:cursor + count], labels)
             # _reopen_plans has copied each node, leaving the caller's inputs intact.
             node["outcomes"] = outcomes
             audits.append(audit)
