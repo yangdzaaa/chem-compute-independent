@@ -810,6 +810,10 @@ Replace every role's directory, task and execution references, and both hashes f
 
 一份覆盖晶胞若对应多份同一孤立参考，在顶层显式给出 `isolated_reference_units=N`，默认 1。先核对元素计量 `covered = clean + N × isolated`。报告的 `adsorption_energy_ev` 是整胞电子能差 `Ecovered - Eclean - N × Eisolated`，`adsorption_energy_ev_per_reference_unit` 再除以 N。仅当孤立参考恰为一个分子时，后一项才是每分子值；这不是相邻覆盖度的微分吸附能。能量取电子自由能 TOTEN 或 XML 的 e_fr_energy，不含振动及标准态修正。
 
+对 O* 和 OH* 等不同组成，若基底、方法、晶胞及约束参照一致，可共用同一裸面；两套三项分别提供各自的孤立参考。查看 `surface_comparison.reference_review.same_clean_task_and_artifacts`，同元素数或同能量不代表同一次裸面计算。单项 `report.reference_balance`、数组行和 CSV 的 `residual_atoms` 是每胞“覆盖 − 裸面 − N × 孤立”的有符号元素计数。OH* 错用 O 参考会剩 H:+1；O* 用 O₂ 时 `units_for_atom_balance="1/2"` 仅为配平提示，此入口只接受正整数份完整参考，不能取整或把 O₂ 自动改成 O。
+
+同一裸面上 O* → OH* 每胞若多一个 H，先指定 H 的来源。若明确用 H₂，电子反应能为 E(OH*) − E(O*) − ½ E(H₂)；裸面抵消，只需另有同方法的 H₂ 参考。分别用孤立 OH 和 O 得出的两个吸附能之差还含 E(O) − E(OH)，并非这条加氢反应。勿把 TOTEN 当作含振动、温度、标准态或电位修正的反应自由能。不同参考的两项可分开读，先查 `surface_comparison.status` 而非顶层状态。
+
 核对 `surface_review`：裸面与覆盖面的 CONTCAR 晶胞应匹配。比较弛豫时，检查两者 POSCAR 的基底 Direct 自由方向；固定层不一致时先找同约束裸面。仅对孤立参考不含的基底元素核对掩码分布，唯一且相同的 Direct 位点集合还可核对逐位掩码。仅计数相同或基底与吸附物共有元素时需另查原子映射。气相分子使用独立盒子和约束，不照搬基底冻结层。静态单点不移动离子，不能用其选择性标记证明弛豫，也不能仅凭掩码差异否定固定几何能量。
 
 The small example uses atom counts 1, 2 and 3 to exercise composition closure. Replace them with the atom counts from your chosen reference cells.

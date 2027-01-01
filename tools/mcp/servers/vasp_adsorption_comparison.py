@@ -313,14 +313,33 @@ def compare_surfaces(left: JsonDict, first: JsonDict, right: JsonDict, second: J
               "Compare coverage, constraints and final states separately; no facet ranking. "
               "Declared method profile and explicit XML checks do not establish numerical convergence.",
     )
+    identity = ("task_id", "execution_evidence_ref", "poscar_sha256", "contcar_sha256", "output_sha256")
+    clean_a, clean_b = ref_a["clean_slab"], ref_b["clean_slab"]
+    same_clean = (
+        all(clean_a[k] and clean_a[k] == clean_b[k] for k in identity)
+        and set(clean_a["output_sha256"]) == {"OUTCAR", "vasprun.xml"}
+    )
+    reference = pair["reference_review"] = {
+        "same_clean_task_and_artifacts": same_clean,
+        "energy_convention": result["energy_convention"],
+        "scope": "A shared clean source does not establish compatible methods or reference states. "
+                 "No vibrational, thermal, standard-state or reservoir corrections are included.",
+    }
+    if same_clean and all(row.get("reference_balance", {}).get("status") == "balanced" for row in (a, b)):
+        change = Counter(b["compositions"]["slab_adsorbate"])
+        change.subtract(a["compositions"]["slab_adsorbate"])
+        reference["other_minus_first_atoms_per_cell"] = {k: v for k, v in change.items() if v}
+        if any(change.values()):
+            reference["next_check"] = (
+                "For conversion of the first covered cell to the other, specify sources for added atoms "
+                "and sinks for removed atoms. A normalized adsorption difference is not this reaction energy."
+            )
     for key in ("reference_state_ref", "method_profile_ref"):
         if ref_a[key] != ref_b[key]:
             blockers.append("different_" + key)
     gas_a, gas_b = ref_a["isolated_adsorbate"], ref_b["isolated_adsorbate"]
     # Equal energies or formulas cannot identify a shared gas calculation.
-    if any(gas_a[key] != gas_b[key] for key in (
-        "task_id", "execution_evidence_ref", "poscar_sha256", "contcar_sha256", "output_sha256",
-    )):
+    if any(gas_a[key] != gas_b[key] for key in identity):
         blockers.append("different_isolated_source")
     if any(a.get(k) == b.get(k) for k in ("task_id", "output_directory")):
         blockers.append("covered_run_reused")
@@ -443,6 +462,7 @@ def comparison(
                 for k in (
                     "structure_package_ref",
                     "compositions",
+                    "reference_balance",
                     "method_review",
                     "surface_review",
                     "force_values_ev_per_ang",
@@ -553,6 +573,7 @@ def _export(references: JsonDict, rows: list[JsonDict], eligible: list[JsonDict]
         "structure_package_ref",
         "energy_ev",
         "energy_source",
+        "reference_balance",
         "geometry_evidence",
         "output_sha256",
         "fixed_geometry_review",

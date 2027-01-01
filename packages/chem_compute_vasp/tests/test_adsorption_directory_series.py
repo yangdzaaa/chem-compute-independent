@@ -726,6 +726,7 @@ def test_two_surface_difference_uses_each_clean_slab_and_one_isolated_source(tmp
 
     result = compare()
     assert result["status"] == "review" and result["direction"] == "other_minus_first"
+    assert result["reference_review"]["same_clean_task_and_artifacts"] is False
     assert result["other_row"]["adsorption_energy_ev"] == pytest.approx(-.3)
     assert result["difference"]["adsorption_energy_ev_per_reference_unit"] == pytest.approx(.45)
     assert result["difference"]["adsorption_energy_ev_per_adsorbed_angstrom2"] == pytest.approx(.6 / 12 - .3 / 48)
@@ -778,3 +779,35 @@ def test_energy_only_checks_force_frame_without_manifest_or_endpoint_request(tmp
     final.write_bytes((folder / "POSCAR").read_bytes())
     aligned = _call(dict(workdir=str(folder)), "vasp_diagnose_convergence")
     assert not aligned["structure_issues"] and aligned["terminal_geometry_review"] is None
+
+
+def test_signed_reference_balance_never_rewrites_a_reaction(tmp_path):
+    from chem_compute_vasp.analyze import _reference_balance
+
+    roles = dict(clean_slab=Counter(Pt=2), slab_adsorbate=Counter(Pt=2, O=1))
+    missing = _reference_balance(roles, 1)
+    assert missing["missing_compositions"] == ["isolated_adsorbate"]
+    assert missing["covered_minus_clean_atoms"] == {"O": 1}
+    half = _reference_balance(dict(roles, isolated_adsorbate=Counter(O=2)), 1)
+    assert half["status"] == "mismatch" and half["units_for_atom_balance"] == "1/2"
+    roles["slab_adsorbate"] = Counter(Pt=2, O=1, H=1)
+    wrong = _reference_balance(dict(roles, isolated_adsorbate=Counter(O=1)), 1)
+    assert wrong["residual_atoms"] == {"H": 1} and "units_for_atom_balance" not in wrong
+    roles["slab_adsorbate"]["Pt"] = 1
+    deficit = _reference_balance(dict(roles, isolated_adsorbate=Counter(O=1, H=1)), 1)
+    assert deficit["residual_atoms"] == {"Pt": -1}
+
+    args = _series(tmp_path)
+    one, _, two = args["slab_adsorbate"]
+    first = dict(args, slab_adsorbate=[one])
+    result = _call(dict(first, compare_surface=dict(args, slab_adsorbate=[two])))
+    pair = result["surface_comparison"]
+    assert pair["reference_review"]["same_clean_task_and_artifacts"] is True
+    assert pair["reference_review"]["other_minus_first_atoms_per_cell"] == {"C": 1}
+    assert pair["status"] == "review"  # A change in coverage does not bar normalized comparison.
+    assert pair["other_row"]["reference_balance"]["residual_atoms"] == {}
+    wrong = _call(dict(args, slab_adsorbate=[dict(two, isolated_reference_units=1)]))
+    row = wrong["rows"][0]
+    assert row["reference_balance"]["units_for_atom_balance"] == "2"
+    assert row["energy_ev"] == -13.8 and "adsorption_energy_ev" not in row
+    assert json.loads(next(csv.DictReader(io.StringIO(wrong["csv"])))["reference_balance"]) == row["reference_balance"]

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 from collections import Counter
+from fractions import Fraction
 
 from chem_compute_core.contracts import (
     AnalysisResult,
@@ -171,6 +172,53 @@ def build_vasp_adsorption_energy_fixture_analysis(
     )
 
 
+def _reference_balance(compositions: dict[str, Counter[str]], units: int) -> dict[str, object]:
+    """Explain the signed cell balance without choosing a chemical reservoir."""
+    missing = {"clean_slab", "slab_adsorbate", "isolated_adsorbate"} - compositions.keys()
+    if missing - {"isolated_adsorbate"}:
+        return {"status": "unavailable", "missing_compositions": sorted(missing)}
+    # Counter subtraction with '-' would silently discard substrate deficits.
+    excess = compositions["slab_adsorbate"].copy()
+    excess.subtract(compositions["clean_slab"])
+    added = {k: v for k, v in excess.items() if v}
+    if missing:
+        return {
+            "status": "unavailable", "missing_compositions": sorted(missing),
+            "covered_minus_clean_atoms": added, "declared_units": units,
+            "next_check": "Supply the isolated reference for the declared reaction; counts alone do not identify it.",
+        }
+    gas = compositions["isolated_adsorbate"]
+    residual = excess.copy()
+    residual.subtract({element: count * units for element, count in gas.items()})
+    report: dict[str, object] = {
+        "status": "mismatch" if any(residual.values()) else "balanced",
+        "covered_minus_clean_atoms": added,
+        "isolated_atoms_per_unit": dict(gas),
+        "declared_units": units,
+        "residual_atoms": {k: v for k, v in residual.items() if v},
+        "scope": "Atom counts per cell: covered minus clean minus declared units of isolated reference. "
+                 "Positive = excess on covered side. One isolated reference, positive integer units only.",
+    }
+    if report["status"] == "mismatch":
+        ratios = {Fraction(excess[k], n) for k, n in gas.items() if n}
+        if any(v < 0 for v in excess.values()):
+            report["next_check"] = "Recheck the clean slab or account for removed atoms in a separate reaction."
+        elif (len(ratios) == 1 and all(gas[k] for k, v in excess.items() if v)
+              and (ratio := next(iter(ratios))) > 0):
+            report["units_for_atom_balance"] = str(ratio)
+            report["next_check"] = (
+                "Check the declared isolated_reference_units; atom balance does not identify the molecule."
+                if ratio.denominator == 1 else
+                "Fractional coefficient: use a separately balanced reaction, not rounded isolated_reference_units."
+            )
+        else:
+            report["next_check"] = (
+                "Changing the count alone cannot balance this reference. Check the clean slab and supply "
+                "a matching isolated composition or specify separate reservoirs for the signed residual."
+            )
+    return report
+
+
 def analyze_vasp_real_adsorption_outputs(
     request: VaspRealAdsorptionAnalysisRequest,
 ) -> VaspRealAdsorptionAnalysisPackage:
@@ -268,15 +316,11 @@ def analyze_vasp_real_adsorption_outputs(
     if not request.kpoint_density_ok:
         blockers.append("kpoint_density_not_proven")
     units = request.isolated_reference_units
-    if len(compositions) != len(runs):
+    balance = _reference_balance(compositions, units)
+    if balance["status"] == "unavailable":
         inputs_verified = False
         blockers.append("adsorption_reference_composition_missing")
-    elif (
-        compositions["clean_slab"] + Counter({
-            species: count * units for species, count in compositions["isolated_adsorbate"].items()
-        })
-        != compositions["slab_adsorbate"]
-    ):
+    elif balance["status"] == "mismatch":
         inputs_verified = False
         blockers.append("adsorption_reference_composition_mismatch")
 
@@ -336,6 +380,7 @@ def analyze_vasp_real_adsorption_outputs(
         "method_review": method_review,
         "surface_review": surface,
         "isolated_reference_units": units,
+        "reference_balance": balance,
         "energy_convention": "electronic_free_energy_TOTEN_or_e_fr_energy",
         "adsorption_energy_ev": adsorption_energy,
         "adsorption_energy_ev_per_reference_unit": adsorption_energy / units if adsorption_energy is not None else None,
