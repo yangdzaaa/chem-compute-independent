@@ -52,7 +52,7 @@ from chem_compute_orca.results import (
 if TYPE_CHECKING:
     from chem_compute_core.molecular_log_evidence import LogObservations
 
-VERSION = "orca.scientific-reader.v56"
+VERSION = "orca.scientific-reader.v57"
 
 
 def _summary_thermochemistry(segment: str) -> dict[str, Any]:
@@ -488,6 +488,7 @@ def read_scientific(
                                      or unresolved_scf_failure(segment)),
             "initial_frequencies_only": initial_frequencies_only(segment),
             "vibration_table_count": vibrations["vibration_table_count"],
+            "printed_frequency_scale_factor": vibrations.get("printed_frequency_scale_factor"),
         }
         data["printed_vibrations"] = vibrations
         data["source_sha256"] = hashlib.sha256(raw).hexdigest()

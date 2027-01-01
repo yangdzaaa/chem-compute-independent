@@ -604,6 +604,13 @@ def printed_vibrations(text: str) -> dict[str, Any]:
         "mode_indices": [m["mode_index"] for m in selected],
         "vibfreqs": [m["frequency_cm1"] for m in selected],
     }
+    # Source metadata only: do not undo or reapply a scale to the printed modes.
+    header = re.split(r"(?m)^[ \t]*\d+:", frequency_text, maxsplit=1)[0]
+    scales = re.findall(r"(?im)^[ \t]*Scaling factor for frequencies\b([^\r\n]*)", header)
+    if len(scales) == 1 and (match_scale := re.fullmatch(rf"\s*=\s*({NUMBER})\s*", scales[0])):
+        factor = printed_number(match_scale[1])
+        if math.isfinite(factor) and factor > 0:
+            result["printed_frequency_scale_factor"] = factor
     if (
         selected and reason not in {"ir_frequency_mode_mapping_mismatch", "orca_duplicate_ir_mode"}
         and all(m["ir_intensity_km_mol"] is not None for m in selected)

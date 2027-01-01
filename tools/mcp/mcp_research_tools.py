@@ -514,7 +514,8 @@ def _ir_handoff(engine: str, path: str) -> JsonDict:
         "多段日志只在 source.optimization_link.status=matched 时归属所列优化,并核对是否是目标段;"
         "否则仅报告所读段。"
         if engine == "gaussian" else
-        "核对 source.segment_index 和 source.vibration_review。未正常结束、存在失败标记、只有初始频率或"
+        "核对 source.segment_index 和 source.vibration_review。先查其中 printed_frequency_scale_factor,"
+        "缺失不推定为 1,不要重复缩放。未正常结束、存在失败标记、只有初始频率或"
         "多张频率表时仅作探索,不能据此认定优化后光谱。无可用谱时核对 data.printed_vibrations 和"
         " data.ir_intensity_unavailable_reason,不要把缺表当作无活性。"
     )
@@ -526,6 +527,8 @@ def _ir_handoff(engine: str, path: str) -> JsonDict:
             "按同一 project_root 调用 import_request,将返回的 document 传给 ir_template.document。"
             f"{guidance}读取 sticks 的 frequency_cm1、weight 和 stick_unit;零强度不是可见峰,"
             "缺失强度不能补零。10 cm⁻¹ 仅为显示展宽,不提交计算。"
+            "整体偏移先对照原表 frequency_cm1 和显示 x、scale_factor,核实参照单位、模式归属、"
+            "同位素质量、方法/基组和介质;不按峰序配对,不自动缩放、当作实测或重算。"
         ),
     }
 

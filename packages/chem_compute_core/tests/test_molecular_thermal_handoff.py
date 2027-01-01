@@ -9785,7 +9785,17 @@ def test_research_local_ir_handoff_orca_checks_printed_modes_and_completion(anal
     assert ir["stick_unit"] == "km/mol"
     assert [(s["frequency_cm1"], s["weight"]) for s in ir["sticks"]] == [(1000, 42), (2000, 0), (3000, 84)]
     assert ir["source"]["vibration_review"] == dict(normal_termination=True, initial_frequencies_only=False,
-                                                   failure_detected=False, vibration_table_count=1)
+                                                   failure_detected=False, vibration_table_count=1,
+                                                   printed_frequency_scale_factor=1)
+    offset = call(**{**request, "research_question": "同一种分子的红外峰算出来整体偏了,还需要重算吗?"})
+    assert offset["analysis_handoff"] == route and not offset["plan"]["steps"]
+    doc, scaled = spectrum(sample.replace("1.000000000", "0.970000000"))
+    assert scaled["source"]["vibration_review"]["printed_frequency_scale_factor"] == .97
+    assert scaled["sticks"] == ir["sticks"]
+    assert "printed_frequency_scale_factor" in route["next_action"]
+    doc, mismatch = spectrum(sample.replace("1000.00 0.", "1010.00 0."))
+    assert not mismatch.get("sticks")
+    assert doc["data"]["ir_intensity_unavailable_reason"] == "ir_frequency_mode_mapping_mismatch"
     missing = sample.partition("IR SPECTRUM")[0] + "****ORCA TERMINATED NORMALLY****\n"
     doc, unavailable = spectrum(missing)
     assert doc["data"]["ir_intensity_unavailable_reason"] == "ir_intensity_table_not_printed"

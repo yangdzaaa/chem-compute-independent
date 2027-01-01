@@ -75,6 +75,15 @@ def parse(tmp_path, text):
     return parse_output(path, use_cclib=False)
 
 
+def test_printed_scale_is_local_to_last_frequency_table_and_not_assumed():
+    from chem_compute_orca.results import printed_vibrations
+
+    header = "Scaling factor for frequencies = 1.000000000"
+    for replacement in ("", header + "\nScaling factor for frequencies = 0.97", header + "?"):
+        tables = OUTPUT + OUTPUT.replace(header, replacement)
+        assert "printed_frequency_scale_factor" not in printed_vibrations(tables)
+
+
 def test_cclib_missing_convergence_and_excitation_values_are_not_json_nan(tmp_path, monkeypatch):
     from chem_compute_orca import results
 
