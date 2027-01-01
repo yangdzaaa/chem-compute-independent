@@ -1263,3 +1263,89 @@ def test_review_to_response_csv_replays_the_same_plan(workflow: tuple[Path, Invo
     assert "file_digest_mismatch" in ml(next_query)["message"]
     pins["expected_file_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
     assert "continuation_model_pool_or_parameters_mismatch" in ml(next_query)["message"]
+
+
+def test_three_response_sheets_share_prices_but_not_plans(workflow: tuple[Path, Invoke, Invoke, Invoke]) -> None:
+    root, ml, _, _ = workflow
+
+    def table(name: str, rows: list[dict[str, str]]) -> JsonDict:
+        path = root / name
+        with path.open("w", newline="") as stream:
+            writer = csv.DictWriter(stream, fieldnames=list(rows[0]))
+            writer.writeheader()
+            writer.writerows(rows)
+        return dict(csv_path=str(path), expected_file_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+
+    def saved(name: str, result: JsonDict) -> JsonDict:
+        path = root / name
+        path.write_text(json.dumps(result))
+        return dict(receipt_path=str(path), expected_file_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+
+    train, pool = _query(ml)
+    pool.update(feature_matrix=matrix(10, 16, 10))
+    pool["acquisition"].update(rows="review_csv", count=4, budget=10)
+    sheet = ml(pool)["receipt"]["selection_sheet"]
+    rows = list(csv.DictReader(io.StringIO(sheet["csv"])))
+    for i, row in enumerate(rows):
+        sid = row["sample_id"]
+        row.update(pick="x" if i < 4 else "", cost="1", element="Fe", species="O",
+                   material_id=sid, parent_id=sid, rotation_group=sid)
+    pool["acquisition"]["rows"] = table("priced.csv", rows)
+    train["additional_batches"] = []
+    previous: JsonDict | None = None
+    price_pin: JsonDict = {}
+    forbidden: set[str] = set()
+    measured: dict[str, float] = {}
+    held = {r["sample_id"]: r["split"] for r in train["labels"] if r["split"] != "train"}
+    for i, remaining in enumerate((6, 2, 0)):
+        result = ml(pool)
+        receipt = result["receipt"]
+        plan = receipt["acquisition"]
+        ref = saved(f"batch-{i}.json", result)
+        binding = dict(ref, expected_plan_sha256=plan["plan_sha256"])
+        sheet = receipt["selection_sheet"]
+        if i == 0:
+            price_pin = binding
+        else:
+            assert sheet["price_binding"] == {k: v for k, v in price_pin.items() if k != "receipt_path"}
+            assert "priced_rows" not in sheet and not plan["parameters"].get("manual_sample_ids")
+        answers = list(csv.DictReader(io.StringIO(sheet["response_sheet"]["csv"])))
+        assert len(answers) == plan["cost"] == (2 if i == 2 else 4)
+        assert {r["plan_sha256"] for r in answers} == {"sha256:" + plan["plan_sha256"]}
+        assert [r["sample_id"] for r in answers] == ["id:" + key for key in sheet["selected"]]
+        assert not forbidden.intersection(sheet["selected"])
+        assert all(not row["measured_value"] and row["unit"] == "unit:eV" for row in answers)
+        forbidden.update(sheet["selected"])
+        answers[0].update(status="completed", measured_value=str(-i), measured_unit="eV",
+                          reference="clean+O", settings_hash="pbe-450")
+        measured[sheet["selected"][0]] = -i
+        answers[1].update(status="running")
+        if not i:
+            answers[2].update(status="failed")
+        feedback = dict(plan=ref, expected_plan_sha256=plan["plan_sha256"], previous=previous, next_round={})
+        train["additional_batches"].append(dict(feature_matrix=pool["feature_matrix"]))
+        if previous:
+            wrong = dict(feedback, outcomes=previous["outcomes"])
+            assert "feedback_csv_plan_membership_mismatch" in ml(dict(train, feedback=wrong))["message"]
+        if i == 1:
+            for field, value, reason in (
+                ("plan_sha256", "sha256:" + price_pin["expected_plan_sha256"], "original_record_mismatch"),
+                ("measured_unit", "meV", "measurement_unit_mismatch"),
+            ):
+                altered = [dict(answers[0], **{field: value}), *answers[1:]]
+                wrong = dict(feedback, outcomes=table("wrong-rows.csv", altered))
+                assert reason in ml(dict(train, feedback=wrong))["message"]
+        feedback["outcomes"] = table(f"results-{i}.csv", answers[::-1])
+        fit_result = ml(dict(train, feedback=feedback))
+        fit = fit_result["receipt"]
+        assert {r["sample_id"]: r["split"] for r in fit["request"]["rows"] if r["split"] != "train"} == held
+        assert {r["sample_id"]: r["label"] for r in fit["request"]["rows"] if r["sample_id"] in measured} == measured
+        next_round = fit["next_round"]
+        assert next_round["remaining_budget"] == remaining and next_round["retryable_failed"] == ["s12"]
+        assert len(next_round["open_by_plan"]) == i + 1
+        previous = feedback
+        if remaining:
+            pool.update(artifact=saved(f"fit-{i}.json", fit_result), expected_sha256=fit["artifact_sha256"],
+                        acquisition=dict(next_round["parameters"], rows=price_pin))
+        else:
+            assert next_round["status"] == "budget_exhausted" and next_round["parameters"] is None

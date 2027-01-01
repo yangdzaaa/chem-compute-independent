@@ -199,6 +199,21 @@ def _response_sheet(plan: JsonDict, target: JsonDict) -> JsonDict:
     )
 
 
+def continued_selection(receipt: JsonDict, source: JsonDict) -> JsonDict:
+    """Reuse the confirmed prices, never the earlier choices or measurement template."""
+    plan = receipt["acquisition"]
+    sheet: JsonDict = dict(
+        price_binding={key: source[key] for key in ("expected_file_sha256", "expected_plan_sha256")},
+        selected=[row["sample_id"] for row in plan["selected"]],
+        preview_only=True, submission_requested=False,
+        instructions="Reuse the same original confirmed acquisition.rows reference for prices. "
+                     "Use this round's plan and digest for feedback.",
+    )
+    if plan["selected"]:
+        sheet["response_sheet"] = _response_sheet(plan, receipt["target"])
+    return dict(receipt, selection_sheet=sheet)
+
+
 def _responses(
     project: Path, source: CsvReference, plan: JsonDict, target: JsonDict, split: bool,
 ) -> tuple[list[JsonDict], list[JsonDict], JsonDict]:

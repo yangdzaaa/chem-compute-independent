@@ -102,7 +102,7 @@ from servers.ml_reopen import (
 from servers.ml_round_evaluation import tools as round_evaluation_tools
 from servers.ml_round_preparation import tools as round_preparation_tools
 from servers.ml_selection_handoff import SelectionStructures, selected_structures
-from servers.ml_selection_sheet import expand_responses, review_selection
+from servers.ml_selection_sheet import continued_selection, expand_responses, review_selection
 from servers.ml_state_admission import tools as state_admission_tools
 from servers.ml_state_artifact_archive import tools as state_artifact_archive_tools
 from servers.ml_state_artifact_materialization import tools as state_artifact_materialization_tools
@@ -998,6 +998,7 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                         receipt = predictor(raw)
                         if receipt["acquisition"]["pool_sha256"] != original_pool:
                             raise ValueError("saved_prices_pool_mismatch")
+                        receipt = continued_selection(receipt, rows)
                     elif rows == "review_csv" or isinstance(rows, dict):
                         receipt = review_selection(project, raw, predictor)
                     else:

@@ -199,7 +199,7 @@ def reopen_prices(project: Path, request: JsonDict) -> tuple[JsonDict, str]:
     plan = receipt["acquisition"]
     sheet = receipt.get("selection_sheet")
     if not isinstance(sheet, dict) or not isinstance(sheet.get("priced_rows"), list):
-        raise ValueError("saved_prices_require_confirmed_sheet")
+        raise ValueError("saved_prices_require_confirmed_sheet: reuse original confirmed acquisition.rows, not a later plan")
     if (
         digest({k: v for k, v in plan.items() if k != "plan_sha256"}) != source.expected_plan_sha256
         or plan.get("cost_unit") != settings.get("cost_unit")
