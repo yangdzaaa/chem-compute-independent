@@ -157,18 +157,23 @@ def _endpoint(
             assessment = {1: "top_like", 2: "bridge_like"}.get(len(contacts), "coordination_review")
         else:
             assessment = "coordination_review"
-        if ("symprec_A" in check and assessment in {"top_like", "bridge_like", "coordination_review"}
+        frame = row["endpoint_frame"]
+        verified = frame["status"] == "matched"
+        if (verified and "symprec_A" in check and assessment in {"top_like", "bridge_like", "coordination_review"}
                 and contacts and identity["original_species_status"] == "declared_checks_passed"):
             frames[row["index"]] = review
-        return dict(
+        contact = dict(
             assessment=assessment, endpoint_identity=identity, index_base=0,
             contacts=contacts, initial_contacts=comparison.get("initial", {}).get("contacts"),
             denticity=detail["denticity"], contact_metrics=detail["contact_metrics"],
             ranges=check["ranges"], radius_source=detail["radius_source"],
             problems=review["problems"], review_reasons=review["review_reasons"],
             scope="Declared same order. Contact topology in CONTCAR only, not proof of a site, "
-                  "chemical state, trajectory or desorption. No effect on electronic energy qualification.",
+                  "chemical state, trajectory or desorption.",
         )
+        if not verified:
+            return dict(unknown, reason=frame.get("reason", "static_not_relaxed"), contcar_only=contact)
+        return contact
     except (OSError, ValueError, KeyError, ArithmeticError, TypeError, IndexError, RuntimeError, ImportError):
         return dict(unknown, reason="endpoint_review_unavailable")
 
@@ -234,7 +239,8 @@ def _endpoint_summary(rows: list[JsonDict], frames: dict[int, JsonDict], check: 
         scope="One-based rows: raw_energy_indices have covered-cell energy_ev; energy_review_indices "
               "have an adsorption difference for review. Neither establishes the original site label. "
               "Matching contact types do not establish identical structures.",
-        **({"next_check": "Without a verified builder map, use structure_adsorption_preflight on CONTCAR "
+        **({"next_check": "Review endpoint_frame and recover the matching CONTCAR and completed force table. "
+                          "Without a verified builder map, use structure_adsorption_preflight on CONTCAR "
             "with explicit adsorbate_indices, slab_indices and adsorption.ranges for contacts only. "
             "Do not infer initial identity from the final geometry."} if "unverified" in groups else {}),
     )
@@ -398,10 +404,13 @@ def comparison(
         rows.append(row)
         try:
             run = {k: item[k] for k in VaspRealOutputDirectoryRequest.model_fields if k in item}
+            inspect = bool(item.get("candidate_manifest_path") and "endpoint_check" in arguments)
             covered = parse_vasp_real_output_directory(
-                VaspRealOutputDirectoryRequest.model_validate(run)
+                VaspRealOutputDirectoryRequest.model_validate(run), check_endpoint=inspect,
             )
             row.update(_source(covered))
+            if inspect:
+                row["endpoint_frame"] = covered.parsed_result.data["outcar_summary"]["endpoint_frame"]
             if item["output_directory"] != covered.output_directory:
                 row["requested_output_directory"] = item["output_directory"]
             if item.get("candidate_manifest_path"):
@@ -560,7 +569,7 @@ def _export(references: JsonDict, rows: list[JsonDict], eligible: list[JsonDict]
     if any("initial_site" in row for row in rows):
         fields.extend(("initial_site", "initial_site_type", "initial_slab_atoms_1based"))
     if any("final_site" in row for row in rows):
-        fields.extend(("final_site", "final_contact_assessment"))
+        fields.extend(("endpoint_frame", "final_site", "final_contact_assessment"))
     table = StringIO()
     writer = csv.writer(table, lineterminator="\n")
     shared = {

@@ -341,6 +341,7 @@ def parse_vasp_real_output_directory(
     collected_artifacts: Mapping[str, ArtifactReceipt] | None = None,
     contents: Mapping[str, bytes] | None = None,
     method_out: XmlSettings | None = None,
+    check_endpoint: bool = False,
 ) -> VaspRealOutputPackage:
     """Parse one collected VASP directory without starting or modifying a run.
 
@@ -428,6 +429,12 @@ def parse_vasp_real_output_directory(
     # The parser receipt keeps the raw force series. Project only its last
     # complete table without a second traversal of the entire OUTCAR.
     forces = ForceMetrics(lattice=constraints.lattice)
+    if check_endpoint:
+        # Capture the ordered coordinates in the same pass as the energy and
+        # forces. Enable cell tracking even without directional constraints.
+        forces.track_positions = True
+        if forces.lattice is None:
+            forces.lattice = _parse_contcar_text(poscar_text).get("lattice_angstrom")
     outcar = _parse_outcar_text(outcar_text, forces=forces)
     xml_modes: dict[str, list[str]] = {}
     method = method_out if contents and "vasprun.xml" in contents else None
@@ -449,6 +456,13 @@ def parse_vasp_real_output_directory(
     blockers.extend(outcar_blockers)
     structure_issues = _structure_identity_blockers(poscar_text, contcar)
     blockers.extend(structure_issues)
+    if check_endpoint:
+        frame = outcar["endpoint_frame"] = _endpoint_frame(
+            outcar, forces, outcar_text, poscar_text, contcar,
+            payloads.get("CONTCAR", b"").decode("utf-8", errors="replace"), vasprun,
+        )
+        if frame["status"] in {"conflict", "missing"}:
+            blockers.append(frame["reason"])
     constraint_info = {}
     if (adsorption and not structure_issues and contcar["valid"]
             and len(constraints.mask or ()) == contcar["atom_count"]):
@@ -756,6 +770,59 @@ def _parse_outcar_text(text: str, *, forces: ForceMetrics | None = None) -> dict
         "energy_value_error": energy_error,
         **({"run_header_count": run_header_count} if run_header_count > 1 else {}),
         **forces.result(),
+    }
+
+
+def _endpoint_frame(
+    outcar: dict[str, Any], forces: ForceMetrics, text: str, original: str,
+    contcar: dict[str, Any], final: str, xml: dict[str, Any],
+) -> dict[str, Any]:
+    """Check ordered CONTCAR positions, not a hash of a possibly stale file."""
+    from chem_compute_vasp.calculation_analysis import (
+        _check_relaxation_geometry,
+        compare_geometry_text,
+    )
+    from chem_compute_vasp.text_output import _species_conflict
+
+    if outcar.get("static_observation", {}).get("mode_verified"):
+        return {"status": "static"}
+    if (not forces.latest_complete or forces.pending_iteration is not None
+            or (forces.observed_lattice and not forces.last_lattice)
+            or len(forces.last_positions) != contcar["atom_count"]):
+        return {"status": "missing", "reason": "terminal_force_frame_missing"}
+    if not (outcar["completed"] and outcar["reached_required_accuracy"]
+            and not outcar["nelm_reached"] and outcar.get("run_header_count", 1) == 1):
+        return {"status": "unconfirmed", "reason": "ionic_convergence_not_proven"}
+    step: dict[str, Any] = {
+        "positions_ang": forces.last_positions, "input_positions_direct": None,
+        "cell_ang": forces.last_lattice if forces.observed_lattice else None,
+        "cell_from_force_iteration": bool(forces.last_lattice and forces.observed_lattice),
+    }
+    try:
+        variable = forces.require_frame_lattice
+        issues = compare_geometry_text(original, final, {}, allow_cell_change=variable)["blockers"]
+        issues.extend(_check_relaxation_geometry(step, original, final, allow_cell_change=variable))
+        if not contcar["valid"]:
+            raise ValueError("invalid_contcar")
+        layout = dict(contcar, symbols=contcar["species"])
+        elements = re.findall(r"^[ \t]*VRHFIN\s*=\s*([A-Z][a-z]?)\s*:", text, re.M)
+        counts = re.search(r"^[ \t]*ions per type\s*=([ 0-9\t]+)$", text, re.M)
+        if counts and _species_conflict(layout, elements, [int(v) for v in counts[1].split()]):
+            issues.append("outcar_species_order_mismatch")
+        order = xml.get("adsorption_species_blocks")
+        if order and _species_conflict(layout, order["species"], order["counts"]):
+            issues.append("vasprun_species_order_mismatch")
+    except (ImportError, ValueError, IndexError, KeyError, OSError, RuntimeError, StopIteration, TypeError, ArithmeticError):
+        return {"status": "missing", "reason": "terminal_force_geometry_unavailable"}
+    status = "matched"
+    if issues:
+        status = "missing" if all(i.endswith(("_missing", "_unavailable")) for i in issues) else "conflict"
+    return {
+        "status": status, "blockers": issues, "force_table_1based": forces.steps,
+        **({"reason": issues[0]} if issues else {}),
+        **{k: step.get(k) for k in (
+            "cell_source", "position_tolerance_ang", "max_position_delta_ang", "max_position_delta_atom_1based",
+        )},
     }
 
 

@@ -361,6 +361,37 @@ def test_builder_to_initial_site_ticks_and_reopened_energy_plot(tmp_path, monkey
     moved.write_bytes((project / "two" / "CONTCAR").read_bytes())
     items[0]["expected_contcar_sha256"] = sha256(moved.read_bytes()).hexdigest()
     args["endpoint_check"] = dict(same_order=True, ranges={"C-Pt": [.6, 1.2], "Pt-Pt": [.5, 1.35]})
+    mismatch = _call(args)
+    first = mismatch["rows"][0]
+    assert first["endpoint_frame"]["status"] == "conflict"
+    assert first["endpoint_frame"]["max_position_delta_ang"] == pytest.approx(1.25)
+    assert first["final_site"]["assessment"] == "unverified"
+    assert first["final_site"]["contcar_only"]["assessment"] == "bridge_like"
+    assert first["energy_ev"] == -11.7 and "adsorption_energy_ev" not in first
+    assert first["qualification_status"] == "blocked"
+
+    def sync_last_force_table():
+        output = moved.with_name("OUTCAR")
+        lines = output.read_text().splitlines()
+        positions = read(moved, format="vasp").positions
+        lines[3:6] = [f"{x} {y} {z} 0 0 0" for x, y, z in positions]
+        output.write_text("\n".join(lines) + "\n")
+
+    sync_last_force_table()
+    force_path = moved.with_name("OUTCAR")
+    complete = force_path.read_text()
+    for altered, status in (
+        (complete.split(" reached required accuracy")[0], "unconfirmed"),
+        (complete + " Iteration      2(   1)\n", "missing"),
+        (" VRHFIN =Pt:\n VRHFIN =O:\n ions per type = 2 1\n" + complete, "conflict"),
+        (" direct lattice vectors   reciprocal lattice vectors\n7 0 0\n0 6 0\n0 0 20\n" + complete, "conflict"),
+    ):
+        force_path.write_text(altered)
+        review = _call(args)
+        assert review["rows"][0]["endpoint_frame"]["status"] == status
+        assert review["rows"][0]["final_site"]["assessment"] == "unverified"
+        assert review["endpoint_summary"]["by_final_contacts"]["bridge_like"] == [2]
+    force_path.write_text(complete)
     result = _call(args)
     first, second, missing = result["rows"]
     assert first["initial_site"]["type"] == "top" and second["initial_site"]["type"] == "bridge"
@@ -405,6 +436,8 @@ def test_builder_to_initial_site_ticks_and_reopened_energy_plot(tmp_path, monkey
         atoms.positions[-1, 2] += dz
         write(moved, atoms, format="vasp", direct=True)
         items[0]["expected_contcar_sha256"] = sha256(moved.read_bytes()).hexdigest()
+        if dz:
+            sync_last_force_table()
         check = _call(args)["endpoint_summary"]
         assert check["by_final_contacts"]["bridge_like"] == [1, 2]
         assert check["geometry_equivalence"]["groups"] == expected
