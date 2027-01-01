@@ -929,6 +929,7 @@ def molecular_sheets(book, document):
                 "task_analysis_id",
                 "calculation_id",
                 *(["route"] if any(row.get("route") for row in output_rows) else []),
+                *(["observed_energy_hartree"] if any("observed_energy_hartree" in row for row in output_rows) else []),
             ],
             output_rows,
         )

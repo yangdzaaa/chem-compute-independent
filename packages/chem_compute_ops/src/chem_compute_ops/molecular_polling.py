@@ -31,6 +31,7 @@ _FAILURE_LINES = re.compile(
     rb"(?P<basis_error>Basis set data is not found|(?:There are )?No basis functions (?:assigned to|on) atom\b)"
     rb"|(?P<memory_error>galloc:[ \t]*(?:could not|failed to) allocate|malloc failed|out[- ]of[- ]memory\b"
     rb"|(?:not enough|insufficient) memory\b)"
+    rb"|(?P<gaussian_scf_criterion>Convergence criterion not met\.)"
     rb"|(?P<scf_convergence>Convergence failure[ \t]*--[ \t]*run terminated|SCF (?:(?:has )?not converged|did not converge|failed to converge)\b)"
     rb"|(?P<optimization_step_limit>Maximum number of optimization cycles reached\b|Number of steps exceeded\b"
     rb"|(?:The )?optimization did not converge but reached the maximum number of optimization cycles\b)"
@@ -112,7 +113,12 @@ def _observe_selected(
             if module:
                 record["reported_module"] = module[1].decode()
         elif tag and "termination_byte" not in record and "normal_termination_byte" not in record:
-            code = "optimization_step_limit" if tag == "step_limit_gaussian" else tag
+            if tag == "gaussian_scf_criterion" and spec["engine"] != "gaussian":
+                continue
+            code = {
+                "step_limit_gaussian": "optimization_step_limit",
+                "gaussian_scf_criterion": "scf_convergence",
+            }.get(tag, tag)
             record["symptoms"].setdefault(code, dict(
                 code=code, line=line, marker=match[tag][:180].decode(), start_byte=offset + match.start(tag),
             ))
@@ -598,6 +604,16 @@ def snapshot(files, cache, reader, version, spec, refresh):
                     **result["reviewed_segment"],
                     "historical": selected is not None,
                 }
+                # A normally terminated process can explicitly report an
+                # unconverged SCF. Bind the marker only when this segment
+                # has one SCF result, not an earlier optimization attempt.
+                observed = state.get("selected_observations", {})
+                if (spec["engine"] == "gaussian" and spec["level"] == "SCF"
+                        and result.get("scf_energy_count") == 1
+                        and "scf_convergence" in observed.get("symptoms", {})):
+                    row["observed_energy_hartree"] = row.pop("energy_hartree")
+                    row["status"] = "blocked"
+                    raise ValueError("gaussian_scf_not_converged")
             except (ValueError, IndexError, OverflowError) as exc:
                 row["reason"] = str(exc)
                 observed = state.get("selected_observations", {})
@@ -608,7 +624,9 @@ def snapshot(files, cache, reader, version, spec, refresh):
                 # ORCA can reach MaxIter and exit normally. Keep that
                 # distinction, and don't invent an engine exit for an
                 # incomplete scheduler-interrupted log.
-                stopped = normal and row["reason"] == "orca_optimization_not_converged" and symptoms
+                stopped = normal and row["reason"] in {
+                    "orca_optimization_not_converged", "gaussian_scf_not_converged",
+                } and symptoms
                 if (failed and not normal) or (stopped and not failed) or (not normal and notices):
                     row["failure_evidence"] = {
                         **observed, "scope": "selected_segment",

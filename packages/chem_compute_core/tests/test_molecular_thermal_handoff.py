@@ -8321,3 +8321,55 @@ def test_repeated_basename_summary_keeps_printed_routes_through_offline_export(a
         assert row["energy_hartree"] == record[header.index("energy_hartree")] == -75.0
         assert row["sha256"] == record[header.index("sha256")]
     book.close()
+
+
+def test_gaussian_summary_preserves_explicit_scf_failure_beside_normal_exit(analysis):
+    root, call = analysis
+    path = root / "scf-incomplete.log"
+    first = " SCF has not converged"
+    second = " Convergence criterion not met."
+    point = (
+        _outputs("gaussian", "3" * 64)[0][0]
+        .replace(" Opt\n", " SP\n")
+        .replace("Optimization completed.\nStationary point found.\n", "")
+    )
+
+    def marked(notice):
+        return point.replace(" SCF Done:", notice + "\n SCF Done:")
+
+    retried = marked(first).replace(
+        " Normal termination", " SCF Done: E(UHF) = -75.01\n Normal termination"
+    )
+    path.write_text(
+        "--Link1--\n".join([marked(first), marked(second), retried, point + first + "\n"])
+    )
+    sources = [
+        dict(engine="gaussian", path=path.name, segment_index=i, level="SCF", include_evidence=True)
+        for i in range(4)
+    ]
+    request = dict(
+        operation="output_summaries",
+        parameters=dict(sources=sources, include_thermal_sources=True, workers=1),
+    )
+    saved = call(**request, output_path="scf-review.json")
+    review = call(operation="load", path=saved["path"])["document"]
+    assert review["source_counts"] == dict(available=2, blocked=2), review["rows"]
+    for row, marker in zip(review["rows"][:2], (first, second), strict=True):
+        assert row["reason"] == "gaussian_scf_not_converged"
+        assert row["observed_energy_hartree"] == -75 and "energy_hartree" not in row
+        assert "thermal_source" not in row
+        assert row["evidence"]["geometry"]["coordinates_angstrom"][1] == [0.97, 0, 0]
+        evidence = row["failure_evidence"]
+        assert evidence["termination"] == "normal"
+        (symptom,) = evidence["symptoms"]
+        assert symptom["code"] == "scf_convergence"
+        assert path.read_text().splitlines()[symptom["line"] - 1] == marker
+    assert [row["energy_hartree"] for row in review["rows"][2:]] == [-75.01, -75]
+    assert all(row["parser_reused"] for row in call(**request)["rows"])
+    call(operation="export_data", format="xlsx", path=saved["path"], output_path="scf-review.xlsx")
+    book = load_workbook(root / "scf-review.xlsx", read_only=True)
+    header, failed, _, retry, *_ = book["Outputs"].values
+    assert failed[header.index("energy_hartree")] is None
+    assert failed[header.index("observed_energy_hartree")] == -75
+    assert retry[header.index("energy_hartree")] == -75.01
+    book.close()

@@ -28,7 +28,7 @@ from chem_compute_gaussian.toolkit import (
 if TYPE_CHECKING:
     from chem_compute_core.molecular_log_evidence import LogObservations
 
-VERSION = "gaussian.scientific-reader.v49"
+VERSION = "gaussian.scientific-reader.v50"
 
 _NORMAL_END = re.compile(r"(?im)^[ \t]*Normal termination of Gaussian\b[^\r\n]*")
 _LOG_LINE = re.compile(r"[^\r\n]*(?:\r\n|\n|\r)|[^\r\n]+\Z")
@@ -206,6 +206,7 @@ def _summary(
         echoed_candidate_id=tag, energy_hartree=energy, segment=source["segment_index"],
         printed_electronic=parsed["printed_electronic"],
         energy_selection=_energy_selection(parsed, level),
+        scf_energy_count=parsed["scf_energy_count"],
         optimization_converged=parsed["optimization_completed"],
         imaginary_count=(
             parsed["imaginary_frequency_count"]
