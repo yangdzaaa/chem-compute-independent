@@ -1131,8 +1131,43 @@ def test_stream_static_review_keeps_only_matching_single_points(tmp_path, fitted
         pair = run(args)["static_observations"]
         assert not pair["training_performed"] and pair["review_only"]
         assert {k: v["total_ev"] for k, v in pair["observations"].items()} == {"a": -4, "b": -3}
+        # A separate, same-context synthetic fit takes XML labels directly.
+        # No caller-provided numbers or observation IDs enter this review.
+        from chem_compute_ml.grouped_regression import grouped_regression
+
+        request = training()
+        request["target"] = pair["target"]
+        for row in request["rows"]:
+            row.update(reference=pair["target"]["source"], settings_hash=pair["observations"]["a"]["settings_hash"])
+            row["label"] = -4 + .01 * row["values"][0]
+        fit = grouped_regression(request)
+        path = tmp_path / "fit.json"
+        path.write_text(json.dumps(fit))
+        folder = tmp_path / "xml"
+        folder.mkdir()
+        raw = write_pool(folder, rows, fit) | dict(prediction_window=dict(minimum=-5, maximum=-3.5))
+        page = screen(raw)
+        raw["follow_up"] = dict(budget=2, expected_ranking_file_sha256=page["ranking_file_sha256"])
+        pin = screen(raw)["follow_up"]["plan_sha256"]
+        audit = dict(
+            training=dict(receipt_path=str(path), expected_file_sha256=hashlib.sha256(path.read_bytes()).hexdigest()),
+            target=page["target"], label_context=page["label_context"], evidence_kind="synthetic",
+            expected_plan_sha256=pin, observations="static_results",
+        )
+        check = dict(args, request=raw, window_audit=audit,
+                     selection_structures=dict(args["selection_structures"], expected_plan_sha256=pin))
+        answer = run(check)
+        assert "window_audit" in answer, answer.get("blockers")
+        report = answer["window_audit"]
+        assert report["selected_hits"] == ["a"] and report["selected_misses"] == ["b"]
+        assert report["observations"][0]["artifact_sha256"] == refs["a"]["source_sha256"]
+        changed = dict(check, window_audit=dict(audit, evidence_kind="replay"))
+        assert run(changed)["blockers"] == ["window_audit_requires_matching_static_results"]
         result = tmp_path / refs["a"]["path"]
         result.write_text(result.read_text().replace('name="NSW">0', 'name="NSW">1'))
+        stale = run(check)["window_audit"]
+        assert stale["static_blocked"] == {"a": "static_xml_digest_mismatch"}
+        assert stale["selected_pending"] == ["a"] and stale["selected_misses"] == ["b"]
         refs["a"]["source_sha256"] = hashlib.sha256(result.read_bytes()).hexdigest()
         partial = run(args)["static_observations"]
         assert partial["blocked"] == {"a": "single_static_step_required"}

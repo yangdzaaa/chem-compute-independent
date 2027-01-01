@@ -1,5 +1,6 @@
 """Check observed window outcomes against one pinned small-pool family review."""
 
+from collections import Counter
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -26,7 +27,7 @@ class WindowObservation(BaseModel):
 
 
 class WindowAudit(BaseModel):
-    """Declare only available same-method labels, including controls outside the window."""
+    """Declare same-method labels or use only the XML results reread in this call."""
 
     model_config = SavedRegression.model_config
     expected_plan_sha256: _SHA
@@ -34,7 +35,43 @@ class WindowAudit(BaseModel):
     evidence_kind: Literal["synthetic", "replay"]
     target: Column
     label_context: dict[str, ExactIdentifier]
-    observations: list[WindowObservation] = Field(max_length=1000)
+    observations: Annotated[list[WindowObservation], Field(max_length=1000)] | Literal["static_results"]
+
+
+def _static_labels(page: JsonDict, training: JsonDict, candidates: JsonDict, audit: WindowAudit):
+    """Join only this call's parser output, never a caller-supplied observation report."""
+    report = page.get("static_observations")
+    if not report or report["evidence_kind"] != audit.evidence_kind:
+        raise ValueError("window_audit_requires_matching_static_results")
+    source = report["target"]["source"]
+    lineage = training.get("label_provenance")
+    if (
+        report["target"] != page["target"] or audit.label_context.get("reference") != source
+        or (lineage and lineage["kind"] not in {"dft", "electronic_structure"})
+    ):
+        raise ValueError("window_audit_static_target_or_reference_mismatch")
+    # One final energy per static XML: renaming its observation cannot make a
+    # training/calibration/test label into a new measurement.
+    known = {
+        pin.lower() for row in training["request"]["rows"]
+        for pin in (row.get("source_sha256"), (row.get("label_evidence") or {}).get("artifact_sha256"))
+        if pin
+    }
+    counts = Counter(row["xml_sha256"] for row in report["observations"].values())
+    blocked = dict(report["blocked"])
+    labels = []
+    for sid, row in report["observations"].items():
+        pin = row["xml_sha256"]
+        if row["settings_hash"] != audit.label_context.get("settings_hash"):
+            blocked[sid] = "static_label_settings_mismatch"
+        elif pin in known or counts[pin] > 1:
+            blocked[sid] = "static_label_duplicate_xml"
+        else:
+            labels.append(WindowObservation(
+                sample_id=sid, row_sha256=candidates[sid]["row_sha256"],
+                artifact_sha256=pin, observation_id=source, label=row["total_ev"],
+            ))
+    return labels, dict(static_report_sha256=report["report_sha256"], static_blocked=blocked)
 
 
 def audit_window(project: Path, request: StreamingRequest, page: JsonDict, audit: WindowAudit) -> JsonDict:
@@ -68,7 +105,14 @@ def audit_window(project: Path, request: StreamingRequest, page: JsonDict, audit
     )
     known = set(training["artifact"].get("label_observation_sha256", []))
     checked = {}
-    for row in audit.observations:
+    observations = audit.observations
+    provenance: JsonDict = {}
+    scope = "Declared observations only; sources not reread."
+    if observations == "static_results":
+        observations, provenance = _static_labels(page, training, candidates, audit)
+        scope = ("Selected static XML reread; geometry and settings checked against pinned selection "
+                 "and declared training context. Task origin and training labels not authenticated.")
+    for row in observations:
         sid = row.sample_id
         if sid not in candidates or candidates[sid]["row_sha256"] != row.row_sha256:
             raise ValueError("window_audit_candidate_mismatch:" + sid)
@@ -101,7 +145,8 @@ def audit_window(project: Path, request: StreamingRequest, page: JsonDict, audit
         observations=[dict(**checked[k].model_dump(), prediction=candidates[k]["prediction"],
                            selected=k in selected, predicted_hit=k in predicted, observed_hit=k in hits)
                       for k in sorted(checked)],
-        scope="Declared observations only; sources not reread. Recall requires labels for every eligible "
+        **provenance,
+        scope=scope + " Recall requires labels for every eligible "
               "candidate and at least one hit. Not whole-library accuracy, independent evidence or spending authority.",
     )
     return dict(result, pool_ranking_path=pool["ranking_path"], report_sha256=digest(result))
