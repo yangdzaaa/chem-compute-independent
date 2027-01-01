@@ -78,7 +78,10 @@ def md_engine_aimd_run(arguments):
             return {"status": "blocked", "blockers": ["vasp_geometry_invalid"], "diagnostic": str(exc)}
         if arguments is None:
             return source
-    result = local_aimd_run(arguments | {"project_root": str(root)}, check_path=scoped)
+    result = local_aimd_run(
+        arguments | {"project_root": str(root)}, check_path=scoped,
+        qe_source_mobility=(source or {}).get("qe_source_mobility"),
+    )
     if source is not None:
         result["geometry_source"] = source
     # Keep the stored receipt and attempt-relative segment unchanged. Rebuild

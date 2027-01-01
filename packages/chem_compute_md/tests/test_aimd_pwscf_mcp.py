@@ -865,6 +865,20 @@ def test_single_point_force_review_never_guesses_and_retains_atom_order(tmp_path
     tied = review(_RESULTS)
     assert tied["max_atom_indices"] == [0, 1]
     assert tied["xml_force_check"] == "not_sealed"
+    mask = dict(
+        symbols=["O", "H"], selective_free_direct=[[False]*3, [False, True, False]],
+        periodic_boundary_flags=[True, True, False], source_poscar_sha256="a"*64, applied_to_pwscf=False,
+    )
+    restricted = single_point_forces(segment, None, mask)
+    assert restricted["max_scope"] == "all_atoms_unprojected"
+    assert restricted["source_groups"] == dict(fixed=[0], partially_free=[1], fully_free=[])
+    assert "fully_free_max_atom_indices" not in restricted
+    for a, b in zip(tied["atoms"], restricted["atoms"], strict=True):
+        assert a["force_ev_per_angstrom"] == b["force_ev_per_angstrom"]
+    mask["symbols"].reverse()
+    mismatch = single_point_forces(segment, None, mask)
+    assert mismatch["mobility_status"] == "source_atom_mapping_unverified"
+    assert "source_groups" not in mismatch
     oxygen, hydrogen = tied["atoms"]
     assert (oxygen["symbol"], oxygen["atom_index"], oxygen["pwscf_atom_number"]) == ("O", 0, 1)
     assert hydrogen["force_ry_per_bohr"] == [-.01, -.02, 0.0]

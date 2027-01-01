@@ -190,6 +190,16 @@ def resolve_single_point(
             "total energies between engines."
         ),
     }
+    if sampling and parsed["selective_dynamics"]:
+        # A POSCAR mask describes direct-lattice freedoms even for Cartesian
+        # position rows. Never copy it into PWscf's Cartesian if_pos flags.
+        receipt["qe_source_mobility"] = {
+            "source_poscar_sha256": parsed["source_poscar_sha256"],
+            "periodic_boundary_flags": ref.periodic_boundary_flags,
+            "symbols": geometry.symbols,
+            "selective_free_direct": parsed["selective_flags"],
+            "applied_to_pwscf": False,
+        }
     if not preview:
         return {**arguments, "protocol": {**protocol, "geometry": geometry.model_dump(mode="json")}}, receipt
 

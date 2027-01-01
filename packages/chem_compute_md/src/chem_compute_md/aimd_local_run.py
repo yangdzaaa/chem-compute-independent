@@ -200,7 +200,7 @@ def _write_json(path, result):
     return _digest(raw)
 
 
-def _plan(project, request, check_path):
+def _plan(project, request, check_path, *, qe_source_mobility=None):
     protocol = request.protocol
     deck, sources = render(
         protocol, qe_restart=protocol.method.engine == "qe" and request.continuation is not None
@@ -239,6 +239,8 @@ def _plan(project, request, check_path):
         artifacts=digests,
         continuation=parent,
     )
+    if qe_source_mobility:
+        identity["qe_source_mobility"] = qe_source_mobility
     return deck, artifacts, _digest(_json(identity)), parent
 
 
@@ -1034,7 +1036,9 @@ def _publish(path, result):
     return result | {"receipt_sha256": digest, "reused": False}
 
 
-def _execute(path, request, executable, deck, artifacts, input_hash, parent, request_hash):
+def _execute(
+    path, request, executable, deck, artifacts, input_hash, parent, request_hash, *, qe_source_mobility=None
+):
     protocol = request.protocol
     engine = protocol.method.engine
     executable_receipt, executable_stamp, _ = _receipt(executable)
@@ -1053,6 +1057,8 @@ def _execute(path, request, executable, deck, artifacts, input_hash, parent, req
         physics_sha256=_physics_identity(protocol),
         continuation=parent,
     )
+    if qe_source_mobility:
+        base["qe_source_mobility"] = qe_source_mobility
     _write_json(path / "started.json", base)
     if parent is not None and executable_receipt["sha256"] != parent["executable_sha256"]:
         return _publish(
@@ -1217,7 +1223,7 @@ def _execute(path, request, executable, deck, artifacts, input_hash, parent, req
     )
 
 
-def local_aimd_run(arguments, *, check_path):
+def local_aimd_run(arguments, *, check_path, qe_source_mobility=None):
     """Prepare, start once, or observe one fixed-input attempt."""
     try:
         request = REQUEST.validate_python(arguments)
@@ -1249,7 +1255,7 @@ def local_aimd_run(arguments, *, check_path):
                         _read(_qe_path(path, NATIVE_XML), _LIMIT)
                         if NATIVE_XML in current["output_artifacts"] else None
                     )
-                    review = single_point_forces(segment, xml)
+                    review = single_point_forces(segment, xml, current.get("qe_source_mobility"))
                     if not _artifacts_unchanged(path, current):
                         return _state(path)
                     current["qe_force_review"] = review
@@ -1261,14 +1267,17 @@ def local_aimd_run(arguments, *, check_path):
                 prior = _state(_attempt(project, reference))
                 current["qe_mesh_comparison"] = compare_meshes(current, prior, reference)
             return current
-        request_hash = _digest(
-            _json(request.model_dump(mode="json", include={"protocol", "continuation"}))
-        )
+        payload = request.model_dump(mode="json", include={"protocol", "continuation"})
+        if qe_source_mobility:
+            payload["qe_source_mobility"] = qe_source_mobility
+        request_hash = _digest(_json(payload))
         if isinstance(request, Run):
             path = _attempt(project, request)
             if path.exists():
                 return _state(path, request.expected_input_sha256, request_hash) | {"reused": True}
-        deck, artifacts, input_hash, parent = _plan(project, request, check_path)
+        deck, artifacts, input_hash, parent = _plan(
+            project, request, check_path, qe_source_mobility=qe_source_mobility
+        )
         executable = _executable(request.protocol.method.engine)
         if isinstance(request, Prepare):
             return dict(
@@ -1303,7 +1312,8 @@ def local_aimd_run(arguments, *, check_path):
                 "reused": True
             }
         return _execute(
-            path, request, executable, deck, artifacts, input_hash, parent, request_hash
+            path, request, executable, deck, artifacts, input_hash, parent, request_hash,
+            qe_source_mobility=qe_source_mobility,
         )
     except (OSError, ValueError, ValidationError) as exc:
         return {

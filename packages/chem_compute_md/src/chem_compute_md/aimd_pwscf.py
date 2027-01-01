@@ -466,7 +466,7 @@ def _check_xml_forces(raw, atoms):
     return "matched"
 
 
-def single_point_forces(segment, raw_xml):
+def _single_point_forces(segment, raw_xml):
     """Read a finished single point without requiring a trajectory store or rerun."""
     evidence = {}
     [(_, atoms, scf, _, basis, _)] = normalized_images(segment, evidence, capture_scf_forces=True)
@@ -508,7 +508,50 @@ def single_point_forces(segment, raw_xml):
     if scf == "converged" and report["site_label_check"] == "matched":
         # Retain ties at stdout precision instead of identifying one arbitrary atom.
         result.update(
+            max_scope="all_atoms_unprojected",
             max_norm_ev_per_angstrom=float(norms.max()),
             max_atom_indices=np.flatnonzero(np.isclose(norms, norms.max(), rtol=0, atol=3e-7)).tolist(),
         )
     return result
+
+
+def single_point_forces(segment, raw_xml, source_mobility=None):
+    """Group raw forces by sealed source metadata; do not transform or zero them."""
+    review = _single_point_forces(segment, raw_xml)
+    atoms = review.get("atoms")
+    if not atoms:
+        return review
+    if not source_mobility:
+        return review | dict(mobility_status="no_sealed_selective_flags")
+    if not isinstance(source_mobility, dict):
+        return review | dict(mobility_status="source_atom_mapping_unverified")
+    flags = source_mobility.get("selective_free_direct")
+    if (
+        review["site_label_check"] != "matched"
+        or not source_mobility.get("source_poscar_sha256")
+        or not source_mobility.get("periodic_boundary_flags")
+        or source_mobility.get("symbols") != [atom["symbol"] for atom in atoms]
+        or not isinstance(flags, list) or len(flags) != len(atoms)
+        or any(not isinstance(row, list) or len(row) != 3 or not all(type(x) is bool for x in row) for row in flags)
+    ):
+        return review | dict(mobility_status="source_atom_mapping_unverified")
+    groups = {name: [] for name in ("fixed", "partially_free", "fully_free")}
+    for atom, row in zip(atoms, flags, strict=True):
+        group = "fully_free" if all(row) else "partially_free" if any(row) else "fixed"
+        atom.update(source_mobility=group, selective_free_direct=row)
+        groups[group].append(atom["atom_index"])
+    review.update(
+        mobility_status="source_selective_dynamics_only", source_groups=groups,
+        source_poscar_sha256=source_mobility["source_poscar_sha256"],
+        periodic_boundary_flags=source_mobility["periodic_boundary_flags"],
+        mobility_scope="Source flags refer to direct lattice directions, not Cartesian components. "
+                       "Fully free maxima exclude partial sites. No force projection or QE constraints.",
+    )
+    if groups["fully_free"] and "max_atom_indices" in review:
+        indices = groups["fully_free"]
+        maximum = max(atoms[i]["norm_ev_per_angstrom"] for i in indices)
+        review["fully_free_max_norm_ev_per_angstrom"] = maximum
+        review["fully_free_max_atom_indices"] = [
+            i for i in indices if abs(atoms[i]["norm_ev_per_angstrom"] - maximum) <= 3e-7
+        ]
+    return review

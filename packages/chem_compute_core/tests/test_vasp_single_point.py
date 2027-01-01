@@ -261,6 +261,19 @@ def test_qe_surface_sampling_reaches_pwscf(tmp_path, monkeypatch):
     schema.validate(args)
     plan = _call(args)
     assert plan["state"] == "prepared", plan
+    # Same Cartesian geometry, different source mobility: bind the review
+    # metadata without changing any actual PWscf input or projecting the forces.
+    masked = project / "masked.POSCAR"
+    masked.write_text((project / "POSCAR").read_text().replace(
+        "Direct\n.5 .5 .4\n.5 .5 .6", "Selective dynamics\nDirect\n.5 .5 .4 F F F\n.5 .5 .6 T T T"
+    ))
+    digest = hashlib.sha256(masked.read_bytes()).hexdigest()
+    source = protocol["geometry"]
+    protocol["geometry"] = dict(source, vasp_path=masked.name, sha256=digest)
+    marked = _call(args)
+    assert marked["input_text"] == plan["input_text"] and marked["input_sha256"] != plan["input_sha256"]
+    assert marked["geometry_source"]["qe_source_mobility"]["applied_to_pwscf"] is False
+    protocol["geometry"] = source
     assert plan["geometry_source"]["qe_sampling"] == preview["prepare_review"]["qe_sampling"]
     assert plan["input_text"].split("K_POINTS automatic")[1].split()[:6] == ["3", "1", "3", "0", "0", "0"]
     assert not list(evidence.glob("aimd-*"))
@@ -298,8 +311,18 @@ def test_qe_surface_sampling_reaches_pwscf(tmp_path, monkeypatch):
         assert point["irreducible_kpoints"] == len(points)
         assert point["total_energy_ev"] == pytest.approx(atoms.get_potential_energy(), abs=1e-7)
         method.update(kpoints=[2, 1, 2])
+        protocol["geometry"] = dict(source, vasp_path=masked.name, sha256=digest)
         second = _call(args)
         coarse = _call(dict(run, run_id="coarse", expected_input_sha256=second["input_sha256"]))
+        assert hashlib.sha256(masked.read_bytes()).hexdigest() == digest
+        masked.rename(project / "archived.POSCAR")
+        replay = _call(dict(project_root=str(project), operation="status", run_id="coarse"))
+        marked_review = replay["qe_force_review"]
+        assert marked_review["source_poscar_sha256"] == digest
+        assert marked_review["periodic_boundary_flags"] == [True, False, True]
+        assert marked_review["source_groups"] == dict(fixed=[0], partially_free=[], fully_free=[1])
+        assert marked_review["fully_free_max_atom_indices"] == [1]
+        assert marked_review["atoms"][0]["norm_ev_per_angstrom"] > 0
         reference = dict(run_id="coarse", attempt=1, receipt_sha256=coarse["receipt_sha256"])
         status = dict(project_root=str(project), operation="status", run_id="layer", compare_qe_to=reference)
         schema.validate(status)
@@ -307,6 +330,7 @@ def test_qe_surface_sampling_reaches_pwscf(tmp_path, monkeypatch):
         assert observed["receipt_sha256"] == result["receipt_sha256"]
         review = observed["qe_force_review"]
         assert review["xml_force_check"] == "matched"
+        assert review["mobility_status"] == "no_sealed_selective_flags"
         np.testing.assert_allclose(
             [row["force_ev_per_angstrom"] for row in review["atoms"]], atoms.get_forces()
         )
