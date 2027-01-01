@@ -65,6 +65,7 @@ class _Endpoint(_Recorded):
     status: Literal["evaluated"]
     temperature_k: float = Field(gt=0)
     transient_horizon_s: float | None = Field(default=None, gt=0)
+    surface_source_sha256: str | None = Field(default=None, pattern="^[0-9a-f]{64}$")
     steady: _Steady
     selectivity: dict[str, float] | None = None
     element_balance_error: dict[str, float] | None = None
@@ -176,6 +177,11 @@ def rate_plot(data):
     hashes = result.provenance.mechanism_file_sha256
     if result.mechanism not in hashes:
         raise ValueError("cantera_mechanism_digest_required")
+    from .cantera_kinetics import surface_source_digest
+
+    surface_id = surface_source_digest(request.prediction)
+    # Historical receipts declare the surface once, without per-isotherm evidence.
+    pinned = first.surface_source_sha256 is not None
     recorded = first.gas_species_net_production.keys()
     composition = result.standard_state.gas_composition
     feed = {k: v for k, v in composition.items() if v > 0}
@@ -188,6 +194,8 @@ def rate_plot(data):
             == row.gas_flux_status.keys() == recorded
         ):
             raise ValueError("inconsistent_cantera_species_across_temperatures")
+        if row.surface_source_sha256 != (surface_id if pinned else None):
+            raise ValueError("inconsistent_cantera_mechanism_or_initial_coverages")
         inlet = row.feed
         if (inlet is None) != (first.feed is None):
             raise ValueError("inconsistent_cantera_fixed_feed")
@@ -207,7 +215,8 @@ def rate_plot(data):
     context = dict(
         mechanism=result.mechanism, mechanism_file_sha256=hashes, cantera_version=result.cantera_version,
         gas_phase=result.gas_phase, surface_phase=result.surface_phase, standard_state=result.standard_state.model_dump(),
-        initial_coverages=result.initial_coverages,
+        initial_coverages=result.initial_coverages, surface_source_sha256=surface_id,
+        surface_evidence="each_evaluated_row" if pinned else "prediction_only",
         feed_evidence="reference_only" if first.feed is None else "each_evaluated_row",
         horizon_evidence="reference_history_only" if legacy else "reference_history_and_each_evaluated_row",
         **grid.model_dump(exclude={"conditions"}),
@@ -260,7 +269,7 @@ def rate_plot(data):
             ),
         ))
     endpoint = "Steady solve" if steady else f"Transient at {grid.transient_horizon_s:g} s"
-    title = f"{result.mechanism.rsplit('/', 1)[-1]} | {endpoint}"
+    title = f"{result.mechanism.rsplit('/', 1)[-1]} | {endpoint} | Surface {surface_id[:10]}"
     if omitted:
         title += f" | {omitted} missing or unresolved"
     feed_label = ", ".join(f"{k} {v:.4g}" for k, v in sorted(feed.items()))
@@ -308,6 +317,8 @@ def rate_csv(document: ScientificPlot) -> str:
         horizon_evidence=context["horizon_evidence"], sampling=context["sampling"],
         pressure_pa=state.gas_pressure_pa, feed_mole_fractions={k: v for k, v in state.gas_composition.items() if v},
         feed_evidence=context["feed_evidence"], initial_coverages=context["initial_coverages"],
+        surface_source_sha256=context.get("surface_source_sha256"),
+        surface_evidence=context.get("surface_evidence", "prediction_only"),
         rate_units=context["rate_units"], selectivity_basis=context.get("selectivity_basis"),
         denominator_species=context.get("denominator_species"), mechanism=context["mechanism"],
         mechanism_file_sha256=context["mechanism_file_sha256"], cantera_version=context["cantera_version"],

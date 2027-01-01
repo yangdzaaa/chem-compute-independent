@@ -2526,6 +2526,8 @@ Keep the parent prediction when handing off `temperature_comparison`: its `prove
 
 同温同时间、不同进料的产品分布应分批回看，不把多批结果拼成同一进料。例：原 `selectivity_products` 为 CO、CO2，回看时设 `"metric":"net_rate","species":["CH4","CO","CO2","AR"]`，不用把反应物或惰性气体加入选择性分母。`point_sources` 的 `feed_mole_fraction` 是进料摩尔分数；`raw_rate` 是单位面积的瞬时净生成速率，不是累计生成量。入口已有 CO 也可能净生成或净消耗。若 CO 净消耗，不把它当作正产物或把 CO₂ 全归因于甲烷。零值和分辨率以下的值查原始记录，不当成已确证的零反应。
 
+要判断差异是否来自进料，先对照图题的 Surface 短码与表中 `surface_source_sha256`。该摘要包括机理路径和文件摘要、Cantera 版本、气相/表面相及初始覆盖度，不含进料。短码不同先核实变更，不直接归因于进料；文件修订也可能只是注释变化。新结果逐个成功温度点核对摘要。旧结果 `surface_evidence=prediction_only` 只有整次预测的来源声明，可分别回看，不足以验证每个温度点的来源。不同批次不要拼接；相同摘要也仍须核对压力、观察时刻、分母和所改进料。
+
 新扫描的 `conditions[].feed` 记录压力、非零进料摩尔分数，以及产物列表以外进料物种的净速率和分辨率。旧结果 `feed_evidence=reference_only` 仅有公共进料声明，未列入原产物列表的进料速率可从参考温度的 `rates` 回读，其他未存温度点以 `feed_rate_not_recorded` 标记。不同进料各自作图，对照相同温度、时间和物种口径。
 
 要画原来记录的选择性，在 `cantera_rate_plot` 内设 `"metric":"selectivity"`。先核对返回的 `denominator_species` 与问题指定的产物全集。分母为这些气体的界面净生成速率之和，`point_sources` 保留分母、单项速率和全相元素平衡误差。只显示 CO 时仍用原分母。若只记录一个产物、原份额不可用或该物种通量未分辨，保留缺口，不把唯一记录当成 100% 选择性。

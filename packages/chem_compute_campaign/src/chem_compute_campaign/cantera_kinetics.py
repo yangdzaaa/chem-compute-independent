@@ -3,7 +3,7 @@
 import math
 from hashlib import sha256
 from pathlib import Path
-from typing import Annotated, Literal
+from typing import Annotated, Any, Literal
 
 import numpy as np
 from ase.formula import Formula
@@ -358,6 +358,16 @@ def cantera_surface_transient(data, *, read_mechanism=None):
     return baseline
 
 
+def surface_source_digest(result: dict[str, Any]) -> str:
+    """Bind each isotherm to its actual mechanism, selected phases and starting surface."""
+    return digest(dict(
+        cantera_version=result["cantera_version"], mechanism=result["mechanism"],
+        mechanism_file_sha256=result["provenance"]["mechanism_file_sha256"],
+        gas_phase=result["gas_phase"], surface_phase=result["surface_phase"],
+        initial_coverages=result["initial_coverages"],
+    ))
+
+
 def _temperature_row(result, baseline, products):
     def flux_status(point, name):
         # Reuse the native endpoint's signed, resolution-filtered interface fluxes.
@@ -396,6 +406,7 @@ def _temperature_row(result, baseline, products):
             gas_flux_resolution={name: rates["gas_flux_resolution"][name] for name in extra},
         ),
         transient_horizon_s=result["history"][-1]["time_s"],
+        surface_source_sha256=surface_source_digest(result),
         steady=result["steady"], coverage=result["coverage"],
         gas_species_net_production={name: production[name] for name in products},
         gas_flux_resolution={name: rates["gas_flux_resolution"][name] for name in products},

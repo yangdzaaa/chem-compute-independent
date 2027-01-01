@@ -2,6 +2,7 @@
 
 import csv
 import json
+from copy import deepcopy
 from hashlib import sha256
 from itertools import count
 from pathlib import Path
@@ -102,6 +103,8 @@ def test_project_mechanism_matches_public_cantera_and_requires_local_data(tmp_pa
         with (project / "shares.csv").open(newline="") as stream:
             for record, point in zip(csv.DictReader(stream), series["points"], strict=True):
                 assert float(record["observation_time_s"]) == surface["time_s"]
+                assert record["surface_evidence"] == "each_evaluated_row"
+                assert record["surface_source_sha256"] == result["temperature_comparison"]["conditions"][0]["surface_source_sha256"]
                 assert record["rate_units"] == "kmol_m^-2_s^-1" and record["plotted_unit"] == "fraction"
                 assert json.loads(record["denominator_species"]) == ["CO", "CO2"]
                 assert float(record["plotted_value"]) == point["y"]
@@ -131,3 +134,23 @@ def test_project_mechanism_matches_public_cantera_and_requires_local_data(tmp_pa
         mechanism.write_bytes(raw)
         reference["sha256"] = sha256(raw).hexdigest()
         assert call() == result
+        # Two valid alternatives at matching T, P, time and feed are still not
+        # interchangeable rows of the original fixed-surface comparison.
+        covered = call(dict(cantera_surface=dict(surface, surface_coverages={"PT(S)": .5, "H(S)": .5})))
+        revised = raw + b"\n# new project revision\n"
+        mechanism.write_bytes(revised)
+        reference["sha256"] = sha256(revised).hexdigest()
+        for alternative in (covered, call()):
+            other = call(dict(cantera_rate_plot=dict(prediction=alternative, metric="selectivity")))
+            assert other["solver_invocations"] == 0 and other["document"]["title"] != document["title"]
+            mixed = deepcopy(result)
+            mixed["temperature_comparison"]["conditions"][1] = alternative["temperature_comparison"]["conditions"][1]
+            call(dict(cantera_rate_plot=dict(prediction=mixed)), error="inconsistent_cantera_mechanism_or_initial_coverages")
+
+        old = deepcopy(result)
+        for row in old["temperature_comparison"]["conditions"]:
+            del row["surface_source_sha256"]
+        legacy = call(dict(cantera_rate_plot=dict(prediction=old)))
+        assert legacy["solver_invocations"] == 0
+        source = legacy["document"]["datasets"][0]["source"]
+        assert source["analysis_input_identity"]["isotherms"]["surface_evidence"] == "prediction_only"
