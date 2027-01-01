@@ -23,6 +23,7 @@ from chem_compute_ml.grouped_regression import (
     group_scope_digest,
     grouped_regression,
     missing_group_label,
+    training_element_states,
 )
 from chem_compute_ml.matrix_regression import (
     DescriptorMatrix,
@@ -1213,10 +1214,27 @@ def _energy_contrast(
             point[name] = subtract(p[name], q[name])
         point.update(predicted_direction=direction(point["prediction"]), residual=point["prediction"] - delta,
                      outside_features=sorted(set(p["outside_features"]) | set(q["outside_features"])))
+        if contrast.include_ridge_equations:
+            point.update(ridge_direction=direction(point["ridge_prediction"]),
+                         ridge_residual=point["ridge_prediction"] - delta)
         paired[subject.split].append(point)
 
     def summary(rows: list[JsonDict]) -> JsonDict:
         report = _errors(rows, None)
+        if contrast.include_ridge_equations and rows:
+            # Use only paired training deltas. With missing branches this is
+            # not the difference between two independently computed means.
+            for group, stats in report["groups"].items():
+                train = [r["label"] for r in paired["train"] if r["group"] != group]
+                if not train:
+                    continue
+                baseline = fmean(train)
+                held = [r for r in rows if r["group"] == group]
+                for point in held:
+                    point["training_mean_prediction"] = baseline
+                stats["training_mean_mae"] = fmean(abs(r["label"] - baseline) for r in held)
+            scores = [g["training_mean_mae"] for g in report["groups"].values() if "training_mean_mae" in g]
+            report["macro_training_mean_mae"] = fmean(scores) if len(scores) == len(report["groups"]) else None
         decisive = [r for r in rows if "unresolved" not in (r["observed_direction"], r["predicted_direction"])]
         return dict(**report, decisive=len(decisive), unresolved=len(rows) - len(decisive),
                     opposite=sum(r["observed_direction"] != r["predicted_direction"] for r in decisive),
@@ -1244,11 +1262,21 @@ def _contrast_equations(
     for row in comparison["rows"].values():
         if "ridge_prediction" in row:
             partition = f"fold:{row['fold']}" if row["split"] == "train" else "test"
+            row["ridge_inputs"] = vectors[row["sample_id"]]
+            row["training_element_status"] = {}
             grouped[partition].append(row)
     partitions: dict[str, JsonDict] = {}
     for partition, records in grouped.items():
         a, b = left["ridge_equations"][partition], right["ridge_equations"][partition]
-        partitions[partition] = {"status": "unstable_raw_basis"}
+        bounds = {}
+        for layer in (left, right):
+            train = [r for r in layer["oof_predictions"] if partition != f"fold:{r['fold']}"]
+            inputs = np.asarray([vectors[r["sample_id"]] for r in train])
+            bounds[layer["key"]] = [inputs.min(axis=0).tolist(), inputs.max(axis=0).tolist()]
+            states = training_element_states(r["element"] for r in train)
+            for point in records:
+                point["training_element_status"][layer["key"]] = states.get(point["element"], "unknown")
+        partitions[partition] = {"status": "unstable_raw_basis", "training_bounds": bounds}
         if a["status"] != "checked" or b["status"] != "checked":
             continue
         with np.errstate(over="ignore", invalid="ignore"):
@@ -1257,10 +1285,12 @@ def _contrast_equations(
             replay = np.asarray([vectors[r["sample_id"]] for r in records]) @ slopes + intercept
         expected = [r["ridge_prediction"] for r in records]
         if np.isfinite(replay).all() and np.allclose(replay, expected, rtol=1e-10, atol=1e-12):
-            partitions[partition] = dict(status="checked", intercept=intercept, slopes=slopes.tolist(),
+            partitions[partition].update(status="checked", intercept=intercept, slopes=slopes.tolist(),
                                          checked_rows=len(records))
     return dict(
         partitions=partitions, intercept_unit="eV",
         columns=[dict(name=f["name"], input_unit=f["unit"], slope_unit=f"eV/({f['unit']})") for f in features],
-        scope="Ridge difference only: intercept + sum(slopes * raw features). Not forest attributions or causal effects.",
+        scope="Ridge difference: intercept + sum(slopes * ridge_inputs). Per-layer [min,max] in column order; "
+              "in range does not imply element support. Training mean uses only paired in-fold differences. "
+              "Not forest attributions or causal effects.",
     )

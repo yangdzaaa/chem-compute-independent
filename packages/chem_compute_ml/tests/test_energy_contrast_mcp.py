@@ -179,6 +179,7 @@ def test_ridge_contrast_uses_layer_specific_fold_scales_and_physical_units(
             pts = [r for r in layer["oof_predictions"] if key != f"fold:{r['fold']}"]
             assert fit["training_count"] == len(pts)
             x = [values[r["sample_id"]] for r in pts]
+            assert equation["training_bounds"][name] == [[min(x)], [max(x)]]
             avg_x, avg_y = fmean(x), fmean(r["label"] for r in pts)
             # Closed-form ridge with one standardized column and alpha=1.
             cov = sum((v - avg_x) * (r["label"] - avg_y) for v, r in zip(x, pts, strict=True))
@@ -192,6 +193,12 @@ def test_ridge_contrast_uses_layer_specific_fold_scales_and_physical_units(
             equation = formulas["partitions"][key]
             value = equation["intercept"] + equation["slopes"][0] * values[sid]
             assert point["ridge_prediction"] == pytest.approx(value)
+            assert point["ridge_inputs"] == [values[sid]]
+            assert point["training_element_status"] == {"A": "unknown", "B": "unknown"}
+            paired_train = [r["label"] for r in contrast["rows"].values()
+                            if r["split"] == "train" and r["group"] != point["group"]]
+            assert point["training_mean_prediction"] == pytest.approx(fmean(paired_train))
+    assert contrast["test"]["macro_training_mean_mae"] >= 0
 
 
 def test_fidelity_comparison_does_not_mix_reaction_sites_or_quantities(

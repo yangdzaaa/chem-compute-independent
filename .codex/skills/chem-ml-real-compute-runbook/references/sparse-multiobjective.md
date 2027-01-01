@@ -172,4 +172,10 @@ rows 仅列可配对的记录：csv_record_number 从表头 1 起计，label_col
 `partitions` 的各折公式。按对应行的 `fold:N` 或 `test` 取截距，加上每项斜率乘未标准化特征，
 复算该行的 `ridge_prediction`。每侧拟合只用本层本折训练观测，样本数和原单位系数在对应层的
 `ridge_equations`；左右缺测不同时，标准化尺度也可能不同，不能直接相减标准化系数。
+按行读取 `ridge_inputs`，用同一折的 intercept + slopes 与输入的点积复算；对照 label、ridge_prediction 和
+ridge_residual 画散点。ridge_direction 用同一个简并阈值，不是森林的 predicted_direction。
+`training_bounds` 按两支列出训练折各列的最小、最大值；同时看 training_element_status，数值在范围内也可能是新金属。
+分别比较 oof 和 test 的 macro_ridge_mae、macro_training_mean_mae（各组等权）。training_mean_prediction
+只平均本折训练侧成对实测差值，不是两支各自均值相减；若有折无可用训练对，不报完整均值对照。
+描述符高度相关时不可把单个斜率当因果效应。
 原单位复算不稳定时标记 `unstable_raw_basis` 并省略不可靠系数。该对照不是森林预测公式或因果解释。
