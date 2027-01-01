@@ -1152,7 +1152,7 @@ class _ProjectTaskActions:
                 metadata = {k: v for k, v in accounting[identity_job].items() if k not in {"state", "exit_code"}}
                 if identity_job in verified_times:
                     result["scheduler_identity"] = {
-                        **{k: v for k, v in identity.items() if k not in {"allocation_epoch", "identity_observed_at"}},
+                        **{k: v for k, v in identity.items() if k not in {"allocation_epoch", "identity_observed_at", "start_time"}},
                         **metadata,
                         "submit_time": verified_times[identity_job],
                         "requeue_verified": True,

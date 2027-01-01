@@ -622,6 +622,9 @@ class ProjectExecutionRuntime:
         record = latest_task(arguments) or {}
         expected = record.get("scheduler_identity") or {}
         pending_identity = None
+        previous = record.get("last_observation") or {}
+        prior_jobs = ((previous.get("scheduler") or {}).get("jobs") or {}).get("lookup_by_job") or {}
+        restart_conflict = False
         states, resources = [], {}
         for job in jobs:
             row = lookup.get(str(job))
@@ -637,6 +640,9 @@ class ProjectExecutionRuntime:
             # lacks a submission identity. They do not authorize mutations.
             accounting = snapshot.get("jobs", {}).get("accounting_by_job", {}).get(str(job)) or {}
             resources[str(job)] = scheduler_resources({**accounting, **row})
+            # Historical task events omit live snapshots. Keep the observed
+            # state with its elapsed time (e.g. TIMEOUT rather than just failed).
+            resources[str(job)]["state"] = row.get("JobState")
             if not expected.get("owner"):
                 errors[str(job)] = {"failure_class": "scheduler_submission_identity_not_bound"}
                 if historical:
@@ -645,11 +651,30 @@ class ProjectExecutionRuntime:
                 continue
             owner = str(row.get("User") or row.get("UserId") or "").split("(", 1)[0]
             start = _allocation_start(row)
-            if str(row.get("JobId")) != str(job) or row.get("WorkDir") != arguments.get("remote_workdir") or owner != expected["owner"] or (
-                expected.get("workdir") and expected["workdir"] != row.get("WorkDir")
-            ) or (
-                expected.get("job_id") is not None and str(expected["job_id"]) != str(job)
-            ) or (expected.get("target") and expected["target"] != arguments.get("target")) or (
+            matches_job = (
+                str(row.get("JobId")) == str(job) and row.get("WorkDir") == arguments.get("remote_workdir")
+                and owner == expected["owner"]
+                and (not expected.get("workdir") or expected["workdir"] == row.get("WorkDir"))
+                and (expected.get("job_id") is None or str(expected["job_id"]) == str(job))
+                and (not expected.get("target") or expected["target"] == arguments.get("target"))
+            )
+            # Requeue can preserve both the job ID and SubmitTime. A changed
+            # counter calls for accounting reconciliation, not automatic adoption.
+            old_counter = expected.get("restarts")
+            prior_job = prior_jobs.get(str(job)) or {}
+            if (old_counter is None and previous.get("scheduler_identity_verified")
+                    and prior_job.get("SubmitTime") == expected.get("submit_time")
+                    and prior_job.get("WorkDir") == row.get("WorkDir")):
+                old_counter = prior_job.get("Restarts")
+            counter = str(row.get("Restarts"))
+            if (matches_job and re.fullmatch("[0-9]+", str(old_counter)) and re.fullmatch("[0-9]+", counter)
+                    and counter.lstrip("0") != str(old_counter).lstrip("0")):
+                restart_conflict = True
+                resources.pop(str(job), None)
+                errors[str(job)] = {"failure_class": "scheduler_restart_identity_mismatch"}
+                states.append("UNKNOWN")
+                continue
+            if not matches_job or (
                 expected.get("submit_time") and row.get("SubmitTime") != expected["submit_time"]
             ) or (
                 start and expected.get("start_time") and expected["start_time"] != start
@@ -690,7 +715,7 @@ class ProjectExecutionRuntime:
                   "scheduler_states": states, "scheduler_resources": resources,
                   "scheduler_terminal_confirmed": terminal,
                   "scheduler_identity_verified": bool(states) and "UNKNOWN" not in states,
-                  "submission_uncertain": bool("UNKNOWN" in states and record.get("submission_uncertain")),
+                  "submission_uncertain": restart_conflict or bool("UNKNOWN" in states and record.get("submission_uncertain")),
                   "observed_at": snapshot.get("observed_at"),
                   "blockers": sorted({str(error.get("failure_class")) for error in errors.values()
                                       if error.get("failure_class")}),
@@ -703,13 +728,11 @@ class ProjectExecutionRuntime:
         # conflicting allocation, however, cannot supply this task's progress.
         identity_blocked = {
             "scheduler_job_identity_mismatch", "scheduler_submission_identity_not_bound",
-            "scheduler_job_duplicate", SLURM_ALLOCATION_MISMATCH,
+            "scheduler_job_duplicate", "scheduler_restart_identity_mismatch", SLURM_ALLOCATION_MISMATCH,
         }
         if (log_names and not identity_blocked.intersection(result["blockers"])
                 and (arguments.get("include_logs") or (arguments.get("include_progress") and status != "pending"))):
             names = log_names[:4]
-            previous = record.get("last_observation") or {}
-            prior_jobs = ((previous.get("scheduler") or {}).get("jobs") or {}).get("lookup_by_job") or {}
             # A requeued job can keep both its ID and the same unmodified log.
             # Progress from the previous allocation is not evidence of a restart.
             same_allocation = (
