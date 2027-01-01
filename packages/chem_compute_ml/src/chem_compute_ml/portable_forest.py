@@ -1013,6 +1013,20 @@ def _predict(request, *, bind_pool, prepared_matrix=None, candidate_csv_sha256=N
     return result
 
 
+def compact_prediction(result: JsonDict, prediction_sha: str, *, csv_export: bool = False) -> None:
+    """Project the complete scored pool only after consumers finish verifying source links."""
+    result.update(count=len(result["predictions"]), prediction_sha256=prediction_sha)
+    result.pop("input_links", None)
+    if "domain" in result:
+        domain = result["domain"] if csv_export else result.pop("domain")
+        result["domain_summary"] = dict(
+            outside_count=sum(item["status"] == "outside" for item in domain),
+            unverified_count=sum(item["status"] == "unverified" for item in domain),
+            seen_count=sum(item["seen_id"] for item in domain),
+            sha256=digest(domain),
+        )
+
+
 def _page_prediction(analysis, request, status, checksum, *, csv_export=False):
     result = analysis.copy()
     predictions = result["predictions"]
@@ -1030,16 +1044,7 @@ def _page_prediction(analysis, request, status, checksum, *, csv_export=False):
     if status is not None:
         result["cache_status"] = status
     if request.compact:
-        result.update(count=count, prediction_sha256=prediction_sha or digest(predictions))
-        result.pop("input_links", None)
-        if "domain" in result:
-            domain = result["domain"] if csv_export else result.pop("domain")
-            result["domain_summary"] = dict(
-                outside_count=sum(item["status"] == "outside" for item in domain),
-                unverified_count=sum(item["status"] == "unverified" for item in domain),
-                seen_count=sum(item["seen_id"] for item in domain),
-                sha256=digest(domain),
-            )
+        compact_prediction(result, prediction_sha or digest(predictions), csv_export=csv_export)
         if ("screens" in result or "acquisition" in result) and request.page_size is None:
             result.pop("predictions")
     if request.page_size is not None:

@@ -12,6 +12,7 @@ from pathlib import Path
 from chem_compute_core.runtime_support import JsonDict
 from chem_compute_ml.grouped_csv import MAX_TABLE_BYTES, CsvReference
 from chem_compute_ml.matrix_regression import digest
+from chem_compute_ml.portable_forest import compact_prediction
 
 from servers.ml_reopen import read_table
 
@@ -104,7 +105,7 @@ def review_selection(
     source = settings.pop("rows")
     if (
         not raw["artifact"].get("identity_bound") or raw.get("screen") or "manual_sample_ids" in settings
-        or raw.get("page_offset") or raw.get("page_size") or raw.get("compact")
+        or raw.get("page_offset") or raw.get("page_size")
         or raw.get("expected_prediction_sha256") or raw.get("expected_analysis_sha256")
     ):
         raise ValueError("manual_csv_requires_complete_bound_electronic_prediction")
@@ -116,6 +117,9 @@ def review_selection(
         raise ValueError("manual_csv_requires_1_to_1000_samples")
     request = dict(raw, page_size=1000)
     request.pop("acquisition")
+    compact = raw.get("compact") is True
+    if compact:
+        request.pop("compact")  # _template needs the checked per-sample links.
     table = None
     if source != "review_csv":
         table = CsvReference.model_validate(source)
@@ -127,6 +131,11 @@ def review_selection(
         )
     receipt = predict(request)
     expected = _template(receipt, request, settings)
+    if compact:
+        compact_prediction(receipt, receipt["page"]["prediction_sha256"])
+        # The worksheet has point values only; never discard requested interval decisions.
+        if request.get("interval_policy") != "supported_only":
+            receipt.pop("predictions")
     if table is not None:
         # No column supplied by the spreadsheet authenticates another column.
         # Rebuild all fixed cells from the caller's pinned model and verified full pool.

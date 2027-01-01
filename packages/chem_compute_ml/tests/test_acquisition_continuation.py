@@ -920,8 +920,17 @@ def test_manual_review_preserves_text_ids_after_sort(workflow: tuple[Path, Invok
         export["csv"] = export["csv"].replace(old, key)
     export["sha256"] = hashlib.sha256(export["csv"].encode()).hexdigest()
     query["acquisition"]["rows"] = "review_csv"
+    query["cache_policy"] = "use"
     result = ml(query)
     assert "receipt" in result, str(result)[:500]
+    compact = ml(dict(query, compact=True))
+    assert not compact["prediction_executed"]
+    assert compact["receipt"]["selection_sheet"] == result["receipt"]["selection_sheet"]
+    assert compact["receipt"]["page"] == result["receipt"]["page"]
+    assert not {"input_links", "predictions", "domain", "acquisition"} & compact["receipt"].keys()
+    qualified = ml(dict(query, compact=True, interval_policy="supported_only"))["receipt"]
+    assert len(qualified["predictions"]) == len(matrix["samples"])
+    assert all("interval_evidence" in row for row in qualified["predictions"])
     sheet = list(csv.DictReader(io.StringIO(result["receipt"]["selection_sheet"]["csv"])))
     sheet.sort(key=lambda row: (float(row["prediction"]), row["sample_id"]), reverse=True)
     for row in sheet:
@@ -937,6 +946,10 @@ def test_manual_review_preserves_text_ids_after_sort(workflow: tuple[Path, Invok
     query["acquisition"]["rows"] = dict(csv_path=str(path), expected_file_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
     result = ml(query)
     assert "receipt" in result, str(result)[:500]
+    compact = ml(dict(query, compact=True))
+    assert not compact["prediction_executed"]
+    for key in ("selection_sheet", "acquisition"):
+        assert compact["receipt"][key] == result["receipt"][key]
     selected = result["receipt"]["acquisition"]["selected"]
     assert [r["sample_id"] for r in selected] == [r["sample_id"][3:] for r in sheet if r["pick"]]
     assert {r["parent_id"] for r in selected} == {"001", "1E4"}
