@@ -437,7 +437,7 @@ def _missing_identity(row: Mapping[str, object]) -> bool:
     )
 
 
-def propose(request, predictions, input_links, domain, scale, center, vectors, context, *, outcomes=None):
+def propose(request, predictions, input_links, domain, scale, center, vectors, context, *, outcomes=None, decisions=None):
     import numpy as np
 
     from chem_compute_ml.matrix_regression import candidate_metadata_matches, digest
@@ -494,12 +494,15 @@ def propose(request, predictions, input_links, domain, scale, center, vectors, c
     requested = set(manual)
     eligible = {}
     unavailable: Counter[str] = Counter()
-    protected_groups = set()
+    decisions = decisions or {}
+    protected_groups: dict[int, str] = {}
     group_labels = {}
     conflicting_groups = set()
     for group, row in zip(groups, plan.rows, strict=True):
         key = row.sample_id
-        before = unavailable.copy() if key in requested else None
+        before = unavailable.copy() if key in requested or key in decisions else None
+        if key in decisions:
+            decisions[key].update(cost=row.cost, cost_unit=plan.cost_unit)
         identity = row.model_dump()
         identity.update(links[key])
         metadata = context.get(key, {})
@@ -538,7 +541,7 @@ def propose(request, predictions, input_links, domain, scale, center, vectors, c
                 "different_observation" if observation else "unknown_label_conditions"
             )
         if replayed or protected or structure in held:
-            protected_groups.add(group)
+            protected_groups.setdefault(group, key)
         if _missing_identity(identity):
             unavailable["missing_identity"] += 1
         elif replayed:
@@ -592,14 +595,21 @@ def propose(request, predictions, input_links, domain, scale, center, vectors, c
             eligible[key] = (group, identity)
         if before is not None and key not in eligible:
             reasons = ",".join(sorted(unavailable - before))
-            raise ValueError(f"manual_selection_ineligible:{key}:{reasons}")
+            if key in requested:
+                raise ValueError(f"manual_selection_ineligible:{key}:{reasons}")
+            decisions[key].update(status="excluded", reason=reasons)
     for key, (group, _) in list(eligible.items()):
         if group in protected_groups:
             del eligible[key]
             unavailable["linked_to_seen_or_holdout_family"] += 1
+            if key in decisions:
+                decisions[key].update(status="excluded", reason="linked_to_seen_or_holdout_family",
+                                      linked_sample_id=protected_groups[group])
         elif group in conflicting_groups:
             del eligible[key]
             unavailable["conflicting_group_category"] += 1
+            if key in decisions:
+                decisions[key].update(status="excluded", reason="conflicting_group_category")
     if manual:
         if len(manual) != len(set(manual)) or len(manual) > plan.count:
             raise ValueError("manual_selection_duplicate_or_over_count")
@@ -626,6 +636,8 @@ def propose(request, predictions, input_links, domain, scale, center, vectors, c
         }
         if len(feasible) != len(eligible):
             unavailable["over_initial_budget"] += len(eligible) - len(feasible)
+            for key in (decisions.keys() & eligible.keys()) - feasible.keys():
+                decisions[key].update(status="excluded", reason="over_initial_budget")
         eligible = feasible
     if outcomes is not None:
         objective_values = [outcomes["values"][key] for key in eligible]
@@ -680,6 +692,11 @@ def propose(request, predictions, input_links, domain, scale, center, vectors, c
     if manual:
         # Keep eligible-pool diagnostics but never fill, substitute or attribute
         # an algorithmic score to a caller's choices.
+        for key in decisions.keys() & eligible.keys():
+            if key in requested:
+                decisions[key].update(status="selected", reason="manual_choice", step=manual.index(key) + 1)
+            else:
+                decisions[key].update(status="not_selected", reason="not_requested")
         choices = [dict(eligible[key][1], domain=domains[key]["status"]) for key in manual]
         reviewed = dict(
             **base, selected=choices, cost=sum(row["cost"] for row in choices),
@@ -729,12 +746,20 @@ def propose(request, predictions, input_links, domain, scale, center, vectors, c
     descriptor_keys = {key: tuple(by_vector[key]) for key in eligible} if outcomes is not None else {}
     batch_scores, batch_report = batch_acquisition() if batch_acquisition else (None, None)
 
-    def score(key):
+    def score(key: str) -> float:
         distance = float(novelty[indices[key]])
-        return (1 - plan.diversity_weight) * priorities[key] + (
+        value: float = (1 - plan.diversity_weight) * priorities[key] + (
             plan.diversity_weight * distance / (1 + distance)
         )
+        return value
 
+    # Follow the same live pool and ordering as the greedy pass, not the
+    # later random baseline or a second fit with altered manual choices.
+    watching = decisions.keys() & eligible.keys()
+    for item in tuple(watching):
+        if eligible[item][1]["cost"] > remaining:
+            decisions[item].update(status="not_selected", reason="over_initial_budget")
+            watching.remove(item)
     while len(selected) < plan.count:
         pool = [
             key
@@ -760,6 +785,34 @@ def propose(request, predictions, input_links, domain, scale, center, vectors, c
             identity, acquisition_score=score(key), domain=domains[key]["status"],
             **({"pareto_rank": ranks[key]} if pareto else {}),
         ))
+        for item in tuple(watching):
+            decision = decisions[item]
+            item_group, candidate = eligible[item]
+            distance = float(novelty[indices[item]])
+            decision.update(
+                step=len(selected), budget_before=remaining, chosen_sample_id=key,
+                chosen_score=selected[-1]["acquisition_score"], chosen_cost=identity["cost"],
+                score=score(item), priority=priorities[item], diversity_weight=plan.diversity_weight,
+                diversity=distance / (1 + distance),
+                priority_basis="normalized_ei_per_cost" if bayesian else (
+                    "normalized_tree_spread" if has_spread else "no_spread"
+                ),
+            )
+            if not bayesian and has_spread:
+                decision.update(tree_std=spreads[item], spread_normalizer=maximum)
+            if pareto:
+                decision.update(pareto_rank=ranks[item], chosen_pareto_rank=ranks[key])
+            if item == key:
+                decision.update(status="selected", reason=plan.selection_mode)
+            elif len(selected) == plan.count:
+                decision.update(status="not_selected", reason="count_reached")
+            elif group == item_group:
+                decision.update(status="not_selected", reason="linked_to_selected")
+            elif candidate["cost"] > remaining - identity["cost"]:
+                decision.update(status="not_selected", reason="remaining_budget")
+            else:
+                continue
+            watching.remove(item)
         if key in gaps:
             selected[-1]["model_disagreement"] = gaps[key]
         if batch_scores:

@@ -210,6 +210,8 @@ request["additional_batches"].append({**source, "labels": new_labels})
 - `baseline` 是各树根节点值的平均值。按 [scikit-learn 的决策路径](https://scikit-learn.org/stable/auto_examples/tree/plot_unveil_tree_structure.html) 逐边取子节点值与父节点值之差，按分裂特征合计再对树取平均。加回基线应在 `additivity_tolerance` 内还原预测，数值单位同目标。未选特征贡献为零。它不是 SHAP，也不是化学因果效应。
 - `domain` 只衡量数值特征。即使在范围内，所声明元素仍可能属于留出组，见 `held_out_category`。使用 `interval_policy="supported_only"` 和候选 `interval_contexts` 后检查 `interval_evidence`。区间被扣留或超出适用域时，只将分解用于模型诊断。若未提供化学类别，不能根据没有留出提示推断类别已验证。
 
+- 同时提供 `acquisition` 时，按样本看 `acquisition_decision`。它记录本轮实际首个排除原因，或最后一次参与竞争时的剩余预算、获选者与评分。先按 Pareto 层级（若启用），再按混合得分从高到低，同分按较低价格和样本 ID。得分为 `(1-w) × priority + w × diversity`，w 是多样性权重；它不是预测值或置信度。人工选择没有算法分数。复核时用原设置并核对计划摘要，不能拿改过名单的计划解释原选样。
+
 ### 只预测两行
 
 已有模型时，用 `chem_compute_list_tools` 查 `server="ml-train"`、`query="已有模型"`、

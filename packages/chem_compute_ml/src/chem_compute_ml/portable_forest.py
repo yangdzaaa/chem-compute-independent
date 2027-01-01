@@ -993,6 +993,11 @@ def _predict(request, *, bind_pool, prepared_matrix=None, candidate_csv_sha256=N
         low, high = artifact["training_bounds"]
         scale = domain.get("scale", [b - a or 1 for a, b in zip(low, high, strict=True)])
         center = domain.get("center", low)
+        # Attach only requested decisions, outside the hash-bound charge/feedback plan.
+        decisions = {
+            item["sample_id"]: item.setdefault("acquisition_decision", {})
+            for item in result.get("local_attribution", [])
+        }
         result["acquisition"] = propose(
             request,
             predictions,
@@ -1001,7 +1006,7 @@ def _predict(request, *, bind_pool, prepared_matrix=None, candidate_csv_sha256=N
             scale,
             center,
             np.asarray(values, dtype=float),
-            candidate_context,
+            candidate_context, decisions=decisions,
         )
     if bind_pool:
         result["_prediction_sha256"] = digest(predictions)

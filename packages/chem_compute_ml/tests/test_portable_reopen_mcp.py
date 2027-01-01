@@ -244,12 +244,52 @@ def test_reopen_after_partial_matrix_feedback_preserves_selected_and_held_out(re
     assert local["s18"]["held_out_category"] == "Cu"
     assert "held_out_category" not in local["s17"]
     assert replay["acquisition"]["excluded"]["linked_to_seen_or_holdout_family"] == 1
+    assert local["s17"]["acquisition_decision"]["linked_sample_id"] == "s18"
+    assert local["s17"]["acquisition_decision"]["reason"] == "linked_to_seen_or_holdout_family"
+    assert local["s18"]["acquisition_decision"]["reason"] == "holdout_category_or_missing"
+    assert not any("score" in r["acquisition_decision"] for r in local.values())
     selected = {row["sample_id"] for row in replay["acquisition"]["selected"]}
     assert selected and selected.isdisjoint(row["sample_id"] for row in previous["selected"])
     updated["dataset_version"]["partitions"]["train"]["count"] += 1
     path.write_text(json.dumps(result))
     request["artifact"]["expected_file_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
     assert "saved_regression_dataset_version_mismatch" in ml(request)["message"]
+
+
+def test_local_selection_decisions_match_actual_batch_not_training_contributions(reopened: Reopened) -> None:
+    _, ml, _ = reopened
+    _, query, plan = _same_pool(ml)
+    ids = list(reversed(query["feature_matrix"]["samples"]))
+
+    def inspect(settings: JsonDict) -> tuple[JsonDict, JsonDict]:
+        report = ml(dict(query, acquisition=settings, local_sample_ids=ids, compact=True))
+        assert "receipt" in report and not report["training_executed"]
+        receipt = report["receipt"]
+        return receipt["acquisition"], {r["sample_id"]: r["acquisition_decision"] for r in receipt["local_attribution"]}
+
+    settings = query["acquisition"]
+    replay, trace = inspect(settings)
+    assert replay == plan
+    assert list(trace) == ids
+    assert trace["s16"]["reason"] == "excluded_candidate"
+    remaining, = [key for key in ids if trace[key]["reason"] == "count_reached"]
+    assert trace[remaining]["chosen_sample_id"] == plan["selected"][-1]["sample_id"]
+    for step, selected in enumerate(plan["selected"], 1):
+        decision = trace[selected["sample_id"]]
+        assert decision["status"] == "selected" and decision["step"] == step
+        assert decision["budget_before"] == settings["budget"] - step + 1
+        weight = decision["diversity_weight"]
+        priority = decision["tree_std"] / decision["spread_normalizer"]
+        assert selected["acquisition_score"] == decision["score"]
+        assert decision["score"] == pytest.approx((1-weight)*priority + weight*decision["diversity"])
+    _, manual = inspect(dict(settings, manual_sample_ids=[remaining]))
+    assert manual[remaining]["reason"] == "manual_choice" and "score" not in manual[remaining]
+    assert manual[plan["selected"][0]["sample_id"]]["reason"] == "not_requested"
+    pareto, traced = inspect(dict(settings, selection_mode="pareto", budget=1,
+                                  objectives={"prediction": "minimize", "tree_std": "maximize"}))
+    chosen, = pareto["selected"]
+    assert traced[chosen["sample_id"]]["pareto_rank"] == chosen["pareto_rank"]
+    assert any(r["reason"] == "remaining_budget" for r in traced.values())
 
 
 def test_project_candidate_table_checks_complete_pool_before_paging(reopened: Reopened) -> None:
