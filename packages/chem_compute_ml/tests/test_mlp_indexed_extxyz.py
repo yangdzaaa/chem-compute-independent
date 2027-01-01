@@ -98,6 +98,7 @@ def test_indexed_extxyz(tmp_path: Path) -> None:
     file = _trajectory(tmp_path / "sample.extxyz")
     with _server(tmp_path) as ml:
         _audit_energy_page(tmp_path, ml)
+        _check_segment_groups(tmp_path, ml)
         charged = tmp_path / "charged.extxyz"
         source = _trajectory(charged, 2)
         charged.write_text(charged.read_text().replace("split=train", "net_charge=2 spin_multiplicity=1 split=train"))
@@ -224,3 +225,29 @@ def _audit_energy_page(project: Path, ml: Invoke) -> None:
     assert ml(page)["value"]["extxyz_sha256"] == original["extxyz_sha256"]
     path.write_bytes(path.read_bytes() + b"\n")
     assert ml(dict(page, ase_label_file=pin))["code"] == "mlp_source_digest_mismatch"
+
+
+def _check_segment_groups(project: Path, ml: Invoke) -> None:
+    # New chunk IDs and file hashes must not split the original trajectory.
+    def chunk(index: int, split: str) -> JsonDict:
+        path = project / f"segment-{index}.extxyz"
+        data = _trajectory(path, index + 1, split=split)
+        image = read(path)
+        image.info.pop("origin_trajectory_ref")
+        image.info.update(source_trajectory_id="original-md", trajectory_id=f"segment-{index}")
+        write(path, image)
+        binding = data["bindings"][-1]
+        binding.update(parent_id=f"parent-{index}", trajectory_id=f"segment-{index}")
+        binding["source"].pop("origin_trajectory_ref")
+        sha = hashlib.sha256(path.read_bytes()).hexdigest()
+        binding["source"].update(source_sha256=sha, source_frame_index=0)
+        return dict(path=str(path), sha256=sha, bindings=[binding])
+
+    first = chunk(0, "train")
+    second = chunk(1, "test")
+    receipt = ml(_revision(first))["receipt"]
+    exported = ml(dict(operation="inspect", section="dataset_export", receipt=receipt))
+    assert exported["value"]["items"][0]["frame"]["source"]["origin_trajectory_ref"] == "original-md"
+    assert ml(_revision(second, previous=receipt))["code"] == "cross_split_origin_trajectory_leakage"
+    second["bindings"][0]["source"]["origin_trajectory_ref"] = "wrong"
+    assert ml(_revision(second))["code"] == "extxyz_label_provenance_mismatch"

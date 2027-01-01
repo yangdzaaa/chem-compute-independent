@@ -1784,8 +1784,10 @@ def run_mlp_workflow(arguments, *, project: Path):
         if ase_files and ase_files & {ref.file_ref() for ref in frames.imports}:
             raise MlpError("mlp_conflicting_label_file_formats")
         if ase_files:
-            # Earlier receipts could store sigma-zero energy as an explicitly bound free energy.
-            request_data["ase_label_revision"] = 7
+            # Recheck segmented ASE files whose declared mother used to be discarded.
+            request_data["ase_label_revision"] = 8 if any(
+                b"source_trajectory_id" in sources[ref] for ref in ase_files
+            ) else 7
         if isinstance(operation, EvaluateOperation) and operation.previous_evaluation:
             request_data["generation_comparison_revision"] = GENERATION_COMPARISON_REVISION
         if isinstance(operation, ScoreOperation):

@@ -21,7 +21,7 @@ from pydantic import (
     field_validator,
 )
 
-from chem_compute_ml.candidate_eligibility import verified_identifier
+from chem_compute_ml.candidate_eligibility import is_identifier, verified_identifier
 from chem_compute_ml.force_conventions import compatible_force_units, valid_force_vectors
 
 if TYPE_CHECKING:
@@ -514,8 +514,19 @@ def labeled_frames_from_extxyz(
                 "stress_unit": "eV/angstrom^3",
                 "stress_sign": "tensile_positive",
             }
+        metadata_row = binding.model_dump()
+        # A trajectory split into separate ASE files no longer shares a file
+        # digest. Preserve its declared mother alongside each segment ID.
+        if "source_trajectory_id" in atoms.info:
+            mother = atoms.info["source_trajectory_id"]
+            if (
+                not is_identifier(mother) or len(mother) > 512
+                or binding.source.origin_trajectory_ref not in (None, mother)
+            ):
+                raise MlpError("extxyz_label_provenance_mismatch", "source_trajectory_id")
+            metadata_row["source"]["origin_trajectory_ref"] = mother
         frame = MlpLabeledFrame(
-            **binding.model_dump(),
+            **metadata_row,
             geometry=MlpGeometry.from_ase(atoms),
             energy=results[channel],
             energy_unit="eV",

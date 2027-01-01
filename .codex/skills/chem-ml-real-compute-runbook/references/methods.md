@@ -168,6 +168,18 @@ For training/fine tuning preserve train/validation/test identities, reference th
 
 Use `ml_train_mlp` on `ml-train` with `settings.backend="sevennet"` for a small CPU SevenNet 0.12.1 potential. Supply fully periodic ordered labels with independent parent, trajectory and source groups. Declared electronic states must be neutral singlets. Missing state is unverified. The loss uses energy residuals per atom in eV after any declared atomic references, raw Cartesian forces in eV/Å and tensile-positive stress in eV/Å³. A positive stress weight requires stress on every training frame. The fitted model exposes training composition, volume and neighbor-distance checks. Independent target labels are needed to assess error and applicability. The graph, energy derivatives and ASE calculator use [SevenNet 0.12.1](https://pypi.org/project/sevenn/0.12.1/).
 
+Keep segments of one MD run in the same partition, even after writing
+individual ExtXYZ files with new local frame indices and segment IDs.
+A textual `source_trajectory_id` header supplies
+`bindings[].source.origin_trajectory_ref` when omitted and must agree when
+both are given. Use a stable, non-numeric ID such as `md-run-A`; an ASE
+number or boolean is not a reliable identifier. Preserve an explicit
+`origin_trajectory_ref` header in the binding as before. Check the mother
+ID on `dataset_export` before validation. Reimport older affected segments
+from their original headers into a new revision; existing receipts are not
+rewritten. Separate files without common provenance cannot establish
+independence. A single connected group supports descriptive errors only.
+
 For ASE-labelled structures, pass `frames.ase_labels` with one file per split. Each entry has a project path, SHA-256 and ordered `bindings` with frame and group IDs, split and per-frame label source. Bind each source to the file digest and zero-based frame index. The ExtXYZ must carry a per-cell energy, raw `forces` (including forces on fixed sites) and, for stress-trained data, tensile-positive `stress`. A movement mask does not turn projected forces into raw forces. For ASE VASP files see [the XML reader](https://ase-lib.org/_modules/ase/io/vasp.html): `energy` may be the sigma-zero value and `free_energy` the force-consistent electronic free energy. For `bindings[].source.energy_kind="free_energy"` the reader now uses `free_energy` when present. A single `energy` column must already contain the bound quantity; other energy kinds still use `energy`. Use eV for both fields, not eV/atom. Do not pool different method, reference or energy conventions. Check `dataset_export` and MACE `REF_energy` against the original channel. Re-import affected ExtXYZ into a fresh revision and refit; stored receipts are not retroactively changed. Geometry-only trajectory exports first need reference labels. The example uses a receipt from `import_aimd`; replace `frames.imports` with `frames.ase_labels` for labelled ExtXYZ.
 
 The reader checks the original symmetric stress tensor before [ASE ExtXYZ](https://ase-lib.org/ase/io/formatoptions.html#extxyz) converts it to six components. When present, use `energy_unit=eV`, `force_unit=eV/angstrom`, `force_basis=raw`, `stress_unit=eV/angstrom^3` and `stress_sign=tensile_positive`. If conversion is needed, convert the numerical values and metadata together.

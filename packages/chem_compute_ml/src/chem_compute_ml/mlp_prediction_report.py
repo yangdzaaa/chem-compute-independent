@@ -174,7 +174,8 @@ def _joined_report(items: list[JsonDict], source: JsonDict, by_id: dict[str, Ato
             or row.source.energy_kind != source["energy_kind"]
             or any(k in info and str(info[k]) != source[k] for k in ("energy_reference", "energy_kind", "model_sha256"))
             or any(k in info and str(info[k]) != row.frame_id for k in ("frame_id", "aimd_frame_id"))
-            or ("origin_trajectory_ref" in info and str(info["origin_trajectory_ref"]) != row.source.origin_trajectory_ref)
+            or any(k in info and str(info[k]) != row.source.origin_trajectory_ref
+                   for k in ("origin_trajectory_ref", "source_trajectory_id"))
         ):
             raise MlpError("prediction_context_mismatch", row.frame_id)
         values = labels(row)

@@ -176,6 +176,7 @@ def tools() -> list[ToolSpec]:
                 "For large ExtXYZ inputs, frames.ase_labels[].select_by_source_index=true reads only"
                 " the binding source_frame_index values, strictly increasing and zero-based in the same pinned file. "
                 "Preserve header origin_trajectory_ref in source and require all declared force units to match eV/Å. "
+                "A textual source_trajectory_id header also binds that origin across segmented ASE files. "
                 "Use per-cell eV. source.energy_kind=free_energy takes ASE free_energy if present; "
                 "otherwise energy must already be the bound channel. "
                 "Bind frame charge and multiplicity in source.electronic_state when declared. "
