@@ -2646,6 +2646,8 @@ run1,cathode,H2,5,umol,-0.4,RHE,0,600,0,600,10,q1
 
 以上为 `handoff`；`net_amount` 使用表中声明的物质的量单位，`net_amounts_mol` 是换算后的口径，不是流率。逐次复用 `flow_table.sha256`，检查 `missing_products`；部分缺测时只核算已报项，不对余项归一化。
 
+**先列出批次条件 ID。** 如果只有表格，沿用上述 `handoff` 的模式、来源、边界、单位及目标产物，改用 `"flow_table":{"path":"batch.csv","operation":"list_conditions"}`，不填 `faradaic` 或 `batch_replicates`。按原表顺序核对 `conditions` 的电位、标尺、采集与电荷窗口、`missing_products`、`issue` 和原始记录号。检查 `duplicate_charge_sources`，同一电荷记录不能计为两次实验。清单不核算 FE、不自动分组。确认后用返回的 `path`、`sha256` 和选定 `condition_id` 替换查询操作，再按上例填写核算依据。
+
 **同一电位重复电解，取平均还是合并电荷？** 若另有独立电解 `run2`、`run3`，在上述批次 `handoff` 加 `"batch_replicates":{"additional_condition_ids":["run2","run3"],"evidence":"独立电解，温度、pH、进料、电极与采集协议一致的记录依据"}`。主批次已计入；同文件、同边界、相同电位和标度、相同相对采集窗口才比较。每批 `charge_source` 用单次积分记录的唯一来源标识，不用共用仪器名或同一电解的多次进样。不同标识本身不能证明独立。
 
 读 `batch_replicates.products`：每次实验等权用 `arithmetic_mean`，全部所采电荷的总体效率用 `pooled_efficiency`（产物对应电荷之和除以实测电荷之和）。按产物核对 `included`、`excluded` 及 `runs` 的警告，缺测不填零且不计该次电荷。负净量或不足两次有效读数不报该产物的合并效率。未指定不自动分组。

@@ -46,7 +46,9 @@ class FlowTable(Input):
     """
 
     path: Name = Field(pattern=r"\.[cC][sS][vV]$")
-    condition_id: Name
+    condition_id: Name | None = Field(default=None, description="Required unless listing batch candidates.")
+    operation: Literal["list_conditions"] | None = Field(
+        default=None, description="Batch only: omit condition_id, faradaic and batch_replicates to inspect candidates.")
     sha256: str | None = Field(default=None, pattern="^[a-f0-9]{64}$")
 
 
@@ -68,13 +70,24 @@ class TableCharge(FaradaicBasis):
     charge_from: Literal["flow_table"]
 
 
-class FaradaicReview(FaradaicBasis):
+class ChargeRecord(Input):
     """Single electrode, direction and boundary. Both windows are [start, end] in s from the same origin."""
 
     collection_window_s: list[float] = Field(min_length=2, max_length=2)
     charge_window_s: list[float] = Field(min_length=2, max_length=2)
     absolute_charge_c: float = Field(ge=0, description="Magnitude of integrated charge in coulombs, not current.")
     charge_source: Name
+
+    def issue(self):
+        start, end = self.collection_window_s
+        if self.collection_window_s != self.charge_window_s or not math.isfinite(end - start) or end <= start:
+            return "matching_positive_collection_and_charge_window_required"
+        if not self.absolute_charge_c:
+            return "zero_charge"
+        return None
+
+
+class FaradaicReview(FaradaicBasis, ChargeRecord):
     net_amounts_mol: dict[Name, float] | None = None
     condition_id: Name | None = Field(default=None, description="Repeat the selected condition for a flow_table.")
 
@@ -125,7 +138,7 @@ def _from_table(request, read):
     elif "internal_standard" in headers:
         required.add("internal_standard")
     cfg = request.faradaic
-    from_sheet = isinstance(cfg, TableCharge)
+    from_sheet = request.flow_table.operation == "list_conditions" or isinstance(cfg, TableCharge)
     if from_sheet:
         required.update({"potential_v", "potential_scale", "collection_start_s", "collection_end_s",
                          "charge_start_s", "charge_end_s", "absolute_charge_c", "charge_source"})
@@ -133,7 +146,7 @@ def _from_table(request, read):
             required.add("net_amount_mol")
     if len(set(headers)) != len(headers) or set(headers) != required:
         raise ValueError("expected_flow_table_headers")
-    ids = [table.condition_id]
+    ids = [] if table.operation else [table.condition_id]
     if request.batch_replicates:
         ids.extend(request.batch_replicates.additional_condition_ids)
     if len(set(ids)) != len(ids):
@@ -143,9 +156,30 @@ def _from_table(request, read):
         if None in row or None in row.values() or not row["condition_id"].strip():
             raise ValueError(f"invalid_flow_row:{i}")
         key = row["condition_id"].strip()
-        if key in grouped:
-            grouped[key].append((i, row))
+        if table.operation or key in grouped:
+            grouped.setdefault(key, []).append((i, row))
+    if table.operation:
+        return _batch_candidates(request, sheet["hash"], grouped)
     return {key: _condition_rows(request, sheet["hash"], key, rows) for key, rows in grouped.items()}
+
+
+def _batch_candidates(request, digest, grouped):
+    """Keep CSV order and conflicting records; an equal potential does not imply replication."""
+    candidates, sources = [], {}
+    for key, rows in grouped.items():
+        for ref in {row["charge_source"].strip() for _, row in rows} - {""}:
+            sources.setdefault(ref, []).append(key)
+        try:
+            _, source, _ = _condition_rows(request, digest, key, rows)
+        except ValueError as exc:
+            source = dict(condition_id=key, records=[i for i, _ in rows], issue=str(exc)[:240])
+        candidates.append(source)
+    return dict(
+        type="batch_condition_inventory", solver_invocations=0, path=request.flow_table.path, sha256=digest,
+        source=request.source, boundary=request.boundary, unit=request.unit, products=request.products,
+        conditions=candidates, duplicate_charge_sources={k: ids for k, ids in sources.items() if len(ids) > 1},
+        scope="candidate_ids_only_no_independence_or_condition_equivalence_inferred",
+    )
 
 
 def _condition_rows(request, digest, key, rows):
@@ -153,7 +187,7 @@ def _condition_rows(request, digest, key, rows):
         raise ValueError(f"missing_flow_condition:{key}")
     batch = request.mode == "batch_net_amounts"
     recon, cfg = request.outlet_reconstruction, request.faradaic
-    from_sheet = isinstance(cfg, TableCharge)
+    from_sheet = request.flow_table.operation == "list_conditions" or isinstance(cfg, TableCharge)
     readings, amounts = set(), {}
     flows, records, conditions, seen = {}, [], set(), set()
     for i, row in rows:
@@ -209,9 +243,17 @@ def _condition_rows(request, digest, key, rows):
         if not math.isfinite(potential) or not scale:
             raise ValueError("flow_condition_potential_and_scale_required")
         source.update(potential_v=potential, potential_scale=scale, charge_from="flow_table")
-        cfg = FaradaicReview(**cfg.model_dump(exclude={"charge_from"}), condition_id=key,
-                             collection_window_s=[start, end], charge_window_s=[q_start, q_end],
-                             absolute_charge_c=charge, charge_source=ref, net_amounts_mol=amounts or None)
+        charge_data = dict(collection_window_s=[start, end], charge_window_s=[q_start, q_end],
+                           absolute_charge_c=charge, charge_source=ref)
+        if request.flow_table.operation:
+            record = ChargeRecord(**charge_data)
+            if not all(map(math.isfinite, amounts.values())):
+                raise ValueError("nonfinite_batch_net_amount")
+            source.update(**charge_data, issue=record.issue(),
+                          missing_products=[k for k in request.products if k not in amounts])
+        else:
+            cfg = FaradaicReview(**cfg.model_dump(exclude={"charge_from"}), condition_id=key,
+                                 **charge_data, net_amounts_mol=amounts or None)
     return flows, source, cfg
 
 
@@ -254,12 +296,10 @@ def _faradaic(request, rows, table, cfg):
 
     start, end = cfg.collection_window_s
     duration = end - start
-    if cfg.collection_window_s != cfg.charge_window_s or not math.isfinite(duration) or duration <= 0:
-        return unavailable("matching_positive_collection_and_charge_window_required")
+    if issue := cfg.issue():
+        return unavailable(issue)
     if table and cfg.condition_id != table["condition_id"]:
         return unavailable("matching_flow_table_condition_required")
-    if not cfg.absolute_charge_c:
-        return unavailable("zero_charge")
     if cfg.electron_equivalents.keys() != set(request.products):
         return unavailable("electron_counts_must_match_listed_products")
     missing = []
@@ -350,12 +390,20 @@ def _replicates(request, selected):
 def review_flows(data, *, read=None):
     request = FlowReview.model_validate(data)
     batch = request.mode == "batch_net_amounts"
+    listing = request.flow_table is not None and request.flow_table.operation == "list_conditions"
+    if listing:
+        if len(set(request.products)) != len(request.products):
+            raise ValueError("distinct_flow_reactant_and_products_required")
+        if not batch or request.flow_table.condition_id or request.faradaic or request.batch_replicates:
+            raise ValueError("list_batch_conditions_without_selection_or_review")
+    elif request.flow_table and not request.flow_table.condition_id:
+        raise ValueError("flow_table_condition_id_required")
     if request.batch_replicates and not batch:
         raise ValueError("batch_replicates_require_net_amounts_mode")
     if batch:
+        table_charge = isinstance(request.faradaic, TableCharge) and request.faradaic.amount_basis == "net_amounts_mol"
         if (request.reactant is not None or request.outlet_reconstruction or request.species or not request.flow_table
-                or request.unit not in MOL or not isinstance(request.faradaic, TableCharge)
-                or request.faradaic.amount_basis != "net_amounts_mol"):
+                or request.unit not in MOL or not (listing or table_charge)):
             raise ValueError("batch_requires_net_amount_unit_and_table_charge_without_flow_inputs")
     elif not request.reactant or "/" not in request.unit:
         raise ValueError("flow_requires_reactant_and_molar_flow_unit")
@@ -371,6 +419,8 @@ def review_flows(data, *, read=None):
             raise ValueError("project_flow_table_reader_required")
         try:
             selected = _from_table(request, read)
+            if listing:
+                return selected
             flows, extra["flow_table"], cfg = selected[request.flow_table.condition_id]
         except csv.Error as exc:
             raise ValueError("invalid_flow_table_csv") from exc

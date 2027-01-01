@@ -1239,9 +1239,20 @@ def test_batch_replicates_use_only_matching_distinct_electrolyses(run):
                 unit="umol", products=["CO", "H2"], flow_table=dict(path=sheet.name, condition_id="a"),
                 faradaic=dict(charge_from="flow_table", amount_basis="net_amounts_mol", amount_source="net assay",
                               electron_equivalents={"CO": 2, "H2": 2}, electron_source="CO2 and H+ reduction"))
+    listing = dict(data, flow_table=dict(path=sheet.name, operation="list_conditions"))
+    del listing["faradaic"]
+    inventory = run(listing)
+    assert inventory["solver_invocations"] == 0 and "faradaic" not in inventory and "batch_replicates" not in inventory
+    assert inventory["duplicate_charge_sources"] == {"qa": ["a", "clone"]}
+    assert [row["condition_id"] for row in inventory["conditions"]] == ["a", "b", "clone", "other"]
+    second = inventory["conditions"][1]
+    assert second["missing_products"] == ["H2"] and second["records"] == [3, 4]
+    assert second["potential_scale"] == "RHE" and second["potential_v"] == -.4
+    assert second["charge_window_s"] == second["collection_window_s"] == [0, 60]
+    data["flow_table"]["sha256"] = inventory["sha256"]
     baseline = run(data)
     assert "batch_replicates" not in baseline
-    data["flow_table"]["sha256"] = baseline["flow_table"]["sha256"]
+    assert baseline["flow_table"]["sha256"] == inventory["sha256"]
     data["batch_replicates"] = dict(additional_condition_ids=["b"], evidence="independent matched cells")
     products = run(data)["batch_replicates"]["products"]
     f = 2e-6 * physical_constants["Faraday constant"][0]
