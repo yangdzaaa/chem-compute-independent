@@ -83,6 +83,8 @@ def _current_parser(source, audit):
     ):
         return False
     pwscf = audit.get("companions", {}).get("pwscf", {})
+    if pwscf.get("input_calculation") == "scf" and "kpoint_review" not in pwscf:
+        return False
     if pwscf.get("input_occupations") == "smearing" and "qe_smearing" not in pwscf:
         return False
     # Older CP2K audits inferred the active thermostat from a parameter
@@ -340,7 +342,10 @@ def read_aimd_frame(connection: sqlite3.Connection, step: int) -> dict:
     forces = frame.pop("forces")
     source = json.loads(segment["spec"])
     audit = json.loads(segment["audit"])
-    smearing = audit.get("companions", {}).get("pwscf", {}).get("qe_smearing")
+    pwscf = audit.get("companions", {}).get("pwscf", {})
+    if "kpoint_review" in pwscf:
+        frame["qe_kpoint_review"] = pwscf["kpoint_review"]
+    smearing = pwscf.get("qe_smearing")
     if smearing:
         frame["qe_smearing"] = smearing
     if not _current_parser(source, audit):

@@ -3,6 +3,7 @@
 import ast
 import asyncio
 import hashlib
+import sqlite3
 from io import StringIO
 from pathlib import Path
 
@@ -338,6 +339,21 @@ def test_pwscf_source_to_static_qe_label_and_mlp(tmp_path):
                 mlp_backfill=dict(split="train", energy_reference="qe-pbe-total-energy"),
             )
             grounded = _ok(await _call(client, project, "bind", **bind))
+            # Binding via a store reference must not bypass the standalone label check.
+            point = (
+                "     number of k points=     1\n"
+                "                       cart. coord. in units 2pi/alat\n"
+                "        k(    1) = (   0.5000000   0.0000000   0.0000000), wk =   2.0000000\n"
+            )
+            (project / "wrong.pwo").write_text(_HEADER + point + _RESULTS + "\n JOB DONE.\n")
+            _ok(await _call(client, project, "ingest", store_path="off-grid.db", execute=True,
+                            segments=[dict(spec, path="wrong.pwo")]))
+            wrong_grid = await _call(
+                client, project, "bind",
+                **dict(bind, destination="wrong-grid", labels=[dict(label, label_store_path="off-grid.db")]),
+            )
+            assert "off_grid" in wrong_grid["result"]["rejected"][0]["reason"]
+            assert not list((project / "wrong-grid").glob("*.extxyz"))
             wrong_mapping = await _call(
                 client,
                 project,
@@ -715,8 +731,6 @@ def test_pwscf_ase_public_stdout_excerpt_through_mcp(tmp_path):
 
 
 def test_pwscf_type_order_and_declared_if_pos_survive_replay(tmp_path):
-    import sqlite3
-
     # Two species labels share an element. File atom order differs from type order.
     deck = (
         _INPUT.replace("MODE", "scf")
@@ -1014,16 +1028,53 @@ def test_scf_replay_checks_printed_points_and_native_pseudo_digests(tmp_path):
             result = await check()
             assert result["log"]["kpoint_review"]["check"] == "on_grid"
             assert result["log"]["qe_pseudopotential_checks"] == {"O": "matched", "H": "unverified"}
+            segment = dict(format="qe_pw_output", path=out.name, input_path=inp.name,
+                           source_kind="synthetic", method_ref="qe-pbe", task_ref="test-scf")
+
+            async def replay(db, **kw):
+                return _ok(await _call(client, tmp_path, "ingest", execute=True, store_path=db,
+                                       segments=[segment], **kw))
+
+            async def frame_label(db):
+                frame = _ok(await _call(client, tmp_path, "frame", store_path=db, step=0))
+                label = await _call(client, tmp_path, "label", store_path=db, label_step=0,
+                                    frame_id="a" * 64, source_to_label_atom_index=[0, 1],
+                                    energy_kind="potential_ev")
+                return frame, label
+
+            await replay("qe.db")
+            frame, label = await frame_label("qe.db")
+            assert frame["qe_kpoint_review"] == _ok(label)["qe_kpoint_review"] == result["log"]["kpoint_review"]
             for grid, index in (("3 1 1 0 0 0", 2), ("2 1 1 1 0 0", 1)):
                 inp.write_text(deck.replace("2 1 1 0 0 0", grid))
                 bad = await check()
                 assert bad["blockers"] == ["qe_input_output_kpoint_conflict"]
                 assert bad["log"]["kpoint_review"]["first_off_grid_1based"] == index
-            segment = dict(format="qe_pw_output", path=out.name, input_path=inp.name, source_kind="synthetic")
-            _ok(await _call(client, tmp_path, "ingest", execute=True, store_path="qe.db", segments=[segment]))
-            audit = _ok(await _call(client, tmp_path, "inspect", store_path="qe.db"))
-            review = audit["segments"]["items"][0]["companions"]["pwscf"]["kpoint_review"]
-            assert review == bad["log"]["kpoint_review"]
+                db = f"wrong{index}.db"
+                await replay(db)
+                audit = _ok(await _call(client, tmp_path, "inspect", store_path=db))
+                review = audit["segments"]["items"][0]["companions"]["pwscf"]["kpoint_review"]
+                raw, label = await frame_label(db)
+                assert raw["thermo"] == frame["thermo"]
+                assert raw["qe_kpoint_review"] == review == bad["log"]["kpoint_review"]
+                assert "off_grid" in label["result"]["message"]
+
+            with sqlite3.connect(tmp_path / db) as conn:
+                conn.execute("UPDATE segments SET audit=json_remove(audit, '$.companions.pwscf.kpoint_review')")
+            conn.close()
+            old, label = await frame_label(db)
+            assert old["parser_refresh_from_segment"] == 0 and "qe_kpoint_review" not in old
+            assert "replace_changed_suffix" in label["result"]["message"]
+            segment["expected_last_step"] = 0
+            assert (await replay(db, replace_changed_suffix=True))["normalized_source_frames_read"] == 1
+            refreshed, label = await frame_label(db)
+            assert refreshed["qe_kpoint_review"] == review and "off_grid" in label["result"]["message"]
+            out.write_text(_HEADER + _RESULTS + "\n JOB DONE.\n")
+            await replay("no-table.db")
+            frame, label = await frame_label("no-table.db")
+            assert frame["qe_kpoint_review"]["check"] == "unverified"
+            assert _ok(label)["qe_kpoint_review"] == frame["qe_kpoint_review"]
+            out.write_text(header + _RESULTS + "\n JOB DONE.\n")
             out.write_text(out.read_text().replace("points=     2", "points=     3"))
             assert (await check())["log"]["kpoint_review"]["check"] == "unverified"
             (tmp_path / "O.upf").write_text("changed")
