@@ -1354,10 +1354,71 @@ def _compare_contrasts(panel: JsonDict, base: JsonDict, completion: JsonDict | N
     return comparison
 
 
+def _contrast_delta(first: float, second: float) -> float:
+    from decimal import Decimal
+
+    # A nominal 0.4 - 0.3 eV must not resolve a 0.1 eV tie due to binary rounding.
+    return float(Decimal(str(first)) - Decimal(str(second)))
+
+
+def _direction(value: float, threshold: float) -> str:
+    if abs(value) <= threshold:
+        return "unresolved"
+    return "left_lower" if value < 0 else "right_lower"
+
+
+def _review_returns(
+    panel: JsonDict, comparison: JsonDict, source: tuple[ContrastCsv, bytes],
+) -> JsonDict:
+    """Validate the exact training delta before refit, not against regenerated fold predictions."""
+    pair = EnergyContrast.model_validate({k: panel["energy_contrast"][k] for k in EnergyContrast.model_fields})
+    request = ContrastTable(operation="sparse_multiobjective_v1", contrast_csv=source[0], energy_contrast=pair,
+                            features=panel["features"], seed=panel["seed"], trees=panel["trees"])
+    raw, audit = expand_contrast_csv(request, source[1], panel)
+    labels = {layer["key"]: {r["sample_id"]: r["label"] for r in layer["observations"]} for layer in raw["layers"]}
+    returns: JsonDict = {}
+    gaps = {g["sample_id"]: g for g in panel["table_audit"]["missing_branches"]}
+    numbers = {sid: n for n, sid in enumerate(audit["record_sample_ids"], 2)}
+    for sid in sorted({entry["sample_id"] for entry in audit["added"]}):
+        gap = gaps[sid]
+        forecast = comparison.get("unlabelled", {}).get(sid)
+        values = {k: layer[sid] for k, layer in labels.items() if sid in layer}
+        row = returns[sid] = dict(
+            sample_id=sid, material_id=gap["material_id"], reaction_context=gap["reaction_context"],
+            csv_record_number=numbers[sid], previous_record_number=gap["csv_record_number"],
+            label_columns=values, missing_layers=sorted(labels.keys() - values.keys()),
+        )
+        if row["missing_layers"]:
+            row.update(status="incomplete_pair")
+            continue
+        delta = _contrast_delta(values[pair.left], values[pair.right])
+        direction = _direction(delta, pair.degeneracy_ev)
+        row.update(observed=delta, observed_direction=direction)
+        if not forecast:
+            row.update(status="no_paired_prior_predictions")
+            continue
+        row.update(status="compared")
+        for key in ("baseline", "extended"):
+            pred = forecast[key]
+            sign = pred["direction"]
+            row[key] = dict(
+                prediction=pred["prediction"], direction=sign,
+                absolute_error=abs(_contrast_delta(pred["prediction"], delta)),
+                direction_check="unresolved" if "unresolved" in (direction, sign) else
+                                "match" if sign == direction else "opposite",
+            )
+    return dict(
+        rows=returns, added=audit["added"], retained_count=audit["retained_count"],
+        csv_sha256=audit["file_sha256"], reference=source[0].reference, settings_hash=source[0].settings_hash,
+        scope="Declared training returns against both saved predictions before refit. Not an independent "
+              "test, verified DFT, model selection or a budget adjustment. No labels written.",
+    )
+
+
 def review_sparse_panel(
     panel: JsonDict, balance: AcquisitionBalance | None = None, *, material: str | None = None,
     source: tuple[CsvReference, bytes] | None = None, completion_budget: ContrastCompletionBudget | None = None,
-    compare_to: JsonDict | None = None,
+    compare_to: JsonDict | None = None, returns: tuple[ContrastCsv, bytes] | None = None,
 ) -> JsonDict:
     """Review the retained split and budget, never generate a new fit or acquisition."""
     inventory = {}
@@ -1376,9 +1437,14 @@ def review_sparse_panel(
         raise ValueError("empty_sparse_panel")
     plan = panel.get("completion")
     completion = _contrast_completion(panel, completion_budget) if completion_budget else None
+    comparison = _compare_contrasts(panel, compare_to, completion) if compare_to is not None else None
+    if returns:
+        if not comparison or completion:
+            raise ValueError("contrast_returns_require_saved_comparison_without_budget")
+        comparison["returns"] = _review_returns(panel, comparison, returns)
     return dict(
         source_receipt_sha256=panel["receipt_sha256"], label_inventory=inventory,
-        **({"contrast_comparison": _compare_contrasts(panel, compare_to, completion)} if compare_to is not None else {}),
+        **({"contrast_comparison": comparison} if comparison is not None else {}),
         **({"contrast_review": _review_covered_states(panel, balance)} if balance else {}),
         **({"contrast_completion": completion} if completion else {}),
         **({"contrast_trace": _contrast_trace(panel, material, source)} if material is not None else {}),
@@ -1482,8 +1548,6 @@ def _energy_contrast(
     labels: dict[str, dict[str, SparseObservation]], groups: dict[str, str], paired_csv: bool,
 ) -> JsonDict:
     """Score fixed left-minus-right contrasts, never fit or choose a branch here."""
-    from decimal import Decimal
-
     left, right = contrast.left, contrast.right
     a, b = layers[left], layers[right]
     reasons = [key + "_mismatch" for key in ("settings_hash", "reference", "fidelity")
@@ -1502,15 +1566,6 @@ def _energy_contrast(
     observations: dict[str, JsonDict] = {}
     unlabelled: dict[str, JsonDict] = {}
 
-    def subtract(first: float, second: float) -> float:
-        # A nominal 0.4 - 0.3 eV must not resolve a 0.1 eV tie due to binary rounding.
-        return float(Decimal(str(first)) - Decimal(str(second)))
-
-    def direction(value: float) -> str:
-        if abs(value) <= contrast.degeneracy_ev:
-            return "unresolved"
-        return "left_lower" if value < 0 else "right_lower"
-
     for subject in subjects:
         sid = subject.sample_id
         first, second = labels[left].get(sid), labels[right].get(sid)
@@ -1525,13 +1580,13 @@ def _energy_contrast(
                     unlabelled[sid] = dict(unscored="unavailable_contrast", missing_layers=missing, reasons=reasons)
                     continue
                 branches = {k: layers[k]["unlabelled"][sid] for k in (left, right)}
-                forest = subtract(branches[left]["prediction"], branches[right]["prediction"])
-                linear = subtract(branches[left]["ridge_prediction"], branches[right]["ridge_prediction"])
+                forest = _contrast_delta(branches[left]["prediction"], branches[right]["prediction"])
+                linear = _contrast_delta(branches[left]["ridge_prediction"], branches[right]["ridge_prediction"])
                 unlabelled[sid] = dict(
                     material_id=subject.material_id, element=subject.element, split=subject.split,
                     reaction_context=subject.reaction_context.model_dump() if subject.reaction_context else None,
-                    branches=branches, prediction=forest, predicted_direction=direction(forest),
-                    ridge_prediction=linear, ridge_direction=direction(linear),
+                    branches=branches, prediction=forest, predicted_direction=_direction(forest, contrast.degeneracy_ev),
+                    ridge_prediction=linear, ridge_direction=_direction(linear, contrast.degeneracy_ev),
                     scope="Training-only estimates, not observations. Numeric range does not imply element "
                           "support. Neither agreement nor point signs validate kinetics or selectivity.",
                 )
@@ -1547,9 +1602,9 @@ def _energy_contrast(
             excluded[sid] = issues
             continue
         assert first.reaction_context is not None  # _context_issues checked both branches
-        delta = subtract(first.label, second.label)
+        delta = _contrast_delta(first.label, second.label)
         point: JsonDict = dict(sample_id=sid, material_id=subject.material_id, parent_id=subject.parent_id,
-                     group=groups[sid], split=subject.split, label=delta, observed_direction=direction(delta))
+                     group=groups[sid], split=subject.split, label=delta, observed_direction=_direction(delta, contrast.degeneracy_ev))
         point.update(element=subject.element, reaction_context=first.reaction_context.model_dump())
         observations[sid] = point
         if subject.split == "calibration":
@@ -1564,11 +1619,11 @@ def _energy_contrast(
         if subject.split == "train":
             point["fold"] = p["fold"]
         for name in ("prediction", "baseline_prediction", "ridge_prediction"):
-            point[name] = subtract(p[name], q[name])
-        point.update(predicted_direction=direction(point["prediction"]), residual=point["prediction"] - delta,
+            point[name] = _contrast_delta(p[name], q[name])
+        point.update(predicted_direction=_direction(point["prediction"], contrast.degeneracy_ev), residual=point["prediction"] - delta,
                      outside_features=sorted(set(p["outside_features"]) | set(q["outside_features"])))
         if contrast.include_ridge_equations:
-            point.update(ridge_direction=direction(point["ridge_prediction"]),
+            point.update(ridge_direction=_direction(point["ridge_prediction"], contrast.degeneracy_ev),
                          ridge_residual=point["ridge_prediction"] - delta)
         paired[subject.split].append(point)
 

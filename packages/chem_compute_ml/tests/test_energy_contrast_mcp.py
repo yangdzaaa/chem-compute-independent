@@ -387,18 +387,21 @@ def test_paired_csv_keeps_ids_missing_and_common_holdout(
 
     features = [dict(name="x", unit="1", source="fixture")]
 
-    def invoke(**extra: object) -> JsonDict:
+    def csv_pin() -> JsonDict:
         with path.open("w", newline="") as f:
             writer = csv.DictWriter(f, list(rows[0]))
             writer.writeheader()
             writer.writerows(rows)
+        return dict(csv_path=str(path), expected_file_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
+                    method="fixture", reference="shared", settings_hash="same", fidelity="fixture",
+                    kind="electronic_structure", energy_kind="reaction_energy")
+
+    def invoke(**extra: object) -> JsonDict:
         return ml(dict(
             operation="sparse_multiobjective_v1", seed=1, trees=4,
             energy_contrast=dict(left="NOH", right="NHO", degeneracy_ev=.01),
             features=features,
-            contrast_csv=dict(csv_path=str(path), expected_file_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
-                              method="fixture", reference="shared", settings_hash="same", fidelity="fixture",
-                              kind="electronic_structure", energy_kind="reaction_energy"),
+            contrast_csv=csv_pin(),
             **extra,
         ))
 
@@ -523,5 +526,24 @@ def test_paired_csv_keeps_ids_missing_and_common_holdout(
     assert "contrast_tasks_not_in_balance" in compare()["message"]
     budget.update(reserved=1)
     budget.pop("task_receipts")
+    # Compare the frozen predictions, not any post-return fold predictions.
+    frozen = dict(operation=query["operation"], review_only=True, compare_to=previous,
+                  previous_panel=dict(receipt_path=str(extended),
+                                      expected_file_sha256=hashlib.sha256(extended.read_bytes()).hexdigest()))
+    assert rows[1]["sample_id"] == "Au"
+    rows[1]["NOH"] = 0.4
+    partial = ml(dict(frozen, contrast_csv=csv_pin()))["receipt"]["contrast_comparison"]["returns"]
+    assert partial["rows"]["Au"]["status"] == "incomplete_pair"
+    rows[1]["NHO"] = 0.39
+    returned = ml(dict(frozen, contrast_csv=csv_pin()))
+    assert not returned["training_executed"] and not returned["independent_validation"]
+    point = returned["receipt"]["contrast_comparison"]["returns"]["rows"]["Au"]
+    assert point["observed"] == 0.01 and point["observed_direction"] == "unresolved"
+    for key in ("baseline", "extended"):
+        assert point[key]["prediction"] == candidate[key]["prediction"]
+        assert point[key]["direction_check"] == "unresolved"
+    rows[0]["NOH"] = 0.3
+    assert "contrast_csv_cannot_extend_holdout" in ml(dict(frozen, contrast_csv=csv_pin()))["message"]
+    rows[0]["NOH"] = rows[1]["NOH"] = rows[1]["NHO"] = ""
     rows[2]["NHO"] = ""
     assert "contrast_comparison_unpaired" in compare(refresh=True)["message"]

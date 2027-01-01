@@ -148,6 +148,14 @@ ridge_prediction 和 ridge_direction（线性对照），training_mean_predictio
 `affordable_alone` 按原剩余额度单独核算，不能与覆盖计划叠加；`in_coverage_plan` 标出重合项。
 不以留出误差选面，不自动排优先级或申请新额度。同金属多面仍是一组。
 
+**两支返回后，先核对旧预测再重训**：沿用比较请求的两个原始回执
+（`previous_panel` 扩展、`compare_to` 基准、`review_only=true`），去掉预算，另附
+`contrast_csv`，指向只回填空白训练列的完整扩展表及更新的文件摘要，保留原方法、参照和单位。
+`contrast_comparison.returns.rows` 按样本给出原两模型预测、新标签差、绝对误差和方向；
+任一方向未决不算命中，单支未齐或无两份旧预测不评分。`unlabelled` 是回填前快照。
+这是声明数据的只读核对，不是独立测试或计费。核实后再按下文用同一文件和旧扩展面板回填，
+不要拿新模型的折外预测冒充旧预测。
+
 **按材料追查错判**：将完整回执存入项目，只传 `operation="sparse_multiobjective_v1"`、`review_only=true`、
 `previous_panel={receipt_path,expected_file_sha256}` 和 `contrast_material_id="Ni"`（用表中的 material_id）。
 读 `contrast_trace` 的 csv_sha256、reference、left、right、degeneracy_ev 和 facet_review。
