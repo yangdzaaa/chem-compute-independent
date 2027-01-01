@@ -2648,6 +2648,10 @@ run1,cathode,H2,5,umol,-0.4,RHE,0,600,0,600,10,q1
 
 **哪个电位更好？** 分批列出电位、参比及 `faradaic.source.collection_window_s`，按产物并列 `faradaic.efficiency_fractions`（电荷利用比例）和 `faradaic.window_mean_net_rates_mol_s`（带符号净量除以本批采集时长，mol/s）。高 FE 不一定净生成更快。负值表示净消耗，缺测不填零。窗口不同要注明，不能直接归因于电位；不是瞬时或稳态速率，也未按面积归一。
 
+**哪些产物贡献了电流差？** 对同一电极方向、同一产物与电子计量，逐条件读 `faradaic.window_mean_current`。总电流幅值 `total_magnitude_a` = |Q|/Δt，分电流幅值 `partial_magnitude_a` = zFΔn/Δt（A），不要将累计 FE 乘末点电流。分别作差，保留 `charge_minus_signed_products_c` 和对应的 `signed_charge_gap_per_s_a`，不把差额指认为某个副产物。缺测、净消耗不列为产物分电流；净消耗仍在有符号差额中，此时不能只加正项对账。
+
+若有同窗恒定电极面积，在 `faradaic` 加 `"electrode_area":{"cm2":2,"basis":"geometric","source":"实测暴露面积的记录依据"}`，读 `partial_magnitude_a_per_cm2` 和 `total_magnitude_a_per_cm2`。只有面积定义一致才能比较密度，缺面积时保留 A，不默认为 1 cm²。输入仍为总电流而非电流密度。分电流是按所报净产量折算的窗口平均值，不证明哪个基元反应控速。
+
 **先列出批次条件 ID。** 如果只有表格，沿用上述 `handoff` 的模式、来源、边界、单位及目标产物，改用 `"flow_table":{"path":"batch.csv","operation":"list_conditions"}`，不填 `faradaic` 或 `batch_replicates`。按原表顺序核对 `conditions` 的电位、标尺、采集与电荷窗口、`missing_products`、`issue` 和原始记录号。检查 `duplicate_charge_sources`，同一电荷记录不能计为两次实验。清单不核算 FE、不自动分组。确认后用返回的 `path`、`sha256` 和选定 `condition_id` 替换查询操作，再按上例填写核算依据。
 
 **只有电流曲线，没有积分电量？** 批次净量表保留到 `collection_end_s` 为止，去掉最后四个电荷列。在 `flow_table` 中加 `"current_trace":{"path":"current.csv","polarity":"negative","alignment_source":"同一电极、同一时钟、还原电流为负的实验记录依据"}`。清单和按 ID 查询均可用，单批核算仍用上例的 `faradaic.charge_from="flow_table"`。电流表例如：

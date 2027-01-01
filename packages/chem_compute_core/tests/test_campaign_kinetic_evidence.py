@@ -1165,6 +1165,7 @@ def test_flow_review_same_window_charge_is_not_listed_electron_share(run):
     assert negative["net_amounts_mol"]["C2H4"] == pytest.approx(-2e-6 / 60)
     assert negative["signed_fractions"]["C2H4"] < 0 and negative["efficiency_fractions"]["C2H4"] is None
     assert "net_consumption_not_product_efficiency" in negative["warnings"]
+    assert "C2H4" not in negative["window_mean_current"]["partial_magnitude_a"]
 
 
 def test_flow_review_charge_and_amounts_from_same_potential_record(run):
@@ -1504,6 +1505,16 @@ def test_batch_net_amounts_integrate_only_matching_single_direction_current(run)
     assert proof["sample_count"] == 3 and proof["max_sample_gap_s"] == 8
     expected = 2 * physical_constants["Faraday constant"][0] * 1e-7 / .048
     assert result["faradaic"]["efficiency_fractions"]["CO"] == pytest.approx(expected)
+    current = result["faradaic"]["window_mean_current"]
+    assert current["total_magnitude_a"] == pytest.approx(.0048)  # Not the last sample (4 mA).
+    assert current["partial_magnitude_a"]["CO"] == pytest.approx(.0048 * expected)
+    assert current["signed_charge_gap_per_s_a"] == pytest.approx(.0048 * (1 - expected))
+    assert "density_unavailable" in current and "partial_magnitude_a_per_cm2" not in current
+    area = dict(cm2=2., basis="geometric", source="synthetic mask")
+    data["faradaic"]["electrode_area"] = area
+    normalized = run(data)["faradaic"]["window_mean_current"]
+    assert normalized["partial_magnitude_a_per_cm2"]["CO"] == pytest.approx(.0024 * expected)
+    assert normalized["electrode_area"] == area
     trace.write_text(trace.read_text().replace("mA", "mA/cm2"))
     run(data, "current_trace_sha256_mismatch")
     opts.pop("sha256")

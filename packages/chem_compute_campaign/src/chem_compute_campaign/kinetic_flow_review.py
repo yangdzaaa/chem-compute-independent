@@ -68,7 +68,16 @@ class FlowTable(Input):
     sha256: str | None = Field(default=None, pattern="^[a-f0-9]{64}$")
 
 
+class ElectrodeArea(Input):
+    """Measured, constant area of the electrode carrying the reported total current."""
+
+    cm2: float = Field(gt=0)
+    basis: Name = Field(description="Normalization convention, e.g. geometric or electrochemically active.")
+    source: Name
+
+
 class FaradaicBasis(Input):
+    electrode_area: ElectrodeArea | None = None
     amount_basis: Literal["net_amounts_mol", "constant_flow", "window_mean_flow"]
     amount_source: Name = Field(description="Evidence for signed net amounts or representative flows without accumulation.")
     electron_equivalents: dict[Name, Annotated[int, Field(gt=0)]]
@@ -434,6 +443,25 @@ def _recover_outlet(request, flows):
                            basis="inlet_standard_over_outlet_fraction_not_independent_standard_check")
 
 
+def _mean_current(cfg, duration, charge, gap):
+    """Divide by the common measured duration, never by an instantaneous current sample."""
+    total = cfg.absolute_charge_c / duration
+    partial = {name: q / duration for name, q in charge.items() if q >= 0}
+    if not all(map(math.isfinite, [total, gap / duration, *partial.values()])):
+        return dict(status="unavailable", reason="current_out_of_range")
+    result = dict(duration_s=duration, total_magnitude_a=total, partial_magnitude_a=partial,
+                  signed_charge_gap_per_s_a=gap / duration,
+                  scope="window_mean_product_equivalents_only_not_instantaneous_or_pathway_currents")
+    area = cfg.electrode_area
+    if area is None:
+        return dict(result, density_unavailable="electrode_area_and_basis_required")
+    density = {name: value / area.cm2 for name, value in partial.items()}
+    if not all(map(math.isfinite, [total / area.cm2, *density.values()])):
+        return dict(result, density_unavailable="density_out_of_range")
+    return dict(result, electrode_area=area.model_dump(), total_magnitude_a_per_cm2=total / area.cm2,
+                partial_magnitude_a_per_cm2=density)
+
+
 def _faradaic(request, rows, table, cfg):
     source = cfg.model_dump(exclude_none=True)
 
@@ -504,6 +532,7 @@ def _faradaic(request, rows, table, cfg):
         signed_fractions=signed, net_consumed_products=negative, **rates,
         efficiency_fractions={k: None if k in negative else v for k, v in signed.items()},
         signed_fraction_sum=total, charge_minus_signed_products_c=gap,
+        window_mean_current=_mean_current(cfg, duration, charge, gap),
         scope="listed_products_only_no_renormalization_or_mechanism_assignment",
     )
 
