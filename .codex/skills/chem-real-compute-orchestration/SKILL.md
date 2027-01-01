@@ -343,8 +343,8 @@ Gaussian 和 ORCA 可用 [末态恢复预览](references/workflows.md#分子末�
 查“上周失败过，后来恢复了哪些”时，只读 `chem_compute_project_tasks`：
 
 1. 按用户时区定上周一零点至本周一零点（不含）。用 `view=results` 沿 `next_cursor` 翻完任务清单，不按当前失败状态、提交或回收时间预筛。
-2. 对每个 `task_id` 查 `view=history, limit=100`。按 `events[].recorded_at_ns` 找期间记录的失败，这不是实际退出时间。结合 `action` 和终态证据排除查询、传输失败。需要复核时，将历史响应的 `task_record_ref` 加上 `/` 和该条 `event_id`，作为 `record_ref` 用 `view=full` 查 `scheduler_terminal_confirmed`、`scheduler_identity`、`job_ids`。若 `total` 大于返回条数，标出截断；缺时间、失联或无记录的时段保持未知。
-3. 按任务对照后续事件和当前卡，区分同号重排、已运行、完成待收、仅补收和已验收。对 VASP 任务用 `view=results` 和 `fields=["recovery_children"]` 核对子任务。补收不代表计算成功，历史记录不授权重投。
+2. 对每个 `task_id` 查 `view=history, limit=100`。用该任务的 `next_cursor` 作为 `cursor` 逐页向前查到 `has_more=false`，把较早页拼到前面；历史变化时重新查该任务。按 `events[].recorded_at_ns` 找期间记录的失败，这不是实际退出时间。结合 `action` 和终态证据排除查询、传输失败。需要复核时，将历史响应的 `task_record_ref` 加上 `/` 和该条 `event_id`，作为 `record_ref` 用 `view=full` 查 `scheduler_terminal_confirmed`、`scheduler_identity`、`job_ids`。若去重后的事件数小于 `total`，标出截断；缺时间、失联或无记录的时段保持未知。
+3. 按任务对照后续事件和当前卡，区分同号重排、已运行、完成待收、仅补收和已验收。对 VASP 任务用 `view=results` 和 `fields=["recovery_children"]` 核对子任务。仅凭重排不能认定自动恢复，补收不代表计算成功，历史记录不授权重投。
 
 若回收中断，单独读回一份日志仍不能证明全部输出已齐。确认作业结束后，按原文件范围重新回收。此时任务卡可提示 `collect` 并省略 `next_call`，以免默认请求只下载主日志。待回收完整后再分析，无需重新提交作业。
 

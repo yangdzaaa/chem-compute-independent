@@ -824,11 +824,24 @@ class _ProjectTaskActions:
                 )
                 combined = {entry.payload["event_id"]: dict(entry.payload) for entry in [*events, *legacy]}
                 ordered = sorted(combined.values(), key=lambda item: item.get("recorded_at_ns") or item.get("event_recorded_at_ns") or 0)
+                # Keep each page in chronological order, walking backwards from
+                # the newest events. Do not splice pages across changed histories.
+                reference = task_record_ref(record, current=True)
+                snapshot = _store._request_digest([
+                    reference, target, arguments.get("engine"), [event["event_id"] for event in ordered],
+                ])
+                end = len(ordered)
+                if "cursor" in arguments:
+                    match = re.fullmatch(r"history-v1:([0-9a-f]{64}):([1-9][0-9]{0,9})", arguments["cursor"])
+                    if not match or match[1] != snapshot or int(match[2]) >= end:
+                        return self.blocked("task_history_cursor_invalid_or_changed")
+                    end = int(match[2])
+                start = max(0, end - int(arguments.get("limit", 20)))
                 return {
                     "status": "ok", "task_id": record["task_id"],
-                    "task_record_ref": task_record_ref(record, current=True),
-                    "events": ordered[-int(arguments.get("limit", 20)):],
-                    "total": len(ordered),
+                    "task_record_ref": reference,
+                    "events": ordered[start:end], "total": len(ordered),
+                    "has_more": start > 0, "next_cursor": f"history-v1:{snapshot}:{start}" if start else None,
                 }
             from chem_compute_ops.task_record_migration import related_documents
 

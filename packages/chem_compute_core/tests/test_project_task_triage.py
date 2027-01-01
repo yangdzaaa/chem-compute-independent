@@ -244,3 +244,67 @@ def test_submission_window_keeps_current_cards_and_distinguishes_queue_and_resul
     assert all(event["task_id"] == "older" and event["historical"] for event in events)
     invalid = dict(window, clock="scheduler_submit", end=window["start"])
     assert tasks(view="results", review_filter={"submission_window": invalid})["status"] == "blocked"
+
+
+def test_history_pages_reopen_week_boundary_failures_before_requeue_and_collection(project, monkeypatch):
+    from datetime import datetime
+    from types import SimpleNamespace
+
+    from chem_compute_ops import project_task_events
+
+    server, base, _ = project
+    tools = server.build_tools("compute")
+    start, end = (int(datetime.fromisoformat(s).timestamp()) * 10**9
+                  for s in ("2035-06-04T00:00:00+08:00", "2035-06-11T00:00:00+08:00"))
+    monkeypatch.setattr(project_task_events, "time", SimpleNamespace(time_ns=lambda: now))
+
+    def history(task, **kwargs):
+        args = dict(project_root=base["project_root"], task_id=task, view="history", limit=100, **kwargs)
+        result = server.invoke_mcp_tool("compute", "chem_compute_project_tasks", tools, args, execution_mode="assist")
+        assert result["call_status"] == "ok", result.get("error")
+        return result["payload"]
+
+    for task, stamp in (("outside", end), ("received", end - 1), ("requeued", start)):
+        args = dict(base, task_id=task, remote_workdir=base["remote_root"] + "/" + task)
+        job = {"outside": "101", "received": "102", "requeued": "103"}[task]
+        now = start - 1
+        save_task_event(args, action="submit", result=dict(status="submitted", job_id=job))
+        now = stamp
+        save_task_event(args, action="status", result=dict(
+            status="failed", job_ids=[job], scheduler_terminal_confirmed=True, scheduler_states=["FAILED"],
+        ))
+        now = end + 1
+        if task == "received":
+            save_task_event(args, action="collect", result=dict(
+                status="collected", output_origin="collected", output_identity={"OUTCAR": dict(sha256="f"*64, bytes=10)},
+            ))
+        elif task == "requeued":
+            submit = "2035-06-11T01:00:00"
+            save_task_event(args, action="reconcile", result=dict(
+                status="observed", job_ids=[job], scheduler_terminal_confirmed=False,
+                scheduler_identity=dict(job_id=job, submit_time=submit, restarts="1"),
+                verified_requeue_submit_times={job: submit},
+            ))
+            for _ in range(100):
+                save_task_event(args, action="monitor", result=dict(status="running", job_ids=[job]))
+
+    def failures(events):
+        return [e for e in events if e["status"] == "failed" and start <= e["recorded_at_ns"] < end]
+
+    recent = history("requeued")
+    assert recent["total"] == 103 and not failures(recent["events"])
+    assert recent["has_more"] and len(recent["events"]) == 100
+    tools = server.build_tools("compute")
+    cursor = recent["next_cursor"]
+    older = history("requeued", cursor=cursor)
+    assert not older["has_more"] and older["next_cursor"] is None
+    events = older["events"] + recent["events"]
+    assert len({e["event_id"] for e in events}) == len(events) == recent["total"]
+    assert [e["action"] for e in failures(events)] == ["status"]
+    assert events[2]["action"] == "reconcile" and events[-1]["status"] == "running"
+    received = history("received")["events"]
+    assert len(failures(received)) == 1 and received[-1]["action"] == "collect"
+    assert not failures(history("outside")["events"])
+    assert history("received", cursor=cursor)["status"] == "blocked"
+    save_task_event(args, action="monitor", result=dict(status="completed", job_ids=[job]))
+    assert history("requeued", cursor=cursor)["status"] == "blocked"

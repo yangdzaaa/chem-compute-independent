@@ -207,7 +207,7 @@ def project_task_tools(executor: Any, *, facade: Any=None) -> Any:
                         "description": "Exact Codex session identity used only by view=compact.",
                     },
                     "limit": {"type": "integer", "minimum": 1, "maximum": 100},
-                    "cursor": {"type": "string", "maxLength": 2048, "description": "Opaque next_cursor from a previous list page; keep project_root and engine unchanged. Pages are ordered by latest update, then task identity, descending."},
+                    "cursor": {"type": "string", "maxLength": 2048, "description": "Pass next_cursor with unchanged scope. Task lists order by latest update then task identity descending. For view=history with task_id, prepend each older page (chronological within page) until has_more=false. Restart if history changes."},
                 }
             ),
             handlers["tasks"],
