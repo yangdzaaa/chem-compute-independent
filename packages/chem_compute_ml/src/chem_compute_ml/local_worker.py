@@ -1117,6 +1117,9 @@ def _evaluate(payload: Any) -> Any:
             "energy_ev": energy,
             "forces_ev_per_angstrom": forces.tolist(),
             "force_dtype": str(forces.dtype),
+            "force_basis": "raw",
+            "force_unit": "eV/angstrom",
+            "energy_unit": "eV",
             "geometry": ordered_geometry(atoms),
         }
         if requested_device == "mps":

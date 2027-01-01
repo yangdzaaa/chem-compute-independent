@@ -641,6 +641,12 @@ the original receipt's `output_sha256`, manifest, structure, ordered atom IDs
 and force hashes. Digest checks detect edits, not false provenance. No
 endpoint substitution, DFT calculation or independent state verification
 is implied. Without this option the EMT screen still returns only energies.
+For registered local MLIP single points the worker must return ordered species,
+cell, PBC and Cartesian coordinates matching the manifest (position tolerance
+1e-10 Å for fractional conversion). A different geometry, projected forces or
+conflicting explicit units cannot be relabelled with the requested snapshot.
+Check the selected MACE head as well as the weight digest. Align by frame ID
+and source index, not the page position of a dataset shard.
 
 Read `groups.all.vector_rmse`, `max_vector_error`, `direction_comparable_n`,
 `mean_cosine` and their `active` counterparts. A small net force error can

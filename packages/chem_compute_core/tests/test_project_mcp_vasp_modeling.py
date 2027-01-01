@@ -481,7 +481,10 @@ def test_local_mlip_registered_worker_binds_scores_forces_and_relaxed_structure(
         LocalStructureSnapshot,
         StructureScreeningRequest,
     )
-    from servers.vasp_modeling_tools import _screen_with_registered_local_mlip_runtime
+    from servers.vasp_modeling_tools import (
+        _initial_predictions,
+        _screen_with_registered_local_mlip_runtime,
+    )
 
     weights = tmp_path / "mace.model"
     weights.write_bytes(b"checked-local-model")
@@ -571,6 +574,46 @@ def test_local_mlip_registered_worker_binds_scores_forces_and_relaxed_structure(
     assert package_version == "0.3.16"
     assert actual_weights == weights_sha256
     assert receipt.backend_version == "mace==0.3.16;runtime=mace-py312"
+
+    # A same-size worker response must not be relabelled with the request's
+    # geometry, units or atom order when preparing initial_predictions.
+    spec = request.local_mlip
+    assert spec is not None
+    point = request.model_copy(update=dict(
+        initial_force_ids=("cu-one",),
+        local_mlip=spec.model_copy(update=dict(
+            optimizer_id="none", head="fixture-head", fmax_ev_per_angstrom=None, max_steps=None,
+        )),
+    ))
+    geometry = dict(
+        species=["Cu"], positions_angstrom=[[0., 0., 0.]], pbc=[True] * 3,
+        cell_angstrom=[list(row) for row in snapshot.lattice_angstrom],
+    )
+    record = dict(
+        candidate_id="cu-one", energy_ev=-1.25, forces_ev_per_angstrom=[[0.1, 0.2, 0.3]],
+        geometry=geometry, force_basis="raw", force_unit="eV/angstrom", energy_unit="eV",
+    )
+
+    def single(**edits):
+        def worker(command, **kwargs):
+            data = dict(status="ok", package_version="0.3.16", records=[dict(record, **edits)])
+            return subprocess.CompletedProcess(command, 0, stdout=json.dumps(data), stderr="")
+        monkeypatch.setattr("servers.vasp_modeling_tools.run_local_process", worker)
+        return _screen_with_registered_local_mlip_runtime(
+            point, runtime_id="mace-py312", python_executable="/registered/python-mace",
+        )[0]
+
+    with pytest.raises(ValueError, match="geometry_mismatch"):
+        single(geometry=dict(geometry, positions_angstrom=[[0.1, 0., 0.]]))
+    for edits in (
+        dict(force_unit="Ha/bohr"), dict(force_basis="active"), dict(energy_unit="eV/atom"),
+        dict(forces_ev_per_angstrom=[[True, 0., 0.]]),
+    ):
+        with pytest.raises(ValueError, match="prediction_convention"):
+            single(**edits)
+    prediction = _initial_predictions(point, single())["cu-one"]
+    assert prediction["head"] == "fixture-head"
+    assert prediction["forces_ev_per_angstrom"] == record["forces_ev_per_angstrom"]
 
 
 def test_structure_screen_top_k_overflow_returns_candidate_count_without_exception():

@@ -383,6 +383,28 @@ def _local_mlip_calculator(spec: LocalMLIPScreeningSpec) -> tuple[Any, str, str]
     return calculator, version, digest
 
 
+def _check_initial_worker_frame(source: LocalStructureSnapshot, item: JsonDict) -> None:
+    """A worker single point must describe this ordered input, not just the same atom count."""
+    import numpy as np
+    from chem_compute_ml.force_conventions import valid_force_vectors
+    from chem_compute_vasp.modeling.adapters import snapshot_to_ase
+
+    geometry = item.get("geometry")
+    atoms = snapshot_to_ase(source)
+    if (
+        not isinstance(geometry, dict)
+        or geometry.get("species") != list(source.species)
+        or geometry.get("pbc") != list(source.pbc)
+        or any(type(flag) is not bool for flag in geometry["pbc"])
+        or not valid_force_vectors(geometry.get("cell_angstrom"), 3)
+        or not np.array_equal(geometry["cell_angstrom"], atoms.cell.array)
+        or not valid_force_vectors(geometry.get("positions_angstrom"), len(atoms))
+        or not np.allclose(geometry["positions_angstrom"], atoms.positions, rtol=0, atol=1e-10)
+        or item.get("optimizer_steps") is not None
+    ):
+        raise ValueError(f"local_mlip_runtime_initial_geometry_mismatch:{item['candidate_id']}")
+
+
 def _screen_with_registered_local_mlip_runtime(
     request: Any,
     *,
@@ -390,6 +412,9 @@ def _screen_with_registered_local_mlip_runtime(
     python_executable: str,
     runtime_resources: JsonDict | None = None,
 ) -> tuple[Any, str, str]:
+    from chem_compute_ml.dft_validation import compatible_energy_units
+    from chem_compute_ml.force_conventions import raw_prediction
+
     spec = request.local_mlip
     if spec is None:
         raise ValueError("local_mlip_spec_required")
@@ -460,6 +485,10 @@ def _screen_with_registered_local_mlip_runtime(
             or any(not isinstance(row, list) or len(row) != 3 for row in raw_forces)
         ):
             raise ValueError(f"local_mlip_runtime_invalid_force_shape:{candidate_id}")
+        if not compatible_energy_units(item) or not raw_prediction(item, len(source.species)):
+            raise ValueError(f"local_mlip_runtime_prediction_convention:{candidate_id}")
+        if spec.optimizer_id == "none":
+            _check_initial_worker_frame(source, item)
         force_rows = tuple(tuple(float(component) for component in row) for row in raw_forces)
         if not all(math.isfinite(component) for row in force_rows for component in row):
             raise ValueError(f"local_mlip_runtime_nonfinite_forces:{candidate_id}")
@@ -760,6 +789,7 @@ def _initial_predictions(
             weight_ref=receipt.model_id or "ase.EMT",
             weights_sha256=receipt.weights_sha256 or _emt_identity()["model_weights_sha256"],
             model_modal=receipt.model_modal,
+            **({"head": request.local_mlip.head} if request.local_mlip and request.local_mlip.head else {}),
             geometry=dict(
                 species=list(snapshot.species), positions_angstrom=atoms.positions.tolist(),
                 cell_angstrom=atoms.cell.array.tolist(), pbc=atoms.pbc.tolist(),
