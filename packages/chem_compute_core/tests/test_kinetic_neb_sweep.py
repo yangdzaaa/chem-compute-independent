@@ -370,3 +370,32 @@ def test_reopen_reverse_neb_from_local_control_probe_by_binding_not_qualificatio
     assert matched["temperature_k"] == float(csv_row["temperature_k"]) == 400
     assert values["forward"] == pytest.approx(matched["reverse"]["harmonic_free_energy_barrier_ev"], abs=1e-12)
     assert values["reverse"] == pytest.approx(0.82)
+
+
+def test_incomplete_or_electronic_thermal_row_does_not_poison_valid_temperatures(invoke):
+    model = thermal_network()
+    report = model["steps"][-1]["neb"]["report"]
+    report["energy_kind"] = "electronic"  # applies to the static path only
+    harmonic = report["harmonic_barriers"]
+    aux = harmonic["temperature_rows"][2]
+    transition = harmonic["states"]["transition"]["temperature_rows"][2]
+
+    def check(reason):
+        result = invoke(task("thermal-gap", model))
+        assert result["status"] == "ok", result.get("caveats")
+        hot, reference = result["required_followups"][0]["conditions"][:2]
+        assert hot["status"] == "failed" and reason in hot["reason"]
+        assert "prediction" not in hot and "neb_barriers_ev" not in hot
+        assert reference["neb_barriers_ev"]["diffusion"]["forward"] == pytest.approx(0.83)
+
+    aux["forward"]["energy_kind"] = "electronic"
+    check("forward:harmonic_free_energy_requires_gibbs_basis")
+    aux["forward"]["energy_kind"] = "gibbs"
+    correction = transition.pop("frequency_correction_ev")
+    check("transition:missing_or_invalid:frequency_correction_ev")
+    transition["frequency_correction_ev"] = correction
+    del aux["reverse"]["harmonic_free_energy_barrier_ev"]
+    check("reverse:missing_or_invalid:harmonic_free_energy_barrier_ev")
+    harmonic["forward"]["energy_kind"] = "unknown"
+    failure = invoke(task("primary", model))
+    assert failure["status"] == "BLOCK" and "requires_gibbs_basis" in str(failure["caveats"])

@@ -604,12 +604,18 @@ def _check_neb_extensions(h: Mapping[str, object], comparison: Mapping[str, obje
     return True
 
 
-def _neb_context_issue(source: Mapping[str, object], temperature: object) -> str | None:
+def _neb_context_issue(
+    source: Mapping[str, object], temperature: object, *, harmonic_quantity: bool = False,
+) -> str | None:
     """An optional alternate barrier must corroborate the explicit eV field, not replace it."""
     if "temperature_k" in source and (
         not _finite_number(source["temperature_k"]) or source["temperature_k"] != temperature
     ):
         return "temperature_k_mismatch"
+    # An electronic label is normal on the underlying static NEB report,
+    # not on the thermal quantity used for an Eyring rate.
+    if harmonic_quantity and source.get("energy_kind", "gibbs") != "gibbs":
+        return "harmonic_free_energy_requires_gibbs_basis"
     units = [source[key] for key in ("unit", "energy_unit") if key in source]
     kj = "harmonic_free_energy_barrier_kj_mol"
     if kj in source:
@@ -629,7 +635,9 @@ def _neb_primary_context(report: Mapping[str, object], harmonic: dict[str, objec
     for name, source in (("report", report), ("harmonic", harmonic),
                          ("endpoint", report.get("endpoint_comparison")),
                          ("forward", harmonic.get("forward")), ("reverse", harmonic.get("reverse"))):
-        if isinstance(source, Mapping) and (issue := _neb_context_issue(source, temperature)):
+        if isinstance(source, Mapping) and (issue := _neb_context_issue(
+            source, temperature, harmonic_quantity=name in ("harmonic", "forward", "reverse"),
+        )):
             raise ValueError(f"neb_reference_source_invalid:{temperature}:{name}:{issue}")
     states = harmonic.get("states")
     if isinstance(states, dict):
@@ -646,9 +654,25 @@ def _temperature_issue(
                          ("reverse", row.get("reverse"))):
         if isinstance(source, dict):
             issue = None if context_only else energy_evidence_issue(source)
-            issue = issue or _neb_context_issue(source, row["temperature_k"])
+            issue = issue or _neb_context_issue(
+                source, row["temperature_k"], harmonic_quantity=name in ("row", "forward", "reverse"),
+            )
             if issue:
                 return f"neb_temperature_source_invalid:{name}:{issue}"
+        # A partial secondary row must not abort unrelated temperatures or
+        # inherit the primary correction. Keep the exact missing term visible.
+        required: tuple[str, ...]
+        if name in ("forward", "reverse"):
+            required = ("harmonic_free_energy_barrier_ev", "delta_vibrational_internal_energy_ev",
+                        "delta_entropy_ev_per_k")
+        elif name == "row":
+            required = ("reaction_harmonic_free_energy_ev",)
+        else:
+            required = ("zero_point_energy_ev", "vibrational_internal_energy_ev", "vibrational_entropy_ev_per_k",
+                        "frequency_correction_ev")
+        for field in required:
+            if not isinstance(source, dict) or not _finite_number(source.get(field)):
+                return f"neb_temperature_source_invalid:{name}:missing_or_invalid:{field}"
     return None
 
 

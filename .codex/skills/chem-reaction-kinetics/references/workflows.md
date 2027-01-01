@@ -2308,6 +2308,10 @@ and the adjustment of the reverse barrier for the network endpoints.
 
 ### Temperature-dependent NEB barriers · 多温振动势垒与温度扫描
 
+只有电子势垒时，不能把它当作实测温度下的活化自由能。按同一能量约定补初态、鞍点和终态的频率，逐温度核对 ΔG‡(T) = ΔE‡ + ΔU振动(T) − TΔS振动(T)，逆向改用终态作基准。仅有一个温度的修正不代表其余温度。查各温度的 `conditions[].reason`：缺项会标明方向或状态、温度和字段；修正被标为电子能或来源未核实时，不为该点生成已核实的谐振速率。
+
+若只想探索固定势垒假设，独立提交用户参数网络，不挂接未完成的 NEB 回执。逐温度显式填写假设的 `species_g_ev` 和 `forward_barriers_ev`，用 `evidence` 说明以电子能近似自由能、忽略的修正及适用范围。这里的 Eyring 前因子仍随温度改变。自由文本仅记录声明，不能证明热修正、反应方向或实验有效性。
+
 When every linked NEB report has a reviewed harmonic temperature grid,
 keep the same hop mappings. In each `condition_sweep.temperatures` row,
 give `temperature_k`, `evidence`, all `species_g_ev` on the same basis, and
