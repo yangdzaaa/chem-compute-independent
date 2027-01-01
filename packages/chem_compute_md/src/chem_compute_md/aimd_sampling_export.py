@@ -1407,6 +1407,53 @@ def _accept_label(frame, label, method_ref, energy_kind):
     return forces[mapping].tolist(), float(np.max(distances))
 
 
+def _qe_label_contract(records, rejected, previous):
+    """Do not let a shared method name, rounded stdout or input order choose a width."""
+    pinned = (previous or {}).get("qe_smearing_contract")
+    prior_frames = bool((previous or {}).get("frame_ids"))
+    candidates = []
+    for record in records:
+        label = record["label"]
+        review = label.get("qe_smearing")
+        if review is None and not (
+            label.get("force_source") == "qe_pwscf" and label["energy_kind"] == "electronic_free_energy_ev"
+        ):
+            candidates.append((record, None))
+            continue
+        review = review or {}
+        width = review.get("input_degauss_ry")
+        if (
+            label["energy_kind"] != "electronic_free_energy_ev"
+            or review.get("check") != "compatible_at_printed_precision"
+            or review.get("input_kind") not in ("gaussian", "gauss")
+            or type(width) not in (float, int) or width <= 0 or not math.isfinite(width)
+        ):
+            rejected.append(dict(
+                frame_id=record["frame_id"], task_ref=label["task_ref"], qe_smearing=review,
+                reason="QE free-energy training requires verified Gaussian smearing and explicit input degauss (Ry)",
+            ))
+            continue
+        candidates.append((record, dict(kind="gaussian", degauss_ry=width)))
+
+    # Older lineages do not establish any QE width. Never infer one retroactively.
+    target = pinned
+    if not prior_frames and not pinned and candidates:
+        target = candidates[0][1]
+    ambiguous = not prior_frames and not pinned and any(row != target for _, row in candidates)
+    kept = []
+    for record, contract in candidates:
+        if ambiguous or contract != target:
+            label = record["label"]
+            rejected.append(dict(
+                frame_id=record["frame_id"], task_ref=label["task_ref"], qe_smearing=label.get("qe_smearing"),
+                reason=("Mixed QE smearing settings; split the batch by exact input width"
+                        if ambiguous else "QE smearing differs from or is absent in the pinned training lineage"),
+            ))
+        else:
+            kept.append(record)
+    return kept, None if ambiguous else target
+
+
 def bind_aimd_dft_labels(
     manifest: dict,
     labels: list[dict],
@@ -1465,6 +1512,7 @@ def bind_aimd_dft_labels(
                 max_geometry_error_angstrom=position_error,
             )
         )
+    accepted, smearing = _qe_label_contract(accepted, rejected, previous_mlp_lineage)
     mlp_data = {}
     if mlp_split is not None:
         accepted, mlp_data = _mlp_backfill(
@@ -1482,6 +1530,10 @@ def bind_aimd_dft_labels(
             feedback_trajectory_id=manifest.get("trajectory_id"),
             feedback_split=mlp_split,
         )
+    if smearing and (accepted or (previous_mlp_lineage or {}).get("qe_smearing_contract")):
+        mlp_data["qe_smearing_contract"] = smearing
+        if mlp_split is not None:
+            mlp_data["mlp_lineage"]["qe_smearing_contract"] = smearing
     replacement_ids = set(retracted_labels) & set(present)
     failures = [item for item in rejected if item["frame_id"] in replacement_ids]
     if failures:
@@ -1649,9 +1701,13 @@ def _training_files(accepted):
         label = record["label"]
         atoms = _atoms(frame["geometry"], frame["frame_id"])
         atoms.info["dft_source_kind"] = label["source_kind"]
+        channel = "energy"
+        if review := label.get("qe_smearing"):
+            channel = "free_energy"
+            atoms.info.update(energy_kind=channel, qe_smearing="gaussian", qe_degauss_ry=review["input_degauss_ry"])
         atoms.calc = SinglePointCalculator(
             atoms,
-            energy=label["energy_ev"],
+            **{channel: label["energy_ev"]},
             forces=np.asarray(record["mapped_forces_ev_per_angstrom"]),
             **(
                 {"stress": np.asarray(label["stress_ev_per_angstrom3"])}

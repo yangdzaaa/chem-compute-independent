@@ -267,3 +267,60 @@ def test_feedback_needs_the_original_source_split_and_available_proposal(selecti
         result = retry(results=training | update)
         assert result["feedback"]["retry_evidence"][0]["status"] == status
         assert [row["frame_id"] for row in result["frames"]] == [frame_id]
+
+
+def test_qe_free_energy_binding_never_picks_a_smearing_width_by_order(tmp_path):
+    from ase.io import read
+    from chem_compute_ml.mlp_fitting_data import labeled_frames_from_extxyz
+
+    store = _store(tmp_path, [[("Cu", [x, 0, 0])] for x in (0, 1)], trajectory_id="cu-replay")
+    selection = export_aimd_frames(store, {"static_steps": [0, 1], "static_geometry_format": "qe"}, tmp_path / "selected")
+    first, second = selection["frames"]
+    energy = "electronic_free_energy_ev"
+
+    def label(frame, width):
+        return dict(
+            frame_id=frame["frame_id"], method_ref="pbe", task_ref=f"cu-{frame['step']}",
+            artifact_sha256="b" * 64, scf_status="converged", source_kind="synthetic",
+            symbols=["Cu"], pbc=[True] * 3, cell_angstrom=CELL,
+            positions_angstrom=frame["geometry"]["positions_angstrom"],
+            forces_ev_per_angstrom=[[0, 0, 0]], force_source="qe_pwscf", energy_ev=-10,
+            energy_kind=energy, source_to_label_atom_index=[0],
+            qe_smearing=dict(
+                input_kind="gaussian", input_degauss_ry=width,
+                check="compatible_at_printed_precision" if width else "unverified",
+                stdout=dict(kind="gaussian", width_ry=f"{width or .02:.4f}"),
+            ),
+        )
+
+    def training(*labels, **kwargs):
+        return bind_aimd_dft_labels(selection, list(labels), method_ref="pbe", energy_kind=energy, **kwargs)
+
+    initial = label(first, .02)
+    for width in (.04, .02004):
+        for batch in ([initial, label(second, width)], [label(second, width), initial]):
+            result = training(*batch)
+            assert not result["accepted"] and len(result["rejected"]) == 2
+            assert all("split the batch" in item["reason"] for item in result["rejected"])
+    partial = training(initial, label(second, None))
+    assert [item["frame_id"] for item in partial["accepted"]] == [first["frame_id"]]
+    assert partial["rejected"][0]["qe_smearing"]["check"] == "unverified"
+
+    options = dict(mlp_split="train", mlp_energy_reference="pbe-ref")
+    root = tmp_path / "training"
+    report = training(initial, destination=root, **options)
+    lineage = report["mlp_lineage"]
+    assert lineage["qe_smearing_contract"] == dict(kind="gaussian", degauss_ry=.02)
+    name = first["filename"]
+    atoms = read(root / name)
+    assert atoms.info["qe_degauss_ry"] == .02
+    assert atoms.calc.results["free_energy"] == -10 and "energy" not in atoms.calc.results
+    [row] = labeled_frames_from_extxyz(
+        (root / name).read_text(), report["file_sha256"][name], [report["mlp_bindings"][name]],
+    )
+    assert row["source"]["energy_kind"] == "free_energy" and row["energy"] == -10
+    assert training(label(second, .02), previous_mlp_lineage=lineage, **options)["accepted"]
+    assert not training(label(second, .04), previous_mlp_lineage=lineage, **options)["accepted"]
+    # Pre-contract lineage is not evidence for any particular width.
+    legacy = {key: value for key, value in lineage.items() if key != "qe_smearing_contract"}
+    assert not training(label(second, .02), previous_mlp_lineage=legacy, **options)["accepted"]

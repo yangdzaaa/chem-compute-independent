@@ -130,6 +130,8 @@ Blue Moon 的 `gradient_uncertainty` 来自约束乘子和几何度量修正后�
 
 本机续算示例中，先按原生时间轴将所有 `ingest_segment` 导入同一缓存。用 `frame` 查看末个有力和 SCF 收敛证据的步，再以 `static_steps` 选择并发布至新目录。CP2K 7.1 的 NVE 2+2 步实例选第 4 步，QE 7.6 的 14 步位置 Verlet 实例选第 13 步。QE 检查点的下一步坐标尚无对应静态力。读取 CP2K 的 XYZ 并附上清单晶胞，或读取 QE 的晶胞和位置卡。按相同电子结构参数运行独立单点，移除 MD 专有设置，重新导入单帧缓存，传 `label_step=0`、`energy_kind="potential_ev"`、`source_to_label_atom_index=[0,1]` 和全部 `expected_artifact_hashes`。核对下游 EXTXYZ 的母轨迹、eV、eV/Å 及拉伸为正的 eV/Å³ 应力。
 
+QE 高斯展宽单点改用 `energy_kind="electronic_free_energy_ev"`。用 `bind` 核对 `qe_smearing_contract`、`rejected` 及 EXTXYZ 的 `free_energy`（每胞 eV）、`qe_degauss_ry`。按输入精确展宽分批，即使两次输出都打印 0.0200 Ry，也不要合并输入 0.02000 和 0.02004 Ry 的标签。首批混有不同宽度时不会按顺序择一；续批按上次清单的已知宽度核对。旧清单缺宽度时从已核实原文件新建批次。不同批次请分配不同的方法或能量参照标识，不要绕过清单按文件名混拼。
+
 按 [ML 静态标签示例](../../chem-ml-real-compute-runbook/references/methods.md) 的 `native_static_label`，将 `bind` 输出的 `manifest.json` 路径和摘要传入 `ml_train_mlp` 的 `import_aimd`。每种方法分别导入，保留原有 `trajectory_id`、`split` 和对应的 `energy_reference`。再用 `mlp_read_receipt` 的 `inspect`、`section="frames"` 对照静态帧的 `energy`、`forces`、`stress`、单位和 `source.source_sha256`。本机测试每种引擎各导入 1 帧，只验证数据交接。
 
 跨尝试合并时，先用 `md_engine_aimd_run` 的 `status` 重查每次运行。父段、续段、静态标签的 `trajectory_ingest.project_root` 必须一致。用这个目录作 `md_analysis_aimd` 的 `project_root`，将同一条轨迹的 `trajectory_ingest.segment` 按时间顺序传入 `ingest.segments`。它已带运行 ID 和尝试目录。每次单点标签另建缓存，不能拼入 MD 时间序列。单个尝试的 `ingest_segment` 仍相对于 `attempt_path`。若没有跨段回执，先查 `state` 和缺失产物，避免在共用目录中猜测同名输出。
