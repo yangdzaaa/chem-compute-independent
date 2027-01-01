@@ -111,6 +111,7 @@ def _project_facade_collect_vasp_outputs(
     expected_artifacts: list[str],
     target: str | None = None,
     create_observation: bool = False,
+    expected_partial_sha256: JsonDict | None = None,
 ) -> tuple[JsonDict, list[str]]:
     result = _project_facade_result_payload(delegated)
     blockers: list[str] = []
@@ -131,6 +132,8 @@ def _project_facade_collect_vasp_outputs(
         artifacts = manifest.get("present") if isinstance(manifest, dict) else []
     collected: list[JsonDict] = []
     expected = set(expected_artifacts)
+    if set(expected_partial_sha256 or {}) - expected:
+        blockers.append("collection_partial_scope_mismatch")
     seen: set[str] = set()
     for item in artifacts if isinstance(artifacts, list) else []:
         if not isinstance(item, dict):
@@ -175,6 +178,9 @@ def _project_facade_collect_vasp_outputs(
                 blockers.append("vasp_artifact_hash_mismatch")
             elif str(exc) == "output_manifest_size_mismatch":
                 blockers.append("vasp_artifact_size_mismatch")
+            continue
+        if expected_partial_sha256 and name in expected_partial_sha256 and expected_partial_sha256[name] != local_sha256:
+            blockers.append("collection_partial_changed:" + name)
             continue
         remote_sha256 = optional_string(item.get("remote_sha256"))
         collected.append(
@@ -414,18 +420,23 @@ def _project_facade_collect_vasp_read_only_outputs(
             continue
         if local_path.exists() or local_path.is_symlink():
             try:
-                artifacts.append(
-                    _project_reuse_collected_file(
-                        {**arguments, "_deadline": deadline},
-                        local_path,
-                        resolved_remote_path,
-                        name,
-                        checksum_tool=checksum_tool,
-                        remaining=remaining,
-                    )
+                artifact = _project_reuse_collected_file(
+                    {**arguments, "_deadline": deadline},
+                    local_path,
+                    resolved_remote_path,
+                    name,
+                    checksum_tool=checksum_tool,
+                    remaining=remaining,
                 )
+                prior = (arguments.get("expected_partial_sha256") or {}).get(name)
+                if prior and prior != artifact["local_sha256"]:
+                    raise ValueError("collection_partial_changed:" + name)
+                artifacts.append(artifact)
             except (OSError, ValueError) as exc:
                 blockers.append(str(exc))
+                if name in (arguments.get("expected_partial_sha256") or {}):
+                    deferred = expected_artifacts[index + 1:]
+                    break
             except TimeoutError:
                 blockers.append(f"vasp_artifact_reuse_timeout:{name}")
                 deferred = expected_artifacts[index:]

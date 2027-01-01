@@ -904,6 +904,10 @@ def project_action_tools(_handlers, native_output_definitions, native_output_sch
                             "type": "string", "pattern": "^[a-f0-9]{64}$",
                             "description": "Preserve this project task continuation pin to reject a stale call after requeue.",
                         },
+                        "expected_partial_sha256": {
+                            "type": "object", "additionalProperties": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+                            "description": "Preserve verified VASP file hashes from a partial collection when retrying next_call.",
+                        },
                         "artifact_names": {"type": "array", "items": {"type": "string"}},
                         "parse": {"type": "boolean", "default": False},
                         **_vasp_parse_options(),

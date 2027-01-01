@@ -1319,7 +1319,9 @@ def _recovery_card(record: JsonDict, analysis: JsonDict | None) -> JsonDict:
         next_action = "prepare"
     terminal = record.get("scheduler_terminal_confirmed") or record.get("local_terminal_confirmed")
     if pending and terminal and stage in {"submitted", "running", "completed"} and next_action != "done":
-        next_action = "collect"
+        conflict = any(str(code).startswith(("collection_existing_content_conflict:", "collection_partial_changed:"))
+                       for code in record.get("blockers") or [])
+        next_action = "review" if conflict else "collect"
     context = record.get("context") or {}
     if context.get("aimd_run_id") and next_action != "done":
         observation = record.get("last_observation") or {}
@@ -1394,6 +1396,17 @@ def _recovery_card(record: JsonDict, analysis: JsonDict | None) -> JsonDict:
                     "project_root": str(root), "task_id": record["task_id"], "execute": True,
                     "local_dir": str(local), "artifact_names": collection["expected"], "parse": True,
                 }}
+                # A changed remote file and a replaced local copy can agree with
+                # each other while both differ from this interrupted receipt.
+                pins = {a["name"]: a["local_sha256"] for a in artifacts
+                        if isinstance(a.get("local_sha256"), str)
+                        and a["local_sha256"] == a.get("remote_sha256")
+                        and re.fullmatch("[a-f0-9]{64}", a["local_sha256"])}
+                verified = {t["name"] for t in transfers if t.get("verified") is True}
+                if len(pins) != len(artifacts) or set(pins) != verified:
+                    next_call = None
+                elif pins:
+                    next_call["arguments"]["expected_partial_sha256"] = pins
         elif next_call and (not collection or collection.get("local_dir") != context.get("workdir")
                 or next_call["arguments"].get("artifact_names") != collection.get("expected")
                 or set(collection.get("expected") or []) != incomplete_collection_names(record)):

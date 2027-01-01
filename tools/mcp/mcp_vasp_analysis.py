@@ -468,6 +468,7 @@ def _collect_and_parse_remote_vasp_outputs(*, arguments, project_root, task_id, 
         remote_workdir=remote_workdir,
         expected_artifacts=artifact_names,
         target=optional_string(arguments.get("target")),
+        expected_partial_sha256=arguments.get("expected_partial_sha256"),
         create_observation=read_only_remote_collection,
     )
     if collection_blockers:

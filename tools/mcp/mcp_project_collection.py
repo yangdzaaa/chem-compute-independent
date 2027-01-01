@@ -643,6 +643,7 @@ def _collect_project_quantum_outputs(*, arguments, backend, checksum_tool, downl
             remote_workdir=remote_workdir,
             expected_artifacts=names,
             target=optional_string(arguments.get("target")),
+            expected_partial_sha256=arguments.get("expected_partial_sha256"),
             create_observation=True,
         )
         if collection_blockers:

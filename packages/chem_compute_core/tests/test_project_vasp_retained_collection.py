@@ -1374,8 +1374,28 @@ def test_reopen_jobs_after_source_resolution_timeout(retained_case, monkeypatch)
     call = rows["405"]["next_call"]
     assert call["arguments"]["artifact_names"] == list(data) and call["arguments"]["parse"]
     assert call["arguments"]["expected_allocation_sha256"]
-    # The earlier OUTCAR must be revalidated and reused, not downloaded again.
+    invalid = deepcopy(snapshot)
+    invalid["operation_results"]["analyze"]["vasp_collection"]["artifacts"][0]["local_sha256"] = "a" * 64
+    assert not task_recovery_card(invalid).get("next_call")
+    original = data["OUTCAR"]
+    assert call["arguments"]["expected_partial_sha256"] == {"OUTCAR": hashlib.sha256(original).hexdigest()}
     disconnected = False
+    path = Path(call["arguments"]["local_dir"]) / "OUTCAR"
+    # The two current copies can agree with each other and still both differ
+    # from the verified file that supplied the interrupted handoff.
+    changed = original.replace(b"12.3456", b"11.3456") + b"\n"
+    path.write_bytes(changed)
+    for source, reason in ((original, "collection_existing_content_conflict"), (changed, "collection_partial_changed")):
+        data["OUTCAR"] = source
+        refused = invoke(**call)
+        assert refused["status"] == "blocked" and f"{reason}:OUTCAR" in refused["blockers"]
+        assert not refused.get("output_parsed") and not refused.get("analysis_id")
+        assert path.read_bytes() == changed and sent == ["OUTCAR", "OUTCAR"]
+        latest, = invoke(card["name"], dict(query, job_ids=["405"]))["tasks"]
+        assert latest["next_action"] == "review" and "next_call" not in latest and "metrics" not in latest
+    data["OUTCAR"] = original
+    path.write_bytes(original)
+    # The earlier OUTCAR must be revalidated and reused, not downloaded again.
     done = invoke(**call)
     assert done["status"] == "ok" and sent == ["OUTCAR", "OUTCAR", "CONTCAR"]
     assert done["vasp_collection"]["transfer_summary"]["reused_files"] == 1
