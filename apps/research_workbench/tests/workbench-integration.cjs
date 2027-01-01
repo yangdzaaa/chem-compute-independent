@@ -747,7 +747,7 @@ async function run() {
     assert.equal(await nextInput.inputValue(), "INCAR", "a confirmed successful switch updates preparation");
 
     const taskReads = id => requestLog.filter(request =>
-      request.method === "GET" && request.path === `/api/projects/${id}/tasks/`).length;
+      request.method === "GET" && request.path.split("?")[0] === `/api/projects/${id}/tasks/`).length;
     assert.equal(taskReads(projectId), 0, "file edits and reconnects do not read a hidden, unselected task index");
     await page.getByRole("button", { name: "检查 · 提交 · 跟踪", exact: true }).click();
     await page.locator(".wb-task-list button").first().click();
@@ -772,7 +772,7 @@ async function run() {
       await recoveryButton.click();
       const dialog = page.locator(".jp-Dialog"); await dialog.locator("select").waitFor();
       assert.deepEqual(await dialog.locator("option").allTextContents(), ["本次原始输入", "已回收的最终结构"]);
-      assert.match(await dialog.innerText(), /父输入和产物保持原样/);
+      assert.match(await dialog.innerText(), /父计算：ui-fixture。新运行使用独立目录，保留父输入和产物，不提交。/);
       await dialog.locator("select").selectOption({ label });
       if (mode === "final_geometry") await dialog.screenshot({ path: path.join(evidence, "recovery-source-dialog.png") });
       const accepted = page.waitForResponse(response => response.request().method() === "POST" && response.url().endsWith("/ui-fixture/recover"));
@@ -819,10 +819,19 @@ async function run() {
     await results.locator('.task-item[data-task="gaussian:other"]').click();
     await page.waitForFunction(() => new URL(document.querySelector(".wb-header a").href).searchParams.get("task") === "other");
     assert.equal(new URL(page.url()).searchParams.get("task"), "ui-fixture", "result scope does not retarget task actions");
+    assert.equal(await page.locator(".wb-file-status").innerText(), "查看结果：other");
     await results.locator("#result-version").selectOption("history");
     await page.waitForFunction(() => new URL(document.querySelector(".wb-header a").href).searchParams.get("history") === "1");
     await results.locator("#all-tasks").click();
     await page.waitForFunction(() => !new URL(document.querySelector(".wb-header a").href).searchParams.has("task"));
+    await page.getByRole("button", { name: "检查 · 提交 · 跟踪", exact: true }).click();
+    await page.locator('.wb-view-tasks:visible button[data-task-id="ui-fixture"]').click();
+    await page.getByRole("button", { name: "结果与历史", exact: true }).click();
+    await results.locator('.task-item.active[data-task="vasp:ui-fixture"]').waitFor({ state:"attached" });
+    await page.waitForFunction(() => {
+      const params = new URL(document.querySelector(".wb-header a").href).searchParams;
+      return params.get("task") === "ui-fixture" && !params.has("history");
+    });
     // Sealed input metadata must reach the real parameter and text editors.
     // Keep this last so writable fixtures still exercise save/conflict/drafts.
     filesWritable = false;
@@ -846,7 +855,7 @@ async function run() {
     assert.equal(await sealedEditor.innerText(), sealedText, "the native file editor rejects edits to a sealed input");
     assert.equal(files.get("uploaded.txt"), "upload adapter bytes\n");
     assert.equal(requestLog.filter(request => request.method === "PUT").length, writesBeforeSealedRead, "read-only parameter/text interactions never send PUT");
-    const selectedUpdate = page.waitForResponse(response => response.url().endsWith(`/api/projects/${projectId}/tasks/`));
+    const selectedUpdate = page.waitForResponse(response => response.url().endsWith(`/api/projects/${projectId}/tasks/?compact_logs=1`));
     emit("task.updated", { task_id: "ui-fixture" });
     await selectedUpdate; // still drives the result/analysis link while editing
     await page.getByRole("button", { name: "全部项目 / 任务总览", exact: true }).click();
