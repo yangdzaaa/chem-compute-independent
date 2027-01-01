@@ -562,6 +562,9 @@ def tools() -> list[ToolSpec]:
                 "element,parent_id,rotation_group,task_id,source_sha256,split,facet,site,conditions,"
                 "stoichiometric_basis, named features and both branch keys, each numeric column plus its "
                 "_unit. Blank branch = missing. One material_id per element. Declarations only, not verified DFT."
+                " For an unlabelled new metal leave both target cells empty in a train row. Inspect "
+                "energy_contrast.unlabelled_predictions by ID: forest vs Ridge sign, per-branch training_element_status "
+                "and outside_features. Not validation, measured rankings or kinetic selectivity."
                 " Check table_audit.missing_branches. To refit only after filling blank training targets, "
                 "repeat contrast_csv with the complete updated table and previous_panel pinned to the prior "
                 "receipt. Inspect added and retained_count. Existing observations and splits cannot change."
@@ -1212,6 +1215,7 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                         parent = None  # CSV delta already checked; not a completion budget replay.
                     sparse_receipt = fit_sparse_multiobjective(
                         {k: v for k, v in raw.items() if k != "previous_panel"}, previous=parent,
+                        paired_csv=table_audit is not None,
                     )
                     if electronic is not None or table_audit is not None:
                         sparse_receipt.pop("receipt_sha256")
@@ -1221,9 +1225,11 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                             sparse_receipt["reopened_electronic"] = electronic
                         sparse_receipt["receipt_sha256"] = digest(sparse_receipt)
                     fitted = bool(sparse_receipt["fitted_layers"])
+                    forecasts = sparse_receipt.get("energy_contrast", {}).get("unlabelled_predictions", {})
                     return _preview_result(
                         operation, mode, receipt=sparse_receipt, training_executed=fitted,
                         evaluation_executed=fitted,
+                        **({"prediction_executed": any("prediction" in r for r in forecasts.values())} if forecasts else {}),
                         training_backend_available=fitted or find_spec("sklearn") is not None,
                         metric_origin="shared_group_holdout" if fitted else "not_evaluable",
                         independent_validation=False,

@@ -450,3 +450,23 @@ def test_paired_csv_keeps_ids_missing_and_common_holdout(
     assert done["receipt"]["contrast_completion"]["status"] == "complete"
     rows[-2]["NOH"] = 0.5
     assert "contrast_csv_existing_label_changed" in invoke(previous_panel=previous)["message"]
+
+    rows[-2]["NOH"] = 2
+    for metal, split in (("Au", "train"), ("Rh", "test")):
+        rows.append(dict(rows[0], sample_id=metal, task_id=metal, source_sha256=digest(metal),
+                         rotation_group=metal, parent_id=metal, material_id=metal, element=metal, split=split,
+                         NOH="", NHO="", x=20))
+    fresh = invoke()["receipt"]
+    contrast = fresh["energy_contrast"]
+    assert fresh["observation_count"] == 20
+    assert contrast["unlabelled_predictions"]["Rh"] == {"unscored": "reserved_test"}
+    estimate = contrast["unlabelled_predictions"]["Au"]
+    assert "Au" not in contrast["rows"] and "label" not in estimate
+    assert estimate["branches"]["NHO"]["outside_features"] == ["x"]
+    assert estimate["branches"]["NOH"]["training_element_status"] == "unseen"
+    assert estimate["prediction"] == pytest.approx(
+        estimate["branches"]["NOH"]["prediction"] - estimate["branches"]["NHO"]["prediction"]
+    )
+    assert estimate["training_mean_prediction"] == pytest.approx(fmean(
+        row["label"] for row in contrast["rows"].values() if row["split"] == "train"
+    ))

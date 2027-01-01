@@ -455,7 +455,7 @@ def _evaluate(
     panel: SparseMultiobjective, layer: SparseLayer, subjects: list[SparseSubject],
     features: list[JsonDict], vectors: dict[str, list[float]], spec: JsonDict | None,
     labels: dict[str, dict[str, SparseObservation]], groups: dict[str, str],
-    folds: dict[str, int],
+    folds: dict[str, int], blank: list[SparseSubject],
 ) -> JsonDict:
     obs = labels[layer.key]
     train = [s for s in subjects if s.split == "train" and s.sample_id in obs]
@@ -530,8 +530,8 @@ def _evaluate(
         operation="grouped_regression_v1", rows=rows, features=features,
         target=layer.target.model_dump(), seed=panel.seed, trees=panel.trees,
         coverage=layer.coverage if calibrate else None,
-        candidates=[] if calibrate else [
-            dict(sample_id=s.sample_id, values=vectors[s.sample_id]) for s in test
+        candidates=[
+            dict(sample_id=s.sample_id, values=vectors[s.sample_id]) for s in ([] if calibrate else test) + blank
         ],
         export_model=panel.export_model,
     )
@@ -539,7 +539,8 @@ def _evaluate(
     fitted = fit(batch, matrix_spec=spec, shared_groups=folds, include_test_predictions=calibrate)
     # Reuse the forest's exact partitions; no fitting on a held-out descriptor.
     predictions = fitted["predictions"]
-    held = fitted["test_predictions"] if calibrate else fitted["candidates"]
+    candidates = {r["sample_id"]: r for r in fitted["candidates"]}
+    held = fitted["test_predictions"] if calibrate else [candidates[s.sample_id] for s in test]
     x = np.asarray([vectors[s.sample_id] for s in train])
     y = np.asarray([obs[s.sample_id].label for s in train])
     by_group = defaultdict(list)
@@ -559,8 +560,19 @@ def _evaluate(
             equations[partition] = dict(_ridge_equation(model, x[mask], x[indices], values), training_count=int(mask.sum()))
         for i, value in zip(indices, values, strict=True):
             predictions[i]["ridge_prediction"] = float(value)
-    if held:
+    if held or blank:
         model = make_pipeline(StandardScaler(), Ridge(alpha=1.0)).fit(x, y)
+    if blank:
+        # Separate these outright from held predictions, residuals and observed pairs.
+        states = training_element_states(s.element for s in train)
+        ridge = model.predict(np.asarray([vectors[s.sample_id] for s in blank]))
+        report["unlabelled"] = {
+            s.sample_id: dict(candidates[s.sample_id], ridge_prediction=float(value),
+                              training_element_status=states.get(s.element, "unknown"),
+                              related_training_group=groups[s.sample_id] in train_groups)
+            for s, value in zip(blank, ridge, strict=True)
+        }
+    if held:
         held_x = np.asarray([vectors[s.sample_id] for s in test])
         values = model.predict(held_x)
         if show:
@@ -818,7 +830,9 @@ def _restore_completion(
     return int(plan["remaining_after_plan"])
 
 
-def fit_sparse_multiobjective(raw: JsonDict, *, previous: JsonDict | None = None) -> JsonDict:
+def fit_sparse_multiobjective(
+    raw: JsonDict, *, previous: JsonDict | None = None, paired_csv: bool = False,
+) -> JsonDict:
     panel = SparseMultiobjective.model_validate(raw)
     subjects = sorted(panel.subjects, key=lambda s: s.sample_id)
     features, vectors, spec, subjects = _descriptors(panel, subjects)
@@ -838,12 +852,16 @@ def fit_sparse_multiobjective(raw: JsonDict, *, previous: JsonDict | None = None
     elif previous is not None:
         raise ValueError("sparse_previous_panel_requires_completion")
     labels = _observations(panel, groups)
+    # Only wide paired tables declare a single shared method, reference and
+    # per-row context even for two blank cells. Never infer this on arbitrary layers.
+    blank = [s for s in subjects if paired_csv and s.split == "train"
+             and all(s.sample_id not in obs for obs in labels.values())]
     layers = {
-        layer.key: _evaluate(panel, layer, subjects, features, vectors, spec, labels, groups, folds)
+        layer.key: _evaluate(panel, layer, subjects, features, vectors, spec, labels, groups, folds, blank)
         for layer in sorted(panel.layers, key=lambda x: x.key)
     }
     contrast = panel.energy_contrast
-    comparison = _energy_contrast(contrast, subjects, layers, labels, groups) if contrast else None
+    comparison = _energy_contrast(contrast, subjects, layers, labels, groups, paired_csv) if contrast else None
     keys = sorted(panel.objectives)
     if contrast and not keys:
         keys = [contrast.left, contrast.right]
@@ -1279,7 +1297,7 @@ def _facet_review(rows: dict[str, JsonDict]) -> list[JsonDict]:
 
 def _energy_contrast(
     contrast: EnergyContrast, subjects: list[SparseSubject], layers: dict[str, JsonDict],
-    labels: dict[str, dict[str, SparseObservation]], groups: dict[str, str],
+    labels: dict[str, dict[str, SparseObservation]], groups: dict[str, str], paired_csv: bool,
 ) -> JsonDict:
     """Score fixed left-minus-right contrasts, never fit or choose a branch here."""
     from decimal import Decimal
@@ -1300,6 +1318,7 @@ def _energy_contrast(
     paired: dict[str, list[JsonDict]] = {"train": [], "test": []}
     excluded: dict[str, list[str]] = {}
     observations: dict[str, JsonDict] = {}
+    unlabelled: dict[str, JsonDict] = {}
 
     def subtract(first: float, second: float) -> float:
         # A nominal 0.4 - 0.3 eV must not resolve a 0.1 eV tie due to binary rounding.
@@ -1315,6 +1334,25 @@ def _energy_contrast(
         first, second = labels[left].get(sid), labels[right].get(sid)
         if first is None or second is None:
             excluded[sid] = ["missing:" + key for key in (left, right) if sid not in labels[key]]
+            if paired_csv and first is None and second is None:
+                if subject.split != "train":
+                    unlabelled[sid] = dict(unscored="reserved_" + subject.split)
+                    continue
+                missing = [k for k in (left, right) if sid not in layers[k].get("unlabelled", {})]
+                if missing or reasons:
+                    unlabelled[sid] = dict(unscored="unavailable_contrast", missing_layers=missing, reasons=reasons)
+                    continue
+                branches = {k: layers[k]["unlabelled"][sid] for k in (left, right)}
+                forest = subtract(branches[left]["prediction"], branches[right]["prediction"])
+                linear = subtract(branches[left]["ridge_prediction"], branches[right]["ridge_prediction"])
+                unlabelled[sid] = dict(
+                    material_id=subject.material_id, element=subject.element, split=subject.split,
+                    reaction_context=subject.reaction_context.model_dump() if subject.reaction_context else None,
+                    branches=branches, prediction=forest, predicted_direction=direction(forest),
+                    ridge_prediction=linear, ridge_direction=direction(linear),
+                    scope="Training-only estimates, not observations. Numeric range does not imply element "
+                          "support. Neither agreement nor point signs validate kinetics or selectivity.",
+                )
             continue
         issues = reasons.copy()
         x, y = first.label_evidence, second.label_evidence
@@ -1352,6 +1390,12 @@ def _energy_contrast(
                          ridge_residual=point["ridge_prediction"] - delta)
         paired[subject.split].append(point)
 
+    if unlabelled and paired["train"]:
+        mean = fmean(r["label"] for r in paired["train"])
+        for estimate in unlabelled.values():
+            if "prediction" in estimate:
+                estimate["training_mean_prediction"] = mean
+
     def summary(rows: list[JsonDict]) -> JsonDict:
         report = _errors(rows, None)
         if contrast.include_ridge_equations and rows:
@@ -1377,6 +1421,7 @@ def _energy_contrast(
         **contrast.model_dump(), operation="left_minus_right", unit="eV", incompatibilities=reasons,
         status="paired" if observations else "no_compatible_pairs",
         facet_review=_facet_review(observations),
+        **({"unlabelled_predictions": unlabelled} if unlabelled else {}),
         rows=observations, excluded=excluded, oof=summary(paired["train"]), test=summary(paired["test"]),
         scope="Differences of separately fitted layer predictions, training medians and ridge baselines. "
               "Shared declared context only; balance not verified. Facet review flags switches, sign errors "

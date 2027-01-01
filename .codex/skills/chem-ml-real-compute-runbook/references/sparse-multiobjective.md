@@ -123,6 +123,14 @@
 检查 table_audit 的文件摘要和 record_sample_ids，以及 energy_contrast.excluded。证据只定位到 CSV、样本与列，
 不查原始计算。保存回执后仍可按下述步骤复核四态。
 
+**新金属只有描述符、两支都没算**：在首次配对 CSV 面板中保留特征完整、两支目标格留空的候选行，
+split=train 表示可补测池，不会作为训练标签。已有表新增主体应另存新版拟合，保留原留出组，不要借增量回填更换主体。
+在 `energy_contrast.unlabelled_predictions.<样本 ID>` 看 prediction 和 predicted_direction（森林），
+ridge_prediction 和 ridge_direction（线性对照），training_mean_prediction 只取训练组实测配对差均值。
+按 branches 逐支看 training_element_status、related_training_group、outside_features；数值在范围内仍可能是未见金属。
+域外、两模型意见不一或近简并时优先实算核对。留出空行仅标 reserved_test 或 reserved_calibration，
+单支缺值仍按原缺项处理。两支未算时不产生实测差值、排名或验证得分，不把供参考的符号当成动力学选择性。
+
 **按材料追查错判**：将完整回执存入项目，只传 `operation="sparse_multiobjective_v1"`、`review_only=true`、
 `previous_panel={receipt_path,expected_file_sha256}` 和 `contrast_material_id="Ni"`（用表中的 material_id）。
 读 `contrast_trace` 的 csv_sha256、reference、left、right、degeneracy_ev 和 facet_review。
