@@ -362,18 +362,21 @@ def kinetic_transient(data, *, read_mechanism=None):
         from .cantera_sensitivity import rate_sensitivity
 
         return rate_sensitivity(data["cantera_rate_sensitivity"], read_mechanism)
-    if "cantera_reaction_flux" in data:
-        from .cantera_flux import reaction_flux
+    if "cantera_reaction_flux" in data or "cantera_rate_plot" in data:
+        from .cantera_archive import bind_prediction
 
-        return reaction_flux(data["cantera_reaction_flux"], read_mechanism=read_mechanism)
+        options, source = bind_prediction(next(iter(data.values())), read_mechanism)
+        if "cantera_reaction_flux" in data:
+            from .cantera_flux import reaction_flux
+
+            return reaction_flux(options, read_mechanism=read_mechanism) | source
+        from .cantera_rate_plot import rate_plot
+
+        return rate_plot(options) | source
     if "cantera_history_window" in data:
         from .cantera_rate_plot import history_window
 
         return history_window(data["cantera_history_window"])
-    if "cantera_rate_plot" in data:
-        from .cantera_rate_plot import rate_plot
-
-        return rate_plot(data["cantera_rate_plot"])
     if "cantera_mapped" in data:
         from .cantera_kinetics import cantera_mapped_transient
 

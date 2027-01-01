@@ -1127,3 +1127,40 @@ def test_saved_cantera_prefactor_sensitivity(run):
     run(dict(cantera_rate_sensitivity=dict(q, plus=q["minus"])), "symmetric")
     q["plus"]["prediction"]["temperature_k"] += 1
     run(dict(cantera_rate_sensitivity=q), "condition_mismatch")
+
+
+def test_project_cantera_archive_reuses_one_pinned_prediction(run):
+    pytest.importorskip("cantera")
+    cfg = example("cantera-surface-native")["cantera_surface"]
+    cfg.update(temperature_k=800, additional_temperatures_k=[900], sample_times_s=[], time_s=1e-4,
+               steady_state=False, selectivity_products=["CO", "CO2"])
+    prediction = run(dict(cantera_surface=cfg))
+    path = run.project_root / "scan.json"
+    task = dict(task_id="scan", task_family="microkinetics", handoff=dict(cantera_surface=cfg))
+    response = dict(status="ok", gate_status="PASS", task_id="scan", required_followups=[prediction])
+    path.write_text(json.dumps(dict(request=dict(task=task), response=response)))
+
+    def plot(source, error=None):
+        return run(dict(cantera_rate_plot=dict(prediction=dict(archive=source), species=["CO"])), error)
+
+    figure = plot(dict(path=path.name))
+    pin = figure["prediction_archive"]
+    assert pin["sha256"] == sha256(path.read_bytes()).hexdigest()
+    assert not figure["archive_evidence"]["original_project_declared"]
+    assert figure["document"] == run(dict(cantera_rate_plot=dict(prediction=prediction, species=["CO"])))["document"]
+    flux = dict(cantera_reaction_flux=dict(prediction=dict(archive=pin), species="CO", temperature_k=900, time_s=1e-4))
+    value = run(flux)
+    assert value["time_integrations"] == 0 and value["archive_evidence"]["file_pinned"]
+    assert value["source"]["prediction_sha256"] == figure["archive_evidence"]["prediction_sha256"]
+    assert value["net"] == pytest.approx(figure["document"]["datasets"][0]["points"][1]["y"])
+    plot(dict(pin, project_root_sha256="0"*64), "cantera_archive_project_mismatch")
+    plot(dict(path="../scan.json"), "project_relative_path_required")
+    path.write_text(json.dumps(prediction))
+    run(flux, "cantera_archive_sha256_mismatch")
+    assert plot(dict(path=path.name))["document"] == figure["document"]
+    path.write_text(json.dumps(dict(response, project_root_sha256="0"*64)))
+    plot(dict(path=path.name), "cantera_archive_project_mismatch")
+    path.write_text(json.dumps(dict(response, required_followups=[prediction, prediction])))
+    plot(dict(path=path.name), "expected_one_successful_cantera_prediction")
+    path.write_text('{"response": {}, "response": {}}')
+    plot(dict(path=path.name), "duplicate_cantera_archive_key")

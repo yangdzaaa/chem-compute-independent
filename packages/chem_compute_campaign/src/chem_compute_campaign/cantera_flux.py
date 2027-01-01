@@ -1,10 +1,10 @@
 """Re-evaluate instantaneous gas source terms at a recorded transient state."""
 
 import math
-from typing import Any
 
 from pydantic import Field
 
+from .cantera_archive import ArchiveReference
 from .cantera_kinetics import (
     CanteraSurfaceInput,
     _load_cantera,
@@ -22,7 +22,10 @@ from .open_kinetics import Amount, Positive
 class CanteraReactionFlux(Input):
     """One recorded transient sample, not a steady solve, integrated yield or rate control."""
 
-    prediction: dict[str, Any] = Field(description="Complete cantera_surface prediction with history or temperature_comparison.")
+    prediction: dict | ArchiveReference = Field(
+        description='Full cantera_surface required_followups[0] or {"archive":{"path":"run.json"}}. '
+        'Reuse returned prediction_archive as archive to pin project and file.'
+    )
     species: Name = Field(description="One recorded gas product or feed species.")
     temperature_k: Positive
     time_s: Amount = Field(

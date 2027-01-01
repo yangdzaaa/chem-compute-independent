@@ -2531,6 +2531,12 @@ To compare product rates, set `temperature_k: 800` and add `"additional_temperat
 
 Keep the parent prediction when handing off `temperature_comparison`: its `provenance` gives the Cantera version, mechanism and file hashes, and `standard_state` gives the feed. Read `sampling` before plotting. For each named gas, `gas_flux_status` distinguishes resolved net production from net consumption and unresolved flux (including zero). Neither a positive number below resolution nor a share in a resolved total proves that an individual product is formed. Check `steady.requested` and `steady.status` separately: passing the endpoint residual is not a stability test.
 
+### Cantera 旧温扫归档 · 直接用项目 JSON 画图和分解通量
+
+若已有项目文件，`cantera_rate_plot` 和 `cantera_reaction_flux` 的 `prediction` 都可改填 `{"archive":{"path":"results/scan.json"}}`，无需展开或上传完整预测。支持单份原始预测、成功的单条 `required_followups` 回执或含 `response` 的留存 JSON。只读当前项目相对路径，不执行文件中的请求。
+
+先画图，再将返回的 `required_followups[0].prediction_archive` 原样填入下一次的 `prediction.archive`（含文件和项目根摘要）。已有可信摘要则首次就提供。更换文件或项目后若不匹配，先核对来源，不去掉旧摘要重试。只给路径时首次只标识当前文件；`archive_evidence.original_project_declared=false` 表示无法证明原始运行项目。项目 YAML 仍须单独显式授权。图和通量的预测摘要应相同。
+
 ### Cantera 温度扫描 · 哪条反应生成或消耗了 CO？按保存的时间点拆分瞬态净通量
 
 **Fragment:** 将完整 `cantera_surface` 回执 `required_followups[0]` 填入 `prediction`。参考温度可查 `history[].time_s` 中任一实际样本（包括已记录的 0 秒），不需要温度扫描；其他温度仅可查 `temperature_comparison` 的瞬态终时 `transient_horizon_s`，稳态解没有对应的实际终时。通过 `{"cantera_schema":"reaction_flux"}` 查输入。

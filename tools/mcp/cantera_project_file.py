@@ -1,9 +1,10 @@
-"""Read one explicit project mechanism through the usual protected file store."""
+"""Read one explicit Cantera mechanism or prediction through the usual protected file store."""
 
 import os
+from hashlib import sha256
 
 
-def read_mechanism(path: str) -> bytes:
+def read_mechanism(path: str, *, archive: bool = False) -> bytes | tuple[bytes, str]:
     from chem_compute_ops.project_application import ProjectApplication
     from chem_compute_ops.project_file_store import ProjectFileStore
 
@@ -24,4 +25,6 @@ def read_mechanism(path: str) -> bytes:
         data = stream.read(info.st_size + 1)
         if len(data) != info.st_size:
             raise ValueError("external_file_changed_during_read")
+    if archive:
+        return data, sha256(str(app.project_root).encode()).hexdigest()
     return data

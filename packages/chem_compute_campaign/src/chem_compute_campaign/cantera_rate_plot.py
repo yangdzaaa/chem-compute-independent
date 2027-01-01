@@ -16,6 +16,7 @@ from chem_compute_core.scientific_plot import (
 )
 from pydantic import BaseModel, ConfigDict, Field
 
+from .cantera_archive import ArchiveReference
 from .kinetic_handoff import Input, Name
 from .kinetics_inference_forward import digest
 
@@ -28,7 +29,10 @@ class CanteraRatePlot(Input):
         description="Selectivity is molar. carbon_share weights all listed carbon products by mechanism C counts. "
         "Neither denominator is narrowed by the displayed species.",
     )
-    prediction: dict = Field(description="Original cantera_surface required_followups[0] with temperature_comparison")
+    prediction: dict | ArchiveReference = Field(
+        description='Full cantera_surface required_followups[0] or {"archive":{"path":"run.json"}}. '
+        'Reuse returned prediction_archive as archive to pin project and file.'
+    )
     species: list[Name] | None = Field(
         default=None, min_length=1,
         description="Default: recorded product list. For net_rate also request feed species by name.",
