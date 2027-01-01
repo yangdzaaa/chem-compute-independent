@@ -37,8 +37,49 @@ def _utc_stamp(stamp, zone):
         return None
 
 
+def _host_count(part):
+    """Bound expansion before passing a single numeric group to the sinfo parser."""
+    if re.fullmatch(r"[a-zA-Z0-9_.-]{1,128}", part):
+        return 1
+    match = re.fullmatch(r"[a-zA-Z_-]{0,119}\[([0-9,-]+)\]", part)
+    if not match:
+        return 0
+    size = 0
+    for item in match[1].split(","):
+        span = re.fullmatch(r"([0-9]{1,9})(?:-([0-9]{1,9}))?", item)
+        if not span or (count := int(span[2] or span[1]) - int(span[1]) + 1) <= 0:
+            return 0
+        size += count
+    return size
+
+
+def _observed_nodes(active, target, unresolved):
+    """Union of observed host names per site, not simultaneous or exclusive usage."""
+    from servers.remote_cluster import expand_sinfo_nodelist, split_slurm_nodelist
+
+    hosts = set()
+    partial = bool(unresolved)
+    remaining = 65536
+    for site, expression in dict.fromkeys(
+        (row.get("site", target), row.get("allocated_nodes")) for row in active
+    ):
+        parts = split_slurm_nodelist(expression or "")
+        if not site or not parts or ",".join(parts) != expression:
+            partial = True
+            continue
+        for part in parts:
+            size = _host_count(part)
+            if not 0 < size <= remaining:
+                partial = True
+                continue
+            remaining -= size
+            hosts.update((site, node) for node in expand_sinfo_nodelist(part))
+    return dict(observed_distinct_nodes=len(hosts) if hosts or not partial else None,
+                observed_node_coverage="partial" if partial else "complete")
+
+
 def allocation_summary(rows, target):
-    """Count observed allocations in this selection, not distinct hosts or idle capacity."""
+    """Count observed allocations and hosts in this selection, not idle capacity."""
     active = []
     unresolved = missing_nodes = unclocked = 0
     latest = None
@@ -67,6 +108,7 @@ def allocation_summary(rows, target):
         ) if row.get(key) is not None}}
 
     return dict(scope="observed_allocations_all_pages", active_count=len(active),
+                **_observed_nodes(active, target, unresolved),
                 active_sample=[brief(row) for row in active[:8]], active_without_nodes=missing_nodes,
                 unresolved_count=unresolved, terminal_without_exit_time=unclocked,
                 latest_observed_exit=brief(latest) if latest else None, release_prediction_available=False)

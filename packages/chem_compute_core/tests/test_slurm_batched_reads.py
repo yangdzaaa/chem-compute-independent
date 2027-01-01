@@ -367,7 +367,7 @@ def test_project_allocation_overview_is_bound_across_pages(local_commands, tmp_p
 
     mod, cluster, env, transport = local_commands
     env["ROWS"] = "\n".join([
-        "1|cpu|vasp|lab|RUNNING|00:10|2|n[01-02]|/calc/1|(null)",
+        "1|cpu|vasp|lab|RUNNING|00:10|3|n[01-03]|/calc/1|(null)",
         "2|cpu|vasp|1234|RUNNING|00:20|1|n01|/calc/2|(null)",
         *(f"{j}|cpu|vasp|lab|PENDING|0|1|(Resources)|/calc/{j}|(null)" for j in range(3, 33)),
     ])
@@ -402,7 +402,10 @@ def test_project_allocation_overview_is_bound_across_pages(local_commands, tmp_p
     assert first["counts"] == {"running": 2, "pending": 30, "completed": 1, "cancelled": 1, "unknown": 1}
     assert summary["active_count"] == 2 and summary["unresolved_count"] == 1
     active = {row["job_id"]: row for row in summary["active_sample"]}
-    assert active["1"]["scheduler_login"] == "lab" and active["1"]["allocated_nodes"] == "n[01-02]"
+    assert active["1"]["scheduler_login"] == "lab" and active["1"]["allocated_nodes"] == "n[01-03]"
+    assert summary["observed_distinct_nodes"] == 3  # n01 shared by both allocations
+    assert summary["observed_node_coverage"] == "partial"  # job 35 unresolved
+    assert first["freshness"] == "current_poll" and active["1"]["observed_at"] == first["observed_at"]
     assert "scheduler_login" not in active["2"]
     latest = summary["latest_observed_exit"]
     assert latest["job_id"] == "34" and latest["status"] == "cancelled"
@@ -410,8 +413,26 @@ def test_project_allocation_overview_is_bound_across_pages(local_commands, tmp_p
     assert latest["scheduler_login"] == "lab" and latest["allocated_nodes"] == "n6"
     assert not summary["release_prediction_available"]
     second = invoke(offset=first["next_offset"], page_token=first["page_token"])
+    assert second["freshness"] == "cached_observation"
+    assert second["observed_at"] == first["observed_at"]
     assert second["allocation_summary"] == summary and second["reads"] == 0
     assert len(transport) == 1 and "JobIDRaw,End" in transport[0]
+
+
+def test_observed_node_union_scopes_shared_hosts_and_bounds_expansion():
+    mod = load_mcp_module("project_status_overview")
+
+    def running(site, nodes):
+        return dict(site=site, identity="matched", status="running", allocated_nodes=nodes)
+
+    rows = [running("east", "n[01-03,07],n01"), running("west", "n01")]
+    summary = mod.allocation_summary(rows, "multiple")
+    assert summary["observed_distinct_nodes"] == 5
+    assert summary["observed_node_coverage"] == "complete"
+    for nodes in (None, "n[1-999999999]", "rack[1-2]n[0-4]", "n[8-3]"):
+        unknown = mod.allocation_summary([running("east", nodes)], "east")
+        assert unknown["observed_distinct_nodes"] is None
+        assert unknown["observed_node_coverage"] == "partial"
 
 
 def test_controller_limit_is_not_a_terminal_exit(local_commands, tmp_path, monkeypatch):
