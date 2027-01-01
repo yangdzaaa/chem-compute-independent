@@ -1139,3 +1139,34 @@ def test_stream_static_review_keeps_only_matching_single_points(tmp_path, fitted
         assert list(partial["observations"]) == ["b"]
         refs["a"] = dict(refs["b"], task_id="ta")
         assert run(args)["static_observations"]["blocked"] == {"a": "energy_step_geometry_mismatch"}
+
+
+def test_prediction_window_filters_after_isolation_and_before_family_review(tmp_path, fitted):
+    rows = [candidate(k, 5) for k in "abc"]
+    # Both bridges lie outside the requested interval. They must still link
+    # a to b and quarantine the hidden relative of a known test row.
+    rows.extend([
+        candidate("bridge", 0) | dict(parent_id="pa", rotation_group="rb"),
+        candidate("known", 0) | dict(task_id="tref15", parent_id="linked"),
+        candidate("alias", 5) | dict(parent_id="linked"),
+    ])
+    raw = write_pool(tmp_path, rows + [candidate("z", 7)] * 1000, fitted)
+    whole = screen(raw, batch_size=87)
+    assert [p["sample_id"] for p in whole["top"]] == ["z", "a", "b"]
+    value = whole["top"][1]["prediction"]
+    window = dict(minimum=value, maximum=value)
+    filtered = screen(raw, prediction_window=window)
+    assert filtered["new_batches"] == 0 and filtered["reused_rows"] == 1006
+    assert [p["sample_id"] for p in filtered["top"]] == ["a", "b", "c"]
+    assert filtered["prediction_window_excluded_ids"] == 2
+    assert filtered["excluded_component_ids"] == 2
+    pin = dict(expected_ranking_file_sha256=filtered["ranking_file_sha256"], budget=2)
+    review = screen(raw, prediction_window=window, follow_up=pin)
+    assert review["follow_up"]["review_sample_ids"] == ["a", "c"]
+    with pytest.raises(ValueError, match="pinned_ranking"):
+        screen(raw, follow_up=pin)
+    with pytest.raises(ValueError, match="minimum_exceeds_maximum"):
+        screen(raw, prediction_window=dict(minimum=value, maximum=value-1))
+    empty = screen(raw, prediction_window=dict(minimum=-20, maximum=-10))
+    assert not empty["top"] and not empty["new_batches"]
+    assert screen(raw)["ranking_file_sha256"] == whole["ranking_file_sha256"]

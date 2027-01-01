@@ -83,6 +83,13 @@ class ReviewCursor(_Record):
     plan_sha256: _SHA
 
 
+class PredictionWindow(_Record):
+    """Closed interval for the arithmetic mean prediction, in the model's target units."""
+
+    minimum: float
+    maximum: float
+
+
 class StreamingRequest(_Record):
     source_path: str
     source_format: Literal["jsonl", "sqlite"] = Field(
@@ -96,6 +103,7 @@ class StreamingRequest(_Record):
     models: list[ForestFile] = Field(min_length=1, max_length=4)
     features: list[Column] = Field(min_length=1, max_length=512)
     direction: Literal["minimize", "maximize"]
+    prediction_window: PredictionWindow | None = None
     outside: Literal["explore", "exclude"]
     top_k: int = Field(ge=1, le=_MAX_PAGE)
     follow_up: PageReview | None = None
@@ -595,12 +603,20 @@ class _Index(_Record):
     conflicting_group_keys: int
     excluded_component_ids: int
     outside_or_unverified_ids: int
+    prediction_window_excluded_ids: int | None = Field(default=None, ge=0, exclude_if=lambda n: n is None)
     eligible_count: int = Field(ge=0)
     _small: bytes = PrivateAttr(default=b"")
 
 
+def _window_suffix(request: StreamingRequest) -> str:
+    # Score blocks depend only on the source and model. Never reuse ordering
+    # or a pinned page across distinct prediction windows.
+    window = request.prediction_window
+    return "-window-" + _digest(window.model_dump()) if window else ""
+
+
 def _index_name(request: StreamingRequest, start: int | None = None) -> str:
-    prefix = f"order-{_RANK_VERSION}-{request.direction}-{request.outside}"
+    prefix = f"order-{_RANK_VERSION}-{request.direction}-{request.outside}{_window_suffix(request)}"
     return prefix + (".meta" if start is None else f"-{start}.bin")
 
 
@@ -764,11 +780,21 @@ def _rank(
     if request.outside == "exclude":
         allowed += " AND e.support=0"
         eligible -= outside
+    # Keep all rows in the component graph, including out-of-window bridges.
+    bounds: tuple[float, ...] = ()
+    window_excluded = None
+    if window := request.prediction_window:
+        bounds = (window.minimum, window.maximum)
+        allowed += " AND e.score BETWEEN ? AND ?"
+        matched = db.execute("SELECT COUNT(*)" + allowed, bounds).fetchone()[0]
+        window_excluded = eligible - matched
+        eligible = matched
     order = "ASC" if request.direction == "minimize" else "DESC"
     cursor = db.execute(
         "SELECT e.line,e.offset,COUNT(*) OVER (PARTITION BY e.score)"
         + allowed
-        + f" ORDER BY e.score {order}, e.id ASC"
+        + f" ORDER BY e.score {order}, e.id ASC",
+        bounds,
     )
     checksum = hashlib.sha256()
     small = b""
@@ -800,6 +826,7 @@ def _rank(
         ).fetchone()[0],
         excluded_component_ids=blocked,
         outside_or_unverified_ids=outside,
+        prediction_window_excluded_ids=window_excluded,
         eligible_count=eligible,
     )
     index._small = small
@@ -932,7 +959,7 @@ def _ranking_name(request: StreamingRequest, result: JsonDict) -> str:
     suffix = "-lineage" if "training_label_provenance" in result else ""
     return (
         f"ranking-{_RANK_VERSION}{suffix}-{request.direction}-{request.outside}"
-        f"-{request.rank_offset}-{request.top_k}.json"
+        f"{_window_suffix(request)}-{request.rank_offset}-{request.top_k}.json"
     )
 
 
@@ -959,6 +986,8 @@ def _previous_page(
 def _screen(
     request: StreamingRequest, directory: PinnedOutputDirectory
 ) -> tuple[dict[str, object], _Progress]:
+    if request.prediction_window and request.prediction_window.minimum > request.prediction_window.maximum:
+        raise ValueError("prediction_window_minimum_exceeds_maximum")
     if request.follow_up and request.resume_review:
         raise ValueError("stream_review_cursor_conflict")
     reviewing = request.follow_up or request.resume_review
@@ -1000,6 +1029,7 @@ def _screen(
         label_context=model.label_context,
         **({"training_label_provenance": model.label_provenance} if model.label_provenance else {}),
         direction=request.direction,
+        **({"prediction_window": request.prediction_window.model_dump()} if request.prediction_window else {}),
         outside=request.outside,
         top_k=request.top_k,
     )

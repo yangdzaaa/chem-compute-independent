@@ -60,6 +60,8 @@ def tools() -> list[ToolSpec]:
                 "project directory. Each row requires sample_id, task_id, source_sha256, "
                 "material_id, parent_id, rotation_group and numeric values in features order. "
                 "Exact global top K after duplicate, conflict and known-group isolation. "
+                "Optional prediction_window selects the inclusive [minimum, maximum] of the mean "
+                "prediction in target units before ranking; not a validated confidence interval. "
                 "Use next_rank_offset as rank_offset for the next page, holding other filters fixed. "
                 "Optional follow_up reviews one candidate per family on a pinned page. "
                 "Replay next_call unchanged for more families within the remaining review budget. "
