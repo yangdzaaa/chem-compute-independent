@@ -493,6 +493,7 @@ class _ProjectTaskActions:
         include_call = any(path.partition(".")[0] == "next_call" for path in arguments.get("fields") or [])
 
         include_children = any(path.partition(".")[0] == "recovery_children" for path in arguments.get("fields") or [])
+        include_run = any(path.partition(".")[0] == "vasp_adsorption_run" for path in arguments.get("fields") or [])
         include_evidence = any(path.partition(".")[0] == "vasp_evidence" for path in arguments.get("fields") or [])
 
         def project_fields(row: dict[str, Any]) -> dict[str, Any]:
@@ -560,6 +561,8 @@ class _ProjectTaskActions:
                     if not start <= stamp < end:
                         return None
                     review["submission_time_ns"] = stamp
+            if include_run and view == "results" and not historical and row.get("engine") == "vasp":
+                row["vasp_adsorption_run"] = _store.vasp_adsorption_run(record, row)
             return project_fields(row)
 
         with project_authorization_scope(

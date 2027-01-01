@@ -794,6 +794,18 @@ def _history_values(record: Any, previous: Any, arguments: dict[str, Any], resul
                 if not key.startswith("_") and key not in {"task_card", "preparation_plan", "input_identity"}
             })),
         }
+        # The generated workdir can be unrelated to the directory imported
+        # for analysis. Keep the latter only on the matching local receipt.
+        if (action == "analyze" and result.get("output_origin") == "local_import"
+                and result.get("parser_contract") == "chem.compute.vasp.output.v2"):
+            source = arguments.get("vasp_output_dir") or result.get("workdir")
+            if source:
+                root = Path(record["project_root"])
+                with suppress(OSError, ValueError, RuntimeError):
+                    path = (root / Path(source).expanduser()).resolve().relative_to(root)
+                    record["operation_results"][action]["import_directory"] = path.as_posix()
+                    prior = (previous.get("operation_results") or {}).get(action) or {}
+                    meaningful |= prior.get("import_directory") != path.as_posix()
     if not meaningful:
         for key in ("event_id", "recorded_at_ns", "action"):
             record[key] = previous[key]

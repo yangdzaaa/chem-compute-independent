@@ -1599,3 +1599,58 @@ def test_geometry_preview_separates_unverified_job_and_unbound_endpoint(retained
     changed = call("project_recover", project_root=root, task_id="job-203", new_task_id="job-203-new",
                    recovery_mode="final_geometry", execute=False)
     assert "recovery_local_geometry_changed:CONTCAR" in changed["blockers"]
+
+
+def test_local_import_reopens_adsorption_runs_without_using_generated_workdir(retained_case, monkeypatch):
+    from packages.chem_compute_vasp.tests.test_adsorption_directory_series import _call, _inputs
+
+    case = retained_case
+    monkeypatch.setattr(load_mcp_module("mcp_project_results"), "lifecycle_delegate_tool", case.real_delegate)
+    tools = case.server.build_tools("compute")
+    expected = _inputs(case.project)
+
+    def invoke(action, **kwargs):
+        reply = case.server.invoke_mcp_tool("compute", "chem_compute_project_" + action, tools,
+                                            dict(project_root=str(case.project), **kwargs))
+        assert reply["call_status"] == "ok", reply.get("error")
+        return reply["payload"]
+
+    roles = ("clean_slab", "isolated_adsorbate", "slab_adsorbate")
+    for role in roles:
+        result = invoke("analyze", engine="vasp", backend="local", task_id=role, execute=True,
+                        vasp_output_dir=role)
+        assert result["status"] == "ok", result.get("blockers")
+        assert result["workdir"] != expected[role]["output_directory"]
+    tools = case.server.build_tools("compute")
+    hint = invoke("tasks", view="results", task_id=roles[0], fields=["vasp_evidence"])["task"]
+    field = hint["vasp_evidence"]["directory_check_field"]
+    query = dict(view="results", task_ids=list(roles), fields=[field, "metrics"])
+    page = invoke("tasks", **query)
+    assert len(page["tasks"]) == 3
+    args = dict(expected, isolated_reference_units=2)
+    for row in page["tasks"]:
+        role = row["task_id"]
+        evidence = row["vasp_adsorption_run"]
+        assert evidence["status"] == "files_match_at_lookup", evidence
+        assert row["metrics"]["diagnostic_summary"]["outcar_completed"]
+        assert not row["can_promote_to_success"]
+        run = evidence["run"]
+        assert "execution_evidence_ref" not in run
+        assert run["output_directory"] == expected[role]["output_directory"]
+        # The independent fixture supplies reference roles and execution evidence.
+        args[role] = dict(run, expected_atom_count=expected[role]["expected_atom_count"],
+                          execution_evidence_ref=expected[role]["execution_evidence_ref"])
+    assert _call(args)["report"]["adsorption_energy_ev"] == pytest.approx(-0.8)
+    path = case.project / "clean_slab/OUTCAR"
+    path.write_bytes(path.read_bytes().replace(b"-10.", b"-12."))
+    changed = invoke("tasks", **query, if_task_version=page["task_version"])
+    checks = {row["task_id"]: row["vasp_adsorption_run"] for row in changed["tasks"]}
+    assert checks["clean_slab"] == {"status": "recheck_import"}
+    assert "run" in checks["slab_adsorbate"]
+
+    incomplete = case.project / "partial"
+    incomplete.mkdir()
+    (incomplete / "OUTCAR").write_bytes(path.read_bytes())
+    invoke("analyze", engine="vasp", backend="local", task_id="partial", execute=True, vasp_output_dir="partial")
+    partial = invoke("tasks", view="results", task_id="partial", fields=[field])["task"]
+    assert partial[field] == {"status": "incomplete_import", "missing_or_empty": ["vasprun.xml", "CONTCAR"]}

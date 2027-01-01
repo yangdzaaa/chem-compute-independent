@@ -1155,6 +1155,47 @@ def partial_vasp_artifacts(record: JsonDict) -> JsonDict:
     return verified
 
 
+def vasp_adsorption_run(record: JsonDict, card: JsonDict) -> JsonDict:
+    """Opt-in, point-in-time directory check; never infer reference roles or execution provenance."""
+    from chem_compute_ops.output_identity import collected_file_identity
+
+    if (card.get("analysis_status") != "recorded" or record.get("output_origin") != "local_import"
+            or record.get("parser_contract") != "chem.compute.vasp.output.v2"
+            or card["next_action"] in {"monitor", "reconcile"}):
+        return {"status": "local_analysis_required"}
+    relative = record["operation_results"]["analyze"].get("import_directory")
+    if not isinstance(relative, str) or not relative or Path(relative).is_absolute() or ".." in Path(relative).parts:
+        return {"status": "import_directory_unbound"}
+    root = Path(record["project_root"])
+    directory = root / relative
+    files = safe_file_identity(record["output_identity"])
+    names = ["OUTCAR", "vasprun.xml", "CONTCAR"]
+    if "POSCAR" in files:
+        names.append("POSCAR")
+    missing = [name for name in names if not files.get(name, {}).get("bytes")]
+    if missing:
+        return {"status": "incomplete_import", "missing_or_empty": missing}
+    try:
+        assert_no_reparse_path(root, directory)
+        if "POSCAR" not in files and os.path.lexists(directory / "POSCAR"):
+            return {"status": "unrecorded_poscar"}
+        collected_file_identity({
+            "local_dir": str(directory),
+            "artifacts": [dict(files[name], name=name, local_path=name) for name in names],
+        }, project_root=root)
+    except (OSError, ValueError, RuntimeError):
+        return {"status": "recheck_import"}
+    return {
+        "status": "files_match_at_lookup", "tool": "vasp_real_adsorption_qualify",
+        "run": {
+            "task_id": record["task_id"], "run_label": record["task_id"], "output_directory": str(directory),
+            "expected_contcar_sha256": files["CONTCAR"]["sha256"],
+            **({"expected_poscar_sha256": files["POSCAR"]["sha256"]} if "POSCAR" in files else {}),
+        },
+        "still_required": ["role", "expected_atom_count", "execution_evidence_ref"],
+    }
+
+
 def vasp_evidence_files(record: JsonDict, card: JsonDict) -> JsonDict:
     """Diagnostic leads from this snapshot, not a terminal result or a retry manifest."""
     review = card["review"]
@@ -1190,6 +1231,7 @@ def vasp_evidence_files(record: JsonDict, card: JsonDict) -> JsonDict:
         checkpoints["next_tool"] = "vasp_restart_plan"
     return {
         "source_rechecked": False,
+        **({"directory_check_field": "vasp_adsorption_run"} if card.get("output_origin") == "local_import" else {}),
         "electronic_checkpoints": checkpoints,
         "structure": evidence("POSCAR" if static else "CONTCAR", alternatives=("vasprun.xml",)),
         "max_force": evidence("OUTCAR", "max_force_ev_per_ang", ("vasprun.xml",)),
