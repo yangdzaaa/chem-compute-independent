@@ -367,3 +367,88 @@ def test_variable_cell_projection_cannot_reuse_basis_from_cached_table(tmp_path,
     assert result["cursor_restored"]
     assert result["active_max_force_ev_per_ang"] is None
     assert result["max_force_ev_per_ang"] == stream_outcar_summary(path)["max_force_ev_per_ang"] == 3
+
+
+def test_native_spacing_keeps_observations_separate_from_present_day_inputs(tmp_path):
+    root = directory(tmp_path)
+    (root / "INCAR").write_text("NSW=0\nIBRION=-1\nKSPACING=0.3\n")
+    header = (
+        " vasp.6.3.2\n INCAR:\n  KSPACING = 0.3\n\n Grid dimensions derived from KSPACING:\n"
+        " generate k-points for: 3 3 3\n k-points NKPTS = 2\n"
+        " k-points in reciprocal lattice and weights: read from INCAR\n0 0 0 0.5\n"
+    )
+    path = root / "OUTCAR"
+    path.write_text(header + "0.33333333 0 0 0.5\n\n" + outcar())
+    result = assess_directory(root, spec(), stage="static")
+    measured = result["summary"]["static_kpoints"]
+    assert measured["observed_source"] == "INCAR.KSPACING"
+    assert measured["status"] == "consistent" and measured["reciprocal_points_checked"] == 2
+    assert measured["input_prediction"]["mesh"] == measured["observed_mesh"] == [3, 3, 3]
+    # Adding a matching explicit grid must not rewrite historical provenance.
+    (root / "KPOINTS").write_text("mesh\n0\nGamma\n3 3 3\n0 0 0\n")
+    changed = assess_directory(root, spec(), stage="static")
+    assert "outcar_kpoints_mismatch" in changed["blockers"]
+    assert changed["summary"]["static_kpoints"]["source_conflict"]
+    assert changed["summary"]["static_kpoints"]["coordinates_match"]
+    (root / "KPOINTS").rename(root / "archived")
+    (root / "INCAR").write_text("NSW=0\nIBRION=-1\nKSPACING=0.24\n")
+    adjusted = assess_directory(root, spec(), stage="static")["summary"]["static_kpoints"]
+    assert adjusted["input_mesh"] == adjusted["observed_mesh"]
+    assert adjusted["spacing_echo_conflict"] and adjusted["status"] == "mismatch"
+    (root / "INCAR").write_text("KSPACING=0.3\n")
+
+    def grid():
+        return stream_outcar_summary(path, health_options={}, buffer_bytes=128)["trajectory_health"]["kpoints"]
+
+    path.write_text(header)
+    partial = grid()
+    assert partial["status"] == "insufficient_evidence" and partial["reciprocal_points_read"] == 1
+    assert partial["outcar_nkpts"] == 2 and not partial["coordinate_table_complete"]
+    (root / "INCAR").rename(root / "input-not-retained")
+    assert grid()["observed_mesh"] == [3] * 3 and grid()["input_source"] is None
+    path.write_text(header + " vasp.6.3.2\n")
+    assert grid()["observed_mesh"] is None and grid()["observed_source"] is None
+
+
+def test_xml_generation_does_not_infer_sampling_source_from_default_parameters(tmp_path):
+    from chem_compute_vasp.text_output import stream_vasprun_summary
+
+    xml = tmp_path / "vasprun.xml"
+    generation = ('<generation param="Gamma"><v name="divisions">4 4 1</v>'
+                  '<v name="usershift">0.5 0 0</v></generation>')
+    start = '<modeling><parameters><i name="KSPACING">0.5</i></parameters><kpoints>'
+    end = '</kpoints></modeling>'
+    xml.write_text(start + generation + end)
+    grid = stream_vasprun_summary(xml, buffer_bytes=128)["kpoints_generation"]
+    assert grid["observed_mesh"] == [4, 4, 1] and grid["usershift"] == [0.5, 0, 0]
+    assert "observed_source" not in grid
+    xml.write_text(start + generation * 2 + end)
+    assert stream_vasprun_summary(xml)["kpoints_generation"]["status"] == "insufficient_evidence"
+    xml.write_text(start + generation)
+    assert "kpoints_generation" not in stream_vasprun_summary(xml)
+
+
+def test_project_grid_comparison_uses_sealed_plan_not_siblings(tmp_path):
+    from chem_compute_vasp.project_engine import VaspProjectEngine
+
+    root = directory(tmp_path)
+    (root / "INCAR").write_text("NSW=0\nIBRION=-1\nKSPACING=.3\n")
+    header = (
+        "Grid dimensions derived from KSPACING:\ngenerate k-points for: 3 3 3\n"
+        "NKPTS = 1\nk-points in reciprocal lattice and weights: read from INCAR\n0 0 0 1\n\n"
+    )
+    (root / "OUTCAR").write_text(header + outcar())
+    snapshot = {p.name: p.read_bytes() for p in root.iterdir()}
+    prediction = dict(mesh=[3, 3, 3], centering="Gamma", shift=[0, 0, 0], kspacing_inv_angstrom=.3)
+    check = {"incar_tags": {"NSW": 0, "KSPACING": .3}, "require_kspacing": True,
+             "task_family_check": {"details": {"sampling_review": prediction}}}
+    args = {"task_family": "static", "task_id": "sample", "_analysis_bytes": snapshot,
+            "_project_preparation_plan": {"check": check}}
+    (root / "KPOINTS").write_text("post-run\n0\nGamma\n4 4 4\n")
+    engine = VaspProjectEngine(None)
+    actual = engine.parse(root, args)["analysis_result"]["kpoints"]
+    assert actual["comparison_basis"] == "prepared_plan" and actual["status"] == "consistent"
+    prediction["mesh"] = [4, 4, 4]
+    mismatch = engine.parse(root, args)["analysis_result"]
+    assert "outcar_kpoints_mismatch" in mismatch["scientific_warnings"]
+    assert mismatch["kpoints"]["observed_mesh"] == [3, 3, 3]

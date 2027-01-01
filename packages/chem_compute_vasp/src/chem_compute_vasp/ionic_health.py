@@ -12,6 +12,7 @@ from statistics import mean
 from chem_compute_vasp.diagnostic_trends import _force_trend, contiguous_force_window
 from chem_compute_vasp.execution_settings import OutcarSettings, within_print_resolution
 from chem_compute_vasp.force_metrics import ForceMetrics
+from chem_compute_vasp.periodic_sampling import OutcarGrid, native_spacing_prediction
 from chem_compute_vasp.relaxation_progress import prefix_assessment, segment_progress
 from chem_compute_vasp.text_output import (
     _OUTCAR_MAGNETIZATION_RECORD,
@@ -20,7 +21,6 @@ from chem_compute_vasp.text_output import (
 )
 
 _WARNING = re.compile(r"\b(WARNING|BRMIX|ZBRENT|EDDDAV|ZHEGV|VERY BAD NEWS)\b", re.I)
-_GRID = re.compile(r"generate k-points for:\s*(\d+)\s+(\d+)\s+(\d+)", re.I)
 _RMS = re.compile(r"rms\(total\)\s*=\s*(\S+)")
 _RANKS = re.compile(r"running\s+(\d+)\s+mpi-ranks")
 _BAND = re.compile(r"distr:\s+one band on NCORE=\s*(\d+)")
@@ -263,9 +263,7 @@ class IonicHealth:
         self.segments = []
         self.frames = []
         self.warnings = Counter()
-        self.mesh = None
-        self.kpoints = None
-        self.reading_kpoints = False
+        self.grid = OutcarGrid()
         self.ionic = None
         self.previous = None
         self.previous_cell = None
@@ -351,17 +349,7 @@ class IonicHealth:
                         self._finish()
                         self.header_settings = OutcarSettings()
                     self.params[name] = value
-        if match := _GRID.search(line):
-            self.mesh = list(map(int, match.groups()))
-        if "k-points in reciprocal lattice and weights:" in line:
-            self.reading_kpoints = True
-            self.kpoints = []
-        elif self.reading_kpoints:
-            values = [_number(x) for x in line.split()]
-            if len(values) == 4 and None not in values:
-                self.kpoints.append(values[:3])
-            else:
-                self.reading_kpoints = False
+        self.grid.consume(line)
         if match := _WARNING.search(line):
             self.warnings[match[1].upper()] += 1
         if iteration:
@@ -578,43 +566,39 @@ class IonicHealth:
         self.frames.append(row)
         self.bound = row
 
-    def verify_grid(self, path):
-        result = {"status": "insufficient_evidence", "observed_mesh": self.mesh}
-        if not path.is_file() or self.mesh is None:
-            return result
-        try:
-            from pymatgen.io.vasp.inputs import Kpoints
+    def verify_grid(self, path, structure):
+        # This is a comparison with the local deck, not proof of submitted bytes.
+        if path.is_symlink():
+            return self.grid.compare(None, None)
+        if path.is_file():
+            try:
+                from pymatgen.io.vasp.inputs import Kpoints
 
-            expected = Kpoints.from_file(path)
-        except (OSError, IndexError, ValueError, TypeError, ImportError):
-            return result
-        if expected.num_kpts != 0 or expected.style.name not in {"Gamma", "Monkhorst"}:
-            return result
-        result.update(
-            input_mesh=list(expected.kpts[0]),
-            input_shift=list(expected.kpts_shift),
-            input_centering=expected.style.name,
-        )
-        if result["input_mesh"] != self.mesh:
-            result["status"] = "mismatch"
-        elif self.kpoints:
-            # OUTCAR prints reciprocal coordinates to eight decimal places.
-            # Odd Monkhorst-Pack and Gamma grids are physically indistinguishable.
-            offsets = [
-                s + (0.5 if expected.style.name == "Monkhorst" and n % 2 == 0 else 0)
-                for s, n in zip(expected.kpts_shift, self.mesh, strict=True)
-            ]
-            matches = all(
-                abs(math.remainder(x * n - s, 1)) <= n * 5.01e-9
-                for point in self.kpoints
-                for x, n, s in zip(point, self.mesh, offsets, strict=True)
-            )
-            result.update(
-                status="consistent" if matches else "mismatch",
-                reciprocal_points_checked=len(self.kpoints),
-                scope="mesh and observed reciprocal coordinates, not irreducible weights",
-            )
-        return result
+                expected = Kpoints.from_file(path)
+                if expected.num_kpts == 0 and expected.style.name in {"Gamma", "Monkhorst"}:
+                    return self.grid.compare({
+                        "mesh": list(expected.kpts[0]), "shift": list(expected.kpts_shift),
+                        "centering": expected.style.name,
+                    }, "KPOINTS")
+            except (OSError, IndexError, ValueError, TypeError, ImportError):
+                pass
+            return self.grid.compare(None, "KPOINTS")
+        incar = path.with_name("INCAR")
+        try:
+            if (path.exists() or incar.is_symlink() or not incar.is_file() or incar.stat().st_size > 2_000_000):
+                return self.grid.compare(None, None)
+            raw = incar.read_bytes()
+            if b"KSPACING" not in raw.upper():
+                return self.grid.compare(None, None)
+            if structure.is_symlink() or not structure.is_file() or structure.stat().st_size > 8_000_000:
+                return self.grid.compare(None, None)
+            from pymatgen.io.vasp.inputs import Poscar
+
+            atoms = Poscar.from_str(structure.read_text(encoding="utf-8")).structure
+            prediction = native_spacing_prediction(raw, atoms.lattice.matrix.tolist(), atoms.frac_coords.tolist())
+        except (OSError, IndexError, ValueError, TypeError, ImportError, OverflowError):
+            return self.grid.compare(None, None)
+        return self.grid.compare(prediction, "INCAR.KSPACING")
 
     def result(self, forces, directory, structure=None):
         latest = bool(forces.latest_complete and self.bound is not None)
@@ -637,7 +621,8 @@ class IonicHealth:
             }
         self._finish()
         remaining, advice = prefix_assessment(self.segments[-1] if current else None, latest)
-        grid = self.verify_grid(directory / "KPOINTS")
+        grid = self.verify_grid(directory / "KPOINTS", structure or directory / "POSCAR")
+        grid["comparison_basis"] = "current_files" if grid["input_source"] else None
         reference = None
         if self.reference and grid["status"] != "mismatch":
             import numpy as np

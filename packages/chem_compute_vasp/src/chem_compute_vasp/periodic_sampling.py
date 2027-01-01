@@ -172,3 +172,110 @@ def native_spacing_prediction(
         "kspacing_inv_angstrom": spacing, "kgamma": center == "Gamma", "kgamma_default": "KGAMMA" not in tags,
         "mode": center, **grid,
     }
+
+
+class OutcarGrid:
+    """Read primary regular-grid evidence, independently of today's input files."""
+
+    def __init__(self) -> None:
+        self._reset()
+
+    def _reset(self) -> None:
+        self.mesh: list[int] | None = None
+        self.source: str | None = None
+        self.nkpts: int | None = None
+        self.points: list[list[float]] = []
+        self.reading = False
+        self.closed = False
+        self.echo = False
+        self.spacing: float | None = None
+
+    def consume(self, line: str) -> None:
+        if line.lstrip().lower().startswith("vasp."):
+            self._reset()
+        if line.strip() == "INCAR:":
+            self.echo = True
+        elif self.echo:
+            if "=" not in line:
+                self.echo = False
+            elif match := re.match(r"\s*KSPACING\s*=\s*([^!#;\s]+)", line, re.I):
+                try:
+                    value = float(match[1].upper().replace("D", "E"))
+                    self.spacing = value if math.isfinite(value) and value > 0 else None
+                except ValueError:
+                    self.spacing = None
+        if "Grid dimensions derived from KSPACING:" in line:
+            self.source = "INCAR.KSPACING"
+        elif "Grid dimensions read from file:" in line:
+            self.source = "KPOINTS"
+        if "k-points" in line.lower() and (match := re.search(
+            r"generate k-points for:\s*(\d{1,10})\s+(\d{1,10})\s+(\d{1,10})\b", line, re.I,
+        )):
+            mesh = list(map(int, match.groups()))
+            self.mesh = mesh if min(mesh) else None
+            self.points.clear()
+            self.nkpts = None
+            self.closed = False
+        if "NKPTS" in line and (match := re.search(r"\bNKPTS\s*=\s*(\d{1,10})\b", line)):
+            self.nkpts = int(match[1])
+        if "k-points in reciprocal lattice and weights:" in line:
+            self.reading = True
+            self.closed = False
+            self.points.clear()
+        elif self.reading:
+            fields = line.split()
+            if len(fields) == 4:
+                try:
+                    values = [float(x.upper().replace("D", "E")) for x in fields]
+                    if all(math.isfinite(x) for x in values):
+                        self.points.append(values[:3])
+                        return
+                except ValueError:
+                    pass
+            self.reading = False
+            self.closed = not fields
+
+    def compare(self, expected: Mapping[str, Any] | None, source: str | None) -> dict[str, Any]:
+        count = len(self.points)
+        complete = bool(count and (count == self.nkpts if self.nkpts is not None else self.closed))
+        result: dict[str, Any] = {
+            "status": "insufficient_evidence", "observed_mesh": self.mesh,
+            "observed_source": self.source, "input_source": source,
+            "outcar_nkpts": self.nkpts, "reciprocal_points_read": count,
+            "coordinate_table_complete": complete,
+        }
+        if self.spacing is not None:
+            result["outcar_incar_echo_kspacing_inv_angstrom"] = self.spacing
+        if source and self.source and source != self.source:
+            result.update(status="mismatch", source_conflict=True)
+        if not expected or not expected.get("mesh"):
+            return result
+        center = expected.get("centering") or expected.get("mode")
+        mesh, shift = expected["mesh"], expected["shift"]
+        result.update(input_mesh=mesh, input_shift=shift, input_centering=center)
+        if source == "INCAR.KSPACING" and "kspacing_inv_angstrom" in expected:
+            result["input_prediction"] = expected
+            if (self.spacing is not None and self.source == source
+                    and not math.isclose(self.spacing, expected["kspacing_inv_angstrom"], rel_tol=1e-12)):
+                result.update(status="mismatch", spacing_echo_conflict=True)
+        if self.mesh is None:
+            return result
+        if mesh != self.mesh:
+            result.update(status="mismatch", mesh_conflict=True)
+        elif count:
+            # Coordinates are printed to 8 places. Odd MP and Gamma are equivalent.
+            offsets = [
+                s + (0.5 if center == "Monkhorst" and n % 2 == 0 else 0)
+                for s, n in zip(shift, mesh, strict=True)
+            ]
+            matches = all(
+                math.isfinite(x * n) and abs(math.remainder(x * n - s, 1)) <= n * 5.01e-9
+                for point in self.points for x, n, s in zip(point, mesh, offsets, strict=True)
+            )
+            result.update(reciprocal_points_checked=count, coordinates_match=matches,
+                          scope="mesh and observed reciprocal coordinates, not irreducible weights")
+            if not matches:
+                result["status"] = "mismatch"
+            elif complete and result["status"] != "mismatch":
+                result["status"] = "consistent"
+        return result

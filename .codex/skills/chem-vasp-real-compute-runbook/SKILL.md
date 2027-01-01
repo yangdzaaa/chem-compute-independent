@@ -127,6 +127,14 @@ Use the database task reference returned by MCP for continuation and audit. Quer
 {"server":"vasp","tool":"vasp_input_bundle_compile","arguments":{"workdir":"/path/to/fresh","poscar_path":"/path/to/POSCAR","task_family":"static","periodic_boundary_flags":[true,true,false],"kpoints_strategy":"kspacing","incar_overrides":{"KSPACING":"0.30","KGAMMA":".FALSE."},"defer_potcar":true,"write":false}}
 ```
 
+问“这次实际用了什么网格”时，读 `vasp_diagnose_convergence.trajectory_health.kpoints`。看 OUTCAR 的 `observed_mesh`、`observed_source` 和 `outcar_nkpts`（不可约点数与全网格不同），不要拿预测代替。核对 `comparison_basis`：诊断对照当前输入，原生项目 `chem_compute_project_analyze.analysis_result.kpoints` 对照准备记录。即使网格相同，若来源冲突也要复核封存输入。坐标表截断或来源不明时，保留已读数据，不断言原文件相同或计算已收敛。
+
+仅有 XML 时按下例查看 `kpoints_generation`，它反映规则网格记录而非输入文件来源。不能从 XML 参数区的默认 KSPACING 断言曾使用该标签。同目录有完整 OUTCAR 时可附加 `compare_local_outputs=true` 检查网格维度冲突。
+
+```json mcp=vasp_parse_vasprun case=observed_sampling
+{"server":"vasp","tool":"vasp_parse_vasprun","arguments":{"path":"/path/to/vasprun.xml"}}
+```
+
 态密度用 `task_family=dos` 明确请求规则网格。能带用 `band` 并独立核对路径。内置模板的 `method_defaults` 分别为 `vasp.mesh_dos.v1` 和 `vasp.fixed_density_line.v1`。两者默认 ICHARG=11、LCHARG 关闭，显式设置以最终 INCAR 为准。低维线模式遇到 `low_dimensional_line_path_requires_periodic_axis_review` 时，不会自动套用三维路径，也不能用态密度网格代替能带路径。
 
 按 [VASP 线模式](https://vasp.at/wiki/KPOINTS) 逐段提供两个端点。下例仅演示 b、c 周期，路径 Γ→Y→M。连续两段要重复公共端点，段内点数含两端。坐标为倒格矢分量，真空向保持零。路径与标签须针对实际晶胞核实。

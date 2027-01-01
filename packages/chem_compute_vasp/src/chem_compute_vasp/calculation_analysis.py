@@ -1260,7 +1260,7 @@ def assess_directory(
         capture_initial_geometry=stage == "frequency",
         require_observed_lattice=allow_cell_change,
         history_limit=1 if stage == "static" else None,
-        health_options=spec if stage == "relax" else {} if kpoints in inputs else None,
+        health_options=spec if stage == "relax" else {} if kpoints in inputs or "KSPACING" in values else None,
         observe=consume, source_out=identity,
     )
     electronic = electronic_snapshot(identity)

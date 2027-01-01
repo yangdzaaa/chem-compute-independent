@@ -16,6 +16,7 @@ from chem_compute_core.log_stream import scan_text_log
 
 from chem_compute_vasp.execution_settings import MAX_SETTING_LENGTH, METHOD_TAGS, XmlSettings
 from chem_compute_vasp.force_metrics import ForceMetrics, poscar_free_mask
+from chem_compute_vasp.periodic_sampling import OutcarGrid
 from chem_compute_vasp.walltime_monitor import parse_outcar_loop_seconds
 
 JsonDict = dict[str, Any]
@@ -367,6 +368,7 @@ def stream_outcar_summary(
     capture_frequency_rows: bool = False,
     project_lattice_forces: bool = True,
     health_options: JsonDict | None = None,
+    grid_observer: OutcarGrid | None = None,
     contents: bytes | None = None,
     history_limit: int | None = None,
     include_final_force_vectors: bool = False,
@@ -381,7 +383,7 @@ def stream_outcar_summary(
             capture_initial_geometry=capture_initial_geometry,
             capture_frequency_rows=capture_frequency_rows,
             project_lattice_forces=project_lattice_forces,
-            health_options=health_options,
+            health_options=health_options, grid_observer=grid_observer,
             history_limit=history_limit,
             include_final_force_vectors=include_final_force_vectors,
             require_observed_lattice=require_observed_lattice,
@@ -433,6 +435,7 @@ def outcar_collector(
     capture_frequency_rows: bool = False,
     project_lattice_forces: bool = True,
     health_options: JsonDict | None = None,
+    grid_observer: OutcarGrid | None = None,
     history_limit: int | None = None,
     checkpoint: JsonDict | None = None,
     include_final_force_vectors: bool = False,
@@ -548,8 +551,9 @@ def outcar_collector(
                     and (relaxation is None or (
                         relaxation.cell_rows is None and not relaxation.reading_input_positions
                     ))
+                    and not (grid_observer and grid_observer.reading)
                     and (health is None or not (
-                        health.reading_kpoints or health.reading_moments or health.header_settings.in_echo
+                        health.grid.reading or health.reading_moments or health.header_settings.in_echo
                     ))
                     and not line.strip(" \t0123456789.+-EeDd")):
                 if relaxation is not None:
@@ -569,6 +573,8 @@ def outcar_collector(
                     initial_counts[:] = [int(n) for n in counts[1].split()]
             if "=" in line:
                 collect_ionic_settings(line, summary["ionic_settings"])
+            if grid_observer is not None:
+                grid_observer.consume(line)
             cycles.consume_line(line)
             if "Iteration" in line and cycles.ITERATION.search(line):
                 summary["ionic_energy_records"] = {}
@@ -832,6 +838,7 @@ def stream_vasprun_summary(
     recent_free_energies: deque[float | None] = deque(maxlen=2)
     executed_settings: JsonDict = {}
     method_settings = XmlSettings()
+    generation: JsonDict = {}
     ordered_species: list[str] = []
     reading_atoms = False
     species_cell = False
@@ -859,6 +866,15 @@ def stream_vasprun_summary(
         if not stack:
             result["xml_root_seen"] = name == "modeling"
         stack.append(name)
+        if stack == ["modeling", "kpoints", "generation"]:
+            if generation:
+                generation["ambiguous"] = True
+            generation["centering"] = attributes.get("param", "")[:40]
+        if (stack == ["modeling", "kpoints", "generation", "v"]
+                and attributes.get("name") in {"divisions", "usershift"}):
+            setting_key = attributes["name"]
+            setting_parts.clear()
+            setting_length = 0
         if inspect_spectra and name == "r":
             if stack[:4] == ["modeling", "calculation", "eigenvalues", "array"]:
                 spectral_table = "eigenvalues"
@@ -981,7 +997,19 @@ def stream_vasprun_summary(
             reading_version = False
         if name in {"i", "v"} and setting_key is not None:
             setting = "".join(setting_parts).strip()
-            method_settings.record(stack[1], setting_key, setting)
+            if stack[1] == "kpoints":
+                values = [_finite_outcar_energy_number(token) for token in setting.split()]
+                if setting_key in generation or len(values) != 3 or None in values:
+                    generation["ambiguous"] = True
+                elif setting_key == "divisions":
+                    if all(x.is_integer() and 0 < x <= 2**31 - 1 for x in values):
+                        generation["divisions"] = [int(x) for x in values]
+                    else:
+                        generation["ambiguous"] = True
+                else:
+                    generation["usershift"] = values
+            else:
+                method_settings.record(stack[1], setting_key, setting)
             if stack[1] == "parameters" and setting_key in {
                 "NELM", "NSW", "IBRION", "ISIF", "EDIFFG", "ISMEAR", "SIGMA", "LEPSILON", "ENCUT", "ENMAX",
             }:
@@ -1073,6 +1101,16 @@ def stream_vasprun_summary(
     if not parse_error:
         result.update(method_settings.snapshot())
     result["status"] = "ok" if not parse_error and not result["truncated"] else "BLOCK"
+    if generation and result["status"] == "ok":
+        # KGAMMA and KSPACING in parameters may be defaults overridden by KPOINTS.
+        if generation.get("ambiguous") or not generation.get("divisions"):
+            result["kpoints_generation"] = {"status": "insufficient_evidence"}
+        else:
+            result["kpoints_generation"] = {
+                "status": "observed", "observed_mesh": generation["divisions"],
+                "centering": generation["centering"], "usershift": generation.get("usershift"),
+                "scope": "vasprun.xml kpoints/generation, not input source or irreducible weights",
+            }
     if ionic_steps is not None:
         from chem_compute_vasp.diagnostic_trends import _force_trend
 

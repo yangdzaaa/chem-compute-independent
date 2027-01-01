@@ -32,6 +32,7 @@ from chem_compute_vasp.input_validation import (
 from chem_compute_vasp.live_log import OszicarSteps
 from chem_compute_vasp.parse import VaspRealOutputDirectoryRequest, parse_vasp_real_output_directory
 from chem_compute_vasp.periodic_sampling import (
+    OutcarGrid,
     grid_problems,
     kspacing_review,
     native_spacing_prediction,
@@ -284,6 +285,8 @@ def _setting_text(value: object) -> str:
 def _execution_conflicts(summary: dict[str, Any]) -> list[str]:
     conflicts = summary.get("method_check", {}).get("conflicts", ())
     issues = set(summary.get("terminal_energy_review", {}).get("blockers", []))
+    if summary.get("kpoints", {}).get("status") == "mismatch":
+        issues.add("outcar_kpoints_mismatch")
     issues.update("effective_setting_mismatch:" + item["tag"] for item in conflicts)
     return sorted(issues)
 
@@ -477,7 +480,7 @@ def _static_parent_observation(prepared: dict[str, Any], contents: dict[str, byt
 class VaspProjectEngine(NativeProjectEngine):
     engine_id = "vasp"
     adapter_version = "chem.compute.vasp.native-project.v1"
-    analysis_version = "vasp.output.real_directory.v2.native-method.v6"
+    analysis_version = "vasp.output.real_directory.v2.native-method.v7"
     analysis_reads_bytes = True
     analysis_input_files = ("POSCAR",)
     capabilities: ClassVar[dict[str, Any]] = {
@@ -819,11 +822,13 @@ class VaspProjectEngine(NativeProjectEngine):
             contents=contents, method_out=xml if review else None,
         )
         payload = package.model_dump(mode="json")
+        grid = OutcarGrid()
+
         summary = stream_outcar_summary(
             workdir / "OUTCAR", poscar_path=workdir / "POSCAR", contents=contents.get("OUTCAR"),
             capture_relaxation_step=(family in _RELAXATION_FAMILIES or bound_static) and bool(contents.get("OUTCAR")),
             capture_initial_geometry=family in _FREQUENCY_FAMILIES and bool(prepared.get("parent_geometry")),
-            observe=log.consume if review else None,
+            observe=log.consume if review else None, grid_observer=grid,
         )
         scalars = project_endpoint_scalars(
             summary, prepared_settings=prepared.get("incar_tags") if family in _FREQUENCY_FAMILIES else None,
@@ -832,6 +837,11 @@ class VaspProjectEngine(NativeProjectEngine):
             "convergence": payload["parsed_result"]["data"].get("convergence_summary"),
             "scientific_warnings": list(payload.get("parser_quality_gate", {}).get("blockers") or []),
             "qualification_ceiling": "not_qualified"}
+        if contents.get("OUTCAR"):
+            prediction = prepared.get("task_family_check", {}).get("details", {}).get("sampling_review")
+            source = "INCAR.KSPACING" if prepared.get("require_kspacing") else "KPOINTS" if prepared.get("kpoints_style") else None
+            summary["kpoints"] = grid.compare(prediction, source)
+            summary["kpoints"]["comparison_basis"] = "prepared_plan" if source else None
         if review:
             from chem_compute_vasp.calculation_analysis import check_executed_method
 
@@ -867,6 +877,8 @@ class VaspProjectEngine(NativeProjectEngine):
                 analysis["scientific_warnings"].extend(
                     observation.get("endpoint_checks", {}).get("blockers", [])
                 )
+        if "kpoints" in summary:
+            analysis["kpoints"] = summary.pop("kpoints")
         if bound_static:
             analysis["parent_geometry_observation"] = _static_parent_observation(prepared, contents, summary)
         if review:

@@ -198,6 +198,7 @@ def _compare_xml_outputs(directory: Path, xml: JsonDict, groups: JsonDict) -> Js
     from chem_compute_core.log_stream import scan_text_log
     from chem_compute_vasp.force_metrics import max_mobile_force, poscar_free_mask
     from chem_compute_vasp.live_log import OszicarSteps
+    from chem_compute_vasp.periodic_sampling import OutcarGrid
     from pymatgen.io.vasp.inputs import Poscar
 
     frame = xml["last_complete_ionic_frame"]
@@ -216,11 +217,15 @@ def _compare_xml_outputs(directory: Path, xml: JsonDict, groups: JsonDict) -> Js
     active_force = None
     force_groups = {}
     method_check = None
+    grid = OutcarGrid()
     try:
         log = OutcarSettings()
         source = stream_outcar_summary(directory / "OUTCAR", capture_relaxation_step=True, history_limit=1,
                                        project_lattice_forces=True, include_final_force_vectors=True,
-                                       observe=log.consume)
+                                       observe=log.consume, grid_observer=grid)
+        xml_mesh = xml.get("kpoints_generation", {}).get("observed_mesh")
+        if xml_mesh and grid.mesh and xml_mesh != grid.mesh:
+            issues.append("xml_outcar_kpoints_mesh_mismatch")
         digests["OUTCAR"] = source["source_sha256"]
         incar_path = directory / "INCAR"
         declared = None
@@ -399,7 +404,7 @@ def _compare_xml_outputs(directory: Path, xml: JsonDict, groups: JsonDict) -> Js
     if electronic["status"] != "converged" and ionic and "blockers" in ionic:
         ionic["blockers"].append("final_electronic_or_artifact_alignment_unverified")
     return {"status": "attention" if issues else "consistent", "issues": issues, "source_sha256": digests,
-            "method_check": method_check,
+            "method_check": method_check, "outcar_grid": grid.compare(None, None),
             "electronic_cycles": source.get("electronic_cycles"), "ionic_stop": source.get("ionic_stop"),
             "ionic_stop_review": ionic, "final_electronic_review": electronic, "force_groups": force_groups,
             "outcar_last_reported_total_moment_mu_b": None if issues else source.get("last_reported_total_moment_mu_b"),
@@ -627,7 +632,7 @@ def vasp_diagnose_convergence(arguments: JsonDict, *, observe_outcar: Callable[[
         action = _outcar_progress_action(health)
     if health and health["kpoints"]["status"] == "mismatch" and failure_class != "disk_full":
         failure_class = "outcar_kpoints_mismatch"
-        action = "compare KPOINTS and submitted input hashes to the OUTCAR grid before accepting"
+        action = "compare INCAR KSPACING, KPOINTS presence and submitted hashes with the OUTCAR grid before accepting"
     elif (
         health
         and any(s["nonconverged_steps"] for s in health["segments"])
