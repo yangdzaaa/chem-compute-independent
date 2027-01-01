@@ -464,6 +464,9 @@ def tools() -> list[ToolSpec]:
                 " With acquisition or joint selection, top-level selection_structures takes the original DOS"
                 " workdir and samples plus explicit preview settings. Its receipt binds each selected POSCAR"
                 " to canonical and read-only VASP preview calls, never execution."
+                " For candidates.follow_up set selection_structures.samples=mixed_csv, workdir and"
+                " expected_plan_sha256 from candidate_table.follow_up, with relative poscar_path and"
+                " exact POSCAR structure_sha256 in the original training CSV."
                 " Include additional_sources for other DOS workdirs; multiple batches rehash only selected XML."
                 " For same-pool matrix or joint feedback, add feedback.next_round={} to carry holds and"
                 " unallocated budget forward. Reuse receipt.next_round.parameters with the original rows"
@@ -1022,10 +1025,15 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                             receipt = candidate_view(receipt, table_audit, raw.get("page_offset", 0))
                         receipt = dict(receipt, reopened_training=restored)
                     if "selection_structures" in arguments:
-                        plan = receipt.get("acquisition" if grouped else "plan")
-                        if not plan:
-                            raise ValueError("selected_structures_require_acquisition")
                         options = SelectionStructures.model_validate(arguments["selection_structures"])
+                        if options.samples == "mixed_csv":
+                            plan = receipt.get("candidate_table", {}).get("follow_up")
+                            if not plan:
+                                raise ValueError("mixed_csv_requires_nonempty_follow_up")
+                        else:
+                            plan = receipt.get("acquisition" if grouped else "plan")
+                            if not plan:
+                                raise ValueError("selected_structures_require_acquisition")
                         receipt = dict(receipt, selection_structures=selected_structures(project, raw, plan, options))
                     return _preview_result(
                         operation, mode, receipt=receipt,

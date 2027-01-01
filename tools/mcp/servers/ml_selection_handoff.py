@@ -32,8 +32,14 @@ class SelectionSource(BaseModel):
     )
 
 
-class SelectionStructures(SelectionSource):
-    """Reuse the original DOS samples and give explicit settings for a preview only."""
+class SelectionStructures(BaseModel):
+    """Reuse original DOS samples or the pinned mixed CSV. Preview only."""
+
+    model_config = SelectionSource.model_config
+    workdir: str
+    samples: Annotated[list[JsonDict], Field(min_length=1)] | DosRequestRef | Literal["mixed_csv"] = Field(
+        description="Original DOS samples/request or mixed_csv for follow_up with a pinned plan and POSCARs.",
+    )
 
     additional_sources: list[SelectionSource] = Field(
         default_factory=list,
@@ -167,6 +173,21 @@ def _prepare(
         if observed != metadata["species"] or observed != metadata["ordered_elements"]:
             raise _SelectionIssue("adsorbate_atom_mismatch")
 
+    return dict(
+        selection=choice, structure_sha256=sha, atom_order_sha256=digest(symbols),
+        atom_count=len(symbols), selective_dynamics=structure["selective_dynamics"],
+        site_atoms=resolved, metadata=metadata, descriptor_method=source["method"],
+        resolved_sites=source["resolved_sites"],
+        descriptor_task_verified=(
+            checks.get("task_identity_verified") is True and source.get("task_id_verified") is True
+        ),
+        **_preview_calls(project, path, key, sha, plan_sha, settings),
+    )
+
+
+def _preview_calls(
+    project: Path, path: Path, key: str, sha: str, plan_sha: str, settings: JsonDict,
+) -> JsonDict:
     stem = project / "selection-preview" / plan_sha / digest([key, sha, settings])
     assert_no_reparse_path(project, stem)
     canonical = dict(
@@ -178,16 +199,58 @@ def _prepare(
         write=False, defer_potcar=True, prefer_vaspkit=False,
     )
     return dict(
-        selection=choice, structure_sha256=sha, atom_order_sha256=digest(symbols),
-        atom_count=len(symbols), selective_dynamics=structure["selective_dynamics"],
-        site_atoms=resolved, metadata=metadata, descriptor_method=source["method"],
-        resolved_sites=source["resolved_sites"],
-        descriptor_task_verified=(
-            checks.get("task_identity_verified") is True and source.get("task_id_verified") is True
-        ),
         canonical_call=dict(server="structure", tool="structure_prepare_canonical_package", arguments=canonical),
         preview_call=dict(server="vasp", tool="vasp_input_bundle_compile", arguments=preview),
     )
+
+
+def _mixed_preview(
+    project: Path, plan: JsonDict, options: SelectionStructures, settings: JsonDict,
+) -> JsonDict:
+    """Only the freshly recomputed, hash-pinned shortlist may supply file references."""
+    from servers.ml_reopen import _structure_reader
+
+    if not options.expected_plan_sha256 or options.additional_sources:
+        raise ValueError("mixed_csv_requires_expected_plan_sha256_and_single_workdir")
+    if plan["status"] != "review_only" or not plan["selected"]:
+        raise ValueError("mixed_csv_requires_nonempty_follow_up")
+    root = _workdir(project, options.workdir)
+    read = _structure_reader(project)
+    items, blocked = {}, {}
+    for choice in plan["selected"]:
+        key = choice["sample_id"]
+        try:
+            if not choice["poscar_path"] or not choice["structure_sha256"]:
+                raise _SelectionIssue("mixed_csv_poscar_path_and_structure_sha256_required")
+            relative = Path(choice["poscar_path"])
+            if relative.is_absolute() or ".." in relative.parts or relative.name.upper().startswith("POTCAR"):
+                raise _SelectionIssue("invalid_local_attachment")
+            path = root / relative
+            sha = choice["structure_sha256"]
+            structure = read(str(path), sha)
+            symbols = [symbol for symbol, n in zip(structure["symbols"], structure["counts"], strict=True)
+                       for _ in range(n)]
+            if choice.get("element") and choice["element"] not in symbols:
+                raise _SelectionIssue("selected_element_not_in_poscar")
+            items[key] = dict(
+                selection=choice, structure_sha256=sha, atom_order_sha256=digest(symbols),
+                atom_count=len(symbols), selective_dynamics=structure["selective_dynamics"],
+                structure_fingerprint=structure["structure_fingerprint"], descriptor_task_verified=False,
+                **_preview_calls(project, path, key, sha, plan["plan_sha256"], settings),
+            )
+        except _SelectionIssue as exc:
+            blocked[key] = str(exc)
+        except (AuthorizationTicketRootPolicyError, OSError):
+            blocked[key] = "structure_path_unavailable"
+        except (KeyError, TypeError, ValueError, ArithmeticError) as exc:
+            blocked[key] = ("structure_digest_mismatch" if str(exc) == "candidate_poscar_digest_mismatch"
+                            else "invalid_mixed_csv_structure")
+    result = dict(
+        plan_sha256=plan["plan_sha256"], pool_sha256=plan["pool_sha256"], artifact_sha256=plan["artifact_sha256"],
+        items=items, blocked=blocked, submission_requested=False, preview_only=True, source_xml_reread=False,
+        scope="Pinned POSCAR bytes only; correspondence to descriptors and label method not independently verified.",
+    )
+    return dict(result, handoff_sha256=digest(result))
 
 
 def selected_structures(
@@ -200,6 +263,8 @@ def selected_structures(
     settings = options.model_dump(
         exclude={"workdir", "samples", "expected_plan_sha256", "additional_sources"}, exclude_unset=True,
     )
+    if options.samples == "mixed_csv":
+        return _mixed_preview(project, plan, options, settings)
     matrices = raw.get("feature_matrices") or [raw.get("feature_matrix")]
     datasets = raw.get("datasets") or [raw.get("dataset")] * len(matrices)
     sources = {
@@ -207,7 +272,7 @@ def selected_structures(
         for matrix, data in zip(matrices, datasets, strict=True) if data
         for src in matrix["provenance"]
     }
-    batches = [options, *options.additional_sources]
+    batches = [SelectionSource(workdir=options.workdir, samples=options.samples), *options.additional_sources]
     saved = any(isinstance(b.samples, DosRequestRef) for b in batches)
     if saved and not options.expected_plan_sha256:
         raise ValueError("saved_dos_request_requires_expected_plan_sha256")

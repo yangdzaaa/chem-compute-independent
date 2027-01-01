@@ -1,17 +1,20 @@
 """Grouped mixed-table follow-up through a saved MCP result, not an electronic plan."""
 
+from hashlib import sha256
 from pathlib import Path
 
 import pytest
 from chem_compute_core.runtime_support import JsonDict
 from chem_compute_ml.matrix_regression import digest
 from packages.chem_compute_core.tests._mcp_test_helpers import skill_example
+from packages.chem_compute_ml.tests.test_acquisition_continuation import Invoke
+from packages.chem_compute_ml.tests.test_acquisition_continuation import workflow as workflow
 from packages.chem_compute_ml.tests.test_grouped_csv_mcp import _write
 from packages.chem_compute_ml.tests.test_grouped_parity_mcp import _save
-from packages.chem_compute_ml.tests.test_portable_reopen_mcp import _server
 
 
-def test_same_fold_controls_and_family_budget(tmp_path: Path) -> None:
+def test_same_fold_controls_and_family_budget(workflow: tuple[Path, Invoke, Invoke, Invoke]) -> None:
+    tmp_path, ml, _, route = workflow
     request: JsonDict = dict(
         operation="grouped_regression_v1", seed=31, trees=64, folds=5, coverage=.8,
         compare_baselines=True, export_model=True,
@@ -23,56 +26,96 @@ def test_same_fold_controls_and_family_budget(tmp_path: Path) -> None:
     for i in range(65):
         key = f"s{i}"
         split = ("train", "calibration", "test", "candidate", "train")[i % 5]
+        path = tmp_path / f"POSCAR.{key}"
+        path.write_text(f"Cu\n{3+i/100}\n1 0 0\n0 1 0\n0 0 1\nCu\n1\nDirect\n0 0 0\n")
         rows.append(dict(
+            poscar_path=path.name, structure_sha256=sha256(path.read_bytes()).hexdigest(),
             sample_id=key, material_id=key, task_id=key, parent_id=key, rotation_group=key, source_sha256=digest(i),
             element="Cu", species="Cu", split=split, strain=i/100, strain_unit="1", energy_unit="eV",
             energy="" if split == "candidate" else (i-29)**2/100,
         ))
     rows[28]["parent_id"] = rows[33]["parent_id"]
     rows[23]["rotation_group"] = rows[22]["rotation_group"]
-    with _server(tmp_path) as ml:
-        for linear in (False, True):
-            if linear:
-                for i, row in enumerate(rows):
-                    if row["split"] != "candidate":
-                        row["energy"] = 1 + i/100
-            _write(request, rows)
-            result = ml(request)
-            assert "receipt" in result, str(result)[:500]
-            fit = result["receipt"]
-            comparison = fit["group_validation"]
-            assert set(comparison["baseline_group_mae_by_method"]) == {"training_median", "nearest", "ridge"}
-            assert fit["test_group_validation"]["groups"] == 13
-            folds = {r["sample_id"]: r["fold"] for r in fit["predictions"]}
-            assert all(folds[r["nearest_sample_id"]] != r["fold"] for r in fit["predictions"])
-            query = skill_example(
-                "chem-ml-real-compute-runbook", "ml_train_evaluate_predictions", case="reopen-mixed-csv",
-            )["request"]
-            query.update(artifact=_save(tmp_path/"model.json", result), expected_sha256=fit["artifact_sha256"])
-            query["candidates"].update(
-                csv_path=request["rows"]["csv_path"], expected_file_sha256=request["rows"]["expected_file_sha256"],
-                target=request["target"], follow_up=dict(objective="minimize", budget=2, outside="explore"),
-            )
-            replay = ml(query)
-            assert "receipt" in replay, str(replay)[:500]
-            plan = replay["receipt"]["candidate_table"]["follow_up"]
-            if linear:
-                # For y = 1+x, z-scored x, alpha 1, the fitted slope is n/(n+1).
-                first = fit["predictions"][0]
-                train = [r["label"] for r in fit["predictions"] if r["fold"] != first["fold"]]
-                expected = (len(train)*first["label"] + sum(train)/len(train))/(len(train)+1)
-                assert first["ridge_prediction"] == pytest.approx(expected)
-                assert comparison["best_baseline"] == "ridge"
-                assert plan["status"] == "stop_baseline_not_improved" and not plan["selected"]
-                continue
-            assert plan["status"] == "review_only" and plan["eligible_families"] == 11
-            assert len({row["parent_id"] for row in plan["selected"]}) == 2
-            assert "s23" not in plan["review_sample_ids"]
-            assert {"s28", "s33"}.intersection(plan["review_sample_ids"])
-            options = query["candidates"]["follow_up"]
-            options.update(exclude_sample_ids=plan["review_sample_ids"], objective=0.)
-            retry = ml(query)["receipt"]["candidate_table"]["follow_up"]
-            assert not {"s28", "s33"}.intersection(retry["review_sample_ids"])
-            options["budget"] = 0
-            assert ml(query)["receipt"]["candidate_table"]["follow_up"]["status"] == "budget_exhausted"
-            assert "full_mixed" in ml(dict(query, page_size=1))["message"]
+    for linear in (False, True):
+        if linear:
+            for i, row in enumerate(rows):
+                if row["split"] != "candidate":
+                    row["energy"] = 1 + i/100
+        _write(request, rows)
+        result = ml(request)
+        assert "receipt" in result, str(result)[:500]
+        fit = result["receipt"]
+        comparison = fit["group_validation"]
+        assert set(comparison["baseline_group_mae_by_method"]) == {"training_median", "nearest", "ridge"}
+        assert fit["test_group_validation"]["groups"] == 13
+        folds = {r["sample_id"]: r["fold"] for r in fit["predictions"]}
+        assert all(folds[r["nearest_sample_id"]] != r["fold"] for r in fit["predictions"])
+        query = skill_example(
+            "chem-ml-real-compute-runbook", "ml_train_evaluate_predictions", case="reopen-mixed-csv",
+        )["request"]
+        query.update(artifact=_save(tmp_path/"model.json", result), expected_sha256=fit["artifact_sha256"])
+        query["candidates"].update(
+            csv_path=request["rows"]["csv_path"], expected_file_sha256=request["rows"]["expected_file_sha256"],
+            target=request["target"], follow_up=dict(objective="minimize", budget=2, outside="explore"),
+        )
+        replay = ml(query)
+        assert "receipt" in replay, str(replay)[:500]
+        plan = replay["receipt"]["candidate_table"]["follow_up"]
+        if linear:
+            # For y = 1+x, z-scored x, alpha 1, the fitted slope is n/(n+1).
+            first = fit["predictions"][0]
+            train = [r["label"] for r in fit["predictions"] if r["fold"] != first["fold"]]
+            expected = (len(train)*first["label"] + sum(train)/len(train))/(len(train)+1)
+            assert first["ridge_prediction"] == pytest.approx(expected)
+            assert comparison["best_baseline"] == "ridge"
+            assert plan["status"] == "stop_baseline_not_improved" and not plan["selected"]
+            continue
+        assert plan["status"] == "review_only" and plan["eligible_families"] == 11
+        assert len({row["parent_id"] for row in plan["selected"]}) == 2
+        assert "s23" not in plan["review_sample_ids"]
+        assert {"s28", "s33"}.intersection(plan["review_sample_ids"])
+        _check_mixed_preview(tmp_path, route, query, plan)
+        options = query["candidates"]["follow_up"]
+        options.update(exclude_sample_ids=plan["review_sample_ids"], objective=0.)
+        retry = ml(query)["receipt"]["candidate_table"]["follow_up"]
+        assert not {"s28", "s33"}.intersection(retry["review_sample_ids"])
+        options["budget"] = 0
+        assert ml(query)["receipt"]["candidate_table"]["follow_up"]["status"] == "budget_exhausted"
+        assert "full_mixed" in ml(dict(query, page_size=1))["message"]
+
+def _check_mixed_preview(project: Path, route: Invoke, query: JsonDict, plan: JsonDict) -> None:
+    args = skill_example(
+        "chem-ml-real-compute-runbook", "ml_train_evaluate_predictions", case="selection-structures",
+    )
+    args.update(project_root=str(project), request=query)
+    opts = args["selection_structures"]
+    opts.update(workdir=str(project), samples="mixed_csv", expected_plan_sha256=plan["plan_sha256"])
+    body = dict(server="ml-train", tool="ml_train_evaluate_predictions", arguments=args)
+    result = route(body)
+    assert "receipt" in result, str(result)[:500]
+    batch = result["receipt"]["selection_structures"]
+    assert not batch["blocked"] and not batch["submission_requested"] and batch["preview_only"]
+    first, second = plan["review_sample_ids"]
+    assert set(batch["items"]) == {first, second}
+    item = batch["items"][first]
+    assert item["selection"] == plan["selected"][0]
+    assert not item["descriptor_task_verified"] and batch["artifact_sha256"] == query["expected_sha256"]
+    canonical = route(item["canonical_call"])["structure_package"]
+    assert canonical["canonical_object"]["structure_hash"] == "sha256:" + item["structure_sha256"]
+    preview = route(item["preview_call"])
+    assert preview["status"] == "preview" and not preview["submit_handoff"]
+    assert not Path(preview["workdir"]).exists()
+    source = project / item["selection"]["poscar_path"]
+    before = source.read_bytes()
+    try:
+        source.write_bytes(before + b"\n")
+        assert "structure_identity_changed" in route(item["preview_call"])["blockers"]
+        partial = route(body)["receipt"]["selection_structures"]
+        assert partial["blocked"] == {first: "structure_digest_mismatch"}
+        assert set(partial["items"]) == {second}
+    finally:
+        source.write_bytes(before)
+    opts["expected_plan_sha256"] = "f"*64
+    assert "selected_structure_plan_mismatch" in route(body)["message"]
+    del opts["expected_plan_sha256"]
+    assert "mixed_csv_requires_expected_plan_sha256" in route(body)["message"]

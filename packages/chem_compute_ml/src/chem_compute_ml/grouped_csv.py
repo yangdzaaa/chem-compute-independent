@@ -108,6 +108,7 @@ class _PoolOrigin(_Origin):
 
 
 class _MixedOrigin(_Origin):
+    poscar_path: ExactIdentifier | None = Field(default=None, exclude_if=lambda value: value is None)
     material_id: ExactIdentifier
     parent_id: ExactIdentifier
     structure_sha256: str | None = Field(default=None, pattern="^[a-f0-9]{64}$")
@@ -140,6 +141,8 @@ def _parse(
     mixed = isinstance(table, GroupedCsv) and table.include_candidates
     pool = not targets
     metadata = set(_Origin.model_fields) if pool else _METADATA
+    if mixed:
+        metadata = metadata | {"poscar_path"}
     if isinstance(table, DescriptorCsv):
         metadata = set(_DescriptorOrigin.model_fields)
     if isinstance(table, CandidateCsv):
@@ -150,6 +153,8 @@ def _parse(
     declared = {f"{c.name}_source": c.source for c in columns} if isinstance(table, DescriptorCsv) else {}
     recipes = {f"{c.name}_recipe_sha256": c.descriptor_recipe_sha256 for c in features if c.descriptor_recipe_sha256}
     reserved = _METADATA | QUALIFICATION_FIELDS | set(units) | set(declared) | set(recipes)
+    if mixed:
+        reserved.add("poscar_path")
     if isinstance(table, CandidateCsv):
         reserved |= metadata
     if len(set(map(str.casefold, names))) != len(names) or set(map(str.casefold, names)) & {
@@ -217,6 +222,10 @@ def _parse(
             if candidate:
                 fields = {k: v for k, v in fields.items() if v != ""}
             elif not pool:
+                # A labelled row may retain its path after feedback. The model
+                # consumes the structural identity, never the path as a feature.
+                if mixed:
+                    fields.pop("poscar_path", None)
                 fields["label"] = _number(record[targets[0].name], targets[0].name, stream.line_num)
             samples.append(dict(
                 fields,
@@ -647,7 +656,7 @@ def _family_records(
         hits = families.get(group, set())
         parent = origin.parent_id
         records.append(dict(
-            **origin.model_dump(exclude={"poscar_path"}), linked_partitions=sorted(hits),
+            **origin.model_dump(exclude=set() if mixed else {"poscar_path"}), linked_partitions=sorted(hits),
             parent_scope="unknown" if parent is None else
             "training_parent" if "train" in parents.get(parent, set()) else
             "held_out_parent" if parent in parents else "unseen_parent",
@@ -663,7 +672,7 @@ def _family_records(
 
 def _follow_up(options: FollowUp, records: list[JsonDict], artifact: JsonDict) -> JsonDict:
     """Project the saved all-pool graph, not just the best prediction or a page."""
-    origins = [_MixedOrigin.model_validate({k: row[k] for k in _MixedOrigin.model_fields}) for row in records]
+    origins = [_MixedOrigin.model_validate({k: row.get(k) for k in _MixedOrigin.model_fields}) for row in records]
     if not set(options.exclude_sample_ids) <= {row.sample_id for row in origins}:
         raise ValueError("follow_up_unknown_exclusion")
     groups = components(origins)
@@ -717,16 +726,22 @@ def _shortlist(report: JsonDict, audit: JsonDict) -> JsonDict:
             seen.add(families[key])
             row = rows[key]
             selected.append(dict(sample_id=key, parent_id=row["parent_id"], prediction=value, domain=domains[key],
-                                 csv_record_number=row["csv_record_number"]))
+                                 csv_record_number=row["csv_record_number"],
+                                 **{name: row.get(name) for name in (
+                                     "material_id", "task_id", "source_sha256", "structure_sha256", "poscar_path", "element",
+                                 )}))
             if len(selected) == budget:
                 break
         status = "review_only" if selected else "no_eligible_family"
-    return dict(
+    result = dict(
+        artifact_sha256=report["artifact_sha256"],
+        pool_sha256=audit.get("joined_input_sha256", audit["file_sha256"]),
         **options, status=status, eligible_families=len({families[k] for _, k, _ in ranks}), selected=selected,
         review_sample_ids=[row["sample_id"] for row in selected],
         scope="One job per unseen connected family. Objective score then ID. Numeric domain only. "
               "Independent checks required. Not a reservation, submission or validated ranking.",
     )
+    return dict(result, plan_sha256=digest(result))
 
 
 def candidate_view(receipt: JsonDict, audit: JsonDict, offset: int) -> JsonDict:
