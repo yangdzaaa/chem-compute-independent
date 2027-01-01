@@ -1,5 +1,6 @@
 import pytest
 from _mcp_router_helpers import load_mcp_module
+from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
 from chem_compute_campaign.paired_screening import evaluate_pairs
 from chem_compute_campaign.result_cost import evaluate_efficiency
 from chem_compute_ml.dft_validation import screening, validate_predictions
@@ -330,3 +331,34 @@ def test_open_window_does_not_finalize_small_strata_or_repair_followup():
     repair = result["repairs"]["scientific_success"]
     assert repair["known_rate"] == 1 and repair["final_rate"] is None
     assert repair["bounds"] == [0.5, 1]
+
+
+def test_bernoulli_requires_draws_on_both_sides_stdio(tmp_path):
+    def screen(kept_draw, rejected_draw):
+        return dict(
+            composition="CuNO", model_version="m", dft_settings_hash="settings",
+            validity_rule="intact", k=1, degeneracy_ev=0, sampling="independent_bernoulli",
+            candidates=[
+                dict(candidate_id=key, kept=kept, sampled=draw, inclusion_probability=0.5,
+                     valid=True if draw else None)
+                for key, kept, draw in (("a", True, kept_draw), ("b", False, rejected_draw),
+                                        ("c", False, False))
+            ],
+        )
+
+    screens = [screen(True, False), screen(False, True), screen(True, True)]
+    with start_mcp_server("compute", env_overrides={"CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path)}) as p:
+        initialize_mcp(p)
+        response = call_mcp_tool(p, "chem_compute_campaign_evidence_matrix", {
+            "tasks": [], "validation": {"screens": screens},
+        }, 2)
+    kept_only, rejected_only, both = response["validation"]["screens"]
+    for partial in (kept_only, rejected_only):
+        assert partial["status"] == "insufficient_evidence"
+        assert partial["false_elimination_rate"] is partial["top_k_recall"] is None
+        assert "unsampled_selection_group" in partial["limitations"]
+        assert partial["false_elimination_interval"]["upper"] > 0
+    assert kept_only["pool_counts"]["rejected_validated"] == 0
+    assert both["status"] == "bernoulli_estimate"
+    assert both["false_elimination_rate"] == 0.5
+    assert not both["generalization_verified"]

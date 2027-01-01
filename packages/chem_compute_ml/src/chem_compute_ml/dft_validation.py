@@ -1409,9 +1409,13 @@ def _bernoulli_estimate(result, strata):
             upper=rejected_high / (rejected_high + retained_low) if rejected_high + retained_low else 0.0,
             confidence=0.95, method="Hoeffding bounds for independent Bernoulli draws with Bonferroni correction",
         )
+    observed_sides = {s["kept"] for s in result["strata"] if s["sampled"]}
     denominator = sum(totals.values())
     if not isfinite(denominator):
         result["limitations"].append("probability_weights_not_finite")
+    elif denominator and any(s["kept"] not in observed_sides for s in result["strata"]):
+        # No draw on an entire side is not evidence of zero valid candidates.
+        result["limitations"].append("unsampled_selection_group")
     elif denominator:
         result.update(status="bernoulli_estimate", false_elimination_rate=totals[False] / denominator,
                       uncertainty_method="Ratio of Horvitz-Thompson totals. Interval conditions on a nonzero valid population.")
