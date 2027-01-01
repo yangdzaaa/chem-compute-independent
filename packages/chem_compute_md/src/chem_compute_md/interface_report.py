@@ -6,7 +6,6 @@ import csv
 import hashlib
 import io
 import json
-import os
 from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
@@ -16,6 +15,7 @@ from chem_compute_core.scientific_plot import ScientificPlot
 from chem_compute_core.scientific_plot_render import render_plot
 
 from .aimd_sampling_export import _write_new_bundle, static_geometry, static_order
+from .archive_bytes import read_pinned
 from .bias_report import _style
 from .interface_profile_statistics import Record, capture_profile, summarize
 
@@ -26,13 +26,13 @@ def read_saved_result(
     source: Record, resolve: Callable[[str], Path], *, kind: str = "profile"
 ) -> Record:
     """Verify exactly the bytes decoded, without reserving the whole limit per read."""
-    with resolve(source["path"]).open("rb") as stream:
-        size = os.fstat(stream.fileno()).st_size
-        if size > _LIMIT:
-            raise ValueError(f"saved {kind} exceeds 32 MiB")
-        data = stream.read(size + 1)
-    if len(data) != size or hashlib.sha256(data).hexdigest() != source["sha256"]:
-        raise ValueError(f"saved {kind} SHA-256 mismatch")
+    data = read_pinned(
+        resolve(source["path"]),
+        source["sha256"],
+        _LIMIT,
+        error=f"saved {kind} SHA-256 mismatch",
+        size_error=f"saved {kind} exceeds 32 MiB",
+    )
     raw = json.loads(data)
     if isinstance(raw, dict):
         raw = raw.get("result", raw)

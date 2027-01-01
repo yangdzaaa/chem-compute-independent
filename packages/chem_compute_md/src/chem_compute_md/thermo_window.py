@@ -7,7 +7,6 @@ import hashlib
 import io
 import json
 import math
-import os
 from collections.abc import Callable
 from decimal import Decimal
 from pathlib import Path
@@ -15,6 +14,7 @@ from pathlib import Path
 import numpy as np
 from chem_compute_core.runtime_support import JsonDict
 
+from .archive_bytes import read_pinned
 from .interface_report import saved_results
 from .sampling_diagnostics import MAX_ROWS, sampling_diagnostics
 
@@ -57,14 +57,14 @@ def recut(
             raise ValueError("invalid archived thermo seed")
         name = f"seed-{row['seed']}.csv"
     path = resolve(str(Path(spec["path"]).with_name(name)))
-    with path.open("rb") as handle:
-        size = os.fstat(handle.fileno()).st_size
-        if size > 64 * 1024**2:
-            raise ValueError("thermo CSV exceeds 64 MiB")
-        raw = handle.read(size + 1)
-    digest = hashlib.sha256(raw).hexdigest()
-    if len(raw) != size or digest != manifest["file_sha256"].get(name):
-        raise ValueError("thermo CSV SHA-256 mismatch")
+    digest = manifest["file_sha256"].get(name)
+    raw = read_pinned(
+        path,
+        digest,
+        64 * 1024**2,
+        error="thermo CSV SHA-256 mismatch",
+        size_error="thermo CSV exceeds 64 MiB",
+    )
 
     column = source["column"]
     skip = row["discarded_rows"]

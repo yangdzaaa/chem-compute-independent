@@ -8,6 +8,7 @@ from pathlib import Path
 import numpy as np
 from numpy.typing import NDArray
 
+from .archive_bytes import read_pinned
 from .trajectory_state import ANALYSIS_REFS
 from .transport_properties import (
     Record,
@@ -196,11 +197,13 @@ def _archived_runs(
         specs = [saved["ensemble"]] if batch else saved["runs"]
     total = 0
     for spec in specs:
-        with resolve(spec["path"]).open("rb") as handle:
-            data = handle.read(budget + 1)
+        data = read_pinned(
+            resolve(spec["path"]),
+            spec["sha256"],
+            budget,
+            error="saved GK SHA-256 mismatch or combined archives exceed 32 MiB",
+        )
         budget -= len(data)
-        if budget < 0 or hashlib.sha256(data).hexdigest() != spec["sha256"]:
-            raise ValueError("saved GK SHA-256 mismatch or combined archives exceed 32 MiB")
         try:
             archive = json.loads(data)
             parent = archive["result"]

@@ -18,6 +18,7 @@ from numpy.typing import NDArray
 
 from .aimd_sampling_export import _write_new_bundle
 from .aimd_vibration_report import SCOPE
+from .archive_bytes import read_pinned
 from .bias_report import _style
 
 if TYPE_CHECKING:
@@ -27,10 +28,9 @@ Array = NDArray[np.float64]
 
 
 def _read(path: Path, expected: str, budget: int) -> tuple[JsonDict, int]:
-    with path.open("rb") as stream:
-        data = stream.read(budget + 1)
-    if len(data) > budget or hashlib.sha256(data).hexdigest() != expected:
-        raise ValueError(f"velocity report size limit or digest mismatch: {path.name}")
+    data = read_pinned(
+        path, expected, budget, error=f"velocity report size limit or digest mismatch: {path.name}"
+    )
     result = json.loads(data)
     if not isinstance(result, dict):
         raise ValueError("invalid velocity report")

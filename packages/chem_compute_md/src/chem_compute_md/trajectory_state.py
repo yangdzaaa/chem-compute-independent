@@ -11,6 +11,8 @@ from typing import Any
 
 from chem_compute_core.runtime_support import JsonDict
 
+from .archive_bytes import read_pinned
+
 ENCODING = "gzip_base64"
 ANALYSIS_REFS = ("topology_ref", "force_field_ref", "method_profile_ref", "sampling_ref")
 MAX_RAW_BYTES = 32 * 1024**2
@@ -71,10 +73,9 @@ def unpack_state(envelope: JsonDict) -> JsonDict:
 def load_checkpoint(path: Path, sha256: str) -> JsonDict:
     """Read one digest-pinned envelope, checking both outer bytes and each inner state."""
     limit = MAX_ENCODED_BYTES + 1024
-    with path.open("rb") as stream:
-        data = stream.read(limit + 1)
-    if len(data) > limit or hashlib.sha256(data).hexdigest() != sha256:
-        raise ValueError("resume_file SHA-256 mismatch or oversized checkpoint")
+    data = read_pinned(
+        path, sha256, limit, error="resume_file SHA-256 mismatch or oversized checkpoint"
+    )
     envelope = json.loads(data)
     if not isinstance(envelope, dict):
         raise ValueError("expected a packed resume_file")

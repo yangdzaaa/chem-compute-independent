@@ -199,3 +199,36 @@ def test_vibration_archive_stdio(tmp_path):
             assert refused["status"] != "ok" and not (tmp_path / "changed").exists()
 
     asyncio.run(invoke())
+
+
+def test_velocity_archive_reads_measured_bytes_and_honors_combined_limit(tmp_path, monkeypatch):
+    from chem_compute_md.aimd_vibration_compare import _read
+
+    file = tmp_path / "analysis.json"
+    data = b'{"x": 1}'
+    file.write_bytes(data)
+    digest = hashlib.sha256(data).hexdigest()
+    requested = []
+    original = Path.open
+
+    def watch(path, mode):
+        handle = original(path, mode)
+        read = handle.read
+
+        def measured(count):
+            requested.append(count)
+            return read(count)
+
+        handle.read = measured
+        return handle
+
+    monkeypatch.setattr(Path, "open", watch)
+    _, remaining = _read(file, digest, 64 * 1024**2)
+    assert requested == [len(data) + 1]
+    assert remaining == 64 * 1024**2 - len(data)
+    assert _read(file, digest, len(data)) == ({"x": 1}, 0)
+    with pytest.raises(ValueError, match="size limit"):
+        _read(file, digest, len(data) - 1)
+    assert requested == [len(data) + 1] * 2
+    with pytest.raises(ValueError, match="digest mismatch"):
+        _read(file, "0" * 64, len(data))
