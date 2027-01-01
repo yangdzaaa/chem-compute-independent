@@ -164,8 +164,12 @@ ridge_prediction 和 ridge_direction（线性对照），training_mean_predictio
 第 5 个 H 属于第 4 个 O，则这两项分别是 `[[3,1]]` 和 `[[5,4]]`。只用原有映射，不从文件名或末态倒推。
 看 `returns.rows` 的 `endpoint_checks`、`identity_conflicts` 和 `excluded_layers`。
 脱附、迁移、H 换主、缺回执或帧错配不比较原差值；保留接触但整体验收不足时仍为 `qualification_required`。
-旧表若无身份资料，只是声明型比较。只读复核不改表、不核算能量参照；后续另行回填时只交核实的分支，
-其余留空。不可把失败项从回执列表删掉而保留数值。
+旧表若无身份资料，只是声明型比较。只读复核不改表、不核算能量参照。
+用同一 `previous_panel` 回填时，保留 `contrast_endpoints` 和同一份已核对的 `contrast_csv`。
+如有任何新增分支不符，整批不训练；按 `endpoint_review.rows` 的 `eligible_layers`、`excluded_layers`
+和 `identity_conflicts` 分开查看。不要删用户原表的值或去掉否决回执重试。若只想收录合格分支，先确认再做
+独立副本，保留所有原有标签，仅新增经核实的分支，重新固定文件摘要并附对应回执。成功时检查
+`receipt.table_audit.endpoint_review`；这只核声明的端点资料，不替代能量来源与参照核验。
 
 **按材料追查错判**：将完整回执存入项目，只传 `operation="sparse_multiobjective_v1"`、`review_only=true`、
 `previous_panel={receipt_path,expected_file_sha256}` 和 `contrast_material_id="Ni"`（用表中的 material_id）。

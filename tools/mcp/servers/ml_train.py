@@ -70,6 +70,7 @@ from chem_compute_ml.sparse_multiobjective import (
     ContrastCompletionBudget,
     ContrastTable,
     SparseMultiobjective,
+    contrast_endpoint_review,
     expand_contrast_csv,
     fit_sparse_multiobjective,
     review_sparse_panel,
@@ -585,7 +586,8 @@ def tools() -> list[ToolSpec]:
                 "training-pool directions. With contrast_completion_budget check affordable_alone instead "
                 "of (not in addition to) coverage. Agreement is not validation. "
                 "For relaxed returns bind contrast_endpoints to pinned VASP assessments by sample and branch; "
-                "inspect identity_blockers and qualification before interpreting an original site. "
+                "pass the same receipts to CSV refit. If any new branch is excluded, inspect endpoint_review; "
+                "no partial fit or label edits. "
                 "Before refit, compare both archived predictions with a filled contrast_csv in review_only "
                 "with previous_panel and compare_to, no budget; inspect contrast_comparison.returns. "
                 "For missing paired CSV branches add contrast_completion_budget={cost_unit:covered_states,"
@@ -775,6 +777,7 @@ def _evaluation_schema() -> JsonDict:
     schema = _artifact_scope_schema(_dataset_schema("request", MlPredictionEvaluationRequest))
     props = schema["properties"]
     variants = [props["request"]]
+    endpoints = {"type": "array", "minItems": 1, "maxItems": 32, "items": ContrastEndpoint.model_json_schema()}
     for model in (
         GroupedRegression, EmtRefit, MatrixRegression, StudyRegression, PredictGrouped, FeatureExplanation, GroupedParity, ElectronicTable, VaspTrajectoryLabels,
         MultiobjectiveFit, MultiobjectivePredict, SparseMultiobjective, ContrastTable, AdsorptionTable, AdsorptionPanel,
@@ -803,6 +806,8 @@ def _evaluation_schema() -> JsonDict:
             fields["feature_matrix"] = {"oneOf": [fields["feature_matrix"], SavedElectronic.model_json_schema()]}
         if model in (SparseMultiobjective, ContrastTable):
             body["properties"]["previous_panel"] = SavedRegression.model_json_schema()
+        if model is ContrastTable:
+            body["properties"]["contrast_endpoints"] = endpoints
         if model is SparseMultiobjective:
             contrast_budget = ContrastCompletionBudget.model_json_schema()
             regression["$defs"].update(contrast_budget.pop("$defs"))
@@ -814,8 +819,7 @@ def _evaluation_schema() -> JsonDict:
                                 contrast_material_id={"type": "string", "minLength": 1},
                                 source_table=CsvReference.model_json_schema(),
                                 contrast_csv=ContrastCsv.model_json_schema(),
-                                contrast_endpoints={"type": "array", "minItems": 1, "maxItems": 32,
-                                                    "items": ContrastEndpoint.model_json_schema()},
+                                contrast_endpoints=endpoints,
                                 contrast_completion_budget=contrast_budget,
                                 contrast_review_budget=AcquisitionBalance.model_json_schema()),
                 required=["operation", "previous_panel", "review_only"],
@@ -1243,8 +1247,21 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                         return _preview_result(operation, mode, receipt=sparse_preview(project, raw, parent))
                     table_audit = None
                     if "contrast_csv" in raw:
-                        paired = ContrastTable.model_validate({k: v for k, v in raw.items() if k != "previous_panel"})
+                        links = raw.get("contrast_endpoints")
+                        paired = ContrastTable.model_validate({
+                            k: v for k, v in raw.items() if k not in {"previous_panel", "contrast_endpoints"}
+                        })
                         raw, table_audit = expand_contrast_csv(paired, read_table(project, paired.contrast_csv), parent)
+                        if links is not None:
+                            if not parent:
+                                raise ValueError("contrast_endpoints_require_previous_panel")
+                            gate = contrast_endpoint_review(parent, table_audit, contrast_endpoints(project, links))
+                            if not gate["all_eligible"]:
+                                return _preview_result(
+                                    operation, mode, status="blocked", code="contrast_endpoint_review_required",
+                                    endpoint_review=gate, independent_validation=False,
+                                )
+                            table_audit["endpoint_review"] = gate
                         parent = None  # CSV delta already checked; not a completion budget replay.
                     sparse_receipt = fit_sparse_multiobjective(
                         {k: v for k, v in raw.items() if k != "previous_panel"}, previous=parent,

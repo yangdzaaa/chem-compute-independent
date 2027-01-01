@@ -1367,6 +1367,45 @@ def _direction(value: float, threshold: float) -> str:
     return "left_lower" if value < 0 else "right_lower"
 
 
+def contrast_endpoint_review(
+    panel: JsonDict, audit: JsonDict, endpoints: dict[tuple[str, str], JsonDict],
+) -> JsonDict:
+    """Apply the same per-cell veto before scoring or adding any observation."""
+    added = {(entry["sample_id"], entry["layer"]) for entry in audit["added"]}
+    if endpoints.keys() - added:
+        raise ValueError("contrast_endpoint_not_new_training_branch")
+    gaps = {g["sample_id"]: g for g in panel["table_audit"]["missing_branches"]}
+    numbers = {sid: n for n, sid in enumerate(audit["record_sample_ids"], 2)}
+    rows: JsonDict = {}
+    for sid, layer in sorted(added):
+        gap = gaps[sid]
+        row = rows.setdefault(sid, dict(
+            sample_id=sid, material_id=gap["material_id"], reaction_context=gap["reaction_context"],
+            csv_record_number=numbers[sid], endpoint_checks={}, eligible_layers=[], excluded_layers=[],
+            identity_conflicts=[],
+        ))
+        check = endpoints.get((sid, layer), dict(identity_blockers=["missing_endpoint_receipt"]))
+        if (sid, layer) in endpoints and any(check[k] != gap["reaction_context"][k] for k in ("facet", "site")):
+            check = dict(check, identity_blockers=[*check["identity_blockers"], "declared_site_mismatch"])
+        row["endpoint_checks"][layer] = check
+        if check["identity_blockers"]:
+            row["identity_conflicts"].append(layer)
+        if check["identity_blockers"] or not check.get("qualification_passed"):
+            row["excluded_layers"].append(layer)
+        else:
+            row["eligible_layers"].append(layer)
+    for row in rows.values():
+        row["status"] = ("endpoint_conflict" if row["identity_conflicts"] else
+                         "qualification_required" if row["excluded_layers"] else "endpoint_checks_passed")
+    return dict(
+        rows=rows, all_eligible=all(not row["excluded_layers"] for row in rows.values()),
+        csv_sha256=audit["file_sha256"], previous_receipt_sha256=panel["receipt_sha256"],
+        scope="New cells only. Eligibility concerns declared endpoint checks, not CSV energy provenance. "
+              "If blocked, no rows were fitted. Keep the original table; review a separate copy with only "
+              "eligible additions and their receipts.",
+    )
+
+
 def _review_returns(
     panel: JsonDict, comparison: JsonDict, source: tuple[ContrastCsv, bytes],
     endpoints: dict[tuple[str, str], JsonDict] | None,
@@ -1380,10 +1419,8 @@ def _review_returns(
     returns: JsonDict = {}
     gaps = {g["sample_id"]: g for g in panel["table_audit"]["missing_branches"]}
     numbers = {sid: n for n, sid in enumerate(audit["record_sample_ids"], 2)}
-    added = {(entry["sample_id"], entry["layer"]) for entry in audit["added"]}
-    if endpoints and endpoints.keys() - added:
-        raise ValueError("contrast_endpoint_not_new_training_branch")
-    for sid in sorted({key[0] for key in added}):
+    review = contrast_endpoint_review(panel, audit, endpoints) if endpoints is not None else None
+    for sid in sorted({entry["sample_id"] for entry in audit["added"]}):
         gap = gaps[sid]
         forecast = comparison.get("unlabelled", {}).get(sid)
         values = {k: layer[sid] for k, layer in labels.items() if sid in layer}
@@ -1392,23 +1429,9 @@ def _review_returns(
             csv_record_number=numbers[sid], previous_record_number=gap["csv_record_number"],
             label_columns=values, missing_layers=sorted(labels.keys() - values.keys()),
         )
-        if endpoints is not None:
-            checks: JsonDict = {}
-            for layer in values:
-                if (sid, layer) not in added:
-                    continue
-                check = endpoints.get((sid, layer), dict(identity_blockers=["missing_endpoint_receipt"]))
-                if (sid, layer) in endpoints and any(
-                    check[k] != gap["reaction_context"][k] for k in ("facet", "site")
-                ):
-                    check["identity_blockers"].append("declared_site_mismatch")
-                checks[layer] = check
-            row["endpoint_checks"] = checks
-            excluded = [k for k, check in checks.items() if check["identity_blockers"]]
-            unqualified = [k for k, check in checks.items() if not check.get("qualification_passed")]
-            if excluded or unqualified:
-                row.update(status="endpoint_conflict" if excluded else "qualification_required",
-                           identity_conflicts=excluded, excluded_layers=sorted(set(excluded + unqualified)))
+        if review:
+            row.update(review["rows"][sid])
+            if row["excluded_layers"]:
                 continue
         if row["missing_layers"]:
             row.update(status="incomplete_pair")

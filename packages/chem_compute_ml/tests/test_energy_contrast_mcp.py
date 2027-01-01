@@ -576,8 +576,23 @@ def test_paired_csv_keeps_ids_missing_and_common_holdout(
 
     left, right = endpoint("NOH", 4), endpoint("NHO", 3)
     assert screen(right, left)["status"] == "compared"
-    rejected = screen(left, endpoint("NHO", 3, lost=True))
+    lost = endpoint("NHO", 3, lost=True)
+    rejected = screen(left, lost)
     assert rejected["identity_conflicts"] == ["NHO"] and "observed" not in rejected
+    before = path.read_bytes()
+    refit = dict(previous_panel=frozen["previous_panel"])
+    denied = invoke(**refit, contrast_endpoints=[lost, left])
+    assert denied["status"] == "blocked" and not denied["training_executed"] and "receipt" not in denied
+    gate = denied["endpoint_review"]["rows"]["Au"]
+    assert gate["endpoint_checks"] == rejected["endpoint_checks"]
+    assert gate["eligible_layers"] == ["NOH"] and gate["excluded_layers"] == ["NHO"]
+    assert path.read_bytes() == before
+    missing = invoke(**refit, contrast_endpoints=[left])
+    assert missing["endpoint_review"]["rows"]["Au"]["identity_conflicts"] == ["NHO"]
+    accepted = invoke(**refit, contrast_endpoints=[left, right])["receipt"]
+    assert accepted["table_audit"]["endpoint_review"]["all_eligible"]
+    assert accepted["table_audit"]["retained_count"] == 20
+    assert accepted["test_subjects"] == fresh["test_subjects"]
     assert screen(left)["status"] == "endpoint_conflict"
     assert screen(left, dict(right, site="bridge"))["status"] == "endpoint_conflict"
     assert screen(left, dict(right, final_sha256="0"*64))["status"] == "endpoint_conflict"
