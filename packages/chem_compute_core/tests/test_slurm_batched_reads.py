@@ -404,6 +404,10 @@ def test_project_allocation_overview_is_bound_across_pages(local_commands, tmp_p
     ))
     for question in ("谁撤销了这个任务\uff1f", "Slurm 记录里能看到谁撤单吗\uff1f", "能查出取消作业的账号吗\uff1f"):
         assert discover(question) == [card]
+    assert discover("排队原因") == [card]
+    assert discover("等待原因") == [card]
+    assert discover("作业还在排队的原因是什么\uff1f")[0] == card
+    assert discover("只补没收回来的文件")[0]["name"] == "chem_compute_project_tasks"
     for question in ("我关掉终端了\uff0c那批作业还占着几台机器\uff1f", "哪些作业还占着资源\uff1f"):
         matches = discover(question)
         assert matches[0] == card
@@ -422,6 +426,7 @@ def test_project_allocation_overview_is_bound_across_pages(local_commands, tmp_p
     first = invoke()
     summary = first["allocation_summary"]
     assert first["counts"] == {"running": 2, "pending": 30, "completed": 1, "cancelled": 1, "unknown": 1}
+    assert first["pending_reasons"] == {"(Resources)": 30}
     assert summary["active_count"] == 2 and summary["unresolved_count"] == 1
     active = {row["job_id"]: row for row in summary["active_sample"]}
     assert active["1"]["scheduler_login"] == "lab" and active["1"]["allocated_nodes"] == "n[01-03]"
