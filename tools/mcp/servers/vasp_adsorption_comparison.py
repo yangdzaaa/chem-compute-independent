@@ -6,6 +6,7 @@ import csv
 import hashlib
 import json
 import math
+import re
 from collections import Counter, defaultdict
 from io import StringIO
 from pathlib import Path
@@ -40,6 +41,28 @@ def _source(run: VaspRealOutputPackage) -> JsonDict:
             if k in {"OUTCAR", "vasprun.xml"}
         },
     }
+
+
+def _reference_pair_id(references: JsonDict) -> str:
+    """A short lookup key for detached plots. Independent of folder names."""
+    identity = {
+        key: references[key] for key in ("reference_state_ref", "method_profile_ref", "periodic_boundary_flags")
+    }
+    for role in ("clean_slab", "isolated_adsorbate"):
+        identity[role] = {
+            key: references[role].get(key) for key in ("contcar_sha256", "output_sha256")
+        }
+    return hashlib.sha256(json.dumps(identity, sort_keys=True).encode()).hexdigest()[:12]
+
+
+def _reference_formula(run: JsonDict) -> str:
+    counts: Counter[str] = Counter()
+    for symbol, count in zip(run["species"], run["counts"], strict=True):
+        if not re.fullmatch("[A-Z][a-z]?", symbol):
+            return "?"
+        counts[symbol] += count
+    formula = "".join(symbol + (str(n) if n > 1 else "") for symbol, n in counts.items() if n)
+    return formula if 0 < len(formula) <= 12 else "see CSV"
 
 
 def _initial_site(row: JsonDict, item: JsonDict) -> JsonDict:
@@ -96,6 +119,7 @@ def comparison(arguments: JsonDict, common: JsonDict) -> JsonDict:
         periodic_boundary_flags=flags,
         projected_area_angstrom2=area,
     )
+    references["reference_pair_id"] = _reference_pair_id(references)
     counts = Counter(item["task_id"] for item in items)
     rows: list[JsonDict] = []
     eligible: list[JsonDict] = []
@@ -253,7 +277,7 @@ def _export(references: JsonDict, rows: list[JsonDict], eligible: list[JsonDict]
     writer = csv.writer(table, lineterminator="\n")
     shared = {
         k: references[k]
-        for k in ("reference_state_ref", "method_profile_ref", "projected_area_angstrom2")
+        for k in ("reference_state_ref", "method_profile_ref", "projected_area_angstrom2", "reference_pair_id")
     }
     for role in ("clean_slab", "isolated_adsorbate"):
         for field in (
@@ -317,11 +341,17 @@ def _export(references: JsonDict, rows: list[JsonDict], eligible: list[JsonDict]
                 ],
             )
         )
-    axis = PlotAxis(label="Task", tick_labels={r["index"]: r["task_id"] for r in eligible})
     span = eligible[-1]["index"] - eligible[0]["index"] + 1
     with_sites = any("initial_site" in row for row in eligible)
+    short = span > 6 or any(
+        len(row["task_id"]) > 12 or any(char in row["task_id"] for char in "/\\\n\r")
+        for row in eligible
+    )
+    axis = PlotAxis(
+        label="Task index" if short else "Task",
+        tick_labels={r["index"]: str(r["index"]) if short else r["task_id"] for r in eligible},
+    )
     if with_sites:
-        short = span > 6 or any(len(row["task_id"]) > 12 for row in eligible)
         ticks = {}
         for row in eligible:
             site = row.get("initial_site", {})
@@ -338,13 +368,19 @@ def _export(references: JsonDict, rows: list[JsonDict], eligible: list[JsonDict]
         axis = PlotAxis(label=title, tick_labels=ticks)
     doc = ScientificPlot(
         figure_id="adsorption-" + key,
-        title="Adsorption energy by collected task (electronic only)",
+        title=(
+            "Adsorption energy by collected task (electronic only)\n"
+            f"Clean: {_reference_formula(references['clean_slab'])}  |  "
+            f"Ref: {_reference_formula(references['isolated_adsorbate'])}  |  "
+            f"Pair: {references['reference_pair_id']}"
+        ),
         kind="scatter",
         x_axis=axis,
         y_axis=PlotAxis(label="Mean adsorption energy", unit=unit),
         datasets=datasets,
     )
-    if with_sites:
+    doc.style.title_font.size_pt = 14
+    if with_sites or short:
         doc.style.tick_font.size_pt = 10 if span > 12 else 12
         doc.style.axis_font.size_pt = 16
     return dict(

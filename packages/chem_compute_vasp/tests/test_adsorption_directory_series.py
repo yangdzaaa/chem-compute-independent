@@ -359,3 +359,45 @@ def test_builder_to_initial_site_ticks_and_reopened_energy_plot(tmp_path, monkey
     stale = _call(args)["rows"][1]
     assert stale["initial_site"]["status"] == "unverified" and "type" not in stale["initial_site"]
     assert stale["adsorption_energy_ev"] == pytest.approx(-.4)
+
+
+def test_detached_svg_names_reference_pair_without_printing_paths(tmp_path, monkeypatch):
+    from xml.etree import ElementTree as ET
+
+    from chem_compute_core.scientific_plot import ScientificPlot
+    from chem_compute_core.scientific_plot_render import build_figure
+
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(project))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "evidence"))
+    keys = []
+    for name, ref in (("first", "a"), ("moved", "a"), ("other", "b")):
+        root = project / name
+        root.mkdir()
+        args = _series(root)
+        args["reference_state_ref"] = f"local/reference/{ref}"
+        args["clean_slab"]["task_id"] = "unprinted/bare"
+        result = _call(args)
+        key = result["references"]["reference_pair_id"]
+        keys.append(key)
+        assert all(row["reference_pair_id"] == key for row in csv.DictReader(io.StringIO(result["csv"])))
+        if name == "moved":
+            continue
+        doc = result["document"]
+        location = dict(project_root=str(project), path=name + ".plot.json")
+        _call(dict(location, operation="save", document=doc), "visualization_scientific_plot")
+        exported = _call(dict(location, operation="export", formats=["svg"], output_stem=name),
+                         "visualization_scientific_plot")
+        assert exported["status"] == "exported"
+        svg = ET.parse(project / (name + ".svg"))
+        text = " ".join(node.text or "" for node in svg.findall(".//{*}text"))
+        assert "Clean: Pt" in text and "Ref: C" in text and key in text
+        assert "unprinted/" not in text and "local/reference/" not in text and str(project) not in text
+        figure = build_figure(ScientificPlot.model_validate(doc))
+        figure.canvas.draw()
+        axis = figure.axes[0]
+        title = axis.title.get_window_extent()
+        assert 0 <= title.x0 < title.x1 <= figure.bbox.x1
+        assert axis.bbox.y1 <= title.y0 < title.y1 <= figure.bbox.y1
+    assert keys[0] == keys[1] and keys[1] != keys[2]
