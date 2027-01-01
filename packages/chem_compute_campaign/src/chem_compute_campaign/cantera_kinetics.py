@@ -35,6 +35,10 @@ class CanteraSurfaceInput(Input):
     gas_phase: Name = "gas"
     surface_phase: Name
     temperature_k: Positive
+    additional_temperatures_k: list[Positive] = Field(
+        default_factory=list, max_length=15,
+        description="Independent fixed-feed endpoints for selectivity_products relative to temperature_k.",
+    )
     pressure_pa: Positive
     gas_mole_fractions: dict[Name, Amount] = Field(min_length=1, max_length=128)
     surface_coverages: dict[Name, Amount] = Field(min_length=1, max_length=128)
@@ -47,6 +51,12 @@ class CanteraSurfaceInput(Input):
 
     @model_validator(mode="after")
     def validate_phase_and_times(self):
+        if self.additional_temperatures_k:
+            if not self.selectivity_products:
+                raise ValueError("cantera_temperature_comparison_requires_selectivity_products")
+            temperatures = [self.temperature_k, *self.additional_temperatures_k]
+            if len(set(temperatures)) != len(temperatures):
+                raise ValueError("cantera_comparison_temperatures_must_be_distinct")
         expected = _MECHANISMS[self.mechanism]
         if self.gas_phase != expected["gas"] or self.surface_phase != expected["surface"]:
             raise ValueError("cantera_phase_not_allowed_for_declared_mechanism")
@@ -308,6 +318,62 @@ def _validate_products(products, available):
 def cantera_surface_transient(data):
     config = CanteraSurfaceInput.model_validate(data)
     ct = _load_cantera()
+    baseline = _surface_endpoint(config, ct)
+    if not config.additional_temperatures_k:
+        return baseline
+
+    products = config.selectivity_products
+    rows = [_temperature_row(baseline, baseline, products)]
+    for temperature in config.additional_temperatures_k:
+        # Start each isotherm from the supplied coverages, not the previous endpoint.
+        try:
+            result = _surface_endpoint(config.model_copy(update={"temperature_k": temperature}), ct)
+        except (ValueError, ArithmeticError) as exc:
+            rows.append(dict(temperature_k=temperature, status="failed", reason=str(exc)))
+            continue
+        rows.append(_temperature_row(result, baseline, products))
+    baseline["temperature_comparison"] = dict(
+        reference_temperature_k=config.temperature_k,
+        endpoint_kind=baseline["endpoint_kind"],
+        transient_horizon_s=config.time_s,
+        rate_units=baseline["units"]["gas_net_interface_production"],
+        conditions=rows,
+        failed=sum(row["status"] == "failed" for row in rows),
+    )
+    return baseline
+
+
+def _temperature_row(result, baseline, products):
+    def resolved(point, name):
+        rates = point["rates"]
+        return (
+            (not point["steady"]["requested"] or point["steady"]["status"] == "within_tolerance")
+            and rates["gas_species_net_production"][name] > rates["gas_flux_resolution"][name]
+        )
+
+    rates = result["rates"]
+    production = rates["gas_species_net_production"]
+    reference = baseline["rates"]["gas_species_net_production"]
+    ratios = {}
+    for name in products:
+        ratio = None
+        if resolved(result, name) and resolved(baseline, name):
+            value = production[name] / reference[name]
+            if math.isfinite(value) and value > 0:
+                ratio = value
+        ratios[name] = ratio
+    return dict(
+        temperature_k=result["temperature_k"], status="evaluated",
+        steady=result["steady"], coverage=result["coverage"],
+        gas_species_net_production={name: production[name] for name in products},
+        gas_flux_resolution={name: rates["gas_flux_resolution"][name] for name in products},
+        rate_ratio_to_reference=ratios,
+        element_balance_error=rates["element_balance_error"],
+        selectivity=result["selectivity"],
+    )
+
+
+def _surface_endpoint(config, ct):
     bundle = _bundled_data(ct)
     source = bundle / config.mechanism
     try:

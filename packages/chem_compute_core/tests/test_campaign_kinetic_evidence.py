@@ -738,3 +738,48 @@ def test_molecular_consumer_checks_signed_modes_and_segment_identity(run):
         run(data, error)
         row[field] = original
     assert run(data) == baseline
+
+
+def test_bundled_surface_temperature_rates_match_independent_mcp_runs(run):
+    pytest.importorskip("cantera")
+    fields = run({"cantera_schema": "surface"})["properties"]
+    assert fields["additional_temperatures_k"]["maxItems"] == 15
+    payload = example("cantera-surface-native")
+    cfg = payload["cantera_surface"]
+    cfg.update(temperature_k=800, additional_temperatures_k=[900, 4000, 1000])
+    baseline = run(payload)
+    comparison = baseline.pop("temperature_comparison")
+    assert comparison["failed"] == 1 and comparison["rate_units"] == "kmol_m^-2_s^-1"
+    reference, warm, invalid, hot = comparison["conditions"]
+    assert invalid["status"] == "failed" and "phase_thermo_range" in invalid["reason"]
+    assert reference["temperature_k"] == comparison["reference_temperature_k"] == 800
+    single = dict(cfg)
+    del single["additional_temperatures_k"]
+    assert baseline == run({"cantera_surface": single})
+    for row, temperature in ((warm, 900), (hot, 1000)):
+        point = run({"cantera_surface": dict(single, temperature_k=temperature)})
+        assert row["temperature_k"] == temperature
+        assert row["steady"] == point["steady"]
+        assert row["coverage"] == pytest.approx(point["coverage"])
+        for name in ("CO2", "H2O"):
+            rate = point["rates"]["gas_species_net_production"][name]
+            assert row["gas_species_net_production"][name] == pytest.approx(rate, abs=1e-16)
+            ratio = rate / baseline["rates"]["gas_species_net_production"][name]
+            assert row["rate_ratio_to_reference"][name] == pytest.approx(ratio)
+            assert ratio > 1
+
+    cfg.update(additional_temperatures_k=[900], steady_tolerance_s_inv=1e-18)
+    for row in run(payload)["temperature_comparison"]["conditions"]:
+        assert row["steady"]["status"] == "unresolved"
+        assert row["rate_ratio_to_reference"]["CO2"] is None
+    cfg.update(steady_state=False, steady_tolerance_s_inv=1e-7, selectivity_products=["CH4", "CO2"])
+    transient = run(payload)["temperature_comparison"]
+    assert transient["endpoint_kind"] == "transient"
+    for row in transient["conditions"]:
+        assert row["gas_species_net_production"]["CH4"] < 0
+        assert row["rate_ratio_to_reference"]["CH4"] is None
+        assert row["rate_ratio_to_reference"]["CO2"] > 0
+    cfg.update(additional_temperatures_k=[800])
+    run(payload, "comparison_temperatures_must_be_distinct")
+    cfg.update(additional_temperatures_k=[900], selectivity_products=[])
+    run(payload, "comparison_requires_selectivity_products")
