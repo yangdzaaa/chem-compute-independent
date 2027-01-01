@@ -52,6 +52,35 @@ def invoke(tmp_path):
         process.wait(timeout=10)
 
 
+def test_selected_fields_keep_limits_without_preventing_exploratory_calls(invoke):
+    tools = ["gaussian_gate_single_point", "gaussian_recovery_plan"]
+    catalog = invoke(LIST, dict(server="gaussian", tools=tools, detail="full"))
+    assert {item["name"] for item in catalog["tools"]} == set(tools)
+    log = " Convergence failure -- run terminated.\n Error termination via Lnk1e in l502.exe\n"
+    args = dict(server="gaussian", arguments={"log_text": log})
+    gate = invoke(CALL, dict(args, tool=tools[0]))
+    assert gate["handler_executed"] and gate["call_status"] == "ok"
+    assert gate["result_status"] == "blocked" and gate["result"]["blockers"]
+    plan = invoke(CALL, dict(args, tool=tools[1], fields=["options.action"]))
+    assert plan["handler_executed"] and plan["call_status"] == "ok"
+    assert plan["result"]["failure_class"] == "scf_convergence"
+    assert plan["result"]["options"][0]["action"] == "add_scf_xqc"
+    assert "route_patch" not in plan["result"]["options"][0] and "Lnk1e" not in str(plan)
+    assert "provenance" not in plan["result"]
+    assert plan["result"]["scientific_gate_status"] == "not_evaluated"
+    assert plan["result"]["can_promote_to_claim_evidence"] is False
+
+    screen = invoke(CALL, dict(
+        server="knowledge-claim", tool="knowledge_claim_check_claim_boundary",
+        arguments=dict(claim="Exploratory observation", boundary="Single calculation only"),
+        fields=["boundary_ok"],
+    ))
+    assert screen["handler_executed"] and screen["result"]["boundary_ok"]
+    assert screen["result"]["validation_scope"] == "english_keyword_screen"
+    assert screen["result"]["scientifically_qualified"] is False
+    assert "forbidden_finality_terms" not in screen["result"]
+
+
 def test_blank_tool_selection_never_expands_the_whole_catalog(invoke):
     discover = load_mcp_module("mcp_discovery").chem_compute_list_tools
     result = discover({"server": "vasp", "tool": " "}, catalog=pytest.fail)

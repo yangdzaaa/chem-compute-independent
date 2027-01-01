@@ -60,6 +60,8 @@ def _select_fields(response: JsonDict, fields: list[str]) -> None:
         "status", "blockers", "problems", "warnings", "scientific_warnings", "errors", "error",
         "gate", "checks", "can_promote_to_success", "scientific_qualification_passed", "unit",
         "scientific_qualification_status", "units", "source", "completeness", "truncated",
+        "validation_scope", "scientifically_qualified", "scientific_gate_status",
+        "can_promote_to_claim_evidence",
         "details_path", "details_sha256", "limitations", "missing_evidence", "failure_class",
         "observed_at", "quality_status", "uncertainty", "convergence", "identity",
         "job_id", "JobId", "task_id", "candidate_id", "id", "job_ids", "missing_job_ids",
