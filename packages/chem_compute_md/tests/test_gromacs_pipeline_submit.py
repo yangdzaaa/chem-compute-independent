@@ -518,3 +518,25 @@ def test_project_preparation_binds_protocol_parameters(tmp_path):
     assert checked["analysis_inputs"]["expected_last_step"] == 100
     args["parameters"]["gromacs_pipeline"]["seeds"] = [15]
     assert project.call("submit", args)["blockers"] == ["gromacs_pipeline_changed_check_stale"]
+
+
+def test_reserved_gromacs_inputs_fail_before_em(tmp_path):
+    args = request(tmp_path, tmp_path / "work")
+    for key, filename in (
+        ("coordinate", "r7_production.gro"),
+        ("topology", "r9_production.processed.top"),
+    ):
+        fields = dict(args["pipeline"], **{key: filename})
+        old = args["pipeline"][key]
+        digests = dict(args["expected_input_identity"])
+        digests[filename] = digests.pop(old)
+        plan, blockers = _gromacs_run_plan(
+            args | dict(pipeline=fields, expected_input_identity=digests), run_id="restart"
+        )
+        assert "gromacs_pipeline_invalid" in blockers
+        assert filename in plan["pipeline_diagnostic"]
+        assert "rename" in plan["pipeline_diagnostic"]
+        fields["seeds"] = [17]
+        assert not _gromacs_run_plan(
+            args | dict(pipeline=fields, expected_input_identity=digests), run_id="distinct"
+        )[1]

@@ -471,6 +471,15 @@ def stage_plan(options, coordinate, topology):
                 )
                 run += f" -cpi {base}.cpt -append"
             else:
+                # Mirror the fresh-stage compgen guard during planning.
+                # Reusing a prior output as input must not cost three stages
+                # before production discovers the name collision.
+                for supplied in (coordinate, topology, plumed_file):
+                    if supplied and supplied.startswith(f"{base}."):
+                        raise ValueError(
+                            f"{supplied} conflicts with reserved stage outputs {base}.*; "
+                            "rename the staged input before starting a new run"
+                        )
                 state = f" -t {previous}.cpt" if i >= 2 else ""
                 if state:
                     lines.append(f"test -s {previous}.cpt")
