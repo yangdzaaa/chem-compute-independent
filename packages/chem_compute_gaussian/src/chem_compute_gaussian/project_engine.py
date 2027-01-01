@@ -186,13 +186,22 @@ class GaussianProjectEngine(NativeProjectEngine):
             not parsed["optimization_completed"] and not parsed["normal_termination"]
             and parsed["log_scope"]["segment_count"] == 1 and re.search(r"\bopt\b", route)
         )
+        trial = None
         if interrupted:
             printed = [" ".join(item["route_line"].split()).casefold() for item in parsed["route_history"]]
             if printed != [route] or parsed["route_history_truncated"]:
                 raise ValueError("gaussian_recovery_optimization_route_mismatch")
             if re.search(r"\b(?:scan|qst2|qst3|irc|oniom)\b", route):
                 raise ValueError("gaussian_interrupted_optimization_requires_specialized_route")
-        report = recovery.verify(observed["positions"], interrupted=parsed if interrupted else None)
+            if parsed["cclib"]["geometry_steps"] > parsed["geometry_convergence"]["table_count"]:
+                previous = parsed["cclib"].get("optimizer_xyz")
+                if not previous:
+                    raise ValueError("gaussian_recovery_no_complete_optimization_step")
+                trial = observed["positions"]
+                observed = read_xyz_structure(self.engine_id, "optimizer.xyz", previous.encode("utf-8"))
+                if observed["blockers"] or observed["symbols"] != original["symbols"]:
+                    raise ValueError("gaussian_final_geometry_site_mapping_mismatch")
+        report = recovery.verify(observed["positions"], interrupted=parsed if interrupted else None, trial=trial)
         if report and recovery_report is not None:
             recovery_report.update(report, charge=original["metadata"]["charge"],
                                    multiplicity=original["metadata"]["multiplicity"],

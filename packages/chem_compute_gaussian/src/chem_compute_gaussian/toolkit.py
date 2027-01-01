@@ -1135,6 +1135,11 @@ def parse_gaussian_file(
             arguments,
             segment_start_line=parsed["log_scope"]["start_line"],
             source_sha256=parsed["source_sha256"],
+            recovery_table_count=(
+                parsed["geometry_convergence"]["table_count"]
+                if recovery_geometry is not None and parsed["log_scope"]["segment_count"] == 1
+                and not parsed["optimization_completed"] and not parsed["normal_termination"] else 0
+            ),
         )
         if arguments.get("use_cclib", True)
         else {}
@@ -1215,6 +1220,7 @@ def parse_with_cclib_bridge(
     segment_start_line: int | None = None,
     source_sha256: str | None = None,
     formatted_checkpoint: bool = False,
+    recovery_table_count: int = 0,
 ) -> JsonDict:
     if segment_start_line is None:
         boundary = GaussianLogBoundary()
@@ -1312,6 +1318,12 @@ try:
             lines = xyz.splitlines()
             lines[1] = "Last observed Gaussian geometry (angstrom)"
             attrs["geometry_xyz"] = "\n".join(lines) + "\n"
+            # A gradient can append a frame before its optimizer table exists.
+            # Only recovery needs that adjacent pair, never the whole trajectory.
+            n = int(sys.argv[8])
+            if (n > 0 and compact and len(data.atomcoords) == n + 1 and len(getattr(data, "geovalues", ())) == n
+                    and np.isfinite(data.atomcoords[n - 1]).all()):
+                attrs["optimizer_xyz"] = cclib.io.ccwrite(data, outputtype="xyz", indices=[n-1], returnstr=True)
         except (AttributeError, ValueError, IndexError, TypeError):
             attrs["geometry_diagnostic"] = "complete_geometry_unavailable"
         print(json.dumps({"status": "ok", "version": getattr(cclib, "__version__", "unknown"), "data": attrs, "counts": counts}, allow_nan=False))
@@ -1324,7 +1336,7 @@ except Exception as exc:
             [python, "-c", code, str(path), str(segment_start_line), source_sha256 or "",
              "stdin" if source_bytes is not None else "file",
              "full" if (arguments or {}).get("include_cclib_arrays") else "compact", CCLIB_MAXMEM.pattern,
-             "fchk" if formatted_checkpoint else "log"],
+             "fchk" if formatted_checkpoint else "log", str(recovery_table_count)],
             text=source_bytes is None,
             **({"input": source_bytes} if source_bytes is not None else {"stdin": subprocess.DEVNULL}),
             capture_output=True,
@@ -1362,7 +1374,7 @@ def summarize_cclib_data(data: JsonDict) -> JsonDict:
     summary["vibrations"] = {
         name: data[name] for name in ("vibfreqs", "vibirs") if name in data
     }
-    for name in ("charge", "mult", "geometry_xyz", "geometry_diagnostic"):
+    for name in ("charge", "mult", "geometry_xyz", "geometry_diagnostic", "optimizer_xyz"):
         if name in data:
             summary[name] = data[name]
     if data.get("scfenergies"):

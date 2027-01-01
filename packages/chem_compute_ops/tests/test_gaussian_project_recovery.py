@@ -13,6 +13,10 @@ def _interruption(outcome: str) -> bytes:
         / "chem_compute_core/tests/fixtures/reference_state_calibration/h2_thermo_41472.log"
     )
     opt = example.read_text().replace(" Freq=ReadIsotopes", "")
+    if outcome == "gradient":
+        prefix, marker, _ = opt.partition("Quartic linear search produced a step of -0.00075")
+        assert marker
+        return (prefix + "Job stopped by time limit\n").encode()
     if outcome == "limit":
         prefix = opt.split("Input orientation:")[0] + "Input orientation:".join(
             ["", *opt.split("Input orientation:")[1:3]]
@@ -36,7 +40,7 @@ def _interruption(outcome: str) -> bytes:
     ).encode()
 
 
-@pytest.mark.parametrize("outcome", ["scf", "early", "limit", "first", "route"])
+@pytest.mark.parametrize("outcome", ["scf", "early", "gradient", "limit", "first", "route"])
 def test_interrupted_gaussian_trial_requires_completed_optimizer_step(application, outcome):
     from packages.chem_compute_ops.tests.test_project_application import (
         collect_fixture_outputs,
@@ -80,7 +84,13 @@ def test_interrupted_gaussian_trial_requires_completed_optimizer_step(applicatio
         assert excluded["reason"] == (
             "scf_not_converged" if outcome == "scf" else "optimizer_step_not_completed"
         )
-    if outcome != "scf":
+    if outcome == "gradient":
+        excluded = report["excluded_last_frame"]
+        assert excluded["cclib_readback_matched"]
+        assert excluded["scf_energy_hartree"] == pytest.approx(-1.11750588511)
+        assert excluded["scf_energy_hartree"] < report["scf_energy_hartree"]
+        assert "SCF Done" in lines[excluded["energy_line"] - 1]
+    if outcome not in ("scf", "gradient"):
         return
     assert app.call("recover", dict(args, frame_index=2))["status"] == "blocked"
     child = app.call("recover", dict(args, execute=True))
@@ -91,3 +101,31 @@ def test_interrupted_gaussian_trial_requires_completed_optimizer_step(applicatio
     assert source.read_text() == inp
     assert child["lineage"]["recovery_report"] == {**report, "readback_verified": True}
     assert app.call("recover", dict(args, execute=True))["recovery_reused"]
+
+
+@pytest.mark.parametrize("field", ["geometry_xyz", "optimizer_xyz"])
+def test_interrupted_gaussian_needs_both_geometries_to_bind_the_trial(tmp_path, monkeypatch, field):
+    import sys
+
+    from chem_compute_gaussian.project_engine import GaussianProjectEngine
+
+    from chem_compute_gaussian import toolkit
+
+    log = tmp_path / "h2.log"
+    log.write_bytes(_interruption("gradient"))
+    ordinary = toolkit.parse_gaussian_file(dict(path=str(log), python=sys.executable))["parsed"]
+    assert "optimizer_xyz" not in ordinary["cclib"]
+    original = toolkit.parse_with_cclib_bridge
+
+    def disagree(*args, **kwargs):
+        payload = original(*args, **kwargs)
+        xyz = payload["data"][field]
+        payload["data"][field] = xyz.rsplit(" ", 1)[0] + " 2.5000000000\n"
+        return payload
+
+    monkeypatch.setattr(toolkit, "parse_with_cclib_bridge", disagree)
+    inp = b"#p HF/STO-3G Opt SCF=Tight NoSymm\n\nH2\n\n0 1\nH 0.0 0.0 0.0\nH 0.0 0.0 0.74\n\n"
+    with pytest.raises(ValueError, match="geometry_readback_mismatch"):
+        GaussianProjectEngine(None).final_geometry_inputs(
+            {"h2.gjf": inp}, log, {"input_file": "h2.gjf"}
+        )

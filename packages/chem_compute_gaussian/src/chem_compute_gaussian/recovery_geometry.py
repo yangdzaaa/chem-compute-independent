@@ -51,6 +51,7 @@ class RecoveryGeometry:
         self.orientation_line = 0
         self.scf: tuple[int, float] | None = None
         self.scf_failed = False
+        self.step_marker: tuple[int, int] | None = None
         self.optimizer: dict[str, Any] | None = None
         self.step_geometry: _Positions | None = None
 
@@ -65,13 +66,15 @@ class RecoveryGeometry:
                 self.scf = (self.line_number, finite_number(energy[1])) if energy else None
             except ValueError:
                 self.scf = None
-        elif text.startswith("step number") and self.scf and not self.scf_failed:
+        elif text.startswith("step number"):
             step = re.match(r"step number\s+(\d+)\s+out of a maximum of\s+\d+", text)
-            if step:
+            self.step_marker = (int(step[1]), self.line_number) if step else None
+        elif text.startswith("item") and self.scf and self.step_marker and not self.scf_failed:
+            if self.scf[0] < self.step_marker[1] and " ".join(text.split()) == "item value threshold converged?":
                 self.step_geometry = self.last
                 self.optimizer = dict(
-                    step_number=int(step[1]), step_line=self.line_number, geometry_line=self.orientation_line,
-                    energy_line=self.scf[0], scf_energy_hartree=self.scf[1],
+                    step_number=self.step_marker[0], step_line=self.step_marker[1], table_line=self.line_number,
+                    geometry_line=self.orientation_line, energy_line=self.scf[0], scf_energy_hartree=self.scf[1],
                 )
 
     def _check_state(self) -> None:
@@ -108,6 +111,7 @@ class RecoveryGeometry:
             self.checkpoint = True
         if self.pending is None:
             if text in _ORIENTATIONS:
+                self.step_marker = None
                 self.orientation_line = self.line_number
                 self.scf = None
                 self.scf_failed = False
@@ -147,7 +151,7 @@ class RecoveryGeometry:
             self.error = "gaussian_recovery_orientation_invalid"
 
     def verify(
-        self, final: _Positions, *, interrupted: dict[str, Any] | None = None,
+        self, final: _Positions, *, interrupted: dict[str, Any] | None = None, trial: _Positions | None = None,
     ) -> dict[str, Any] | None:
         if not self.error:
             self._check_state()
@@ -159,15 +163,15 @@ class RecoveryGeometry:
             if not _matches(self.last, final, rotate=True):
                 raise ValueError("gaussian_final_geometry_readback_mismatch")
             return None
-        # cclib may omit the last trial when the SCF fails. Only accept its
-        # final XYZ if the corresponding printed optimizer step is complete.
+        # cclib can omit a failed SCF trial but retain one interrupted
+        # after its gradient. Bind the optimizer table to its exact heading.
         table = interrupted["geometry_convergence"]["latest"]
         step = self.optimizer
         if not step or not self.step_geometry or not table or table["status"] not in (
             "some_reported_no", "all_reported_yes",
-        ) or table["start_line"] <= step["step_line"]:
+        ) or table["start_line"] != step["table_line"]:
             raise ValueError("gaussian_recovery_no_complete_optimization_step")
-        excluded = None
+        excluded: dict[str, Any] | None = None
         if self.orientation_line != step["geometry_line"]:
             if max(item["line"] for item in table["rows"].values()) >= self.orientation_line:
                 raise ValueError("gaussian_recovery_optimizer_geometry_ambiguous")
@@ -175,8 +179,14 @@ class RecoveryGeometry:
                 geometry_line=self.orientation_line,
                 reason="scf_not_converged" if self.scf_failed else "optimizer_step_not_completed",
             )
+            if self.scf:
+                excluded.update(energy_line=self.scf[0], scf_energy_hartree=self.scf[1])
         elif self.scf_failed:
             raise ValueError("gaussian_recovery_scf_not_converged")
+        if trial is not None:
+            if not excluded or not _matches(self.last, trial, rotate=True):
+                raise ValueError("gaussian_trial_geometry_readback_mismatch")
+            excluded["cclib_readback_matched"] = True
         if not _matches(self.step_geometry, final, rotate=True):
             raise ValueError("gaussian_final_geometry_readback_mismatch")
         return dict(
