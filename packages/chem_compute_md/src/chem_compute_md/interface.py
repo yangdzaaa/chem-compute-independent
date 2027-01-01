@@ -850,6 +850,11 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         raise ValueError("nearest_water requires molecular MSD extracts")
     native_bulk = standalone and ("native" in options or "aimd" in options)
 
+    turnover = options.get("extract_turnover")
+    if "extract_turnover" in options and (
+        not turnover or not msd_only or native_bulk or replicas or "extract" in options
+    ):
+        raise ValueError("extract_turnover replaces extract for one XTC/TRR MSD trajectory")
     if standalone:
         allowed = {
             "detail",
@@ -879,7 +884,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
                 raise ValueError("alignment detail requires fit atom indices")
         elif msd_only:
             if not native_bulk:
-                allowed.add("shell")
+                allowed.update({"shell", "extract_turnover"})
             allowed.update(
                 {
                     "msd_block_max_lag_frames",
@@ -1452,7 +1457,8 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
 
     from chem_compute_md.joint_blocks import bind_block_sources, observe_block_sources
 
-    if binding is not None or water_request is not None:
+    exchange = rdf_only and options.get("rdf_sites", {}).get("neighbor_exchange")
+    if binding is not None or water_request is not None or turnover or exchange:
         bound_sources = observe_block_sources(topology, paths)
     if binding is not None:
         bound_clock = options.get("step_clock")
@@ -1464,10 +1470,13 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         from chem_compute_md.joint_blocks import hash_block_sources
 
         if binding is None:
-            if water_request is None:
+            frames = run["rdf"].get("turnover_frames") if exchange else None
+            if water_request is not None or turnover:
+                frames = run["indexed_snapshots"]
+            if not frames:
                 return {}
-            # Only revisit files actually used by the requested snapshots.
-            indices = sorted({0, *(1 + f["source_segment"] for f in run["indexed_snapshots"])})
+            # Only revisit files actually used by snapshots or a turnover pair.
+            indices = sorted({0, *(1 + f["source_segment"] for f in frames)})
             rows = hash_block_sources([bound_sources[i] for i in indices])
             return {i: str(row["sha256"]) for i, row in zip(indices, rows, strict=True)}
         if not isinstance(bound_clock, dict) or type(interval) is not int:
@@ -1533,7 +1542,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         options.update(_vectors=_vectors, _bins=_bins, _unwrap=_unwrap)
         crop = options.pop("shell", None) if msd_only else None
         if crop and (
-            options.get("extract") is None
+            (options.get("extract") is None and not turnover)
             or not (options.get("molecules") or options.get("molecule_blocks"))
         ):
             raise ValueError("MSD shell requires extract and complete molecular groups")
@@ -1626,6 +1635,16 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
                     " Topology element labels are unverified; use topology_symbols for ambiguous atom names."
                 )
         source_hashes = verify_binding(result)
+        for ref in result["rdf"].get("turnover_frames", []) if exchange else ():
+            ref.update(topology_sha256=source_hashes[0], segment_sha256=source_hashes[1 + ref["source_segment"]])
+        if turnover:
+            for ref, frame in zip(turnover, result["indexed_snapshots"], strict=True):
+                if (
+                    any(ref[k] != frame[k] for k in ("seed", "source_segment", "source_frame", "joined_frame", "time_ps"))
+                    or ref["topology_sha256"] != source_hashes[0]
+                    or ref["segment_sha256"] != source_hashes[1 + frame["source_segment"]]
+                ):
+                    raise ValueError("Turnover source or time mismatch; restore original segments, topology, seed and clock")
         if centers is not None:
             centers.annotate_snapshots(
                 result, symbols if element_source == "verified_openmm" else None, _vectors

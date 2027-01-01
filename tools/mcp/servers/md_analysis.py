@@ -488,6 +488,15 @@ def tools() -> list[ToolSpec]:
                         **indices,
                         "description": "Full or alignment analysis: equal-weight fit to the first retained frame. Supply a connected molecules bond graph containing all fit atoms for whole-molecule RMSD and RMSF. Otherwise use nearest images of the first fit atom.",
                     },
+                    "extract_turnover": {
+                        "type":"array","minItems":1,"maxItems":2,
+                        "items":object_schema({
+                            "seed":{"type":["integer","null"]},
+                            "source_segment":atom_index,"source_frame":atom_index,"joined_frame":atom_index,
+                            "time_ps":{"type":"number"},"segment_sha256":digest,"topology_sha256":digest,
+                        },required=["seed","source_segment","source_frame","joined_frame","time_ps","segment_sha256","topology_sha256"]),
+                        "description":"Copy rdf.turnover_frames (before and/or after) instead of extract for one XTC/TRR detail=msd. Tracks the original source and exact time across changes in discard_ps or stride. No nearest substitution.",
+                    },
                     "extract": {**indices, "description": "Zero-based selected frame indices. Density returns indexed raw frames without reconstructing continuous coordinates. Molecular MSD on TRR/XTC also returns whole_molecules (global particle_ids, bonded positions_nm, symbols only if verified against OpenMM atomic numbers)."},
                     "site_tracking": {
                         **site_tracking,
@@ -576,7 +585,7 @@ def tools() -> list[ToolSpec]:
                     "edges_nm": edges,
                     "rdf_edges_nm": edges,
                     "rdf_sites": object_schema({
-                        "neighbor_exchange":{"type":"boolean","description":"Track changes of atom identity inside the coordination cutoff around one reference. Stride 1. XTC/TRR requires sampling_tick_ps=max_interval_ps. Omit both to use the fixed step_clock and step_interval of a bound GROMACS/OpenMM handoff. For LAMMPS use native with the exact step grid and stable atom IDs. Select one marker per molecule if intended. No interpolation or assumption of independent dwell times."},
+                        "neighbor_exchange":{"type":"boolean","description":"XTC/TRR first turnover also returns rdf.turnover_frames for extract_turnover. Track changes of atom identity inside the coordination cutoff around one reference. Stride 1. XTC/TRR requires sampling_tick_ps=max_interval_ps. Omit both to use the fixed step_clock and step_interval of a bound GROMACS/OpenMM handoff. For LAMMPS use native with the exact step grid and stable atom IDs. Select one marker per molecule if intended. No interpolation or assumption of independent dwell times."},
                         "coordination_cutoff_nm":{"type":"number","exclusiveMinimum":0,"description":"Optional atom-neighbor histogram at a specified positive RDF edge. Upper bound excluded except final edge. Includes zero counts, first retained frame and reference index per observed state."},
                         "reference":atom_group,
                         "neighbors":atom_group,

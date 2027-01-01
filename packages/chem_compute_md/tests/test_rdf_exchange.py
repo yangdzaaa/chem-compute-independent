@@ -269,3 +269,29 @@ def test_exchange_preserves_native_dump_ids(tmp_path, monkeypatch, exchange, eng
         frame(1, 1).replace("18.75", "17.5") + frame(2) + frame(3) + frame(4) + frame(5)
     )
     assert "conflicting LAMMPS restart" in str(invoke()["error"])
+
+
+def test_turnover_pair_uses_original_sources_after_window_change(exchange):
+    # The first switch after discarding two frames is in segment 1. Its first
+    # saved frame repeats the previous segment's endpoint and is not joined twice.
+    rdf = analyze_segments(**(exchange | dict(discard_ps=0.5)))["rdf"]
+    refs = rdf["turnover_frames"]
+    assert [(x["source_segment"], x["source_frame"], x["joined_frame"]) for x in refs] == [
+        (1, 1, 3), (1, 2, 4)
+    ]
+    motion = dict(
+        paths=exchange["paths"], topology=exchange["topology"], seed=5,
+        discard_ps=0, stride=1, detail="msd", msd_directional=dict(mobile_atoms=[0]),
+        block_frames=5, msd_block_max_lag_frames=3,
+    )
+    pair = analyze_segments(**motion, extract_turnover=refs)["indexed_snapshots"]
+    assert [(x["frame"], x["time_ps"]) for x in pair] == [(3, 0.75), (4, 1.0)]
+    with pytest.raises(ValueError, match="restore original discard_ps and stride=1"):
+        analyze_segments(**(motion | dict(stride=2)), extract_turnover=refs)
+    for patch in (dict(time_ps=1.0), dict(source_frame=2), dict(segment_sha256="0" * 64),
+                  dict(topology_sha256="0" * 64), dict(seed=7)):
+        with pytest.raises(ValueError, match="source or time mismatch"):
+            analyze_segments(**motion, extract_turnover=[refs[0] | patch])
+    with pytest.raises(ValueError, match="replaces extract"):
+        analyze_segments(**motion, extract=[0], extract_turnover=refs)
+    assert analyze_segments(**motion, extract=[3, 3])["indexed_snapshots"] == [pair[0]] * 2

@@ -585,6 +585,13 @@ def _read_span(path, start, stop, atoms, open_cursor, counters, left_time=None, 
             yield batch
 
 
+def _source_frame(history, ends, joined):
+    """Map a joined frame back through any skipped restart overlaps."""
+    segment = int(np.searchsorted(ends, joined, side="right"))
+    local = joined - (int(ends[segment - 1]) if segment else 0) + history[segment][1]
+    return segment, local
+
+
 def _indexed_frames(
     history, frames, topology, atoms, selected, discard_count, stride, cursor, seed, step_clock
 ):
@@ -601,8 +608,7 @@ def _indexed_frames(
     counters = {"indexed_frames_decoded": 0, "indexed_anchor_seeks": 0}
     for position, frame in enumerate(frames):
         joined = discard_count + frame * stride
-        segment = int(np.searchsorted(ends, joined, side="right"))
-        local = joined - (int(ends[segment - 1]) if segment else 0) + history[segment][1]
+        segment, local = _source_frame(history, ends, joined)
         reads.setdefault(segment, []).append((position, frame, joined, local))
     for segment, requests in reads.items():
         path = history[segment][0]
@@ -930,6 +936,7 @@ def density(
     charge_page = options.pop("charge_segment_page", None)
     observable_page = options.pop("observable_segment_page", None)
     extract = options.pop("extract", None)
+    turnover = options.pop("extract_turnover", None)
     window = options.pop("elapsed_window_ps", None)
     windows = options.pop("elapsed_windows_ps", None)
     event_page = options.pop("residence_event_page", None)
@@ -1721,6 +1728,16 @@ def density(
                     charge_mean += delta / (selected // width)
                     charge_m2 += delta * (sample - charge_mean)
                     charge_pending.fill(0)
+    if turnover:
+        extract = []
+        for ref in turnover:
+            index, remainder = divmod(ref["joined_frame"] - (total - raw), stride)
+            if remainder or not 0 <= index < selected:
+                raise ValueError(
+                    f"Turnover frame {ref['joined_frame']} at {ref['time_ps']} ps not retained; "
+                    "restore original discard_ps and stride=1; no interpolation"
+                )
+            extract.append(index)
     indexed = (
         _indexed_frames(
             history,
@@ -1856,9 +1873,21 @@ def density(
                 observed_duration_ps=duration,
                 observed_time_range_ps=[elapsed["first_time"], elapsed["last_time"]],
             )
+        radial = summarize(stats, options, selected, rdf_sites, duration)
+        event = radial.get("neighbor_exchange", {}).get("first_turnover")
+        if event:
+            ends = np.cumsum([row[2] for row in history])
+            radial["turnover_frames"] = []
+            for side in ("before", "after"):
+                joined = total - raw + event[side + "_frame"] * stride
+                segment, local = _source_frame(history, ends, joined)
+                radial["turnover_frames"].append(dict(
+                    joined_frame=joined, source_segment=segment, source_frame=local,
+                    time_ps=event[side + "_ps"], seed=seed,
+                ))
         return dict(
             result,
-            rdf=summarize(stats, options, selected, rdf_sites, duration),
+            rdf=radial,
             limitations="Bulk atom RDF over all selected frames. Verify group definitions and homogeneous reference; frames and pairs are not independent replicas.",
         )
     if queried is not None:
