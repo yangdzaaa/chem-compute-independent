@@ -68,10 +68,16 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             "spectroscopy_compare_experiment",
-            "Compare each experiment to its nearest computed peak in the same units. Zero tolerance requires an exact match.",
+            "Compare peak positions only. Supply experimental_peaks or project_root + experimental_csv "
+            "(UTF-8 wavenumber_cm1,absorbance or wavenumber_cm1,transmittance; strict interior extrema). "
+            "Optional frequency_scale multiplies computed positions only. All candidate indices within "
+            "tolerance are zero based; proximity is not a unique assignment. Zero tolerance means exact.",
             object_schema(
                 {
                     "computed_peaks": {"type": "array", "items": {"type": "object"}},
+                    "project_root": {"type": "string", "minLength": 1},
+                    "experimental_csv": {"type": "string", "minLength": 1},
+                    "frequency_scale": {"type": "number", "exclusiveMinimum": 0},
                     "experimental_peaks": {"type": "array", "items": {"type": "number"}},
                     "tolerance": {"type": "number", "minimum": 0, "default": 25.0},
                 }
@@ -248,26 +254,90 @@ def spectroscopy_export_xy(arguments: JsonDict) -> JsonDict:
     )
 
 
+def _ir_csv(root: str, path: str) -> tuple[list[float], JsonDict]:
+    import hashlib
+    from itertools import pairwise
+
+    from chem_compute_ops.project_application import ProjectApplication
+    from chem_compute_ops.project_file_store import ProjectFileStore
+
+    if not root or Path(path).suffix.lower() != ".csv" or Path(path).is_absolute() or ".." in Path(path).parts:
+        raise ValueError("project_relative_ir_csv_required")
+    app = ProjectApplication(root)
+    files = ProjectFileStore(app.project_root, app.authority_context["evidence_root"],
+                             durable_store=app.durable_store, protection_snapshot=app.protection_snapshot)
+    with files.open_binary(path) as stream:
+        raw = stream.read(4_000_001)
+    if len(raw) > 4_000_000:
+        raise ValueError("ir_csv_size_limit")
+    lines = raw.decode("utf-8-sig").splitlines()
+    if not lines or lines[0] not in ("wavenumber_cm1,absorbance", "wavenumber_cm1,transmittance"):
+        raise ValueError("ir_csv_wavenumber_cm1_and_signal_header_required")
+    signal = lines[0].split(",")[1]
+    points = []
+    for line in lines[1:]:
+        pair = line.split(",")
+        if len(pair) != 2 or (x := _number(pair[0])) is None or x <= 0 or (y := _number(pair[1])) is None:
+            raise ValueError("invalid_ir_csv_point")
+        points.append((x, y if signal == "absorbance" else -y))
+    if len(points) < 3:
+        raise ValueError("strictly_monotone_ir_grid_required")
+    ascending = points[0][0] < points[-1][0]
+    if any((a[0] >= b[0] if ascending else a[0] <= b[0]) for a, b in pairwise(points)):
+        raise ValueError("strictly_monotone_ir_grid_required")
+    indices = [i for i in range(1, len(points)-1) if points[i-1][1] < points[i][1] > points[i+1][1]]
+    if len(indices) > 10_000:
+        raise ValueError("narrow_peak_comparison_window")
+    return [points[i][0] for i in indices], dict(
+        path=path, sha256=hashlib.sha256(raw).hexdigest(), signal=signal, unit="cm^-1",
+        selection="strict_interior_extrema_no_smoothing", csv_lines=[i+2 for i in indices],
+    )
+
+
 def spectroscopy_compare_experiment(arguments: JsonDict) -> JsonDict:
-    computed = [_number(row.get("frequency")) for row in arguments.get("computed_peaks") or []]
+    raw = [_number(row.get("frequency")) for row in arguments.get("computed_peaks") or []]
     experimental = [_number(value) for value in arguments.get("experimental_peaks") or []]
     tolerance = _number(arguments.get("tolerance", 25.0))
-    if tolerance is None or tolerance < 0 or None in computed or None in experimental:
-        return boundary(
-            {"blockers": ["invalid_peak_comparison"]}, status="BLOCK", side_effect_level="P0_readonly"
-        )
+    scale = _number(arguments.get("frequency_scale", 1.0))
+
+    def block(reason):
+        return boundary({"blockers": [reason]}, status="BLOCK", side_effect_level="P0_readonly")
+
+    if tolerance is None or tolerance < 0 or None in raw or None in experimental or scale is None or scale <= 0:
+        return block("invalid_peak_comparison")
+    computed = [v * scale for v in raw]
+    if not all(math.isfinite(v) for v in computed):
+        return block("invalid_peak_comparison")
+    result = dict(frequency_scale=scale, tolerance=tolerance, population_inferred=False)
+    warnings = []
+    if "experimental_csv" in arguments:
+        if not computed or min(computed) <= 0:
+            return block("positive_ir_positions_required")
+        if "experimental_peaks" in arguments:
+            return block("choose_one_experimental_source")
+        try:
+            experimental, result["trace"] = _ir_csv(arguments.get("project_root"), arguments["experimental_csv"])
+        except (ValueError, OSError) as exc:
+            reason = str(exc)
+            return block(reason if re.fullmatch(r"[a-z0-9_]+", reason) else "ir_csv_unreadable")
+        if not experimental:
+            warnings.append("no_strict_interior_peaks")
+    if len(computed) * len(experimental) > 1_000_000:
+        return block("narrow_peak_comparison_window")
     matches = []
     for exp in experimental:
+        candidates = [i for i, value in enumerate(computed) if abs(value - exp) <= tolerance]
         nearest = min(computed, key=lambda value: abs(value - exp)) if computed else None
-        matches.append(
-            {
-                "experimental": exp,
-                "computed": nearest,
-                "delta": None if nearest is None else nearest - exp,
-                "matched": nearest is not None and abs(nearest - exp) <= tolerance,
-            }
-        )
-    return boundary({"matches": matches}, status="ok", side_effect_level="P0_readonly")
+        matches.append(dict(experimental=exp, computed=nearest, delta=None if nearest is None else nearest-exp,
+                            matched=bool(candidates), candidate_indices=candidates))
+    if any(len(r["candidate_indices"]) > 1 for r in matches):
+        warnings.append("multiple_computed_candidates_within_tolerance")
+    if sum(len(r["candidate_indices"]) for r in matches) > len({i for r in matches for i in r["candidate_indices"]}):
+        warnings.append("computed_candidate_shared_by_experimental_peaks")
+    result.update(matches=matches, warnings=warnings, computed_positions=[
+        dict(raw=v, scaled=value) for v, value in zip(raw, computed, strict=True)
+    ])
+    return boundary(result, status="ok", side_effect_level="P0_readonly")
 
 
 def boundary(payload: JsonDict, *, status: str, side_effect_level: str) -> JsonDict:

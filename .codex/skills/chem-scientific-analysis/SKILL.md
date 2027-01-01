@@ -220,6 +220,8 @@ Use `field_cache` to inspect a project's rebuildable field cache. Supply `parame
 
 用 `spectroscopy_compare_experiment` 逐个查找最近峰。计算值、实验值和容差须同单位，省略容差时为 25，显式填 0 仅接受完全相同的数值。示例的两个实验峰应分别匹配和不匹配。这是位置对照，不能据此认定振动归属。Gaussian 输出缺少强度时仍可比峰位，强度为 null 的峰不能直接展宽，须先补齐对应频率段的 IR 数据。
 
+若原谱为项目内 UTF-8 双列 CSV，传 `project_root` 和相对路径 `experimental_csv` 替代 `experimental_peaks`。首行须为 `wavenumber_cm1,absorbance` 或 `wavenumber_cm1,transmittance`，波数严格单调；逐行取内部严格极大或极小，未做去噪、基线、平顶或肩峰拟合。先核对 `trace.sha256` 和 `trace.csv_lines`。可直接按已知来源顺序合并各自的 `lines` 到 `computed_peaks`；`frequency_scale` 只乘计算波数，默认 1，不自动拟合。保留 `computed_positions.raw` 和 `scaled`，不要重复缩放。按 `candidate_indices` 追溯容差内全部零基候选，最近者不代表唯一归属。另用统一 FWHM 比较展宽重叠；容差不是线宽，峰高不是构象占比。
+
 ```json mcp=spectroscopy_compare_experiment case=exact_peaks
 {"server":"spectroscopy","tool":"spectroscopy_compare_experiment","arguments":{"computed_peaks":[{"frequency":100}],"experimental_peaks":[100,101],"tolerance":0}}
 ```

@@ -240,3 +240,49 @@ def test_selected_dipole_receipt_preserves_area_without_promoting_to_full_ir(tmp
     receipt["inputs"] = {}
     with pytest.raises(ValueError, match="unlinked dipoles"):
         review(20)
+
+
+def test_experimental_ir_csv_retains_overlapping_candidates_and_raw_positions(tmp_path):
+    import hashlib
+    import itertools
+
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+
+    # Synthetic descending absorbance trace; not an experimental attribution.
+    root = tmp_path / "project"
+    root.mkdir()
+    source = root / "simulated.csv"
+    source.write_text("wavenumber_cm1,absorbance\n120,0\n110,1\n100,0\n90,2\n80,0\n")
+    ids = itertools.count(2)
+    with start_mcp_server("compute", env_overrides={
+        "CHEM_COMPUTE_PROJECT_ROOT": str(root), "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path / "evidence"),
+    }) as proc:
+        initialize_mcp(proc)
+
+        def compare(**overrides):
+            args = dict(project_root=str(root), experimental_csv=source.name, tolerance=2,
+                        computed_peaks=[dict(frequency=121), dict(frequency=123)])
+            response = call_mcp_tool(proc, "chem_compute_call_tool", dict(
+                server="spectroscopy", tool="spectroscopy_compare_experiment",
+                arguments={**args, **overrides}), next(ids))
+            assert response["call_status"] == "ok"
+            return response["result"]
+
+        raw = compare()
+        assert raw["status"] == "ok" and not any(row["matched"] for row in raw["matches"]), raw
+        review = compare(frequency_scale=.9)
+        assert review["trace"]["csv_lines"] == [3, 5]
+        assert review["trace"]["sha256"] == hashlib.sha256(source.read_bytes()).hexdigest()
+        assert review["computed_positions"][0] == dict(raw=121, scaled=pytest.approx(108.9))
+        assert [row["candidate_indices"] for row in review["matches"]] == [[0, 1], []]
+        assert "multiple_computed_candidates_within_tolerance" in review["warnings"]
+        assert not review["population_inferred"]
+        assert "computed_candidate_shared_by_experimental_peaks" in compare(tolerance=40)["warnings"]
+        source.write_text("wavenumber_cm1,transmittance\n120,80\n121,20\n122,80\n")
+        assert compare(tolerance=0)["matches"][0]["candidate_indices"] == [0]
+        for bad in (dict(experimental_peaks=[121]), dict(experimental_csv="../simulated.csv"),
+                    dict(computed_peaks=[dict(frequency=-1)])):
+            assert compare(**bad)["status"] == "BLOCK"
+        for trace in ("nm,absorbance\n1,0\n2,1\n3,0", "wavenumber_cm1,absorbance\n1,0\n2,1\n1,0"):
+            source.write_text(trace)
+            assert compare()["status"] == "BLOCK"
