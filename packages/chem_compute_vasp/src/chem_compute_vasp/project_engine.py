@@ -31,7 +31,12 @@ from chem_compute_vasp.input_validation import (
 )
 from chem_compute_vasp.live_log import OszicarSteps
 from chem_compute_vasp.parse import VaspRealOutputDirectoryRequest, parse_vasp_real_output_directory
-from chem_compute_vasp.periodic_sampling import kspacing_review
+from chem_compute_vasp.periodic_sampling import (
+    grid_problems,
+    kspacing_review,
+    native_spacing_prediction,
+    periodic_flags,
+)
 from chem_compute_vasp.terminal_energy import terminal_energy_review
 from chem_compute_vasp.text_output import ionic_stop_check, stream_outcar_summary
 
@@ -210,7 +215,7 @@ def _electronic_inputs(contents: dict[str, bytes], arguments: Any, incar: Any, s
         required.add("CHGCAR")
     if istart == 3:
         raise ValueError("vasp_istart3_requires_specialized_tmpcar_restart")
-    line_mode = kpoints.style.name.lower() == "line_mode"
+    line_mode = kpoints is not None and kpoints.style.name.lower() == "line_mode"
     if family == "band" and (icharg != 11 or not line_mode):
         raise ValueError("vasp_band_requires_icharg11_and_line_mode_kpoints")
     if family == "dos" and line_mode:
@@ -479,7 +484,7 @@ class VaspProjectEngine(NativeProjectEngine):
         "input_mode": "complete_local_native_bundle",
         "supported_task_families": sorted(_NATIVE_FAMILIES | {"single_point", "optimization"}),
         "recovery_modes": ["original", "final_geometry"],
-        "limitations": ["Requires local POSCAR, INCAR, KPOINTS and POTCAR; POTCAR content is never returned.",
+        "limitations": ["Requires POSCAR, INCAR, POTCAR and either KPOINTS or explicit INCAR KSPACING; POTCAR content is never returned.",
             "Remote VASPKIT POTCAR generation and specialized NEB/restart workflows retain the existing MCP adapter.",
             "Engine software availability is not established by registration."],
     }
@@ -495,17 +500,23 @@ class VaspProjectEngine(NativeProjectEngine):
                          "artifact_names": [*_BASE_OUTPUTS, *_FAMILY_OUTPUTS.get(_project_family(arguments), ())]}
         return super().call(action, arguments)
 
-    def sources(self, arguments: Any) -> Any:
-        source = arguments.get("source_directory")
+    @staticmethod
+    def _source_directory(arguments: Any) -> Path | None:
+        if arguments.get("source_directory"):
+            return project_source(arguments, arguments["source_directory"])
         selected = arguments.get("input_path") or arguments.get("input_file")
-        if source:
-            root = project_source(arguments, source)
-        elif selected:
-            root = project_source(arguments, selected).parent
-        else:
+        return project_source(arguments, selected).parent if selected else None
+
+    def sources(self, arguments: Any) -> Any:
+        root = self._source_directory(arguments)
+        if root is None:
             raise ValueError("vasp_source_directory_or_poscar_required")
+        selected = arguments.get("input_path") or arguments.get("input_file")
         files = {name: root / name for name in ("POSCAR", "INCAR", "KPOINTS", "POTCAR")}
-        if selected:
+        # The restored plan's input_file is the sealed basename, not a new
+        # project-root source. An explicit input_path still selects a structure.
+        if selected and not (arguments.get("source_directory") and not arguments.get("input_path")
+                             and selected == "POSCAR" and arguments.get("_project_preparation_plan")):
             structure = project_source(arguments, selected)
             if structure.name not in {"POSCAR", "CONTCAR"} and structure.suffix.lower() not in {".vasp", ".poscar"}:
                 raise ValueError("vasp_selected_native_structure_required")
@@ -516,19 +527,44 @@ class VaspProjectEngine(NativeProjectEngine):
             path = project_source(arguments, value)
             if path.name in files and path != files[path.name]:
                 raise ValueError("input_basename_conflict")
+            if path.name == "KPOINTS" and not path.is_file():
+                raise ValueError("vasp_native_input_missing:KPOINTS")
             files[path.name] = path
+        if not files["KPOINTS"].exists() and not files["KPOINTS"].is_symlink():
+            del files["KPOINTS"]
         return files
 
     def check(self, contents: Any, arguments: Any) -> Any:
         from pymatgen.io.vasp.inputs import Incar, Kpoints, Poscar
 
-        required = {"POSCAR", "INCAR", "KPOINTS", "POTCAR"}
+        required = {"POSCAR", "INCAR", "POTCAR"}
         blockers = ["vasp_native_input_missing:" + name for name in sorted(required - contents.keys())]
         if blockers:
             return {"blockers": blockers}
         structure = Poscar.from_str(contents["POSCAR"].decode("utf-8"))
         incar = Incar.from_str(contents["INCAR"].decode("utf-8"))
-        kpoints = Kpoints.from_str(contents["KPOINTS"].decode("utf-8"))
+        scientific_spec = arguments.get("scientific_spec") or {}
+        if not isinstance(scientific_spec, dict) or not isinstance(scientific_spec.get("require_kspacing", False), bool):
+            raise ValueError("vasp_scientific_spec_invalid")
+        prediction = None
+        if "KPOINTS" in contents:
+            if scientific_spec.get("require_kspacing"):
+                raise ValueError("incar_kspacing_requires_absent_kpoints")
+            kpoints = Kpoints.from_str(contents["KPOINTS"].decode("utf-8"))
+        else:
+            if "KSPACING" not in incar:
+                return {"blockers": ["vasp_native_input_missing:KPOINTS"]}
+            kpoints = None
+            source = self._source_directory(arguments) if arguments.get("project_root") else None
+            for directory in (Path(arguments["workdir"]), source):
+                if directory and ((directory / "KPOINTS").exists() or (directory / "KPOINTS").is_symlink()):
+                    raise ValueError("incar_kspacing_requires_absent_kpoints")
+            prediction = native_spacing_prediction(
+                contents["INCAR"], structure.structure.lattice.matrix.tolist(), structure.structure.frac_coords.tolist(),
+            )
+            flags = periodic_flags(scientific_spec.get("periodic_boundary_flags"))
+            if flags:
+                blockers.extend(grid_problems(flags, prediction["mesh"], prediction["shift"]))
         potential = parse_potcar_metadata_bytes(contents["POTCAR"])
         if potential["symbols"] != structure.site_symbols or potential["dataset_end_count"] != len(structure.site_symbols):
             blockers.append("potcar_order_or_dataset_count_mismatch")
@@ -544,7 +580,6 @@ class VaspProjectEngine(NativeProjectEngine):
         if conflicts:
             blockers.append("vasp_prepared_input_conflicts_with_output:" + ",".join(sorted(conflicts)))
         parent_inputs = _electronic_inputs(contents, arguments, incar, structure, kpoints, family)
-        scientific_spec = arguments.get("scientific_spec") or {}
         parent_geometry = check_parent_geometry(contents["POSCAR"], scientific_spec.get("vasp_parent_geometry"))
         charge_evidence = (_defect_charge_evidence(contents, scientific_spec, incar, structure)
                            if family == "defect" else {})
@@ -589,7 +624,9 @@ class VaspProjectEngine(NativeProjectEngine):
         if displacement:
             task_family_check["details"]["displacement_review"] = displacement
             task_family_check["warnings"].extend(warnings)
-        if "KSPACING" in incar:
+        if prediction:
+            task_family_check["details"]["sampling_review"] = prediction
+        elif "KSPACING" in incar:
             style = kpoints.style.name
             regular = style in {"Gamma", "Monkhorst"} and kpoints.num_kpts == 0
             sampling = kspacing_review(incar, {
@@ -606,7 +643,9 @@ class VaspProjectEngine(NativeProjectEngine):
         resources = resource_blockers(arguments)
         if not valid_stack_limit(arguments.get("stack_limit")):
             resources.append("stack_limit_invalid")
-        script = self.script(arguments) if not resources else None
+        if not resources and not arguments.get("remote_workdir"):
+            resources.append("explicit_remote_workdir_required")
+        script = self.script(arguments, require_kspacing=prediction is not None) if not resources else None
         return {"blockers": blockers, "warnings": warnings, "can_submit": not blockers and not resources,
                 "configuration_blockers": resources, "engine_adapter_version": self.adapter_version,
                 "input_file": "POSCAR", "atom_count": len(structure.structure),
@@ -619,17 +658,22 @@ class VaspProjectEngine(NativeProjectEngine):
                 "parent_geometry": parent_geometry,
                 "defect_charge_evidence": charge_evidence,
                 "species": structure.site_symbols, "incar_tags": dict(incar),
-                "kpoints_style": str(kpoints.style),
+                "kpoints_style": prediction["centering"] if prediction else str(kpoints.style),
+                **({"require_kspacing": True} if prediction else {}),
                 "potential_metadata": {key: potential[key] for key in ("symbols", "dataset_end_count", "potential_family")},
                 "slurm_script_sha256": hashlib.sha256(script.encode()).hexdigest() if script else None}
 
-    def script(self, arguments: Any) -> Any:
+    def script(self, arguments: Any, *, require_kspacing: bool | None = None) -> Any:
         resources = arguments["resources"]
         name = str(arguments.get("job_name") or arguments["task_id"])
         module = str(arguments.get("module") or os.environ.get("CHEM_COMPUTE_VASP_MODULE") or "")
         executable = str(arguments.get("executable") or os.environ.get("CHEM_COMPUTE_VASP_EXECUTABLE") or "vasp_std")
+        if require_kspacing is None:
+            check = (arguments.get("_project_preparation_plan") or {}).get("check", {})
+            require_kspacing = check.get("require_kspacing") is True
         script = render_vasp_slurm_script(workdir=arguments["remote_workdir"], job_name=name,
-            partition=resources["partition"], node="", runtime=resources, module=module, executable=executable)
+            partition=resources["partition"], node="", runtime=resources, module=module, executable=executable,
+            require_kspacing=require_kspacing)
         script = script.replace("#SBATCH --nodelist=\n", "")
         script = script.replace("set -euo pipefail\n", "\n".join([
             *(["#SBATCH --exclusive"] if resources.get("exclusive") is True else []),

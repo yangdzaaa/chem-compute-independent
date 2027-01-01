@@ -364,3 +364,43 @@ def test_project_fixed_density_dos_requires_all_spin_grids_even_with_matching_di
         part = "0.0E+00 0.0E+00 2.0E+00 0.0E+00\n" + spin + paw
         assert plan("spinor", total + paw + part * 3)["status"] == "planned"
         assert plan("spinor-missing", total + paw + part * 2)["status"] == "blocked"
+
+
+def test_native_spacing_script_uses_checked_input_mode(tmp_path):
+    import subprocess
+
+    from chem_compute_vasp.project_engine import VaspProjectEngine
+
+    engine = VaspProjectEngine(None)
+    contents = {"POSCAR": POSCAR.encode(), "POTCAR": POTCAR.encode(),
+                "INCAR": b"NSW=0\nENCUT=400\nKSPACING=0.3\nKGAMMA=F\n"}
+    args = dict(task_id="sample", task_family="static", workdir=str(tmp_path), remote_workdir=str(tmp_path),
+                resources=dict(nodes=1, ntasks=2, mem="2G", partition="test", walltime="00:05:00"))
+    assert engine.check(dict(contents, INCAR=b"NSW=0\n"), args)["blockers"] == ["vasp_native_input_missing:KPOINTS"]
+    with pytest.raises(ValueError, match="incar_kspacing_ambiguous"):
+        engine.check(dict(contents, INCAR=contents["INCAR"] + b"kspacing=.1\n"), args)
+    with pytest.raises(ValueError, match="vasp_band_requires"):
+        engine.check(contents, dict(args, task_family="band"))
+    wrong_axis = engine.check(contents, dict(args, scientific_spec={"periodic_boundary_flags": [True, False, True]}))
+    assert "vacuum_axis_b_requires_one_point_zero_shift" in wrong_axis["blockers"]
+    check = engine.check(contents, args)
+    assert check["require_kspacing"]
+    assert check["task_family_check"]["details"]["sampling_review"]["mesh"] == [6, 6, 6]
+    rendered = engine.script(dict(args, _project_preparation_plan={"check": check}))
+    assert hashlib.sha256(rendered.encode()).hexdigest() == check["slurm_script_sha256"]
+    assert "test -s KPOINTS" not in rendered and "test -s KPOINTS" in engine.script(args)
+    # Exercise just the input guards: no scheduler, module, launcher or engine invocation.
+    fragment = rendered[rendered.index("test -s INCAR"):rendered.index("test -s POTCAR") + len("test -s POTCAR")]
+    for name, data in contents.items():
+        (tmp_path / name).write_bytes(data)
+    restored = dict(args, project_root=str(tmp_path.parent), source_directory=tmp_path.name,
+                    input_file="POSCAR", _project_preparation_plan={"check": check})
+    assert engine.sources(restored) == {name: tmp_path / name for name in contents}
+    for stale in (False, True):
+        if stale:
+            (tmp_path / "KPOINTS").write_text(KPOINTS)
+        result = subprocess.run(["bash", "-ec", fragment], cwd=tmp_path, capture_output=True, check=False)
+        assert result.returncode == (96 if stale else 0)
+    with pytest.raises(ValueError, match="incar_kspacing_requires_absent_kpoints"):
+        engine.check(contents, restored)
+    assert (tmp_path / "KPOINTS").read_text() == KPOINTS

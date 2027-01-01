@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from collections.abc import Mapping, Sequence
 from typing import Any
 
@@ -140,3 +141,34 @@ def sampling_mesh(
             count = nearest
         mesh[i] = max(1, math.ceil(count))
     return mesh, limits if any(flags) else None
+
+
+def native_spacing_prediction(
+    incar: bytes, lattice: list[list[float]], fractional: list[list[float]],
+) -> dict[str, Any]:
+    """INCAR-only prediction; caller must establish that primary KPOINTS is absent."""
+    from chem_compute_vasp.calculation_analysis import incar_values
+
+    incar_text = re.sub(r"\\[ \t]*\r?\n", " ", incar.decode("utf-8", "replace"))
+    tags = incar_values(incar_text)
+    for name in ("KSPACING", "KGAMMA"):
+        if sum(name in incar_values(entry) for line in incar_text.splitlines()
+               for entry in re.split(r"[#!]", line, maxsplit=1)[0].split(";")) > 1:
+            raise ValueError(f"incar_{name.lower()}_ambiguous")
+    value = tags.get("KSPACING", "")
+    if not re.fullmatch(r"[+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eEdD][+-]?[0-9]+)?", value):
+        raise ValueError("incar_kspacing_positive_number_required")
+    spacing = float(value.lower().replace("d", "e"))
+    gamma = tags.get("KGAMMA", "T").upper()
+    if gamma not in {"T", "TRUE", ".TRUE.", "F", "FALSE", ".FALSE."}:
+        raise ValueError("incar_kgamma_invalid")
+    # VASP Wiki KSPACING: ceil(2π |b_i| / spacing) on ALL axes, even vacuum.
+    lengths = boundary_geometry(lattice, fractional, None)["reciprocal_lengths_inv_angstrom"]
+    mesh, _ = sampling_mesh([True] * 3, [1] * 3, lengths, spacing)
+    center = "Gamma" if gamma.strip(".").startswith("T") else "Monkhorst"
+    grid = {"mesh": mesh, "centering": center, "shift": [0.0] * 3}
+    return {
+        "effective_source": "INCAR.KSPACING", "scope": "predicted_initial_mesh",
+        "kspacing_inv_angstrom": spacing, "kgamma": center == "Gamma", "kgamma_default": "KGAMMA" not in tags,
+        "mode": center, **grid,
+    }

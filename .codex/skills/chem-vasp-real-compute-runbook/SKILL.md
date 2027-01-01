@@ -115,7 +115,13 @@ Use the database task reference returned by MCP for continuation and audit. Quer
 
 若预览或复核出现 `incar_kspacing_ignored_by_kpoints`，看 `sampling_review`。主采样由 KPOINTS 文件决定，[INCAR 的 KSPACING](https://vasp.at/wiki/index.php/KSPACING) 即使写入也不生效。保留原参数供核对，不自动加密。若改按间距选网格，在推荐请求中指定物理周期方向和 `maximum_reciprocal_spacing_inv_angstrom`，重新预览并比较实际网格、偏移和计算成本。不要把能带线段当成规则网格，也不要把 VASPKIT 制网参数当成 INCAR 标签。
 
-明确要求 VASP 自行按 INCAR 间距生成网格时，本地编译用下例，不传 `kpoints`、`shift` 或 `vaspkit_kspacing`。旧目录有 KPOINTS 则保留文件并换新目录。用 `vasp_validate_input_set` 带 `require_kspacing=true` 和相同周期标记复查；重用时传前次的 `input_manifest` 作为 `expected_manifest`。间距单位 Å⁻¹，原生算法也细分真空方向，若与目标冲突请核对实际晶胞与采样方案。`sampling_review` 是初始网格预测，不是 OUTCAR 实测或收敛证明。仍要求四文件的项目提交入口不能直接接收此三文件输入。
+明确要求 VASP 自行按 INCAR 间距生成网格时，本地编译用下例，不传 `kpoints`、`shift` 或 `vaspkit_kspacing`。旧目录有 KPOINTS 则保留文件并换新目录。用 `vasp_validate_input_set` 带 `require_kspacing=true` 和相同周期标记复查；重用时传前次的 `input_manifest` 作为 `expected_manifest`。间距单位 Å⁻¹，原生算法也细分真空方向，若与目标冲突请核对实际晶胞与采样方案。`sampling_review` 是初始网格预测，不是 OUTCAR 实测或收敛证明。
+
+三文件目录备齐 POSCAR、INCAR 和本地授权 POTCAR 后，在项目原生入口使用 `source_directory`，沿用同一组物理周期标记。显式传 `scientific_spec.require_kspacing=true` 拒绝残留 KPOINTS，核对 `task_family_check.details.sampling_review` 与编译预览。确认后改用 `execute=true` 只准备输入；用返回的 `preparation_plan.local_bundle_dir` 回读，不把本地准备当作提交、远端预检或实算。此路径不代替远端补 POTCAR 或 NEB 专用流程。
+
+```json mcp=chem_compute_project_prepare case=native_spacing
+{"project_root":"/path/to/project","task_id":"native-static","engine":"vasp","task_family":"static","backend":"local","source_directory":"spacing","scientific_spec":{"require_kspacing":true,"periodic_boundary_flags":[true,true,false]},"execute":false}
+```
 
 ```json mcp=vasp_input_bundle_compile case=incar_spacing
 {"server":"vasp","tool":"vasp_input_bundle_compile","arguments":{"workdir":"/path/to/fresh","poscar_path":"/path/to/POSCAR","task_family":"static","periodic_boundary_flags":[true,true,false],"kpoints_strategy":"kspacing","incar_overrides":{"KSPACING":"0.30","KGAMMA":".FALSE."},"defer_potcar":true,"write":false}}

@@ -255,3 +255,38 @@ def test_native_spacing_pins_absence_and_never_overwrites_old_mesh(tmp_path, mon
     for write in (False, True):
         assert conflict in call(tool, **dict(args, write=write))["blockers"]
         assert (dest / "KPOINTS").read_bytes() == stale
+
+
+def test_native_project_seals_only_spacing_inputs(tmp_path, monkeypatch):
+    from _mcp_test_helpers import skill_example
+
+    root = tmp_path / "project"
+    source = root / "spacing"
+    source.mkdir(parents=True)
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(root))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "evidence"))
+    (source / "POSCAR").write_text("Al\n1\n4 0 0\n0 5 0\n0 0 25\nAl\n1\nDirect\n0 0 0\n")
+    (source / "POTCAR").write_text("TITEL = PAW_PBE Al 01Jan2000\nVRHFIN = Al: s2p1\nEnd of Dataset\n")
+    (source / "INCAR").write_text("NSW=0; ENCUT=400; EDIFF=1E-6; KSPACING=.30; KGAMMA=.FALSE.\n")
+    args = skill_example("chem-vasp-real-compute-runbook", "chem_compute_project_prepare", case="native_spacing")
+    args["project_root"] = str(root)
+    prepare = load_chem_mcp_server().chem_compute_project_prepare
+    plan = prepare(args)
+    assert plan["status"] == "planned", plan.get("blockers")
+    result = prepare(dict(args, execute=True))
+    assert result["status"] == "prepared", result.get("blockers")
+    assert result["input_identity"] == plan["input_identity"]
+    assert set(result["input_identity"]) == {"INCAR", "POSCAR", "POTCAR"}
+    assert result["preparation_plan"]["check"]["require_kspacing"]
+    workdir = result["preparation_plan"]["local_bundle_dir"]
+    read = call("vasp_validate_input_set", workdir=workdir, **args["scientific_spec"])
+    assert read["status"] == "ok"
+    assert read["input_settings"]["sampling_review"] == plan["task_family_check"]["details"]["sampling_review"]
+    assert read["input_settings"]["kpoints"]["mesh"] == [6, 5, 1]
+    stale = b"hand\n0\nGamma\n2 2 1\n0 0 0\n"
+    (source / "KPOINTS").write_bytes(stale)
+    pinned = prepare(dict(args, task_id="spacing-pinned"))
+    assert "incar_kspacing_requires_absent_kpoints" in pinned["blockers"]
+    explicit = prepare(dict(args, task_id="explicit", scientific_spec={}))
+    assert explicit["status"] == "planned" and _CODE in explicit["warnings"]
+    assert (source / "KPOINTS").read_bytes() == stale

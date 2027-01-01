@@ -148,6 +148,7 @@ def render_vasp_slurm_script(
     runtime: JsonDict,
     module: str,
     executable: str,
+    require_kspacing: bool = False,
 ) -> str:
     return "\n".join(
         [
@@ -163,7 +164,9 @@ def render_vasp_slurm_script(
             f"cd {quote_linux(workdir)}",
             "test -s INCAR",
             "test -s POSCAR",
-            "test -s KPOINTS",
+            ("if [[ -e KPOINTS || -L KPOINTS ]]; then "
+             "echo incar_kspacing_requires_absent_kpoints >&2; exit 96; fi")
+            if require_kspacing else "test -s KPOINTS",
             "test -s POTCAR",
             f"module load {module}",
             'export OMP_NUM_THREADS="${SLURM_CPUS_PER_TASK:-1}"',

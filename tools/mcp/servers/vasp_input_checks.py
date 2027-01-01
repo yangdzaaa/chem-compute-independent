@@ -82,40 +82,19 @@ def _constraint_counts(structure: JsonDict | None) -> JsonDict | None:
 
 def native_spacing_review(raw: dict[str, bytes], workdir: Path, expected: JsonDict | None):
     """Predict the primary mesh from the exact input bytes, not observed OUTCAR data."""
-    from chem_compute_vasp.periodic_sampling import sampling_mesh
+    from chem_compute_vasp.periodic_sampling import native_spacing_prediction
 
     from servers.vasp_audit_utils import parse_poscar
     from servers.vasp_input_compiler import verify_kpoints_expectation
 
-    incar_text = re.sub(r"\\[ \t]*\r?\n", " ", raw["INCAR"].decode("utf-8", "replace"))
-    tags = incar_values(incar_text)
-    for name in ("KSPACING", "KGAMMA"):
-        if sum(name in incar_values(entry) for line in incar_text.splitlines()
-               for entry in re.split(r"[#!]", line, maxsplit=1)[0].split(";")) > 1:
-            return None, None, [f"incar_{name.lower()}_ambiguous"]
-    value = tags.get("KSPACING", "")
-    if not re.fullmatch(r"[+]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eEdD][+-]?[0-9]+)?", value):
-        return None, None, ["incar_kspacing_positive_number_required"]
-    spacing = float(value.lower().replace("d", "e"))
-    gamma = tags.get("KGAMMA", "T").upper()
-    if gamma not in {"T", "TRUE", ".TRUE.", "F", "FALSE", ".FALSE."}:
-        return None, None, ["incar_kgamma_invalid"]
     poscar = parse_poscar(workdir / "POSCAR", text=raw.get("POSCAR", b"").decode("utf-8", "replace"), inline=True)
     if not poscar.get("parseable"):
         return None, None, ["incar_kspacing_requires_valid_poscar"]
     try:
-        # VASP Wiki KSPACING: ceil(2π |b_i| / spacing) on ALL axes, even vacuum.
-        lengths = boundary_geometry(poscar["lattice"], poscar["fractional"], None)["reciprocal_lengths_inv_angstrom"]
-        mesh, _ = sampling_mesh([True] * 3, [1] * 3, lengths, spacing)
+        review = native_spacing_prediction(raw["INCAR"], poscar["lattice"], poscar["fractional"])
     except ValueError as exc:
         return None, None, [str(exc)]
-    center = "Gamma" if gamma.strip(".").startswith("T") else "Monkhorst"
-    grid = {"mesh": mesh, "centering": center, "shift": [0.0] * 3}
-    review = {
-        "effective_source": "INCAR.KSPACING", "scope": "predicted_initial_mesh",
-        "kspacing_inv_angstrom": spacing, "kgamma": center == "Gamma", "kgamma_default": "KGAMMA" not in tags,
-        "mode": center, **grid,
-    }
+    grid = {key: review[key] for key in ("mesh", "centering", "shift")}
     if expected is None:
         return review, None, []
     try:
