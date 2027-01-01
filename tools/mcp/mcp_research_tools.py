@@ -101,7 +101,7 @@ def chem_compute_research_orchestrate(arguments: JsonDict) -> JsonDict:
 
 
 def _local_ir_preview(request: AutonomousResearchRequest, plan: AutonomousResearchPlan) -> JsonDict | None:
-    """Resolve one existing local Gaussian log, never an executable project step."""
+    """Resolve one existing local Gaussian or ORCA log, never an executable project step."""
     if (request.steps or request.recipe_id or request.materials or plan.steps or plan.blockers
             or "spectroscopy" not in plan.research_task_kinds
             or set(plan.research_task_kinds) - {"spectroscopy", "quantum_output_analysis"}):
@@ -114,14 +114,19 @@ def _local_ir_preview(request: AutonomousResearchRequest, plan: AutonomousResear
         "quantum_output_source_scope_conflict", "two_distinct_local_conformer_logs_required",
     }:
         return None
+    from chem_compute_campaign.autonomous_tool_steps import _requested_engine
+
+    requested, conflicts = _requested_engine(request)
     scope = request.available_resources
     if (set(scope) - {"project_root", "workspace_root", "engine", "backend", "log_path", "local_outputs"}
-            or scope.get("engine", "gaussian") != "gaussian" or scope.get("backend", "local") != "local"
+            or conflicts or requested not in {None, "gaussian", "orca"}
+            or ("engine" in scope and scope["engine"] not in ("gaussian", "orca"))
+            or scope.get("backend", "local") != "local"
             or ("log_path" in scope) == ("local_outputs" in scope)):
         return None
     question = request.research_question.casefold()
     if (not re.search(r"红外|\binfrared\b|\bir\b", question)
-            or re.search(r"拉曼|raman|orca|vasp|自由能|收敛|convergence|gibbs|free energy|不看|不要读|不读取|"
+            or re.search(r"拉曼|raman|vasp|自由能|收敛|convergence|gibbs|free energy|不看|不要读|不读取|"
                          r"(?:不要|禁止|不许|do not|don't|never)\s*(?:看|打开|分析|读取?|read|open|analy[sz]e)", question)):
         return None
     path = scope.get("log_path")
@@ -141,16 +146,24 @@ def _local_ir_preview(request: AutonomousResearchRequest, plan: AutonomousResear
     files = ProjectFileStore(app.project_root, app.authority_context["evidence_root"],
                              durable_store=app.durable_store, protection_snapshot=app.protection_snapshot)
     with files.open_binary(path) as stream:
-        if _quantum_stream_engine(stream) != "gaussian":
-            return None
+        engine = _quantum_stream_engine(stream)
+    if engine not in {"gaussian", "orca"} or (requested and requested != engine):
+        return None
+    guidance = (
+        "多段日志只在 source.optimization_link.status=matched 时归属所列优化,并核对是否是目标段;"
+        "否则仅报告所读段。"
+        if engine == "gaussian" else
+        "核对 source.segment_index 和 source.vibration_review。未正常结束、存在失败标记、只有初始频率或"
+        "多张频率表时仅作探索,不能据此认定优化后光谱。无可用谱时核对 data.printed_vibrations 和"
+        " data.ir_intensity_unavailable_reason,不要把缺表当作无活性。"
+    )
     return {
         "server": "visualization", "tool": "visualization_molecular_analysis",
-        "import_request": {"operation": "import", "engine": "gaussian", "source_path": path},
+        "import_request": {"operation": "import", "engine": engine, "source_path": path},
         "ir_template": {"operation": "ir", "parameters": {"fwhm": 10}},
         "next_action": (
             "按同一 project_root 调用 import_request,将返回的 document 传给 ir_template.document。"
-            "多段日志只在 source.optimization_link.status=matched 时归属所列优化,并核对是否是目标段;"
-            "否则仅报告所读段。读取 sticks 的 frequency_cm1、weight 和 stick_unit;零强度不是可见峰,"
+            f"{guidance}读取 sticks 的 frequency_cm1、weight 和 stick_unit;零强度不是可见峰,"
             "缺失强度不能补零。10 cm⁻¹ 仅为显示展宽,不提交计算。"
         ),
     }
@@ -243,14 +256,15 @@ def _orchestrate_captured_research(arguments: JsonDict) -> JsonDict:
 
         # Separate identity from any saved general spectroscopy plan. This is
         # a handoff to the agent, not authority to dispatch or resume a tool.
-        digest = hashlib.sha256((plan.plan_id + ":gaussian-ir-preview").encode()).hexdigest()[:24]
+        engine = ir_preview["import_request"]["engine"]
+        digest = hashlib.sha256((plan.plan_id + f":{engine}-ir-preview").encode()).hexdigest()[:24]
         plan = plan.model_copy(update={
             "plan_id": "research-plan." + digest,
             "planning_status": "ready", "needs_information": [], "clarification_requests": [],
             "candidate_methods": [], "route_candidates": [],
             "automatic_boundary": "Read-only analysis handoff; no project execution.",
             "planning_steps": [AutonomousPlanningStep(
-                step_id="local-gaussian-ir", stage_kind="route_selection", label=ir_preview["next_action"],
+                step_id=f"local-{engine}-ir", stage_kind="route_selection", label=ir_preview["next_action"],
             )],
         })
     plan_payload = plan.model_dump(mode="json")

@@ -51,7 +51,7 @@ from chem_compute_orca.results import (
 if TYPE_CHECKING:
     from chem_compute_core.molecular_log_evidence import LogObservations
 
-VERSION = "orca.scientific-reader.v53"
+VERSION = "orca.scientific-reader.v54"
 
 
 def _summary_thermochemistry(segment: str) -> dict[str, Any]:
@@ -455,7 +455,8 @@ def read_scientific(
                 role = "stationary_sp"
             record["inputs"] = render_continuation(record, role, irc_prepare, segment)
         return record
-    if termination_evidence(segment)[1]:
+    normal, ambiguous = termination_evidence(segment)
+    if ambiguous:
         raise ValueError("ambiguous_restart_after_termination")
     read = _cclib(segment)
     if read["status"] != "ok":
@@ -473,6 +474,15 @@ def read_scientific(
     vibrations = printed_vibrations(segment)
     bind_printed_ir(data, vibrations)
     if vibrations.get("vibfreqs"):
+        # An interrupted job or initial Hessian can still yield readable sticks.
+        # Carry that context into the IR view without qualifying the spectrum.
+        source["vibration_review"] = {
+            "normal_termination": normal,
+            "failure_detected": bool(RUN_ERROR.search(segment) or OPTIMIZATION_FAILURE.search(segment)
+                                     or unresolved_scf_failure(segment)),
+            "initial_frequencies_only": initial_frequencies_only(segment),
+            "vibration_table_count": vibrations["vibration_table_count"],
+        }
         data["printed_vibrations"] = vibrations
         data["source_sha256"] = hashlib.sha256(raw).hexdigest()
     return {"data": data, "source": source, "parser_version": VERSION}

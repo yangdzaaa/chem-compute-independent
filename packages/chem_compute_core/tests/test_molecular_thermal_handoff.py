@@ -9660,3 +9660,49 @@ def test_research_local_ir_handoff_uses_one_verified_log_without_submitting(anal
         assert "analysis_handoff" not in call(**{**request, "available_resources": scope})
     path.write_bytes(raw + b"\nORCA TERMINATED NORMALLY\n")
     assert "analysis_handoff" not in call(**request)
+
+
+def test_research_local_ir_handoff_orca_checks_printed_modes_and_completion(analysis):
+    from packages.chem_compute_orca.tests.test_results import OUTPUT
+
+    root, call = analysis
+    path = root / "research-ir.out"
+    # Synthetic ORCA excerpt: include the atom count cclib needs to read
+    # frequencies. No displacement vectors, so omit the empty modes header.
+    sample = " * O R C A *\n" + OUTPUT.replace("NORMAL MODES\n", "").replace(
+        "FINAL SINGLE", "\nNumber of atoms .... 3\nFINAL SINGLE")
+    path.write_text(sample)
+    request = dict(tool="chem_compute_research_orchestrate", research_question="我想看这份 ORCA 输出的红外光谱",
+                   available_resources={"log_path": path.name})
+    review = call(**request, execute=True)
+    assert not review["information_requests"] and not review["clarification_requests"]
+    assert review["status"] == "planned" and not review["side_effects_executed"] and not review["plan"]["steps"]
+    route = review["analysis_handoff"]
+    assert route["import_request"]["engine"] == "orca"
+    assert "optimization_link" not in route["next_action"]
+    inferred = call(tool=request["tool"], research_question="看看红外光谱",
+                    available_resources={"local_outputs": {"sample": path.name}})
+    assert inferred["analysis_handoff"] == route
+    assert "analysis_handoff" not in call(**{**request, "research_question": "看这份 Gaussian 日志的红外峰"})
+    assert "analysis_handoff" not in call(**{
+        **request, "available_resources": {"engine": "gaussian", "log_path": path.name},
+    })
+
+    def spectrum(text):
+        path.write_text(text)
+        doc = call(tool=route["tool"], **route["import_request"])["document"]
+        return doc, call(tool=route["tool"], document=doc, **route["ir_template"])
+
+    doc, ir = spectrum(sample)
+    assert ir["stick_unit"] == "km/mol"
+    assert [(s["frequency_cm1"], s["weight"]) for s in ir["sticks"]] == [(1000, 42), (2000, 0), (3000, 84)]
+    assert ir["source"]["vibration_review"] == dict(normal_termination=True, initial_frequencies_only=False,
+                                                   failure_detected=False, vibration_table_count=1)
+    missing = sample.partition("IR SPECTRUM")[0] + "****ORCA TERMINATED NORMALLY****\n"
+    doc, unavailable = spectrum(missing)
+    assert doc["data"]["ir_intensity_unavailable_reason"] == "ir_intensity_table_not_printed"
+    assert unavailable["status"] == "unavailable" and not unavailable.get("sticks")
+    _, partial = spectrum(sample.partition("****ORCA TERMINATED")[0])
+    assert partial["sticks"] and not partial["source"]["vibration_review"]["normal_termination"]
+    _, initial = spectrum(sample.replace("****ORCA TERMINATED", "THE OPTIMIZATION HAS CONVERGED\n****ORCA TERMINATED"))
+    assert initial["source"]["vibration_review"]["initial_frequencies_only"]
