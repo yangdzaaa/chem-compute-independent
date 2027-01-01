@@ -10,6 +10,7 @@ from ase import Atoms
 from ase.constraints import FixCartesian
 from ase.io import write
 from chem_compute_ml.adsorption import equivalence, fit_recheck, force_metrics
+from test_adsorption_contact_evidence import _args, _save
 from test_modeling_offline_handoffs import Snapshot, _cu_surface, _example, _router
 from test_structure_endpoint_mapping import _inputs
 from test_structure_molecular_handoff import BUILD, _oh
@@ -291,3 +292,24 @@ def test_visited_directions_do_not_count_as_distinct_poses_or_budget_omissions(t
                 assert [item["role"] for item in row["structure"]["atom_identity"][-2:]] == [
                     "adsorbate"
                 ] * 2
+
+
+def test_periodic_duplicate_requires_same_cell_in_either_batch_order(tmp_path):
+    args, base = _args(tmp_path, "NCO")
+    del args["reference"]
+    image = base.copy()
+    image.positions[3:] += base.cell[0]
+    strained = image.copy()
+    strained.cell[0, 0] += 1e-4
+    paths = [
+        args.pop("structure_path"),
+        _save(tmp_path, "POSCAR.image", image),
+        _save(tmp_path, "POSCAR.strained", strained),
+    ]
+    args["adsorption"]["symprec_A"] = 1e-6
+    with _router(tmp_path) as run:
+        for order, expected in [(paths, [[0, 1], [2]]), (paths[::-1], [[0], [1, 2]])]:
+            report = run(BATCH, dict(args, structure_paths=order))["equivalence"]
+            assert report["status"] == "ok"
+            assert report["groups"] == expected
+            assert report["duplicate_fraction"] == pytest.approx(1 / 3)

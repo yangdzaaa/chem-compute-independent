@@ -321,6 +321,10 @@ def equivalence(frames, p):
             raise ValueError(f"boolean_{flag}_required")
     if not 0 < tolerance < np.inf:
         raise ValueError("positive_symprec_A_required")
+    # Both structures are matched using the representative's periodic images.
+    # Use the same absolute cell check as trajectory, tightened for finer policies:
+    # relative tolerances can admit a lattice shift larger than the match radius.
+    cell_atol = min(1e-8, tolerance, p.get("slab_symprec_A", tolerance))
     groups_of_frames = []
     pending = set(range(len(frames)))
     while pending:
@@ -354,7 +358,7 @@ def equivalence(frames, p):
             for j in pending
             if np.array_equal(a.numbers, frames[j].numbers)
             and np.array_equal(a.pbc, frames[j].pbc)
-            and np.allclose(a.cell, frames[j].cell)
+            and np.allclose(a.cell, frames[j].cell, rtol=0, atol=cell_atol)
         }
         for rotation, shift in zip(sym["rotations"], sym["translations"], strict=True):
             if not targets:
