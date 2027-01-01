@@ -1,33 +1,72 @@
-"""Re-evaluate instantaneous gas source terms at one recorded surface endpoint."""
+"""Re-evaluate instantaneous gas source terms at a recorded transient state."""
 
 import math
 from typing import Any
 
 from pydantic import Field
 
-from .cantera_kinetics import CanteraSurfaceInput, _load_cantera, _surface_inventory, _surface_state
+from .cantera_kinetics import (
+    CanteraSurfaceInput,
+    _load_cantera,
+    _surface_inventory,
+    _surface_state,
+    surface_source_digest,
+)
 from .cantera_project import ProjectMechanism, project_yaml
-from .cantera_rate_plot import _point, checked_comparison
+from .cantera_rate_plot import _point, checked_comparison, checked_history
 from .kinetic_handoff import Input, Name
 from .kinetics_inference_forward import digest
-from .open_kinetics import Positive
+from .open_kinetics import Amount, Positive
 
 
 class CanteraReactionFlux(Input):
-    """One recorded transient endpoint, not a steady solve, integrated yield or rate control."""
+    """One recorded transient sample, not a steady solve, integrated yield or rate control."""
 
-    prediction: dict[str, Any] = Field(description="Complete cantera_surface prediction with temperature_comparison.")
+    prediction: dict[str, Any] = Field(description="Complete cantera_surface prediction with history or temperature_comparison.")
     species: Name = Field(description="One recorded gas product or feed species.")
     temperature_k: Positive
-    time_s: Positive = Field(description="Exact stored transient_horizon_s. No interpolation or integration.")
+    time_s: Amount = Field(
+        description="Exact history time at reference temperature or recorded transient horizon at other temperatures."
+    )
     limit: int = Field(default=8, ge=1, le=32, description="Largest gross contributions; totals include all reactions.")
     project_mechanism: ProjectMechanism | None = Field(
         default=None, description="For project YAML only, explicitly repeat the original project path and SHA256."
     )
 
 
-def reaction_flux(data, *, read_mechanism=None):
-    request = CanteraReactionFlux.model_validate(data)
+def _history_sample(request):
+    raw = request.prediction
+    result, times = checked_history(raw)
+    if request.temperature_k != result.temperature_k or request.time_s not in times:
+        raise ValueError("cantera_recorded_history_temperature_and_time_required")
+    index = times.index(request.time_s)
+    rates = result.history[index].rates
+    name = request.species
+    composition = result.standard_state.gas_composition
+    if name not in composition or name not in rates.gas_species_net_production or name not in rates.gas_flux_resolution:
+        raise ValueError("cantera_recorded_species_rate_required")
+    value = rates.gas_species_net_production[name]
+    floor = rates.gas_flux_resolution[name]
+    point = dict(
+        raw_rate=value, gas_flux_resolution=floor,
+        gas_flux_status="unresolved" if abs(value) <= floor else "net_production" if value > 0 else "net_consumption",
+    )
+    sample = raw["history"][index]
+    source = dict(
+        history_index=index, transient_horizon_s=times[-1],
+        subsequent_steady_solve_excluded=result.endpoint_kind == "steady_solve",
+        surface_source_sha256=surface_source_digest(raw), surface_evidence="prediction_only",
+        feed_evidence="prediction_only", mole_fractions={k: v for k, v in composition.items() if v > 0},
+        progress_source="saved_history",
+    )
+    if "temperature_comparison" in raw:
+        _, first, surface_id, _, _ = checked_comparison(raw)
+        source.update(condition_index=0, surface_source_sha256=surface_id,
+                      denominator_species=sorted(first.gas_species_net_production))
+    return result, source, point, sample.get("coverages")
+
+
+def _comparison_endpoint(request):
     raw = request.prediction
     result, first, surface_id, feed, legacy = checked_comparison(raw)
     grid = result.temperature_comparison
@@ -42,25 +81,43 @@ def reaction_flux(data, *, read_mechanism=None):
     if "raw_rate" not in point:
         raise ValueError("cantera_recorded_species_rate_required")
     source = dict(
-        prediction_sha256=digest(raw), condition_index=index, mechanism=result.mechanism,
-        mechanism_file_sha256=result.provenance.mechanism_file_sha256, cantera_version=result.cantera_version,
-        gas_phase=result.gas_phase, surface_phase=result.surface_phase,
+        condition_index=index, transient_horizon_s=grid.transient_horizon_s,
         surface_source_sha256=surface_id, surface_evidence="each_row" if first.surface_source_sha256 else "prediction_only",
-        feed_evidence="each_row" if first.feed else "prediction_only", pressure_pa=result.standard_state.gas_pressure_pa,
-        mole_fractions=feed,
+        feed_evidence="each_row" if first.feed else "prediction_only", mole_fractions=feed,
+        progress_source="reevaluated_at_saved_endpoint", denominator_species=sorted(first.gas_species_net_production),
+    )
+    coverage = raw["temperature_comparison"]["conditions"][index].get("coverage")
+    return result, source, point, None if legacy else coverage
+
+
+def reaction_flux(data, *, read_mechanism=None):
+    request = CanteraReactionFlux.model_validate(data)
+    raw = request.prediction
+    if "temperature_comparison" not in raw or request.temperature_k == raw.get("temperature_k"):
+        result, source, point, coverage = _history_sample(request)
+    else:
+        result, source, point, coverage = _comparison_endpoint(request)
+    source.update(
+        prediction_sha256=digest(raw), mechanism=result.mechanism, pressure_pa=result.standard_state.gas_pressure_pa,
+        mechanism_file_sha256=result.provenance.mechanism_file_sha256, cantera_version=result.cantera_version,
+        gas_phase=result.gas_phase, surface_phase=result.surface_phase, selectivity_basis=result.selectivity_basis,
+        denominator_species=source.get("denominator_species") or (
+            sorted(result.product_carbon_atoms) if result.product_carbon_atoms else None
+        ),
+        coverage_sha256=digest(coverage) if coverage else None,
     )
     summary = dict(
         type="cantera_reaction_flux", basis="instantaneous_gas_interface_not_yield_or_rate_control",
-        temperature_k=request.temperature_k, time_s=request.time_s, species=request.species, units=grid.rate_units,
+        temperature_k=request.temperature_k, time_s=request.time_s, species=request.species,
+        units=result.units["gas_net_interface_production"],
         recorded=point, source=source, time_integrations=0,
     )
-    coverage = raw["temperature_comparison"]["conditions"][index].get("coverage")
     # Preserve the recorded value for inspection on a source conflict, but
     # never consult a mechanism for an inconsistent receipt.
-    if not surface_id:
+    if not source["surface_source_sha256"]:
         source["surface_evidence"] = "conflict"
         return dict(summary, status="unavailable", reason="inconsistent_cantera_mechanism_or_initial_coverages")
-    if (legacy or not coverage or result.units.get("pressure") != "Pa"
+    if (not coverage or result.units.get("pressure") != "Pa"
             or result.units.get("coverages") != "fraction_of_surface_sites"):
         return dict(summary, status="unavailable", reason="cantera_endpoint_state_or_units_missing")
     try:
@@ -90,7 +147,7 @@ def _replay(request, source, coverage, read_mechanism):
     config = CanteraSurfaceInput(
         mechanism=project or source["mechanism"], gas_phase=source["gas_phase"], surface_phase=source["surface_phase"],
         temperature_k=request.temperature_k, pressure_pa=source["pressure_pa"], gas_mole_fractions=source["mole_fractions"],
-        surface_coverages=coverage, time_s=request.time_s, selectivity_products=[request.species],
+        surface_coverages=coverage, time_s=source["transient_horizon_s"], selectivity_products=[request.species],
     )
     yaml = project_yaml(config, read_mechanism) if project else None
     surface, gas, _, actual, *_ = _surface_state(config, ct, yaml)
@@ -102,6 +159,17 @@ def _replay(request, source, coverage, read_mechanism):
     indices, _, _ = _surface_inventory(surface)
     k = indices[gas.name].start + gas.species_index(request.species)
     forward, reverse = surface.forward_rates_of_progress, surface.reverse_rates_of_progress
+    if "history_index" in source:
+        rates = request.prediction["history"][source["history_index"]]["rates"]
+        if request.prediction["units"].get("reaction_rates_of_progress") != "kmol_m^-2_s^-1":
+            raise ValueError("cantera_history_progress_units_required")
+        for direction, computed in (("forward", forward), ("reverse", reverse)):
+            saved = rates.get(f"{direction}_rates_of_progress")
+            if (not isinstance(saved, list) or len(saved) != len(equations)
+                    or any(type(v) not in (int, float) or v < 0 or not math.isclose(v, w, rel_tol=1e-9)
+                           for v, w in zip(saved, computed, strict=True))):
+                raise ValueError("cantera_saved_progress_mismatch")
+        forward, reverse = rates["forward_rates_of_progress"], rates["reverse_rates_of_progress"]
     parts = []
     for i, equation in enumerate(equations):
         a = surface.reactant_stoich_coeff(k, i)

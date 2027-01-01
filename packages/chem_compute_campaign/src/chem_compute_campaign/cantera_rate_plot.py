@@ -132,7 +132,7 @@ class _TransientSample(_Sample):
 
 
 class _History(_SurfaceRecord):
-    history: list[_TransientSample] = Field(min_length=2)
+    history: list[_TransientSample] = Field(min_length=1)
 
 
 class CanteraHistoryWindow(Input):
@@ -145,9 +145,8 @@ class CanteraHistoryWindow(Input):
     formula: Literal["trapezoid"] = Field(description="Sum (r[i]+r[i+1])/2 * (t[i+1]-t[i]) over saved history.")
 
 
-def history_window(data: dict[str, Any]) -> dict[str, Any]:
-    request = CanteraHistoryWindow.model_validate(data)
-    result = _History.model_validate(request.prediction)
+def checked_history(prediction: dict[str, Any]) -> tuple[_History, list[float]]:
+    result = _History.model_validate(prediction)
     if (result.temperature_k <= 0 or result.units.get("temperature") != "K"
             or result.units.get("pressure") != "Pa"
             or result.units.get("gas_net_interface_production") != "kmol_m^-2_s^-1"
@@ -160,6 +159,12 @@ def history_window(data: dict[str, Any]) -> dict[str, Any]:
     times = [sample.time_s for sample in result.history]
     if any(b <= a for a, b in pairwise(times)):
         raise ValueError("cantera_history_times_must_increase")
+    return result, times
+
+
+def history_window(data: dict[str, Any]) -> dict[str, Any]:
+    request = CanteraHistoryWindow.model_validate(data)
+    result, times = checked_history(request.prediction)
     if request.start_s >= request.end_s or request.start_s not in times or request.end_s not in times:
         raise ValueError("choose_two_increasing_recorded_cantera_sample_times")
     window = result.history[times.index(request.start_s):times.index(request.end_s)+1]

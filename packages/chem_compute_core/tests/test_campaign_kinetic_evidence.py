@@ -1010,3 +1010,34 @@ def test_cantera_filtered_share_figure_identifies_hidden_denominator(run):
         series, = plot["document"]["datasets"]
         values.append(series["points"][0]["y"])
     assert 0 < values[0] < values[1] < 1
+
+
+def test_cantera_flux_uses_exact_saved_progress_not_later_steady_solution(run):
+    pytest.importorskip("cantera")
+    cfg = example("cantera-surface-native")["cantera_surface"]
+    cfg.update(temperature_k=800, steady_state=True, time_s=1e-4, sample_times_s=[0, 1e-5],
+               gas_mole_fractions=dict(CH4=.1, O2=.2, AR=.69, CO=.01), selectivity_products=["CO", "CO2"])
+    prediction = run(dict(cantera_surface=cfg))
+    request = dict(prediction=prediction, temperature_k=800, species="CO")
+    sources = []
+    for i, sample in enumerate(prediction["history"]):
+        flux = run(dict(cantera_reaction_flux=dict(request, time_s=sample["time_s"])))
+        rates = sample["rates"]
+        assert flux["time_integrations"] == 0 and flux["units"] == "kmol_m^-2_s^-1"
+        assert flux["production"] == rates["forward_rates_of_progress"][15]
+        assert flux["consumption"] == rates["forward_rates_of_progress"][14]
+        assert flux["net"] == rates["gas_species_net_production"]["CO"]
+        assert flux["net"] != prediction["rates"]["gas_species_net_production"]["CO"]
+        src = flux["source"]
+        assert src["history_index"] == i and src["subsequent_steady_solve_excluded"]
+        assert src["denominator_species"] == ["CO", "CO2"]
+        sources.append(src)
+    assert len({s["prediction_sha256"] for s in sources}) == 1
+    assert len({s["coverage_sha256"] for s in sources}) == 3
+    run(dict(cantera_reaction_flux=dict(request, time_s=2e-5)), "cantera_recorded_history_temperature_and_time_required")
+    # The two opposing terms can change while leaving the net untouched.
+    rates = prediction["history"][1]["rates"]
+    for i in (14, 15):
+        rates["forward_rates_of_progress"][i] += 0.002
+    rejected = run(dict(cantera_reaction_flux=dict(request, time_s=1e-5)))
+    assert rejected["reason"] == "cantera_saved_progress_mismatch" and "contributions" not in rejected
