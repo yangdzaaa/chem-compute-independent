@@ -180,6 +180,9 @@ def _molecule_file(
         definition = request["molecules"][group]
     else:
         definition, = expand_blocks(request["blocks"], len(names), anchor=ids[0])
+    from .slab_exchange import molecule_selection
+
+    selection = molecule_selection(request, frames, group, definition)
     filename = stem + "-molecule.extxyz"
     stream = io.StringIO()
     for frame, row, ref in zip(frames, rows, request["sources"], strict=True):
@@ -188,7 +191,8 @@ def _molecule_file(
             raise ValueError("snapshot molecular identity mismatch")
         info = dict(
             md_step=frame["step"], md_time_ps=frame["time_ps"], scope="isolated_molecule",
-            **{k: v for k, v in ref.items() if k != "time_ps" and v is not None},
+            **selection,
+            **{k: v for k, v in ref.items() if k not in ("time_ps", "slab_event") and v is not None},
         )
         atoms = Atoms(
             [names[i] for i in ids], positions=np.asarray(mol["positions_nm"]) * 10,
@@ -198,7 +202,7 @@ def _molecule_file(
         write(stream, atoms, format="extxyz", write_results=False)
         row["isolated_molecule"] = dict(
             file=filename, file_frame=row["file_frame"], particle_ids=ids,
-            segment_sha256=ref["segment_sha256"], definition=definition,
+            segment_sha256=ref["segment_sha256"], definition=definition, **selection,
             unit="Angstrom", pbc=False,
             scope="Single bonded image, not the periodic system or a restart. No environment, charge or spin assigned.",
         )

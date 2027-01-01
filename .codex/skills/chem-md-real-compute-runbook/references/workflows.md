@@ -336,7 +336,7 @@ OpenMM 8.6 的 [DCDReporter](https://github.com/openmm/openmm/blob/master/wrappe
 
 查看 `slab_exchange.initial/final` 和 `changes[].entered/left` 中的全局粒子 ID 组。前 100 个发生变化的相邻观测区间附带 `turnover_frames`，检查 omitted_intervals；把选中一对原样传给同一工具的 `extract_turnover`（去掉 slab_exchange），按 particle_ids 在 indexed_snapshots[].whole_molecules 取完整结构。首尾截断，跨帧或抽稀漏掉的再进出未知；相同端点不证明连续停留。仅报告观测时间夹区，不推断精确跃迁时刻、驻留寿命或收敛性。
 
-**导出进出薄层的完整水结构。** 沿用上一步的分子图与原轨迹，取 `changes[i].turnover_frames` 作为 `extract_turnover`，把该事件 `entered` 或 `left` 的一组完整、有序全局 ID 原样填入 `profile_report.snapshot_molecule_ids`（例如 `[0,1,2]`，不要只填氧）。入口仍是 `md_analysis_interface`，`project_root` 下用相对文件路径，`execute=true`，`profile_report` 填新 destination、label、`export_snapshots=true` 和按已核拓扑逐项明确的 `snapshot_elements`。一次导出一个已声明的分子，保留所选的一帧或前后两帧。工具核验来源与分子完整性，不代替核对所选 ID 是否属于目标事件。
+**导出进出薄层的完整水结构。** 沿用上一步的分子图与原轨迹，取 `changes[i].turnover_frames` 作为 `extract_turnover`，把该事件 `entered` 或 `left` 的一组完整、有序全局 ID 原样填入 `profile_report.snapshot_molecule_ids`（例如 `[0,1,2]`，不要只填氧）。入口仍是 `md_analysis_interface`，`project_root` 下用相对文件路径，`execute=true`，`profile_report` 填新 destination、label、`export_snapshots=true` 和按已核拓扑逐项明确的 `snapshot_elements`。一次导出一个已声明的分子，保留所选的一帧或前后两帧。保留分子薄层事件的 `turnover_frames[].slab_event` 原始字段。导出时核对 ID 组属于 entered 或 left，再用所选端点的实际坐标核对代表原子或质心是否在层内。核验两端用原时间顺序；只取一个端点时 checked_endpoints=1，不代表独立复核了另一帧。若有意另选未进出的完整分子作对照，显式设 `profile_report.snapshot_molecule_role="reference"`。清单和分子文件的 selection_role 会标为 reference 而非 entered/left；旧版、原子事件或 RDF 帧没有分子薄层事件信息时标为 explicit_group_unverified_event，不据此推断进出。
 
 `manifest.json` 的 `conditions[].snapshot_index[].isolated_molecule` 指向非周期 `*-molecule.extxyz`（Å），保留选中分子图与质量；文件内按 topology_index、源段和帧、步号、ps、轨迹及拓扑散列回查。按键还原单帧分子，不是连续轨迹，不含溶液环境、净电荷或自旋。另存的周期快照及可选静态几何仍是整盒原坐标，不要按未还原的跨盒坐标算键长。无需执行量化或动力学。
 

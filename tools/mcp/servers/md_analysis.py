@@ -348,6 +348,7 @@ def tools() -> list[ToolSpec]:
                         "label":{"type":"string","minLength":1,"maxLength":80},
                         "save_resume_state":{"type":"boolean","default":False,"description":"For successful XTC/TRR streaming analyses, save the full packed checkpoint (32 MiB before compression) in the report and return resume_file instead of inline state."},
                         "export_snapshots":{"type":"boolean","default":False},
+                        "snapshot_molecule_role":{"const":"reference","description":"Explicit comparison only: allow a different complete molecule. By default a molecular slab event requires an entered or left group and checks its selected endpoint(s). Legacy or non-slab references have no event verification."},
                         "snapshot_molecule_ids":{**indices,"uniqueItems":True,"description":"With export_snapshots and extract_turnover, additionally write a nonperiodic whole molecule extxyz (angstrom). Copy one complete group of ordered particle IDs from slab_exchange changes entered or left. Periodic snapshot and static_geometry_format still cover the entire box."},
                         "static_geometry_format":{"enum":["vasp","cp2k","qe"],"description":"With export_snapshots, also publish one geometry per selected frame (max 128 per run). Not an input deck or computed label."},
                         "vasp_species_order":{"type":"array","items":{"type":"string","minLength":1},"minItems":1,"maxItems":118,"uniqueItems":True,"description":"Required for VASP only, group sites stably in this species order and record both permutations."},
@@ -502,6 +503,16 @@ def tools() -> list[ToolSpec]:
                             "seed":{"type":["integer","null"]},
                             "source_segment":atom_index,"source_frame":atom_index,"joined_frame":atom_index,
                             "time_ps":{"type":"number"},"segment_sha256":digest,"topology_sha256":digest,
+                            "slab_event":object_schema({
+                                "axis":{"enum":["x","y","z"]},
+                                "bounds_nm":{**edges,"maxItems":2},
+                                "basis":{"enum":["molecule_marker","molecular_com"]},
+                                "atom_indices":{**indices,"uniqueItems":True},
+                                "entered":{"type":"array","items":indices},
+                                "left":{"type":"array","items":indices},
+                                "joined_frames":{**indices,"minItems":2,"maxItems":2},
+                                "times_ps":{**edges,"maxItems":2},
+                            },required=["axis","bounds_nm","basis","entered","left","joined_frames","times_ps"]),
                         },required=["seed","source_segment","source_frame","joined_frame","time_ps","segment_sha256","topology_sha256"]),
                         "description":"Copy rdf.turnover_frames or slab_exchange.changes[].turnover_frames (before and/or after) instead of extract for one XTC/TRR detail=msd. Tracks the original source and exact time across changes in discard_ps or stride. No nearest substitution.",
                     },
@@ -1369,6 +1380,8 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
         comparison["msd_comparison"] = motion
         comparison["export_snapshots"] = (report or {}).get("export_snapshots", False)
         molecule_ids = (report or {}).get("snapshot_molecule_ids")
+        if (report or {}).get("snapshot_molecule_role") and molecule_ids is None:
+            raise ValueError("snapshot_molecule_role requires snapshot_molecule_ids")
         if molecule_ids is not None and (
             not comparison["export_snapshots"] or saved or not options.get("extract_turnover")
             or not (options.get("molecules") or options.get("molecule_blocks"))
@@ -1468,6 +1481,7 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
         if molecule_ids is not None:
             data["molecule_export"] = dict(
                 particle_ids=molecule_ids, sources=options["extract_turnover"],
+                role=report.get("snapshot_molecule_role"),
                 molecules=options.get("molecules"), blocks=options.get("molecule_blocks"),
             )
         comparison["snapshot_topology_data"] = data

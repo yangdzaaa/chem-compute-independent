@@ -64,13 +64,18 @@ def observe_slab(frames, query, centers, hashes, stride, vectors):
     changes = []
     for i in changed[:100]:
         before, after = mask[i], mask[i + 1]
-        changes.append(
-            dict(
-                entered=occupants(after & ~before),
-                left=occupants(before & ~after),
-                turnover_frames=[source(frames[i]), source(frames[i + 1])],
+        directions = dict(entered=occupants(after & ~before), left=occupants(before & ~after))
+        pair = [source(frames[i]), source(frames[i + 1])]
+        if basis != "atom":
+            event = dict(
+                **query,
+                **directions,
+                joined_frames=[ref["joined_frame"] for ref in pair],
+                times_ps=[ref["time_ps"] for ref in pair],
             )
-        )
+            for ref in pair:
+                ref["slab_event"] = event
+        changes.append(dict(**directions, turnover_frames=pair))
     return dict(
         **query,
         stride=stride,
@@ -88,4 +93,61 @@ def observe_slab(frames, query, centers, hashes, stride, vectors):
             "Only adjacent retained endpoints compared; intermediate membership, exact crossing "
             "times and residence lifetimes unknown. Initial and final observations are censored."
         ),
+    )
+
+
+def molecule_selection(request, frames, group, definition):
+    """Match an ordered group, then check occupancy on each available source endpoint."""
+    if request.get("role") == "reference":
+        return dict(selection_role="reference")
+    events = [ref.get("slab_event") for ref in request["sources"]]
+    if not any(events):
+        return dict(selection_role="explicit_group_unverified_event")
+    event = events[0]
+    if not event or any(e != event for e in events):
+        raise ValueError("copy turnover_frames from a single slab event")
+    ids = request["particle_ids"]
+    roles = [key for key in ("entered", "left") if ids in event[key]]
+    if len(roles) != 1:
+        raise ValueError(
+            "snapshot_molecule_ids not in slab event; select an entered or left group, "
+            "or set snapshot_molecule_role=reference for a separate comparison"
+        )
+    role = roles[0]
+    axis = ("x", "y", "z").index(event["axis"])
+    low, high = event["bounds_nm"]
+    marker = None
+    if event["basis"] == "molecule_marker":
+        markers = set(ids).intersection(event.get("atom_indices", []))
+        if len(markers) != 1:
+            raise ValueError("need one slab marker for the selected group")
+        marker = markers.pop()
+    endpoints = list(zip(event["joined_frames"], event["times_ps"], strict=True))
+    selected = [(f["joined_frame"], f["time_ps"]) for f in frames]
+    if not (endpoints[0][0] < endpoints[1][0] and endpoints[0][1] < endpoints[1][1]) or (
+        selected != endpoints and not (len(selected) == 1 and selected[0] in endpoints)
+    ):
+        raise ValueError("slab event requires the original ordered endpoint(s)")
+    for frame, endpoint in zip(frames, selected, strict=True):
+        cell = np.asarray(frame["cell_nm"])
+        length = cell[axis, axis]
+        if not np.allclose(cell, np.diag(np.diag(cell))) or not 0 <= low < high <= length:
+            raise ValueError("invalid slab event box or bounds")
+        if marker is None:
+            pos = np.asarray(frame["whole_molecules"][group]["positions_nm"])
+            weights = np.asarray(definition["masses_da"], dtype=float)
+            coordinate = np.sum(pos[:, axis] * (weights / weights.sum()))
+        else:
+            coordinate = frame["xyz_nm"][marker][axis]
+        inside = low <= coordinate % length < high
+        if inside != ((role == "entered") == (endpoint == endpoints[1])):
+            raise ValueError("slab event membership disagrees with the extracted coordinates")
+    return dict(
+        selection_role=role,
+        slab_axis=event["axis"],
+        slab_bounds_nm=event["bounds_nm"],
+        slab_basis=event["basis"],
+        event_times_ps=event["times_ps"],
+        checked_endpoints=len(selected),
+        **({"marker_id": marker} if marker is not None else {}),
     )

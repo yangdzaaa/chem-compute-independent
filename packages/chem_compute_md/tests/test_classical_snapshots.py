@@ -314,9 +314,12 @@ def test_export_event_molecule(tmp_path, router):
         stride=1,
         block_frames=4,
         msd_block_max_lag_frames=2,
-        molecules=[dict(bonds=[[1, 2], [1, 3]], masses_da=[16, 16, 16])],
+        molecules=[
+            dict(bonds=[[1, 2], [1, 3]], masses_da=[16, 16, 16]),
+            dict(atom_index=0, masses_da=[23]),
+        ],
     )
-    slab = dict(axis="x", bounds_nm=[0, 0.125], basis="molecule_marker", atom_indices=[1])
+    slab = dict(axis="x", bounds_nm=[0, 0.125], basis="molecule_marker", atom_indices=[1, 0])
     source = router(args | dict(slab_exchange=slab))
     event = source["slab_exchange"]["changes"][0]
     pick = args | dict(extract_turnover=event["turnover_frames"])
@@ -335,6 +338,52 @@ def test_export_event_molecule(tmp_path, router):
         assert frag.info["source_frame"] == ref["source_frame"]
         assert frag.get_distance(0, 1) == pytest.approx(1, abs=1e-5)
     assert box[0].get_distance(1, 2) > 18
+    assert isolated["selection_role"] == "entered" and isolated["checked_endpoints"] == 2
+    assert fragments[0].info["selection_role"] == "entered"
+    assert fragments[0].info["marker_id"] == 1
+    router(pick, "unrelated", mapping=ELEMENTS, error=True, snapshot_molecule_ids=[0])
+    control = router(
+        pick,
+        "reference",
+        mapping=ELEMENTS,
+        snapshot_molecule_ids=[0],
+        snapshot_molecule_role="reference",
+    )
+    extra = _read(tmp_path / "reference", control)[0][0]["isolated_molecule"]
+    assert extra["selection_role"] == "reference" and extra["particle_ids"] == [0]
+    fake = [
+        ref | dict(slab_event=ref["slab_event"] | dict(entered=[[0]]))
+        for ref in event["turnover_frames"]
+    ]
+    router(
+        args | dict(extract_turnover=fake),
+        "fake",
+        mapping=ELEMENTS,
+        error=True,
+        snapshot_molecule_ids=[0],
+    )
+    legacy = [
+        {k: v for k, v in ref.items() if k != "slab_event"} for ref in event["turnover_frames"]
+    ]
+    old = router(
+        args | dict(extract_turnover=legacy), "old", mapping=ELEMENTS, snapshot_molecule_ids=ids
+    )
+    assert (
+        _read(tmp_path / "old", old)[0][0]["isolated_molecule"]["selection_role"]
+        == "explicit_group_unverified_event"
+    )
+    com = router(
+        args | dict(slab_exchange=dict(axis="x", bounds_nm=[0, 0.125], basis="molecular_com"))
+    )
+    leave = com["slab_exchange"]["changes"][0]
+    one = router(
+        args | dict(extract_turnover=leave["turnover_frames"][1:]),
+        "one",
+        mapping=ELEMENTS,
+        snapshot_molecule_ids=ids,
+    )
+    record = _read(tmp_path / "one", one)[0][0]["isolated_molecule"]
+    assert record["selection_role"] == "left" and record["checked_endpoints"] == 1
     router(pick, "partial", mapping=ELEMENTS, error=True, snapshot_molecule_ids=[1, 2])
     router(pick, "mixed", mapping=ELEMENTS, error=True, snapshot_molecule_ids=[0, 2, 3])
     router(
