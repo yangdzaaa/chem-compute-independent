@@ -1335,8 +1335,14 @@ class ProjectAnalysisService:
                 molecular_sheets,
             )
 
-            book = openpyxl.Workbook()
-            sheet = book.active
+            if document.get("schema_version") == "chem.compute.scientific-plot.v1":
+                from chem_compute_ops.scientific_plot_export import plot_workbook
+
+                book = plot_workbook(document)
+                sheet = book.create_sheet()
+            else:
+                book = openpyxl.Workbook()
+                sheet = book.active
             sheet.title = "Scientific data"
             if (
                 document.get("schema_version") in (
