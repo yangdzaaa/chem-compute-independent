@@ -1475,7 +1475,8 @@ def reaction_batch(engine, version, p, source, reader, *, resolve_task=None):
                             distance = _rmsd(checked["atomnos"], other, ordered)
                             permutation = list(range(len(ordered)))
                         if distance < spec["rmsd_angstrom"]:
-                            row.update(duplicate_of_conformer_index=previous, duplicate_rmsd_angstrom=distance,
+                            row.update(segment_index=record["segment"]["segment_index"],
+                                       duplicate_of_conformer_index=previous, duplicate_rmsd_angstrom=distance,
                                        duplicate_atom_map=permutation)
                             raise ValueError("duplicate_optimized_geometry")
                 elif "atom_map" in conf:
@@ -1693,6 +1694,16 @@ def reaction_batch(engine, version, p, source, reader, *, resolve_task=None):
         if len(corrections) > 1:
             for r in used:
                 r.update(status="blocked", reason=conflict)
+        # File order cannot arbitrate contradictory statistical weights for
+        # byte-identical copies of the very same stationary calculation.
+        if population and any(
+            r.get("reason") == "duplicate_optimized_geometry"
+            and (prior := rows[r["duplicate_of_conformer_index"]])["sha256"] == r["sha256"]
+            and prior["segment_index"] == r["segment_index"]
+            and prior["degeneracy"] != r["degeneracy"] for r in rows
+        ):
+            for r in used:
+                r.update(status="blocked", reason="conflicting_duplicate_degeneracy")
         ensembles[name] = _ensemble(rows, rt, temperature)
         conformers.extend(rows)
     reactions = []

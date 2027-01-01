@@ -9459,6 +9459,40 @@ def test_pyscf_gas_rrho_uses_native_final_geometry_and_modes(analysis):
     x, y = review(**target)["conformers"]
     assert y["weight"] / x["weight"] == pytest.approx(2 * b["weight"] / a["weight"])
     members[1]["degeneracy"] = 1
+    # An actual copied minimum and a synthetic imaginary-mode control,
+    # not a claim that the latter is a verified TS.
+    copy = root / "copy.log"
+    copy.write_bytes((root / members[0]["path"]).read_bytes())
+    imaginary = root / "imaginary.log"
+    imaginary.write_bytes(copy.read_bytes().replace(b"691.7038", b"691.7038i"))
+    files = {**logs, "copy": copy.name, "imaginary": imaginary.name}
+    plan = call(tool="chem_compute_research_orchestrate", execute=True,
+                research_question="一批已收敛的气相频率文件,有一个极小值重复导出,另有一份是过渡态,不同温度下布居如何?",
+                available_resources=dict(local_outputs=files))
+    assert not plan["side_effects_executed"] and not plan["plan"]["steps"]
+    route = plan["analysis_handoff"]
+    batch = route["gas_template"]
+    inputs = [dict(pin, pyscf_fragment=members[1 if label == "cis" else 0]["pyscf_fragment"],
+                   exit_code=0, degeneracy=1) for label, pin in route["member_templates"].items()]
+    batch["parameters"].update(params, species=dict(formic=dict(spec, conformers=inputs)))
+    for changes, expected in (({}, second), (target, b)):
+        batch["parameters"].update(changes)
+        partial = call(**batch)
+        assert partial["status"] == "partial" and partial["ensembles"]["formic"]["used"] == 2
+        rows = {r["path"]: r for r in partial["conformers"]}
+        assert rows["cis.log"]["weight"] == pytest.approx(expected["weight"])
+        assert rows[copy.name]["reason"] == "duplicate_optimized_geometry"
+        assert rows[imaginary.name]["reason"] == "pyscf_imaginary_mode_not_minimum"
+        assert all("weight" not in rows[path] for path in (copy.name, imaginary.name))
+    # Contradictory declarations for exactly the same calculation cannot
+    # be settled by which copy was encountered first.
+    next(item for item in inputs if item["path"] == copy.name)["degeneracy"] = 2
+    for _ in range(2):
+        unresolved = call(**batch)
+        assert unresolved["status"] == "blocked"
+        assert any(r.get("reason") == "conflicting_duplicate_degeneracy" for r in unresolved["conformers"])
+        assert all("weight" not in r for r in unresolved["conformers"])
+        inputs.reverse()
     # A tampered rotational symmetry number no longer reproduces the original RRHO totals.
     log.write_bytes(raw.replace(b"Symmetry number 1", b"Symmetry number 2"))
     members[1]["expected_sha256"] = hashlib.sha256(log.read_bytes()).hexdigest()

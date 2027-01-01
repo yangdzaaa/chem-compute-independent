@@ -61,7 +61,12 @@ def _thermal(text, symbols, electronic):
             raise ValueError("pyscf_mode_sequence_invalid")
         if next(lines) != "Irrep":
             raise ValueError("pyscf_incomplete_mode_table")
-        frequencies.extend(_numbers(next(lines), "Freq [cm^-1]", len(ids)))
+        freq = next(lines)
+        if freq.startswith("Freq [cm^-1]") and re.search(r"\d[ij](?:\s|$)", freq):
+            raise ValueError("pyscf_imaginary_mode_not_minimum")
+        frequencies.extend(_numbers(freq, "Freq [cm^-1]", len(ids)))
+        if min(frequencies[-len(ids):]) < 0:
+            raise ValueError("pyscf_imaginary_mode_not_minimum")
         for prefix in ("Reduced mass [au]", "Force const [Dyne/A]", "Char temp [K]"):
             _numbers(next(lines), prefix, len(ids))
         if next(lines).split() != ["Normal", "mode", *(["x", "y", "z"] * len(ids))]:

@@ -556,7 +556,12 @@ def _classify_goal(user_goal_text: str) -> _GoalClassification:
     water_order = _water_order_review(goal)
     if water_sp_reuse or water_order:
         matches = [item for item in matches if item[0] != "single_point_energy"]
-    if water_sp_reuse or water_order or _conformer_population_review(goal) or (
+    population = _conformer_population_review(goal)
+    # A TS included in an archive is not a request to trace its reaction path.
+    if (population and re.search(r"(?:其中|另有|包含|一份|混有).{0,12}过渡态|\bincluding (?:a )?transition[- ]state\b", goal)
+            and not re.search(r"内禀反应坐标|路径|连接|验证过渡态|\b(?:irc|pathway|verify)\b", goal)):
+        matches = [item for item in matches if item[0] != "transition_state_irc"]
+    if water_sp_reuse or water_order or population or (
         re.search(r"构象|\bconformers?\b", goal)
         and re.search(r"气相|\bgas[- ]phase\b", goal)
         and re.search(r"水溶液|水相|水中|\b(?:water|aqueous)\b", goal)
@@ -714,7 +719,8 @@ def _peak_shift_inventory(goal: str) -> bool:
 def _conformer_population_review(goal: str) -> bool:
     """Review existing conformers; room temperature is not a numeric condition."""
     return bool(
-        re.search(r"构象|\bconformers?\b", goal)
+        (re.search(r"构象|\bconformers?\b", goal)
+         or (re.search(r"极小值|\bminima\b", goal) and re.search(r"重复|去重|\bduplicates?\b", goal)))
         and (re.search(r"室温|常温|\b(?:room|ambient) temperature\b", goal)
              or (re.search(r"气相|\bgas[- ]phase\b", goal)
                  and re.search(r"频率|热化学|\b(?:frequenc(?:y|ies)|thermochemistry)\b", goal)))

@@ -322,17 +322,18 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     from chem_compute_campaign.autonomous_tool_steps import _requested_engine
 
     requested, conflicts = _requested_engine(request)
+    population = reuse and _conformer_population_review(question)
+    guard = question.replace("已收敛", "") if population else question
     if re.search(r"拉曼|raman|vasp|收敛|convergence|不看|不要读|不读取|"
-                 r"(?:不要|禁止|不许|do not|don't|never)\s*(?:看|打开|分析|读取?|read|open|analy[sz]e)", question):
+                 r"(?:不要|禁止|不许|do not|don't|never)\s*(?:看|打开|分析|读取?|read|open|analy[sz]e)", guard):
         return None
     allowed = {"project_root", "workspace_root", "engine", "backend", "log_path", "local_outputs"}
-    population = reuse and _conformer_population_review(question)
-    if population and (len(sources) != 2 or "parameters" in scope):
+    if population and (not batch or "parameters" in scope):
         return None
-    log_pair = reuse and (_water_order_review(question) or population) and len(sources) == 2
-    if log_pair and len({Path(v) for v in sources.values() if isinstance(v, str)}) != 2:
+    log_review = population or (reuse and _water_order_review(question) and len(sources) == 2)
+    if log_review and len({Path(v) for v in sources.values() if isinstance(v, str)}) != len(sources):
         return None
-    if workload or (reuse and (not log_pair or "source_path" in scope)):
+    if workload or (reuse and (not log_review or "source_path" in scope)):
         source = scope.get("source_path")
         if (not isinstance(source, str) or Path(source).is_absolute() or ".." in Path(source).parts
                 or Path(source).suffix.lower() not in {".xyz", ".extxyz", ".sdf", ".mol"}
@@ -369,7 +370,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     compare_media = media_review and "source_path" in scope and len(sources) == 4
     solvent_inventory = reuse and "source_path" in scope and (
         len(sources) <= 2 or compare_media or (media_review and len(sources) == 3))
-    allowed_engines = ("gaussian", "orca", "pyscf") if log_pair or solvent_inventory else ("gaussian", "orca")
+    allowed_engines = ("gaussian", "orca", "pyscf") if log_review or solvent_inventory else ("gaussian", "orca")
     if (set(scope) - allowed
             or (conflicts and (not batch or "engine" in scope))
             or (requested is not None and requested not in allowed_engines)
@@ -420,7 +421,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                         stream.read(16 * 1024 * 1024).lower(),
                     ))
                     engine = "orca" if engine is None and len(sections) == 3 else None
-                if (log_pair or solvent_inventory) and not conflicts and engine is None and requested in (None, "pyscf"):
+                if (log_review or solvent_inventory) and not conflicts and engine is None and requested in (None, "pyscf"):
                     stream.seek(0)
                     header = stream.read(16384)
                     if re.search(rb"(?m)^PySCF version [0-9]", header):
@@ -647,7 +648,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                         + guidance
                     ),
                 }
-            if not log_pair:
+            if not log_review:
                 return None
             handoff = {
                 "server": "visualization", "tool": "visualization_molecular_analysis",
@@ -674,7 +675,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                 "parameters": {"ensemble_only": True},
             }
             handoff["next_action"] = (
-                "先核实两份 PySCF 记录是否为气相闭壳层 RHF 极小值。仅此时用 gas_template,"
+                "逐份核实 PySCF 记录是否为气相闭壳层 RHF 极小值。仅此时用 gas_template,"
                 "按独立来源的 path 与 expected_sha256 绑定原始 pyscf_fragment、exit_code、简并度,"
                 "补齐 species、方法基组和热化学条件。该入口不读取水相 RRHO。" + guidance
             )
@@ -684,6 +685,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                     for label, r in routes.items()
                 }
                 handoff["next_action"] += (
+                    "重复导出不是简并度,简并度不一致先复核。过渡态不计入极小值布居,虚频本身不证明过渡态。"
                     "逐份补齐 member_templates 后放入 species 下同一物种的 conformers 列表,不按顺序认领回执。"
                     "确认气相后才填 environment=gas。换温度时可核实原表后显式选择 recompute_rrho_at_temperature=true。"
                 )
