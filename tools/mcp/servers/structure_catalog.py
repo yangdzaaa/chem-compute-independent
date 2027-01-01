@@ -520,7 +520,7 @@ def geometry_tools(_handlers) -> list[ToolSpec]:
                         ),
                     },
                     "reference": {"type":"object","description":"Shared reference path and target_indices (zero-based), optional clean_slab=true."},
-                    "parent_review": {"type":"object","description":"Read-only parent evidence {parents:[{task_id,numerically_accepted,identity_valid,identity_review,original_species_status,retain_original_label,reconstruction}],cases:[{task_id,parent_task_id}]}. Require explicit numerical and identity acceptance. Unconfirmed species or raw donor ratios alone cannot qualify. Use empty structure_paths and adsorbate_indices to classify children only."},
+                    "parent_review": {"type":"object","description":"Read-only parent evidence {parents:[{task_id,numerically_accepted,identity_valid,identity_review,original_species_status,retain_original_label,reconstruction,endpoint_identity}],cases:[{task_id,parent_task_id}]}. Optional endpoint_identity from preflight can veto but never grant acceptance. Require explicit numerical and identity acceptance. Unconfirmed species or raw donor ratios alone cannot qualify. Use empty structure_paths and adsorbate_indices to classify children only."},
                     "structure_paths": {"type": "array", "items": {"type": "string"}},
                     "potcar_path": {"type": "string"},
                     "adsorbate_indices": {"type": "array", "items": {"type": "integer"}},

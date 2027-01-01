@@ -101,6 +101,23 @@ def test_mixed_oh_endpoints_advance_independently(tmp_path):
             result["moved"]["endpoint_identity"]["original_species_status"]
             == "declared_checks_passed"
         )
+        # A stale acceptance must not mask the nested endpoint evidence.
+        parents = [
+            dict(task_id=name, numerically_accepted=True, identity_valid=True,
+                 retain_original_label=True, original_species_status="declared_checks_passed",
+                 endpoint_identity=result[name]["endpoint_identity"])
+            for name in ("intact", "broken", "moved", "lifted", "fixed_drift")
+        ]
+        parents.append(dict(parents[0], task_id="no_acceptance", identity_valid=False))
+        parents.append(dict(parents[0], task_id="missing", endpoint_identity=None))
+        cases = [
+            dict(task_id="next-" + row["task_id"], parent_task_id=row["task_id"])
+            for row in parents
+        ]
+        reviewed = run(key, dict(structure_paths=[], adsorbate_indices=[],
+                                 parent_review=dict(parents=parents, cases=cases)))
+        assert reviewed["parent_review"]["eligible_for_child_checks"] == ["next-intact"]
+        assert reviewed["parent_review"]["review_children"][0]["reason"] == "parent_identity_changed"
         mapped = {k: v for k, v in args.items() if k != "structure_paths"}
         for key in (
             "structure_adsorption_preflight",

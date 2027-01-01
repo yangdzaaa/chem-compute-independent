@@ -546,6 +546,8 @@ def _task_key(value: object) -> str:
 
 def _review_children(review: JsonDict) -> JsonDict:
     """Classify child checks only. Raw distances are not an identity decision."""
+    from chem_compute_core.energy_evidence import endpoint_preserved
+
     parents = {_task_key(row["task_id"]): row for row in review["parents"]}
     if len(parents) != len(review["parents"]):
         raise ValueError("duplicate_parent")
@@ -560,14 +562,26 @@ def _review_children(review: JsonDict) -> JsonDict:
         parent = parents.get(_task_key(child["parent_task_id"]), {})
         reason = parent.get("identity_review") or child.get("parent_identity_review")
         species = parent.get("original_species_status")
-        if parent.get("identity_valid") is False or species == "changed":
+        # A mapped endpoint supplied directly from preflight may contradict
+        # an earlier parent acceptance. It can veto, never confer, acceptance.
+        endpoint = parent.get("endpoint_identity")
+        mapped = endpoint if isinstance(endpoint, dict) else {}
+        mapped_species = mapped.get("original_species_status")
+        if parent.get("identity_valid") is False or "changed" in (species, mapped_species):
             reason = "parent_identity_changed"
         elif parent.get("reconstruction"):
             reason = reason or "parent_reconstruction_review"
-        elif parent.get("retain_original_label", True) is not True:
+        elif parent.get("retain_original_label", True) is not True or (
+            "endpoint_identity" in parent and mapped.get("retain_original_label") is not True
+        ):
             reason = reason or "parent_label_unconfirmed"
-        elif parent.get("identity_valid") is not True or (
-            "original_species_status" in parent and species != "declared_checks_passed"
+        elif (
+            parent.get("identity_valid") is not True
+            or ("original_species_status" in parent and species != "declared_checks_passed")
+            or ("endpoint_identity" in parent and (
+                mapped_species != "declared_checks_passed"
+                or not endpoint_preserved(mapped, require_complete=False)
+            ))
         ):
             reason = reason or "parent_identity_unconfirmed"
         if parent.get("numerically_accepted") is not True or reason:

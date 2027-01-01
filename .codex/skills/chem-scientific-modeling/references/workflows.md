@@ -96,6 +96,16 @@ SD 吸附物的 `mapped_adsorbate.source_ctab_atoms` 按输入顺序列出同位
 
 省略 `fixed_layer_indices` 时从已核对的清单读取，缺清单时不推断预期固定层。显式 `[]` 表示要求无固定行。部分固定另核对 `frozen_direct_axes`，斜胞中 Direct 轴沿晶格方向。约束分组须与载体和吸附物行号一致。映射失败时回查父结构、元素顺序、零基源行号和约束，重新生成匹配的清单，不能只更新校验和。
 
+## 优化后分子转向、换吸附端还是解离 · 同一初态的末态对照
+
+合成例：N 端吸附的 NO，初态行序 Cu、Cu、N、O，末态均重排成 O、N、Cu、Cu。按清单检查来源，映射填初态每一行在末态的编号；`axis` 按末态 N→O 填。不同映射分批检查。范围为此例的距离比，不是通用键长判据。
+
+```json mcp=structure_adsorption_batch_preflight case=adsorption_end_changes
+{"server":"structure","tool":"structure_adsorption_batch_preflight","arguments":{"candidate_manifest_path":"/project/family/adsorption_candidates.json","structure_paths":["/project/CONTCAR.same","/project/CONTCAR.tilt","/project/CONTCAR.switch","/project/CONTCAR.split","/project/CONTCAR.recon"],"reference":{"path":"/project/family/POSCAR.ads_00_top","target_indices":[2,3,1,0]},"adsorption":{"axis":[1,0],"ranges":{"Cu-Cu":[0.65,1.2],"Cu-N":[0.65,1.2],"Cu-O":[0.65,1.2],"N-O":[0.65,1.2]}}}}
+```
+
+先看 `endpoint_identity.mapped_components` 和 `reference_comparison.events` 的断键与成键，再看接触边和 `orientation_change_deg`。跨胞倾斜 30°、N–Cu 接触不变时，仍可能有周期边界复核提示。翻转 180°、N–Cu 换成 O–Cu 且 N–O 保留时是 `anchor_switch`。N–O 断开后两端分别接触 Cu 时，`dissociation` 和 `anchor_switch` 可同时出现，此时轴夹角不再表示完整分子的转动。若只有 Cu–Cu 配位改变，按 `possible_reconstruction` 另存候选。已知结构可保留，不能把原标签直接用于这些变化后的构型。
+
 ## 双齿吸附物的末态复核：一个锚点离开表面、单齿位姿与脱附
 
 以下示例用三行 Cu 和 O、C、O 三行吸附物，底层第 2 行全冻结。两端分别接触第 0、1 行 Cu。使用实际体系的物种、位点和结合方式确定接触范围。示例的 `ranges` 为距离与 ASE 共价半径和之比。局部修正用 `pair_ranges`，键由升序的两个零基行号拼成，如 `"1-5"`。每条 `required_contacts` 按吸附物、底物的顺序填写。
@@ -116,7 +126,7 @@ SD 吸附物的 `mapped_adsorbate.source_ctab_atoms` 按输入顺序列出同位
 {"server":"structure","tool":"structure_adsorption_batch_preflight","arguments":{"structure_paths":[],"adsorbate_indices":[],"parent_review":{"parents":[{"task_id":"p","numerically_accepted":true,"identity_valid":true},{"task_id":"q","numerically_accepted":true,"identity_valid":true,"retain_original_label":false}],"cases":[{"task_id":"next-p","parent_task_id":"p"},{"task_id":"next-q","parent_task_id":"q"}]}}}
 ```
 
-只分类子任务时用空路径列表。只有明确接受数值与物种身份且无重构或身份复核项的父记录才能让子项进入 `eligible_for_child_checks`。供体半径比不能单独证明身份。已有端点判定时将 `endpoint_identity` 中的 `original_species_status` 和 `retain_original_label` 一起填入父记录。若物种已变或尚未评估，即使旧记录标注了身份有效也要复核。例中 `next-q` 留在 `review_children`。两列不包含父任务，不执行撤单或提交。
+只分类子任务时用空路径列表。只有明确接受数值与物种身份且无重构或身份复核项的父记录才能让子项进入 `eligible_for_child_checks`。供体半径比不能单独证明身份。已有端点判定时将预检返回的 `endpoint_identity` 原样放入对应父记录的同名字段，也可将其中的 `original_species_status` 和 `retain_original_label` 一起填入父记录。端点证据不能代替数值或身份验收，内外字段冲突时不放行。若物种已变或尚未评估，即使旧记录标注了身份有效也要复核。例中 `next-q` 留在 `review_children`。两列不包含父任务，不执行撤单或提交。
 
 ## 缺陷行号和输出顺序
 
