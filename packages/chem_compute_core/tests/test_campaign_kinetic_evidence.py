@@ -1046,6 +1046,8 @@ def test_cantera_flux_uses_exact_saved_progress_not_later_steady_solution(run):
 def test_flow_review_denominators_and_tracked_carbon(run):
     data = example("flow-review")
     result = run(data)
+    assert result["reactant_conversion"]["fraction"] == .4
+    assert result["reactant_conversion"]["denominator"] == 100
     assert result["listed_molar_share"]["values"] == {"CH4": 12/22, "C2H4": 10/22}
     assert result["listed_carbon_share"]["values"] == {"CH4": 12/32, "C2H4": 20/32}
     assert result["listed_carbon_per_consumed_reference"]["values"] == {"CH4": .3, "C2H4": .5}
@@ -1062,6 +1064,7 @@ def test_flow_review_denominators_and_tracked_carbon(run):
         "other": dict(formula="CH3OH", inlet=0, outlet=1),
     })
     second = run(other)
+    assert second["reactant_conversion"]["fraction"] == 4/6
     assert second["listed_molar_share"]["denominator"] == 6
     assert second["listed_carbon_share"]["values"] == {"A": 3/7, "B": 4/7}
     assert second["listed_carbon_per_consumed_reference"]["values"] == {"A": 3/8, "B": 4/8}
@@ -1079,7 +1082,15 @@ def test_flow_review_denominators_and_tracked_carbon(run):
     assert zero["listed_carbon_share"]["status"] == "unresolved_denominator"
     assert zero["listed_carbon_per_consumed_reference"]["values"] == {"CH4": 0, "C2H4": 0}
     data["species"]["CO2"]["outlet"] = 100
-    assert run(data)["listed_carbon_per_consumed_reference"]["status"] == "no_net_reference_consumption"
+    unchanged = run(data)
+    assert unchanged["listed_carbon_per_consumed_reference"]["status"] == "no_net_reference_consumption"
+    assert unchanged["reactant_conversion"]["fraction"] == 0
+    data["species"]["CO2"]["inlet"] = 80
+    formed = run(data)["reactant_conversion"]
+    assert formed["fraction"] == -.25 and formed["status"] == "net_reactant_formation"
+    data["species"]["CO2"]["inlet"] = 0
+    absent = run(data)["reactant_conversion"]
+    assert absent["fraction"] is None and absent["status"] == "zero_reactant_inlet"
     run(dict(data, unit="g/s"), "unit")
     run(dict(data, products=["CH4", "CH4"]), "distinct_flow_reactant")
     run(dict(data, products=["unmeasured"]), "missing_species_flow")

@@ -46,6 +46,18 @@ def review_flows(data):
     if not rows[ref]["carbon_atoms"]:
         raise ValueError("carbon_reference_reactant_required")
 
+    # Single-pass disappearance is independent of the listed products and carbon closure.
+    inlet = rows[ref]["inlet"]
+    loss = -rows[ref]["net"] or 0.0
+    conversion = dict(basis="inlet_minus_outlet_over_inlet_assuming_no_accumulation",
+                      denominator=inlet, unit=request.unit, status="zero_reactant_inlet", fraction=None)
+    if inlet:
+        fraction = loss / inlet
+        if math.isfinite(fraction):
+            conversion.update(status="net_reactant_formation" if loss < 0 else "resolved", fraction=fraction)
+        else:
+            conversion.update(status="ratio_out_of_range")
+
     carbon_unit = request.unit.replace("mol/", "mol_C/")
     carbon = [k for k in products if rows[k]["carbon_atoms"]]
     consumed = -rows[ref]["net_carbon"] or 0.0
@@ -72,7 +84,7 @@ def review_flows(data):
 
     return dict(
         type="flow_review", source=request.source, boundary=request.boundary, solver_invocations=0,
-        unit=request.unit, carbon_unit=carbon_unit, species=rows, reactant=ref,
+        unit=request.unit, carbon_unit=carbon_unit, species=rows, reactant=ref, reactant_conversion=conversion,
         net_consumed_species=[k for k in rows if rows[k]["net"] < 0],
         listed_molar_share=share(products, "net", request.unit),
         listed_carbon_share=share(carbon, "net_carbon", carbon_unit),
