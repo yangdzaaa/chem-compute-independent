@@ -12,6 +12,8 @@ from .free_energy_checks import formula_counts
 from .kinetic_handoff import Input, Name
 from .open_kinetics import net_product_selectivity
 
+MOL = {"kmol": 1e3, "mol": 1., "mmol": 1e-3, "umol": 1e-6, "µmol": 1e-6, "μmol": 1e-6, "nmol": 1e-9}
+
 
 class Inlet(Input):
     formula: Name = Field(pattern=r"^[A-Z][a-zA-Z0-9()]*$")
@@ -58,7 +60,9 @@ class FaradaicBasis(Input):
 class TableCharge(FaradaicBasis):
     """Repeat potential_v, potential_scale, collection_start_s, collection_end_s, charge_start_s,
     charge_end_s, absolute_charge_c and charge_source for the selected condition in flow_table.
-    Only for net_amounts_mol add net_amount_mol per product row.
+    For continuous flow with net_amounts_mol add net_amount_mol per product row.
+    For batch_net_amounts use condition_id,boundary,species,net_amount,unit plus the above charge columns.
+    Net amounts must already exclude product initially present or added; blank means unmeasured.
     """
 
     charge_from: Literal["flow_table"]
@@ -84,10 +88,11 @@ class FlowReview(Input):
     """Same boundary, interval and molar unit for all species. No inventory correction."""
 
     model: Literal["flow_review"]
+    mode: Literal["flow", "batch_net_amounts"] = "flow"
     source: Name
     boundary: Name
-    unit: Name = Field(pattern=r"^(kmol|mol|mmol|umol|µmol|μmol|nmol)/(s|min|h)$")
-    reactant: Name = Field(description="Carbon-containing reference reactant")
+    unit: Name = Field(pattern=r"^(kmol|mol|mmol|umol|µmol|μmol|nmol)(/(s|min|h))?$")
+    reactant: Name | None = Field(default=None, description="Carbon-containing reference reactant for flow only")
     products: list[Name] = Field(min_length=1, description="Listed products for normalization")
     species: dict[Name, Flow | FractionFlow] | None = Field(default=None, min_length=2)
     outlet_reconstruction: OutletReconstruction | None = None
@@ -103,8 +108,11 @@ def _from_table(request, read):
     reader = csv.DictReader(io.StringIO(sheet["content"].removeprefix("\ufeff"), newline=""), strict=True)
     headers = reader.fieldnames or []
     required = {"condition_id", "temperature_k", "boundary", "species", "formula", "inlet", "outlet", "unit"}
+    batch = request.mode == "batch_net_amounts"
     recon = request.outlet_reconstruction
-    if recon:
+    if batch:
+        required = {"condition_id", "boundary", "species", "net_amount", "unit"}
+    elif recon:
         required = (required - {"outlet"}) | {"outlet_mole_fraction", "internal_standard"}
     elif "internal_standard" in headers:
         required.add("internal_standard")
@@ -114,11 +122,11 @@ def _from_table(request, read):
     if from_sheet:
         required.update({"potential_v", "potential_scale", "collection_start_s", "collection_end_s",
                          "charge_start_s", "charge_end_s", "absolute_charge_c", "charge_source"})
-        if cfg.amount_basis == "net_amounts_mol":
+        if not batch and cfg.amount_basis == "net_amounts_mol":
             required.add("net_amount_mol")
     if len(set(headers)) != len(headers) or set(headers) != required:
         raise ValueError("expected_flow_table_headers")
-    flows, records, conditions = {}, [], set()
+    flows, records, conditions, seen = {}, [], set(), set()
     for i, row in enumerate(reader, 1):
         if None in row or None in row.values() or not row["condition_id"].strip():
             raise ValueError(f"invalid_flow_row:{i}")
@@ -127,17 +135,22 @@ def _from_table(request, read):
         if row["unit"].strip() != request.unit or row["boundary"].strip() != request.boundary:
             raise ValueError(f"flow_unit_or_boundary_mismatch:{i}")
         name = row["species"].strip()
-        if not name or name in flows:
+        if not name or name in seen:
             raise ValueError(f"missing_or_duplicate_flow_species:{i}")
-        temperature = float(row["temperature_k"])
-        if not math.isfinite(temperature) or temperature <= 0:
-            raise ValueError(f"invalid_flow_temperature:{i}")
-        conditions.add((temperature, row.get("internal_standard", "").strip()))
-        if recon:
-            flows[name] = FractionFlow(formula=row["formula"], inlet=float(row["inlet"]),
-                                       outlet_mole_fraction=float(row["outlet_mole_fraction"]))
+        seen.add(name)
+        if batch:
+            if name in request.products and row["net_amount"].strip():
+                amounts[name] = float(row["net_amount"]) * MOL[request.unit]
         else:
-            flows[name] = Flow(formula=row["formula"], inlet=float(row["inlet"]), outlet=float(row["outlet"]))
+            temperature = float(row["temperature_k"])
+            if not math.isfinite(temperature) or temperature <= 0:
+                raise ValueError(f"invalid_flow_temperature:{i}")
+            conditions.add((temperature, row.get("internal_standard", "").strip()))
+            if recon:
+                flows[name] = FractionFlow(formula=row["formula"], inlet=float(row["inlet"]),
+                                           outlet_mole_fraction=float(row["outlet_mole_fraction"]))
+            else:
+                flows[name] = Flow(formula=row["formula"], inlet=float(row["inlet"]), outlet=float(row["outlet"]))
         if from_sheet:
             readings.add((float(row["potential_v"]), row["potential_scale"].strip(),
                           float(row["collection_start_s"]), float(row["collection_end_s"]),
@@ -146,22 +159,23 @@ def _from_table(request, read):
             if "net_amount_mol" in row and name in request.products:
                 amounts[name] = float(row["net_amount_mol"])
         records.append(i)
-    if len(conditions) != 1:
-        raise ValueError("missing_flow_condition_or_mixed_temperature_or_standard")
-    temperature, standard = conditions.pop()
-    check = "not_declared"
-    if recon:
-        if standard != recon.internal_standard:
-            raise ValueError("flow_table_standard_mismatch")
-        check = "conservation_supplied_not_measured"
-    elif standard:
-        tracer = flows.get(standard)
-        if not tracer or not tracer.inlet:
-            check = "missing_standard_flow_or_zero_inlet"
-        else:
-            check = "equal_reported_flows" if tracer.inlet == tracer.outlet else "standard_flow_mismatch_check_basis"
-    source = dict(path=table.path, sha256=sheet["hash"], condition_id=table.condition_id, records=records,
-                  temperature_k=temperature, internal_standard=standard or None, standard_check=check)
+    source = dict(path=table.path, sha256=sheet["hash"], condition_id=table.condition_id, records=records)
+    if not batch:
+        if len(conditions) != 1:
+            raise ValueError("missing_flow_condition_or_mixed_temperature_or_standard")
+        temperature, standard = conditions.pop()
+        check = "not_declared"
+        if recon:
+            if standard != recon.internal_standard:
+                raise ValueError("flow_table_standard_mismatch")
+            check = "conservation_supplied_not_measured"
+        elif standard:
+            tracer = flows.get(standard)
+            if not tracer or not tracer.inlet:
+                check = "missing_standard_flow_or_zero_inlet"
+            else:
+                check = "equal_reported_flows" if tracer.inlet == tracer.outlet else "standard_flow_mismatch_check_basis"
+        source.update(temperature_k=temperature, internal_standard=standard or None, standard_check=check)
     if from_sheet:
         # Charge is one integral per condition, not a separate charge for every product.
         if len(readings) != 1:
@@ -223,9 +237,14 @@ def _faradaic(request, rows, table, cfg):
         return unavailable("zero_charge")
     if cfg.electron_equivalents.keys() != set(request.products):
         return unavailable("electron_counts_must_match_listed_products")
+    missing = []
     if cfg.amount_basis == "net_amounts_mol":
         amounts = cfg.net_amounts_mol
-        if not amounts or amounts.keys() != set(request.products):
+        if request.mode == "batch_net_amounts":
+            missing = [name for name in request.products if name not in (amounts or {})]
+            if not amounts:
+                return dict(unavailable("no_measured_net_amounts"), missing_products=missing)
+        elif not amounts or amounts.keys() != set(request.products):
             return unavailable("net_amounts_must_match_listed_products")
     else:
         if cfg.net_amounts_mol is not None:
@@ -238,8 +257,7 @@ def _faradaic(request, rows, table, cfg):
         }:
             return unavailable("check_internal_standard_before_integrating_flows")
         amount_unit, time_unit = request.unit.split("/")
-        mol = {"kmol": 1e3, "mol": 1., "mmol": 1e-3, "umol": 1e-6, "µmol": 1e-6, "μmol": 1e-6, "nmol": 1e-9}
-        factor = mol[amount_unit] * duration / {"s": 1, "min": 60, "h": 3600}[time_unit]
+        factor = MOL[amount_unit] * duration / {"s": 1, "min": 60, "h": 3600}[time_unit]
         amounts = {k: rows[k]["net"] * factor for k in request.products}
 
     faraday = physical_constants["Faraday constant"][0]
@@ -252,7 +270,7 @@ def _faradaic(request, rows, table, cfg):
         return unavailable("charge_balance_out_of_range")
     if not all(map(math.isfinite, [total, gap, *signed.values()])):
         return unavailable("charge_balance_out_of_range")
-    warnings = []
+    warnings = ["missing_product_amounts"] if missing else []
     negative = [k for k, n in amounts.items() if n < 0]
     if negative:
         warnings.append("net_consumption_not_product_efficiency")
@@ -262,6 +280,7 @@ def _faradaic(request, rows, table, cfg):
         warnings.append("unassigned_charge" if gap > 0 else "charge_excess")
     return dict(
         status="review" if warnings else "evaluated", warnings=warnings, source=source,
+        **({"missing_products": missing} if missing else {}),
         faraday_c_per_mol=faraday, net_amounts_mol=amounts, signed_charge_c=charge,
         signed_fractions=signed, net_consumed_products=negative,
         efficiency_fractions={k: None if k in negative else v for k, v in signed.items()},
@@ -272,6 +291,14 @@ def _faradaic(request, rows, table, cfg):
 
 def review_flows(data, *, read=None):
     request = FlowReview.model_validate(data)
+    batch = request.mode == "batch_net_amounts"
+    if batch:
+        if (request.reactant is not None or request.outlet_reconstruction or request.species or not request.flow_table
+                or request.unit not in MOL or not isinstance(request.faradaic, TableCharge)
+                or request.faradaic.amount_basis != "net_amounts_mol"):
+            raise ValueError("batch_requires_net_amount_unit_and_table_charge_without_flow_inputs")
+    elif not request.reactant or "/" not in request.unit:
+        raise ValueError("flow_requires_reactant_and_molar_flow_unit")
     if (request.species is None) == (request.flow_table is None):
         raise ValueError("choose_species_or_flow_table")
     extra = {}
@@ -289,6 +316,10 @@ def review_flows(data, *, read=None):
     ref, products = request.reactant, request.products
     if len(set(products)) != len(products) or ref in products:
         raise ValueError("distinct_flow_reactant_and_products_required")
+    if batch:
+        return dict(type="batch_net_amounts", source=request.source, boundary=request.boundary, unit=request.unit,
+                    products=products, solver_invocations=0, **extra,
+                    faradaic=_faradaic(request, {}, extra["flow_table"], cfg))
     if not {ref, *products} <= flows.keys():
         raise ValueError("missing_species_flow")
 

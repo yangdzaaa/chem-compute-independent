@@ -2629,7 +2629,24 @@ Keep the parent prediction when handing off `temperature_comparison`: its `prove
 
 读 `faradaic.efficiency_fractions`（小数）：各项为 zFΔn/|Q|，按实际进料计总电子数，不按末步计。本例合计 60%，不是将已列产物电子当量归一成 100%。`charge_minus_signed_products_c` 是有符号差额；漏测、超额和净消耗查 `warnings`、`signed_fractions`，不截断、不把缺口分给某产物。负净量不报正 FE；不匹配或零电荷时保留原流量核算。
 
-多温项目 CSV：把上例 `species` 整项替换为 `"flow_table":{"path":"flows.csv","condition_id":"cold"}`。UTF-8 表头 `condition_id,temperature_k,boundary,species,formula,inlet,outlet,unit`，可加 `internal_standard` 列（每行重复内标物种名，内标流量也占一行）。同一条件每物种一行，流量须为已换算的绝对摩尔流量，不接受峰面积或组成代替。查另一条件时复用返回的 `flow_table.sha256` 填入请求的 `flow_table` 并换 ID；逐组核实温度、边界、单位、进料、干湿基准、所测物种及内标。内标流量不等或缺失时 `standard_check` 提醒复核，数值仅按原表试算，不自动缩放或断言温度效应；相等也不证明已校准。
+**恒电位批次电解：仅有净产物量和同次总电荷。** 不填反应物、入口/出口流量或稳态，按批次 ID 选取一个电极、同一电流方向的记录。以下合成示例中 CO 初始已有 3 µmol，终量 23 µmol，表中只填净增 20；若初量、补加或取样损失未知，不能拿终量代替净量。空白或缺行表示缺测，不是 0。每次批次电量按 C 只计一次。
+
+```csv
+condition_id,boundary,species,net_amount,unit,potential_v,potential_scale,collection_start_s,collection_end_s,charge_start_s,charge_end_s,absolute_charge_c,charge_source
+run1,cathode,CO,20,umol,-0.4,RHE,0,600,0,600,10,q1
+run1,cathode,H2,5,umol,-0.4,RHE,0,600,0,600,10,q1
+```
+
+```json
+{"model":"flow_review","mode":"batch_net_amounts","source":"synthetic electrolysis","boundary":"cathode",
+ "unit":"umol","products":["CO","H2"],"flow_table":{"path":"batch.csv","condition_id":"run1"},
+ "faradaic":{"charge_from":"flow_table","amount_basis":"net_amounts_mol","amount_source":"synthetic inventory change, CO baseline removed",
+ "electron_equivalents":{"CO":2,"H2":2},"electron_source":"CO2 to CO and proton reduction"}}
+```
+
+以上为 `handoff`；`net_amount` 使用表中声明的物质的量单位，`net_amounts_mol` 是换算后的口径，不是流率。逐次复用 `flow_table.sha256`，检查 `missing_products`；部分缺测时只核算已报项，不对余项归一化。
+
+连续流多温项目 CSV：把前文进出口流量示例的 `species` 整项替换为 `"flow_table":{"path":"flows.csv","condition_id":"cold"}`。UTF-8 表头 `condition_id,temperature_k,boundary,species,formula,inlet,outlet,unit`，可加 `internal_standard` 列（每行重复内标物种名，内标流量也占一行）。同一条件每物种一行，流量须为已换算的绝对摩尔流量，不接受峰面积或组成代替。查另一条件时复用返回的 `flow_table.sha256` 填入请求的 `flow_table` 并换 ID；逐组核实温度、边界、单位、进料、干湿基准、所测物种及内标。内标流量不等或缺失时 `standard_check` 提醒复核，数值仅按原表试算，不自动缩放或断言温度效应；相等也不证明已校准。
 
 只有入口**绝对摩尔流量**和出口摩尔分数时，须有独立依据确认稳态、同边界惰性内标守恒（无补加、损失或积累）。在同一 `flow_review` 增加如下字段；所有物种把 `outlet` 改为 `outlet_mole_fraction`，CSV 还必须带相同的 `internal_standard` 列。示例证据仅适用于合成数据，实际需提供自身依据。
 

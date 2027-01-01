@@ -1194,6 +1194,35 @@ def test_flow_review_charge_and_amounts_from_same_potential_record(run):
     assert run(data)["faradaic"]["status"] == "unavailable"
 
 
+def test_batch_net_amounts_without_flows_or_assumed_reactant(run):
+    sheet = run.project_root / "batch.csv"
+    sheet.write_text(
+        "condition_id,boundary,species,net_amount,unit,potential_v,potential_scale,collection_start_s,"
+        "collection_end_s,charge_start_s,charge_end_s,absolute_charge_c,charge_source\n"
+        "b,cathode,CO,20,umol,-0.4,RHE,0,600,0,600,10,q2\n"
+        "b,cathode,H2,,umol,-0.4,RHE,0,600,0,600,10,q2\n"
+        "a,cathode,CO,20,umol,-0.4,RHE,0,600,0,600,10,q1\n"
+        "a,cathode,H2,5,umol,-0.4,RHE,0,600,0,600,10,q1\n"
+    )
+    data = dict(model="flow_review", mode="batch_net_amounts", source="synthetic batch", boundary="cathode",
+                unit="umol", products=["CO", "H2"], flow_table=dict(path=sheet.name, condition_id="a"),
+                faradaic=dict(charge_from="flow_table", amount_basis="net_amounts_mol",
+                              amount_source="CO net 23 minus initial 3 umol", electron_source="CO2 and H+ reduction",
+                              electron_equivalents={"CO": 2, "H2": 2}))
+    full = run(data)
+    assert full["type"] == "batch_net_amounts" and "reactant_conversion" not in full
+    expected = 2 * physical_constants["Faraday constant"][0] * 20e-6 / 10
+    assert full["faradaic"]["efficiency_fractions"]["CO"] == pytest.approx(expected)
+    data["flow_table"].update(condition_id="b", sha256=full["flow_table"]["sha256"])
+    missing = run(data)["faradaic"]
+    assert missing["missing_products"] == ["H2"]
+    assert missing["efficiency_fractions"] == pytest.approx({"CO": expected})
+    assert missing["source"]["charge_source"] == "q2"
+    run(dict(data, unit="mmol"), "flow_unit_or_boundary_mismatch")
+    run(dict(data, unit="umol/min"), "batch_requires_net_amount")
+    run(dict(data, reactant="CO2"), "batch_requires_net_amount")
+
+
 def test_flow_review_project_table_conditions_and_internal_standard(run):
     data = example("flow-review")
     del data["species"]
