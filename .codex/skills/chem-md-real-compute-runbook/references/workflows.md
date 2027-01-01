@@ -1141,6 +1141,18 @@ OpenMM 本地双种子调用共用解析后的输入，每个种子独立构造�
 
 - 在 `parameters.packmol.components` 中，固定电极使用 `fixed=true`、`count=1` 和已定位的 PDB。流动组分可指定 `z_nm=[lo,hi]`，按接触留边前的区域几何体积取整。对照区域浓度 `region_mol_L` 和整盒浓度 `nominal_mol_L`。Packmol 盒为正交盒。记录版本和线程数；Packmol.jl 100.4.0 多线程混盐装箱若报 NaN，可保留同一种子和几何约束，在空目录备齐模板后用 `JULIA_NUM_THREADS=1 packmol < packmol.inp` 重试，仍需复核坐标与最小间距。即使 editconf 或 grompp 返回成功，坐标也可能含 NaN；若报 `nonfinite GRO` 或 `INVALID_GRO_NUMBERS`，核查初帧坐标、速度与盒，回到上游修正，不补零。固定块或分层装箱时请保留 `conversion_argv` 的 `-noc`，避免 editconf 重新居中。已有倾斜 GRO 可单独配合 TOP 和 `parameters.cutoff_nm` 核验最低盒高、约束和力场类型。查看 `atom_blocks` 的零基起点和不含终点的索引范围。
 
+#### 已知模型的纯水 GRO 缺 TOP
+
+有匹配的 TOP 时优先复用原件。只有来源记录明确为 OpenMM 内置 `spce.xml` 或 `tip3p.xml` 的刚性纯水，且要从坐标新起算时，才用 `md-engine` 的 `md_engine_water_topology`。不可凭原子名或几何选择模型。混合物、重氢、虚拟点、其他参数集或未知来源须恢复原拓扑或另行参数化。
+
+```json mcp=md_engine_water_topology
+{"coordinate":"final.gro","model":"spce.xml","destination":"water-inputs","discard_velocities":true}
+```
+
+先预览，换成实际路径和已知模型。仅接受单帧正交周期盒，逐分子依次为 O/H1/H2 或 OW/HW1/HW2。检查分子数、晶胞、源摘要和模型版本。按最小镜像核对 O–H 和 H–H，容差 0.002 nm 覆盖 GRO 三位小数舍入，不证明模型身份或不存在分子间重叠。输出使用安装版 OpenMM 的质量、电荷、LJ 和刚性约束，按 [GROMACS TOP](https://manual.gromacs.org/2025.2/reference-manual/topologies/topology-file-formats.html) 写 SETTLE 与分子内排除。含速度时须明确同意丢弃，不能把半步速度当作续算状态。
+
+授权写入时加 `execute=true`，在证据根下新建目录，不覆盖已有文件。将返回的 `preflight_inputs` 原样传入 `md_system_preflight`，核对两文件摘要；可在其 `parameters` 增加实际 `cutoff_nm`、`gromacs_pipeline`。检查 grompp、能量最小化、速度初始化、平衡及生产统计，文件检查通过不代表可直接产出科学结论。
+
 #### 比较已保存的生产时序报告
 
 没有原始轨迹或大表时，可用 `md_analysis_energy_table` 对照 2–6 份先前 `thermo_report` 中的 `analysis.json`。把 `path` 指向项目根；`thermo_saved` 的每项给简短唯一 `label`（如 `npt1`）、相对 `path`（如 `review/analysis.json`）与对应的 `sha256`（取 `report.file_sha256["analysis.json"]`，不是清单摘要）。`column` 选 `temperature_k` 或 `pressure_bar`（OpenMM、LAMMPS、GROMACS），也支持 `volume_nm3` 和 `density_kg_m3`（OpenMM、LAMMPS、GROMACS）。各报告必须已经分析该量，不能直接混比能量零点或每原子与总量。

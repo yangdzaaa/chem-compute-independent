@@ -121,6 +121,7 @@ def tools() -> list[ToolSpec]:
     from chem_compute_md.openmm_msd import MolecularMSD
     from chem_compute_md.openmm_run import DistanceUmbrella, OpenMMProtocol
     from chem_compute_md.plumed_input import PlumedProtocol, PlumedSurfaceProtocol, RestraintWindow
+    from chem_compute_md.water_topology import MODELS
 
     plumed_schema = TypeAdapter(PlumedProtocol | PlumedSurfaceProtocol).json_schema()
     plumed_definitions = plumed_schema.pop("$defs")
@@ -225,6 +226,35 @@ def tools() -> list[ToolSpec]:
                 required=["coordinate", "topology", "output_dir", "seeds", "protocol"],
             ),
             handler=md_engine_openmm_run,
+        ),
+        ToolSpec(
+            name="md_engine_water_topology",
+            description=(
+                "Prepare standalone GRO/TOP for a new rigid pure-water start only. "
+                "Requires an explicitly known OpenMM model, not inferred from coordinates. "
+                "Preview by default; execute writes a new evidence directory and returns "
+                "preflight_inputs for md_system_preflight. No MD or restart."
+            ),
+            input_schema=object_schema(
+                {
+                    "coordinate": {
+                        "type": "string", "minLength": 1,
+                        "description": "Single orthorhombic GRO (8.3 nm), SOL/HOH/WAT in OW HW1 HW2 or O H1 H2 order. Minimum-image OH and HH distances must match within 0.002 nm.",
+                    },
+                    "model": {"type": "string", "enum": list(MODELS)},
+                    "discard_velocities": {
+                        "type": "boolean", "default": False,
+                        "description": "Required true if velocities are present. Output positions only.",
+                    },
+                    "destination": {
+                        "type": "string", "minLength": 1,
+                        "description": "New directory name directly under CHEM_COMPUTE_EVIDENCE_ROOT.",
+                    },
+                    "execute": {"type": "boolean", "default": False},
+                },
+                required=["coordinate", "model", "destination"],
+            ),
+            handler=md_engine_water_topology,
         ),
         ToolSpec(
             name="md_system_preflight",
@@ -541,6 +571,18 @@ def md_engine_openmm_run(arguments: JsonDict) -> JsonDict:
     except (ImportError, OSError, ValueError, KeyError, RuntimeError) as exc:
         result = {"status": "BLOCK", "blockers": ["openmm_local_run_blocked"], "diagnostic": str(exc)}
     return md_engine_boundary_payload(result, evidence_ceiling="developer_tool_md_openmm_local_run")
+
+
+def md_engine_water_topology(arguments: JsonDict) -> JsonDict:
+    from chem_compute_md.water_topology import prepare_water
+
+    try:
+        if arguments.get("execute") and _gromacs_execution_mode(arguments) == ExecutionMode.CONTROLLED:
+            raise ValueError("controlled local water export unavailable")
+        result = prepare_water(arguments)
+    except (ImportError, OSError, ValueError, KeyError, IndexError, RuntimeError) as exc:
+        result = {"status": "BLOCK", "blockers": ["water_topology_blocked"], "diagnostic": str(exc)}
+    return md_engine_boundary_payload(result, evidence_ceiling="developer_tool_md_system_readiness_only")
 
 
 def md_system_preflight(arguments: JsonDict) -> JsonDict:
