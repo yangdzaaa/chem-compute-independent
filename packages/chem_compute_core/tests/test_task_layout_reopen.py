@@ -352,3 +352,40 @@ def test_saved_file_projection_versions_unselected_content_and_preserves_row_ord
     assert retained["not_modified"] and "record" not in retained
     full = _tasks(project, record_ref=ref, if_task_version=compact["task_version"])
     assert full["record"] == records
+
+
+def test_conflicting_handoff_does_not_annotate_or_export_another_task(project):
+    import json
+
+    root = Path(project[1]["project_root"])
+    directory = root / "01_资料"
+    directory.mkdir()
+    for index, name in enumerate(("alpha", "beta"), 1):
+        (directory / f"{name}.json").write_text(json.dumps(_legacy_task(directory, name, index)))
+    batch = _tasks(project, view="organize", execute=True, legacy_record_paths=["01_资料"])
+    receipt = next(row for row in batch["imported_records"] if row["task_ids"] == ["alpha"])
+    ref = _tasks(project, task_id="alpha")["task_record_ref"]
+    query = dict(task_id="beta", record_ref=ref)
+    prior = _tasks(project, view="full", task_ids=["alpha", "beta"])
+    export = root / "copy.json"
+    for request in (
+        dict(query, view="annotate", note="beta geometry"),
+        dict(query, view="export", export_path=str(export)),
+        dict(query, view="full", fields=["context.engine"]),
+        dict(query, record_ref="01_资料/alpha.json"),
+        dict(query, record_ref=receipt["record_ref"]),
+    ):
+        result = _tasks(project, **request)
+        assert result["status"] == "blocked" and "task_record_task_id_mismatch" in result["blockers"]
+    assert not export.exists()
+    assert _tasks(project, view="full", task_ids=["alpha", "beta"]) == prior
+    for i, selector in enumerate((
+        dict(task_id="alpha", record_ref=ref), dict(record_ref=ref), dict(task_id="alpha"),
+    )):
+        correct = _tasks(project, view="annotate", **selector, note=f"alpha geometry {i}")
+        assert correct["status"] == "recorded" and correct["task_id"] == "alpha"
+    alpha = _tasks(project, view="full", task_id="alpha")["task"]
+    assert {item["note"] for item in alpha["supplements"].values()} == {
+        f"alpha geometry {i}" for i in range(3)
+    }
+    assert _tasks(project, view="full", task_id="beta")["task"] == prior["tasks"][1]

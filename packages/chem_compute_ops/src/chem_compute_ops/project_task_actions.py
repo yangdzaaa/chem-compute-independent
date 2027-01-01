@@ -567,22 +567,25 @@ class _ProjectTaskActions:
             return self.compact_context(arguments)
         historical = False
         if arguments.get("record_ref"):
-            if arguments["record_ref"].startswith("chem-file://"):
-                from chem_compute_ops.task_record_migration import read_imported_document
-
-                raw = read_imported_document(arguments, arguments["record_ref"])
-                try:
-                    document = json.loads(raw)
-                except json.JSONDecodeError:
-                    document = [json.loads(line) for line in raw.splitlines() if line.strip()]
-                return {"status": "ok", "record_ref": arguments["record_ref"], "record": document}
             if not arguments["record_ref"].startswith("chem-task://"):
-                return {
-                    "status": "ok", "record_ref": arguments["record_ref"],
-                    "record": read_task_record(arguments["record_ref"], arguments),
-                }
+                if arguments["record_ref"].startswith("chem-file://"):
+                    from chem_compute_ops.task_record_migration import read_imported_document
+
+                    raw = read_imported_document(arguments, arguments["record_ref"])
+                    try:
+                        document = json.loads(raw)
+                    except json.JSONDecodeError:
+                        document = [json.loads(line) for line in raw.splitlines() if line.strip()]
+                else:
+                    document = read_task_record(arguments["record_ref"], arguments)
+                if (arguments.get("task_id") and isinstance(document, dict)
+                        and document.get("task_id") and document["task_id"] != arguments["task_id"]):
+                    return self.blocked("task_record_task_id_mismatch")
+                return {"status": "ok", "record_ref": arguments["record_ref"], "record": document}
             project = str(Path(configured_authorization_context(arguments)["project_root"]).resolve())
             task_id, event_id = parse_task_record_ref(arguments["record_ref"], project)
+            if arguments.get("task_id") and task_id != arguments["task_id"]:
+                return self.blocked("task_record_task_id_mismatch")
             arguments = {**arguments, "task_id": task_id}
             record, historical = _store._read_task_revision(arguments, Path(project), event_id)
         elif arguments.get("task_id"):
