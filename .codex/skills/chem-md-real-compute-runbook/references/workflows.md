@@ -14,6 +14,8 @@
 
 续段重叠区必须逐帧匹配时间、步号、坐标和晶胞。即使不声明步距，也不能把相同时间和坐标、步号不同的记录当作重复帧删除。遇到 `conflicting overlap` 时回查副本、检查点和源文件顺序。旧增量状态可能重读一次，查看 `cadence_unverified`、`discard_precision_changed` 或 `overlap_steps_unverified`，复核起始步、保留帧数和完整分块数。
 
+若拼接报 `steps 48 -> 52`，且约定每 2 步存一帧，则应查步 50；`next observed gap` 仅在当前读批还有下一条记录时给出，不能单凭它断定丢帧还是保存间隔改变。若步号连续而 `stored` 与 `expected` 时间不符，核对续跑实际积分步长和时钟原点。先以 `saved_profiles` 读回旧 MSD 的 `runs[].msd_sampling`，区分已选范围和完整块范围。确有变更时按各自原始记录分段分析；不要改写旧时钟、跨缺口计算位移或把前缀算成独立副本。找回正确续段后可用原 `resume_state` 重试。
+
 距离直方图按输入的十进制分箱，含左端、不含右端。下例的 0.3 落入 [0.3, 0.4)，0.4 不计入。输入距离须已应用所需的周期边界处理，所有长度取同一单位。原始计数尚未按球壳体积和粒子密度归一化。
 
 ```json mcp=md_analysis_rdf_from_distances case=decimal_edges

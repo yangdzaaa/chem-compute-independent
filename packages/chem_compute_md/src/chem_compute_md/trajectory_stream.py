@@ -109,7 +109,15 @@ def _overlap(md, prior, current, t, atoms, chunk, read=_read):
                 # Equal time and geometry do not license changing a recorded
                 # step, even when the save interval was not declared.
                 if any(not np.array_equal(x, y) for x, y in zip(a, b, strict=True)):
-                    raise ValueError("conflicting overlap")
+                    # Resolve the offending record only on failure.
+                    j = next(
+                        j for j in range(size)
+                        if any(not np.array_equal(x[j], y[j]) for x, y in zip(a, b, strict=True))
+                    )
+                    raise ValueError(
+                        f"conflicting overlap: prior step {a[2][j]} at {a[1][j]:.9g} ps, "
+                        f"restart step {b[2][j]} at {b[1][j]:.9g} ps; check coordinates and cell"
+                    )
                 matched += size
     return matched
 
@@ -167,7 +175,10 @@ def _overlap_from_tail(path, start, trail, atoms, read_stats):
                 or expected_digest is None
                 or _frame_digest(frame.x, frame.box) != expected_digest
             ):
-                raise ValueError("conflicting overlap")
+                raise ValueError(
+                    f"conflicting overlap: prior step {expected_step} at {expected_time:.9g} ps, "
+                    f"restart step {frame.step} at {frame.time:.9g} ps; check coordinates and cell"
+                )
         return len(pending), stream._bytes_tell()
 
 

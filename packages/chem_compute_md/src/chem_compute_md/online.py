@@ -163,6 +163,24 @@ def analysis_times(
     )
 
 
+def _gap_context(
+    steps: NDArray[np.int64],
+    index: int,
+    clock: Mapping[str, float] | None,
+    interval: int | None,
+) -> str:
+    """Locate a bad join without treating a sampling change as proof of data loss."""
+    left, right = int(steps[index]), int(steps[index + 1])
+    context = f"steps {left} -> {right} (gap {right - left})"
+    if clock:
+        context += f"; clock {step_time(left, clock)} -> {step_time(right, clock)} ps"
+    if interval:
+        context += f"; expected next step {left + interval}"
+    if index + 2 < len(steps):
+        context += f"; next observed gap {int(steps[index + 2]) - right} steps"
+    return context
+
+
 def validate_time_batch(
     times: NDArray[np.float64],
     steps: NDArray[np.int64],
@@ -175,18 +193,20 @@ def validate_time_batch(
 ) -> None:
     from chem_compute_md.time_statistics import check_cadence, tick_indices
 
-    t = check_step_clock(times, steps, last, clock) if clock is not None else times
+    t = check_step_clock(times, steps, last, clock, step_interval) if clock is not None else times
     if (previous is not None and times[0] <= previous) or np.any(np.diff(times) <= 0):
         raise ValueError("time reset or insufficient time precision in saved frames")
     observed_steps = steps if last is None else np.r_[last, steps]
     gaps = np.diff(observed_steps)
     if step_interval and np.any(gaps != step_interval):
-        raise ValueError("missing saved frame or inconsistent integrator step")
+        location = _gap_context(observed_steps, int(np.argmax(gaps != step_interval)), clock, step_interval)
+        raise ValueError(f"missing saved frame or inconsistent integrator step: {location}")
     if max_interval is None:
         if clock is not None and len(gaps):
             uniform = cadence.setdefault("step_interval", int(gaps[0]))
             if np.any(gaps != uniform):
-                raise ValueError("nonuniform time grid or missing saved frame")
+                location = _gap_context(observed_steps, int(np.argmax(gaps != uniform)), clock, int(uniform))
+                raise ValueError(f"nonuniform time grid or missing saved frame: {location}")
         check_cadence(t, cadence, single=clock is None)
     else:
         # Validate the complete stream, including the discarded prefix.
@@ -220,6 +240,7 @@ def check_step_clock(
     steps: NDArray[np.int64],
     previous_step: int | None,
     clock: Mapping[str, float],
+    step_interval: int | None = None,
 ) -> NDArray[np.float64]:
     """Check actual XDR step labels even when the save cadence changes."""
     steps = np.asarray(steps, dtype=np.int64)
@@ -229,15 +250,25 @@ def check_step_clock(
         )
     observed = steps if previous_step is None else np.r_[previous_step, steps]
     spacing = np.diff(observed)
-    if np.any((spacing <= 0) | (spacing > clock["max_step_gap"])):
-        raise ValueError("XDR integrator step clock: invalid or missing integrator step on variable save cadence")
+    outside = (spacing <= 0) | (spacing > clock["max_step_gap"])
+    if np.any(outside):
+        location = _gap_context(observed, int(np.argmax(outside)), clock, step_interval)
+        raise ValueError(
+            f"XDR integrator step clock: invalid or missing integrator step: {location}; "
+            f"max_step_gap={clock['max_step_gap']}"
+        )
     expected = analysis_times(steps, clock)
     # Compare against the actual stored value. A tolerance of several XDR
     # ULPs can otherwise admit an entirely different step at large origins.
     rounded = expected.astype(np.float32).astype(float)
     tolerance = min(1e-7, clock["dt_ps"] * 1e-5)
-    if not np.isfinite(rounded).all() or np.any(np.abs(times - rounded) > tolerance):
-        raise ValueError("XDR time disagrees with integrator step clock")
+    mismatch = ~np.isfinite(rounded) | ~np.isfinite(times) | (np.abs(times - rounded) > tolerance)
+    if np.any(mismatch):
+        i = int(np.argmax(mismatch))
+        raise ValueError(
+            f"XDR time disagrees with integrator step clock at step {steps[i]}: "
+            f"stored {times[i]:.9g} ps, expected {expected[i]} ps"
+        )
     return expected
 
 

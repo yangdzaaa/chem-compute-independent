@@ -46,7 +46,7 @@ def test_same_coordinates_and_time_but_different_restart_step(tmp_path, growing)
             batches = blocks(paths, 2, 2, None, None, [])
         return np.concatenate([row[2] for row in batches]).tolist()
 
-    with pytest.raises(ValueError, match="conflicting overlap"):
+    with pytest.raises(ValueError, match=r"conflicting overlap: prior step 4 .*restart step 5"):
         decode(conflict)
     assert decode(fixed) == [2, 3, 4, 5, 6]
 

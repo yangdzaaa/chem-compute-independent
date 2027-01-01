@@ -94,6 +94,35 @@ def test_xdr_precision_and_step_evidence(tmp_path, detail, chunk):
 
 
 @pytest.mark.parametrize("growing", [False, True])
+def test_locate_restart_discontinuity_without_consuming_prefix(tmp_path, growing):
+    head = make(tmp_path, [0.044, 0.046, 0.048], [44, 46, 48])
+    gap = make(tmp_path, [0.052, 0.054], [52, 54], "gap.trr")
+    retimed = make(tmp_path, [0.052, 0.056], [50, 52], "changed.trr")
+    tail = make(tmp_path, [0.048, 0.050, 0.052], [48, 50, 52], "tail.trr")
+    args = dict(
+        head,
+        detail="density",
+        growing=growing,
+        step_interval=2,
+        step_clock=dict(dt_ps=0.001, origin_ps=0, first_step=44, max_step_gap=2),
+    )
+    state = analyze_segments(**args)["resume_state"]
+
+    def resume(part):
+        return analyze_segments(
+            **dict(args, paths=[*head["paths"], *part["paths"]]), resume_state=state
+        )
+
+    with pytest.raises(ValueError, match=r"steps 48 -> 52.*clock 0\.048 -> 0\.052 ps.*expected next step 50"):
+        resume(gap)
+    with pytest.raises(ValueError, match=r"step 50: stored .* ps, expected 0\.05 ps"):
+        resume(retimed)
+    result = resume(tail)
+    assert result["duplicates_removed"] == 1 and result["new_frames"] == 2
+    assert result["recovery"]["reused_selected_frames"] == 3
+
+
+@pytest.mark.parametrize("growing", [False, True])
 def test_quantized_restart_fit_and_frame_time(tmp_path, growing):
     origin = 1e7
     t = origin + np.arange(16) * 1.25
