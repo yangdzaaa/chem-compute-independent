@@ -8710,6 +8710,41 @@ def test_review_optimization_workload_rechecks_decks_and_outputs_without_dispatc
     previous["charge"] = 1
     assert "analysis_handoff" not in call(**request, available_resources=resources)
     previous["charge"] = 0
+    # The same evidence can be reviewed after a mixed-output inventory without
+    # requesting a solvent change. Keep the second SP despite a truncated Freq.
+    second_proposal = deepcopy(proposal)
+    second_proposal["parameters"]["optimization_source"] = complete["candidates"][2]["optimization_source"]
+    second, = call(**second_proposal)["candidates"]
+    extra = []
+    for role, output in (("frequency", freq), ("single_point", sp)):
+        filename = f"{stem}-second-{role}.out"
+        text = output.replace(job["candidate_id"], second["candidate_id"]).replace("0.97", "1.04")
+        if role == "frequency":
+            text = (" Entering Gaussian System\n" if engine == "gaussian" else " * O R C A *\n") + text.rsplit("\n", 2)[0] + "\n"
+        (root / filename).write_text(text)
+        extra.append(dict(second["review_sources"][role], input_path=second["artifacts"][role]["path"], path=filename))
+    existing = deepcopy(resources)
+    existing["child_review"]["sources"].extend(extra)
+    existing["optimization_review"][engine]["temperature_k"] = 320
+    request = dict(tool=request["tool"], research_question="我有一批以前的分子计算,哪个文件能复用?")
+    receipts = existing["sources"] + existing["child_review"]["sources"]
+    inventory = call(**request, available_resources=dict(
+        local_outputs={str(i): r["path"] for i, r in enumerate(receipts)}))["analysis_handoff"]
+    rows = call(**inventory["summary_request"])["rows"]
+    hashes = {r["path"]: r["sha256"] for r in rows}
+    for receipt in receipts:
+        receipt["expected_sha256"] = hashes[receipt["path"]]
+    result = call(**request, available_resources=existing, execute=True)
+    assert not result["side_effects_executed"] and not result["plan"]["steps"]
+    plan = result["analysis_handoff"]
+    assert "水中" not in plan["next_action"]
+    remaining = call(**plan["workload_request"])["workload"]
+    assert remaining["additional_job_upper_bounds"] == {"optimization": 0, "frequency": 1, "single_point": 0}
+    assert remaining["unverified_representative_jobs"] == [
+        {"candidate_id": second["candidate_id"], "role": "frequency"}]
+    assert remaining["child_inventory"][2]["reason"] == "normal_termination_pending"
+    assert remaining["reusable_child_counts"] == {"frequency": 1, "single_point": 2}
+    assert not remaining["thermal_corrections_credited"]
     # All starting structures converge to the same representative. Changing T
     # costs no new Opt/Freq/SP, but does not transfer the old Gibbs correction.
     last = root / name

@@ -101,7 +101,7 @@ def chem_compute_research_orchestrate(arguments: JsonDict) -> JsonDict:
         return {**_research_blocked(str(exc)), "plan_persistence": _research_persistence_error(exc)}
 
 
-def _gas_workload_handoff(scope: JsonDict, engine: str | None) -> JsonDict | None:
+def _gas_workload_handoff(scope: JsonDict, engine: str | None, *, inventory: bool = False) -> JsonDict | None:
     """Combine the original Opt selection and gas review receipts, not a new solvent model."""
     params = scope.get("parameters")
     reviews = scope.get("optimization_review")
@@ -126,7 +126,8 @@ def _gas_workload_handoff(scope: JsonDict, engine: str | None) -> JsonDict | Non
         return None
     policy: JsonDict = {"sources": sources}
     for key, value in gas.items():
-        if key in {"electronic_model", "single_point_model", "geometry_review", "spin_tolerance"}:
+        if (key in {"electronic_model", "single_point_model", "geometry_review", "spin_tolerance"}
+                or (inventory and key == "temperature_k" and "child_review" in scope)):
             policy[key] = value
         elif key not in params or params[key] != value:
             return None
@@ -144,6 +145,10 @@ def _gas_workload_handoff(scope: JsonDict, engine: str | None) -> JsonDict | Non
             "output_stem": scope["output_stem"], "parameters": {**params, "review_only": True, "workload_review": policy},
         },
         "next_action": (
+            "执行只读 workload_request,按 candidate_id、role 核对 child_inventory 和 unverified_representative_jobs。"
+            "未提供 child_review 时不能抵扣频率和单点。additional_job_upper_bounds 是上界,不是提交清单。"
+            "先查完整日志与在途任务;单点不能代替频率,改变温度另查热修正。不提交。"
+            if inventory else
             "先执行 workload_request,核对原气相代表和子任务回执。气相缺口不是水中作业数。"
             "若求水中极小值与自由能,原末帧只作初猜;按确认的水溶剂模型分别复核优化、频率和所需单点,"
             "不可沿用气相电子能或热校正。仅在明确接受固定气相几何近似时,才用 "
@@ -226,6 +231,9 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     }
     if batch:
         resolved.add("multiple_quantum_output_engines_required")
+    workload = inventory and "parameters" in scope
+    if workload and scope.get("engine") in ("gaussian", "orca"):
+        resolved.add(f"{scope['engine']}_log_path_required")
     if set(plan.needs_information) - resolved:
         return None
     from chem_compute_campaign.autonomous_tool_steps import _requested_engine
@@ -241,12 +249,14 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     log_pair = reuse and (_water_order_review(question) or population) and len(sources) == 2
     if log_pair and len({Path(v) for v in sources.values() if isinstance(v, str)}) != 2:
         return None
-    if reuse and (not log_pair or "source_path" in scope):
+    if workload or (reuse and (not log_pair or "source_path" in scope)):
         source = scope.get("source_path")
         if (not isinstance(source, str) or Path(source).is_absolute() or ".." in Path(source).parts
                 or Path(source).suffix.lower() not in {".xyz", ".extxyz", ".sdf", ".mol"}
                 or conflicts or scope.get("backend", "local") != "local"):
             return None
+        if workload:
+            return _gas_workload_handoff(scope, requested, inventory=True)
         if "parameters" in scope:
             if requested == "pyscf":
                 params = scope["parameters"]
@@ -397,7 +407,11 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                 "优化看 optimization_converged;频率看 evidence.vibrations 和 thermochemistry,缺温度先找原表。"
                 "单点查 energy_selection;Gaussian SCF 仅参考能,相关方法按原段和哈希指定实际 level 复读。"
                 "核实目标、物种、电子态、几何、模型和条件后再配对,不按文件名拼接。"
-                "有原选择和回执再用 conformer_inputs 的只读 workload_review 核算缺项,不自动重算。"
+                "若有原气相任务证据,按引擎分组再问同一问题,用以下 available_resources 替换 local_outputs:"
+                "engine、source_path、output_stem、原 Opt parameters(含 selection)、sources(优化日志与 candidate_id)、"
+                "optimization_review(按引擎提供模型和 geometry_review)、child_review(sources 含 input_path、"
+                "candidate_id、level 和输出路径,以及 max_rmsd_angstrom)。用摘要和原回执核对来源,不猜归属。"
+                "有目标温度可在对应 optimization_review 提供 temperature_k。只读核对,证据不全不预设整批重算。"
             ),
         }
     if irc:
