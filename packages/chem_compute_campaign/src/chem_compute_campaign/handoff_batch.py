@@ -698,6 +698,14 @@ def replay(task, invoke):
                 if waiting:
                     reason += " pending:" + str(waiting)
                 raise ValueError(reason)
+            # A readable electronic observation is not necessarily a usable
+            # species reference. Check before reusing a previous kinetic solve.
+            ref = item.get("reference_from_task_id")
+            if (item.get("task_family") == "microkinetics" and isinstance(ref, str) and ref in parents
+                    and by_id[ref].get("task_family") == "periodic_review"):
+                evidence = results[ref]["required_followups"][0]
+                if evidence.get("original_species_metric_eligible") is False or evidence.get("species_metric_issue"):
+                    raise ValueError("periodic_reference_species_changed_or_unverified")
             bound = dict(item, _parent_digests=parents) if parents else item
             if identifier in resume_ids:
                 resumed[identifier] = snapshot.resume_input(item, parents)

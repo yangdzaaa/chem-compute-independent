@@ -13,6 +13,7 @@ from typing import Protocol, TypeGuard
 import numpy as np
 from ase.io import read
 from chem_compute_core.energy_evidence import (
+    endpoint_preserved,
     energy_evidence_issue,
     energy_source_layers,
     same_evidence_value,
@@ -1571,6 +1572,56 @@ class _ElementCheck(Protocol):
     ) -> None: ...
 
 
+def _relaxation_observation(data: dict[str, object]) -> dict[str, object]:
+    """Read a converged endpoint as geometry and raw energy, never as a static reference."""
+    identity, structure = data.get("endpoint_identity"), data.get("endpoint_structure")
+    summary, electronic = data.get("summary"), data.get("electronic")
+    convergence = data.get("numerical_convergence")
+    if not (isinstance(identity, dict) and isinstance(structure, dict) and isinstance(summary, dict)
+            and isinstance(electronic, dict) and isinstance(convergence, dict)):
+        raise ValueError("incomplete_relaxation_assessment")
+    # A failed species assignment can coexist with a sound terminal SCF
+    # observation. Do not waive any other blockers or numerical checks.
+    blockers = data.get("blockers")
+    numerical = data
+    if (data.get("status") == "blocked" and isinstance(blockers, list) and blockers
+            and blockers == identity.get("geometry_blockers") and identity.get("original_species_status") == "changed"
+            and all(isinstance(b, str) and b.startswith(("chemical_bond_changed:", "hydrogen_owner_changed:",
+                                                        "surface_contact_")) for b in blockers)
+            and identity.get("retain_original_label") is False and data.get("original_species_metric_eligible") is False):
+        numerical = {k: v for k, v in data.items() if k not in ("status", "blockers")}
+    _check_periodic_flags(numerical, observation_only=True)
+    digest = summary.get("source_sha256")
+    output = electronic.get("source")
+    value = summary.get("energy_sigma0_ev")
+    if (
+        data.get("status") not in ("accepted", "blocked") or not isinstance(blockers, list)
+        or data.get("result_readable") is not True or summary.get("completed") is not True
+        or not _outcar_digest(digest) or not isinstance(output, dict) or output.get("source_sha256") != digest
+        or not _finite_number(value) or not _finite_number(electronic.get("energy_sigma0_ev"))
+        or value != electronic["energy_sigma0_ev"] or electronic.get("last_cycle_converged") is not True
+        or convergence.get("electronic") is not True or convergence.get("ionic") is not True
+        or structure.get("matches_output_frame") is not True or not _outcar_digest(structure.get("sha256"))
+        or structure["sha256"] != identity.get("source_poscar_sha256")
+        or identity.get("retain_original_label") is not data.get("retain_original_label")
+        or identity.get("original_species_status") != data.get("original_species_status")
+    ):
+        raise ValueError("unverified_relaxation_endpoint")
+    return dict(
+        kind="observation", type="relaxation_endpoint", stage="relax", source_status=data["status"],
+        source_blockers=blockers, endpoint_identity=identity, endpoint_structure=structure,
+        source_original_species_metric_eligible=(
+            endpoint_preserved(identity, require_complete=True) and data.get("original_species_metric_eligible") is True
+            and _finite_number(data.get("original_species_energy_ev")) and data["original_species_energy_ev"] == value
+        ),
+        numerical_convergence=convergence, active_max_force_ev_per_ang=summary.get("active_max_force_ev_per_ang"),
+        force_threshold_ev_per_ang=data.get("force_threshold_ev_per_ang"),
+        energy_sigma0_ev=value, outcar_sha256=digest, method_profile=data.get("method_profile"),
+        method_version=data.get("method_version"), scientific_qualification_passed=False,
+        original_species_metric_eligible=False, complete_free_energy_available=False,
+    )
+
+
 def review_periodic(data: object) -> dict[str, object]:
     """Preserve the source qualification ceiling for existing static observations."""
     from .free_energy_checks import check_elements, check_trajectory
@@ -1579,6 +1630,9 @@ def review_periodic(data: object) -> dict[str, object]:
     validate_trajectory: Callable[[dict[str, object], str], None] = check_trajectory
     if not isinstance(data, dict):
         raise ValueError("periodic_record_required")
+    if (data.get("stage") == "relax" and "endpoint_identity" in data
+            and not {"scientific_assessment", "neb_qualification", "rows", "energy_kind", "delta_static_ev"} & data.keys()):
+        return _relaxation_observation(data)
     # Only an independently verified raw number can outlive its original species assignment.
     source = data
     raw_only = ((data.get("energy_kind") in ("total_energy", "e_0_energy") or "energy_sigma0_ev" in data)

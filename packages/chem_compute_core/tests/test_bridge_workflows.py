@@ -2713,6 +2713,10 @@ def test_energy_parents_withhold_conflicting_evidence(multi, tmp_path, monkeypat
     assert out["periodic_state"]["free_energy"]["rows"][0]["delta_static_ev"] == 0
     warm = evaluate(since_token=first["snapshot_token"], changes=[])
     assert warm["details"] == first["details"]
+    changed = deepcopy(reference)
+    changed["handoff"].update(original_species_metric_eligible=False, retain_original_label=False)
+    observed = evaluate(since_token=warm["snapshot_token"], changes=[changed])
+    assert observed["details"]["mean"]["caveats"] == ["periodic_reference_species_changed_or_unverified"]
     wrong = deepcopy(reference)
     wrong["handoff"]["system_ref"] = "different"
     blocked = evaluate(since_token=warm["snapshot_token"], changes=[wrong])

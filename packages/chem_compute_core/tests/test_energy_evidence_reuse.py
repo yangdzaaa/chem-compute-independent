@@ -430,3 +430,44 @@ def test_selected_gaussian_layer_is_required_for_both_inventory_and_energy(invok
     layer["status"] = "cancelled"
     node.update(energy_kind="G", energy_hartree=-0.9, temperature_k=300)
     assert call(route, node)["table"][0]["energy_hartree"] == -0.9
+
+
+def test_same_energy_distinct_oh_endpoints_remain_observations(tmp_path):
+    from itertools import count
+
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+    from packages.chem_compute_vasp.tests.test_endpoint_identity import _prepare, _profile, _rows
+
+    cases = dict(intact=_rows(), desorbed=_rows(z=7), dissociation=_rows(hydrogen=(0, 0, 6)),
+                 hydrogen_transfer=_rows(hydrogen=(4, 0, 1)), not_evaluated=_rows())
+    env = dict(CHEM_COMPUTE_PROJECT_ROOT=str(tmp_path), CHEM_COMPUTE_EVIDENCE_ROOT=str(tmp_path / "cache"))
+    with start_mcp_server("compute", env_overrides=env) as server:
+        initialize_mcp(server)
+        ids = count(3)
+        items = []
+        for name, rows in cases.items():
+            folder = tmp_path / name
+            folder.mkdir()
+            _prepare(folder, rows)
+            spec = _profile()
+            if name == "not_evaluated":
+                del spec["surface_contact"]
+            assessment = call_mcp_tool(server, "chem_compute_call_tool", dict(
+                server="vasp", tool="vasp_acceptance_by_family",
+                arguments=dict(workdir=str(folder), task_family="adsorption", scientific_spec=spec),
+            ), next(ids))["result"]["scientific_assessment"]
+            items.append(item(name, assessment))
+        broken = deepcopy(items[1]["handoff"])
+        broken["numerical_convergence"]["electronic"] = False
+        items.append(item("failed", broken))
+        result = call_mcp_tool(server, TOOL, dict(task=dict(
+            task_family="bridge_batch", items=items, detail_ids=[row["task_id"] for row in items],
+        )), next(ids))
+    assert result["status"] == "partial" and result["details"]["failed"]["status"] == "BLOCK"
+    for name in cases:
+        obs, = result["details"][name]["required_followups"]
+        assert obs["endpoint_identity"]["classification"] == name
+        assert obs["source_original_species_metric_eligible"] is (name == "intact")
+        assert obs["energy_sigma0_ev"] == -10.5 and obs["active_max_force_ev_per_ang"] == 0.04
+        assert not obs["original_species_metric_eligible"] and not obs["complete_free_energy_available"]
+        assert "delta_g_ev" not in obs and "artifact_sha256" not in obs

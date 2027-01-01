@@ -1996,6 +1996,20 @@ When independent G, H and S are supplied, the transition free energy must match 
 
 For a historical input, `periodic_review` checks a supplied observation before kinetic reuse. This synthetic zero-energy example should return `energy_sigma0_ev=0`, `historical_observation_only` and `scientific_qualification_passed=false`. Preserve the source digest, finite numeric energies and positive Kelvin temperature when applicable. On `BLOCK`, restore the source values. Do not substitute a boolean or turn a missing correction into zero. A static observation alone supplies no kinetic barrier.
 
+**同批复核吸附末态（完整、脱附、解离、迁氢或证据不足）。** For each
+completed relaxation, pass the unchanged `scientific_assessment` object
+from `vasp_acceptance_by_family` as a `periodic_review` handoff. In
+`bridge_batch`, request each item in `detail_ids`. Use the actual review
+gate, never replace a failed source gate with PASS. Read
+`endpoint_identity.classification`, `changes` and `evidence_gaps` beside
+`numerical_convergence` and `energy_sigma0_ev`. The assessment's
+`source_original_species_metric_eligible` concerns the original geometry
+checks only. The observation is not a static reference or a free energy.
+Keep the actual endpoint under a distinct identity when changed, verify
+unknown contacts, and obtain matched static and thermal data before
+building a reaction step. A transferred H does not by itself establish
+a proton or electron transfer mechanism.
+
 Use the matching artifact's 64 lowercase hexadecimal SHA-256 characters in the following
 example. The zero is a valid electronic energy. Adding `"summary":{"energy_sigma0_ev":-0.02}`
 to this handoff should return `BLOCK` because it conflicts with the selected energy.
