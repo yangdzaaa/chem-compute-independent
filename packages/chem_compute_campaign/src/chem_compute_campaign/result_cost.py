@@ -845,6 +845,10 @@ def _collection_cost(row, scheduler, receipt, bind):
             raise ValueError("collection_receipt_cost_identity_mismatch")
         summary = result["transfer_summary"]
         evidence.extend((transfer, result, summary))
+        if (native and summary.get("job_id") and summary.get("remote_workdir")
+                and row.get("job_id") and row.get("remote_workdir")
+                and row.get("_collection_status") != "collected"):
+            row["_collection_status"] = transfer["status"]
         if sequence and (
             not native
             or any(not _text(transfer.get(k)) for k in ("event_id", "calculation_id"))
@@ -942,6 +946,24 @@ def _transfer_cost(summary, bind):
         bind(metric + "_lower" if lower_bound else metric, summary.get(field))
 
 
+def _vasp_iteration_observed(row, record, scheduler):
+    """A shell allocation or a launcher banner is not a calculation step."""
+    job = str(scheduler.get("JobId"))
+    observation = record.get("last_observation")
+    if (not isinstance(observation, dict) or observation.get("scheduler_identity_verified") is not True
+            or record.get("job_ids") != [job] or observation.get("job_ids") != [job]
+            or not scheduler.get("WorkDir") or (record.get("context") or {}).get("remote_workdir") != scheduler["WorkDir"]
+            or _accounting_state(scheduler) not in FAILED_STATES | {"RUNNING", "COMPLETED", "COMPLETING", "SUSPENDED"}
+            or _different_attempt(observation, scheduler)):
+        return False
+    progress = observation.get("progress")
+    if (not isinstance(progress, dict) or _identity_mismatch(row, scheduler, observation, progress)
+            or progress.get("workdir", scheduler["WorkDir"]) != scheduler["WorkDir"]
+            or _different_attempt(progress, scheduler)):
+        return False
+    return any(type(progress.get(key)) is int and progress[key] > 0 for key in ("ionic_steps", "electronic_steps"))
+
+
 def observed_attempt(task):
     """Join explicit project and allocation receipts, never scheduler steps or inferred labels."""
     row = dict(task)
@@ -960,6 +982,8 @@ def observed_attempt(task):
     row.pop("_allocation_raw_id", None)
     row.pop("_intervention_events", None)
     row.pop("_collection_events", None)
+    row.pop("_collection_status", None)
+    row.pop("_vasp_iteration", None)
     if row.get("acceptance_withdrawn") is True and (
         not isinstance(row.get("withdrawal_source_ref"), str)
         or not row["withdrawal_source_ref"].strip()
@@ -1012,6 +1036,8 @@ def observed_attempt(task):
                 bind(key, context.get(key))
             bind("remote_workdir", remote.get("WorkDir"))
             bind("target", remote.get("target"))
+            if row.get("engine") == "vasp" and _vasp_iteration_observed(row, record, scheduler):
+                row["_vasp_iteration"] = True
             if not row.get("job_id") and isinstance(jobs, list) and len(jobs) == 1:
                 bind("job_id", str(jobs[0]))
         _validate_outcome(row)
@@ -1061,6 +1087,8 @@ def observed_attempt(task):
             and analysis.get("outcar_summary", {}).get("completed") is True
         ):
             bind("ionic_steps", frame_count)
+            if (scheduler and receipt.get("job_id") and _accounting_state(scheduler) == "COMPLETED"):
+                row["_vasp_iteration"] = True
             totals = [s.get("total_scf_iterations") for s in segments]
             if None not in totals:
                 bind("scf_iterations", sum(totals))
@@ -1326,6 +1354,14 @@ def summarize(rows, closed, attempts, gaps, costs, queue_bounds):
         ),
         "states": dict(Counter(r.get("state") or "unknown" for r in rows)),
         "first_scheduler_acceptance": received,
+        # Positive evidence only, on the same deduplicated first dispatches as
+        # P_first. Unobserved steps and missing receipts are not failures.
+        "first_dispatch_evidence": {
+            "n": received["n"],
+            "vasp_iteration_observed": sum(r.get("_vasp_iteration") is True for r in first),
+            "collected": sum(r.get("_collection_status") == "collected" for r in first),
+            "partial_collection_only": sum(r.get("_collection_status") == "partial" for r in first),
+        },
         "first_scientific_acceptance": outcomes,
         "C_valid": c_valid,
         "P_first": p_first,

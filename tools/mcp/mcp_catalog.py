@@ -1578,7 +1578,11 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
                     "description": (
                         "Attempts keyed by system_id and attempt in tasks with optional "
                         "analysis_receipt (matching task_id) and scheduler_receipt (matching job_id "
-                        "and remote_workdir). Queue episodes use episode_id, queued_s and one of "
+                        "and remote_workdir). first_dispatch_evidence counts positive evidence only: "
+                        "VASP iterations from a scheduler-bound task_record.last_observation.progress "
+                        "or job-bound trajectory analysis, and collected vs partial native collection_receipt. "
+                        "RUNNING alone is not engine progress. Missing evidence is not failure. "
+                        "Queue episodes use episode_id, queued_s and one of "
                         "started_s, cancelled_s or observed_s. Resized allocations use "
                         "scheduler_receipt.allocation_segments and allocation_segments_complete. "
                         "Withdraw a review with acceptance_withdrawn and withdrawal_source_ref. "

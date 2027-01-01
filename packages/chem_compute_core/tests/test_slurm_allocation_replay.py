@@ -223,3 +223,35 @@ def test_queue_to_allocated_cost_through_stdio(tmp_path):
             assert scientific["final_rate"] is None
             assert result["unique_valid"] == 2 and result["pending_outcomes"] == 2
             assert result["states"] == {"FAILED": 1, "RUNNING": 1, "PENDING": 1, "COMPLETED": 2}
+
+        # Same scheduler state and elapsed seconds: only one of these two
+        # running jobs has actually shown calculation steps.
+        def observed(row, steps, collection=None):
+            job, path = row["job_id"], row["remote_workdir"]
+            observation = dict(job_ids=[job], scheduler_identity_verified=True,
+                               progress={"ionic_steps": steps} if steps else {})
+            record = dict(task_id="task-" + job, job_ids=[job], last_observation=observation,
+                          context=dict(engine="vasp", remote_workdir=path))
+            result = dict(row, task_record=record)
+            if collection:
+                result["collection_receipt"] = dict(
+                    task_id=record["task_id"], status=collection, collect_executed=True,
+                    integrity_passed=True, transfer_summary=dict(
+                        scope="verified_payload_this_call", remote_workdir=path, job_id=job, transferred_bytes=127,
+                    ),
+                )
+            return result
+
+        computing = observed(attempt(16, "RUNNING", None, 16, 1, 1800), 2)
+        collected = observed(attempt(17, "COMPLETED", None, 16, 1, 1800), 3, "partial")
+        batch = [observed(queued, 0), observed(running, 0), failed, computing, collected,
+                 observed(rows[0], 4, "collected"), observed(reviewed, 6, "collected"), dict(computing)]
+        result = report(batch, 12)
+        assert result["first_scheduler_acceptance"]["yes"] == 6
+        assert result["first_dispatch_evidence"] == {
+            "n": 6, "vasp_iteration_observed": 3, "collected": 1, "partial_collection_only": 1,
+        }
+        assert result["P_first"]["yes"] == 1 and result["P_first"]["pending"] == 4
+        assert result["P_first"]["final_rate"] is None and result["unique_valid"] == 2
+        computing["task_record"]["last_observation"]["job_ids"] = ["99"]
+        assert report(batch, 13)["first_dispatch_evidence"]["vasp_iteration_observed"] == 2
