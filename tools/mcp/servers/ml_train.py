@@ -337,6 +337,8 @@ def tools() -> list[ToolSpec]:
                 " For independent intervals set coverage and specify split=train/calibration/test,"
                 " rotation_group, element and species per row. verify_reload checks a local serialization roundtrip."
                 " Inspect test_transfer against the train-only median by unseen element and selected input range."
+                " Check test_neighbor_review for possible renamed relatives across train and test;"
+                " proximity in selected features alone does not prove structural equivalence."
                 " Insufficient calibration keeps independent test_predictions for feature_explanation_v1."
                 " matrix_regression_v1 accepts DOS feature_matrix and labels joined by sample_id and source_sha256."
                 " Local batch accepts only feature_explanation_v1, which explains an inline regression with an optional regression_receipt"

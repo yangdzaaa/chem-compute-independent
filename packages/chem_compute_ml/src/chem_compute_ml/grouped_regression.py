@@ -347,6 +347,26 @@ def _fit_baselines(x, y, held, results, keys):
                    nearest_sample_id=keys[nearest])
 
 
+def _train_neighbors(reference, query, results, sample_ids=None):
+    """Measure descriptor proximity without fitting to held-out features or labels."""
+    import numpy as np
+    from scipy.spatial import cKDTree
+
+    center = np.median(reference, axis=0)
+    scale = np.ptp(reference, axis=0)
+    scale[scale == 0] = 1
+    tree = cKDTree((reference - center) / scale)
+    distances, indices = tree.query((query - center) / scale)
+    if not np.isfinite(distances).all():
+        raise ValueError("nonfinite_train_neighbor_distance")
+    for record, distance, index in zip(results, distances, indices, strict=True):
+        record["nearest_train_distance"] = float(distance)
+        record["nearest_train_similarity"] = 1 / (1 + float(distance))
+        if sample_ids is not None:
+            # One representative in a tie; not the standardized 1NN baseline.
+            record["nearest_train_sample_id"] = sample_ids[index]
+
+
 def _compare_baselines(comparison: JsonDict, predictions: list[JsonDict]) -> None:
     scores = {"training_median": comparison["baseline_group_mae"]}
     for method in ("ridge", "nearest"):
@@ -948,7 +968,6 @@ def grouped_regression(
     import numpy as np
     import sklearn
     from numpy.typing import NDArray
-    from scipy.spatial import cKDTree
 
     batch = GroupedRegression.model_validate(raw)
     forest = batch.model_family == "random_forest"
@@ -1140,14 +1159,7 @@ def grouped_regression(
         reference = x[train][:, selected]
         if batch.compare_baselines:
             _fit_baselines(reference, y[train], x[test][:, selected], results, [rows[i].sample_id for i in train])
-        center = np.median(reference, axis=0)
-        scale = np.ptp(reference, axis=0)
-        scale[scale == 0] = 1
-        tree = cKDTree((reference - center) / scale)
-        distances, _ = tree.query((x[test][:, selected] - center) / scale)
-        for record, distance in zip(results, distances, strict=True):
-            record["nearest_train_distance"] = float(distance)
-            record["nearest_train_similarity"] = 1 / (1 + float(distance))
+        _train_neighbors(reference, x[test][:, selected], results)
         if len(batch.candidates) > 1:
             estimates = predict(train, batch.candidates)
             for direction, sign in (("minimize", 1), ("maximize", -1)):
@@ -1315,9 +1327,19 @@ def grouped_regression(
             [dict(split="train", element=r.element) for r in rows] + predictions, batch.coverage
         )
         tests = [row for row in predictions if row["split"] == "test"]
+        test_x = np.asarray([r.values for _, r in held if r.split == "test"])[:, selected]
+        train_ids = [r.sample_id for r in rows]
+        _train_neighbors(x[:, selected], test_x, tests, train_ids)
+        closest = min(tests, key=lambda t: (t["nearest_train_distance"], t["sample_id"]))
+        result["test_neighbor_review"] = dict(
+            train_sample_id=closest["nearest_train_sample_id"], test_sample_id=closest["sample_id"],
+            distance=closest["nearest_train_distance"], similarity=closest["nearest_train_similarity"],
+            method="train_range_scaled_euclidean_selected_features_v1",
+            scope="Closest descriptor pair (one representative on ties). Check original structures and "
+                  "parent aliases; descriptor similarity alone cannot establish identity or independence.",
+        )
         if batch.compare_baselines:
-            test_x = np.asarray([r.values for _, r in held if r.split == "test"])
-            _fit_baselines(x[:, selected], y, test_x[:, selected], tests, [r.sample_id for r in rows])
+            _fit_baselines(x[:, selected], y, test_x, tests, train_ids)
         result["test_transfer"] = _test_transfer(tests, rows, result["selected_features"])
         # A missing interval is not a missing point prediction. Keep the rows
         # available to independent explanations even without an exported model.

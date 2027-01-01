@@ -331,3 +331,24 @@ def test_candidate_stability_uses_unique_fold_winners_without_holdout_labels():
         assert winners[direction]["modal_sample_id"] == name
         assert winners[direction]["modal_fraction"] == 1.0
         assert winners[direction]["tied_folds"] == 0
+
+
+@pytest.mark.parametrize("coverage", [0.5, 0.99])
+def test_renamed_test_neighbor_uses_only_training_rows_and_selected_columns(coverage):
+    request = training()
+    request.update(coverage=coverage, select_k=1)
+    request["features"].append(dict(name="unused", source="toy", unit="1"))
+    for i, row in enumerate(request["rows"]):
+        row["values"].append(i % 2)
+    # Distinct IDs and families. A closer calibration point is not training support.
+    request["rows"][8]["values"] = [6.99999, -200]
+    request["rows"][12]["values"] = [6.99999, -200]
+    result = grouped_regression(request)
+    closest = result["test_neighbor_review"]
+    assert result["selected_features"] == ["volume"]
+    assert (closest["test_sample_id"], closest["train_sample_id"]) == ("ref12", "ref7")
+    assert closest["distance"] == pytest.approx(1e-5 / 7)
+    tests = result["calibration"].get("tests", result.get("test_predictions"))
+    assert tests[0]["nearest_train_sample_id"] == "ref7"
+    assert tests[0]["nearest_train_similarity"] == pytest.approx(1 / (1 + 1e-5 / 7))
+    assert result["test_group_validation"]["groups"] == 4 and not result["generalization_verified"]
