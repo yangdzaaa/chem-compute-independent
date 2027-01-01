@@ -298,3 +298,64 @@ def test_project_energy_receipt_checked_during_single_scan(tmp_path, monkeypatch
         call(publish=True, expected_sha256=digest)["error"]
     )
     assert not (tmp_path / "invalid").exists()
+
+
+def test_openmm_archived_replica_errors_are_not_inferred(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools" / "mcp"))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    from mcp_router_call import chem_compute_call_tool
+
+    def save(label, values, **stats):
+        runs = [
+            dict(
+                seed=seed,
+                mean=value,
+                time_range_ps=[2.0, 4.0],
+                row_count=4,
+                manifest_sha256=hashlib.sha256(f"run-{seed}".encode()).hexdigest(),
+                sampling_diagnostics=dict(reason="too_few_samples"),
+            )
+            for seed, value in enumerate(values, 1)
+        ]
+        data = dict(
+            status="ok",
+            replicas=runs,
+            column="temperature_k",
+            unit="K",
+            mean=float(np.mean(values)),
+            **stats,
+        )
+        p = tmp_path / f"{label}.json"
+        p.write_text(json.dumps(data))
+        return dict(label=label, path=p.name, sha256=hashlib.sha256(p.read_bytes()).hexdigest())
+
+    def publish(name, *reports):
+        return chem_compute_call_tool(
+            dict(
+                server="md-analysis",
+                tool="md_analysis_energy_table",
+                arguments=dict(
+                    path=str(tmp_path),
+                    column="temperature_k",
+                    thermo_saved=list(reports),
+                    execute=True,
+                    thermo_report=dict(destination=name),
+                ),
+            )
+        )
+
+    good = save("pair", [305, 315], replica_sem=5)
+    old = save("single", [305])
+    missing = save("legacy", [305, 315])
+    reply = publish("mixed", good, old, missing)
+    assert reply["status"] == "ok", str(reply)[:300]
+    plot = json.loads((tmp_path / "mixed" / "replicas.plot.json").read_text())
+    assert [point.get("error") for point in plot["datasets"][0]["points"]] == [5, None, None]
+    with (tmp_path / "mixed" / "replicas.csv").open() as stream:
+        lines = list(csv.DictReader(stream))
+    assert [row["run_count"] for row in lines] == ["2", "1", "2"]
+    assert [row["replica_sem"] for row in lines[1:]] == ["", ""]
+    assert publish("omit", old, missing)["status"] == "ok"
+    assert not (tmp_path / "omit" / "replicas.csv").exists()
+    assert publish("invalid", old, save("bad", [305, 315], replica_sem=1))["status"] == "error"
+    assert not (tmp_path / "invalid").exists()

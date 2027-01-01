@@ -255,7 +255,13 @@ def test_thermo_receipt_stdio(tmp_path, monkeypatch):
             )
             recut = await request(archived)
             relative = await request(
-                archived | dict(thermo_window_origin="first_retained", thermo_window_ps=[0, 0.062])
+                archived
+                | dict(
+                    thermo_window_origin="first_retained",
+                    thermo_window_ps=[0, 0.062],
+                    execute=True,
+                    thermo_report=dict(destination="elapsed"),
+                )
             )
             for i, item in enumerate(relative["series"]):
                 offset = 0 if i < 2 else 5
@@ -264,6 +270,36 @@ def test_thermo_receipt_stdio(tmp_path, monkeypatch):
                 assert item["first_retained_ps"] == item["start_ps"] == (0.01 if i < 2 else 0.02)
                 assert item["observed_elapsed_ps"] == [0, 0.062]
                 assert item["mean"] == pytest.approx(original.mean())
+            elapsed = root / "elapsed"
+            with (elapsed / "replicas.csv").open() as stream:
+                seeds = list(csv.DictReader(stream))
+            run_plot = json.loads((elapsed / "thermo.plot.json").read_text())
+            assert [p["error"] for p in run_plot["datasets"][0]["points"]] == [
+                s["correlated_sem"] for s in relative["series"]
+            ]
+            replica_plot = json.loads((elapsed / "replicas.plot.json").read_text())
+            assert (elapsed / "replicas.png").read_bytes().startswith(b"\x89PNG")
+            dataset = replica_plot["datasets"][0]
+            assert (
+                dataset["source"]["source_sha256"]
+                == hashlib.sha256((elapsed / "replicas.csv").read_bytes()).hexdigest()
+            )
+            assert replica_plot["y_axis"]["unit"] == "K"
+            assert len(seeds) == len(dataset["points"]) == 2
+            for index, (line, point) in enumerate(zip(seeds, dataset["points"], strict=True)):
+                subset = relative["series"][2 * index : 2 * index + 2]
+                means = [r["mean"] for r in subset]
+                assert int(line["run_count"]) == 2
+                assert json.loads(line["seeds"]) == [r["seed"] for r in subset]
+                assert json.loads(line["start_ps"]) == [r["start_ps"] for r in subset]
+                assert json.loads(line["end_ps"]) == [r["end_ps"] for r in subset]
+                assert json.loads(line["shared_source_with"]) == [seeds[1 - index]["label"]]
+                assert point["y"] == float(line["mean"]) == pytest.approx(np.mean(means))
+                assert (
+                    point["error"]
+                    == float(line["replica_sem"])
+                    == pytest.approx(abs(means[0] - means[1]) / 2)
+                )
             sample = [raw[7:39, 3] * 2 / (9 * 0.00831446261815324) for raw in rows]
             for index, series_row in enumerate(recut["series"]):
                 original = sample[index % 2]

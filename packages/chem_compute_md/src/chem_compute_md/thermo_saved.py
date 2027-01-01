@@ -6,6 +6,7 @@ import csv
 import hashlib
 import io
 import json
+import math
 from collections.abc import Callable
 from pathlib import Path
 
@@ -170,6 +171,20 @@ def compare(
                 ]
                 if not batch:
                     mean, sem = replica_values(runs)
+            elif sem is not None:
+                # A pinned archive can still be internally inconsistent. Never
+                # plot a between-seed error ascribed to different measurements.
+                from .thermo_window import replica_values
+
+                observed, error = replica_values(runs)
+                if (
+                    error is None
+                    or mean is None
+                    or any(type(run["seed"]) is not int for run in runs)
+                    or not math.isclose(observed, mean, rel_tol=1e-12, abs_tol=1e-12)
+                    or not math.isclose(error, sem, rel_tol=1e-12, abs_tol=1e-12)
+                ):
+                    raise ValueError("saved OpenMM replica statistics disagree with seed means")
             for run in runs:
                 item = _series(run, source, spec["label"], engine)
                 if window is not None:
@@ -320,9 +335,88 @@ def _publish(result: JsonDict, encoded: bytes, destination: Path) -> JsonDict:
         ("thermo.plot.json", plot.model_dump_json().encode()),
         ("thermo.png", render_plot(plot, dpi=160)),
     ]
+    if any(group["replica_sem"] is not None for group in result["conditions"]):
+        files.extend(_replica_files(result))
     path = Path(_write_new_bundle(destination, files, manifest))
     return dict(
         **manifest,
         manifest_path=str(path),
         manifest_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),
     )
+
+
+def _replica_files(result: JsonDict) -> list[tuple[str, bytes]]:
+    """Separate between-seed uncertainty from the autocorrelation plot."""
+    rows = []
+    points = []
+    ticks = {}
+    for group in result["conditions"]:
+        if group["engine"] != "openmm":
+            continue
+        label = group["label"]
+        runs = [run for run in result["series"] if run["label"] == label]
+        rows.append(
+            dict(
+                label=label,
+                column=result["column"],
+                unit=result["unit"],
+                run_count=len(runs),
+                seeds=json.dumps([run["seed"] for run in runs]),
+                start_ps=json.dumps([run["start_ps"] for run in runs]),
+                end_ps=json.dumps([run["end_ps"] for run in runs]),
+                mean=group["mean"],
+                replica_sem=group["replica_sem"],
+                shared_source_with=json.dumps(group["shared_source_with"]),
+                archive_sha256=group["sha256"],
+            )
+        )
+        plot_index = len(rows)
+        ticks[plot_index] = f"{label} (n={len(runs)})"
+        points.append(
+            dict(
+                point_id=f"row-{plot_index - 1}",
+                x=plot_index,
+                y=group["mean"],
+                error=group["replica_sem"],
+            )
+        )
+    table = io.StringIO(newline="")
+    writer = csv.DictWriter(table, fieldnames=list(rows[0]))
+    writer.writeheader()
+    writer.writerows(rows)
+    data = table.getvalue().encode()
+    shared = any(group["shared_source_with"] for group in result["conditions"])
+    plot = ScientificPlot.model_validate(
+        dict(
+            figure_id="thermo-replicas",
+            title="OpenMM means and available between-seed SEM",
+            kind="scatter",
+            x_axis=dict(
+                label="Report (shared inputs)" if shared else "Report",
+                tick_labels=ticks,
+                bounds=[0.5, len(ticks) + 0.5],
+            ),
+            y_axis=dict(label=result["column"].split("_", 1)[0].capitalize(), unit=result["unit"]),
+            datasets=[
+                dict(
+                    dataset_id="replicas",
+                    label="Equal seed means",
+                    y_unit=result["unit"],
+                    points=points,
+                    source=dict(
+                        engine="md_analysis_energy_table",
+                        source_sha256=hashlib.sha256(data).hexdigest(),
+                        source_ref=dict(file="replicas.csv"),
+                        data_note="SEM of equal-weight seed means assumes independent runs within each report. Missing errors are unavailable. No independence across reports implied. Seed order, actual windows and shared inputs in replicas.csv.",
+                    ),
+                    style=dict(marker="square", marker_size_pt=6, width_pt=1.2),
+                )
+            ],
+            style=_style(),
+        )
+    )
+    return [
+        ("replicas.csv", data),
+        ("replicas.plot.json", plot.model_dump_json().encode()),
+        ("replicas.png", render_plot(plot, dpi=160)),
+    ]
