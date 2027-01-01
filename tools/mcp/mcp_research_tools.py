@@ -158,6 +158,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     from chem_compute_campaign.research_goal_classification import (
         _imaginary_mode_review,
         _optimized_conformer_review,
+        _peak_shift_inventory,
         _vibration_stability_review,
         _water_order_review,
     )
@@ -255,8 +256,11 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
             or scope.get("backend", "local") != "local"
             or ("log_path" in scope) == ("local_outputs" in scope)):
         return None
+    unspecified_shift = False
     if not imaginary and not irc and not reuse and not stability and not scan and not re.search(r"红外|(?<![a-z0-9_])(?:infrared|ir)(?![a-z0-9_])", question):
-        return None
+        if not batch or not _peak_shift_inventory(question):
+            return None
+        unspecified_shift = True
     if not stability and re.search(r"自由能|gibbs|free energy", question):
         return None
     if batch and any(not label.strip() or len(label) > 128 for label in sources):
@@ -335,6 +339,8 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         if stability or reuse or irc:
             routes[label] = dict(engine=engine, path=path, include_evidence=True,
                                  level="SCF" if engine == "gaussian" else "FINAL")
+        elif unspecified_shift:
+            routes[label] = {"import_request": {"operation": "import", "engine": engine, "source_path": path}}
         else:
             routes[label] = _ir_handoff(engine, path)
     if irc:
@@ -475,11 +481,26 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         return next(iter(routes.values()))
     if not any("import_request" in route for route in routes.values()):
         return None
+    if unspecified_shift and not all("import_request" in r for r in routes.values()):
+        return None
+    stretch = ""
+    if len(routes) == 2 and all(r.get("import_request", {}).get("engine") == "gaussian" for r in routes.values()):
+        stretch = (
+            "两份 Gaussian 同位素伸缩可分别 import 到新 output_path,以左侧存档为 path 调 ir,"
+            "在 parameters 填 fwhm 及 stretch_comparison={path:右侧存档,bond:左侧零基键,atom_map:左到右映射}。"
+            "复核 stretch_review 的 mass_changes、重叠和模型,仅 candidate 可参考 left/right.index,"
+            "不按相邻峰认领,零强度不称可见峰。"
+        )
     return {
         "independent_sources": routes, "comparison_performed": False,
+        **({"spectrum_kind_confirmed": False} if unspecified_shift else {}),
         "next_action": (
-            "按 independent_sources 逐份执行各自的 import_request → ir_template,保留来源标签、哈希及段号。"
-            "有 reason 的来源先核对项目内路径和程序标记,不替代其他来源。缺强度先查对应频率段的 IR 表,"
+            ("按 independent_sources 逐份执行 import_request,核实段号、谱种与目标峰。不能凭谱图二字认定红外;"
+             "有多种解释时先确认。以下仅适用于已确认的红外谱。"
+             if unspecified_shift else
+             "按 independent_sources 逐份执行各自的 import_request → ir_template,保留来源标签、哈希及段号。")
+            + stretch
+            + "有 reason 的来源先核对项目内路径和程序标记,不替代其他来源。缺强度先查对应频率段的 IR 表,"
             "仅有峰位时不推断峰强。比较前核对物种、几何、电荷与自旋、方法/基组、介质、缩放、"
             "展宽与单位;条件不一致或缺证据时分列报告,不自动叠加、加权或重算。"
             "条件核实后可用 spectra_batch 的 sources 和 plot_path 叠图。comparisons 需 pairs 和"
@@ -636,6 +657,7 @@ def _orchestrate_captured_research(arguments: JsonDict) -> JsonDict:
                   "imaginary-mode" if analysis_preview.get("summary_request", {}).get("parameters", {}).get("imaginary_review") else
                   "stability" if "summary_request" in analysis_preview else
                   "scan-barrier" if "scan_barrier" in plan.research_task_kinds else
+                  "peak-inventory" if analysis_preview.get("spectrum_kind_confirmed") is False else
                   "scan-minimum" if "trajectory_template" in analysis_preview else "ir")
         digest = hashlib.sha256((plan.plan_id + f":{identity}-{review}-preview").encode()).hexdigest()[:24]
         plan = plan.model_copy(update={

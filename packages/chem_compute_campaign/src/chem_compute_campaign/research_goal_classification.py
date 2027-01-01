@@ -524,6 +524,8 @@ def _classify_goal(user_goal_text: str) -> _GoalClassification:
     ]
     if not matches and _imaginary_mode_review(goal):
         matches.append(("spectroscopy", "molecular_system", ("imaginary_mode_review",)))
+    if not matches and _peak_shift_inventory(goal):
+        matches.append(("spectroscopy", "molecular_system", ("spectral_peak_shift",)))
     water_sp_reuse = (
         re.search(r"构象|\bconformers?\b", goal)
         and re.search(r"水溶液|水相|水中|水里|\b(?:water|aqueous)\b", goal)
@@ -661,6 +663,16 @@ def _classify_goal(user_goal_text: str) -> _GoalClassification:
             ),
         },
         target_properties=properties,
+    )
+
+
+def _peak_shift_inventory(goal: str) -> bool:
+    """A peak shift alone identifies neither the spectral channel nor a mode."""
+    return bool(
+        re.search(r"谱图|光谱|\bspectra\b", goal)
+        and re.search(r"峰|\bpeaks?\b", goal)
+        and re.search(r"位移|偏移|红移|蓝移|\bshift\w*\b", goal)
+        and not _new_quantum_run_requested(goal)
     )
 
 

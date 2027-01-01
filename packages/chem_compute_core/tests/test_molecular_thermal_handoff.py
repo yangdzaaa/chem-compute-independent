@@ -10177,7 +10177,22 @@ def test_gaussian_archived_stretch_uses_printed_isotope_masses_and_raw_modes(ana
     missing = hd.replace(mass.replace("1.00783", "2.01410"), "")
     for name, content in (("h2", h2), ("hd", hd), ("incomplete", missing)):
         (root / f"{name}.log").write_text(content)
-        call(operation="import", engine="gaussian", source_path=f"{name}.log", output_path=f"{name}.json")
+    plan = call(tool="chem_compute_research_orchestrate", research_question="这个峰在两份谱图中为什么位移",
+                available_resources={"local_outputs": dict(h2="h2.log", hd="hd.log")}, execute=True)
+    handoff = plan["analysis_handoff"]
+    assert not plan["side_effects_executed"] and not plan["plan"]["steps"]
+    assert not handoff["spectrum_kind_confirmed"] and not handoff["comparison_performed"]
+    assert "stretch_comparison" in handoff["next_action"]
+    sources = []
+    for name, factor in (("h2", 1), ("hd", .97)):
+        route = handoff["independent_sources"][name]
+        assert "ir_template" not in route
+        saved = call(**route["import_request"], output_path=f"{name}.json")
+        assert "path" in saved, saved
+        sources.append(dict(engine="gaussian", kind="ir", path=f"{name}.log",
+                            method="RHF", basis="STO-3G",
+                            fwhm=20, options=dict(scale_factor=factor, normalize=False, samples=501)))
+    call(operation="import", engine="gaussian", source_path="incomplete.log", output_path="incomplete.json")
 
     def compare(name, **options):
         return call(operation="ir", path="h2.json", parameters=dict(
@@ -10192,6 +10207,16 @@ def test_gaussian_archived_stretch_uses_printed_isotope_masses_and_raw_modes(ana
                                            left_u=1.00783, right_u=2.0141)]
     assert result["sticks"][0]["weight"] == result["right_spectrum"]["sticks"][0]["weight"] == 0
     assert review["analysis_ids"] == [result["analysis_id"], result["right_spectrum"]["analysis_id"]]
+    for source, spectrum in zip(sources, (result, result["right_spectrum"]), strict=True):
+        source["expected_sha256"] = spectrum["source"]["sha256"]
+    assignment = dict(left=0, right=1, pairs=[[review["left"]["index"], review["right"]["index"]]],
+                      assignment_evidence="Synthetic substitution; mapped stretch review: " + json.dumps(review))
+    batch = call(operation="spectra_batch", parameters=dict(sources=sources, comparisons=[assignment], detail="compact"))
+    assert "lines" in batch["comparisons"][0], str(batch)[:1800]
+    line, = batch["comparisons"][0]["lines"]
+    assert line["delta_frequency_cm1"] == review["delta_frequency_cm1"]
+    assert line["delta_x"] == pytest.approx(.97 * 4750 - 5481.1263)
+    assert line["delta_intensity_km_mol"] == 0
     for row in (compare("incomplete", atom_map=[0, 1]), compare("hd")):
         assert row["stretch_review"]["status"] == "unassigned"
         assert row["points"] and row["right_spectrum"]["points"]
