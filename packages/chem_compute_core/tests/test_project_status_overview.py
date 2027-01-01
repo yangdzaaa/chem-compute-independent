@@ -1886,7 +1886,7 @@ def test_multi_site_progress_identity_and_targeted_resume(overview, monkeypatch)
         "fourth": ("md", "/calc/md"),
     }
     args.pop("target")
-    args.update(status_scope="project", engine="all", receipt_detail="full")
+    args.update(status_scope="project", engine="all", receipt_detail="full", max_age_seconds=60)
     values = {
         "vasp": {"ionic_steps": 8},
         "gaussian": {"opt_step": 7, "scf_cycle": 5},
@@ -1941,14 +1941,11 @@ def test_multi_site_progress_identity_and_targeted_resume(overview, monkeypatch)
     ]
     calls.clear()
     timeout = False
-    recovered = mod.project_status_overview(
-        dict(
-            args,
-            changes_only=True,
-            since_token=first["resume_token"],
-            max_age_seconds=60,
-        )
-    )
+    request = first["next_observation"]["arguments"]
+    assert request["max_age_seconds"] == 60
+    recovered = mod.project_status_overview(request)
+    assert recovered["freshness"] == "mixed_observation_times"
+    assert "max_age_seconds" not in recovered["next_observation"]["arguments"]
     assert recovered["reads"] == 1 and calls == ["west"]
     assert recovered["counts"] == {"pending": 4}
     assert recovered["changes"] == {"observation_restored": 1}

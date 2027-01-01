@@ -2421,6 +2421,10 @@ def project_status_overview(args):
                 "arguments": {
                     "project_root": args["project_root"], "execution_mode": mode.value,
                     "since_cursor": f"{slot.stem}.{result['page_token']}",
+                    # An interrupted read may resume within the caller's freshness
+                    # budget. A complete observation must not turn into a cache loop.
+                    **({"max_age_seconds": args["max_age_seconds"]}
+                       if pending and args.get("max_age_seconds") else {}),
                 },
             }
         if (
