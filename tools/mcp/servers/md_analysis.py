@@ -522,6 +522,9 @@ def tools() -> list[ToolSpec]:
                     },
                     "msd_comparison": object_schema({
                         "shared_lags_only": {"type":"boolean","default":False,"description":"With basis and component, retain native curves and compare replica means only at exact common measured lags in ps. No interpolation. With multiple saved_profiles, msd_common_lags aligns conditions without pooling them. fit_ps refits within each condition on at least three shared replica lags."},
+                        "fit_windows_ps": {"type":"array","minItems":2,"maxItems":16,
+                            "items":{**edges,"maxItems":2,"items":{"type":"number","minimum":0}},
+                            "description":"Compare declared lag windows on the same directional mean curve, including saved_profiles. window_sensitivity reports signed slopes, descriptive candidate D changes versus window 0 and log-log exponents; windows are not replicas."},
                         "fit_ps": {**edges,"maxItems":2,"description":"With basis and component, inspect a new lag window on measured mean MSDs, including saved_profiles. Signed slopes and log-log diagnostics only, no reconstructed block slope uncertainty or automatic diffusion coefficient."},
                         "basis": {"enum": ["lab", "nonaffine"]},
                         "component": {"enum": ["parallel", "normal", "total"]},

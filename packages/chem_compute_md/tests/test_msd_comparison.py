@@ -116,6 +116,18 @@ def test_directional_comparison_stdio(tmp_path):
             )
             replay = await call(interface, saved)
             assert replay["profile_report"]["conditions"][0]["msd_comparison"] == observed
+            scan = await call(interface, saved | dict(msd_comparison=args["msd_comparison"] | dict(
+                fit_windows_ps=[[0, 0.75], [0.25, 0.75], [0.5, 0.75], [0.5, 1.0]],
+            )))
+            checked = scan["profile_report"]["conditions"][0]["msd_comparison"]
+            result = checked.pop("window_sensitivity")
+            assert checked == observed
+            assert result["replica_count"] == 2 and result["distinct_fitted_supports"] == 1
+            first, same, short, late = result["windows"]
+            assert first["candidate_diffusion_cm2_s"] == pytest.approx(observed["candidate_diffusion_cm2_s"])
+            assert same["same_support_as_index"] == 0 and same["change_vs_first_pct"] is None
+            assert short["reason"] == "fewer_than_three_measured_lags"
+            assert late["reason"] == "fit_window_exceeds_measured_lags"
 
     asyncio.run(invoke())
 
@@ -486,3 +498,28 @@ def test_truncated_copy_is_not_a_second_msd_replicate(tmp_path, reimage):
     for run in (first, control):
         run["verified_segments_sha256"] = ["f" * 64]
     assert compare_msd([first, control], **settings)["status"] == "shared_replica_samples"
+
+@pytest.mark.parametrize("power, expected_pct", [(1, 0), (2, 50)])
+def test_windows_share_one_curve_not_replicas(power, expected_pct):
+    from chem_compute_md.msd_comparison import compare_msd
+
+    t = np.arange(1, 5, dtype=float)
+    trace = dict(msd_nm2=(t**power).tolist(), block_sem_nm2=None)
+    run = dict(block_msd=dict(
+        lag_ps=t.tolist(), completed_blocks=1, image_sampling={}, source_stride=1,
+        directional=dict(lab=dict(total=trace), drift_reference_atom_indices=[]),
+    ))
+    motion = compare_msd([run], basis="lab", component="total", fit_windows_ps=[[1, 3], [2, 4]])
+    scan = motion["window_sensitivity"]
+    assert scan["replica_count"] == 1 and scan["distinct_fitted_supports"] == 2
+    assert motion["sem_nm2"] is None and "candidate_diffusion_cm2_s" not in motion
+    early, late = scan["windows"]
+    assert early["log_log_exponent"] == pytest.approx(power)
+    assert late["shared_lag_count_with_first"] == 2
+    assert late["change_vs_first_pct"] == pytest.approx(expected_pct)
+    assert late["candidate_diffusion_cm2_s"] == pytest.approx(late["slope_nm2_ps"] * 0.01 / 6)
+    trace["msd_nm2"] = [4, 3, 2, 4]
+    signed = compare_msd([run], basis="lab", component="total", fit_windows_ps=[[1, 3], [2, 4]])
+    first, last = signed["window_sensitivity"]["windows"]
+    assert first["slope_nm2_ps"] < 0 and first["candidate_diffusion_cm2_s"] is None
+    assert last["change_vs_first_pct"] is None

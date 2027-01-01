@@ -122,6 +122,59 @@ def _mean_fit(curve: Record, dimensions: int, fit_ps: list[float]) -> Record:
     return info
 
 
+def _window_sensitivity(curve: Record, windows: list[list[float]]) -> Record:
+    """Contrast explicit windows of one measured curve, never resample lag points."""
+    rows: list[Record] = []
+    unique: dict[tuple[float, ...], int] = {}
+    for window in windows:
+        row = _mean_fit(curve, curve["dimensions"], window)
+        slope = row.get("slope_nm2_ps")
+        candidate = slope * (0.01 / (2 * curve["dimensions"])) if slope is not None and slope > 0 else None
+        row.update(candidate_diffusion_cm2_s=candidate, change_vs_first_pct=None)
+        if slope is not None:
+            support = tuple(row["measured_lag_ps"])
+            row["status"] = "descriptive" if slope > 0 else "nonpositive_slope"
+            if support in unique:
+                row["same_support_as_index"] = unique[support]
+            else:
+                unique[support] = len(rows)
+                if rows and candidate and (baseline := rows[0]["candidate_diffusion_cm2_s"]):
+                    delta = 100 * ((candidate - baseline) / baseline)
+                    row["change_vs_first_pct"] = delta if np.isfinite(delta) else None
+        if rows:
+            row["shared_lag_count_with_first"] = len(
+                set(row["measured_lag_ps"]).intersection(rows[0]["measured_lag_ps"])
+            )
+        rows.append(row)
+    advice = []
+    if len(curve["replicas"]) == 1:
+        advice.append("One trajectory: use independent equilibrated replicas for between-run uncertainty.")
+    if len(unique) < 2:
+        advice.append("Need two distinct measured lag supports for a slope contrast.")
+    if any(row.get("reason") == "fit_window_exceeds_measured_lags" for row in rows):
+        advice.append("Check the block lag limit before extending the run; do not extrapolate.")
+    if any(r["image_sampling"].get("flagged_intervals") for r in curve["replicas"]):
+        advice.append("Inspect periodic jumps and saved cadence before fitting longer lags.")
+    if curve.get("drift_reference_count"):
+        advice.append("Relative displacement: a moving reference changes the slope; not absolute self-diffusion.")
+    advice.append(
+        "If slopes vary materially or log-log exponents remain near 2, inspect later measured lags "
+        "and extend equilibrated sampling if absent. Near 1 alone does not establish diffusion."
+    )
+    return dict(
+        windows=rows,
+        distinct_fitted_supports=len(unique),
+        replica_count=len(curve["replicas"]),
+        measured_lag_range_ps=[curve["lag_ps"][0], curve["lag_ps"][-1]],
+        scope=(
+            "Same mean MSD, in request order. Percent change requires a positive candidate in window 0 "
+            "and a distinct fitted support. Windows are not independent replicas; no SEM or confidence "
+            "interval from their spread. No mechanism or qualification inferred."
+        ),
+        sampling_guidance=advice,
+    )
+
+
 def observation_keys(run: Record) -> set[str]:
     """Positive evidence of reuse only. A different digest cannot prove independence."""
     segments = run.get("verified_segments_sha256", [])
@@ -179,6 +232,7 @@ def compare_msd(
     cohort: str | None = None,
     fit_ps: list[float] | None = None,
     shared_lags_only: bool = False,
+    fit_windows_ps: list[list[float]] | None = None,
 ) -> Record:
     """Estimate between-replica errors only for like-for-like curves and fits."""
     region: Record = {}
@@ -217,6 +271,11 @@ def compare_msd(
         raise ValueError(
             "choose directional MSD basis and component or marker, layer_nm and cohort"
         )
+    if fit_windows_ps is not None and (
+        region or not 2 <= len(fit_windows_ps) <= 16
+        or any(len(w) != 2 or not np.isfinite(w).all() or not 0 <= w[0] < w[1] for w in fit_windows_ps)
+    ):
+        raise ValueError("fit_windows_ps requires directional MSD and 2-16 increasing nonnegative lag pairs")
     dimensions = {"parallel": 2, "normal": 1, "total": 3}[component]
     result: Record = dict(
         **region,
@@ -340,6 +399,8 @@ def compare_msd(
             sem_kind="unavailable" if region else "block",
         )
     result.update(lag_ps=lags, status="common_grid")
+    if fit_windows_ps is not None:
+        result["window_sensitivity"] = _window_sensitivity(result, fit_windows_ps)
     if shared_lags_only and fit_ps is None:
         return dict(result, fit_status="shared_refit_not_requested")
     if fit_ps is not None:
