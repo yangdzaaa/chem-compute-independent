@@ -311,6 +311,23 @@ def plan_branches(plan):
             health = r.get("trajectory") or {}
             summary = r.get("adsorption_summary") or {}
             trajectory_summary = summary.get("trajectory", {})
+            # Swapping two endpoints of the same parent preserves its initial hash,
+            # species and constraints. Never transfer the other frame's site verdict.
+            pins = [record["endpoint_pair_sha256"] for record in (health, trajectory_summary)
+                    if "endpoint_pair_sha256" in record]
+            pair_hash = None
+            if pins:
+                from chem_compute_ml.adsorption import endpoint_geometry_digest
+
+                endpoint = atoms.copy()
+                endpoint.positions[:] = end["positions_angstrom"]
+                pair_hash = endpoint_geometry_digest(atoms, endpoint)
+            if ("geometry_sha256" in r and r["geometry_sha256"] != digest(end)) or (
+                pins and any(pin != pair_hash for pin in pins)
+            ):
+                out.update(frame, structure_sha256=digest(frame), status="unmatched",
+                           reason="relaxed_endpoint_geometry_mismatch")
+                continue
             identity = health.get("identity", trajectory_summary.get("identity", "unknown"))
             endpoint_path = {
                 field: health.get(field, trajectory_summary.get(field))
@@ -375,6 +392,7 @@ def plan_branches(plan):
                 identity=identity,
                 endpoint_evidence=dict(
                     **endpoint_path,
+                    **({"endpoint_pair_sha256": pair_hash} if pins else {}),
                     **progress,
                     events=health.get("events"),
                     review=review,

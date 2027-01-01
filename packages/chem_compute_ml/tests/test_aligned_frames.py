@@ -560,6 +560,21 @@ def test_endpoint_force_progress_without_contact_or_convergence_claims(call):
     assert evidence["optimizer"]["force_decreased"] and not evidence["optimizer"]["converged"]
     assert evidence["contact_loss_observed"] and evidence["original_label_retained"]
     assert evidence["retain_as_alternative"]
+    assert evidence["endpoint_pair_sha256"] == health["endpoint_pair_sha256"]
+
+    # Two frames, identical origin and constraints. Reusing the wrong contact
+    # history must not turn the unbound geometry into a proposal.
+    row = origin["relaxed"][0]
+    row.update(frame(start))
+    for full in (True, False):
+        if not full:
+            row["adsorption_summary"] = dict(trajectory=row.pop("trajectory"))
+        mismatch = call(req)["abc"]["structures"][-1]
+        assert mismatch["status"] == "unmatched"
+        assert mismatch["reason"] == "relaxed_endpoint_geometry_mismatch"
+        assert mismatch["geometry"] == row["geometry"] and "endpoint_evidence" not in mismatch
+    row.update(frame(final), geometry_sha256=digest(frame(start)["geometry"]))
+    assert call(req)["abc"]["structures"][-1]["status"] == "unmatched"
 
 
 def test_attempt_history(call):

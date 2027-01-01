@@ -1123,6 +1123,7 @@ def _adsorption_summary(row):
                     "height_change_A",
                     "force_drop_fraction",
                     "active_force_endpoints_eV_A",
+                    "endpoint_pair_sha256",
                     "endpoint_contact_state",
                     "endpoint_graph_matches_initial",
                     "endpoint_has_more_fragments",

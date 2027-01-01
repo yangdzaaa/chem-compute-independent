@@ -16,7 +16,7 @@ from numpy.typing import NDArray
 from scipy.linalg import orth
 from scipy.sparse.csgraph import breadth_first_order, connected_components, minimum_spanning_tree
 
-from chem_compute_ml.local_worker import optimizer_constraints
+from chem_compute_ml.local_worker import _checkpoint_key, optimizer_constraints, ordered_geometry
 
 _pairwise = cast(Callable[..., tuple[NDArray[np.float64], NDArray[np.float64]]], get_distances)
 
@@ -623,6 +623,11 @@ def force_metrics(a, p, forces, *, active_forces=None):
     return result
 
 
+def endpoint_geometry_digest(initial, final):
+    """Bind the reported path to the ordered start/end pair, not a frame number."""
+    return _checkpoint_key([ordered_geometry(initial), ordered_geometry(final)])
+
+
 def trajectory(initial, final, p, snapshots):
     if (
         initial.get_chemical_symbols() != final.get_chemical_symbols()
@@ -738,6 +743,7 @@ def trajectory(initial, final, p, snapshots):
         return float(np.sqrt(np.mean(np.sum(aligned[ids] ** 2, axis=1))))
 
     return {
+        "endpoint_pair_sha256": endpoint_geometry_digest(initial, final),
         "initial": ref,
         "final": previous,
         "events": events,
