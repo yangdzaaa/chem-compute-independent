@@ -24,6 +24,8 @@ body { font-family: var(--jp-ui-font-family); font-size: var(--jp-ui-font-size1)
 .wb-hub { flex: 1; min-height: 0; overflow: auto; padding: 12px 20px 28px; background: #f6f7f9; }
 .wb-hub h1 { margin: 4px 0 8px; font-size: 21px; font-weight: 600; }
 .wb-hub h2 { margin: 20px 0 10px; font-size: 16px; }
+.wb-hub .wb-hub-jump { margin-left: 12px; font-size: 13px; }
+.wb-hub .wb-hub-more { grid-column: 1 / -1; margin: 6px 0; }
 .wb-hub .wb-help { padding: 0; }
 .wb-hub-toolbar, .wb-hub-counts { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin: 12px 0; }
 .wb-hub-toolbar input { flex: 1; min-width: 230px; max-width: 640px; padding: 7px 9px; }

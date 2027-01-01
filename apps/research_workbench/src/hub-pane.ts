@@ -1,6 +1,7 @@
 import { errorText, HubTask, Project, requestJson, TaskOverview } from "./api";
 import { analysisAlert, exitEvidence, jobGroup, formatDuration, formatEndpointReview, formatLocalTime, formatResource, formatSource, formatStatus, formatText, progressReading, rawValue, snapshotOnly, taskEngine } from "./task-presentation";
 
+const batchSize = 24;
 type Filter = "all" | "running" | "pending" | "failed" | "collect" | "analyze" | "unconverged" | "attention";
 const filterLabels: [Filter, string][] = [["all", "全部任务"], ["running", "记录为运行中"], ["pending", "记录为排队 / 待运行"], ["failed", "记录为失败"], ["collect", "待回收"], ["analyze", "待分析"], ["unconverged", "记录未收敛"], ["attention", "需处理"]];
 // A completed allocation alone says nothing about a transfer or an analysis.
@@ -97,6 +98,11 @@ export class HubPane {
   private readonly projectsNode = document.createElement("div");
   private readonly tasksNode = document.createElement("div");
   private readonly status = document.createElement("p");
+  private readonly range = document.createElement("span");
+  private readonly toProjects = document.createElement("button");
+  private readonly toTasks = document.createElement("button");
+  private limits = {live:batchSize, history:batchSize};
+  private scope = "";
   private readonly errors = document.createElement("div");
   private readonly filters = new Map<Filter, HTMLButtonElement>();
   private projects: Project[] = [];
@@ -150,6 +156,15 @@ export class HubPane {
     this.errors.className = "wb-hub-errors";
     const taskHeading = document.createElement("h2"); taskHeading.textContent = "跨项目任务 · 已记录状态";
     const projectHeading = document.createElement("h2"); projectHeading.textContent = "项目与最近任务";
+    const jump = (button: HTMLButtonElement, label: string, target: HTMLElement) => {
+      button.className = "wb-hub-jump"; button.textContent = label;
+      button.onclick = () => { target.focus({preventScroll:true}); target.scrollIntoView({block:"start"}); };
+    };
+    projectHeading.tabIndex = -1;
+    jump(this.toProjects, "跳到项目列表", projectHeading);
+    jump(this.toTasks, "返回任务筛选", this.search);
+    taskHeading.append(this.range, this.toProjects);
+    projectHeading.append(this.toTasks);
     this.projectsNode.className = "wb-hub-projects"; this.tasksNode.className = "wb-hub-tasks";
     this.node.append(heading, hint, toolbar, this.addDetails, this.status, this.summary, this.errors, taskHeading, this.tasksNode, projectHeading, this.projectsNode);
   }
@@ -165,6 +180,11 @@ export class HubPane {
     if (!force && signature === this.signature) return; this.signature = signature;
     const focused = (document.activeElement as HTMLElement)?.dataset?.hubKey;
     const query = this.search.value.trim().toLocaleLowerCase();
+    const scope = JSON.stringify([this.filter, query]);
+    if (this.scope !== scope) {
+      this.scope = scope;
+      this.limits = {live:batchSize, history:batchSize};
+    }
     // A pasted path remains one literal even when a directory component
     // includes spaces, date-looking words or repeated whitespace.
     const roots = query.includes("/") ? this.projects.map(p => p.root.toLocaleLowerCase()) : [];
@@ -221,10 +241,11 @@ export class HubPane {
       return priority(a) - priority(b) || newest(a, b);
     });
     const visible = sorted.filter(task => this.filter === "all" || filters.get(task)?.includes(this.filter));
-    for (const task of visible.filter(available)) this.tasksNode.append(this.taskCard(task, source.get(task)));
+    this.toProjects.hidden = this.toTasks.hidden = visible.length <= 6;
+    this.taskCards(this.tasksNode, visible.filter(available), source, "live", focused);
     if (!this.tasksNode.childElementCount) { const note = document.createElement("p"); note.className = "wb-hub-empty"; note.textContent = this.readError ? "本次读取未完成，尚不能确定项目或任务是否为空。可刷新重试，已打开的草稿继续保留。" : this.projects.length ? this.overview.project_errors?.length ? "可读取项目中暂无匹配任务；上方列出了未完成的项目读取。" : "暂无匹配任务。进入项目可查看文件或准备新计算。" : "尚未发现项目。添加本机已有目录后即可使用，Agent 的新项目也会自动出现。"; this.tasksNode.append(note); }
     const historical = visible.filter(task => !available(task));
-    if (historical.length) { const details = document.createElement("details"), title = document.createElement("summary"); title.textContent = `不可用项目中的已记录任务 ${historical.length} 项`; details.open = this.historicalTasksOpen || !!query; details.ontoggle = () => { this.historicalTasksOpen = details.open; }; details.append(title); historical.forEach(task => details.append(this.taskCard(task, source.get(task)))); this.tasksNode.append(details); }
+    if (historical.length) { const details = document.createElement("details"), title = document.createElement("summary"); title.textContent = `不可用项目中的已记录任务 ${historical.length} 项`; details.open = this.historicalTasksOpen || !!query; details.ontoggle = () => { this.historicalTasksOpen = details.open; }; details.append(title); this.taskCards(details, historical, source, "history", focused); this.tasksNode.append(details); }
     this.projectsNode.replaceChildren();
     const projectTime = (project: Project) => recent.has(project) ? times.get(recent.get(project)![0])! : -Infinity;
     const matchesProject = (project: Project) => {
@@ -260,6 +281,39 @@ export class HubPane {
     if (unavailable.childElementCount > 1) this.projectsNode.append(unavailable);
     if (focused) [...this.node.querySelectorAll<HTMLElement>("[data-hub-key]")].find(node => node.dataset.hubKey === focused)?.focus({ preventScroll: true });
   }
+  private taskCards(host: HTMLElement, rows: HubTask[], projects: Map<HubTask, Project>, group: "live" | "history", focused?: string): void {
+    // The search index and counts use all records. Only the card DOM is
+    // progressive; expanding reads no API and keeps existing nodes in place.
+    const index = focused ? rows.findIndex(task => taskKey(task) === focused) : -1;
+    let shown = Math.min(rows.length, Math.max(this.limits[group], index + 1));
+    const more = document.createElement("button");
+    more.className = "wb-hub-more";
+    more.dataset.hubKey = "more:" + group;
+    const label = () => {
+      if (group === "live") this.range.textContent = rows.length > batchSize ? ` · 已显示 ${shown} / ${rows.length}，可搜索全部` : "";
+      more.textContent = `再显示 ${Math.min(batchSize, rows.length - shown)} 项 · 已显示 ${shown} / ${rows.length}`;
+    };
+    for (let i = 0; i < shown; i++) host.append(this.taskCard(rows[i], projects.get(rows[i])));
+    label();
+    if (shown === rows.length) return;
+    more.onclick = () => {
+      if (more.parentElement !== host || !this.tasksNode.contains(more)) return;
+      const start = shown;
+      shown = this.limits[group] = Math.min(rows.length, start + batchSize);
+      for (let i = start; i < shown; i++) {
+        const card = this.taskCard(rows[i], projects.get(rows[i]));
+        more.before(card);
+        if (i === start) {
+          card.tabIndex = -1;
+          (card.querySelector<HTMLElement>("button:enabled") || card).focus({ preventScroll: true });
+        }
+      }
+      if (shown === rows.length) more.remove();
+      label();
+    };
+    host.append(more);
+  }
+
   private taskCard(task: HubTask, project?: Project): HTMLElement {
     const card = document.createElement("article"); card.className = "wb-hub-task"; card.dataset.projectId = task.project_id; card.dataset.projectRoot = task.project_root; card.dataset.taskId = taskId(task);
     const title = document.createElement("button"); title.className = "wb-hub-task-open"; title.textContent = `${task.title || taskId(task)} · ${missing(taskEngine(task))}`; title.dataset.hubKey = taskKey(task);

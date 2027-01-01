@@ -26,6 +26,14 @@ class Element {
   get textContent() { return this._text + this.children.map(child => child.textContent).join(""); }
   set textContent(value) { this._text = String(value ?? ""); this.children = []; }
   get childElementCount() { return this.children.length; }
+  get parentElement() { return this.parent; }
+  contains(child) { return child === this || this.children.some(el => el.contains(child)); }
+  before(child) { child.parent = this.parent; this.parent.children.splice(this.parent.children.indexOf(this),0,child); }
+  querySelector(selector) {
+    if (selector === "button:enabled") return this.children.find(el => el.tagName==="button" && !el.disabled);
+    throw new Error("Unexpected selector " + selector);
+  }
+  focus() { this.focused = true; }
   add(tag) { const el = new Element(tag); this.append(el); return el; }
   createTHead() { return this.add("thead"); }
   createTBody() { return this.add("tbody"); }
@@ -1845,4 +1853,45 @@ test("history distinguishes the observed action from the allocation outcome usin
   for (const line of lines.slice(2,5)) assert.doesNotMatch(line,/已完成|失败|701|702/);
   assert.match(lines[5],/历史.*调度终态.*失败/);
   assert.doesNotMatch(lines[5],/701|702/);
+});
+
+test("overview limits only rendered cards, not project links, filters, historical rows or search", () => {
+  const {HubPane}=compile("hub-pane",name=>name==="./task-presentation"?presentation:{});
+  const projects=["north","south"].map(id=>({id,name:"sample",root:"/"+id+"/sample"}));
+  const task=(p,n)=>({project_id:p.id,project_root:p.root,task_id:"sample-"+n,calculation_id:"run-"+n,
+    updated_at:new Date(2026,1,28,0,n).toISOString(),status:n===0?"failed":"running",engine:"orca"});
+  const rows=Array.from({length:64},(_,i)=>task(projects[0],i));
+  const history=rows.slice(0,28).map(t=>({...t,project_root:"/old/sample"}));
+  const opened=[],hub=new HubPane((p,t,c)=>opened.push([p.id,t,c]),()=>assert.fail("paging must be local"),()=>{});
+  const cards=()=>hub.tasksNode.children.filter(n=>n.className==="wb-hub-task");
+  const more=host=>host.children.find(n=>n.className==="wb-hub-more");
+  const overview={tasks:[...rows,task(projects[1],0),...history]};
+  hub.update(projects,overview);
+  assert.equal(hub.filters.get("all").textContent,"全部任务 65");
+  assert.equal(hub.filters.get("failed").textContent,"记录为失败 2");
+  assert.equal(cards().length,24);
+  assert.equal(cards()[0].dataset.taskId,"sample-63");
+  const first=cards()[0],original=more(hub.tasksNode);
+  original.onclick();
+  assert.equal(cards().length,48);
+  assert.equal(cards()[0],first);
+  assert.equal(cards()[24].children[0].focused,true);
+  const archive=hub.tasksNode.children.find(n=>n.tagName==="details");
+  more(archive).onclick();
+  assert.equal(archive.children.length,29);
+  assert.ok(archive.children.slice(1).every(card=>card.children[0].disabled));
+  hub.update(projects,{tasks:[...overview.tasks,task(projects[0],64)]});
+  assert.equal(cards().length,48);
+  original.onclick(); // a detached button must not append rows from an earlier snapshot
+  assert.equal(cards().length,48);
+  more(hub.tasksNode).onclick();
+  assert.equal(cards().length,66);
+  assert.equal(new Set(cards().map(el=>el.dataset.projectId+el.dataset.taskId)).size,66);
+  assert.equal(more(hub.tasksNode),undefined);
+  hub.filters.get("failed").onclick();assert.equal(cards().length,2);
+  hub.filters.get("all").onclick();assert.equal(cards().length,24);
+  hub.search.value="sample-0 /south/sample";hub.search.oninput();
+  assert.equal(cards().length,1);cards()[0].children[0].onclick();
+  assert.deepEqual(opened,[["south","sample-0","run-0"]]);
+  assert.equal(hub.toProjects.hidden,true);
 });
