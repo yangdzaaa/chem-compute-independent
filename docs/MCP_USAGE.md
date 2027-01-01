@@ -376,6 +376,7 @@ VASP 输入发布与暂存、Gaussian 暂存与回收、带哈希的通用回收
 | 收回并解析 | `chem_compute_project_collect` + `execute=true, parse=true` | 在一次调用内回收 VASP 产物或单个 Gaussian 日志，再解析已校验的本地文件 |
 | 解释结果 | `chem_compute_project_analyze` | 解析结果并返回观察、科学警告和下一步 |
 | 批量解析本地结果 | `chem_compute_project_analyze` | 指定 `project_root` 和单个 `engine`，用 `local_outputs` 将 1–100 个任务 ID 映射到 VASP 输出目录或 Gaussian 日志路径。默认预览，执行时加 `execute=true`。按 `recorded_count` 核对记录数，修复缺失文件后只重试 `retry_task_ids` 里的任务 |
+| 仅知道 Slurm 作业号 | `chem_compute_project_tasks` | 指定 `project_root`、`job_ids=["51_3","51"]`，可用 `target` 限定站点。只查当前登记，数组子任务精确匹配。同号多任务见 `ambiguous_job_ids`，按 `job_matches` 核对目标和目录，不自动选取。查无绑定见 `missing_job_ids`，不代表失败，不据此重投。唯一匹配项用 `view="results"` 读已存结果，或用 `view="full"`、`fields=["input_identity","context.workdir","last_observation"]` 核对结构摘要与最近进展。实时核查另用 `chem_compute_project_status` 加确认后的 `task_ids` |
 | 对照已保存的分析 | `chem_compute_project_tasks` | 使用 `view="results"`，指定 `task_ids` 或分页查询。查看 `metrics`、`scientific_warnings`、`assessment_status` 和缺失任务。此操作不重新读取源文件，输出变化后须重新解析 |
 
 输入和输出检查可以少走几步。VASP 验输入默认省略逐原子数组，需要坐标时传 `compact=false`。传入计划的 `expected_kpoints`，从 `input_settings` 同时核对网格、约束、INCAR 和赝势证据。Gaussian 的项目日志解析可传 `analyze_arguments={"checks":["minimum","thermochemistry"]}`，分别查看两项结论。MLIP 本地评分使用 `checkpoint=true` 复用匹配结果，指定 `adsorption` 和 `compact=true` 可直接查看 `records[].adsorption_summary`，原子明细见 `details_path`。

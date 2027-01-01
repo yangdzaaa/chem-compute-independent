@@ -262,13 +262,14 @@ class SqliteDurableStateStore:
         self, scope: str, *, entity_prefix: str, payload_equals: dict[str, str] | None = None,
         before: tuple[str, str] | None = None, limit: int = 100,
         entity_ids: list[str] | None = None,
+        array_overlap: tuple[str, list[str]] | None = None,
         include_total: bool = True,
     ) -> tuple[list[DurableStateRecord], int]:
         """Filter current state in SQL before reading a recent, bounded keyset page.
 
         With include_total=False, the count describes returned rows only.
         """
-        _validate_recent_page(scope, entity_prefix, payload_equals, before, limit)
+        _validate_recent_page(scope, entity_prefix, payload_equals, before, limit, array_overlap)
         conditions = ["scope = ?", "substr(entity_id, 1, length(?)) = ?"]
         parameters: list[object] = [scope, entity_prefix, entity_prefix]
         if entity_ids is not None:
@@ -281,6 +282,14 @@ class SqliteDurableStateStore:
             # actual string identifiers, as the PostgreSQL filter does.
             conditions.append("json_type(payload_json, ?) = 'text' and json_extract(payload_json, ?) = ?")
             parameters.extend(["$." + field, "$." + field, value])
+        if array_overlap is not None:
+            field, values = array_overlap
+            marks = ",".join("?" for _ in values)
+            conditions.append(
+                "json_type(payload_json, ?) = 'array' and exists (select 1 from json_each(payload_json, ?) "
+                f"where type = 'text' and value in ({marks}))"
+            )
+            parameters.extend(["$." + field, "$." + field, *values])
         filters = " and ".join(conditions)
         # Keep logs and analysis payloads out of the keyset sort. The common
         # unfiltered scan uses the covering index, but old read-only stores need
@@ -544,10 +553,17 @@ def _utc_timestamp(value: str) -> str:
     return timestamp.astimezone(UTC).isoformat()
 
 
-def _validate_recent_page(scope: Any, entity_prefix: Any, payload_equals: Any, before: Any, limit: Any) -> None:
+def _validate_recent_page(scope: Any, entity_prefix: Any, payload_equals: Any, before: Any, limit: Any,
+                          array_overlap: Any = None) -> None:
     DurableStateKey(scope=scope, entity_id=entity_prefix)
     if type(limit) is not int or not 1 <= limit <= 1000:
         raise ValueError("durable state page limit invalid")
+    if array_overlap is not None:
+        field, values = array_overlap
+        if (not isinstance(field, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", field)
+                or not isinstance(values, list) or not 1 <= len(values) <= 100
+                or not all(isinstance(value, str) for value in values)):
+            raise ValueError("durable state array filter invalid")
     if payload_equals is not None and (
         not isinstance(payload_equals, dict)
         or any(not isinstance(field, str) or not re.fullmatch(

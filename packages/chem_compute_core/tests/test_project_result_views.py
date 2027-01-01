@@ -493,3 +493,60 @@ def test_batch_conflicts_block_before_any_analysis(project):
         )
         assert r["status"] == "blocked" and not r.get("execution_performed")
     assert load_mcp_module("project_tasks").latest_task(dict(args, task_id="first")) is None
+
+
+def test_project_handoff_by_scheduler_numbers(project, monkeypatch):
+    from chem_compute_ops import project_task_store, sqlite_durable_state_store
+
+    server, args = project
+    monkeypatch.delenv("CHEM_COMPUTE_TASK_AUTHORITY_DSN", raising=False)
+    for task, job, target in (("a", "51", "north"), ("b", "51", "south"),
+                              ("c", "51_3", "north"), ("other", "510", "north")):
+        key = dict(args, backend="remote", task_id=task, target=target,
+                   remote_root="/scratch/test", remote_workdir=f"/scratch/test/{task}")
+        project_task_store.save_task_event(key, action="submit_intent", result={
+            "status": "submitted", "job_id": job, "input_identity": {"POSCAR": {"sha256": "a" * 64}},
+        })
+        if task == "c":
+            project_task_store.save_task_event(key, action="analyze", result={
+                "status": "ok", "task_id": task, "analysis_result": {"energy_ev": -4.25},
+                "parser_contract": "fixture", "output_origin": "collected",
+                "output_identity": {"OUTCAR": {"sha256": "b" * 64, "bytes": 256}},
+            })
+    name = "chem_compute_project_tasks"
+    query = dict(project_root=args["project_root"], job_ids=["51_3", "99", "51"], view="results")
+    process = start_mcp_server("compute")
+    try:
+        initialize_mcp(process)
+        result = call_mcp_tool(process, name, query, 2)
+        assert result.get("missing_job_ids") == ["99"], result
+        assert result["ambiguous_job_ids"] == ["51"]
+        assert result["status"] == "partial" and result["live_state_verified"] is False
+        assert [row["task_id"] for row in result["tasks"]] == ["c"]
+        assert result["tasks"][0]["metrics"]["energy_ev"] == -4.25
+        assert not result["tasks"][0]["source_rechecked"]
+        assert {item["target"] for item in result["job_matches"]["51"]} == {"north", "south"}
+        scoped = dict(query, target="north", view="full", fields=["context.remote_workdir", "input_identity"])
+        rows = call_mcp_tool(process, name, scoped, 3)["tasks"]
+        assert [row["task_id"] for row in rows] == ["c", "a"]
+        assert rows[1]["context"]["remote_workdir"] == "/scratch/test/a"
+        assert rows[1]["input_identity"]["POSCAR"]["sha256"] == "a" * 64
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+
+    pages = []
+    store = sqlite_durable_state_store.SqliteDurableStateStore
+    original = store.read_scope_recent_page
+
+    def observe(self, *args, **kwargs):
+        page = original(self, *args, **kwargs)
+        pages.append([row.payload["task_id"] for row in page[0]])
+        return page
+
+    monkeypatch.setattr(store, "read_scope_recent_page", observe)
+    lookup = server.build_tools("compute")[name].handler
+    assert lookup(dict(query, task_ids=["a"]))["status"] == "blocked"
+    assert lookup(dict(query, view="annotate", note="no"))["status"] == "blocked"
+    assert lookup(scoped)["missing_job_ids"] == ["99"]
+    assert len(pages) == 1 and sorted(pages[0]) == ["a", "c"]

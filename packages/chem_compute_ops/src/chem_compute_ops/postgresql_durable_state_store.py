@@ -171,13 +171,14 @@ class PostgresqlDurableStateStore:
         self, scope: str, *, entity_prefix: str, payload_equals: dict[str, str] | None = None,
         before: tuple[str, str] | None = None, limit: int = 100,
         entity_ids: list[str] | None = None,
+        array_overlap: tuple[str, list[str]] | None = None,
         include_total: bool = True,
     ) -> tuple[list[DurableStateRecord], int]:
         """Filter current state before reading a recent, bounded keyset page.
 
         With include_total=False, the count describes returned rows only.
         """
-        _validate_recent_page(scope, entity_prefix, payload_equals, before, limit)
+        _validate_recent_page(scope, entity_prefix, payload_equals, before, limit, array_overlap)
         conditions = ["scope = %s", "left(entity_id, length(%s)) = %s"]
         parameters: list[object] = [scope, entity_prefix, entity_prefix]
         if entity_ids is not None:
@@ -189,6 +190,13 @@ class PostgresqlDurableStateStore:
             # A numeric lookalike must not match a string run ID.
             conditions.append("payload_json::jsonb #> %s::text[] = to_jsonb(%s::text)")
             parameters.extend([field.split("."), value])
+        if array_overlap is not None:
+            field, values = array_overlap
+            conditions.append(
+                "jsonb_typeof(payload_json::jsonb -> %s::text) = 'array' "
+                "and (payload_json::jsonb -> %s::text) ?| %s::text[]"
+            )
+            parameters.extend([field, field, values])
         filters = " and ".join(conditions)
         boundary = ""
         if before:

@@ -43,6 +43,7 @@ from chem_compute_ops.project_task_store import (
     _task_authority_store,
     hydrate_task,
     latest_task,
+    latest_tasks_by_job,
     read_task_authority_page,
     read_task_authority_scope,
     read_task_record,
@@ -506,7 +507,7 @@ class _ProjectTaskActions:
                 "live_state_verified": False, "side_effects_executed": False,
             }
         scope = {k: arguments[k] for k in (
-            "review_filter",
+            "review_filter", "job_ids", "target",
             "project_root", "task_id", "task_ids", "record_ref", "engine", "cursor", "limit", "fields"
         ) if k in arguments}
         version = hashlib.sha256(json.dumps(
@@ -533,6 +534,32 @@ class _ProjectTaskActions:
 
     def _list_records(self, arguments, project_record):
         results = arguments.get("view") == "results"
+        if "job_ids" in arguments:
+            jobs = arguments["job_ids"]
+            if (arguments.get("view", "summary") not in {"summary", "full", "results"}
+                    or any(k in arguments for k in ("task_id", "task_ids", "record_ref", "limit", "cursor", "review_filter"))
+                    or not isinstance(jobs, list) or not 1 <= len(jobs) <= 100
+                    or not all(isinstance(j, str) and SLURM_ALLOCATION_ID.fullmatch(j) for j in jobs)
+                    or len(set(jobs)) != len(jobs) or ("target" in arguments and not arguments["target"])):
+                return self.blocked("job_ids_require_exact_read_selection")
+            matches = {job: [] for job in jobs}
+            records = {}
+            for record in latest_tasks_by_job(arguments):
+                task = record["task_id"]
+                records[task] = record
+                context = record.get("context") or {}
+                for job in matches.keys() & set(map(str, record["job_ids"])):
+                    matches[job].append({"task_id": task, "target": context.get("target"),
+                                         "remote_workdir": context.get("remote_workdir")})
+            missing = [job for job, rows in matches.items() if not rows]
+            ambiguous = [job for job, rows in matches.items() if len(rows) > 1]
+            unique = dict.fromkeys(rows[0]["task_id"] for rows in matches.values() if len(rows) == 1)
+            return {
+                "status": "partial" if missing or ambiguous else "ok",
+                "tasks": [project_record(records[task]) for task in unique], "total": len(unique),
+                "job_matches": matches, "missing_job_ids": missing, "ambiguous_job_ids": ambiguous,
+                "live_state_verified": False, "history_is_authorization": False,
+            }
         if "task_ids" in arguments:
             if arguments.get("view", "summary") not in {"summary", "full", "results"} or not arguments["task_ids"] or any(
                 k in arguments for k in ("task_id", "record_ref", "limit", "cursor")

@@ -55,7 +55,7 @@ def project_task_tools(executor: Any, *, facade: Any=None) -> Any:
         ),
         ToolSpec(
             "chem_compute_project_tasks",
-            "Read a task card, compact project page or ordered task_ids. Use next_call when present. "
+            "Read a task card, project page, ordered task_ids or current Slurm job_ids. Use next_call when present. "
             "Use results for stored metrics, full with fields for precise recorded inputs. Reuse task_version.",
             object_schema(
                 {
@@ -66,6 +66,13 @@ def project_task_tools(executor: Any, *, facade: Any=None) -> Any:
                     "task_ids": {"type":"array", "minItems":1, "maxItems":100, "uniqueItems":True,
                                  "items":{"type":"string","minLength":1},
                                  "description":"Ordered subset for summary, results or full. Missing records remain explicit. Omit limit/cursor."},
+                    "job_ids": {
+                        "type": "array", "minItems": 1, "maxItems": 100, "uniqueItems": True,
+                        "items": {"type": "string", "pattern": r"^[0-9]{1,20}(?:[_+][0-9]{1,20})?$"},
+                        "description": "Exact current job bindings only, optionally scoped by target. "
+                                       "Only unique matches return cards. Check job_matches before continuing. "
+                                       "No live check; missing does not mean failed. Omit pagination and task selectors.",
+                    },
                     "fields": {
                         "type": "array", "minItems": 1, "maxItems": 32, "uniqueItems": True,
                         "items": {"type": "string", "pattern": r"^[\w-]+(?:\.[\w-]+){0,7}$", "maxLength": 256},

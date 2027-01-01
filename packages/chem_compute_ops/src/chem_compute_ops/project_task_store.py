@@ -1854,6 +1854,39 @@ def submission_reserved(arguments: JsonDict) -> bool:
     return reservation.is_symlink() or reservation.exists()
 
 
+def latest_tasks_by_job(arguments: JsonDict) -> list[JsonDict]:
+    """Resolve only current project bindings; never guess from history or a live queue."""
+    if not _task_authority_available(arguments):
+        return []
+    context = configured_authorization_context(arguments)
+    prefix = _task_authority_key(arguments).entity_id
+    filters = {}
+    if target := arguments.get("target"):
+        filters["record.context.target"] = target
+    if engine := arguments.get("engine"):
+        filters["engine"] = engine
+    rows, _ = _task_authority_store(arguments, read_only=True).read_scope_recent_page(
+        TASK_AUTHORITY_SCOPE, entity_prefix=prefix, payload_equals=filters,
+        array_overlap=("job_ids", arguments["job_ids"]), limit=101, include_total=False,
+    )
+    if len(rows) > 100:
+        raise ValueError("too_many_job_matches_narrow_job_ids_or_target")
+    records = []
+    for row in rows:
+        payload = _checked_task_payload(row.key, row.payload)
+        task = payload["task_id"]
+        record = _latest_from_payload(
+            {**arguments, "task_id": task}, _checked_task_directory(context, task),
+            Path(context["project_root"]), payload,
+        )
+        if (not record or list(map(str, record.get("job_ids") or [])) != payload["job_ids"]
+                or (target and record["context"].get("target") != target)
+                or (engine and record["context"].get("engine") != engine)):
+            raise ValueError("task_authority_event_identity_invalid")
+        records.append(record)
+    return records
+
+
 def selected_latest_tasks(arguments: JsonDict) -> list[JsonDict | None]:
     """Read only the requested current records and preserve the caller's order."""
     tasks = arguments["task_ids"]
