@@ -1131,3 +1131,49 @@ def test_symmetry_does_not_remove_distinct_frozen_methyl_torsions(modeling, engi
     assert "artifact" not in complete_group["candidates"][1]
     chosen = run("chosen", **setup, **torsion, selection=free["selection"])
     assert [row["frame_index"] for row in chosen["candidates"]] == [0]
+
+
+def test_noncanonical_aspirin_search_to_multiple_orca_inputs(modeling):
+    root, invoke = modeling
+    target = root / "screening" / "aspirin.sdf"
+    smiles = "O=C(O)c1ccccc1OC(C)=O"
+    result = invoke(
+        "structure", "structure_conformer_search", smiles=smiles, num_conformers=24,
+        output_path=str(target), write_converged_sdf=True,
+    )
+    receipt = result["output_receipt"]
+    assert receipt["project_relative_path"] == "screening/aspirin.sdf"
+    preview = result["candidate_preview_parameters"]
+    assert preview["smiles"] == smiles != result["canonical_smiles"]
+    assert preview["expected_sha256"] == receipt["sha256"]
+    assert "multiplicity" not in preview and "rmsd_angstrom" not in preview
+    params = dict(preview, multiplicity=1, rmsd_angstrom=0.15, symmetry_aware=True)
+
+    def review(options, path=receipt["project_relative_path"]):
+        return invoke(
+            "visualization", "visualization_molecular_analysis", project_root=str(root),
+            operation="conformer_inputs", engine="orca", source_path=path,
+            output_stem="aspirin-deck", parameters=options,
+        )
+
+    assert review(params, result["output_path"])["blockers"] == ["project_relative_path_required"]
+    assert review(params, "../aspirin.sdf")["blockers"] == ["project_relative_path_required"]
+    wrong = review(dict(params, smiles=result["canonical_smiles"]))
+    assert wrong["blockers"] == ["candidate_declared_graph_mismatch"]
+    checked = review(params)
+    selected = checked["selection"]
+    indices = selected["frame_indices"]
+    assert 1 < len(indices) < checked["frame_count"]
+    assert not list(root.glob("aspirin-deck*.inp"))
+    del params["review_only"]
+    params.update(selection=selected, keywords="B3LYP def2-SVP Opt", nprocs=1, maxcore_mb=512)
+    prepared = review(params)
+    assert prepared["status"] == "complete" and not prepared["scientifically_qualified"]
+    assert [row["frame_index"] for row in prepared["candidates"]] == indices
+    for row in prepared["candidates"]:
+        deck = root / row["artifact"]["path"]
+        assert row["candidate_id"] == checked["candidates"][row["frame_index"]]["candidate_id"]
+        assert row["candidate_id"] in deck.read_text()
+        assert hashlib.sha256(deck.read_bytes()).hexdigest() == row["artifact"]["sha256"]
+    target.write_bytes(target.read_bytes() + b"\n")
+    assert review(params)["blockers"] == ["candidate_source_revision_mismatch"]

@@ -115,10 +115,13 @@ def test_router_publishes_exclusively_when_destination_appears_during_render(tmp
     assert Path(result["staged_output"]).read_bytes() == b"new-render"
 
 
-def test_router_success_remaps_published_paths(tmp_path):
+def test_router_success_remaps_published_paths(tmp_path, monkeypatch):
     load_chem_mcp_server()
     from chem_compute_ops.job_execution import call_with_output_guard
 
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(project))
     destination = tmp_path / "report.html"
 
     def renderer(arguments):
@@ -136,6 +139,9 @@ def test_router_success_remaps_published_paths(tmp_path):
     assert result["output_receipt"]["status"] == "materialized"
     assert result["output_receipt"]["materialized_output_path"] == str(destination)
     assert result["output_receipt"]["byte_size"] == len("result")
+    assert "project_relative_path" not in result["output_receipt"]
+    inside = call_with_output_guard(renderer, {"output_path": str(project / "reports" / "one.html")})
+    assert inside["output_receipt"]["project_relative_path"] == "reports/one.html"
 
 
 def test_router_success_remaps_resolved_staging_aliases(tmp_path):

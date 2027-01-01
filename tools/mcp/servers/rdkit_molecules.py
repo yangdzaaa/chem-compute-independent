@@ -331,6 +331,13 @@ def prepare_molecule(action: str, args: dict[str, Any]) -> dict[str, Any]:
                 output_sha256=hashlib.sha256(data).hexdigest(), sd_frame_count=len(offsets),
                 energy_scope="converged_force_field_screening_not_gibbs",
             )
+            if not args.get("input_path") and len(Chem.GetMolFrags(mol)) == 1:
+                # The canonical SMILES may traverse atoms in a different order
+                # than the SD frames. Preserve the exact input for the reader.
+                identity["candidate_preview_parameters"] = {
+                    "smiles": args["smiles"], "charge": Chem.GetFormalCharge(mol),
+                    "review_only": True, "expected_sha256": identity["output_sha256"],
+                }
     # Serialize completely before attempting an exclusive creation.
     from chem_compute_core.file_output import publish_new_bytes
 

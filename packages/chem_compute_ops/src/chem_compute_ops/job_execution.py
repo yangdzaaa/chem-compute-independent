@@ -285,6 +285,15 @@ def call_with_output_guard(handler: Callable[..., JsonDict], arguments: JsonDict
             "publication_method": publication_method,
             "scientific_success": False,
         }
+        # Downstream project readers require a relative path. Only the
+        # publisher knows the final destination; never expose a staging path
+        # or infer project membership from the output directory.
+        with contextlib.suppress(ValueError, OSError, RuntimeError):
+            project = resolve_project_root(optional_string(arguments.get("project_root")))
+            assert_no_reparse_path(project, destination)
+            relative = destination.resolve(strict=True).relative_to(project)
+            if ".git" not in relative.parts and "\\" not in relative.as_posix():
+                result["output_receipt"]["project_relative_path"] = relative.as_posix()
         shutil.rmtree(staging)
     elif not any(staging.iterdir()):
         staging.rmdir()
