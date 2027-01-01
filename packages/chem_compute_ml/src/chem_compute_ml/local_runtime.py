@@ -447,7 +447,7 @@ def _local_inference(
     arguments: dict[str, Any], *, relax: bool, execution: dict[str, bool],
 ) -> dict[str, Any]:
     import numpy as np
-    from ase.constraints import FixAtoms, FixCartesian, FixScaled
+    from ase.constraints import FixAtoms, FixCartesian, FixedLine, FixedPlane, FixScaled
     from ase.io import read, write
     from ase.io.jsonio import encode
 
@@ -849,8 +849,21 @@ def _local_inference(
         active_forces = np.array(forces, dtype=float)
         row["force_basis"] = "raw"
         mask = np.ones((len(atoms), 3), dtype=bool)
-        for constraint in optimizer_constraints(atoms):
+        projected = optimizer_constraints(atoms)
+        for constraint in projected:
             constraint.adjust_forces(atoms, active_forces)
+        # Recheck the scope even for warm checkpoints. ASE's zero projected
+        # gradient on an entirely fixed frame is not a relaxation result.
+        if relax and all(isinstance(c, (FixAtoms, FixCartesian, FixedLine, FixedPlane)) for c in projected):
+            dof = 3 * len(atoms) - sum(int(c.get_removed_dof(atoms)) for c in projected)
+            row["optimizer_active_dof"] = dof
+            row["optimizer_convergence_scope"] = (
+                "unconstrained" if dof == 3 * len(atoms)
+                else "active_subspace_only" if dof else "no_active_dof"
+            )
+            if dof == 0:
+                row["optimizer_reported_converged"] = row.get("optimizer_converged")
+                row["optimizer_converged"] = None
         if any(isinstance(c, FixScaled) for c in atoms.constraints):
             row["active_projection"] = "orthogonal_cartesian_displacement_subspace"
             row["optimizer_active_force_max_ev_per_angstrom"] = float(
@@ -877,6 +890,10 @@ def _local_inference(
                         pbc=row_pbc,
                     ),
                     active_mask=row["active_mask"],
+                    # ABC partial masks are Direct. The same flags in Cartesian
+                    # axes may describe a different subspace on a skew cell.
+                    **({"mask_basis": "cartesian"}
+                       if not direct and (mask.any(axis=1) & ~mask.all(axis=1)).any() else {}),
                 )
             )
         if policy is not None:

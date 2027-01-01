@@ -355,7 +355,9 @@ def plan_branches(plan):
             changes = set(review.get("changes") or []) | set(trajectory_summary.get("changes") or [])
             for event in health.get("events") or []:
                 changes.update(event.get("changes") or [])
-            convergence = r.get("optimizer_converged")
+            # A legacy receipt may have ASE's vacuous success on a frozen frame.
+            active_dof = int(np.count_nonzero(mask))
+            convergence = r.get("optimizer_converged") if active_dof else None
             forces = health.get("active_force_endpoints_eV_A", trajectory_summary.get("active_force_endpoints_eV_A"))
             progress = {}
             if forces or "optimizer_converged" in r or "optimizer_steps" in r:
@@ -364,6 +366,7 @@ def plan_branches(plan):
                     if value is not None and (type(value) not in (int, float) or not isfinite(value) or value < 0):
                         raise ValueError("invalid_active_force_maximum")
                 progress["optimizer"] = dict(
+                    active_dof=active_dof,
                     steps=r.get("optimizer_steps"), converged=convergence if type(convergence) is bool else None,
                     initial_active_max_eV_A=initial_force, final_active_max_eV_A=final_force,
                     force_decreased=final_force < initial_force
@@ -398,7 +401,7 @@ def plan_branches(plan):
                     review=review,
                     original_label_retained=label_retained,
                     retain_as_alternative=bool(
-                        r.get("dissociated") or label_retained is not True or contact_loss
+                        not active_dof or r.get("dissociated") or label_retained is not True or contact_loss
                         or (("optimizer_converged" in r or "optimizer_steps" in r) and convergence is not True)
                         or endpoint_path.get("contact_history_complete") is False
                         or denticity_changed or "anchor_switch" in changes or "site_migration" in changes

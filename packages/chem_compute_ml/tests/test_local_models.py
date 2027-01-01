@@ -1126,3 +1126,48 @@ def test_score_projects_oblique_plane_and_axis_together(local_models, monkeypatc
         np.testing.assert_allclose(active["net"], [0, raw[1], 0], atol=1e-12)
         assert active["normal"] == pytest.approx(0, abs=1e-12)
         assert row["active_force_max_ev_per_angstrom"] == pytest.approx(abs(raw[1]))
+
+
+def test_relax_reuse_distinguishes_subspaces_and_frozen_score(local_models, monkeypatch):
+    from ase import Atoms
+    from ase.calculators.emt import EMT
+    from ase.constraints import FixAtoms, FixCartesian, FixScaled
+    from ase.io import write
+
+    from chem_compute_ml import local_runtime, local_worker
+
+    def worker(command, **kwargs):
+        result = local_worker._run_payload(json.loads(kwargs["input_text"]))
+        return subprocess.CompletedProcess(command, 0, json.dumps(result), "")
+
+    monkeypatch.setattr(local_worker, "_calculator", lambda _: (EMT(), "fixture"))
+    monkeypatch.setattr(local_worker, "_package_version", lambda _: "fixture")
+    monkeypatch.setattr(local_worker, "runtime_resources", lambda: {})
+    monkeypatch.setattr(local_runtime, "run_local_process", worker)
+    source = local_models / "pair.traj"
+    a = Atoms("Cu2", positions=[[1, 1, 1], [3, 1, 1]], cell=[[8, 0, 0], [4, 8, 0], [0, 0, 12]], pbc=True)
+    mask = [True, False, False]
+    cases = [
+        ([FixAtoms(indices=[0, 1])], 0, None),
+        ([], 6, False),
+        ([FixAtoms(indices=[0]), FixCartesian(1, mask=mask)], 2, True),
+        ([FixAtoms(indices=[0]), FixScaled(1, mask=mask)], 2, False),
+    ]
+    ids = set()
+    for replay in (False, True):
+        for i, (constraints, dof, expected) in enumerate(cases):
+            a.set_constraint(constraints)
+            write(source, a)
+            result = local_inference(dict(
+                weight_ref="chgnet-0.3.0", structure=str(source), output=str(local_models / f"{replay}-{i}.traj"),
+                checkpoint=True, dry_run=False, steps=1, fmax=.05,
+            ), relax=True)
+            assert result["status"] == "ok" and result["reused_frames"] == int(replay)
+            row, = result["records"]
+            assert row["optimizer_active_dof"] == dof and row["optimizer_converged"] is expected
+            assert (row["calculator_evaluations"] == 0) == replay
+            if not dof:
+                assert row["optimizer_reported_converged"] and row["optimizer_convergence_scope"] == "no_active_dof"
+                assert row["active_force_max_ev_per_angstrom"] == 0 < row["force_max_ev_per_angstrom"]
+            ids.add(row["initial_hash"])
+    assert len(ids) == len(cases)
