@@ -379,6 +379,14 @@ def test_builder_to_initial_site_ticks_and_reopened_energy_plot(tmp_path, monkey
     plot = ScientificPlot.model_validate(result["document"])
     assert plot.datasets[0].source.point_sources["1"]["final_site"] == first["final_site"]
     assert "top > bridge_like" in plot.x_axis.tick_labels[1]
+    summary = result["endpoint_summary"]
+    assert summary["by_final_contacts"] == {"bridge_like": [1, 2], "unverified": [3]}
+    assert summary["original_label_review_indices"] == [1, 3]
+    assert summary["energy_review_indices"] == [1, 2, 3]
+    assert "Review initial site labels: 2/3" in plot.title
+    figure = build_figure(plot)
+    figure.canvas.draw()
+    assert figure.axes[0].title.get_window_extent().y1 <= figure.bbox.y1
     items[0]["expected_contcar_sha256"] = "0" * 64
     assert _call(args)["rows"][0]["final_site"]["reason"] == "final_hash_unverified"
     items[1]["candidate_manifest_path"] = str(project / "one" / "poses" / "adsorption_candidates.json")
@@ -550,3 +558,18 @@ def test_coverage_plot_reopens_with_both_csv_observables_and_no_gap_interpolatio
     two.update(adsorbed_faces=2)
     mixed = _call(args)["document"]
     assert mixed["kind"] == "scatter" and all(len(s["points"]) == 1 for s in mixed["datasets"])
+
+
+def test_site_migration_energy_discovery_does_not_match_unrelated_co_spectra():
+    server = load_chem_mcp_server()
+
+    def finds(query):
+        result = server.chem_compute_list_tools(dict(server="vasp", query=query, detail="index"))
+        assert result["status"] == "ok"
+        return any(item["name"] == "vasp_real_adsorption_qualify" for item in result["tools"])
+
+    assert finds("CO 弛豫跑位后还能比较吸附能吗?")
+    assert finds("顶位换到桥位,末态如何复核?")
+    assert finds("adsorption site migration")
+    assert not finds("CO 红外振动峰在哪?")
+    assert not finds("NEB 势垒有多高?")

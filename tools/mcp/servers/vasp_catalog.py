@@ -2565,9 +2565,11 @@ def execution_tools(_handlers) -> list[ToolSpec]:
         ToolSpec(
             name="vasp_real_adsorption_qualify",
             description=(
-                "Read three collected VASP output directories (clean slab, isolated adsorbate, "
-                "and slab plus adsorbate), verify hashes/convergence, and calculate a bounded "
-                "adsorption-energy report without releasing a scientific claim."
+                "比较 CO 等多构型吸附能与覆盖度。用 endpoint_check 复核弛豫末态: "
+                "顶位、桥位是否跑位或换位, 区分迁移、疑似解离和失去接触 (待查脱附)。"
+                "Read VASP clean slab, isolated adsorbate and covered outputs; check hashes/convergence. "
+                "Review adsorption site migration and average or incremental energies by coverage. "
+                "Geometry and electronic energies only, no automatic site ranking."
             ),
             input_schema=object_schema(
                 {

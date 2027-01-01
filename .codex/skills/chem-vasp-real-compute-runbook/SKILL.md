@@ -822,6 +822,8 @@ The small example uses atom counts 1, 2 and 3 to exercise composition closure. R
 
 问“优化后还是原位吗”时，初始标签不是答案。数组模式下，对 a/b 周期表面、确认 POSCAR→CONTCAR 原子顺序未变的各项提供相对路径 `candidate_manifest_path` 和两个结构的预期 SHA256；顶层加 `endpoint_check`，含 `same_order=true` 和 `ranges`（沿用 `structure_adsorption_preflight`，按排序元素对给距离/共价半径和的上下界，须按体系设定）。对照 `initial_site` 与 `final_site` 的初末接触（从 0 编号）、`endpoint_identity.events` 与 `retain_original_label`。末态单锚点接触一个或两个基底原子分别记为 `top_like`、`bridge_like`，不是精确位置或化学键证明。断键、失去接触或映射可疑的行保留能量，不能当作原吸附态的位点排名。需重排对照时用结构入口另给映射，疑似脱附或解离结合中间帧复查。此检查只针对同目录结构，不独立证明能量对应帧。
 
+查 `endpoint_summary` 的原表行号：`by_final_contacts` 按末态接触分组，相似接触不代表相同结构；`original_label_review_indices` 列出不能直接沿用原标签的项，`energy_review_indices` 单列能量可查的项，两者可重叠。图上有待复核标签时不连覆盖度曲线，`none` 表示无接触，`split?` 和 `map?` 分别提示疑似解离与映射歧义。
+
 ## Native vibration readback
 
 `chem_compute_project_analyze` 读有限差分振动归档时，`analysis_result.scalar_scope=finite_difference_series` 表示不把末次位移的能量和力当作未位移结构的端点值。查看 `diagnostic_summary.force_scope_source`：`OUTCAR` 表示已读到执行的 IBRION；`snapshot.INCAR` 是回显不足时按同一快照或核对过摘要的已备输入限定用途，不证明任务已执行。仅有 OSZICAR 时保留原始读数；需要结构能量时用未位移构型的独立静态结果。

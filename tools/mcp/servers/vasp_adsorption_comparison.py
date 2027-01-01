@@ -161,6 +161,28 @@ def _endpoint(row: JsonDict, item: JsonDict, check: JsonDict, flags: list[bool])
         return dict(unknown, reason="endpoint_review_unavailable")
 
 
+def _label_review(row: JsonDict) -> bool:
+    final = row.get("final_site", {})
+    initial = row.get("initial_site", {}).get("type")
+    # A preserved contact graph cannot confirm a builder site that disagreed
+    # with the measured coordination from the beginning.
+    return (final.get("endpoint_identity", {}).get("retain_original_label") is not True
+            or initial not in {"top", "bridge"} or final.get("assessment") != f"{initial}_like")
+
+
+def _endpoint_summary(rows: list[JsonDict]) -> JsonDict:
+    groups: dict[str, list[int]] = defaultdict(list)
+    for row in rows:
+        groups[row.get("final_site", {}).get("assessment", "unverified")].append(row["index"])
+    return dict(
+        by_final_contacts=dict(groups),
+        original_label_review_indices=[r["index"] for r in rows if _label_review(r)],
+        energy_review_indices=[r["index"] for r in rows if r["status"] == "review"],
+        scope="One-based row indices. Matching contact types do not establish identical structures. "
+              "Electronic differences remain inspectable, not a ranking under the initial site labels.",
+    )
+
+
 def _increments(rows: list[JsonDict], references: JsonDict, runs: dict[int, VaspRealOutputPackage],
                 isolated: VaspRealOutputPackage) -> None:
     """Compare specified endpoints, never a lower envelope or a gap divided by N."""
@@ -338,6 +360,7 @@ def comparison(arguments: JsonDict, common: JsonDict) -> JsonDict:
         "tool": "vasp_real_adsorption_qualify",
         "references": references,
         "rows": rows,
+        **({"endpoint_summary": _endpoint_summary(rows)} if "endpoint_check" in arguments else {}),
         "energy_convention": "electronic_free_energy_TOTEN_or_e_fr_energy",
         "increment_convention": "E(N) - E(N-1) - E(isolated), eV for one added reference unit. "
         "N=0 is the clean slab. Requires one eligible predecessor at the same declared face count for N>1. "
@@ -489,13 +512,22 @@ def _export(references: JsonDict, rows: list[JsonDict], eligible: list[JsonDict]
         label="Task index" if short else "Task",
         tick_labels={r["index"]: str(r["index"]) if short else r["task_id"] for r in eligible},
     )
+    review_count = sum(_label_review(r) for r in eligible if "final_site" in r)
     final_sites = not coverage and any("final_site" in r for r in eligible)
     if final_sites:
         ticks = {r["index"]: f'{r["index"]}\n{r.get("initial_site", {}).get("type", "?")} > '
                  f'{r["final_site"]["assessment"]}' for r in eligible}
-        if len(eligible) > 3 or any(len(t.splitlines()[-1]) > 24 for t in ticks.values()):
-            ticks = {k: str(k) for k in ticks}
-            axis = PlotAxis(label="Task index (see CSV for final contacts)", tick_labels=ticks)
+        if len(eligible) > 8:
+            ticks = {r["index"]: str(r["index"]) + ("*" if _label_review(r) else "") for r in eligible}
+            axis = PlotAxis(label="Task index (* review initial label; see CSV)", tick_labels=ticks)
+        elif len(eligible) > 3 or any(len(t.splitlines()[-1]) > 24 for t in ticks.values()):
+            short_labels = {"top_like": "top-like", "bridge_like": "bridge-like", "no_contact": "none",
+                            "possible_dissociation": "split?", "ambiguous_mapping": "map?"}
+            ticks = {
+                r["index"]: f'{r["index"]}\n{short_labels.get(r["final_site"]["assessment"], "?")}'
+                for r in eligible
+            }
+            axis = PlotAxis(label="Task index / final contacts (see CSV)", tick_labels=ticks)
         else:
             axis = PlotAxis(label="Task index / initial site > final contacts", tick_labels=ticks)
     elif with_sites and not coverage:
@@ -517,6 +549,8 @@ def _export(references: JsonDict, rows: list[JsonDict], eligible: list[JsonDict]
         counts = sorted({r["isolated_reference_units"] for r in eligible})
         axis = PlotAxis(label="Reference units per cell (N)", minor_ticks=0,
                         tick_labels={n: str(n) for n in counts} if len(counts) <= 10 else {})
+    if review_count:
+        connect = False
     doc = ScientificPlot(
         figure_id=("adsorption-coverage-" if coverage else "adsorption-") + key,
         title=(
@@ -525,6 +559,7 @@ def _export(references: JsonDict, rows: list[JsonDict], eligible: list[JsonDict]
             f"Clean: {_reference_formula(references['clean_slab'])}  |  "
             f"Ref: {_reference_formula(references['isolated_adsorbate'])}  |  "
             f"Pair: {references['reference_pair_id']}"
+            + (f"\nReview initial site labels: {review_count}/{len(eligible)} tasks (see CSV)" if review_count else "")
         ),
         kind="line" if connect else "scatter",
         x_axis=axis,
