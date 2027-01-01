@@ -412,3 +412,35 @@ def test_project_allocation_overview_is_bound_across_pages(local_commands, tmp_p
     second = invoke(offset=first["next_offset"], page_token=first["page_token"])
     assert second["allocation_summary"] == summary and second["reads"] == 0
     assert len(transport) == 1 and "JobIDRaw,End" in transport[0]
+
+
+def test_controller_limit_is_not_a_terminal_exit(local_commands, tmp_path, monkeypatch):
+    mod, cluster, env, _ = local_commands
+    env["ROWS"] = "7|cpu|vasp|lab|RUNNING|00:01|1|n07|/calc/7|(null)"
+    env["HISTORY"] = "JobID|JobName|State|ExitCode|NodeList|WorkDir|Start|Submit|End|User"
+    stub = Path(env["LOG"]).parent / "bin" / "scontrol"
+    stub.write_text(
+        '#!/bin/bash\necho "JobId=7 WorkDir=/calc/7 JobState=RUNNING UserId=lab(128) NodeList=n07 '
+        'StartTime=2025-01-01T00:00:00 EndTime=2025-01-01T02:00:00 TimeLimit=02:00:00"\n'
+    )
+    zone = "UTC"
+
+    def delegate(*, tool, arguments, **kwargs):
+        assert tool == "remote_vasp_monitor_snapshot"
+        result = cluster.remote_vasp_monitor_snapshot(arguments)
+        result["scheduler_timezone"] = zone
+        return {"result": result}
+
+    monkeypatch.setattr(mod, "lifecycle_delegate_tool", delegate)
+    args = dict(target="default", project_root=str(tmp_path), remote_root="/calc",
+                include_progress=False, expected_jobs={"7": "/calc/7"})
+    result = mod.project_status_overview(args)
+    assert result["counts"] == {"running": 1}, result.get("issues")
+    row, = result["jobs"]
+    assert row["scheduler_login"] == "lab" and row["allocated_nodes"] == "n07"
+    assert row["scheduler_limit_utc"] == "2025-01-01T02:00:00.000000+00:00"
+    assert "exit_utc" not in row and not result["allocation_summary"]["latest_observed_exit"]
+    zone = "site_local"
+    local = mod.project_status_overview(args)
+    assert local["counts"] == {"running": 1}
+    assert "scheduler_limit_utc" not in local["jobs"][0]

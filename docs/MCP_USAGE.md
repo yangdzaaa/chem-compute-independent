@@ -530,6 +530,8 @@ VASP 可显式设置 `resources.mem`，例如 `2G`，检查值会实际写入调
 
 独立本地解析可在 `chem_compute_call_tool` 的 `batch` 或 `chem_compute_project_analyze` 的 `local_outputs` 同级设置 `max_workers`，范围 1–8，默认 1。已存档的 MCP 分析默认返回指标和限制，按 `details_call` 取原结果。设 `receipt_detail="full"` 查看完整细节。配置仓库外证据目录后，具名工具定义可跨会话复用，`refresh=true` 强制刷新。VASP 和 Gaussian 原生文本解析按文件摘要、任务和版本复用。Gaussian 仅在 `analyze_arguments.use_cclib=false` 且正常结束、无截断时复用。需要 cclib 的任务保留原设置。核对 `parse_reused`，可用 `reuse_parsed=false` 重新解析。
 
+只查本批节点占用时，用 `chem_compute_project_status` 配合 `status_scope="project"` 或核对过的 `expected_jobs`，置 `include_progress=false`。`allocation_summary` 汇总所有页，`active_sample` 最多展示 8 个活动作业。按目标和 `allocated_nodes` 核对，可共享同一节点，作业数不等于独占节点数。`scheduler_login` 是调度账号，不是人名或节点所有者。`scheduler_limit_utc` 是控制器时限，不是预计归还时间；`latest_observed_exit` 只取有可信结束时刻的终态分配，不含作业步骤。核对 `unresolved_count`、`active_without_nodes`、`terminal_without_exit_time`、`skipped_tasks` 和观测新鲜度；查询不全或本项目没有活动作业，都不能证明集群空闲。
+
 需要原始队列时用 `remote_slurm_queue` 带上 `target`、`own_jobs_only=true` 和 `workdir_prefix`。有回执时把作业号到绝对目录的映射放入 `expected_jobs`。查看 `completeness`、`missing_job_ids` 和 `workdir_mismatch_job_ids`。`dependency_status` 区分 unknown、none、present。路径工具沿用同一 `remote_root`，显式目录应在目标配置范围内。
 
 `chem_compute_project_batch` 按 tasks 原顺序处理。已有 VASP 任务用 `submission_mode=adopt`，每项携带 task_id、job_id、remote_workdir 和四个原始输入的 input_hashes。若同时提供 `local_bundle_dir`，先在现有本地包中复核 INCAR、POSCAR、KPOINTS 及存在的 POTCAR，远端只读核验后再次检查；仅在远端保存 POTCAR 时仍须给出对应摘要。新任务独立提交用 independent。先预览，执行时每页最多 100 条，下一次传相同清单和 `offset=progress.next_offset`。调度已发送但回执或写入未确定时先调用 project_reconcile 核对原作业。监控进程退出只说明观测中断。

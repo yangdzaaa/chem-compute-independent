@@ -20,10 +20,10 @@ def allocation_resources(row, user, nodes):
     """Keep Slurm login and the unexpanded node expression, never a personal name or UID."""
     if row.get("identity") != "matched" or row.get("status") in {"unknown", "pending"}:
         return
-    login = str(_slurm_value(user) or "").split("(", 1)[0]
-    if not login.isdecimal() and re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", login):
-        row["scheduler_login"] = login
-    if _slurm_value(nodes) and re.fullmatch(r"[a-zA-Z0-9_.+,\[\]-]{1,1024}", str(nodes)):
+    login = re.fullmatch(r"([A-Za-z0-9_.-]{1,64})(?:\([0-9]+\))?", str(_slurm_value(user) or ""))
+    if login and not login[1].isdecimal():
+        row["scheduler_login"] = login[1]
+    if isinstance(nodes, str) and _slurm_value(nodes) and not nodes.endswith("+") and re.fullmatch(r"[a-zA-Z0-9_.+,\[\]-]{1,1024}", str(nodes)):
         row["allocated_nodes"] = nodes
 
 
@@ -31,7 +31,10 @@ def _utc_stamp(stamp, zone):
     parsed = slurm_timestamp(stamp)
     if parsed is None or (parsed.tzinfo is None and zone != "UTC"):
         return None
-    return parsed.astimezone(UTC) if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+    try:
+        return parsed.astimezone(UTC) if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+    except OverflowError:
+        return None
 
 
 def allocation_summary(rows, target):
@@ -171,8 +174,11 @@ class SnapshotRows:
                 end = _utc_stamp(allocation.get("EndTime"), zone)
                 if start and end and end >= start:
                     if row.get("scheduler_terminal_confirmed"):
-                        row["exit_utc"] = end.isoformat(timespec="microseconds")
-                    elif row.get("status") == "running" and allocation.get("detail_source") != "sacct":
+                        observed = _utc_stamp(row.get("observed_at"), None)
+                        if observed is None or end <= observed:
+                            row["exit_utc"] = end.isoformat(timespec="microseconds")
+                    elif (row.get("status") == "running" and allocation.get("detail_source") in (None, "scontrol")
+                          and _slurm_value(allocation.get("TimeLimit")) not in {None, "UNLIMITED", "INFINITE"}):
                         row["scheduler_limit_utc"] = end.isoformat(timespec="microseconds")
                 row["allocation_epoch"] = allocation.get("allocation_epoch") or allocation.get(
                     "StartTime"
