@@ -652,6 +652,18 @@ def _qualification_values(record: Any, previous: Any, result: dict[str, Any], *,
     if (pending and same_calculation and previous_stage == "running" and stage == "collected"
             and record.get("job_ids") and not record.get("scheduler_terminal_confirmed")):
         stage = previous_stage
+    if (pending and same_calculation and previous_stage == stage == "collected"
+            and record.get("action") in {"analyze", "collect"}
+            and record.get("scheduler_terminal_confirmed") and previous.get("scheduler_terminal_confirmed")
+            and record.get("job_ids") and record["job_ids"] == previous.get("job_ids")):
+        # Losing an output invalidates the collection, not the matched
+        # allocation outcome. A terminal bit alone does not mean success.
+        observed = previous.get("last_observation") or {}
+        if failure := tasks._scheduler_failure_stage(previous):
+            stage = failure
+        elif (observed.get("status") == "completed" and observed.get("scheduler_terminal_confirmed") is True
+              and observed.get("scheduler_identity_verified") is True and observed.get("job_ids") == record["job_ids"]):
+            stage = "completed"
     if pending and same_calculation and previous_stage in {"failed", "timeout", "cancelled", "completed"} and (
         stage in {"planned", "submitted", "running", "collected"}
     ):

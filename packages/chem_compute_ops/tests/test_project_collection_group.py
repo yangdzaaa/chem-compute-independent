@@ -152,7 +152,9 @@ def test_reopen_collected_analysis_after_output_conflict(application, monkeypatc
     prepare_gaussian(app)
     call = dict(task_id="water", execute=True)
     args, _ = app.hydrate(call)
-    save_task_event(args, action="status", result=dict(status="completed", scheduler_terminal_confirmed=True, job_id="781"))
+    save_task_event(args, action="status", result=dict(
+        status="completed", scheduler_terminal_confirmed=True, scheduler_identity_verified=True, job_ids=["781"],
+    ))
     root = Path(args["workdir"])
     log = root / "water.log"
     initial = b"SCF Done: E(RHF) = -75.0\nNormal termination of Gaussian\n"
@@ -200,6 +202,7 @@ def test_reopen_collected_analysis_after_output_conflict(application, monkeypatc
     if change == "local":
         assert log.read_bytes() == edited
         log.rename(saved)
+    assert row["stage"] == "completed" and row["next_action"] == "collect"
     assert row["analysis_status"] == "unavailable" and "metrics" not in row
     assert row["review"]["collection"]["expected_names"] == sorted(data)
     retry = app.call("tasks", dict(batch, review_filter={"findings": ["partial_collection"]}))
@@ -217,3 +220,25 @@ def test_reopen_collected_analysis_after_output_conflict(application, monkeypatc
     final = app.call("tasks", batch)["tasks"][0]
     assert final["metrics"] == before["metrics"] and "partial_collection" not in final["review"]["findings"]
     assert saved.read_bytes() == (edited if change == "local" else initial)
+
+
+@pytest.mark.parametrize("status", ["failed", "timeout", "cancelled", "unverified"])
+def test_collection_loss_does_not_assume_execution_success(application, status):
+    app, *_ = application
+    prepare_gaussian(app)
+    args, _ = app.hydrate({"task_id": "water"})
+    save_task_event(args, action="status", result=dict(
+        job_ids=["781"], scheduler_terminal_confirmed=True, status="completed" if status == "unverified" else status,
+    ))
+    save_task_event(args, action="collect", result=dict(
+        status="collected", output_origin="collected", output_identity={"water.log": {"sha256": "a"*64, "bytes": 6}},
+    ))
+    save_task_event(args, action="analyze", result=execution._invalidated_collection(
+        "collected_output_identity_changed:water.log", app.task("water")["output_identity"],
+    ))
+    row = app.call("tasks", {"view": "results", "task_id": "water"})["task"]
+    assert "partial_collection" in row["review"]["findings"]
+    if status == "unverified":
+        assert row["stage"] not in {"completed", "collected"}
+    else:
+        assert row["stage"] == row["scheduler_failure_stage"] == status
