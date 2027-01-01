@@ -1102,7 +1102,7 @@ def observed_attempt(task):
         segmented = "allocation_segments" in job
         if segmented:
             _allocation_segments(job, row, bind)
-        elif state in {"COMPLETED", "RUNNING"} or state in FAILED_STATES:
+        elif state in {"COMPLETED", "RUNNING", "COMPLETING"} or state in FAILED_STATES:
             for source, target in (("AllocCPUS", "allocated_cpus"), ("ElapsedRaw", "elapsed_s")):
                 value = str(job.get(source))
                 if value.isdecimal() and (source != "AllocCPUS" or int(value) > 0):

@@ -871,6 +871,25 @@ def test_accounting_observations_stdio(tmp_path):
         latest.pop("allocation_segments")
         latest.pop("allocation_segments_complete")
         assert call_mcp_tool(process, tool, request, 7)["efficiency"] == result
+        # An in-progress teardown replaces the running snapshot, not its charge twice.
+        latest.update(JobState="COMPLETING", AllocTRES="gres/gpu=2")
+        active = call_mcp_tool(process, tool, request, 20)["efficiency"]
+        assert active["pending_costs"]["dft_core_hours"]["sum"] == 2
+        assert active["pending_costs"]["gpu_hours"]["sum"] == 1
+        assert active["pending_outcomes"] == 1
+        assert active["unique_valid"] == 0
+        assert active["dft_core_hours_per_valid"] is None
+        assert active["dft_core_hours_per_valid_bounds"] == [2, None]
+        latest.pop("AllocCPUS")
+        missing = call_mcp_tool(process, tool, request, 21)["efficiency"]
+        assert missing["pending_costs"]["dft_core_hours"]["sum"] is None
+        assert missing["pending_costs"]["gpu_hours"]["sum"] == 1
+        task.update(accepted=True, result_id="static-result")
+        assert call_mcp_tool(process, tool, request, 22)["reason"] == "receipt_outcome_conflict"
+        latest.update(JobState="COMPLETED", AllocCPUS=4)
+        done = call_mcp_tool(process, tool, request, 23)["efficiency"]
+        assert done["dft_core_hours_per_valid"] == 2
+        assert done["cost_per_valid_result_bounds"]["gpu_hours"] == [1, 1]
         older["WorkDir"] = "/other"
         assert (
             call_mcp_tool(process, tool, request, 8)["reason"]
