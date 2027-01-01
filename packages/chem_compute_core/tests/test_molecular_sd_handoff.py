@@ -1290,6 +1290,11 @@ def test_smiles_question_to_local_screen_and_quantum_fragments(structured_modeli
     assert aromatic["analysis_handoff"]["search_template"]["arguments"]["smiles"] == "Cc1ccccc1"
     # A SMILES alone is not a vibrational result. Reuse the same search;
     # do not propose an IR curve or a population from the MMFF order.
+    single = ask("SMILES: CO,希望得到一支可追溯的 O-H 红外峰,还缺什么?")
+    assert not single["side_effects_executed"] and not single["plan"]["steps"]
+    assert single["analysis_handoff"]["search_template"]["arguments"]["smiles"] == "CO"
+    assert "plan_dipoles" in single["analysis_handoff"]["next_action"]
+    assert "analysis_handoff" not in ask("SMILES: CO,已有日志和实验,为什么红外峰不同?")
     question_ir = "只给乙醇 SMILES: CCO,哪种构象常见,能不能和红外峰对应?"
     ir_plan = ask(question_ir)
     assert not ir_plan["side_effects_executed"] and not ir_plan["plan"]["steps"]

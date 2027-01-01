@@ -202,6 +202,11 @@ def _conformer_search_preview(question: str, scope: JsonDict, *, minimum: bool, 
     )
     followup = (validation if minimum else
                 "确认环境、方法与授权后才做单点。力场排序和固定几何电子能都不证明量化极小值、自由能或布居。")
+    reuse = ""
+    if minimum and re.search(r"红外|(?<![a-z0-9_])(?:infrared|ir)(?![a-z0-9_])", question, re.I):
+        reuse = "先查项目中同物种、同构象、同级同态的优化与频率回执,能复用则跳过筛选及已完成计算。"
+        followup = (validation + "按末帧键和方向核对模式。已有 PySCF 模式时按 Skill ir_from_dipoles.py "
+                    "的 plan_dipoles 对账正负位移,只补缺失的偶极,不把一支模式当完整谱。")
     if ensemble_ir:
         followup = (
             "力场排序与采样次数都不是布居。逐个代表做优化与频率验证。" + validation
@@ -219,7 +224,7 @@ def _conformer_search_preview(question: str, scope: JsonDict, *, minimum: bool, 
         "candidate_preview": {"server": "visualization", "tool": "visualization_molecular_analysis",
                               "arguments": {"operation": "conformer_inputs"}},
         "next_action": (
-            "先核实单分子 SMILES、立体化学及质子化态。获准写文件后给 search_template 补项目计算目录下"
+            reuse + "先核实单分子 SMILES、立体化学及质子化态。获准写文件后给 search_template 补项目计算目录下"
             "未占用的绝对 .sdf output_path;仅为小分子初筛,按柔性与预算调整。"
             "成功后以 output_receipt.project_relative_path 为 source_path,复制 candidate_preview_parameters "
             "到 candidate_preview 的 parameters,核实 multiplicity 并选 rmsd_angstrom、symmetry_aware。"

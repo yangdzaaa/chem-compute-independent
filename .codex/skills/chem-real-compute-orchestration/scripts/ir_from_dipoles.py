@@ -37,6 +37,52 @@ def strength(sample):
     return step, intensity
 
 
+def plan_dipoles(request, state, coords, masses, freq, modes, directions, dipoles, inputs):
+    """Read-only task fragments for an isolated stretch on a reviewed zero-based bond."""
+    i, j = request["bond"]
+    check(i != j and all(type(k) is int and 0 <= k < len(masses) for k in (i, j)), "check bond indices")
+    axis = coords[j] - coords[i]
+    check(np.linalg.norm(axis) > 1e-6, "undefined bond direction")
+    # Same isolated-stretch screen as molecular_stretch; norm_mode is already mass normalized.
+    projection = abs((modes[:, j] - modes[:, i]) @ (axis / np.linalg.norm(axis))) / np.sqrt(
+        1/masses[i] + 1/masses[j])
+    k = int(projection.argmax())
+    runner = np.delete(projection, k).max(initial=0)
+    check(projection[k] >= .85 and runner <= .5 and (abs(freq - freq[k]) < .001).sum() == 1,
+          "mixed_or_degenerate_stretch")
+    q = directions[k]
+    check(min(np.linalg.norm(modes[k] - q), np.linalg.norm(modes[k] + q)) < 1e-6,
+          "archived direction mismatch")
+    steps = sorted(array(request["steps_bohr_sqrt_u"], (2,)))
+    check(0 < steps[0] < steps[1], "review two distinct positive steps")
+    samples = {}
+    if dipoles is not None:
+        check(dipoles["mode_1based"] == k+1 and abs(dipoles["wavenumber_cm1"] - freq[k]) < 1e-4
+              and np.allclose(q, array(dipoles["q"], q.shape), atol=1e-8, rtol=0),
+              "dipole mode mismatch")
+        for row in dipoles["values"]:
+            step = float(array(row["step_bohr_sqrt_u"], ()))
+            check(step > 0 and step not in samples, "ambiguous step")
+            samples[step] = row
+    tasks, values = [], []
+    for step in steps:
+        entry = dict(step_bohr_sqrt_u=float(step))
+        for sign, key in ((1, "plus_D"), (-1, "minus_D")):
+            existing = samples.get(step, {}).get(key)
+            entry[key] = None if existing is None else array(existing, (3,)).tolist()
+            if existing is None:
+                xyz = coords + sign*step*q
+                check(np.isfinite(xyz).all(), "nonfinite displacement")
+                atom = [[a[0], v.tolist()] for a, v in zip(state["atom"], xyz, strict=True)]
+                tasks.append(dict(signed_step_bohr_sqrt_u=float(sign*step), field=key,
+                                  geometry=dict(atom=atom, charge=state["charge"], spin=state["spin"], unit="Bohr")))
+        values.append(entry)
+    return dict(executed=False, quantity="fixed_geometry_dipole_Debye", projection=float(projection[k]),
+                runner_up=float(runner), missing=tasks,
+                receipt_template=dict(inputs=inputs, mode_1based=k+1, wavenumber_cm1=float(freq[k]),
+                                      bond=[i, j], q=q.tolist(), values=values))
+
+
 def replay(spec):
     def read(name):
         path = Path(name)
@@ -49,10 +95,14 @@ def replay(spec):
 
     log, matrix = spec["log"], spec["hessian"]
     record = json.loads(read(log).splitlines()[-1])
-    dipoles = json.loads(read(spec["dipoles"]))
+    planning = "plan_dipoles" in spec
+    dipoles = None if planning and "dipoles" not in spec else json.loads(read(spec["dipoles"]))
     selected = "directions" in spec
     source = spec["directions"] if selected else matrix
-    check(dipoles["inputs"] == {p: spec["sha256"][p] for p in (log, source)}, "unlinked dipoles")
+    inputs = {p: spec["sha256"][p] for p in (log, source)}
+    check(not planning or selected, "directions required for dipole plan")
+    if not planning or "dipoles" in spec:
+        check(dipoles["inputs"] == inputs, "unlinked dipoles")
     state = record["final"] if selected else record
     model = dict(method=record["method"], basis=record["basis"], charge=state["charge"], spin=state["spin"])
     check(model == spec["model"] and record["converged"] is True, "model or convergence mismatch")
@@ -91,6 +141,10 @@ def replay(spec):
         # A selected-mode receipt pins the directions file, not the Hessian.
         # Link both through the actual vector and the recomputed frequencies.
         directions = array(np.load(io.BytesIO(read(source)), allow_pickle=False), (len(freq), n, 3))
+        if planning:
+            plan = plan_dipoles(spec["plan_dipoles"], state, coords, masses, freq, modes["norm_mode"],
+                                directions, dipoles, inputs)
+            return dict(model=model, sha256=spec["sha256"], **plan)
         index = dipoles["mode_1based"]
         check(type(index) is int and 1 <= index <= len(freq), "invalid selected mode")
         check(

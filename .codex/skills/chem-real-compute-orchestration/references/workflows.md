@@ -134,6 +134,10 @@ prepare an explicit revision. Do not substitute a sibling POSCAR.
 
 **两构象已有频率与偶极，想对比强度而非各谱归一。** 逐构象按上述方式复核，给脚本显式传相同正数 `fwhm` (cm⁻¹)。保留原始 `lines`；将每次返回的 `broaden_arguments` 原样交给 `spectroscopy_broaden_ir`，仅另补两边相同的 `x_min,x_max,step`，不要再改线宽或把 km/mol 当峰高。脚本将面积除以 FWHM × √(π/(4 ln 2)) 得到高斯峰高；保留相同纵轴和足够宽、足够密的网格，复核每条曲线积分与所含强度之和。导出 XY 后以完整四边框叠图。标明模型、波数与展宽，纵轴为强度密度 (km/mol)/(cm⁻¹)。没有布居权重，不从文件数推简并度。
 
+**只有 SMILES，想追溯一支键伸缩峰。** 先按原子序、键连接、构象、方法、电荷/自旋和环境查找已存优化末帧与模式，不能仅凭 SMILES 认领。没有记录才从 `structure_conformer_search` 生成候选并按上文验证极小值。重开项目后若已有下述单模式格式的 `log,hessian,directions`，沿用这三份摘要和 `model`，在同一脚本参数中添加 `plan_dipoles` 对象。其 `bond` 是核实过的末帧原子下标对（零基，可取同源 `stretch_review.left.bond`），`steps_bohr_sqrt_u` 是两档不同正步长（如 [0.001,0.002]，须复核数值稳定性）。键不唯一先明确目标，不猜模式号。已有完整或部分选定模式偶极时，同时传 `dipoles` 和对应摘要；仅收录已核验同级同态收敛的三分量，缺失方向填 null。
+
+脚本只读重对角化、筛查孤立伸缩，保留所存方向的符号。按 `missing` 复核每个固定几何片段（Bohr）、步长正负及原方法，不重复优化或求 Hessian。获准后才补缺失的同级偶极单点，不旋转或重排。按 `signed_step_bohr_sqrt_u` 的绝对值及 `field` 把 Debye 三分量交回 `receipt_template.values`，保留 SCF 日志。空清单仅代表已提供数值，不代表通过强度验证；去掉 `plan_dipoles`，用补全回执和更新的摘要按下文复核两档差分。
+
 若只补了**选定模式**的偶极，仍用同一脚本，另给 `directions`（全套 PySCF norm_mode 数值 .npy，形状为模式数 × N × 3）并绑定四份摘要。此时 `log` 是末帧 JSON，包含 `method,basis,converged,masses,frequencies_cm1` 和各含 `atom,unit,charge,spin` 的 `initial,final`（坐标 Å，unit=Angstrom）。`dipoles` 是单个上述模式对象，含 `inputs` 绑定 log 与 directions，`q` 符号须与所存方向一致。核对 Hessian 重对角化与两档差分。输出 `scope=selected_mode_only` 表示仅有这一支线，不能冒充完整谱；不同构象须按对应键及位移核对，勿凭相同模式号认领。不同模型、物种或质量不可归因为单纯构象效应。
 
 ## Preserve Research Intent Before Project Tasks

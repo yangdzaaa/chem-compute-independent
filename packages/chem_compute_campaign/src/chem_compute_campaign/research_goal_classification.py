@@ -558,6 +558,12 @@ def _classify_goal(user_goal_text: str) -> _GoalClassification:
     if screen_ir:
         matches = [("conformer_screening", "molecular_system",
                     ("candidate_geometries", "conformer_population", "infrared_spectrum"))]
+    elif ("smiles" in goal and all(item[0] == "spectroscopy" for item in matches)
+          and re.search(r"红外|(?<![a-z0-9_])(?:infrared|ir)(?![a-z0-9_])", goal)
+          and re.search(r"峰|伸缩|\b(?:peaks?|bands?|stretch(?:ing)?)\b", goal)
+          and not re.search(r"构象|实验|实测|日志|已有|同位素|氘|拉曼|\b(?:conformers?|measured|experimental|logs?|outputs?|isotope|raman)\b", goal)
+          and not _new_quantum_run_requested(goal)):
+        matches = [("molecular_minimum_review", "molecular_system", ("optimized_geometry", "harmonic_frequencies", "infrared_spectrum"))]
     # "Screen conformers" by itself does not request machine learning.
     if (re.search(r"构象|\bconformers?\b", goal)
             and (not matches or ("smiles" in goal and {item[0] for item in matches} == {"ml_screening"}

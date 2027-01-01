@@ -234,6 +234,24 @@ def test_selected_dipole_receipt_preserves_area_without_promoting_to_full_ir(tmp
         spectrum = broaden(dict(result["broaden_arguments"], x_min=freq[1]-80, x_max=freq[1]+80, step=.25))
         x, y = np.array(spectrum["xy"]).T
         assert np.trapezoid(y, x) == pytest.approx(line["km_mol"])
+    plan = dict(log="r.json", hessian="h.npy", directions="q.npy", model=model,
+                sha256={**pins, "h.npy": hashlib.sha256(Path("h.npy").read_bytes()).hexdigest()},
+                plan_dipoles=dict(bond=[0, 1], steps_bohr_sqrt_u=[.001, .002]))
+    preview = replay(plan)
+    assert not preview["executed"] and len(preview["missing"]) == 4
+    template = preview["receipt_template"]
+    assert template["mode_1based"] == 1
+    for task in preview["missing"]:
+        xyz = np.array([atom[1] for atom in task["geometry"]["atom"]])
+        assert task["geometry"]["unit"] == "Bohr"
+        np.testing.assert_allclose(xyz, mol.atom_coords() + task["signed_step_bohr_sqrt_u"]*modes["norm_mode"][0])
+    template["values"][1]["minus_D"] = [0, 0, 0]  # zero dipole is not a missing value
+    Path("partial.json").write_text(json.dumps(template))
+    plan["sha256"]["partial.json"] = hashlib.sha256(Path("partial.json").read_bytes()).hexdigest()
+    assert replay(dict(plan, dipoles="partial.json"))["missing"] == preview["missing"][:-1]
+    plan["plan_dipoles"]["bond"] = [0, 2]
+    with pytest.raises(ValueError, match="dipole mode mismatch"):
+        replay(dict(plan, dipoles="partial.json"))
     receipt["mode_1based"] = 1
     with pytest.raises(ValueError, match="direction mismatch"):
         review(20)
