@@ -264,6 +264,11 @@ $("plot-text").addEventListener("input",()=>{
 });
 $("plot-text").addEventListener("change",commitPlotText);
 $("document").addEventListener("change",rebindPlotDraft);
+function fileVersion(path, hash, doc){
+  const source = doc?.schema_version === "chem.compute.molecular-analysis.v1" ? doc.source : null;
+  const recorded = source?.task_id ? "任务 " + source.task_id : source?.path;
+  return {path, hash, plot:isPlot(doc), recorded};
+}
 function updateControls(){
   $("plot-item").disabled = $("plot-text").disabled = pending;
   const path = pathValue("path");
@@ -286,6 +291,12 @@ function updateControls(){
     : analysisBinding
     ? `复用 ${analysisBinding.engine} · ${analysisBinding.task_id || analysisBinding.source_path}${taskOutput} · 科学结论待复核。原读取操作填“保存到”可保存本次结果为 JSON，留空可重新读取。分析文件路径留空可继续查看表格、轨道、光谱或生成场景。`
     : "";
+  if (!analysisBinding && revision && path === revision.path) {
+    if (pathValue("source") || $("task").value.trim())
+      $("origin").textContent = `当前文档仍为 ${path}。新来源尚未绑定，请先读取。`;
+    else if (revision.recorded)
+      $("origin").textContent = `当前文档 ${path} · 记录来源：${revision.recorded}，未重新核对原始输出。`;
+  }
   $("binding").textContent = revision
     ? `读取版本 ${revision.path} · SHA-256 ${revision.hash}${path !== revision.path ? " · 新路径仅允许新建文件" : ""}`
     : "尚未读取文件版本，仅允许新建文件。";
@@ -419,6 +430,9 @@ function requestBody(){
     if (!body.task_id) throw new Error("请选择已分析任务。");
     delete body.engine; // Read the engine from the selected authority record.
   }
+  if (molecularViews.has(body.operation) && !analysisBinding && !body.document &&
+      (body.source_path || $("task").value.trim()) && (!body.path || body.path === revision?.path))
+    throw new Error("新来源尚未绑定，请先读取；继续使用已读文件请清空原始结果路径和任务。");
   if (documentViews.has(body.operation) && revision && revision.path === body.path && !body.document) {
     if ($("document").value !== savedText) throw new Error("文档已编辑，请先保存要使用的版本。");
     body.document_binding = {project_id:active, path:revision.path, sha256:revision.hash};
@@ -444,29 +458,42 @@ function requestBody(){
   }
   return body;
 }
-async function refreshRestoredDocument(project, path, receipt, epoch) {
-  // A second writer may save between restore and readback. Never bind its hash
-  // to this tab's old document or replay the restore operation.
-  revision = null;
+async function readWrittenDocument(project, path, receipt, epoch, imported=false) {
+  // Read the exact version once. Another writer may have replaced it after
+  // the receipt; don't bind their bytes or replay our own save/restore.
+  if (imported) $("output").value = "";
+  else revision = null;
   try {
+    const expected = imported ? receipt.sha256 : receipt.hash;
+    if (!expected || (imported && path !== receipt.path)) throw new Error("invalid_file_receipt");
     const response = await fetch(`/api/projects/${encodeURIComponent(project)}/analysis`, {
       method:"POST", headers:{"Content-Type":"application/json"},
       body:JSON.stringify({operation:"load", path})
     });
     const data = await response.json();
     if (active !== project || epoch !== generation) return;
-    if (!response.ok || !receipt.hash || data.sha256 !== receipt.hash ||
+    if (!response.ok || data.sha256 !== expected ||
+        (imported && receipt.analysis_id && receipt.analysis_id !== data.document?.analysis_id) ||
         !data.document || typeof data.document !== "object" || Array.isArray(data.document)) {
-      throw new Error("restored_version_unconfirmed");
+      throw new Error("written_version_unconfirmed");
     }
     savedText = $("document").value = JSON.stringify(data.document,null,2);
-    revision = {path, hash:data.sha256, plot:isPlot(data.document)};
+    revision = fileVersion(path,data.sha256,data.document);
+    $("path").value = path;
+    $("source").value = $("task").value = "";
+    if (["orca","gaussian"].includes(data.document.engine)) $("engine").value = data.document.engine;
+    if (imported) {
+      $("operation").value = "load";
+      chooseOperation();
+    }
     bindPlotText(data.document);
     updateReadLink();
-    $("status").textContent = "历史版本已恢复，编辑内容已同步";
+    $("status").textContent = imported ? `已保存并读取 ${path}，后续分析使用此版本。` : "历史版本已恢复，编辑内容已同步";
   } catch {
     if (active === project && epoch === generation) {
-      $("status").textContent = "已执行恢复，但未核实当前文件版本。编辑内容已保留，请重新读取，勿重复恢复。";
+      $("status").textContent = imported
+        ? `已保存 ${path}，但未核实文件版本。未切换文档，请读取该文件核对，勿重复保存。`
+        : "已执行恢复，但未核实当前文件版本。编辑内容已保留，请重新读取，勿重复恢复。";
     }
   }
 }
@@ -515,7 +542,8 @@ async function execute(body,automaticLog=false){
         return;
       }
     }
-    if (response.status === 409 && ["save", "restore"].includes(body.operation)) {
+    const directImport = body.output_path && ["import","from_task"].includes(body.operation);
+    if (response.status === 409 && (directImport || ["save", "restore"].includes(body.operation))) {
       $("status").textContent = "文件版本冲突，已保留草稿。可另存到新路径，或核对磁盘版本后重新读取。";
       $("result").textContent = JSON.stringify(result,null,2);
       return;
@@ -546,7 +574,11 @@ async function execute(body,automaticLog=false){
     $("result").textContent=JSON.stringify(result,null,2);
     if (["restore","save","load","import","from_task"].includes(body.operation)) analysisBinding = null;
     if (body.operation === "restore" && result.status === "restored") {
-      await refreshRestoredDocument(project, body.path, result, epoch);
+      await readWrittenDocument(project, body.path, result, epoch);
+      return;
+    }
+    if (directImport && result.status === "saved") {
+      await readWrittenDocument(project, body.output_path, result, epoch, true);
       return;
     }
     const loaded = body.operation === "from_task" ? result.result : result.document;
@@ -567,13 +599,14 @@ async function execute(body,automaticLog=false){
       if (["orca","gaussian"].includes(loaded.engine)) $("engine").value = loaded.engine;
       savedText = $("document").value = JSON.stringify(loaded,null,2);
       bindPlotText(loaded);
-      revision = result.sha256 && body.path ? {path:body.path,hash:result.sha256,plot:isPlot(loaded)} : null;
+      revision = result.sha256 && body.path ? fileVersion(body.path,result.sha256,loaded) : null;
       if (revision && body.operation === "load") {
         $("source").value = $("task").value = "";
         updateReadLink();
       } else if (result.analysis_binding) updateReadLink();
     } else if (result.sha256 && body.operation==="save") {
-      revision = {path:body.path,hash:result.sha256,plot:plotSave};
+      revision = fileVersion(body.path,result.sha256,body.document);
+      $("source").value = $("task").value = "";
       savedText = $("document").value;
       bindPlotText(body.document);
       updateReadLink();

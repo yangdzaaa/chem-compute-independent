@@ -561,3 +561,78 @@ test("figure text edits use the selected dataset only and preserve the raw draft
   get("operation").value="export_data";get("output").value="test.xlsx";
   assert.throws(()=>context.requestBody(),/已编辑/);
 });
+
+test("direct import and task saves follow only the exact readback and never reissue a write", async () => {
+  for (const operation of ["import","from_task"]) {
+    const {get,context}=await open(operation==="import"?"file=old.json":"");
+    get("operation").value=operation;
+    get("output").value="new.json";
+    get(operation==="import"?"source":"task").value="new";
+    const requests=[];
+    const document={schema_version:"chem.compute.molecular-analysis.v1",engine:"orca",analysis_id:"id.new",
+      source:operation==="import"?{path:"new"}:{task_id:"new"}};
+    context.fetch=async(url,init)=>{
+      const request=JSON.parse(init.body);
+      requests.push(request);
+      const reply=request.operation==="load"?{status:"ok",document,sha256:"fresh"}:
+        {status:"saved",path:"new.json",sha256:"fresh",analysis_id:"id.new"};
+      return {ok:true,json:async()=>reply};
+    };
+    await context.execute(context.requestBody());
+    assert.equal(requests.length,2);
+    assert.deepEqual(requests[1],{operation:"load",path:"new.json"});
+    assert.equal(get("output").value,"");
+    assert.equal(get("source").value,"");
+    assert.equal(get("task").value,"");
+    assert.deepEqual(JSON.parse(get("document").value),document);
+    assert.equal(context.location.searchParams.get("file"),"new.json");
+    assert.equal(get("engine").value,"orca");
+    get("operation").value="tables";
+    assert.equal(context.requestBody().document_binding.sha256,"fresh");
+    assert.equal(context.requestBody().path,"new.json");
+    assert.equal(context.saveRequest().base_sha256,"fresh");
+  }
+});
+
+test("another writer or a failed import never turns the earlier file into the new source", async () => {
+  for (const ok of [true,false]) {
+    const {get,context}=await open("file=old.json");
+    get("source").value="next.log";get("output").value="new.json";get("operation").value="import";
+    const previous=get("document").value;
+    get("document").value='{"draft":"unsaved"}';context.window.confirm=()=>true;
+    let count=0;
+    context.fetch=async()=>{
+      count++;
+      return {ok,status:ok?200:409,json:async()=>count===1?
+        {status:"saved",path:"new.json",sha256:"original"}:{status:"ok",document:{other:true},sha256:"changed"}};
+    };
+    await context.execute(context.requestBody());
+    assert.equal(count,ok?2:1);
+    assert.equal(get("document").value,'{"draft":"unsaved"}');
+    if (ok) assert.match(get("status").textContent,/已保存.*未核实/);
+    else assert.match(get("status").textContent,/冲突.*保留草稿/);
+    get("operation").value="tables";get("output").value="";
+    get("document").value=previous;
+    assert.throws(()=>context.requestBody(),/来源/);
+  }
+});
+
+test("a saved import pending readback cannot overwrite a different project or a newer draft", async () => {
+  const {get,context}=await open("file=first.json");
+  let complete;
+  context.fetch=async(url,init)=>JSON.parse(init.body).operation==="load" ?
+    new Promise(resolve=>{complete=resolve;}) :
+    {ok:true,json:async()=>({status:"saved",path:"second.json",sha256:"fresh"})};
+  const request=context.execute({operation:"import",source_path:"second.log",output_path:"second.json"});
+  await tick();
+  get("project").value="B";context.changeProject();
+  get("document").value="project B";
+  get("project").value="A";context.changeProject();
+  get("document").value="project A";
+  complete({ok:true,json:async()=>({status:"ok",sha256:"fresh",document:{data:"late"}})});
+  await request;
+  assert.equal(get("document").value,"project A");
+  assert.equal(context.location.searchParams.get("file"),"first.json");
+  get("project").value="B";context.changeProject();
+  assert.equal(get("document").value,"project B");
+});
