@@ -11648,8 +11648,8 @@ FINAL SINGLE POINT ENERGY -1.10
     assert initial["single_point_geometry_review"]["reason"] == "select_geometry_segment_explicitly"
     rows = {r["path"]: r for r in initial["rows"]}
     assert rows[log.name]["segment"] == 1 and "Freq" in rows[log.name]["route"]
-    for source in request["parameters"]["sources"]:
-        source["segment_index"] = 0
+    inventory = initial["single_point_geometry_review"]["segment_inventory"]
+    request["parameters"]["sources"] = [i["source"] for i in inventory if "candidate_role" in i]
     rows = {r["path"]: r for r in call(**request)["rows"]}
     assert rows[log.name]["optimization_converged"] and "Opt" in rows[log.name]["route"]
     assert "SP" in rows[point.name]["route"]
@@ -11690,6 +11690,33 @@ FINAL SINGLE POINT ENERGY -1.10
     changed = call(**geometry)["single_point_geometry_review"]
     assert changed["max_rmsd_angstrom"] == pytest.approx(.193882)
     assert changed["sp_internal_max_rmsd_angstrom"] == pytest.approx(.193882)
+
+    # Both logs have multiple jobs, with opposite ordering of their frequency segments.
+    sp = point.read_text().split("FINAL SINGLE POINT ENERGY")[0] + (
+        "FINAL SINGLE POINT ENERGY -1.10\n****ORCA TERMINATED NORMALLY****\n"
+    )
+    freq = sp.replace(" SP ", " Freq ").replace("****ORCA", "VIBRATIONAL FREQUENCIES\n"
+                                             "5: 4200.00 cm**-1\nNORMAL MODES\n****ORCA")
+    point.write_text(freq + sp)
+    unselected = ask("第二份单点用的是第一份优化后的结构吗?")["analysis_handoff"]["summary_request"]
+    entries = call(**unselected)["single_point_geometry_review"]["segment_inventory"]
+    candidates = {item["candidate_role"]: item["source"] for item in entries if "candidate_role" in item}
+    assert len(entries) == 4 and sum("candidate_role" in item for item in entries) == 2
+    assert candidates["optimization"]["segment_index"] == 0 and candidates["single_point"]["segment_index"] == 1
+    selected = deepcopy(unselected)
+    selected["parameters"]["sources"] = list(candidates.values())
+    assert call(**selected)["single_point_geometry_review"]["max_rmsd_angstrom"] < 1e-8
+
+    # Controlled concatenation of two complete optimizations. A previous
+    # selection cannot follow the changed bytes and neither job wins by default.
+    raw = log.read_bytes()
+    end = raw.index(b"\n", raw.index(b" Normal termination of Gaussian")) + 1
+    log.write_bytes(raw[:end] + raw)
+    assert call(**selected)["single_point_geometry_review"]["status"] == "unresolved"
+    multiple = call(**unselected)["single_point_geometry_review"]
+    assert multiple["status"] == "unresolved" and "max_rmsd_angstrom" not in multiple
+    assert [r["source"]["segment_index"] for r in multiple["segment_inventory"]
+            if r.get("candidate_role") == "optimization"] == [0, 1]
 
 
 def test_sp_geometry_review_reverse_engine_roles(analysis):

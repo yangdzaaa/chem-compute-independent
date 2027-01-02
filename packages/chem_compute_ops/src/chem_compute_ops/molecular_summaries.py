@@ -452,7 +452,50 @@ def _endpoint_modes(reader, raw, pin, row):
         return dict(status="review_required", reason=str(exc))
 
 
-def _single_point_geometry(service, rows):
+def _geometry_role(reader, raw, row, index):
+    # ORCA summaries need not contain a convergence flag. Let the native
+    # readers validate roles, never the order or filename.
+    try:
+        return "single_point", reader(row["path"], raw, segment_index=index,
+                                      irc_role="single_point", summary_level=row["level"])
+    except ValueError as exc:
+        if str(exc) != "independent_molecular_single_point_required":
+            raise
+        return "optimization", reader(row["path"], raw, segment_index=index, irc_role="optimization")
+
+
+def _geometry_segments(service, rows):
+    """Bounded discovery for plain file pairs only; candidates still require a pinned review."""
+    segments = []
+    for row in rows:
+        count = row["progress"]["segment"] + 1
+        if count > 16 or row["bytes"] * count > 32 * 1024 * 1024:
+            return dict(inventory_limit="select_segment_in_large_output")
+        raw, digest = service._source(row["path"])
+        if digest != row["sha256"]:
+            raise ValueError("reviewed_source_revision_mismatch")
+        row["io"] = {**row.get("io", {}), "segment_inventory_bytes": len(raw)}
+        reader = service.readers[row["engine"]][1]
+        for index in range(count):
+            spec = dict(engine=row["engine"], level=row["level"], path=row["path"],
+                        expected_sha256=digest, segment_index=index, include_evidence=True)
+            entry = dict(source=spec)
+            segments.append(entry)
+            try:
+                summary = reader(row["path"], raw, segment_index=index, summary_level=row["level"])
+                entry["route"] = summary.get("route")
+                role, record = _geometry_role(reader, raw, row, index)
+                segment = record["segment"]
+                if segment["segment_count"] != count or segment["segment_index"] != index:
+                    raise ValueError("geometry_segment_boundary_mismatch")
+                spec["expected_segment_sha256"] = segment["segment_sha256"]
+                entry.update(candidate_role=role, state=record["state"])
+            except (ValueError, TypeError, IndexError, KeyError, OverflowError) as exc:
+                entry["reason"] = str(exc)
+    return dict(segment_inventory=segments)
+
+
+def _single_point_geometry(service, rows, sources):
     """Measure printed geometry only; neither a common electronic model nor a ranking."""
     from chem_compute_core.molecular_irc import verify_thermal_source
     from chem_compute_core.molecular_reactions import _single_point_alignment
@@ -460,6 +503,12 @@ def _single_point_geometry(service, rows):
     result = dict(status="unresolved", ranking_performed=False, isotope_identity_verified=False,
                   scope="printed_coordinates_only_not_provenance", alignment="proper_rotation_and_translation")
     try:
+        # Do not widen a selected segment, task, mapping or pinned source to
+        # other jobs in the same file. Preserve all ambiguity for the agent.
+        if (all(set(s) <= {"path", "engine", "level", "include_evidence"} for s in sources)
+                and all("sha256" in row and "progress" in row for row in rows)
+                and any(row["progress"]["segment"] for row in rows)):
+            return dict(result, reason="select_geometry_segment_explicitly", **_geometry_segments(service, rows))
         records = {}
         for row in rows:
             pin = row.get("thermal_source")
@@ -470,17 +519,7 @@ def _single_point_geometry(service, rows):
             raw, digest = service._source(pin["path"])
             row["io"] = {**row.get("io", {}), "geometry_review_bytes": len(raw)}
             reader = service.readers[row["engine"]][1]
-            # ORCA summaries need not contain a convergence flag. Let the
-            # native readers validate roles, never the order or filename.
-            try:
-                role = "single_point"
-                record = reader(pin["path"], raw, segment_index=pin["segment_index"],
-                                irc_role=role, summary_level=row["level"])
-            except ValueError as exc:
-                if str(exc) != "independent_molecular_single_point_required":
-                    raise
-                role = "optimization"
-                record = reader(pin["path"], raw, segment_index=pin["segment_index"], irc_role=role)
+            role, record = _geometry_role(reader, raw, row, pin["segment_index"])
             if role in records:
                 raise ValueError("one_optimization_and_one_single_point_required")
             verify_thermal_source(pin, {**record, "sha256": digest}, role)
@@ -1760,7 +1799,7 @@ def summaries(service, request, *, workload_route: str | None = None):
         "scientifically_qualified": False,
     }
     if sp_geometry:
-        result["single_point_geometry_review"] = _single_point_geometry(service, rows)
+        result["single_point_geometry_review"] = _single_point_geometry(service, rows, sources)
         result["analysis_id"] = identity([analysis_id, result["single_point_geometry_review"]])
     if identity_review:
         key = "qst2_review" if "qst2_review" in p else "conformer_identity_review"

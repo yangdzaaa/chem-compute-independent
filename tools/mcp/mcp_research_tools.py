@@ -858,7 +858,8 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         if sp_audit:
             handoff["next_action"] = (
                 "按 summary_request 逐份核实引擎、路径、sha256、段号、终止和优化收敛,确认哪段是优化、哪段是单点,"
-                "不按文件顺序猜角色。多段摘要可能只见末段频率,用 sources[].segment_index 分段复查。"
+                "多段先看 single_point_geometry_review.segment_inventory,末段频率不代表优化段。"
+                "核实 candidate_role 和 route,多个候选不猜。将目标优化和单点两项的 source 原样替换 summary_request.parameters.sources 再查。"
                 "只查几何先看 single_point_geometry_review:按打印原序刚体对齐,另核同元素映射。"
                 "按精度评估 max_rmsd_angstrom 和单点内部 sp_internal_max_rmsd_angstrom,不假设方法相同。"
                 "只查几何无需导出或填模型。另需电子态核验时才给 import_template 补 engine、source_path 和优化段 segment_index。"
