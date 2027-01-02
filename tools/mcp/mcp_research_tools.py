@@ -492,6 +492,73 @@ def _orca_sp_from_gaussian(stream, path, engine):
         ))
 
 
+def _ir_coverage_preview(scope, sources, question):
+    """Inspect one selected line, not a population or a job-completion receipt."""
+    from servers.spectroscopy import _ir_bytes, _ir_mode
+
+    if (not re.search(r"候选|构象", question) or "谱" not in question
+            or not re.search(r"算完|补算|补哪|还缺|代表整体|所有分子", question)
+            or re.search(r"机器学习|训练|预测|泛化|拉曼|质谱|核磁|衍射|远程|集群|禁止|不许|不得|"
+                         r"别读|勿读|不要读|不读|不看|不打开|\b(?:ml|mlip|raman|nmr)\b", question)
+            or scope.keys() - {"project_root", "workspace_root", "backend", "engine", "local_outputs"}
+            or scope.get("backend", "local") != "local" or scope.get("engine", "pyscf") != "pyscf"
+            or "single" not in sources or sources.keys() - {"single", "optimized", "directions", "hessian", "source"}
+            or not all(isinstance(path, str) and path for path in sources.values())):
+        return None
+    root = scope["project_root"]
+    try:
+        mode = _ir_mode(root, sources["single"], allow_area_only=True)
+    except (ValueError, KeyError, TypeError, OSError, OverflowError, RecursionError):
+        return None
+    pins = {"single": mode}
+    missing = []
+    candidate_args = dict(operation="conformer_inputs", engine="pyscf", parameters=dict(review_only=True))
+    if "source" in sources:
+        source = sources["source"]
+        extension = Path(source).suffix.lower().lstrip(".")
+        if extension not in {"xyz", "extxyz", "sdf"}:
+            return None
+        try:
+            raw = _ir_bytes(root, source, extension)
+        except (ValueError, OSError):
+            missing.append("source_unreadable")
+        else:
+            pins["source"] = dict(path=source, sha256=hashlib.sha256(raw).hexdigest())
+            candidate_args["source_path"] = source
+    else:
+        missing.append("source")
+    for role in ("optimized", "directions", "hessian"):
+        if role not in sources:
+            missing.append(role)
+            continue
+        try:
+            raw = _ir_bytes(root, sources[role], "json" if role == "optimized" else "npy")
+        except (ValueError, OSError):
+            missing.append(role + "_unreadable")
+            continue
+        digest = hashlib.sha256(raw).hexdigest()
+        pins[role] = dict(path=sources[role], sha256=digest)
+        if digest not in mode["input_digests"]:
+            missing.append(role + "_digest_mismatch")
+    if len({item["sha256"] for item in pins.values()}) != len(pins):
+        missing.append("distinct_sources_required")
+    return dict(
+        independent_sources=pins, ir_coverage_review=True, missing=missing,
+        completed_candidates=None, population_inferred=False, full_spectrum=False,
+        candidate_template=dict(server="visualization", tool="visualization_molecular_analysis",
+                                arguments=candidate_args),
+        next_action=(
+            "一支未加权红外峰不代表完整谱或全部构象。先核对 missing 与原件角色;摘要命中不证明任务完成。"
+            "核对 candidate_template 的原候选 source_path 与摘要,补 project_root 和已核实的分子图、电荷、自旋及去重参数。"
+            "逐帧核对 pyscf_start 与 optimized.initial、原 candidate_id 和几何来源摘要,再查退出回执、优化末态、"
+            "方法和完整实频。缺档先找记录,不把未核实当未计算。duplicate_of 不加权,镜像需另核环境与末态。"
+            "同一构象用 ir_from_dipoles.py 的 plan_dipoles.inventory 核原偶极并只列缺项。"
+            "仅两支独立构象且有同温自由能和简并度依据时,才用 spectroscopy_broaden_ir 的 "
+            "equilibrium_scenario 复核条件权重;不能默认等权。"
+        ),
+    )
+
+
 def _isotope_stretch_preview(scope, sources, question):
     """Pin named Skill inputs only. A geometry-derived site still needs review."""
     import math
@@ -817,10 +884,15 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
             and set(plan.needs_information) <= {
                 "target_system_missing", "target_property_missing", "research_task_kind_unclear",
                 "materials_or_structure_source", "quantum_output_source_scope_conflict",
+                "execution_route_unavailable:spectroscopy",
             } and not _new_quantum_run_requested(question)):
-        isotope = _isotope_stretch_preview(request.available_resources, candidate_sources, question)
-        if isotope:
-            return isotope
+        coverage = _ir_coverage_preview(request.available_resources, candidate_sources, question)
+        if coverage:
+            return coverage
+        if "execution_route_unavailable:spectroscopy" not in plan.needs_information:
+            isotope = _isotope_stretch_preview(request.available_resources, candidate_sources, question)
+            if isotope:
+                return isotope
     # V16: a molecular archive may be supplied alongside a periodic geometry
     # or a selected frame. A filename suggests a reader, not a scientific role.
     coordinate_formats = {}
@@ -2222,7 +2294,7 @@ def _orchestrate_captured_research(arguments: JsonDict) -> JsonDict:
                 and ("path_sources" in analysis_preview or "path_request" in analysis_preview)):
             plan = plan.model_copy(update={"research_task_kind": "transition_state_irc",
                                             "research_task_kinds": ["transition_state_irc"]})
-        if analysis_preview.get("isotope_skill"):
+        if analysis_preview.get("isotope_skill") or analysis_preview.get("ir_coverage_review"):
             plan = plan.model_copy(update={"research_task_kind": "spectroscopy",
                                            "research_task_kinds": ["spectroscopy"]})
         if analysis_preview.get("archived_energy_inventory"):

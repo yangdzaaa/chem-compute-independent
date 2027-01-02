@@ -439,6 +439,34 @@ def test_experimental_ir_csv_retains_overlapping_candidates_and_raw_positions(tm
                          broaden_arguments=dict(fwhm=4, peaks=[dict(frequency=freq,
                              intensity=math.sqrt(4 * math.log(2) / math.pi))]))
             (root/path).write_text(json.dumps(entry if mode == 2 else dict(replay=entry, xy=[[90, 1]])))
+        # The same single line is not evidence of ensemble coverage.
+        goal = "三个候选都算完了吗,这个红外谱能代表整体吗,还需要补算什么?"
+        vague = "给的3个候选都算完了吗,能不能把这个谱当所有分子的?还要补哪份?"
+        for query in (goal, vague):
+            assert discover(query)[0]["name"] == "chem_compute_research_orchestrate"
+        assert discover("金属表面的吸附能缺值要怎么补算?")[0]["name"] == "ml_train_evaluate_predictions"
+        assert not discover(vague + " unknown_model")
+        (root/"seeds.xyz").write_text("2\n\nH 0 0 0\nH 0 0 .74\n")
+        (root/"wrong.json").write_text("{}")
+
+        def coverage(question):
+            response = call_mcp_tool(proc, "chem_compute_research_orchestrate", dict(
+                project_root=str(root), research_question=question, execute=True,
+                available_resources=dict(local_outputs=dict(
+                    single=names[0], source="seeds.xyz", optimized="wrong.json"))), next(ids))
+            assert not response["side_effects_executed"]
+            return response.get("analysis_handoff", {})
+
+        for query in (goal, vague):
+            audit = coverage(query)
+            assert audit["completed_candidates"] is None and not audit["population_inferred"]
+            assert not audit["full_spectrum"]
+            assert audit["missing"] == ["optimized_digest_mismatch", "directions", "hessian"]
+            template = audit["candidate_template"]["arguments"]
+            assert template["source_path"] == "seeds.xyz" and template["parameters"] == {"review_only": True}
+        assert not coverage("机器学习模型的候选预测都算完了吗,这个红外谱能代表整体吗?")
+        assert not coverage(goal.replace("红外", "拉曼"))
+
         files = dict(computed_ir_files=names, frequency_scale=.9)
         result = compare(**files)
         assert result["overlapping_indices"] == [[0, 1]]

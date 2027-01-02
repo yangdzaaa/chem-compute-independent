@@ -1142,6 +1142,9 @@ def _question_text(terms: list[str]) -> str:
     # Chinese prose often pads an inline engine name with spaces. Keep keyword
     # lists as AND searches and every identifier mandatory.
     question = " ".join(terms)
+    # An explicit conformer count is not a model or peak identifier.
+    if "谱" in question and re.search(r"算完|补算|补哪|代表整体", question):
+        question = re.sub(r"(?<![a-z0-9_.+-])[0-9]+ *(?=个(?:候选|构象))", "", question)
     # A paired X-H -> X-D substitution supplies isotope context between
     # the two inline identifiers. Keep both and every additional parameter
     # mandatory; this is a search hint, not approval to reuse the Hessian.
