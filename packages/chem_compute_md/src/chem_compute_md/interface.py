@@ -847,8 +847,13 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
     standalone = msd_only or rdf_only or hbond_only or align_only
     water_request = (options.get("shell") or {}).get("nearest_water")
     cluster_request = (options.get("shell") or {}).get("water_cluster")
-    if cluster_request is not None and (not msd_only or not cluster_request.get("oxygen_ids")):
-        raise ValueError("water_cluster requires molecular MSD extracts and explicit oxygen_ids")
+    if cluster_request is not None:
+        if not msd_only or ("oxygen_ids" in cluster_request) == ("nearest_oxygen_count" in cluster_request):
+            raise ValueError("water_cluster requires molecular MSD and either oxygen_ids or nearest_oxygen_count")
+        if "radius_nm" not in options["shell"] and (
+            "nearest_oxygen_count" not in cluster_request or water_request is not None
+        ):
+            raise ValueError("only nearest_oxygen_count alone can omit the shell radius")
     water_export = water_request is not None or cluster_request is not None
     if "topology_symbols" in options and not (msd_only or rdf_only):
         raise ValueError("topology_symbols requires XTC/TRR MSD or RDF")

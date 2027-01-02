@@ -394,12 +394,15 @@ def tools() -> list[ToolSpec]:
                     }, required=["center"]) | {"description": "固定分子跨帧提取。One molecular MSD run: extract the whole bonded group containing this global atom, without any radius or nearest-water ranking. Optional isolated PySCF bridge_batch draft requires confirmed elements and all four explicit fields. Supply actual source gate per item after review. No execution."},
                     "shell":object_schema({
                         "water_cluster": object_schema({
+                            "nearest_oxygen_count": {"type":"integer","minimum":1,
+                                "description":"Select N whole waters by minimum-image center-to-oxygen distance per frame. No oxygen_ids. Optional radius_nm caps oxygen distance; without it search within half the minimum cell height. Exact ties by first particle ID."},
                             "oxygen_ids": {"type":"array","items":atom_index,"uniqueItems":True,"minItems":1,
                                 "description":"Zero-based global water oxygen IDs, excluding the center molecule. All must be complete H2O in this shell by nearest atom."},
                             "charge": {"type":"integer","description":"Total isolated cluster charge, not the dimer charge."},
                             "spin": {"type":"integer","minimum":0,"description":"Total isolated cluster 2S."},
                             "equilibrated_after_ps": {"type":"number"},
-                        },required=["oxygen_ids"]) | {"description":"固定多颗整水量化簇。Molecular MSD extracts only. Use verified OpenMM elements or topology_symbols. Return center plus exactly these whole waters in the shell's periodic images; no partial selection. Explicit cluster state and window enable an isolated md_interface handoff preview."},
+                        }) | {"oneOf":[{"required":["oxygen_ids"]},{"required":["nearest_oxygen_count"]}],
+                              "description":"固定多颗整水量化簇或按氧距离取最近几颗水。Molecular MSD extracts only. Use verified OpenMM elements or topology_symbols. Return center plus exactly these whole waters in the shell's periodic images; no partial selection. Explicit cluster state and window enable an isolated md_interface handoff preview."},
                         "nearest_water": object_schema({
                             "scan_changes": {"type":"boolean","description":"List water_shell_events.changes over distinct extracted observations: compare nearest-atom and center-to-oxygen ranking and membership, independent of fixed_oxygen_id. Copy one turnover_frames pair to extract_turnover."},
                             "fixed_oxygen_id": atom_index | {
@@ -414,7 +417,11 @@ def tools() -> list[ToolSpec]:
                             "spin": {"type":"integer","minimum":0,"description":"2S of that cluster, not multiplicity."},
                             "equilibrated_after_ps": {"type":"number","description":"User-declared start of the retained window in ps."},
                         }) | {"description":"Molecular MSD extracts only. Two frames also return water_shell_change: all H2O entering, leaving or retained by particle ID and center-O distance changes (nm). Closest complete H2O by nearest atom within radius; exact ties by lowest first particle ID. Copy shell.nearest_water.handoff to md_interface for an isolated PySCF candidate. Never executes it."},
-                        "center":{"type":"integer","minimum":0,"description":"Zero-based center. Any atom within radius includes its whole molecule. For XTC/TRR detail=msd with extract and a complete molecular partition, indexed_snapshots[].shell is a finite cluster including the center molecule, in topology order (nm). Otherwise requires a surface atom, complete molecules and stride=1. Density mode reports exchange between saved observations and time-weighted C/N shell exposure."},"radius_nm":{"type":"number","exclusiveMinimum":0}},required=["center","radius_nm"]),
+                        "center":{"type":"integer","minimum":0,"description":"Zero-based center. Any atom within radius includes its whole molecule. For XTC/TRR detail=msd with extract and a complete molecular partition, indexed_snapshots[].shell is a finite cluster including the center molecule, in topology order (nm). Otherwise requires a surface atom, complete molecules and stride=1. Density mode reports exchange between saved observations and time-weighted C/N shell exposure."},"radius_nm":{"type":"number","exclusiveMinimum":0}},required=["center"]) | {
+                        "anyOf":[{"required":["radius_nm"]},{"required":["water_cluster"],
+                            "properties":{"water_cluster":{"required":["nearest_oxygen_count"]}},
+                            "not":{"required":["nearest_water"]}}],
+                    },
                     "replicas": {
                         "type": "array", "maxItems": 63,
                         "description": "Independent repeats with common topology and selections, optionally with separate observation grids and final steps. Do not reuse segments or identical sampled coordinate and cell sequences across replicas, even after resegmentation. Supply each OpenMM receipt separately. MSD checks the first 32 selected XTC/TRR frames for shifted or regularly subsampled copies of a whole first block. No match does not establish independence.",

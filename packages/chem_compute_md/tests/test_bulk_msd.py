@@ -507,6 +507,16 @@ def test_nearest_water_uses_closest_site_and_topology_not_input_group_order():
         assert "handoff" not in crop["water_cluster"]
     with pytest.raises(ValueError, match="distinct oxygen"):
         water_candidates([frame], dict(oxygen_ids=[0, 0]), sources, 8)
+    # Oxygen 0 is outside the oxygen cutoff even though H1 is close.
+    water_candidates([frame], dict(nearest_oxygen_count=1), sources, 8)
+    assert crop["water_cluster"]["oxygen_ids"] == [3]
+    assert crop["water_cluster"]["missing"] == ["charge", "spin", "equilibrated_after_ps"]
+    water_candidates([frame], options | dict(nearest_oxygen_count=2), sources, 8)
+    short = crop["water_cluster"]
+    assert short["status"] == "insufficient_waters" and short["eligible_count"] == 1
+    assert short["search_radius_nm"] == 0.3 and "handoff" not in short
+    with pytest.raises(ValueError, match="without fixed"):
+        water_candidates([frame], dict(nearest_oxygen_count=1, oxygen_ids=[0]), sources, 8)
     water_candidates([frame], options | dict(fixed_oxygen_id=0), sources, 8)
     assert crop["nearest_water"]["handoff"] == h
     for not_water_oxygen in (1, 7):
@@ -520,6 +530,38 @@ def test_nearest_water_uses_closest_site_and_topology_not_input_group_order():
     )
     with pytest.raises(ValueError, match="conflict"):
         water_candidates([frame], options | dict(symbols=["O"] * 8), sources, 8)
+
+
+def test_oxygen_rank_keeps_tie_and_reimages_whole_water_for_each_frame():
+    from chem_compute_md.interface import _vectors
+    from chem_compute_md.solvent_shell import snapshot_shell, water_candidates
+
+    request = dict(nearest_oxygen_count=1)
+    frames = []
+    for step, x in enumerate((0.96875, 0.96874)):
+        groups = [
+            dict(particle_ids=[i, i+1, i+2], symbols=["O", "H", "H"],
+                 positions_nm=[[o, 0, 0], [o+0.09375, 0, 0], [o, 0.09375, 0]])
+            for i, o in [(6, 0), (3, x), (0, 1.03125)]
+        ]
+        frame = dict(
+            whole_molecules=groups, cell_nm=2*np.eye(3), time_ps=float(step), step=step,
+            source_segment=0, source_frame=step, seed=11, joined_frame=step,
+        )
+        frame["shell"] = snapshot_shell(frame, dict(center=6, water_cluster=request), _vectors)
+        frames.append(frame)
+    water_candidates(frames, request, {0: "a"*64, 1: "b"*64}, 9)
+    first, second = [f["shell"]["water_cluster"] for f in frames]
+    assert first["oxygen_ids"] == [0] and first["boundary_gap_nm"] == 0
+    assert [r["oxygen_id"] for r in first["ranking"]] == [0, 3]
+    assert first["radius_source"] == "half_minimum_cell_height"
+    assert second["oxygen_ids"] == [3] and second["boundary_gap_nm"] == pytest.approx(0.00001)
+    # Nearest hydrogen images this group in the negative cell, but the
+    # oxygen and its two hydrogens belong together in the positive cell.
+    assert frames[1]["shell"]["positions_nm"][3][0] < 0
+    np.testing.assert_allclose(
+        second["frame"]["positions"][:3], frames[1]["whole_molecules"][1]["positions_nm"], atol=1e-14
+    )
 
 
 def test_frozen_monomers_keep_dimer_images_and_noncontiguous_ids():

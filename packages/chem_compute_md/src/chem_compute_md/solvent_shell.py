@@ -142,9 +142,11 @@ def shell_membership(spec, x, cell, groups, surface, vectors):
 
 def snapshot_shell(frame, spec, vectors):
     """Image each complete bonded group by its closest site to the declared center."""
-    center, radius = spec["center"], spec["radius_nm"]
+    center = spec["center"]
     cell = np.asarray(frame["cell_nm"])
-    if not 0 < radius <= 0.5 / np.linalg.norm(np.linalg.inv(cell), axis=0).max():
+    limit = float(0.5 / np.linalg.norm(np.linalg.inv(cell), axis=0).max())
+    radius = spec.get("radius_nm", limit)
+    if not 0 < radius <= limit:
         raise ValueError("shell radius exceeds half the minimum cell height")
     groups = frame["whole_molecules"]
     ids = [i for g in groups for i in g["particle_ids"]]
@@ -181,6 +183,8 @@ def snapshot_shell(frame, spec, vectors):
         positions_nm=whole[kept].tolist(),
         scope="Finite cluster of whole molecules by nearest atom to center; no periodic environment.",
     )
+    if "radius_nm" not in spec:
+        result["radius_source"] = "half_minimum_cell_height"
     if all("symbols" in group for group in groups):
         symbols = [symbol for group in groups for symbol in group["symbols"]]
         result["symbols"] = [symbols[i] for i in kept]
@@ -264,15 +268,58 @@ def shell_summary(
     )
 
 
+def _nearest_oxygens(frame, by_oxygen, count, candidate):
+    """Rank oxygens, not a water's closest site. Keep the whole oxygen image."""
+    from .interface import _vectors
+
+    crop = frame["shell"]
+    positions = np.array(crop["positions_nm"], dtype=float)
+    index = {i: j for j, i in enumerate(crop["particle_ids"])}
+    origin = positions[index[crop["center"]]]
+    cell = np.asarray(frame["cell_nm"])
+    distance = {}
+    if by_oxygen:
+        delta = positions[[index[i] for i in by_oxygen]] - origin
+        mic = _vectors(delta, cell)
+        for i, raw, vector in zip(by_oxygen, delta, mic, strict=True):
+            distance[i] = float(np.linalg.norm(vector))
+            # The closest hydrogen may be in a different periodic image.
+            positions[[index[j] for j in by_oxygen[i]["particle_ids"]]] += vector - raw
+    ranked = sorted(
+        (i for i in by_oxygen if distance[i] <= crop["radius_nm"]),
+        key=lambda i: (distance[i], by_oxygen[i]["particle_ids"]),
+    )
+    candidate.update(
+        selection="nearest_oxygen", requested_count=count, eligible_count=len(ranked),
+        time_ps=frame["time_ps"], step=frame["step"],
+        search_radius_nm=crop["radius_nm"],
+        radius_source=crop.get("radius_source", "explicit"),
+        ranking=[
+            dict(oxygen_id=i, particle_ids=by_oxygen[i]["particle_ids"], oxygen_distance_nm=distance[i])
+            for i in ranked[:count + 1]
+        ],
+        boundary_gap_nm=(
+            distance[ranked[count]] - distance[ranked[count - 1]] if len(ranked) > count else None
+        ),
+    )
+    return ranked[:count], positions.tolist()
+
+
 def water_candidates(frames, request, sources, atoms):
     """Isolated center + nearest water or explicit whole waters; never infer state."""
     from ase.data import atomic_numbers
 
     pair = []
-    targets = request.get("oxygen_ids")
-    if targets is not None and (
-        not targets or len(set(targets)) != len(targets)
-        or any(type(i) is not int or i < 0 for i in targets)
+    count = request.get("nearest_oxygen_count")
+    if count is not None and (
+        type(count) is not int or count < 1 or "oxygen_ids" in request
+        or {"fixed_oxygen_id", "frozen_monomers", "scan_changes"}.intersection(request)
+    ):
+        raise ValueError("nearest_oxygen_count needs a positive count without fixed oxygen IDs")
+    explicit = request.get("oxygen_ids")
+    if explicit is not None and (
+        not explicit or len(set(explicit)) != len(explicit)
+        or any(type(i) is not int or i < 0 for i in explicit)
         or {"fixed_oxygen_id", "frozen_monomers", "scan_changes"}.intersection(request)
     ):
         raise ValueError("water_cluster needs distinct oxygen IDs and its own cluster state")
@@ -284,15 +331,19 @@ def water_candidates(frames, request, sources, atoms):
     for frame in frames:
         crop = frame["shell"]
         ids = crop["particle_ids"]
-        candidate = crop["water_cluster" if targets is not None else "nearest_water"] = {}
+        cluster = explicit is not None or count is not None
+        positions = crop["positions_nm"]
+        candidate = crop["water_cluster" if cluster else "nearest_water"] = {}
         segment = frame["source_segment"]
         source = (
             f"{sources[segment + 1]}:seed={frame['seed']}:segment={segment}:"
             f"frame={frame['source_frame']}:topology={sources[0]}"
         )
-        if targets is not None:
+        if cluster:
+            if explicit is not None:
+                candidate["oxygen_ids"] = explicit
             candidate.update(
-                oxygen_ids=targets, source=source, center=crop["center"],
+                source=source, center=crop["center"],
                 scope="Finite cluster in center-relative images; no periodic environment.",
             )
         fixed = request.get("fixed_oxygen_id")
@@ -316,7 +367,7 @@ def water_candidates(frames, request, sources, atoms):
             if g is not central
             and sorted(elements[i] for i in g["particle_ids"]) == ["H", "H", "O"]
         ]
-        if targets is None and (len(frames) == 2 or request.get("scan_changes")):
+        if not cluster and (len(frames) == 2 or request.get("scan_changes")):
             pair.append({
                 tuple(sorted(g["particle_ids"])): next(i for i in g["particle_ids"] if elements[i] == "O")
                 for g in waters
@@ -329,10 +380,17 @@ def water_candidates(frames, request, sources, atoms):
             if not waters:
                 candidate.update(status="requested_water_not_in_shell")
                 continue
-        if targets is not None:
+        if cluster:
             by_oxygen = {
                 i: g for g in waters for i in g["particle_ids"] if elements[i] == "O"
             }
+            targets = explicit
+            if count is not None:
+                targets, positions = _nearest_oxygens(frame, by_oxygen, count, candidate)
+                if len(targets) < count:
+                    candidate.update(status="insufficient_waters")
+                    continue
+                candidate["oxygen_ids"] = targets
             unmatched = [i for i in targets if i not in by_oxygen]
             if unmatched:
                 candidate.update(status="unmatched_water_oxygen_ids", unmatched=unmatched)
@@ -363,7 +421,7 @@ def water_candidates(frames, request, sources, atoms):
             cell=frame["cell_nm"],
             particle_ids=selected,
             symbols=[elements[i] for i in selected],
-            positions=[p for i, p in zip(ids, crop["positions_nm"], strict=True) if i in keep],
+            positions=[p for i, p in zip(ids, positions, strict=True) if i in keep],
         )
         if missing or sample["time_ps"] < request["equilibrated_after_ps"]:
             candidate.update(length_unit="nm", frame=sample)

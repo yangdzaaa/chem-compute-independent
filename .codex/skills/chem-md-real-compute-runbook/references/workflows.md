@@ -454,6 +454,8 @@ OpenMM 8.6 的 [DCDReporter](https://github.com/openmm/openmm/blob/master/wrappe
 
 `status=candidate` 时，直接把其中的 `handoff` 作为 `chem_compute_campaign_plan_followups` 的 `task.handoff`（`task_family=md_interface`），不要再改抄坐标或换算单位。逐帧核对 `source` 中的轨迹段和坐标拓扑 SHA-256、种子及零基段号/帧号；保留力场拓扑与人工衍生说明，坐标文件摘要本身不能证明化学身份。只生成非周期 PySCF 候选，不执行量化。
 
+**只知道中心水，取最近几颗完整水。** 复用已有分子 MSD 参数和指定帧 `extract`，加 `"shell":{"center":0,"water_cluster":{"nearest_oxygen_count":3}}`（0 仅示意，换为中心水氧的全局编号）。用 `fields=["indexed_snapshots.shell.water_cluster"]`。按该帧中心原子至各水氧的最小镜像距离排序，整水取氧所在周期像；中心不是氧时不是 O–O 距离。无需先查邻居编号。不传半径时仅搜索最小盒高的一半，此为几何上限而非第一壳半径；显式 `radius_nm` 按氧距限选。不足时 `insufficient_waters` 不补齐。读 `ranking` 的 `oxygen_distance_nm`、整组粒子号、首个落选者与 `boundary_gap_nm`（无候补则为空）；近等距保留差值，等距按最小粒子号破同分，不能据此断言唯一近邻。每帧重新排序，若要跟踪同一组则改用 `oxygen_ids`，两种模式互斥。重新核对电子态和坐标，不能因帧号相同就复用另一组水的能量。
+
 **给水对再加几颗完整近邻做量化。** 从同一帧 `shell.members` 与已核实的元素表辨认目标水氧，按全局零基 ID 传 `shell.water_cluster.oxygen_ids`，包含水对的另一颗和所需近邻，不包含中心所在分子。这里的壳按指定中心到任一原子的最小镜像距离定义，不自动并入另一侧的近邻。使用已核实的 OpenMM 元素或显式 `topology_symbols`。用 `fields=["indexed_snapshots.shell.water_cluster"]` 回读。若目标是氢、孤立氧或壳外水，核对 `unmatched`，不导出残缺簇。入选分子沿用整壳周期像，原子按拓扑顺序排列。缺少电子态时只读 `frame`（nm）、`waters` 及 `source`；为整个孤立簇单独声明 `charge`、`spin`（2S）与 `equilibrated_after_ps`，才将 `handoff` 原样交给 `md_interface` 预览。不能沿用二聚体的电子态或分片能量公式，不代表整个周期体系。
 
 **固定同一对水跨帧比较。** 在同一条已核实的轨迹上保持 `shell.center` 和半径不变。用首帧选中的 `water.particle_ids` 在 `water_shell_change` 中匹配整组，取其 `oxygen_id`（不是最近的氢），传给 `shell.nearest_water.fixed_oxygen_id` 后重取两帧。检查 `selection="fixed_water"` 和两组完整粒子 ID；这会替代逐帧最近排名，不改变壳层进出统计。若指定编号不对应壳内另一颗完整水的氧，返回 `requested_water_not_in_shell`，不替换、不扩大半径。对每帧分别做下述冻结比较；若未固定且最近水换人，两帧能量差不是同一对水的变化。
