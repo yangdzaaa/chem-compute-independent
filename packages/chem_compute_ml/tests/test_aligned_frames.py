@@ -2603,3 +2603,57 @@ def test_reweighting_needs_observed_metals_and_disjoint_training_frames(monkeypa
     assert bad["advice"]["action"] == "reduce_group_weight_and_retain_alternatives"
     assert bad["decision_weight"] is None and good["advice"] is None
     assert good["advice_withheld_reason"] == "not_persistently_above_limit"
+
+
+def test_matrix_separates_model_limits_from_missing_spin_and_counts_qualified_votes(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "chem_compute_core/tests"))
+    from _mcp_router_helpers import load_mcp_module
+
+    evidence = load_mcp_module("mcp_campaign_tools").chem_compute_campaign_evidence_matrix
+    rows = batch()["aligned_frames"]
+    for row in rows:
+        row.update(model_version=row["ml"]["weight_ref"], force_spread=.2)
+        row["dft"]["independent_label"] = True
+    rows[1]["ml"].update(applicability=dict(explicit_spin_control="unsupported"))
+    rows[1]["ml"]["forces_ev_per_angstrom"][2][2] = 100
+    rows[2]["ml"]["status"] = "failed"
+    del rows[3]["ml"]["magnetic_state"]
+    rows[4]["ml"].update(optimizer_steps=2, optimizer_converged=False)
+    rows[5]["ml"].update(optimizer_steps=2, optimizer_converged=True)
+    plan = dict(edges=[.1], holdout_metals=["Cu"], group="all",
+                max_component_rmse=.1, min_parents=2, rule_id="fixed")
+
+    def matrix(pool):
+        result = evidence(dict(validation=dict(frames=pool, calibration=plan)))
+        assert result["status"] == "partial"
+        return result["validation"]
+
+    pool = [*rows, rows[0], rows[1]]
+    raw = matrix(pool)
+    frames = raw["frames"]
+    assert frames[0]["observation_id"] == frames[1]["observation_id"] == "frame-0"
+    assert [f["weight_ref"] for f in frames[:2]] == ["m1", "m2"]
+    assert frames[1]["reason"] == frames[3]["reason"] == "unverified_magnetic_state"
+    assert frames[1]["state_review"]["magnetic_state"] == "unsupported_by_model_route"
+    assert frames[3]["state_review"]["magnetic_state"] == "check_state_and_model_capability_evidence"
+    assert frames[2]["status"] == "not_evaluated" and frames[4]["status"] == "compared"
+    assert frames[1]["groups"]["all"]["component_rmse"] > 30  # diagnostic only
+    first, second = raw["calibration"]["records"]
+    assert first["parents"] == 2 and raw["calibration"]["repeated_observations"] == 1
+    assert second["parents"] == 1 and second["excluded_unverified_rows"] == 3
+    assert second["mean_rmse"] == frames[5]["groups"]["all"]["component_rmse"]
+    assert second["advice"] is None
+    empty = matrix([rows[1]])["calibration"]
+    assert empty["status"] == "insufficient_evidence"
+    assert empty["records"][0]["parents"] == 0 and empty["records"][0]["mean_rmse"] is None
+
+    for row in rows:
+        row.update(endpoint=True, stable_substrate=[0])
+        row["dft"].update(site="top", dissociated=False)
+        row["ml"].update(site="top", dissociated=False)
+    rows[5]["ml"]["site"] = "bridge"
+    review = matrix(pool)
+    assert review["frames"][4]["state_review"]["optimization"] == "not_converged"
+    assert review["frames"][4]["site_correct"] is None
+    assert review["independent_endpoints"]["site_correct"] == dict(n=2, accuracy=.5)
+    assert review["endpoint_observations"]["site_correct"]["repeated"] == 1

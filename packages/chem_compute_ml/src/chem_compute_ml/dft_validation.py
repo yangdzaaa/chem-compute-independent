@@ -1555,9 +1555,9 @@ def _calibration(rows, frames, plan):
         or missing_group_label(plan["rule_id"])
     ):
         raise ValueError("invalid_group_error_rule")
-    bins = defaultdict(lambda: defaultdict(list))
+    bins = defaultdict(dict)
     methods = {}
-    unverified = set()
+    unverified = defaultdict(int)
     conditions: dict[tuple[str, str, str | None, str, int], tuple[object, ...]] = {}
     mixed_conditions = set()
     other_metals = set()
@@ -1610,15 +1610,18 @@ def _calibration(rows, frames, plan):
             raise ValueError("calibration_method_conflict")
         if not aligned:
             unsupported.add(key)
-        rmse = result["groups"][plan["group"]]["component_rmse"]
-        if "ml" in row and (
-            frame_state_issue(row["ml"], row["dft"])
-            or result.get("status", "compared") != "compared"
-        ):
-            unverified.add(key)
         state = tuple(dft.get(field) for field in STATE_FIELDS)
         if conditions.setdefault(key, state) != state:
             mixed_conditions.add(key)
+        # Keep the split links and veto reweighting, but not the error of a
+        # diagnostic-only row. It must not claim the key of a later valid vote.
+        if result.get("status", "compared") != "compared" or (
+            "ml" in row and frame_state_issue(row["ml"], row["dft"])
+        ):
+            unverified[key] += 1
+            bins.setdefault(key, {})
+            continue
+        rmse = result["groups"][plan["group"]]["component_rmse"]
         # A relabelled replay must not move an observation to a different bin
         # or alter the mean error of its parent. Check state before deduplication.
         identity = (key[0], unit.dft_observation_key)
@@ -1629,7 +1632,7 @@ def _calibration(rows, frames, plan):
             repeated += 1
             continue
         observed[identity] = value
-        bins[key][parent].append(rmse)
+        bins[key].setdefault(parent, []).append(rmse)
     # Compare like bins without pooling their errors. A single parent family
     # spanning two metal names cannot serve as a second validation domain.
     support = defaultdict(set)
@@ -1692,14 +1695,15 @@ def _calibration(rows, frames, plan):
                 decision_state_verified=reason not in {
                     "unverified_state_or_reference", "mixed_electronic_conditions",
                 },
-                parent_rmse_range=[min(errors), max(errors)],
+                parent_rmse_range=[min(errors), max(errors)] if errors else None,
                 bin=index,
                 parents=len(errors),
-                mean_rmse=float(np.mean(errors)),
+                excluded_unverified_rows=unverified.get(key, 0),
+                mean_rmse=float(np.mean(errors)) if errors else None,
             )
         )
     return {
-        "status": "descriptive" if records else "insufficient_evidence",
+        "status": "descriptive" if any(bins.values()) else "insufficient_evidence",
         "edges": edges.tolist(),
         "records": records,
         "holdout_metals": sorted(set(plan["holdout_metals"])),
@@ -1767,6 +1771,26 @@ def _endpoint_accuracy(
     )
 
 
+def _state_review(ml, issue):
+    """Separate a route limitation from a missing declaration; neither grants a score."""
+    review = {}
+    if issue == "unverified_ml_endpoint_convergence":
+        review["optimization"] = (
+            "not_converged" if ml.get("optimizer_converged") is False else "convergence_evidence_missing"
+        )
+    if issue in ("unverified_ml_endpoint_convergence", "unverified_magnetic_state"):
+        app, caps = ml.get("applicability", {}), ml.get("state_capabilities", {})
+        if any(scope.get(key) == "unsupported" for scope in (app, caps)
+               for key in ("explicit_spin_control", "magnetic_state_control")):
+            review["magnetic_state"] = "unsupported_by_model_route"
+            review["next_step"] = "use_spin_conditioned_model_or_dft_not_metadata_backfill"
+        elif "magnetic_state_uncontrolled" in app.get("limitations", ()):
+            review["magnetic_state"] = "uncontrolled_in_this_run"
+        elif issue == "unverified_magnetic_state":
+            review["magnetic_state"] = "check_state_and_model_capability_evidence"
+    return review
+
+
 def validate_predictions(data):
     frames = []
     for row in data.get("frames", []):
@@ -1779,6 +1803,8 @@ def validate_predictions(data):
                 row["ml"], row["dft"], require_metadata=False, endpoint=row.get("endpoint") is True,
             )
             if issue:
+                if review := _state_review(row["ml"], issue):
+                    metrics["state_review"] = review
                 if row.get("endpoint"):
                     withhold_endpoint_scores(metrics)
                 elif not descriptive_comparison(issue, row["dft"]):
@@ -1795,6 +1821,13 @@ def validate_predictions(data):
                     "reason": str(exc),
                 }
             )
+    # The candidate alone is ambiguous when multiple models share a DFT frame.
+    for row, frame in zip(data.get("frames", []), frames, strict=True):
+        if isinstance(row, dict):
+            for source, key in ((row, "model_version"), (row.get("ml"), "weight_ref"),
+                                (row.get("dft"), "observation_id")):
+                if isinstance(source, dict) and is_identifier(source.get(key)):
+                    frame[key] = source[key]
     accuracy = {}
     observations = {}
     for key in ("site_correct", "dissociated_correct"):
