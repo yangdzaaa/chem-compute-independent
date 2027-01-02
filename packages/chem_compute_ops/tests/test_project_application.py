@@ -1590,3 +1590,58 @@ def test_workbench_recovery_replays_one_child_across_mcp(application, engine):
         assert rows[child]["lineage"]["parent_calculation_id"] == rows["timed"]["calculation_id"]
         assert rows[child]["can_submit"] and not rows[child].get("job_ids")
         assert snapshots() == before
+
+
+def test_native_mlip_analysis_refreshes_only_bound_historical_review(application, monkeypatch):
+    app, _, root, _ = application
+    args = {
+        "project_root": str(root), "workdir": str(root), "remote_workdir": "/fixture",
+        "engine": "ml", "input_file": "batch.json", "task_id": "mock", "execution_mode": "assist",
+        "mlip_collection_review": {"structure_file_review": {"status": "matched"}},
+        "structure_file_review": {"status": "matched"}, "historical_status": "fake",
+    }
+    files = {
+        "batch.json.results.jsonl": {"status": "completed", "candidate_id": "A", "energy_ev": 0},
+        "batch.json.summary.json": {"status": "completed", "task_count": 1, "status_counts": {"completed": 1}},
+    }
+    identity = {}
+    for name, document in files.items():
+        (root / name).write_text(json.dumps(document))
+        identity[name] = file_identity(root / name)
+    operations = {}
+    record = {"output_origin": "collected", "output_identity": identity, "operation_results": operations}
+    monkeypatch.setattr("chem_compute_ops.project_execution.latest_task", lambda _: record)
+
+    def reopen():
+        result = app.execute_action("analyze", args)
+        assert result["analysis_reused"] == ("analyze" in operations)
+        assert result["scientific_qualification_passed"] is False
+        assert result["result"]["archive_review"]["structure_file_review"] == "not_checked"
+        operations["analyze"] = result
+        return result["mlip_collection_review"]
+
+    missing = reopen()
+    assert missing == {"scope": "historical_collection", "binding": "unavailable"}
+    changed = {"status": "unverified", "failure_class": "mlip_batch_structure_digest_mismatch",
+               "structure_index_zero_based": 0}
+    receipt = {"status": "partial", "historical_status": "completed", "structure_file_review": changed,
+               "output_origin": "collected", "output_identity": identity}
+    operations["collect"] = receipt
+    old = reopen()
+    assert old["binding"] == "bound" and old["scope"] == "historical_collection"
+    assert old["structure_file_review"] == changed and old["historical_status"] == "completed"
+    assert old["status"] == "partial"
+    operations["collect"] = {**receipt, "status": "collected", "structure_file_review": {"status": "matched"}}
+    del operations["collect"]["historical_status"]
+    current = reopen()
+    assert current["structure_file_review"] == {"status": "matched"} and "historical_status" not in current
+    for mismatch in ({"output_origin": "local_import"}, {"output_identity": {}},
+                     {"output_identity": {**identity, "extra.xyz": {"sha256": "b" * 64}}}):
+        operations["collect"] = {**receipt, **mismatch}
+        assert reopen() == missing
+    operations["collect"] = receipt
+    record["output_origin"] = "local_import"
+    assert reopen() == missing
+    record["output_origin"] = "collected"
+    del operations["collect"]
+    assert reopen() == missing

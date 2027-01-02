@@ -1175,6 +1175,21 @@ class ProjectExecutionRuntime:
             if current != observed:
                 return _blocked("output_changed_during_analysis:" + name)
         parser_contract = result.get("parser_contract") or "project-engine-analysis.v1"
+        if arguments.get("engine") == "ml" and str(parser_contract).startswith("mlip.batch-results."):
+            # Archive analysis can be reused; its collection provenance cannot.
+            # Always replace the overlay from this call's task snapshot, never
+            # caller options or an earlier analysis of the same output bytes.
+            review: JsonDict = {"scope": "historical_collection", "binding": "unavailable"}
+            receipt = (record.get("operation_results") or {}).get("collect")
+            if (collection is None and isinstance(receipt, dict)
+                    and record.get("output_origin") == receipt.get("output_origin") == "collected"
+                    and _signature(receipt.get("output_identity")) == _signature(identity)
+                    and isinstance(receipt.get("structure_file_review"), dict)):
+                review["binding"] = "bound"
+                for key in ("status", "structure_file_review", "historical_status"):
+                    if key in receipt:
+                        review[key] = deepcopy(receipt[key])
+            result["mlip_collection_review"] = review
         return compact_analysis_payload({**result, "output_identity": identity, "output_origin": source.get("output_origin"),
                 "output_collected": True, "integrity_passed": True,
                 "parser_contract": parser_contract,
