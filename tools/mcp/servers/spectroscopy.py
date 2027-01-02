@@ -328,7 +328,7 @@ def _selected_ir_plot(result):
         datasets.append(dict(
             dataset_id=f"calc-{i}", x_unit="cm^-1", y_unit=unit,
             label=(f"{i} · mode {curve['mode_1based']}/{curve['total_modes']} · "
-                   f"{curve['raw']:.1f} cm^-1 · {curve['km_mol']:.3g} km/mol"),
+                   f"{curve['raw']:.1f} cm⁻¹ · {curve['km_mol']:.3g} km/mol"),
             style=dict(width_pt=2, dash="solid" if i == 1 else "dash"),
             points=[dict(x=x, y=y) for x, y in curve["xy"]],
             source=dict(source_ref=dict(path=curve["path"]), source_sha256=curve["sha256"],
@@ -337,10 +337,11 @@ def _selected_ir_plot(result):
     high = max(s["peak_height"] for s in result["spectra"]) or 1
     plot = ScientificPlot(
         figure_id="ir-selected-theory", kind="spectrum", datasets=datasets,
-        title=f"Computed IR only · selected modes · unscaled · FWHM {result['fwhm_cm1']:g} cm^-1",
+        title=f"Computed IR only · selected modes · unscaled · FWHM {result['fwhm_cm1']:g} cm⁻¹",
         x_axis=dict(label="Wavenumber", unit="cm^-1", reverse=True),
         y_axis=dict(label="Unweighted density", unit=unit, bounds=[-.04*high, 1.35*high]),
         style=dict(frame="full", legend_position="upper left",
+                   tick_font=dict(size_pt=18, family="DejaVu Sans"),
                    legend_font=dict(size_pt=14, family="DejaVu Sans"),
                    axis_font=dict(size_pt=14, family="DejaVu Sans"),
                    title_font=dict(size_pt=14, family="DejaVu Sans")),
@@ -606,6 +607,7 @@ def _ir_overlay(trace, samples, positions, scale, conversion):
                           x_axis=dict(label="Wavenumber", unit="cm^-1", reverse=True),
                           y_axis=dict(label="CSV and theory scaled separately", unit="relative", bounds=[low, high]),
                           style=dict(frame="full", legend_position="upper left",
+                                     tick_font=dict(size_pt=18, family="DejaVu Sans"),
                                      legend_font=dict(size_pt=15 if conversion else 11, family="DejaVu Sans"),
                                      axis_font=dict(size_pt=15, family="DejaVu Sans"),
                                      title_font=dict(size_pt=14, family="DejaVu Sans")),

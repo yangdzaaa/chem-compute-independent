@@ -358,6 +358,7 @@ def test_experimental_ir_csv_retains_overlapping_candidates_and_raw_positions(tm
         assert "overlay_document" not in result
         doc = compare(**files, overlay=True)["overlay_document"]
         assert doc["style"]["frame"] == "full" and doc["x_axis"]["reverse"]
+        assert doc["style"]["tick_font"]["family"] == "DejaVu Sans"
         trace, first, second = doc["datasets"]
         assert [p["y"] for p in trace["points"]] == [0, .5, 0, 1, 0]
         assert trace["source"]["source_sha256"] == review["trace"]["sha256"]
@@ -378,6 +379,9 @@ def test_experimental_ir_csv_retains_overlapping_candidates_and_raw_positions(tm
         panel = wide["overlay_document"]
         assert panel["style"]["frame"] == "full" and panel["x_axis"]["reverse"]
         assert "Computed IR only" in panel["title"] and "selected modes" in panel["title"] and "unscaled" in panel["title"]
+        assert panel["style"]["tick_font"]["family"] == "DejaVu Sans"
+        assert "cm⁻¹" in panel["title"] and panel["x_axis"]["unit"] == "cm^-1"
+        assert all("cm⁻¹" in d["label"] and d["x_unit"] == "cm^-1" for d in panel["datasets"])
         for series, curve in zip(panel["datasets"], wide["spectra"], strict=True):
             params = series["source"]["spectrum_parameters"]
             assert series["source"]["source_sha256"] == curve["sha256"]
