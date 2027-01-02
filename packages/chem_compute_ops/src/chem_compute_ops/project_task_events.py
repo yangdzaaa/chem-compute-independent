@@ -836,7 +836,7 @@ def _save_task_event_locked(
     authority = tasks.read_task_authority(arguments)
     previous_payload = authority["payload"] if authority is not None else None
     previous = tasks._latest_from_payload(arguments, directory, project, previous_payload) or {}
-    if action == "adopt" and previous:
+    if previous and (action == "adopt" or (action == "analyze" and arguments.get("engine") == "pyscf")):
         raise ValueError("task_record_already_exists")
     if expected_event_id is not None and previous.get("event_id") != expected_event_id:
         raise ValueError("task_context_changed_during_operation")

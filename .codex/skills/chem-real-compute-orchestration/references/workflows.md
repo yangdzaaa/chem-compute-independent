@@ -110,6 +110,8 @@ if not solver.converged:
 print("Total energy (Hartree):", energy)
 ```
 
+**重开与手动登记。** `local_run_python_env` 的进程回执不是项目任务。先用 `chem_compute_project_tasks(view="results",engine="pyscf")` 核对任务和 `output_identity`（需要时用 `view="full"`）；命中后读原值，不按文件名重复导入。对尚未登记的单份外部 SCF 日志，用 `chem_compute_project_analyze` 传新 `task_id`、`engine="pyscf"`、项目内 `log_path` 和 `analyze_arguments`。其中 `expected_sha256` 取完整原始 stdout 的摘要（保存时不得截断或改行尾），`exit_code` 取原回执，`pyscf_fragment` 从原运行输入取 `atom`（上述 JSON 解码值）、`unit="Angstrom"`、`charge`、`spin`。只有日志没有这些依据时，不猜退出码，不声称已绑定。预览只检查参数；确认登记后 `execute=true` 对照打印坐标与电子态并记录已收敛的 SCF 观察，不启动 PySCF。用 `view="full"` 核对 `operation_results.analyze.analysis_result` 的源路径、版本和实际打印方法；不把外部导入算作新投递或自动验收。
+
 ### 优化到谐频
 
 以气相中性单重态水为例，若目标是低成本核查几何和振动模式，可在上述已核验的本地环境运行 PySCF 的 RHF/def2-SVP（不代替用户指定方法）。优化全部原子的笛卡尔坐标时，SciPy BFGS 用 Bohr，返回每一步的 SCF 总能量和解析梯度（Ha/Bohr）。逐步检查 SCF 收敛。用最终几何重新计算梯度并核对优化器退出原因；只达到迭代上限时保留几何和诊断，不判为极小值。

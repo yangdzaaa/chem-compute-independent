@@ -908,3 +908,66 @@ def test_reopen_partial_qe_archive_keeps_integrity_separate_from_original_exit(p
     monkeypatch.setattr(host, "_monitor_engine", lambda _: observation)
     call("monitor", **request)
     assert "qe_retention" not in call("tasks", task_id="surface")["task"]
+
+
+def test_project_imports_one_pinned_external_pyscf_observation(project):
+    import hashlib
+
+    server, base = project
+    root = Path(base["project_root"])
+    tools = server.build_tools("compute")
+
+    def invoke(name, **kw):
+        reply = server.invoke_mcp_tool("compute", "chem_compute_project_" + name, tools,
+                                      dict(project_root=str(root), task_id="water", engine="pyscf", **kw),
+                                      execution_mode="assist")
+        assert reply["call_status"] == "ok", reply.get("error")
+        return reply["payload"]
+
+    log = root / "water.log"
+    log.write_text("""PySCF version 2.15.1
+[INPUT] num. atoms = 3
+[INPUT] charge = 0
+[INPUT] spin (= nelec alpha-beta = 2S) = 0
+[INPUT]  1 O 0 0 0 AA
+[INPUT]  2 H 0.9572 0 0 AA
+[INPUT]  3 H -0.239 0.927 0 AA
+basis = sto-3g
+method = RKS
+XC functionals = PBE
+converged SCF energy = -75.22
+""")
+    fragment = dict(atom=[["O", [0, 0, 0]], ["H", [0.9572, 0, 0]], ["H", [-0.239, 0.927, 0]]],
+                    unit="Angstrom", charge=0, spin=0)
+    sha = hashlib.sha256(log.read_bytes()).hexdigest()
+    opts = dict(expected_sha256=sha, exit_code=0, pyscf_fragment=fragment)
+
+    def analyze(path="water.log", execute=True, **kwargs):
+        return invoke("analyze", log_path=path, analyze_arguments={**opts, **kwargs}, execute=execute)
+
+    assert analyze(execute=False)["status"] == "planned"
+    outside = root.parent / "water.log"
+    copyfile(log, outside)
+    assert "log_path_outside_project" in analyze(str(outside))["blockers"]
+    assert "pyscf_output_changed" in analyze(expected_sha256="1" * 64)["blockers"]
+    assert "pyscf_pinned_successful_log_required" in analyze(exit_code=1)["blockers"]
+    partial = root / "partial.log"
+    partial.write_text(log.read_text().split("converged SCF energy")[0])
+    assert "missing_or_ambiguous_termination" in analyze(
+        partial.name, expected_sha256=hashlib.sha256(partial.read_bytes()).hexdigest()
+    )["blockers"]
+    for change, code in ((dict(spin=2), "state"), (dict(atom=fragment["atom"][::-1]), "geometry")):
+        assert f"pyscf_input_{code}_mismatch" in analyze(pyscf_fragment={**fragment, **change})["blockers"]
+    result = analyze()
+    assert result["status"] == "ok" and not result["can_promote_to_success"]
+    assert "task_record_already_exists" in analyze()["blockers"]
+    card = invoke("tasks", view="results")["task"]
+    assert card["task_record_ref"] == result["task_record_ref"]
+    assert card["output_origin"] == "local_import" and not card["job_ids"]
+    assert card["assessment_status"] == "not_evaluated" and card["metrics"]["energy_hartree"] == -75.22
+    log.write_text("replaced")
+    saved = invoke("tasks", view="full")["task"]
+    assert not saved.get("calculation_id") and saved["output_identity"]["water.log"]["sha256"] == sha
+    info = saved["operation_results"]["analyze"]["analysis_result"]
+    assert info["printed_model"] == {"basis": "sto-3g", "method": "RKS", "xc": "PBE"}
+    assert info["printed_input_check"] == "matched" and info["pyscf_fragment"] == fragment

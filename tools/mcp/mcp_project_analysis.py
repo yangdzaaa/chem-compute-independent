@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 from pathlib import Path
 
@@ -119,6 +120,87 @@ def _analyze_orca_output(
     )
 
 
+def _import_pyscf_observation(
+    arguments: JsonDict, *, project_root: Path, task_id: str, workdir: Path,
+    backend: str, execute_requested: bool,
+) -> JsonDict:
+    """Record one externally run SCF observation, never a project launch."""
+    from chem_compute_campaign.external_observation import OutputFile, fragment_hash, observe
+    from output_identity import verified_output_snapshot
+
+    def receipt(status: str, *blockers: str, **extra: object) -> JsonDict:
+        return _project_facade_projection(
+            action="analyze", project_root=project_root, task_id=task_id, workdir=workdir,
+            engine="pyscf", backend=backend, execute_requested=execute_requested,
+            execution_allowed=not blockers,
+            delegated={"status": status, "blockers": list(blockers), "execution_performed": status == "ok"},
+            extra=extra,
+        )
+
+    if (backend != "local" or arguments.get("analysis_kind") not in (None, "log")
+            or any(arguments.get(k) for k in ("remote_workdir", "parser", "vasp_output_dir",
+                                              "gaussian_log_name", "artifact_names"))):
+        return receipt("blocked", "pyscf_existing_local_log_required")
+    path, problem = _project_facade_resolve_local_path(
+        arguments.get("log_path"), project_root=project_root, field="log_path"
+    )
+    if problem:
+        return receipt("blocked", *problem["blockers"])
+    if path is None or not path.is_file():
+        return receipt("blocked", "pyscf_log_path_required")
+    opts = arguments.get("analyze_arguments") or {}
+    if (set(opts) != {"expected_sha256", "exit_code", "pyscf_fragment"}
+            or not re.fullmatch("[a-f0-9]{64}", str(opts["expected_sha256"]))
+            or type(opts["exit_code"]) is not int or opts["exit_code"] != 0):
+        return receipt("blocked", "pyscf_pinned_successful_log_required")
+    fragment = opts["pyscf_fragment"]
+    if (not isinstance(fragment, dict) or set(fragment) != {"atom", "unit", "charge", "spin"}
+            or fragment["unit"] != "Angstrom" or type(fragment["charge"]) is not int
+            or type(fragment["spin"]) is not int or not isinstance(fragment["atom"], list)
+            or not fragment["atom"] or not all(
+                isinstance(row, list) and len(row) == 2 and isinstance(row[0], str)
+                and isinstance(row[1], list) and len(row[1]) == 3
+                and all(type(v) in (int, float) and abs(v) < math.inf for v in row[1])
+                for row in fragment["atom"])):
+        return receipt("blocked", "pyscf_fragment_invalid")
+    if not execute_requested:
+        return receipt("planned", next_step="仅检查导入参数。execute=true 核对外部日志并登记观察, 不运行 PySCF。")
+    digest = fragment_hash(fragment)
+    try:
+        with verified_output_snapshot([path], max_total_bytes=16 * 1024 * 1024) as snapshot:
+            source = snapshot.directory / path.name
+            if snapshot.identity[path.name]["sha256"] != opts["expected_sha256"]:
+                raise ValueError("pyscf_output_changed")
+            raw = source.read_bytes()
+            versions = re.findall(rb"^PySCF version ([0-9.]+)\s*$", raw, re.M)
+            if len(versions) != 1 or b"SCF not converged" in raw:
+                raise ValueError("pyscf_single_record_required")
+            file = OutputFile(path=str(source), sha256=opts["expected_sha256"],
+                              fragment_sha256=digest, exit_code=opts["exit_code"])
+            row = observe({"pyscf": file}, {"pyscf": digest}, len(fragment["atom"]), pyscf_fragment=fragment)["pyscf"]
+            if (row["printed_input_check"] != "matched"
+                    or not {"method", "basis"} <= row["printed_model"].keys()):
+                raise ValueError("pyscf_printed_input_required")
+    except (ValueError, OSError) as exc:
+        code = str(exc)
+        return receipt("blocked", code if re.fullmatch(
+            r"(?:pyscf_|output_)[a-z0-9_]+|missing_or_ambiguous_termination|unique_finite_energy_required", code
+        ) else "pyscf_observation_unavailable")
+    return receipt(
+        "ok", output_identity=snapshot.identity, output_origin=snapshot.origin,
+        next_step="这是导入的外部 SCF 观察, 不是项目启动的计算或已验收结果。用 chem_compute_project_tasks 复查。",
+        parser_contract="pyscf.external_observation.v1", parser_parameters={"fragment_sha256": digest},
+        source_mode="real.local", output_collected=True, output_parsed=True, integrity_passed=True,
+        analysis_result={
+            "analysis_kind": "log", "source_project_path": path.relative_to(project_root).as_posix(),
+            "energy_hartree": row["source_value"], "energy_scope": "external_converged_scf",
+            "pyscf_version": versions[0].decode(), "printed_input_check": row["printed_input_check"],
+            "printed_model": row["printed_model"], "pyscf_fragment": fragment,
+            "reported_exit_code": opts["exit_code"], "scientific_qualification": False,
+        },
+    )
+
+
 def _infer_analyze_backend(arguments: JsonDict, engine: str | None) -> str:
     """Default to local analysis when the caller points at existing local output.
 
@@ -129,7 +211,7 @@ def _infer_analyze_backend(arguments: JsonDict, engine: str | None) -> str:
 
     if optional_string(arguments.get("remote_workdir")):
         return "remote"
-    if engine == "orca":
+    if engine in {"orca", "pyscf"}:
         return "local"
     if engine == "vasp":
         output_dir = optional_string(arguments.get("vasp_output_dir"))
@@ -241,6 +323,9 @@ def chem_compute_project_analyze(arguments: JsonDict, *, engine_call, native_app
                 }
             },
         )
+    if engine == "pyscf":
+        return _import_pyscf_observation(arguments, project_root=project_root, task_id=task_id,
+                                         workdir=workdir, backend=backend, execute_requested=execute_requested)
     if engine == "orca":
         return _analyze_orca_output(arguments, project_root=project_root, task_id=task_id,
                                     workdir=workdir, backend=backend, execute_requested=execute_requested)

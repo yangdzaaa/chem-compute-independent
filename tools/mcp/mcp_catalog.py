@@ -959,7 +959,11 @@ def project_action_tools(_handlers, native_output_definitions, native_output_sch
             description=(
                 "Run one bounded MD energy/MSD/RDF analysis with cluster GROMACS, parse a Gaussian "
                 "log or local ORCA output (log_path, FINAL energy), or inspect collected VASP outputs/DOS, then return "
-                "non-promoting observations plus scientific warnings. For a batch, replace task_id "
+                "non-promoting observations plus scientific warnings. PySCF 单点能: import one external "
+                "local log with a new task_id, log_path and analyze_arguments (expected_sha256, exit_code=0, "
+                "pyscf_fragment={atom:[[symbol,[x,y,z]],...],unit:'Angstrom',charge,spin:2S}). "
+                "execute=true records a verified observation only, never starts a calculation. "
+                "Reopen with project_tasks view=results. For a batch, replace task_id "
                 "with local_outputs mapping task IDs to project-local files or directories. "
                 "Check review_task_ids against saved records before retrying unverified writes."
             ),
@@ -986,7 +990,7 @@ def project_action_tools(_handlers, native_output_definitions, native_output_sch
                         "additionalProperties": {"type": "string", "minLength": 1},
                         "description": "One engine per batch. VASP directories or Gaussian/ORCA logs inside project_root. Preview by default. execute=true parses and records each independently. Use view=results via project_tasks to read the saved results.",
                     },
-                    "engine": {"type": "string", "enum": ["md", "gaussian", "orca", "vasp"]},
+                    "engine": {"type": "string", "enum": ["md", "gaussian", "orca", "pyscf", "vasp"]},
                     "receipt_detail": {
                         "type": "string", "enum": ["summary", "full"],
                         "default": "summary",

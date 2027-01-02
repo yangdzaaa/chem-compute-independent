@@ -160,6 +160,9 @@ def _early_failure(action: Any, arguments: dict[str, Any], execute: Any, error: 
 def _finish(action: Any, call_arguments: Any, result: dict[str, Any]) -> Any:
     if result.get("recording_error"):
         return {**result, "workbench_projection_error": "task_record_not_committed"}
+    if action == "analyze" and call_arguments.get("engine") == "pyscf" and not result.get("task_record_ref"):
+        # Never replace a workbench projection with a refused external import.
+        return result
     # Project cards are omitted by compact delivery. Surface only the continuation
     # from this receipt, leaving any operation-specific guidance in place.
     card = result.get("task_card")
@@ -493,6 +496,9 @@ def _project_retained_assessment(result: JsonDict, saved: JsonDict) -> None:
 
 
 def _commit_execution_result(action: Any, hydrated: Any, result: dict[str, Any], record: Any, reservation: Any, retained_pin: Any) -> Any:
+    if action == "analyze" and hydrated.get("engine") == "pyscf" and result.get("status") != "ok":
+        # An unbound external log is not a failed job or a task reservation.
+        return result
     if action == "assess" and "original_species_metric_eligible" in result:
         result["project_original_species_metric_eligible"] = False
     if action == "submit" and (
@@ -784,6 +790,11 @@ def project_task_call(handler: Any, *, action_name: str | None = None) -> Any:
                 hydrated, record = tasks.hydrate_task(arguments, revise_unsubmitted=True)
             else:
                 hydrated, record = tasks.hydrate_task(arguments)
+            if action == "analyze" and hydrated.get("engine") == "pyscf" and record:
+                return _blocked_projection(action, hydrated, {
+                    "status": "blocked", "blockers": ["task_record_already_exists"],
+                    "next_step": "该任务已登记。请先用 chem_compute_project_tasks 查看原记录, 不要重复导入。",
+                }, execution_mode=mode)
             # A project-relative log is an explicit local selection. Never
             # replace it with a later download if this task was requeued.
             if (action == "analyze" and not arguments.get("parse") and arguments.get("log_path")
