@@ -383,7 +383,7 @@ def _ddcosmo_template(fragment, model):
     ))
 
 
-def gas_structure_preview(raw, conditions, params):
+def gas_structure_preview(raw, conditions, params, *, read):
     """A single printed RHF geometry, not an inferred ensemble or a solvent free energy."""
     try:
         text = raw.decode().replace("\r\n", "\n")
@@ -416,7 +416,7 @@ def gas_structure_preview(raw, conditions, params):
         return dict(**result, parameters_template=dict(
             **pin, exit_code=None, electronic_model=dict(**model, solvation_model=None, epsilon=None),
         ))
-    if (not isinstance(params, dict) or set(params) != {*pin, "exit_code", "electronic_model"}
+    if (not isinstance(params, dict) or set(params) - {"solvent_source"} != {*pin, "exit_code", "electronic_model"}
             or any(params[k] != v for k, v in pin.items())
             or type(params["exit_code"]) is not int or params["exit_code"] != 0):
         return dict(**result, reason="pyscf_pinned_successful_final_geometry_required")
@@ -427,7 +427,41 @@ def gas_structure_preview(raw, conditions, params):
         target = _ddcosmo_model(target)
     except ValueError as exc:
         return dict(**result, reason=str(exc))
-    return dict(**result, electronic_model=target, run_template=_ddcosmo_template(fragment, target))
+    result.update(electronic_model=target, fragment_sha256=pin["fragment_sha256"])
+    if "solvent_source" not in params:
+        return dict(**result, run_template=_ddcosmo_template(fragment, target),
+                    solvent_source_template=dict(path=None, expected_sha256=None, exit_code=None))
+    # An offered log replaces, never accompanies, a suggestion to compute again.
+    source = params["solvent_source"]
+    if not isinstance(source, dict) or not isinstance(source.get("path"), str) or set(source) - {
+        "path", "expected_sha256", "exit_code",
+    }:
+        return dict(**result, reason="pyscf_solvent_source_required")
+    exit_code = source.get("exit_code")
+    if exit_code is not None and (type(exit_code) is not int or exit_code != 0):
+        return dict(**result, reason="pyscf_single_point_failed")
+    lookup = source.get("expected_sha256") is None or exit_code is None
+    try:
+        if lookup:
+            solvent_raw, digest = read(source["path"])
+            if source.get("expected_sha256") not in (None, digest):
+                raise ValueError("pyscf_single_point_revision_mismatch")
+            solvent = _ddcosmo_log(solvent_raw.decode(), fragment, target)
+        else:
+            solvent = _point_observation(read, source, fragment, target)
+        if solvent["version"] != point["version"]:
+            raise ValueError("same_version_pyscf_outputs_required")
+    except ValueError as exc:
+        reason = str(exc) if re.fullmatch(r"[a-z_]+", str(exc)) else "invalid_pyscf_solvent_output"
+        return dict(**result, reason=reason)
+    if lookup:
+        return dict(**result, reason="pyscf_pinned_solvent_receipt_required",
+                    solvent_source_template=dict(path=source["path"], expected_sha256=digest, exit_code=exit_code))
+    return dict(**result, electronic_comparison=dict(
+        quantity="fixed_geometry_electronic_energy_only", scientifically_qualified=False,
+        population_inferred=False, gas_point=dict(**point, sha256=pin["expected_sha256"]), water_point=solvent,
+        water_minus_gas_kj_mol=(solvent["energy_hartree"] - point["energy_hartree"]) * _JMOL / 1000,
+    ))
 
 
 def solvent_pair(preview, policy, read):

@@ -11384,8 +11384,6 @@ def test_candidate_electronic_differences_do_not_promote_a_missing_path(analysis
 def test_research_single_gas_geometry_to_water_sp_is_a_pinned_preview(analysis):
     from pathlib import Path
 
-    from chem_compute_campaign.pyscf_ensemble import _ddcosmo_log
-
     root, call = analysis
     trans, cis = _formic_rrho_inputs(root)["species"]["formic"]["conformers"]
 
@@ -11395,7 +11393,11 @@ def test_research_single_gas_geometry_to_water_sp_is_a_pinned_preview(analysis):
                     available_resources=dict(log_path=log, **options))
         assert not plan["side_effects_executed"] and not plan["plan"]["steps"]
         assert "热修正不是水相结果" in plan["next_action"]
-        return plan["analysis_handoff"]["single_point_preview"]
+        preview = plan["analysis_handoff"]["single_point_preview"]
+        assert plan["analysis_handoff"]["comparison_performed"] == ("electronic_comparison" in preview)
+        if "electronic_comparison" in preview:
+            assert "无需重算" in plan["next_action"] and "不是溶剂化自由能" in plan["next_action"]
+        return preview
 
     first = inspect(trans["path"])
     assert first["pyscf_fragment"] == trans["pyscf_fragment"] and first["atom_map"] == list(range(5))
@@ -11415,7 +11417,46 @@ def test_research_single_gas_geometry_to_water_sp_is_a_pinned_preview(analysis):
     assert model == dict(method="RHF", basis="6-31g*", solvation_model="ddCOSMO", epsilon=78.4)
     # Cross-check against the independently archived solvent SCF, without executing any submitted code.
     old = (Path(__file__).parent / "fixtures/pyscf/trans-ddcosmo.txt").read_text()
-    assert _ddcosmo_log(old, fragment, model)["energy_hartree"] == pytest.approx(-188.769286617769, abs=1e-10)
+    (root / "solvent.log").write_text(old)
+    probe = dict(params, solvent_source={"path": "solvent.log"})
+    lookup = inspect(trans["path"], parameters=probe)
+    assert "run_template" not in lookup and "electronic_comparison" not in lookup
+    pinned = lookup["solvent_source_template"]
+    assert pinned == dict(path="solvent.log", expected_sha256=hashlib.sha256(old.encode()).hexdigest(), exit_code=None)
+    assert result["solvent_source_template"]["path"] is None
+    pinned["exit_code"] = 0
+    probe["solvent_source"] = pinned
+    matched = inspect(trans["path"], parameters=probe)
+    assert "run_template" not in matched and matched["thermal_correction_reused"] is False
+    delta = matched["electronic_comparison"]
+    assert delta["quantity"] == "fixed_geometry_electronic_energy_only"
+    assert delta["water_point"]["sha256"] == pinned["expected_sha256"]
+    assert delta["water_point"]["energy_hartree"] == pytest.approx(-188.769286617769, abs=1e-10)
+    assert delta["gas_point"]["energy_hartree"] == pytest.approx(-188.760879155342, abs=1e-10)
+    assert delta["water_minus_gas_kj_mol"] == pytest.approx((-188.769286617769+188.760879155342)*2625.49964)
+    assert not delta["population_inferred"] and not delta["scientifically_qualified"]
+
+    def blocked(reason):
+        review = inspect(trans["path"], parameters=probe)
+        assert review["reason"] == reason
+        assert "run_template" not in review and "electronic_comparison" not in review
+
+    probe["solvent_source"] = {"path": "missing.log"}
+    blocked("local_solvent_log_unreadable")
+    probe["solvent_source"] = {"path": "solvent.log", "exit_code": 1}
+    blocked("pyscf_single_point_failed")
+    probe["solvent_source"] = pinned
+    pinned["exit_code"] = 1
+    blocked("pyscf_single_point_failed")
+    pinned["exit_code"] = 0
+    params["electronic_model"]["epsilon"] = 40
+    blocked("pyscf_ddcosmo_settings_unconfirmed")
+    params["electronic_model"]["epsilon"] = 78.4
+    other = (Path(__file__).parent / "fixtures/pyscf/cis-ddcosmo.txt").read_bytes()
+    (root / "solvent.log").write_bytes(other)
+    blocked("pyscf_single_point_revision_mismatch")
+    pinned["expected_sha256"] = hashlib.sha256(other).hexdigest()
+    blocked("pyscf_input_geometry_mismatch")
     assert "run_template" not in inspect(cis["path"], parameters=params)
     params["electronic_model"]["basis"] = "def2-svp"
     assert "run_template" not in inspect(trans["path"], parameters=params)

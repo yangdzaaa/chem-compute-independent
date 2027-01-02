@@ -158,6 +158,19 @@ def _gas_workload_handoff(scope: JsonDict, engine: str | None, *, inventory: boo
     }
 
 
+def _read_solvent_receipt(files, path):
+    if not path.lower().endswith((".log", ".out")):
+        raise ValueError("local_solvent_log_required")
+    try:
+        with files.open_binary(path) as stream:
+            raw = stream.read(16 * 1024 * 1024 + 1)
+    except (ValueError, OSError) as exc:
+        raise ValueError("local_solvent_log_unreadable") from exc
+    if len(raw) > 16 * 1024 * 1024:
+        raise ValueError("solvent_log_size_limit")
+    return raw, hashlib.sha256(raw).hexdigest()
+
+
 def _pyscf_reported_conditions(raw: bytes, *, include_symmetry: bool = False, modes: bool = False) -> JsonDict:
     """Inventory only, never a fragment, success receipt or proof of a gas phase."""
     text = raw.decode("utf-8", errors="replace").replace("\r\n", "\n")
@@ -540,17 +553,28 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                             except ImportError:
                                 preview = {"reason": "pyscf_analysis_dependencies_missing"}
                             else:
-                                preview = gas_structure_preview(raw, conditions[label], scope.get("parameters"))
+                                preview = gas_structure_preview(
+                                    raw, conditions[label], scope.get("parameters"),
+                                    read=lambda name: _read_solvent_receipt(files, name),
+                                )
+                            if "electronic_comparison" in preview:
+                                advice = ("复用匹配回执,无需重算。water_minus_gas_kj_mol 是同一几何的水相减气相"
+                                          "单点电子能差,不是溶剂化自由能或布居。")
+                            elif isinstance(scope.get("parameters"), dict) and "solvent_source" in scope["parameters"]:
+                                advice = ("先按 reason 核对来源、同一几何和模型,有 solvent_source_template 时核实摘要、"
+                                          "填实际退出码重查。优先查找匹配回执,不重做气相优化。")
+                            else:
+                                advice = ("核实 ddCOSMO、水介电常数和原退出码后,按 parameters_template 填 parameters。"
+                                          "已有水相日志时优先在 parameters.solvent_source 给 path,再核实摘要与退出码。"
+                                          "run_template 仅预览,核实缺项、在途任务、环境和新目录,另获授权后才执行。")
                             return dict(
                                 independent_sources=routes, reported_conditions=conditions,
-                                single_point_preview=preview, comparison_performed=False,
+                                single_point_preview=preview, comparison_performed="electronic_comparison" in preview,
                                 next_action=(
                                     "核对原任务气相条件、正常退出、末帧与零基 atom_map。按原顺序固定气相几何,"
                                     "只复用结构、电荷、自旋和经确认的方法基组。气相电子能、频率与热修正不是水相结果;"
                                     "水相自由能另需对应优化、频率和统一温度与标准态。"
-                                    "若有 parameters_template,核实目标模型后填 solvation_model (现支持 ddCOSMO)、水介电常数及原退出码,"
-                                    "作为 parameters 连同原日志重查。若有 run_template,仅预览单点电子能任务,"
-                                    "先排查已有回执或在途任务,核实模型、环境和新工作目录,另获授权后才执行。"
+                                    + advice
                                 ),
                             )
                         continue
