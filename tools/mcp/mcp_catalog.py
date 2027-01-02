@@ -1495,7 +1495,8 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
             description=(
                 "Cantera 温扫: 固定进料下比较升温前后的净生成与消耗速率、反应通量、前因子扰动的敏感性。"
                 "进出口转化率与碳收率、恒电位电解法拉第效率 (FE): microkinetics schema=flow_review。"
-                "按电极面积比较 CO/H2 等产物分电流和电流密度差。"
+                "按分钟分段核对产物 FE、净增量与累计量。按电极面积比较 CO/H2 分电流和电流密度差。"
+                "电极的产率按几何面积或 ECSA 分别归一。"
                 "产物净生成量表与同窗电流积分, 分列 FE 和平均净速率。进出口摩尔流量、甲烷 CH4 转化率与 CO 碳收率核算。"
                 "分解反应通量 (reaction_flux), 区分反应灵敏度 (rate_sensitivity) 与控速步骤。"
                 " Plan follow-ups and evaluate gated handoffs. For scientific handoffs use a nonblank task_id"
@@ -1520,6 +1521,8 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
                 " flow_table.current_trace (CurrentTrace CSV, A/mA/uA) replaces charge_start_s, charge_end_s,"
                 " absolute_charge_c and charge_source. Keep collection endpoints. List IDs first with"
                 " flow_table.operation=list_conditions; then select condition_id and faradaic.charge_from=flow_table."
+                " For adjacent intervals use separate condition IDs sharing the charge source, not replicates;"
+                " compare net increments and integrated charge per window, never differences of cumulative FE."
                 " For two conditions compare window_mean_current with optional faradaic.electrode_area (cm2, basis,"
                 " source). With saved batch trace results use chem-reaction-kinetics Skill"
                 " scripts/check_batch_windows.py --currents first.json second.json; keep the unassigned charge gap."

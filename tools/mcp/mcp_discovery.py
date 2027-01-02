@@ -1061,12 +1061,15 @@ def _question_text(terms: list[str]) -> str:
             )
             if count:
                 question = re.sub(r"(?<=[一-鿿]) (?=smiles)", "", question)
+    # In a Chinese sampling window, the duration is observation data, not
+    # a tool identifier. Keep the unit and leave bare IDs and formulas intact.
+    question = re.sub(r"(?<=[前后每]) *[0-9]+(?:\.[0-9]+)? *(?=分钟|小时|秒钟)", ",", question)
     if len(terms) > 1 and re.search(r"是不是|是否|怎么|如何|为何|为什么|哪些|能不能|[吗呢?\uff1f]", question):
         question = re.sub(r"(?<=[一-鿿]) (?=[a-z0-9_])|(?<=[a-z0-9_⁺⁻₊₋+\u2212-]) (?=[一-鿿])", "", question)
     if " " in question or not re.search(r"[一-鿿]", question):
         return ""
     return re.sub(
-        r"能不能|不能|是否|怎么|怎样|如何|可以|需要|应该|已有|查看|检查|提取|支持|使用|推荐", " ", question
+        r"(?:怎么|怎样|如何)比较(?=[?\uff1f。]?$)|能不能|不能|是否|怎么|怎样|如何|可以|需要|应该|已有|查看|检查|提取|支持|使用|推荐", " ", question
     )
 
 

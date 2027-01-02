@@ -6,6 +6,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from errno import ENOSPC, EROFS
 from hashlib import sha256
+from itertools import count
 from threading import Barrier
 
 import jsonschema
@@ -1126,7 +1127,7 @@ def test_chinese_question_discovery_stdio(tmp_path):
     env = dict(CHEM_COMPUTE_PROJECT_ROOT=str(tmp_path), CHEM_COMPUTE_EVIDENCE_ROOT=str(tmp_path))
     with start_mcp_server("compute", env_overrides=env) as process:
         initialize_mcp(process)
-        ids = iter(range(2, 64))
+        ids = count(2)
 
         def search(**arguments):
             return call_mcp_tool(process, "chem_compute_list_tools", arguments, next(ids))
@@ -1139,6 +1140,15 @@ def test_chinese_question_discovery_stdio(tmp_path):
             "chem_compute_campaign_plan_followups"
         ]
         assert names(query.replace("H₂", "H₂⁺")) == names(query + "unknown_parameter") == []
+        flow = "chem_compute_campaign_plan_followups"
+        for q in ("前10分钟和后10分钟目标产物的 FE 是否相同\uff1f", "前 7 分钟与后 7 分钟产物的 FE 一样吗\uff1f",
+                  "前15分钟和后15分钟的法拉第效率一样吗\uff1f", "比较不同面积电极的单位面积产率",
+                  "几何面积和 ECSA 归一的产物速率能直接比较吗\uff1f"):
+            assert names(q)[0] == flow
+        for q in ("前10分钟和后10分钟跑步速度一样吗\uff1f", "不同面积农田的单位面积产量一样吗\uff1f",
+                  "不同面积房间怎么比较\uff1f", "前10分钟和后10分钟的 Fe 氧化态相同吗\uff1f",
+                  "前10分钟和后10分钟目标产物的 FE 是否相同\uff1funknown_parameter", "第10号原子的目标产物 FE 多少\uff1f"):
+            assert flow not in names(q)
         interface = ["md_analysis_interface"]
         assert names(question) == names("轨迹 离子 水分子 量化") == interface
         assert names("我想知道结构优化为什么卡住了\uff1f") == ["vasp_recovery_advice"]
