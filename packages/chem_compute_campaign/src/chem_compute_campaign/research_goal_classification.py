@@ -822,6 +822,12 @@ def _imaginary_mode_review(goal: str) -> bool:
 
 
 def _optimized_conformer_review(goal: str) -> bool:
+    if (re.search(r"末态|终态|优化后(?:的)?结构", goal)
+            and re.search(r"重合|重叠|重复|一样|相同", goal)
+            and re.search(r"重算|补算|复用|去重|合并", goal)
+            and not re.search(r"晶胞|周期|分子动力学|过渡态|轨道|电子态|自旋态|vasp|irc|gromacs|lammps", goal)
+            and not _new_quantum_run_requested(goal)):
+        return True
     return bool(
         re.search(r"构象|\bconformers?\b", goal)
         and re.search(r"优化(?:后的?)?(?:结果|结构|日志|输出)|\boptimi[sz](?:ed|ation) (?:structures|outputs|results|logs)\b", goal)

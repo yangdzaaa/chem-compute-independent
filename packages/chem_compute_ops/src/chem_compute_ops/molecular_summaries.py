@@ -437,6 +437,21 @@ def _qst2_pair(review, frames, graphs, policy):
                 next_action="review_angstrom_endpoints_and_qst2_route_not_path_or_ts_evidence")
 
 
+def _endpoint_modes(reader, raw, pin, row):
+    """Screen the selected post-Opt block, not frequencies from another step."""
+    import numpy as np
+    from chem_compute_core.molecular_irc import check_minimum_modes
+
+    if not row.get("progress", {}).get("frequency_count"):
+        return dict(status="not_seen", next_action="find_matching_frequency_before_preparing_one")
+    try:
+        stationary = reader(pin["path"], raw, segment_index=pin["segment_index"], irc_role="stationary")
+        check_minimum_modes(stationary, np.asarray(stationary["frames"][-1][1]), "endpoint")
+        return dict(status="complete_positive", count=len(stationary["frequencies_cm1"]))
+    except (ValueError, KeyError, TypeError, IndexError, OverflowError) as exc:
+        return dict(status="review_required", reason=str(exc))
+
+
 def _conformer_identity(service, rows, qst2=None):
     """Screen two final Opt frames; never promote graph isomorphism to an energy comparison."""
     from ase.data import chemical_symbols
@@ -478,7 +493,9 @@ def _conformer_identity(service, rows, qst2=None):
                 j = next(iter(graph[i]))
                 sites.append(dict(hydrogen=i, attached_to=j, element=chemical_symbols[z[j]]))
             review["frames"].append(dict(state=record["state"], hydrogen_sites=sites))
-            if qst2 is not None:
+            if qst2 is None:
+                review["frames"][-1].update(source=pin, minimum_modes=_endpoint_modes(reader, raw, pin, row))
+            else:
                 review["frames"][-1].update(atomnos=z, bonds=bonds, coordinates_angstrom=xyz, source=pin)
             graphs.append(graph)
             frames.append((z, xyz))
@@ -511,6 +528,9 @@ def _conformer_identity(service, rows, qst2=None):
             rmsd = _rmsd(*frames[0], [frames[1][1][i] for i in order])
             return dict(review, status="same_connectivity_candidate",
                         possible_left_to_right_map=order, possible_map_rmsd_angstrom=rmsd,
+                        # Numerical coincidence under one proper map is evidence;
+                        # a large RMSD under that map cannot rule out another symmetry.
+                        geometry_screen="coincident_candidate" if rmsd < 1e-6 else "review_symmetry_and_torsions",
                         next_action="check_stereochemistry_isotopes_model_and_symmetry_duplicates_before_ranking")
         heavy = [g.subgraph([i for i in g if g.nodes[i]["element"] != "H"]) for g in graphs]
         same_heavy = nx.vf2pp_is_isomorphic(*heavy, node_label="element")

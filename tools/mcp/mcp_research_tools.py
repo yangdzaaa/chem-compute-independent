@@ -818,10 +818,13 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
             "independent_sources": routes, "comparison_performed": False,
             "summary_request": {"operation": "output_summaries",
                                 "parameters": {"sources": list(routes.values()), "detail": "compact",
-                                               **({"conformer_identity_review": True} if identity else {})}},
+                                               **({"conformer_identity_review": True, "include_thermal_sources": True} if identity else {})}},
             "next_action": (
                 "用 summary_request 查看 conformer_identity_review 的终态连接和氢归属。不同连接按独立物种"
                 "复核,不合并布居;同连接仍需核对立体化学、同位素、重复结构、模型和驻点,不直接排序。"
+                "查 frames 的 minimum_modes 和 common_model_review (若有)。几何重合且条件核实一致才按一组保留两份来源,"
+                "不按文件数赋简并度;若需另一构象,先确认有可变构象并查其他起点。"
+                "仅缺频率先找匹配记录,没有才按独立代表补频率;已有完整正频先复用,虚频或证据异常先诊断。"
                 if identity else
                 "先调用 summary_request 分列读取两份结果。energy_hartree 是指定层级的电子能,不是自由能。"
                 "先核对物种、电荷、自旋、几何和方法/基组、介质及引擎约定;跨引擎不自动相减。"

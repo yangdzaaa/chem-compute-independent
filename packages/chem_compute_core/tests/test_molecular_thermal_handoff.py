@@ -10485,7 +10485,7 @@ def test_mixed_population_query_reviews_native_conditions_and_duplicate_geometry
     assert not identity["ranking_performed"] and identity["possible_map_rmsd_angstrom"] < 1e-6, identity
     common = same["common_model_review"]
     assert not common["differing_fields"] and "environment" in common["unconfirmed_fields"]
-    template = common["optimization_review_template"]
+    template = deepcopy(common["optimization_review_template"])
     assert template["operation"] == "output_summaries" and "output_path" not in template
     options = template["parameters"]["optimization_review"]
     for engine in ("gaussian", "orca"):
@@ -10499,6 +10499,19 @@ def test_mixed_population_query_reviews_native_conditions_and_duplicate_geometry
     verified = call(**template)
     assert verified["optimization_counts"] == {"ready": 2, "blocked": 0}, verified["rows"]
     assert not list(root.glob("mixed-check*"))
+    reuse = review("我有两个重合末态,是不是要全部重算")
+    assert "简并度" in reuse["next_action"] and "补频率" in reuse["next_action"]
+    pair = call(**reuse["summary_request"])
+    assert pair["common_model_review"] == common
+    matched = pair["conformer_identity_review"]
+    assert matched["geometry_screen"] == "coincident_candidate"
+    assert [f["source"] for f in matched["frames"]] == [r["thermal_source"] for r in verified["rows"]]
+    assert all(f["minimum_modes"] == dict(status="complete_positive", count=1) for f in matched["frames"])
+    (root / files["b"]).write_text(combined[files["b"]].replace("3500.00 cm", "-100.00 cm"))
+    flagged = call(**reuse["summary_request"])["conformer_identity_review"]
+    assert [f["minimum_modes"]["status"] for f in flagged["frames"]] == ["complete_positive", "review_required"]
+    assert not review("不要读取文件,两个末态重合需要重算吗")
+
     (root / files["b"]).write_text(combined[files["b"]].replace("SVP Opt", "SVP CPCM(Water) Opt"))
     assert call(**template)["rows"][1]["reason"] == "reviewed_source_revision_mismatch"
     changed = call(**handoff["summary_request"])["common_model_review"]
@@ -10884,8 +10897,11 @@ def test_research_optimization_pair_checks_hydrogen_sites_before_comparison(anal
     duplicate = inspect_pair()
     assert duplicate["status"] == "same_connectivity_candidate"
     assert duplicate["possible_map_rmsd_angstrom"] < 1e-6
+    assert duplicate["geometry_screen"] == "coincident_candidate"
+    assert all(f["minimum_modes"]["status"] == "not_seen" for f in duplicate["frames"])
     b.write_text(log((1.68, -.85), reorder=True))
     turn = inspect_pair()
+    assert turn["geometry_screen"] == "review_symmetry_and_torsions"
     assert turn["status"] == "same_connectivity_candidate" and turn["possible_map_rmsd_angstrom"] > .1
     b.write_text(b.read_text().replace("Optimization completed.", ""))
     assert inspect_pair()["status"] == "unresolved"
