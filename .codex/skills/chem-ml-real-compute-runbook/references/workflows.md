@@ -379,6 +379,20 @@ request["additional_batches"].append({**source, "labels": new_labels})
 
 ### 普通描述符 CSV 配静态吸附能（固定或成对弛豫基底）
 
+已有目录预审，避免逐个抄写静态 XML：仅在确认三方角色、单个孤立物参考和固定基底后，调用
+`vasp_real_adsorption_qualify` 的 `reference_review_only=true`，沿用已核对的三方及可选 clean_relaxation。
+明确传 substrate_indices_1based、isolated_reference_units=1、reference_state_ref、method_profile_ref、
+structure_package_ref。保存本次结果，不用匿名清单、局部候选或能量排序代替角色确认。
+
+在下例 ML 请求中保留 operation、reference_mode=frozen_slab、csv_path、expected_file_sha256、features、species；
+去掉其余字段，改加 `"reviewed_samples":{"000":{"receipt_path":"项目内复核 JSON 绝对路径",
+"expected_file_sha256":"复核文件摘要","atoms_1based":[2],"facet":"111","site_label":"top","coverage_ml":0.25}}`。
+CSV 必须含 rotation_group，task_id 对应已核对的 slab_adsorbate。多样本逐一绑定复核结果，须共用方法、
+参照声明和相同孤立物 XML 内容。按 sources 回查材料、方法与角色；基底弛豫仅供核对，不拿它的能量作差。
+工具核验各目录四文件摘要，只返回 static_request 草案，不产生标签。独立核实任务来源、材料分组、
+分子身份、位点和覆盖度后，才将 static_request 作为 request 另交同一入口读取 XML。
+下例能量口径不同于目录预审的原始总能，不能把预审数字当标签；来源摘要也不等于执行授权。
+
 已有 electronic-post 的完整 study 时直接用 `matrix_regression_v1`。只有几何等普通
 描述符和静态 VASP XML 时可改用下例，不需要 DOS。项目 CSV 表头举例：
 `sample_id,task_id,material_id,parent_id,radius,radius_unit`，例如

@@ -88,7 +88,12 @@ from pydantic import ValidationError
 
 from servers.authorization import AuthorizationTicketRootPolicyError, resolve_project_root
 from servers.ml_adsorption_panel import AdsorptionPanel, adsorption_panel
-from servers.ml_adsorption_table import AdsorptionTable, adsorption_table
+from servers.ml_adsorption_table import (
+    AdsorptionTable,
+    ReviewedAdsorptionTable,
+    adsorption_table,
+    reviewed_table_request,
+)
 from servers.ml_collected_feedback import tools as collected_feedback_tools
 from servers.ml_data import _check_dataset_paths, _dataset_schema
 from servers.ml_feedback import tools as feedback_tools
@@ -384,6 +389,10 @@ def tools() -> list[ToolSpec]:
                 "Default fixed_cell or per_material with in_plane_axes_1based; unstrained_clean by material "
                 "is needed only for matched-strain regression in per_material mode. Review CSV and "
                 "regression_request for grouped_regression_v1; no training or activity inference."
+                " For request preparation only, adsorption_table_v1 with frozen_slab, species, features, CSV "
+                "and reviewed_samples keyed by sample ID (receipt_path, expected_file_sha256, atoms_1based, "
+                "facet, site_label, coverage_ml) reuses explicit vasp_real_adsorption_qualify reference reviews, "
+                "not archive hypotheses. Confirm the returned static_request before separate XML checks."
                 " adsorption_panel_v1 joins pinned detailed metal-site studies keyed by CHON formula, "
                 "with facets keyed by substrate_id. Choose disjoint descriptors and one or more objectives. "
                 "For NOH (H on O) vs NHO (H on N), set hydrogen_contact_max_angstrom for a unique contact "
@@ -807,7 +816,7 @@ def _evaluation_schema() -> JsonDict:
     endpoints = {"type": "array", "minItems": 1, "maxItems": 32, "items": ContrastEndpoint.model_json_schema()}
     for model in (
         GroupedRegression, EmtRefit, MatrixRegression, StudyRegression, PredictGrouped, FeatureExplanation, GroupedParity, ElectronicTable, VaspTrajectoryLabels,
-        MultiobjectiveFit, MultiobjectivePredict, SparseMultiobjective, SparseAdsorptionTable, ContrastTable, AdsorptionTable, AdsorptionPanel,
+        MultiobjectiveFit, MultiobjectivePredict, SparseMultiobjective, SparseAdsorptionTable, ContrastTable, AdsorptionTable, ReviewedAdsorptionTable, AdsorptionPanel,
     ):
         regression = _dataset_schema("request", model)
         if model in (GroupedRegression, PredictGrouped):
@@ -1153,6 +1162,9 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                 if operation == "adsorption_panel_v1":
                     return _preview_result(operation, mode, receipt=adsorption_panel(project, raw))
                 if operation == "adsorption_table_v1":
+                    if "reviewed_samples" in raw:
+                        handoff = reviewed_table_request(project, ReviewedAdsorptionTable.model_validate(raw))
+                        return _preview_result(operation, mode, receipt=handoff)
                     return _preview_result(operation, mode, receipt=adsorption_table(project, raw))
                 if operation == "electronic_table_v1":
                     return _preview_result(operation, mode, receipt=saved_table(project, raw))

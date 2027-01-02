@@ -354,3 +354,55 @@ def test_static_energy_roles_require_executed_cutoff_and_equivalent_slab_grid(
             assert "clean_method_mismatch:kpoints" in result["message"]
     update(clean, 4, echoed=True)
     assert "missing_executed_ENCUT" in ml(request)["message"]
+
+
+def test_pinned_review_only_prepares_static_request(
+    workflow: tuple[Path, Invoke, Invoke, Invoke], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import json
+
+    root, ml, _, _ = workflow
+    table = _case(root, monkeypatch)
+    pair = table["samples"]["003"]
+    path = Path(table["csv_path"])
+    header, first = path.read_text().splitlines()[:2]
+    path.write_text(header + ",rotation_group\n" + first + ",Cu-top\n")
+    obs = {}
+    for role, xml in (("slab_adsorbate", pair["adsorbed"]), ("clean_slab", pair["clean"]),
+                      ("isolated_adsorbate", table["isolated"])):
+        folder = root / role
+        folder.mkdir()
+        hashes = {}
+        for file in ("POSCAR", "CONTCAR", "vasprun.xml", "OUTCAR"):
+            blob = (root / xml["path"]).read_bytes() if file == "vasprun.xml" else file.encode()
+            (folder / file).write_bytes(blob)
+            hashes[file] = sha256(blob).hexdigest()
+        obs[role] = dict(
+            output_directory=str(folder), task_id=xml["task_id"], counts=[1, 1] if role == "slab_adsorbate" else [1],
+            geometry_evidence="static", parser_blockers=["authorized_execution_evidence_required"],
+            poscar_sha256=hashes.pop("POSCAR"), contcar_sha256=hashes.pop("CONTCAR"), output_sha256=hashes,
+        )
+    review = root / "review.json"
+    review.write_text(json.dumps(dict(
+        status="review", tool="vasp_real_adsorption_qualify", reference_review_only=True, observations=obs,
+        method_review=dict(blockers=[]), clean_geometry_transfer=dict(status="not_declared"),
+        missing_for_absolute=[], supplied_without_energy=[],
+        declared_basis=dict(method_profile_ref="PE", reference_state_ref="H", structure_package_ref="Cu",
+                            isolated_reference_units=1),
+        covered_partition=dict(status="declared_rows_only", substrate_indices_1based=[1], remaining_atoms={"H": 1}),
+    )))
+    item = dict(receipt_path=str(review), expected_file_sha256=sha256(review.read_bytes()).hexdigest(),
+                atoms_1based=[2], facet="111", site_label="top", coverage_ml=.25)
+    query = dict(operation="adsorption_table_v1", reference_mode="frozen_slab", features=table["features"],
+                 csv_path=str(path), expected_file_sha256=sha256(path.read_bytes()).hexdigest(),
+                 species=["H"], reviewed_samples={"003": item})
+    handoff = ml(query)["receipt"]
+    assert "rows" not in handoff and "regression_request" not in handoff
+    prepared = handoff["static_request"]
+    assert prepared["samples"]["003"]["clean"]["source_sha256"] == pair["clean"]["source_sha256"]
+    assert ml(prepared)["receipt"]["rows"][0]["delta_e_ev"] == -3
+    item["atoms_1based"] = [1]
+    assert "reviewed_atom_partition_mismatch" in ml(query)["message"]
+    item["atoms_1based"] = [2]
+    (root / "clean_slab" / "OUTCAR").write_text("changed")
+    assert "source_hash_mismatch" in ml(query)["message"]

@@ -18,7 +18,7 @@ from chem_compute_ml.split_calibration import components
 from pydantic import BaseModel, ConfigDict, Field
 
 from servers.ml_data import _check_dataset_paths
-from servers.ml_reopen import read_table
+from servers.ml_reopen import SavedRegression, _read_project_json, read_table
 
 
 class StaticEnergy(BaseModel):
@@ -508,3 +508,105 @@ def adsorption_table(
               "Unstrained reference status declared, not proven. Equal ML need not imply equal areal density. "
               "Not a free energy, energy per molecule or atom, activity, model validation or selection.",
     )
+
+
+class ReviewedPair(SavedRegression):
+    """Explicit site and adsorbate mapping for one reviewed static triple."""
+
+    atoms_1based: list[Annotated[int, Field(ge=1)]] = Field(min_length=1, max_length=128)
+    facet: ExactIdentifier
+    site_label: ExactIdentifier
+    coverage_ml: float = Field(gt=0, allow_inf_nan=False)
+
+
+class ReviewedAdsorptionTable(CsvReference):
+    """Request preparation only. One shared isolated cell per covered cell."""
+
+    operation: Literal["adsorption_table_v1"]
+    reference_mode: Literal["frozen_slab"]
+    species: list[ExactIdentifier] = Field(min_length=1, max_length=128)
+    features: list[Column] = Field(min_length=1, max_length=64)
+    reviewed_samples: dict[ExactIdentifier, ReviewedPair] = Field(min_length=1, max_length=64)
+
+
+def reviewed_table_request(project: Path, spec: ReviewedAdsorptionTable) -> JsonDict:
+    """Bind reviewed roles, not review energies. Reuse the normal XML entry point separately."""
+    from chem_compute_vasp.electronic_descriptors import unchanged, verified_file
+
+    entries, _ = _parse(spec.features, spec, read_table(project, spec), [])
+    if len(entries) != len(spec.reviewed_samples) or {e["sample_id"] for e in entries} != spec.reviewed_samples.keys():
+        raise ValueError("adsorption_csv_sample_mismatch")
+    samples: JsonDict = {}
+    sources: JsonDict = {}
+    stamps = []
+    isolated: JsonDict | None = None
+    protocol: tuple[str, str, str] | None = None
+    covered: set[str] = set()
+    roles = {"slab_adsorbate", "clean_slab", "isolated_adsorbate"}
+    remaining = 512_000_000
+    for entry in entries:
+        sid = entry["sample_id"]
+        pin = spec.reviewed_samples[sid]
+        data = _read_project_json(project, pin)
+        if "result" in data and data.get("call_status") == "ok":
+            data = data["result"]
+        if not isinstance(data, dict) or not all(isinstance(data.get(k), dict) for k in (
+            "observations", "declared_basis", "covered_partition", "method_review", "clean_geometry_transfer",
+        )) or (data.get("tool") != "vasp_real_adsorption_qualify"
+                or data.get("status") != "review" or data.get("reference_review_only") is not True
+                or data.get("missing_for_absolute") != [] or data.get("supplied_without_energy") != []
+                or data.get("method_review", {}).get("blockers") != []):
+            raise ValueError("complete_compatible_reference_review_required:" + sid)
+        obs = data["observations"]
+        basis = data["declared_basis"]
+        partition = data["covered_partition"]
+        if (not roles <= obs.keys() or not all(isinstance(row, dict) for row in obs.values())
+                or type(basis.get("isolated_reference_units")) is not int or basis["isolated_reference_units"] != 1
+                or not all(is_identifier(basis.get(k)) for k in ("method_profile_ref", "reference_state_ref", "structure_package_ref"))
+                or data.get("clean_geometry_transfer", {}).get("status") != ("matched" if "clean_relaxation" in obs else "not_declared")):
+            raise ValueError("confirmed_static_roles_and_unit_basis_required:" + sid)
+        if (entry.get("task_id") != obs["slab_adsorbate"]["task_id"]
+                or not all(is_identifier(entry.get(k)) for k in ("material_id", "parent_id", "rotation_group"))):
+            raise ValueError("adsorption_descriptor_identity_mismatch:" + sid)
+        indices = set(pin.atoms_1based)
+        count = sum(obs["slab_adsorbate"]["counts"])
+        if (partition.get("status") != "declared_rows_only" or partition["remaining_atoms"] != Counter(spec.species)
+                or len(indices) != len(spec.species) or len(indices) != len(pin.atoms_1based)
+                or count != len(indices) + len(partition["substrate_indices_1based"])
+                or sorted([*indices, *partition["substrate_indices_1based"]]) != list(range(1, count + 1))):
+            raise ValueError("reviewed_atom_partition_mismatch:" + sid)
+        linked = {}
+        for role in sorted(roles | ({"clean_relaxation"} & obs.keys())):
+            row = obs[role]
+            mode = "ionic_converged" if role == "clean_relaxation" else "static"
+            if row["geometry_evidence"] != mode or set(row["parser_blockers"]) - {"authorized_execution_evidence_required"}:
+                raise ValueError(f"unverified_review_role:{sid}:{role}")
+            task = row["task_id"]
+            for name, sha in (("POSCAR", row["poscar_sha256"]), ("CONTCAR", row["contcar_sha256"]),
+                              ("OUTCAR", row["output_sha256"]["OUTCAR"]), ("vasprun.xml", row["output_sha256"]["vasprun.xml"])):
+                path = str(Path(row["output_directory"]) / name)
+                _check_dataset_paths(project, {path})
+                ref = StaticEnergy(task_id=task, path=path, source_sha256=sha).model_dump()
+                stamp = verified_file(project, ref, min(remaining, 128_000_000), incremental=True)
+                remaining -= stamp[1][2]
+                stamps.append(stamp)
+                if name == "vasprun.xml":
+                    linked[role] = ref
+        xml = linked["slab_adsorbate"]["source_sha256"]
+        if xml in covered or entry.get("source_sha256", xml).lower() != xml:
+            raise ValueError("reviewed_duplicate_or_mismatched_covered_source:" + sid)
+        covered.add(xml)
+        gas = linked["isolated_adsorbate"]
+        current = (basis["reference_state_ref"], basis["method_profile_ref"], gas["source_sha256"])
+        if protocol is not None and current != protocol:
+            raise ValueError("mixed_reviewed_reference_or_method:" + sid)
+        protocol, isolated = current, isolated or gas
+        samples[sid] = dict(adsorbed=linked["slab_adsorbate"], clean=linked["clean_slab"],
+                            **pin.model_dump(exclude={"receipt_path", "expected_file_sha256"}))
+        sources[sid] = dict(review_sha256=pin.expected_file_sha256, declared_basis=basis, roles=linked)
+    unchanged(stamps)
+    assert isolated is not None
+    request = AdsorptionTable(**spec.model_dump(exclude={"reviewed_samples"}), samples=samples, isolated=isolated)
+    return dict(static_request=request.model_dump(exclude_none=True), sources=sources,
+                scope="Request only. No labels or execution authentication. Check species, site, coverage, groups "
+                      "and method independently before replay. Only the separate XML checks can produce labels.")
