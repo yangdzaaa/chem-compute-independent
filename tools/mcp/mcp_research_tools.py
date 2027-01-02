@@ -323,6 +323,7 @@ def _conformer_search_preview(question: str, scope: JsonDict, *, minimum: bool, 
         reuse = "先查项目中同物种、同构象、同级同态的优化与频率回执,能复用则跳过筛选及已完成计算。"
         if stretch:
             followup += (
+                "先确认分子图包含目标键。单构象参考不代表常温谱;柔性分子应增加 num_conformers,逐个优化代表帧。"
                 "核实目标键和原子映射,按末帧各模式沿键的相对位移筛查,不按频率排序猜归属。"
                 "有两套可比模式可用 spectroscopy_broaden_ir 的 stretch_comparison 核对。"
                 "仅需位置时报告构象和方法下的未缩放谐频参考,非实验值,不必补算偶极。"
@@ -2122,6 +2123,17 @@ def _orchestrate_captured_research(arguments: JsonDict) -> JsonDict:
         "execution_skipped_reason": "analysis_handoff", "analysis_handoff": analysis_preview,
         "next_action": analysis_preview["next_action"],
     } if analysis_preview else {}
+    if (not analysis_preview and plan.research_task_kinds == ["molecular_minimum_review"]
+            and "分子式" in question and "smiles" not in question.casefold()
+            and "materials_or_structure_source" in plan.needs_information
+            and not plan.blockers and not plan.steps and not request.recipe_id
+            and not resources.keys() - {"project_root", "workspace_root", "backend"}
+            and resources.get("backend", "local") == "local"):
+        preview_fields["next_action"] = (
+            "分子式不能唯一确定结构。若已给明确化学名,先核实连接关系及目标键,将确认的单分子 SMILES "
+            "填入 available_resources.smiles 并沿用原问题,无需先写结构文件。仍有异构体歧义时先确认结构。"
+            "已有优化与振动结果先核实来源和条件;未确认振动模式前不能给出峰位。"
+        )
     try:
         _research_validate_step_scope(plan.steps, project_root)
     except (ValueError, OSError, TypeError) as exc:

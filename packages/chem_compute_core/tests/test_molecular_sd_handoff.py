@@ -1391,6 +1391,48 @@ def test_minimum_and_vibrations_from_one_smiles(structured_modeling):
     assert "analysis_handoff" not in ask("SMILES: CCO,已有日志,如何比较 O-H 伸缩?")
     assert "analysis_handoff" not in ask("SMILES: CCO,想算材料拉伸时的伸缩率")
 
+    # Formula alone does not distinguish ethanol from dimethyl ether.
+    question = "手上只有乙醇分子式\uff0c想估计常温气相下 O-H 伸缩峰在哪里\uff0c哪些现有结果能用\uff1f"
+    unknown = ask("只有分子式 C2H6O\uff0c想看 O-H 伸缩峰")
+    assert "analysis_handoff" not in unknown and "available_resources.smiles" in unknown["next_action"]
+    assert not unknown["side_effects_executed"] and "异构体" in unknown["next_action"]
+    assert "analysis_handoff" not in ask("分子式 C2H6O\uff0c比较已有日志的 O-H 伸缩峰", smiles="CCO")
+    # Agent resolves the explicit chemical name, not the molecular formula.
+    named = ask(question, smiles="CCO")
+    assert not named["side_effects_executed"] and not named["plan"]["steps"]
+    handoff = named["analysis_handoff"]
+    assert "先查项目" in handoff["next_action"] and "不代表常温谱" in handoff["next_action"]
+    search = handoff["search_template"]
+    result = invoke(search["server"], search["tool"], **dict(search["arguments"], num_conformers=20),
+                    output_path=str(root / "03_计算" / "alcohol.sdf"))
+    assert result["energy_scope"] == "converged_force_field_screening_not_gibbs"
+    preview = handoff["candidate_preview"]
+    settings = dict(result["candidate_preview_parameters"], multiplicity=1, rmsd_angstrom=.15, symmetry_aware=True)
+
+    def candidates(**overrides):
+        return invoke(preview["server"], preview["tool"], **preview["arguments"], project_root=str(root),
+                      source_path=result["output_receipt"]["project_relative_path"], engine="orca",
+                      output_stem="03_计算/oh", parameters=dict(settings, **overrides))
+
+    checked = candidates()
+    indices = checked["selection"]["frame_indices"]
+    assert 1 < len(indices) < checked["frame_count"]
+    decks = candidates(selection=checked["selection"], review_only=False,
+                       keywords="B3LYP def2-SVP TightSCF Opt Freq NoAutoStart", nprocs=1, maxcore_mb=512)
+    assert not decks["scientifically_qualified"]
+    for index, row in zip(indices, decks["candidates"], strict=True):
+        assert row["candidate_id"] == checked["candidates"][index]["candidate_id"]
+        artifact = row["artifact"]
+        plan = invoke("project", "chem_compute_project_prepare", project_root=str(root), task_id=f"oh-{index}",
+                      engine="orca", backend="local", task_family="opt_freq", input_path=artifact["path"],
+                      execute=False, receipt_detail="full",
+                      resources=dict(nodes=1, ntasks=1, mem="1G", partition="local", walltime="00:20:00"))
+        assert plan["status"] == "planned" and not plan["prepare_executed"]
+        assert plan["input_identity"][(root / artifact["path"]).name]["sha256"] == artifact["sha256"]
+        audit = plan["input_audit"]
+        assert audit["frequency_requested"] and audit["optimization_requested"] and not audit["solvent_requests"]
+        assert (audit["atom_count"], audit["charge"], audit["multiplicity"]) == (9, 0, 1)
+
 
 def test_mixed_archives_only_handoff_keeps_structure_and_frame_separate(structured_modeling):
     """One archived Gaussian log; ORCA and both coordinate files are synthetic."""

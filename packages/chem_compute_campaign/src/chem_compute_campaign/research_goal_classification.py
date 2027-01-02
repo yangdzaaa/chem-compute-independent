@@ -608,7 +608,10 @@ def _classify_goal(user_goal_text: str) -> _GoalClassification:
     if screen_ir:
         matches = [("conformer_screening", "molecular_system",
                     ("candidate_geometries", "conformer_population", "infrared_spectrum"))]
-    elif ("smiles" in goal and all(item[0] == "spectroscopy" for item in matches)
+    # A formula and a named vibration identify a property, not an isomer.
+    # A separately verified graph can be supplied as available_resources.smiles.
+    elif (("smiles" in goal or ("分子式" in goal and _explicit_bond_stretch(goal)))
+          and all(item[0] == "spectroscopy" for item in matches)
           and (infrared or _explicit_bond_stretch(goal))
           and re.search(r"峰|伸缩|\b(?:peaks?|bands?|stretch(?:ing)?)\b", goal)
           and not re.search(r"构象|实验|实测|日志|已有|同位素|氘|拉曼|\b(?:conformers?|measured|experimental|logs?|outputs?|isotope|raman)\b", goal)
