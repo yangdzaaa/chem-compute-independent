@@ -409,6 +409,28 @@ def test_experimental_ir_csv_retains_overlapping_candidates_and_raw_positions(tm
                 server="spectroscopy", tool="spectroscopy_broaden_ir", arguments={**args, **kw}),
                 next(ids))["result"]
 
+        def identify(question, table=source.name):
+            return call_mcp_tool(proc, "chem_compute_research_orchestrate", dict(
+                project_root=str(root), research_question=question,
+                available_resources=dict(local_outputs={"a": names[0], "b": table})), next(ids))
+
+        question = "110 附近的峰能证明是这种分子吗?"
+        assert "analysis_handoff" not in identify(question, names[1])
+        assert "analysis_handoff" not in identify("110 附近的拉曼峰能证明是这种分子吗?")
+        plan = identify(question)
+        handoff = plan["analysis_handoff"]
+        assert not plan["side_effects_executed"] and not handoff["comparison_performed"]
+        assert not handoff["identity_confirmed"] and handoff["instrument_resolution_cm1"] is None
+        template = handoff["comparison_template"]
+        assert template["tool"] == overlay["name"] and template["server"] == overlay["server"]
+        check = compare(**template["arguments"])
+        assert check["trace"] == handoff["independent_sources"]["trace"]
+        assert check["computed_positions"][0]["sha256"] == handoff["independent_sources"]["theory"]["sha256"]
+        assert [m["experimental"] for m in check["matches"]] == [110, 90]
+        assert check["frequency_scale"] == 1 and check["tolerance"] == 25
+        assert "computed_candidate_shared_by_experimental_peaks" in compare(
+            **{**template["arguments"], "tolerance": 32})["warnings"]
+
         def redraw(center):
             return call_mcp_tool(proc, "chem_compute_research_orchestrate", dict(
                 project_root=str(root), research_question=f"{center}附近那一峰的科研图能否直接重画?",

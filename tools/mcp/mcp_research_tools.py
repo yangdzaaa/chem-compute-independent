@@ -370,6 +370,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         _new_quantum_run_requested,
         _optimized_conformer_review,
         _peak_evidence_review,
+        _peak_identity_review,
         _peak_redraw,
         _peak_shift_inventory,
         _population_ir_review,
@@ -458,7 +459,8 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     )
     # A single-log question with several supplied files remains ambiguous.
     pair_ir = distinguish_ir and re.search(r"[两二2]种构象|\btwo conformers\b", question)
-    if batch and not irc and not reuse and not minima and not thermal_ir and not pair_ir and not re.search(
+    peak_identity = kind == "spectroscopy" and len(sources) == 2 and _peak_identity_review(question)
+    if batch and not (irc or reuse or minima or thermal_ir or pair_ir or peak_identity) and not re.search(
         r"分别|逐个|逐份|逐一|各自|这些|多份|一批|批量|所有|哪些文件|比较|对比|[两二三四五六七八九十0-9][份个]|"
         r"\b(?:each|these|both|compare|separately|logs|outputs|files)\b", question,
     ):
@@ -549,6 +551,32 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
             or scope.get("backend", "local") != "local"
             or ("log_path" in scope) == ("local_outputs" in scope)):
         return None
+    if peak_identity:
+        if (requested is not None or "engine" in scope or conflicts
+                or re.search(r"缩放|校正|容差|分辨率|±|\b(?:scale|resolution|tolerance)\b", question)):
+            return None
+        from servers.spectroscopy import _ir_csv, _ir_mode
+
+        files = {Path(v).suffix.lower(): v for v in sources.values() if isinstance(v, str)}
+        if set(files) != {".csv", ".json"}:
+            return None
+        try:
+            mode = _ir_mode(scope["project_root"], files[".json"])
+            _, trace, _ = _ir_csv(scope["project_root"], files[".csv"])
+        except (ValueError, KeyError, TypeError, OSError, OverflowError, RecursionError):
+            return None
+        return dict(
+            independent_sources=dict(trace=trace, theory=mode), comparison_performed=False,
+            identity_confirmed=False, instrument_resolution_cm1=None,
+            comparison_template=dict(server="spectroscopy", tool="spectroscopy_compare_experiment", arguments=dict(
+                computed_ir_files=[mode["path"]], experimental_csv=trace["path"], frequency_scale=1, tolerance=25,
+            )),
+            next_action=(
+                "先核实 CSV 是否实测红外、样品条件和回执分子。补 project_root,用 comparison_template "
+                "回查两份摘要与所有邻峰。默认未缩放、±25 cm⁻¹ 仅为候选筛查,请按独立依据复核容差与缩放。"
+                "采样间隔、理论显示线宽都不是仪器分辨率。单峰吻合不能证明身份,需核对其他特征峰与参照谱。"
+            ),
+        )
     if kind == "spectroscopy" and not batch and _peak_redraw(question):
         label, path = next(iter(sources.items()))
         if isinstance(path, str) and path.lower().endswith(".json") and requested is None:

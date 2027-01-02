@@ -584,7 +584,7 @@ def _classify_goal(user_goal_text: str) -> _GoalClassification:
         matches.append(("spectroscopy", "molecular_system", ("imaginary_mode_review",)))
     if not matches and _bond_mode_inventory(goal):
         matches.append(("spectroscopy", "molecular_system", ("stretch_identity",)))
-    if not matches and (_peak_evidence_review(goal) or _peak_redraw(goal)):
+    if not matches and (_peak_evidence_review(goal) or _peak_redraw(goal) or _peak_identity_review(goal)):
         matches.append(("spectroscopy", "molecular_system", ("peak_evidence_inventory",)))
     if not matches and _peak_shift_inventory(goal):
         matches.append(("spectroscopy", "molecular_system", ("spectral_peak_shift",)))
@@ -751,6 +751,16 @@ def _bond_mode_inventory(goal: str) -> bool:
         re.search(r"伸缩|(?<![a-z])(?:[chonspf]|cl|br)\s*[-\u2010-\u2014\u2212]\s*(?:[chonspf]|cl|br)(?![a-z])|\bstretch(?:ing)?\b", goal)
         and re.search(r"峰|振动|模式|\b(?:peaks?|modes?|bands?)\b", goal)
         and re.search(r"同一|相同|对应|配对|匹配|\b(?:same|match(?:ing)?|correspond\w*)\b", goal)
+        and not _new_quantum_run_requested(goal)
+    )
+
+
+def _peak_identity_review(goal: str) -> bool:
+    """A peak identification question alone does not specify the spectral channel."""
+    return bool(
+        re.search(r"\d\s*(?:cm\s*(?:⁻¹|\^?[-\u2212]1))?\s*附近", goal)
+        and "峰" in goal and re.search(r"说明|证明|确认|鉴定|判定|确定|归属", goal)
+        and not re.search(r"拉曼|衍射|核磁|色谱|质谱|\b(?:raman|xrd|nmr)\b", goal)
         and not _new_quantum_run_requested(goal)
     )
 
