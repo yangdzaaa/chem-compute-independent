@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Annotated, Literal
 
 from chem_compute_core.runtime_support import JsonDict
+from chem_compute_ml.active_learning import MlActiveLearningBridgeRequest
 from chem_compute_ml.electronic_table import project_table
 from chem_compute_ml.grouped_csv import (
     MAX_TABLE_BYTES,
@@ -233,6 +234,14 @@ class ResidualReview(BaseModel):
     label_tolerance: float | None = Field(default=None, ge=0)
 
 
+class ProspectiveGuard(SavedRegression):
+    """Pinned inputs for recomputing a family review, not caller-supplied verdicts."""
+
+    scope: Literal["out_of_fold", "independent_test"]
+    source_table: JoinedCsv | None = None
+    prospective_candidates: ProspectiveCsv
+
+
 class GroupedParity(SavedRegression):
     """Report retained OOF or independent predictions without fitting or running the estimator."""
 
@@ -332,7 +341,40 @@ def parity_report(project: Path, request: JsonDict) -> JsonDict:
             prospective_csv_review(batch, candidates, read_table(project, candidates))
             if isinstance(candidates, ProspectiveCsv) else prospective_review(batch, candidates)
         )
+        if isinstance(candidates, ProspectiveCsv):
+            review = report["prospective_review"]
+            review["candidate_pool_ref"] = digest({
+                "regression": options.expected_file_sha256, "pool": review["file_sha256"],
+                "records": review["records"],
+            })
+            review["prospective_guard"] = options.model_dump(
+                include=set(ProspectiveGuard.model_fields), exclude_none=True,
+            )
     return report
+
+
+def protect_prospective_round(
+    project: Path, pins: JsonDict, request: MlActiveLearningBridgeRequest,
+) -> MlActiveLearningBridgeRequest:
+    """Reopen both inputs. Only identity links, never held-out errors, inform the veto."""
+    from chem_compute_ml.round_budget import prospective_exclusions
+
+    guard = ProspectiveGuard.model_validate(pins)
+    review = parity_report(project, dict(operation="grouped_parity_v1", **guard.model_dump()))["prospective_review"]
+    if not request.round_budget or request.candidate_pool_ref != review["candidate_pool_ref"]:
+        raise ValueError("prospective_guard_requires_budget_and_matching_review_candidate_pool_ref")
+    scores = request.benchmark_payload.get("candidate_scores")
+    held = set()
+    if imported := request.candidate_predictions:
+        scores = [row.model_dump() for row in imported.candidate_scores]
+        held = {key for key, reason in imported.eligibility_exclusions.items() if reason == "held_out"}
+    excluded = prospective_exclusions(request.round_budget, review["records"], scores, held)
+    budget = request.round_budget.model_copy(update={"exclude_candidates": excluded})
+    return request.model_copy(update={
+        "round_budget": budget,
+        "source_refs": [*request.source_refs, f"prospective_regression:{guard.expected_file_sha256}",
+                        f"prospective_pool:{guard.prospective_candidates.expected_file_sha256}"],
+    })
 
 
 def _checked_bytes(project: Path, source: SavedRegression) -> tuple[bytes, str]:

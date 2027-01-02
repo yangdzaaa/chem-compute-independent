@@ -500,3 +500,40 @@ def test_prospective_csv_preserves_literal_id_and_pins_unlabelled_rows() -> None
     labelled = raw.replace(b"selection_basis", b"label")
     with pytest.raises(ValueError, match="undeclared_column:label"):
         prospective_csv_review(batch, table.model_copy(update={"expected_file_sha256": sha256(labelled).hexdigest()}), labelled)
+
+
+def test_budget_veto_projects_complete_prospective_families_before_ranking() -> None:
+    from chem_compute_ml.grouped_csv import ProspectiveCandidate, prospective_review
+    from chem_compute_ml.grouped_regression import GroupedRegression
+    from chem_compute_ml.round_budget import RoundBudget, prospective_exclusions
+
+    batch = GroupedRegression.model_validate(_transfer())
+    pool = [
+        ProspectiveCandidate(
+            sample_id=k, element="Fe", parent_id=k, material_id=m, rotation_group=r, selection_basis="predeclared",
+        )
+        for k, m, r in (
+            ("renamed", "bridge", "test-01"), ("alias", "bridge", "other"),
+            ("reserved", "pending", "r1"), ("sibling", "pending", "r2"),
+            ("manual", "m", "r3"), ("eligible", "fresh", "r4"),
+        )
+    ]
+    scores = [dict(candidate_ref=c.sample_id, parent_ref=c.parent_id) for c in pool]
+    budget = RoundBudget(
+        unit="slot", total=2, spent=0, reserved=0, max_new_parents=2,
+        candidates={c.sample_id: dict(cost=1, parent_ref=c.parent_id) for c in pool},
+        held_out_parent_refs=("reserved",), exclude_candidates=("manual",),
+    )
+    for order in (pool, pool[::-1]):
+        records = prospective_review(batch, order)["records"]
+        assert prospective_exclusions(budget, records, scores, set()) == (
+            "alias", "manual", "renamed", "reserved", "sibling",
+        )
+    with pytest.raises(ValueError, match="exact_pool"):
+        prospective_exclusions(budget, records, scores[1:], set())
+    scores[-1]["identity_refs"] = dict(rotation_group="test-02")
+    with pytest.raises(ValueError, match="identity_mismatch"):
+        prospective_exclusions(budget, records, scores, set())
+    scores[-1] = dict(candidate_ref="eligible", parent_ref="alias")
+    with pytest.raises(ValueError, match="parent_mismatch"):
+        prospective_exclusions(budget, records, scores, set())

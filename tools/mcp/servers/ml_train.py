@@ -106,6 +106,7 @@ from servers.ml_reopen import (
     EmtRefit,
     GroupedParity,
     PreflightEndpoint,
+    ProspectiveGuard,
     SavedElectronic,
     SavedJointRegression,
     SavedPrediction,
@@ -115,6 +116,7 @@ from servers.ml_reopen import (
     contrast_endpoints,
     parity_report,
     previous_sparse_panel,
+    protect_prospective_round,
     read_table,
     reopen_electronic,
     reopen_explanation,
@@ -475,6 +477,7 @@ def tools() -> list[ToolSpec]:
                 " rotation_group, selection_basis=predeclared/error_directed/unknown) for prospective_review only."
                 " Instead of inline identities, prospective_candidates={csv_path,expected_file_sha256} accepts the same"
                 " fields in up to 128 unlabeled CSV rows; require sample_id and element, no scores or targets."
+                " Pass prospective_review.prospective_guard to ml_train_rank_candidates for a new-parent training round."
                 " 补算验证模型时, 同母体换位点、按误差定向补算都不是新金属盲测。"
                 " Check parent_diagnostics and original request indices. Optional review={limit,min_absolute_error,label_tolerance} "
                 "returns a short review CSV in review.export: threshold hits or declared repeat spread in target units. "
@@ -720,6 +723,10 @@ def tools() -> list[ToolSpec]:
                 "source_status and SCF flags may veto a score. holdout=true protects the parent. "
                 "Match parent_id and parent_ref aliases including identity_refs to real budget parent IDs. "
                 "For imported exclusions pass both candidate_predictions and its exact benchmark_payload. "
+                "For new parents of training elements only, pass top-level prospective_guard from grouped_parity_v1 "
+                "CSV review, request.candidate_pool_ref=prospective_review.candidate_pool_ref and full matching candidate_ref/parent_ref "
+                "scores and costs. Reopens pinned inputs; adds linked, unresolved, unseen-element and reserved "
+                "families to round_budget.exclude_candidates. Snapshot replay preserves exclusions, not a fresh audit. "
                 "Optional request.round_budget limits cost and new parents, skips missing uncertainty, "
                 "excludes held_out_parent_refs (not whole elements) and can rank by prediction target. Match objective.unit to target_spec.unit, "
                 "model_output_contract.target_unit, imported target_unit or each candidate_scores[].unit. "
@@ -992,6 +999,9 @@ def _ranking_schema(*, restore: bool) -> JsonDict:
     schema["properties"]["evaluation_request"] = evaluation["properties"]["evaluation_request"]
     schema["required"].append("evaluation_request")
     schema["$defs"].update(evaluation["$defs"])
+    guard = _dataset_schema("prospective_guard", ProspectiveGuard)
+    schema["properties"]["prospective_guard"] = guard["properties"]["prospective_guard"]
+    schema["$defs"].update(guard["$defs"])
     return schema
 
 
@@ -1707,6 +1717,10 @@ def _ranking_operation(arguments: JsonDict, *, restore: bool) -> JsonDict:
                     allow_nan=False,
                 )
             )
+            if "prospective_guard" in arguments:
+                request = protect_prospective_round(
+                    resolve_project_root(arguments["project_root"]), arguments["prospective_guard"], request,
+                )
             snapshot = build_ml_ranking_snapshot(request)
         if snapshot.request.training_preview.execution_mode is not mode:
             raise ValueError(

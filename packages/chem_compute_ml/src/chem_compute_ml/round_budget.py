@@ -120,6 +120,38 @@ class RoundBudget(_Model):
     objective: _Objective | None = None
 
 
+def prospective_exclusions(
+    budget: RoundBudget, records: list[dict[str, Any]], scores: list[dict[str, Any]], held: set[str],
+) -> tuple[str, ...]:
+    """Apply a reopened full-pool identity review before any eligibility filter or top-k."""
+    pool = {r["sample_id"]: r for r in records}
+    if (not isinstance(scores, list) or not all(isinstance(s, dict) for s in scores)
+            or len(scores) != len(pool) or {candidate_reference(s) for s in scores} != pool.keys()
+            or pool.keys() != budget.candidates.keys()):
+        raise ValueError("prospective_guard_requires_exact_pool_scores_and_costs")
+    reserved = set(budget.held_out_parent_refs)
+    blocked = set()
+    for score in scores:
+        key = candidate_reference(score)
+        row = pool[key]
+        parent = row["parent_id"]
+        if parent != budget.candidates[key].parent_ref or parent != candidate_parent(score):
+            raise ValueError("prospective_guard_parent_mismatch")
+        for source in (score, score.get("identity_refs")):
+            if isinstance(source, dict) and any(
+                k in source and source[k] != row.get(k) for k in (
+                    "sample_id", "material_id", "rotation_group", "element", "task_id",
+                    "source_sha256", "structure_sha256",
+                )
+            ):
+                raise ValueError("prospective_guard_candidate_identity_mismatch")
+        if (row["linked_partitions"] or row["purpose"] != "review_new_parent_same_element"
+                or parent in reserved or key in held or selection_exclusion(score) == "held_out"):
+            blocked.add(row["candidate_family"])
+    excluded = {key for key, row in pool.items() if row["candidate_family"] in blocked}
+    return tuple(sorted(excluded.union(budget.exclude_candidates)))
+
+
 class RoundDecision(_Model):
     budget_sha256: str
     unit: Ref
