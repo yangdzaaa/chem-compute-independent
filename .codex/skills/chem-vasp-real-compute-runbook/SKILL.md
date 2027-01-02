@@ -836,6 +836,8 @@ Replace every role's directory, task and execution references, and both hashes f
 
 核对 `surface_review`：裸面与覆盖面的 CONTCAR 晶胞应匹配。比较弛豫时，检查两者 POSCAR 的基底 Direct 自由方向；固定层不一致时先找同约束裸面。仅对孤立参考不含的基底元素核对掩码分布，唯一且相同的 Direct 位点集合还可核对逐位掩码。仅计数相同或基底与吸附物共有元素时需另查原子映射。气相分子使用独立盒子和约束，不照搬基底冻结层。静态单点不移动离子，不能用其选择性标记证明弛豫，也不能仅凭掩码差异否定固定几何能量。
 
+区分几何来源与能量来源：看 `method_review.runs` 各角色的 `geometry_evidence`、`energy_source` 和 `energy_settings`。例如裸面以 270 eV 弛豫，覆盖态和分子以 400 eV 计能：先找与该裸面 CONTCAR 对应的 400 eV 静态结果，确认 POSCAR、约束和计算方法；缺的若仅此项，优先补裸面静态，不拿 270 eV 的能量相减。两板同用 11×11×1 时，独立 CO 分子盒可以用 1×1×1。以输出中的有效截断和网格为据，未知不代表相同；OUTCAR 的 PAW ENMAX 不是实际截断。数组行的 `mixed_geometry_review` 仅单列混合静态与弛豫来源的电子能差，未证明全部弛豫，不用于绘图排名。
+
 The small example uses atom counts 1, 2 and 3 to exercise composition closure. Replace them with the atom counts from your chosen reference cells.
 
 ```json mcp=vasp_real_adsorption_qualify case=three_runs

@@ -877,13 +877,21 @@ def comparison(
         delta = report["adsorption_energy_ev"]
         # Keep the independent three-single-point difference already calculated
         # by the single-run analyzer, never as a relaxed adsorption result.
-        static_only = all(
-            source["geometry_evidence"] == "static"
-            for source in (row, references["clean_slab"], references["isolated_adsorbate"])
-        ) and set(issues) == {
-            f"{role}:ionic_convergence_not_proven"
-            for role in ("clean_slab", "isolated_adsorbate", "slab_adsorbate")
+        static_roles = [role for role, source in (
+            ("clean_slab", references["clean_slab"]), ("isolated_adsorbate", references["isolated_adsorbate"]),
+            ("slab_adsorbate", row),
+        ) if source["geometry_evidence"] == "static"]
+        only_static_gaps = bool(static_roles) and set(row["blockers"]) == {
+            f"{role}:ionic_convergence_not_proven" for role in static_roles
         }
+        static_only = only_static_gaps and len(static_roles) == 3
+        if only_static_gaps and not static_only and isinstance(delta, float):
+            row["mixed_geometry_review"] = dict(
+                static_roles=static_roles, electronic_difference_ev_per_cell=delta,
+                energy_convention=report["energy_convention"],
+                scope="Check the static input against the intended relaxed geometry. Not a fully relaxed "
+                      "qualification, site ranking or thermochemical free energy.",
+            )
         if (issues and not static_only) or area is None or not isinstance(delta, float):
             continue
         normalization = dict(
@@ -1009,6 +1017,8 @@ def _export(references: JsonDict, rows: list[JsonDict], eligible: list[JsonDict]
         "increment",
         "incremental_adsorption_energy_ev",
     ]
+    if any("mixed_geometry_review" in row for row in rows):
+        fields.append("mixed_geometry_review")
     if "isolated_reference_units" in references:
         fields = [k for k in fields if k not in ("increment", "incremental_adsorption_energy_ev")]
         fields.append("site_series_blockers")

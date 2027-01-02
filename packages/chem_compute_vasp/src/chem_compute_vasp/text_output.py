@@ -880,6 +880,19 @@ def outcar_collector(
     return consume, snapshot
 
 
+def record_grid_vector(generation: JsonDict, setting_key: str, setting: str) -> None:
+    values = [_finite_outcar_energy_number(token) for token in setting.split()]
+    if setting_key in generation or len(values) != 3 or None in values:
+        generation["ambiguous"] = True
+    elif setting_key == "divisions":
+        if all(x.is_integer() and 0 < x <= 2**31 - 1 for x in values):
+            generation["divisions"] = [int(x) for x in values]
+        else:
+            generation["ambiguous"] = True
+    else:
+        generation["usershift"] = values
+
+
 def stream_vasprun_summary(
     path: Path, buffer_bytes: int = 2_000_000, *, ionic_steps: list[int] | None = None,
     inspect_spectra: bool = False,
@@ -1070,16 +1083,7 @@ def stream_vasprun_summary(
         if name in {"i", "v"} and setting_key is not None:
             setting = "".join(setting_parts).strip()
             if stack[1] == "kpoints":
-                values = [_finite_outcar_energy_number(token) for token in setting.split()]
-                if setting_key in generation or len(values) != 3 or None in values:
-                    generation["ambiguous"] = True
-                elif setting_key == "divisions":
-                    if all(x.is_integer() and 0 < x <= 2**31 - 1 for x in values):
-                        generation["divisions"] = [int(x) for x in values]
-                    else:
-                        generation["ambiguous"] = True
-                else:
-                    generation["usershift"] = values
+                record_grid_vector(generation, setting_key, setting)
             else:
                 method_settings.record(stack[1], setting_key, setting)
             if stack[1] == "parameters" and setting_key in {

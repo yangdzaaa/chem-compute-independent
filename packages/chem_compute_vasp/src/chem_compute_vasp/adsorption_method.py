@@ -18,6 +18,56 @@ METHOD_FIELDS = {
 }
 
 
+def energy_settings(text: str, method: XmlSettings, xml: JsonDict) -> JsonDict:
+    """Use executed parameters only, never current INCAR/KPOINTS or PAW ENMAX."""
+    from chem_compute_vasp.execution_settings import OutcarSettings, within_print_resolution
+    from chem_compute_vasp.periodic_sampling import OutcarGrid
+
+    log, sampling = OutcarSettings(), OutcarGrid()
+    log.consume(text)
+    for line in text.splitlines():
+        sampling.consume(line)
+    sources = {}
+    issues = []
+    cutoff = selected = None
+    for source, tags, prior, key in (
+        ("vasprun.xml.parameters.ENMAX", method.values["parameters"], method.prior["parameters"], "ENMAX"),
+        ("vasprun.xml.parameters.ENCUT", method.values["parameters"], method.prior["parameters"], "ENCUT"),
+        ("OUTCAR.parameters.ENCUT", log.parameters, log.prior_parameters, "ENCUT"),
+    ):
+        if key not in tags:
+            continue
+        for token in [tags[key], *prior.get(key, [])]:
+            try:
+                value = float(token.upper().replace("D", "E"))
+            except ValueError:
+                continue
+            if not math.isfinite(value) or value <= 0 or len(token) > 48:
+                continue
+            sources.setdefault(source, []).append(token)
+            if cutoff is None:
+                cutoff, selected = value, token
+            elif (not math.isclose(cutoff, value, rel_tol=1e-6)
+                  and not within_print_resolution("ENCUT", selected, token, source)):
+                issues.append("ENCUT")
+
+    grid = xml.get("adsorption_grid", {})
+    mesh = None if grid.get("ambiguous") else grid.get("divisions")
+    center = grid.get("centering", "").lower()
+    shift = grid.get("usershift")
+    offsets = None
+    if mesh and shift and center in ("gamma", "monkhorst", "monkhorst-pack"):
+        offsets = [(s + (0.5 if center != "gamma" and n % 2 == 0 else 0)) % 1
+                   for s, n in zip(shift, mesh, strict=True)]
+    if mesh and sampling.mesh and mesh != sampling.mesh:
+        issues.append("k_mesh")
+    return dict(
+        cutoff_ev=None if "ENCUT" in issues else cutoff,
+        cutoff_sources=sources, xml_grid=grid, outcar_mesh=sampling.mesh,
+        mesh=mesh or sampling.mesh, offsets=offsets, conflicts=issues,
+    )
+
+
 def observation(method: XmlSettings) -> JsonDict:
     from chem_compute_vasp.calculation_analysis import outcar_method_setting_matches
 
@@ -96,9 +146,15 @@ def adsorption_method_review(runs: JsonDict) -> JsonDict:
         structure = data.get("contcar_summary", {})
         entry = details[role] = {
             "task_id": package.task_id, "parameters": tags,
+            "energy_settings": data["outcar_summary"].get("adsorption_energy_settings", {}),
+            "energy_source": data["energy_summary"]["selected_energy_source"],
+            "geometry_evidence": "static" if data["outcar_summary"].get("static_observation", {}).get("mode_verified")
+            else "ionic_converged" if data["convergence_summary"]["ionic_converged"] else "unverified",
             "species_order": structure.get("species", []),
             "source": "vasprun.xml.parameters" if tags else "not_observed",
         }
+        for tag in entry["energy_settings"].get("conflicts", []):
+            blockers.append(f"{role}:conflicting_energy_setting:{tag}")
         for tag in xml.get("ambiguous_adsorption_parameters", []):
             blockers.append(f"{role}:ambiguous_xml_method:{tag}")
         order = xml.get("adsorption_species_blocks")
@@ -115,6 +171,22 @@ def adsorption_method_review(runs: JsonDict) -> JsonDict:
     conflicts: list[JsonDict] = []
     for left, right in combinations(details, 2):
         a, b = details[left]["parameters"], details[right]["parameters"]
+        checks = ["cutoff_ev"]
+        if {left, right} == {"clean_slab", "slab_adsorbate"}:
+            checks.extend(("mesh", "offsets"))
+        for key in checks:
+            x, y = (details[r]["energy_settings"].get(key) for r in (left, right))
+            if x is None or y is None:
+                continue
+            if key == "cutoff_ev":
+                different = not math.isclose(x, y, rel_tol=1e-6)
+            elif key == "offsets":
+                different = any(abs(math.remainder(u - v, 1)) > 1e-8 for u, v in zip(x, y, strict=True))
+            else:
+                different = x != y
+            if different:
+                tag = {"cutoff_ev": "ENCUT", "mesh": "k_mesh", "offsets": "k_shift"}[key]
+                conflicts.append(dict(roles=[left, right], tag=tag, values=[x, y]))
         keys = {"GGA", "METAGGA", "LHFCALC"}
         if all(s.get("LHFCALC", "").strip(".").upper() in {"T", "TRUE"} for s in (a, b)):
             keys.update(("AEXX", "HFSCREEN"))
@@ -139,7 +211,11 @@ def adsorption_method_review(runs: JsonDict) -> JsonDict:
         suffix = ":" + difference["element"] if "element" in difference else ""
         blockers.append(f"adsorption_method_mismatch:{difference['tag']}{suffix}")
     return {
-        "scope": "explicit XML XC and shared species DFT+U only; not proof of matching methods",
+        "scope": "Observed cutoff, clean/covered slab mesh and offsets, XML XC and shared species DFT+U. "
+                 "Null means unknown, not agreement. Gas grids are independent. Not proof of matching methods.",
+        "next_check": "Check only disputed or missing settings first. For a cutoff change, look for an existing "
+                      "static energy at the intended cutoff; verify its POSCAR against the relaxed CONTCAR. "
+                      "Match sampling between slabs, not to an isolated molecule. Do not repeat relaxation by default.",
         "runs": details, "conflicts": conflicts, "blockers": list(dict.fromkeys(blockers)),
     }
 

@@ -1107,3 +1107,57 @@ def test_site_series_uses_whole_cell_differences_at_shared_fraction(tmp_path):
     assert "adsorption_method_mismatch:GGA" in conflict["site_series"]["blockers"]
     assert "differences_ev_per_cell" not in conflict["site_series"] and "document" not in conflict
     assert "adsorption_method_mismatch:GGA" in conflict["csv"]
+
+
+def test_surface_energy_roles_use_executed_cutoff_and_slab_sampling_not_gas_mesh(tmp_path):
+    from .test_static_output_parse import FINAL_CYCLE, IONIC_MARKER
+
+    args = _series(tmp_path)
+    one = args["slab_adsorbate"][0]
+    args["slab_adsorbate"] = [one]
+    single = dict(args, slab_adsorbate={k: v for k, v in one.items()
+                                       if k not in ("isolated_reference_units", "adsorbed_faces")})
+    bare, gas = args["clean_slab"], args["isolated_adsorbate"]
+
+    def settings(item, cutoff, mesh, *, static=False, xml_cutoff=None, shift="0 0 0", center="Gamma"):
+        folder = Path(item["output_directory"])
+        xml, out = folder / "vasprun.xml", folder / "OUTCAR"
+        cycle = " NSW = 0\n IBRION = -1\n" + FINAL_CYCLE if static else ""
+        header = out.read_text().splitlines()[0]
+        tail = out.read_text().split(" TOTAL-FORCE", 1)[1]
+        out.write_text(f"{header}\n ENMAX = 500 eV\n ENCUT = {cutoff} eV\n{cycle} TOTAL-FORCE"
+                       + (tail.replace(IONIC_MARKER, "") if static else tail))
+        mode = '<i name="NSW">0</i><i name="IBRION">-1</i>' if static else ""
+        xml.write_text(
+            f'<modeling><parameters>{mode}<i name="ENMAX">{xml_cutoff or cutoff}</i></parameters>'
+            f'<kpoints><generation param="{center}"><v name="divisions">{mesh}</v>'
+            f'<v name="usershift">{shift}</v></generation></kpoints><calculation>'
+            + xml.read_text().split("<calculation>", 1)[1]
+        )
+
+    settings(one, 400, "11 11 1")
+    settings(gas, 400, "1 1 1")
+    settings(bare, 270, "11 11 1")
+    wrong = _call(single)["report"]
+    assert wrong["adsorption_energy_ev"] is None and wrong["energy_terms_ev"]["clean_slab"] == -10
+    assert wrong["blockers"] == ["adsorption_method_mismatch:ENCUT"]
+    assert _call(args)["rows"][0]["blockers"] == wrong["blockers"]
+    assert _call(dict(single, reference_review_only=True))["method_review"]["blockers"] == wrong["blockers"]
+    settings(bare, 400, "9 9 1")
+    assert _call(single)["report"]["blockers"] == ["adsorption_method_mismatch:k_mesh"]
+    settings(bare, 400, "11 11 1", shift=".5 0 0")
+    assert _call(single)["report"]["blockers"] == ["adsorption_method_mismatch:k_shift"]
+    settings(bare, 270, "11 11 1", xml_cutoff=400)
+    assert _call(single)["report"]["blockers"] == ["clean_slab:conflicting_energy_setting:ENCUT"]
+    settings(bare, 400, "11 11 1", static=True, center="Monkhorst-Pack")
+    compatible = _call(single)["report"]
+    assert compatible["blockers"] == ["clean_slab:ionic_convergence_not_proven"]
+    assert compatible["adsorption_energy_ev"] == pytest.approx(-.6)
+    assert compatible["method_review"]["runs"]["isolated_adsorbate"]["energy_settings"]["mesh"] == [1, 1, 1]
+    series = _call(args)
+    assert "document" not in series and "adsorption_energy_ev" not in series["rows"][0]
+    review = series["rows"][0]["mixed_geometry_review"]
+    assert review["static_roles"] == ["clean_slab"]
+    assert review["electronic_difference_ev_per_cell"] == compatible["adsorption_energy_ev"]
+    settings(gas, 270, "1 1 1")
+    assert "mixed_geometry_review" not in _call(args)["rows"][0]
