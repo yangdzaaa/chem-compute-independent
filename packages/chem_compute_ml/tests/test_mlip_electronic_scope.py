@@ -395,3 +395,32 @@ def test_molecular_box_uses_explicit_pbc_and_keeps_periodic_charge_limit_separat
         for frame in (row["ml"], row["dft"]):
             frame["geometry"]["pbc"][1] = True
     assert compare(args)["aligned"]["frames"][0]["reason"] == "unverified_boundary"
+
+
+@pytest.mark.parametrize("element", ["Fe", "Co", "Ni"])
+def test_spin_blind_checkpoint_is_not_a_magnetic_order_control(local_models, element):
+    import json
+
+    catalog = local_models / "handoff.json"
+    data = json.loads(catalog.read_text())
+    weight = "mace/matpes-pbe"
+    entry = next(row for row in data["models"] if row["id"] == weight)
+    entry["artifact_metadata"]["implemented_species"].extend([26, 27, 28])
+    catalog.write_text(json.dumps(data))
+    query = dict(execution_site="local", system_kind="material", weight_ref=weight,
+                 elements=[element], reference_level="pbe")
+    ordinary = select(query)
+    assert ordinary["weight_ref"] == weight and "dft_preview" not in ordinary
+    for state in ("ferromagnetic", "antiferromagnetic"):
+        blocked = select(dict(query, magnetic_state=state))
+        assert blocked["status"] == "blocked" and "recipe" not in blocked
+        assert blocked["blockers"] == ["local_worker_cannot_enforce_magnetic_state"]
+        assert blocked["state_capabilities"] == ordinary["state_capabilities"]
+        handoff = blocked["dft_preview"]
+        assert handoff["tool"] == "vasp_recommend_task_settings" and handoff["required"] == ["workdir"]
+        assert handoff["arguments"] == dict(task_family="static", magnetic_order=dict(mode="wyckoff"))
+        assert handoff["elements"] == [element] and handoff["magnetic_state"] == state
+        assert handoff["requested_reference_level"] == "pbe"
+    unavailable = select(dict(query, magnetic_state="ferromagnetic", elements=["He"]))
+    assert "local_model_elements_not_supported" in unavailable["blockers"]
+    assert "dft_preview" not in unavailable

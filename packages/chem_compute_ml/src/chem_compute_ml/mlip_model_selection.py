@@ -193,8 +193,31 @@ def mlip_select_model_weight(arguments: JsonDict) -> JsonDict:
             recipe = select_local_model(arguments, symbols=elements)
             capabilities = selection_capabilities(recipe)
         except (ValueError, KeyError, OSError, TypeError, OverflowError) as exc:
-            return dict(status="blocked", execution_site="local", blockers=[str(exc)],
-                        can_promote_to_success=False)
+            blocked = dict(status="blocked", execution_site="local", blockers=[str(exc)],
+                           can_promote_to_success=False)
+            if (str(exc) == "local_worker_cannot_enforce_magnetic_state"
+                    and arguments.get("system_kind") == "material" and elements
+                    and arguments.get("magnetic_state") in ("ferromagnetic", "antiferromagnetic")):
+                # The adapter rejects spin before checking checkpoint species. Audit
+                # composition only, never return this unconstrained recipe for scoring.
+                try:
+                    scope = select_local_model(dict(arguments, magnetic_state="unknown"), symbols=elements)
+                    cap = selection_capabilities(scope)
+                except (ValueError, KeyError, OSError, TypeError, OverflowError) as other:
+                    blocked["blockers"].append(str(other))
+                    return blocked
+                blocked["state_capabilities"] = cap
+                if cap["element_coverage"] == "supported" and cap["magnetic_state_control"] == "unsupported":
+                    blocked["dft_preview"] = dict(
+                        server="vasp", tool="vasp_recommend_task_settings",
+                        arguments=dict(task_family="static", magnetic_order=dict(mode="wyckoff")),
+                        required=["workdir"], elements=elements, magnetic_state=arguments["magnetic_state"],
+                        requested_reference_level=arguments.get("reference_level"),
+                        review="Use the matching POSCAR. Review site groups, then supply group_moments "
+                               "in mu_B for collinear seed previews. Keep geometry and DFT settings fixed. "
+                               "Verify converged site projections, not just cell totals or small energy gaps.",
+                    )
+            return blocked
         return dict(
             status="ok", execution_site="local", model=recipe["model_id"],
             weight_ref=recipe["weight_ref"], recipe=recipe,
