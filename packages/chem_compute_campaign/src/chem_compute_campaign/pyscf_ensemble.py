@@ -383,8 +383,8 @@ def _ddcosmo_template(fragment, model):
     ))
 
 
-def gas_structure_preview(raw, conditions, params, *, read):
-    """A single printed RHF geometry, not an inferred ensemble or a solvent free energy."""
+def gas_frequency_record(raw, conditions):
+    """One printed RHF geometry and a consistent gradient, mode and RRHO record."""
     try:
         text = raw.decode().replace("\r\n", "\n")
         if (conditions.get("method") != "RHF" or conditions.get("spin") != 0
@@ -406,9 +406,18 @@ def gas_structure_preview(raw, conditions, params, *, read):
             return dict(reason="review_gas_geometry_and_modes")
     except (ValueError, OverflowError, StopIteration):
         return dict(reason="review_original_gas_rhf_geometry_gradient_and_frequency_record")
+    return dict(fragment=fragment, modes=modes, model=model, point=point)
+
+
+def gas_structure_preview(raw, conditions, params, *, read):
+    """A single printed RHF geometry, not an inferred ensemble or a solvent free energy."""
+    record = gas_frequency_record(raw, conditions)
+    if "reason" in record:
+        return record
+    fragment, modes, model, point = (record[k] for k in ("fragment", "modes", "model", "point"))
     pin = dict(expected_sha256=hashlib.sha256(raw).hexdigest(), fragment_sha256=fragment_hash(fragment),
                environment="gas")
-    result = dict(pyscf_fragment=fragment, atom_map=list(range(len(atoms))), mode_count=len(modes),
+    result = dict(pyscf_fragment=fragment, atom_map=list(range(len(fragment["atom"]))), mode_count=len(modes),
                   target="aqueous_fixed_geometry_electronic_energy", thermal_correction_reused=False)
     if model["basis"] not in _DDCOSMO_BASES:
         return dict(**result, reason="original_basis_not_supported_for_ddcosmo_preview")

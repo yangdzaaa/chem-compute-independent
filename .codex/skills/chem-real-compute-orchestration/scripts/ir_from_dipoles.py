@@ -135,6 +135,13 @@ def replay(spec):
         check(hashlib.sha256(data).hexdigest() == spec["sha256"][name], "source digest mismatch")
         return data
 
+    if "frequency_source" in spec:
+        read(spec["frequency_source"]["path"])
+        missing = [k for k in ("log", "hessian", "directions") if not spec.get(k)]
+        if missing and "plan_dipoles" in spec:
+            return dict(executed=False, scope="full_precision_mode_sources_required",
+                        missing_sources=missing, missing_single_points=None, intensities_verified=False)
+        check(not missing, "full precision mode sources required")
     log, matrix = spec["log"], spec["hessian"]
     record = json.loads(read(log).splitlines()[-1])
     planning = "plan_dipoles" in spec
@@ -179,6 +186,15 @@ def replay(spec):
         and np.allclose(freq, array(record["frequencies_cm1"], freq.shape), atol=1e-4, rtol=0),
         "check geometry, masses, frequencies and minimum",
     )
+    if "frequency_source" in spec:
+        # Tie the selected calculation to the original printed geometry, not its filename.
+        printed = spec["frequency_source"]
+        fragment = printed["fragment"]
+        check(all(state[k] == fragment[k] for k in ("charge", "spin", "unit"))
+              and [a[0] for a in state["atom"]] == [a[0] for a in fragment["atom"]]
+              and np.allclose(coords * BOHR, array([a[1] for a in fragment["atom"]], (n, 3)), atol=1e-10, rtol=0)
+              and np.allclose(freq, array(printed["raw_cm1"], freq.shape), atol=1e-4, rtol=0),
+              "frequency source geometry or mode table mismatch")
     if selected:
         # A selected-mode receipt pins the directions file, not the Hessian.
         # Link both through the actual vector and the recomputed frequencies.

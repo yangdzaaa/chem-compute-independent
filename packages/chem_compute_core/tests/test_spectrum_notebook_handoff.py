@@ -264,6 +264,13 @@ def test_selected_dipole_receipt_preserves_area_without_promoting_to_full_ir(tmp
     assert replay(dict(plan, dipoles="partial.json"))["missing"] == preview["missing"][:-1]
     plan["sha256"]["d.json"] = hashlib.sha256(Path("d.json").read_bytes()).hexdigest()
     options = dict(inventory=["d.json", "partial.json"], steps_bohr_sqrt_u=[.001, .002])
+    Path("freq.log").write_text("test source")
+    plan["sha256"]["freq.log"] = hashlib.sha256(Path("freq.log").read_bytes()).hexdigest()
+    plan["frequency_source"] = dict(path="freq.log", fragment=state, raw_cm1=np.round(freq, 4).tolist())
+    partial = replay({**{k: v for k, v in plan.items() if k != "directions"}, "plan_dipoles": options})
+    assert partial["missing_single_points"] is None and partial["missing_sources"] == ["directions"]
+    with pytest.raises(ValueError, match="frequency source geometry"):
+        replay(dict(plan, plan_dipoles=options, frequency_source=dict(plan["frequency_source"], raw_cm1=freq[::-1])))
     audit = replay(dict(plan, plan_dipoles=options))
     assert audit["missing_single_points"] == 7 and not audit["executed"] and not audit["intensities_verified"]
     assert [r["dipoles"] for r in audit["modes"]] == ["partial.json", "d.json", None]

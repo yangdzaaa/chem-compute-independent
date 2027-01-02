@@ -203,6 +203,38 @@ def _pyscf_reported_conditions(raw: bytes, *, include_symmetry: bool = False, mo
     return result
 
 
+def _peak_receipt_handoff(raw, routes, conditions, label, infrared):
+    """Do not infer a channel, peak identity or a dipole deficit from printed modes."""
+    try:
+        from chem_compute_campaign.pyscf_ensemble import gas_frequency_record
+
+        record = gas_frequency_record(raw, conditions[label])
+    except ImportError:
+        record = {"reason": "pyscf_analysis_dependencies_missing"}
+    handoff = dict(independent_sources=routes, reported_conditions=conditions,
+                   spectrum_kind_confirmed=infrared, intensities_verified=False, missing_single_points=None)
+    if "reason" in record:
+        return dict(**handoff, reason=record["reason"], next_action="先核实原始几何、完整频率与方法,不推断缺几个偶极点。")
+    conditions[label]["raw_cm1"] = record["modes"]
+    if not infrared:
+        return dict(**handoff, next_action="已读取振动波数。先核实光谱类型和目标峰,不能凭波数认定红外强度或补算数。")
+    name = Path(routes[label]["path"]).name
+    return dict(
+        **handoff, skill_script="chem-real-compute-orchestration/scripts/ir_from_dipoles.py",
+        inventory_template=dict(
+            model=dict(**record["model"], charge=record["fragment"]["charge"], spin=0),
+            frequency_source=dict(path=name, fragment=record["fragment"], raw_cm1=record["modes"]),
+            sha256={name: routes[label]["expected_sha256"]},
+        ),
+        next_action=(
+            "打印位移不足以计数。核实气相末帧与目标模式,备齐同源全精度 log (末帧 JSON)、hessian、directions 和摘要。"
+            "给 inventory_template 补这些文件及 plan_dipoles.inventory (原始偶极回执列表)、steps_bohr_sqrt_u (两档步长)。"
+            "只读复核后只数目标模式 missing_signed_steps_bohr_sqrt_u,不按全谱总数补算。"
+            "缺项为零仍需去掉 plan_dipoles,用该行 dipoles 和 fwhm 复核强度,不凭峰序归属。"
+        ),
+    )
+
+
 def _conformer_search_preview(question: str, scope: JsonDict, *, minimum: bool, ensemble_ir: bool) -> JsonDict | None:
     """Pass one explicit, case-sensitive SMILES as data to the existing RDKit validator."""
     if (set(scope) - {"project_root", "workspace_root", "backend", "smiles"}
@@ -315,6 +347,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         _molecular_output_inventory,
         _new_quantum_run_requested,
         _optimized_conformer_review,
+        _peak_evidence_review,
         _peak_shift_inventory,
         _population_ir_review,
         _smiles_conformer_ir,
@@ -439,7 +472,9 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                     and not _new_quantum_run_requested(question))
     if gas_to_water:
         allowed.add("parameters")
-    log_review = population or distinguish_ir or gas_to_water or (reuse and _water_order_review(question) and len(sources) == 2)
+    peak_check = kind == "spectroscopy" and not batch and _peak_evidence_review(question)
+    log_review = (population or distinguish_ir or gas_to_water or peak_check
+                  or (reuse and _water_order_review(question) and len(sources) == 2))
     if log_review and len({Path(v) for v in sources.values() if isinstance(v, str)}) != len(sources):
         return None
     if workload or (reuse and (not log_review or "source_path" in scope)):
@@ -495,7 +530,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     if not any((inventory, imaginary, irc, reuse, stability, scan)) and not re.search(
         r"红外|(?<![a-z0-9_])(?:infrared|ir)(?![a-z0-9_])", question,
     ):
-        if not batch or not (modes or _peak_shift_inventory(question)):
+        if not peak_check and (not batch or not (modes or _peak_shift_inventory(question))):
             return None
         unspecified_shift = True
     mixed_population = inventory and _mixed_population_inventory(question)
@@ -539,14 +574,14 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                         if re.search(rb"(?m)^method = ddCOSMORHF\r?$", header):
                             solvent_logs.append(label)
                         stream.seek(0)
-                        if gas_to_water or population or distinguish_ir or (media_review and len(sources) <= 3):
+                        if peak_check or gas_to_water or population or distinguish_ir or (media_review and len(sources) <= 3):
                             raw = stream.read(16 * 1024 * 1024 + 1)
                             if len(raw) <= 16 * 1024 * 1024:
                                 digest = hashlib.sha256(raw).hexdigest()
                                 conditions[label] = _pyscf_reported_conditions(
                                     raw, include_symmetry=thermal_ir, modes=distinguish_ir or thermal_ir,
                                 )
-                            elif gas_to_water or population:
+                            elif peak_check or gas_to_water or population:
                                 return None
                             else:
                                 stream.seek(0)
@@ -555,6 +590,8 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                         else:
                             digest = hashlib.file_digest(stream, "sha256").hexdigest()
                         routes[label] = dict(engine="pyscf", path=path, expected_sha256=digest)
+                        if peak_check:
+                            return _peak_receipt_handoff(raw, routes, conditions, label, not unspecified_shift)
                         if gas_to_water:
                             try:
                                 from chem_compute_campaign.pyscf_ensemble import (
@@ -601,7 +638,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
             prefix = "" if inventory else "ir_"
             routes[label] = {"reason": prefix + ("engine_conflict" if engine else "engine_unidentified")}
             continue
-        if gas_to_water:
+        if gas_to_water or (peak_check and unspecified_shift):
             return None
         if imaginary:
             source = dict(engine=engine, path=path, include_evidence=True,

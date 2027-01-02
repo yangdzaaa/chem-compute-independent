@@ -9398,6 +9398,29 @@ def _formic_rrho_inputs(root):
                 ensemble_only=True, reference="1atm", target="1atm", species=dict(formic=spec))
 
 
+def test_single_peak_inventory_does_not_count_printed_vectors_as_dipoles(analysis):
+    root, call = analysis
+    trans, _ = _formic_rrho_inputs(root)["species"]["formic"]["conformers"]
+
+    def inspect(peak):
+        plan = call(tool="chem_compute_research_orchestrate", research_question=f"只想看{peak},已有结果够吗?还差几份?",
+                    available_resources=dict(log_path=trans["path"]))
+        assert not plan["side_effects_executed"]
+        return plan["analysis_handoff"]
+
+    unspecified = inspect("某个峰")
+    assert not unspecified["spectrum_kind_confirmed"] and "inventory_template" not in unspecified
+    handoff = inspect("4024 附近的红外峰")
+    assert handoff["missing_single_points"] is None and not handoff["intensities_verified"]
+    template = handoff["inventory_template"]
+    assert template["sha256"] == {trans["path"]: trans["expected_sha256"]}
+    assert template["frequency_source"]["fragment"] == trans["pyscf_fragment"]
+    assert template["frequency_source"]["raw_cm1"][-1] == 4024.1557
+    log = root / trans["path"]
+    log.write_bytes(log.read_bytes().replace(b"4024.1557", b"4024.1557i"))
+    assert "inventory_template" not in inspect("红外峰")
+
+
 def test_gas_ir_temperature_reuse_checks_the_original_symmetry_and_new_weights(analysis):
     root, call = analysis
     params = _formic_rrho_inputs(root)

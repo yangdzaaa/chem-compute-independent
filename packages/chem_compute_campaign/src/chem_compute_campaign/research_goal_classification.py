@@ -584,6 +584,8 @@ def _classify_goal(user_goal_text: str) -> _GoalClassification:
         matches.append(("spectroscopy", "molecular_system", ("imaginary_mode_review",)))
     if not matches and _bond_mode_inventory(goal):
         matches.append(("spectroscopy", "molecular_system", ("stretch_identity",)))
+    if not matches and _peak_evidence_review(goal):
+        matches.append(("spectroscopy", "molecular_system", ("peak_evidence_inventory",)))
     if not matches and _peak_shift_inventory(goal):
         matches.append(("spectroscopy", "molecular_system", ("spectral_peak_shift",)))
     water_sp_reuse = (
@@ -749,6 +751,16 @@ def _bond_mode_inventory(goal: str) -> bool:
         re.search(r"伸缩|(?<![a-z])(?:[chonspf]|cl|br)\s*[-\u2010-\u2014\u2212]\s*(?:[chonspf]|cl|br)(?![a-z])|\bstretch(?:ing)?\b", goal)
         and re.search(r"峰|振动|模式|\b(?:peaks?|modes?|bands?)\b", goal)
         and re.search(r"同一|相同|对应|配对|匹配|\b(?:same|match(?:ing)?|correspond\w*)\b", goal)
+        and not _new_quantum_run_requested(goal)
+    )
+
+
+def _peak_evidence_review(goal: str) -> bool:
+    return bool(
+        re.search(r"红外峰|(?:某|一)[支个]峰|\b(?:one|single|ir) (?:peak|band)\b", goal)
+        and re.search(r"已有|旧结果|已算|回执|\b(?:existing|archived|previous)\b", goal)
+        and re.search(r"够|还差|还缺|补算|\b(?:enough|missing|sufficient)\b", goal)
+        and not re.search(r"拉曼|衍射|核磁|\b(?:raman|xrd|nmr)\b", goal)
         and not _new_quantum_run_requested(goal)
     )
 
