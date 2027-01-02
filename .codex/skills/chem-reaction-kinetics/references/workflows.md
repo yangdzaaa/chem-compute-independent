@@ -2583,6 +2583,12 @@ Discover `schema=external_kinetics_replay` and apply this fragment to the matchi
 
 图和 CSV 仅是历史快照。确认项目与文件访问授权后，把该 `prediction_archive` 原样填回 `cantera_rate_plot.prediction.archive`，对照返回的 `archive_evidence.prediction_sha256`。缺失或摘要不符不能声称已复核，不去掉摘要重试。没有文件绑定的旧图或直接传入的预测只能凭 `prediction_sha256` 和另行确认的原档对照，不能反推文件仍存在。
 
+**给合作者分享气相对照图**：先确认要分享的数据范围，保留原件，另用不含项目名的文件名和 `output_stem`。
+
+- 只看图：`visualization_scientific_plot` 加载旧图，核对标题、图例、标注和输出元数据后仅交付 SVG/PNG，不附工具回执。默认气相图不展示归档路径；自定义文字仍可能含标识。
+- 需按原件复核：经同意再交付绑定版可编辑图或 CSV。二者的 `prediction_archive` 都包含**项目相对路径、文件摘要和项目根摘要**，路径本身可能含项目或样品名。
+- 需表和可编辑图但不分享路径：经授权核对原件后，把原气相预测对象（求解回执的 `required_followups[0]`，不是图稿或整个回执）直接传给 `cantera_rate_plot.prediction`，不用 `archive`，另存新图再导出 CSV。核对 `prediction_sha256` 与原图一致。此副本不携带归档绑定，但仍含机理、进料、反应式、数值和可关联的摘要，不是匿名数据。若只剩绑定图，不要直接删字段破坏核验；可先分享经检查的图片，另索原预测。
+
 旧图图例超出画布时，从原气相回执再调用 `cantera_rate_plot`，另存新文件，无需求解。新图用大空心菱形标出总值。相近分项可能在同一坐标上重叠，不能凭点数判断缺测或零值，查 CSV 的 `direction` 和 `net`。只有旧图档时可编辑图例字号后另存，勿覆盖原图。
 
 For a native Cantera surface calculation, discover the domain schema with a gated microkinetics handoff of `{"cantera_schema":"surface"}`, then pass `cantera_surface` as below. The built-in mechanism and phase names are allowlisted. The fixed gas state uses K, Pa and mole fractions summing to one. Interface production rates for both phases are in kmol m⁻² s⁻¹, and the coverage derivative is in s⁻¹. Read the requested transient times in `history`. With `steady_state=true`, the endpoint rates and coverage refer to the subsequent steady solve. The selectivity uses molar net gas production through the interface, for the named products only. A missing Cantera installation or an unknown bare mechanism name blocks the request. Correct the input or retry in a runtime with Cantera available. [Cantera 3.1 kinetics API](https://cantera.org/3.1/python/kinetics.html)
