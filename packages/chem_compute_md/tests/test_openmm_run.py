@@ -180,7 +180,11 @@ def test_openmm_engine_stdio(tmp_path):
                 value = reply.structuredContent["result"]
                 if value["status"] in {"planned", "partial", "ok"}:
                     stage = reply.structuredContent["stage_response"]
-                    assert stage["source_mode"] == ("real.local" if args["execute"] else "preview")
+                    # Reopening verifies real archives without an execute switch.
+                    local = "reopen" in args or args["execute"]
+                    assert stage["source_mode"] == value["source_mode"] == ("real.local" if local else "preview")
+                    if "reopen" in args:
+                        assert not stage["execution_performed"] and not stage["files_written"]
                     assert stage["execution_performed"] == value["execution_performed"]
                     assert stage["execution_completed"] == value["execution_completed"]
                     assert stage["files_written"] == value["files_written"]
