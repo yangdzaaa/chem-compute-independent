@@ -466,6 +466,23 @@ def test_builder_to_initial_site_ticks_and_reopened_energy_plot(tmp_path, monkey
     assert "energy_review_indices" not in relative["endpoint_summary"]
     assert "same final geometry" in relative["configuration_comparison"]["site_interpretation"]
     assert relative["configuration_comparison"]["delta_ev_per_cell"] == pytest.approx(-.2)
+    # Same terminal bytes, different source partition: the endpoints were
+    # not tested against each other. Do not override the energy blocker.
+    other_slab = project / "other-bare"
+    other_slab.write_text(slab.read_text().replace("Pt", "second source", 1))
+    alternative = _call(dict(
+        slab_path=str(other_slab), adsorbate_path=str(atom), output_dir=str(project / "two" / "alternative"),
+        height=1.8, placement=dict(site_indices=[0, 1], molecule_index=0, molecule_axis=[0, 0, 1],
+                                  direction="surface_normal"),
+    ), "structure_build_adsorption_sites")
+    assert Path(alternative["candidates"][0]["path"]).read_bytes() == moved.read_bytes()
+    separate = dict(items[1], candidate_manifest_path="alternative/adsorption_candidates.json")
+    split = _call(dict(config, slab_adsorbate=[items[0], separate]))
+    assert split["endpoint_summary"]["geometry_equivalence"]["groups"] == [[1], [2]]
+    pair = split["configuration_comparison"]
+    assert "Identical CONTCAR bytes" in pair["site_interpretation"]
+    assert "no cross-partition geometry comparison" in pair["site_interpretation"]
+    assert "changed_builder_sources" in pair["blockers"] and "delta_ev_per_cell" not in pair
     # Old files with known substrate rows but no builder manifest still carry
     # the matched contacts. Their geometry cannot authenticate a seed label.
     legacy_items = [dict(item) for item in items]

@@ -358,7 +358,7 @@ def _increments(rows: list[JsonDict], references: JsonDict, runs: dict[int, Vasp
             step["reason"] = "non_finite_increment"
 
 
-def _site_interpretation(summary: JsonDict) -> str:
+def _site_interpretation(summary: JsonDict, rows: list[JsonDict], frames: dict[int, JsonDict]) -> str:
     """Interpret geometry separately from the numeric covered-cell difference."""
     if not summary:
         return "Energy only. Initial labels are not final sites. With builder maps, request endpoint_check."
@@ -373,7 +373,23 @@ def _site_interpretation(summary: JsonDict) -> str:
     if geometry["groups"] == [[1, 2]]:
         return "Candidate same final geometry. Audit any energy mismatch, not a difference between two sites."
     if geometry["groups"] == [[1], [2]]:
-        return "No match under the declared tolerance. Compare final configurations only, not necessarily distinct sites."
+        # Singleton groups can also come from independent source partitions.
+        # Within a partition identical final digests are always grouped before
+        # symmetry matching, so two such singletons were never compared.
+        first, second = frames[1], frames[2]
+        same_bytes = first["source_poscar_sha256"] == second["source_poscar_sha256"]
+        changed_source = any(
+            first.get(section, {}).get(field) != second.get(section, {}).get(field)
+            for section, field in (("mapped_adsorbate", "record_sha256"), ("directed_site", "bare_sha256"))
+        )
+        if same_bytes or changed_source or any(
+            rows[0][field] != rows[1][field] for field in ("isolated_reference_units", "adsorbed_faces")
+        ):
+            clue = "Identical CONTCAR bytes are a clue only. " if same_bytes else ""
+            return (clue + "Separate input partitions; no cross-partition geometry comparison. "
+                    "Review sources and atom mappings before counting distinct sites or comparing energies.")
+        return ("No shared geometry group within compatible input partitions at the declared tolerance. "
+                "Compare final configurations only, not necessarily distinct sites.")
     return "Endpoint equivalence unresolved. Do not infer two independent sites."
 
 
@@ -758,7 +774,7 @@ def compare_configurations(arguments: JsonDict) -> JsonDict:
     summary = (_endpoint_summary(rows, frames, arguments["endpoint_check"], configuration_only=True)
                if "endpoint_check" in arguments else {})
     pair = dict(status="unavailable", blockers=issues, method_review=method,
-                site_interpretation=_site_interpretation(summary),
+                site_interpretation=_site_interpretation(summary, rows, frames),
                 difference="second_minus_first", energy_convention="electronic_free_energy_TOTEN_or_e_fr_energy",
                 declared_common_basis=refs, periodic_boundary_flags=flags)
     if not issues:
