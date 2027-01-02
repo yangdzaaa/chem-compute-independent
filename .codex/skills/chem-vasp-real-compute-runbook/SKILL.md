@@ -808,6 +808,10 @@ Task-family additions:
 
 用 `vasp_real_adsorption_qualify`，给 `task_id`、`reference_review_only=true` 和单个 `slab_adsorbate` 对象（`run_label="slab_adsorbate"`、`task_id`、`output_directory`），可附已有参照目录，不填占位路径。先查 `observations` 的 `parser_blockers`、`endpoint_frame`、`energy_summary`；覆盖态整胞能量不是吸附能，末帧对应也不证明吸附位点。仅按已知分区给 `substrate_indices_1based`，`remaining_atoms` 仅是余下行的计量。先在已有记录中找 `missing_for_absolute` 的角色；已给目录但缺能量看 `supplied_without_energy`。核对相同基底、约束与弛豫口径、方法、采样和能量定义，明确来源、系数和自旋后再考虑是否缺计算。例如单个吸附 O 相对孤立 O 或相对 ½ O₂ 是不同问题；后者应在确认氧库后显式指定半份 O₂，不得取整。
 
+只有一个已授权本地归档根、还不知道哪个目录是哪种结构时，用 `vasp_real_adsorption_qualify`，只传 `task_id`、`reference_review_only=true`、`clean_search_root`。看 `records` 和 `hypotheses` 的编号，核对同胞、基底起始位点与自由度、组成差和独立参照。适用于与基底元素不重叠、组成差恰为一个独立参照胞的假设；不能据此确认气相、吸附物身份或执行授权。每目录最多 64 MB，总计 192 MB，最多 24 条记录和 24 对假设。截断、缺档、重复匹配、同元素或换序看 `reasons`，不要按能量择低。没有唯一假设时先向用户核实角色和原子映射。
+
+在同一入口复核 `review_arguments`。仅当参照、方法、势、磁态和来源均确认，`static_candidate` 或 `relaxed_candidate` 才可考虑复用；`check_one_clean_static` 是条件建议，查过其他归档仍缺静态时才考虑用裸面弛豫 CONTCAR 和 `target_if_confirmed` 补裸面单点。不要把廉价弛豫能拿来相减。初筛不计算吸附能、不提交。
+
 有一批已回收目录时，在上述只读请求中同时给 `substrate_indices_1based` 和 `clean_search_root`（明确授权的本地归档根）。查看 `clean_search.rows`，只按同胞、起始基底位点与 Direct 自由度、XML 实测网格及偏移初筛；小位移可能需要人工核对，不能依同元素序号配对。`candidate` 不是已确认裸面；核对来源、方法与收敛后才可显式指定 `clean_slab`，不按最低总能选择。仅查深度 0–5 的任务目录，发现超过 500 个请缩小范围；最多检查前 24 个，见 `truncated`、`reason` 和逐项目 `unresolved`。缺项不证明档案不存在。
 
 选中候选后，仍用 `reference_review_only=true` 与 `task_id`，把 `clean_search.slab_adsorbate` 和该行 `clean_slab` 原样带入同名字段，不再传搜索根。二者绑定结构和输出字节；`inventory-` 标识仅用于本地查档，不是执行证明。若 OUTCAR 不可读或超过 128 MB，不生成候选交接参数，查看 `handoff_unavailable`。先查两端 `observations.*.parser_blockers` 有无文件变动，再看 `method_review.conflicts` 及 `runs` 内 XML 参数；`not_observed` 或没有冲突均不表示已证明方法相同。只查两个目录时不需虚构孤立态，也不相减。

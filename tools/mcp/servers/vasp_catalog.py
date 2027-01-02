@@ -2577,7 +2577,7 @@ def _surface_option(schema: JsonDict) -> JsonDict:
     # Only a shared rational coefficient replaces the per-row integer counts.
     item = batch["items"]
     optional_count = dict(item, required=[k for k in item["required"] if k != "isolated_reference_units"])
-    return dict(schema, required=["task_id", "slab_adsorbate"], properties={
+    return dict(schema, required=["task_id"], properties={
         **properties, "compare_surface": other,
         "slab_adsorbate": dict(covered, oneOf=[single, dict(batch, items=optional_count)]),
         "isolated_reference_units": {
@@ -2596,7 +2596,8 @@ def _surface_option(schema: JsonDict) -> JsonDict:
         },
         "clean_search_root": {
             "type": "string", "minLength": 1,
-            "description": "Only with reference_review_only and substrate_indices_1based. Read a local archive "
+            "description": "With reference_review_only alone, inspect a local archive for possible covered, isolated, "
+                           "relaxed and static records. With slab_adsorbate and substrate_indices_1based, screen a "
                            "root for clean-slab candidates by cell, initial sites, constraints and actual XML grid. "
                            "Depth 5; inspect first 24 run folders; never assign references automatically.",
         },
@@ -2623,7 +2624,7 @@ def _surface_option(schema: JsonDict) -> JsonDict:
                                     "minItems": 1, "uniqueItems": True},
     }, allOf=[{"if": {"required": ["clean_relaxation"]},
                "then": {"required": ["reference_review_only", "clean_slab"]}},
-              {"if": {"required": ["clean_search_root"]},
+              {"if": {"required": ["clean_search_root", "slab_adsorbate"]},
                "then": {"required": ["reference_review_only", "substrate_indices_1based"]}},
               {"if": {"required": ["isolated_reference_units"],
                       "properties": {"isolated_reference_units": {"type": "string"}}},
@@ -2635,10 +2636,15 @@ def _surface_option(schema: JsonDict) -> JsonDict:
          "not": {"anyOf": [{"required": [key]} for key in (
              "configuration_only", "substrate_indices_1based", "reference_review_only"
          )]}},
-        {"required": ["reference_review_only"],
+        {"required": ["reference_review_only", "clean_search_root"],
+         "properties": {key: False for key in sorted(properties.keys() | {
+             "configuration_only", "compare_surface", "clean_relaxation", "substrate_indices_1based", "endpoint_check",
+             "plot_basis",
+         }) if key != "task_id"}},
+        {"required": ["reference_review_only", "slab_adsorbate"],
          "properties": {"slab_adsorbate": {"type": "object"}, "compare_surface": False,
                         "configuration_only": False, "endpoint_check": False, "plot_basis": False}},
-        {"required": ["configuration_only", "periodic_boundary_flags", "method_profile_ref",
+        {"required": ["configuration_only", "slab_adsorbate", "periodic_boundary_flags", "method_profile_ref",
                       "structure_package_ref", "reference_state_ref"],
          "properties": {"slab_adsorbate": pair, "compare_surface": False, "isolated_reference_units": False,
                         "plot_basis": False}},

@@ -1,0 +1,196 @@
+"""Bounded, read-only role hypotheses for unlabelled VASP adsorption archives."""
+
+from collections import Counter
+from hashlib import sha256
+from pathlib import Path
+
+from chem_compute_vasp.adsorption_method import adsorption_method_review
+from chem_compute_vasp.parse import VaspRealOutputDirectoryRequest, parse_vasp_real_output_directory
+
+from servers.structure_poscar import _parse_poscar_bytes
+from servers.vasp_adsorption_comparison import _clean_transfer, _source
+from servers.vasp_campaign_paths import resolve_campaign_task_dirs
+
+
+def _sites(pos, elements):
+    return [(s, tuple(round(x % 1, 7) % 1 for x in pos["fractional"][i]),
+             tuple(pos["selective_flags"][i]) if pos["selective_dynamics"] else (True,) * 3)
+            for i, s in enumerate(pos["atom_symbols"]) if s in elements]
+
+
+def _same_cell(a, b):
+    return all(abs(x - y) <= 2e-5 for u, v in zip(a, b, strict=True) for x, y in zip(u, v, strict=True))
+
+
+def _inspect(path, row, budget):
+    files = {}
+    remaining = 64_000_000
+    for name in ("POSCAR", "CONTCAR", "OUTCAR", "vasprun.xml"):
+        file = path / name
+        if file.is_symlink() or not file.is_file():
+            raise ValueError(f"{name}_unavailable")
+        size = file.stat().st_size
+        if not 0 < size <= remaining or (name in ("POSCAR", "CONTCAR") and size > 8_000_000):
+            raise ValueError(f"{name}_empty_or_oversize")
+        if size > budget["remaining"]:
+            raise ValueError("archive_read_limit")
+        remaining -= size
+        budget["remaining"] -= size
+        with file.open("rb") as source:
+            files[name] = source.read(size + 1)
+        if len(files[name]) != size:
+            raise ValueError("archive_changed")
+    pos, end = (_parse_poscar_bytes(files[n], allow_velocity_block=True) for n in ("POSCAR", "CONTCAR"))
+    if pos["atom_symbols"] != end["atom_symbols"]:
+        raise ValueError("species_order_changed")
+    pins = dict(task_id="inventory-" + sha256(str(path).encode()).hexdigest()[:16], output_directory=str(path),
+                expected_atom_count=len(pos["atom_symbols"]), expected_poscar_sha256=pos["source_poscar_sha256"],
+                expected_contcar_sha256=end["source_poscar_sha256"],
+                expected_output_sha256={n: sha256(files[n]).hexdigest() for n in ("OUTCAR", "vasprun.xml")})
+    # Use the clean-slab parser for every record to request the stricter static frame check.
+    run = parse_vasp_real_output_directory(VaspRealOutputDirectoryRequest(run_label="clean_slab", **pins),
+                                           contents=files, check_endpoint=True)
+    data = run.parsed_result.data
+    row.update(_source(run), composition=Counter(pos["atom_symbols"]), review_input=pins,
+               endpoint_frame=data["outcar_summary"]["endpoint_frame"], parser_blockers=data["parser_blockers"],
+               settings=data["outcar_summary"]["adsorption_energy_settings"])
+    return run, pos, end, files["POSCAR"], files["CONTCAR"]
+
+
+def _usable(row):
+    return (row["energy_ev"] is not None and row["endpoint_frame"]["status"] == "matched"
+            and row["geometry_evidence"] != "unverified"
+            and not set(row["parser_blockers"]) - {"authorized_execution_evidence_required"})
+
+
+def _method(records, covered, clean, gas):
+    method = adsorption_method_review({key: records[i][0] for key, i in
+                                       zip(("slab_adsorbate", "clean_slab", "isolated_adsorbate"),
+                                           (covered, clean, gas), strict=True)})
+    missing = []
+    for role, run in method["runs"].items():
+        keys = ["cutoff_ev"] if role == "isolated_adsorbate" else ["cutoff_ev", "mesh", "offsets"]
+        missing.extend(f"{role}:{k}" for k in keys if run["energy_settings"].get(k) is None)
+        if "GGA" not in run["parameters"]:
+            missing.append(f"{role}:GGA")
+    return dict(blockers=method["blockers"], unknown=missing)
+
+
+def _screen(rows, records, a, b, extra):
+    case = dict(covered=a, relaxed_clean=b, excess=dict(extra), status="needs_review", reasons=[],
+                isolated_candidates=[i for i in records if rows[i]["composition"] == extra], static_checks=[])
+    reasons = case["reasons"]
+    slab = rows[b]["composition"]
+    if slab.keys() & extra.keys():
+        reasons.append("shared_species_need_explicit_partition")
+    initial, final = records[b][1:3]
+    start = records[a][1]
+    if not any(_same_cell(start["lattice"], ref["lattice"]) and _sites(start, slab) == _sites(ref, slab)
+               for ref in (initial, final)):
+        reasons.append("ordered_substrate_sites_or_masks_unresolved")
+    if not _usable(rows[a]) or not _usable(rows[b]):
+        reasons.append("covered_or_relaxed_frame_unverified")
+    if not case["isolated_candidates"]:
+        reasons.append("isolated_missing")
+    elif len(case["isolated_candidates"]) > 1:
+        reasons.append("multiple_isolated_candidates")
+    if reasons:
+        return case
+    gas = case["isolated_candidates"][0]
+    if not _usable(rows[gas]):
+        reasons.append("isolated_frame_unverified")
+        return case
+    source = case["relaxation_energy_review"] = _method(records, a, b, gas)
+    matching = []
+    for i in records:
+        if rows[i]["composition"] != slab:
+            continue
+        if rows[i]["geometry_evidence"] == "unverified":
+            reasons.append("unknown_clean_record_mode")
+        if rows[i]["geometry_evidence"] != "static":
+            continue
+        method = _method(records, a, i, gas)
+        link = _clean_transfer({"clean_relaxation": rows[b], "clean_slab": rows[i]}, method,
+                               structures=(records[b][4], records[i][3]))
+        case["static_checks"].append(dict(index=i, geometry=link["status"], conflicts=link["conflicts"],
+                                          unresolved=link["unresolved"], **method))
+        if link["status"] == "matched" and not method["blockers"] and not method["unknown"] and _usable(rows[i]):
+            matching.append(i)
+        elif link["status"] == "unverified" or (link["status"] == "matched" and method["unknown"]):
+            reasons.append("static_evidence_incomplete")
+    if matching and not source["blockers"]:
+        reasons.append("check_relaxed_vs_static_energy_protocol")
+    if len(matching) > 1:
+        reasons.append("multiple_static_candidates")
+    if reasons:
+        return case
+    roles = dict(slab_adsorbate=a, isolated_adsorbate=gas)
+    if matching:
+        roles.update(clean_slab=matching[0], clean_relaxation=b)
+        case["status"] = "static_candidate"
+    else:
+        roles.update(clean_slab=b)
+        if not source["blockers"] and not source["unknown"]:
+            case["status"] = "relaxed_candidate"
+        elif (source["blockers"] == ["adsorption_method_mismatch:ENCUT"] and not source["unknown"]
+              and rows[a]["settings"]["cutoff_ev"] == rows[gas]["settings"]["cutoff_ev"]):
+            case["status"] = "check_one_clean_static"
+            case["target_if_confirmed"] = {k: rows[a]["settings"][k] for k in ("cutoff_ev", "mesh", "offsets")}
+        else:
+            reasons.append("review_method_or_sampling")
+    case["review_arguments"] = dict(
+        task_id=f"archive-{a}-{b}", reference_review_only=True,
+        **{role: dict(rows[i]["review_input"], run_label="clean_slab" if role == "clean_relaxation" else role)
+           for role, i in roles.items()},
+    )
+    return case
+
+
+def review_archive(arguments):
+    root = Path(arguments["clean_search_root"]).expanduser()
+    if not arguments["clean_search_root"].strip() or root.is_symlink() or not root.is_dir():
+        raise ValueError("invalid_search_root")
+    paths = resolve_campaign_task_dirs({"project_root": str(root)})
+    rows, records, cases = {}, {}, []
+    budget = {"remaining": 192_000_000}
+    truncated = len(paths) > 24
+    for i, path in enumerate(paths[:24], 1):
+        row = rows[i] = dict(index=i, output_directory=str(path))
+        try:
+            records[i] = _inspect(path, row, budget)
+        except (ValueError, OSError, IndexError, KeyError, RuntimeError, ArithmeticError) as exc:
+            row["unavailable"] = str(exc)
+    for a in records:
+        for b in records:
+            if (rows[b]["geometry_evidence"] != "ionic_converged"
+                    or not rows[b]["composition"] < rows[a]["composition"]
+                    or not _same_cell(records[a][2]["lattice"], records[b][2]["lattice"])):
+                continue
+            if len(cases) == 24:
+                truncated = True
+                break
+            cases.append(_screen(rows, records, a, b, rows[a]["composition"] - rows[b]["composition"]))
+    counts = Counter(c["covered"] for c in cases)
+    for case in cases:
+        if counts[case["covered"]] > 1:
+            case["reasons"].append("multiple_relaxed_parents")
+        if truncated or len(paths) != len(records):
+            case["reasons"].append("inventory_incomplete")
+        if case["reasons"]:
+            case["status"] = "needs_review"
+            case.pop("target_if_confirmed", None)
+            case.pop("review_arguments", None)
+    return dict(
+        status="review", task_id=arguments["task_id"], tool="vasp_real_adsorption_qualify",
+        reference_review_only=True, discovered=len(paths), truncated=truncated, records=list(rows.values()),
+        unresolved=[] if cases else ["no_same_cell_relaxed_subset_check_roles_and_frames"],
+        hypotheses=cases, adsorption_energy_ev=None, publication_ready=False, can_promote_to_success=False,
+        can_promote_to_claim_evidence=False,
+        scope="Depth 5, first 24 directories and 24 pairs, 64 MB/run, 192 MB total. Same-cell relaxed substrate "
+              "and one separate isolated cell by excess composition only. Check ordered initial sites and masks; "
+              "no atom remapping. No match does not mean absent. No assignment, energy subtraction or submission.",
+        next_check="Confirm roles, isolated species, stoichiometry, spin, potentials, common method and receipts "
+                   "before reusing review_arguments. Only if confirmed and no other archive matches, "
+                   "check_one_clean_static suggests one static from the relaxed clean CONTCAR at covered settings. "
+                   "If no unique hypothesis, supply explicit directories and substrate_indices_1based.",
+    )

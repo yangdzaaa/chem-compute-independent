@@ -487,7 +487,9 @@ def _clean_candidates(root: str, covered: JsonDict, partition: JsonDict) -> Json
     return scan
 
 
-def _clean_transfer(observed: JsonDict, method: JsonDict) -> JsonDict:
+def _clean_transfer(
+    observed: JsonDict, method: JsonDict, *, structures: tuple[bytes, bytes] | None = None,
+) -> JsonDict:
     """Check the declared geometry link; the geometry source is never an energy term."""
     from chem_compute_vasp.calculation_analysis import compare_geometry_text
 
@@ -500,12 +502,13 @@ def _clean_transfer(observed: JsonDict, method: JsonDict) -> JsonDict:
         data = path.read_bytes()
         if hashlib.sha256(data).hexdigest() != row[filename.lower() + "_sha256"]:
             raise ValueError("structure_changed")
-        return data.decode()
+        return data
 
     issues, missing = [], []
     try:
+        final, initial = structures or (read(parent, "CONTCAR"), read(child, "POSCAR"))
         issues.extend(compare_geometry_text(
-            read(parent, "CONTCAR"), read(child, "POSCAR"), {}, fixed_geometry=True,
+            final.decode(), initial.decode(), {}, fixed_geometry=True,
         )["blockers"])
     except (ValueError, OSError, RuntimeError, KeyError, IndexError, ArithmeticError, StopIteration):
         missing.append("geometry_comparison_unavailable")
@@ -539,6 +542,11 @@ def _clean_transfer(observed: JsonDict, method: JsonDict) -> JsonDict:
 def review_references(arguments: JsonDict) -> JsonDict:
     """Inventory observations without inventing paths, reference species or a reaction."""
     from chem_compute_vasp.adsorption_method import adsorption_method_review
+
+    if "slab_adsorbate" not in arguments:
+        from servers.vasp_adsorption_inventory import review_archive
+
+        return review_archive(arguments)
 
     roles = ("slab_adsorbate", "clean_slab", "isolated_adsorbate")
     observed = {}

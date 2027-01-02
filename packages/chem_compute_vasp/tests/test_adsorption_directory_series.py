@@ -1209,3 +1209,56 @@ def test_clean_relaxation_transfer_is_explicit_and_separate_from_energy_review(t
     static["expected_poscar_sha256"] = sha256(pos.read_bytes()).hexdigest()
     (parent / "OUTCAR").write_text((parent / "OUTCAR").read_text().replace(IONIC_MARKER, ""))
     assert _call(args)["clean_geometry_transfer"]["status"] == "unverified"
+
+
+def test_anonymous_archive_screens_clean_static_without_energy_ranking(tmp_path):
+    from .test_static_output_parse import FINAL_CYCLE, IONIC_MARKER
+
+    def record(name, atoms, cutoff, *, static=False, value=-10):
+        folder = _write_run(tmp_path, name, value, atoms=atoms)
+        gas = atoms == (1, 2)
+        if gas:
+            for filename in ("POSCAR", "CONTCAR"):
+                file = folder / filename
+                file.write_text(file.read_text().replace("3.000000", "14.000000"))
+        _sync_force_positions(folder)
+        out = folder / "OUTCAR"
+        cycle = " NSW = 0\n IBRION = -1\n" + FINAL_CYCLE if static else ""
+        head, tail = out.read_text().split(" TOTAL-FORCE")
+        out.write_text(f"{head} ENCUT = {cutoff} eV\n{cycle} TOTAL-FORCE"
+                       + (tail.replace(IONIC_MARKER, "") if static else tail))
+        xml = folder / "vasprun.xml"
+        mode = '<i name="NSW">0</i><i name="IBRION">-1</i>' if static else ""
+        mesh = "1 1 1" if gas else "11 11 1"
+        xml.write_text(xml.read_text().replace(
+            "<modeling>", f'<modeling><parameters>{mode}<i name="GGA">PE</i></parameters>'
+            f'<kpoints><generation param="Gamma"><v name="divisions">{mesh}</v>'
+            '<v name="usershift">0 0 0</v></generation></kpoints>'
+        ))
+        return folder
+
+    def screen():
+        result = _call(dict(task_id="archive", clean_search_root=str(tmp_path), reference_review_only=True))
+        assert result["adsorption_energy_ev"] is None and not result["can_promote_to_success"]
+        [case] = result["hypotheses"]
+        return case
+
+    record("v3", (0,), 270)
+    record("v7", (0, 1, 2), 400)
+    assert screen()["reasons"] == ["isolated_missing"]
+    record("v4", (1, 2), 400)
+    item = screen()
+    assert item["status"] == "check_one_clean_static"
+    assert item["target_if_confirmed"]["mesh"] == [11, 11, 1]
+    assert item["target_if_confirmed"]["cutoff_ev"] == 400
+    record("v2", (0,), 400, static=True)
+    item = screen()
+    assert item["status"] == "static_candidate"
+    selected = _call(item["review_arguments"])
+    assert selected["clean_geometry_transfer"]["status"] == "matched"
+    assert selected["adsorption_energy_ev"] is None
+    file = record("v1", (0,), 400, static=True, value=-100) / "OUTCAR"
+    ambiguous = screen()
+    assert ambiguous["reasons"] == ["multiple_static_candidates"] and "review_arguments" not in ambiguous
+    file.unlink()
+    assert "inventory_incomplete" in screen()["reasons"]
