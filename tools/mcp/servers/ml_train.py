@@ -652,6 +652,7 @@ def tools() -> list[ToolSpec]:
                 "pass the same receipts to CSV refit. For one NOH or NHO use initial_preflight_path and"
                 " initial_preflight_sha256 (saved structure_adsorption_preflight result) instead of manual"
                 " contact and H pairs. Initial identity only; final assessment is still required."
+                " After endpoint review, every new CSV label in later rounds also needs endpoint evidence."
                 " If any new branch is excluded, inspect endpoint_review; "
                 "no partial fit or label edits. "
                 "For a single previous_panel with review_only and updated contrast_csv, inspect contrast_returns.rows"
@@ -1308,6 +1309,11 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                         audit = metal_split_audit(table_ref, read_table(project, table_ref))
                         return _preview_result(operation, mode, receipt=audit, independent_validation=False)
                     parent = previous_sparse_panel(project, raw["previous_panel"]) if "previous_panel" in raw else None
+                    # Reopening a reviewed panel must not silently drop its identity
+                    # checks. Missing receipts veto new cells only, in review and refit.
+                    if (parent and "contrast_csv" in raw and raw.get("contrast_endpoints") is None
+                            and "endpoint_review" in (parent.get("table_audit") or {})):
+                        raw = dict(raw, contrast_endpoints=[])
                     if "review_only" in raw:
                         allowed = {"operation", "previous_panel", "review_only", "contrast_review_budget"}
                         allowed.add("contrast_endpoints")

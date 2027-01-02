@@ -642,6 +642,30 @@ def test_paired_csv_keeps_ids_missing_and_common_holdout(
     assert accepted["table_audit"]["endpoint_review"]["all_eligible"]
     assert accepted["table_audit"]["retained_count"] == 20
     assert accepted["test_subjects"] == fresh["test_subjects"]
+
+    # Return one branch now and the other in a later session. The previous
+    # endpoint check must carry over without needing to re-send the first pin.
+    rows[1]["NHO"] = ""
+    first_branch = invoke(**refit, contrast_endpoints=[left])["receipt"]
+    saved_branch = project / "first-branch.json"
+    saved_branch.write_text(json.dumps(first_branch))
+    pin = dict(receipt_path=str(saved_branch), expected_file_sha256=hashlib.sha256(saved_branch.read_bytes()).hexdigest())
+    rows[1]["NHO"] = 0.39
+    unchecked = invoke(previous_panel=pin)
+    assert unchecked["status"] == "blocked" and not unchecked["training_executed"]
+    check = unchecked["endpoint_review"]["rows"]["Au"]
+    assert check["excluded_layers"] == ["NHO"]
+    assert check["endpoint_checks"]["NHO"]["identity_blockers"] == ["missing_endpoint_receipt"]
+    reviewed = ml(dict(single_panel, previous_panel=pin, contrast_csv=csv_pin()))
+    blocked = reviewed["receipt"]["contrast_returns"]["rows"]["Au"]
+    assert blocked["excluded_layers"] == ["NHO"] and "observed" not in blocked
+    assert invoke(previous_panel=pin, contrast_endpoints=[lost])["status"] == "blocked"
+    resumed = invoke(previous_panel=pin, contrast_endpoints=[right])["receipt"]
+    assert resumed["table_audit"]["added"] == [dict(sample_id="Au", layer="NHO")]
+    assert resumed["table_audit"]["retained_count"] == 21
+    assert resumed["layers"]["NOH"]["observations"] == first_branch["layers"]["NOH"]["observations"]
+    assert resumed["test_subjects"] == fresh["test_subjects"]
+
     assert screen(left)["status"] == "endpoint_conflict"
     assert screen(left, dict(right, site="bridge"))["status"] == "endpoint_conflict"
     assert screen(left, dict(right, final_sha256="0"*64))["status"] == "endpoint_conflict"
