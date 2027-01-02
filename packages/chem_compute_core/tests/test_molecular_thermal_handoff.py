@@ -9356,6 +9356,21 @@ def test_gas_population_and_ir_visibility_review_is_not_a_peak_ratio(analysis):
                      "水溶液中构象比例和气相红外差别大吗?"):
         assert "gas_template" not in review(question)
 
+    question = "两种构象的红外哪一个峰最有区分度,实验上要看哪一段?"
+    handoff = review(question)
+    assert handoff["broadening_template"]["tool"] == "spectroscopy_broaden_ir"
+    assert not handoff["intensities_verified"] and not handoff["comparison_performed"]
+    for key, path in files.items():
+        assert handoff["independent_sources"][key]["expected_sha256"] == hashlib.sha256((root / path).read_bytes()).hexdigest()
+        assert len(handoff["reported_conditions"][key]["raw_cm1"]) == 9
+    assert handoff["reported_conditions"]["a"]["raw_cm1"][2] == 1178.4561
+    assert not review("不要读取文件," + question)
+    log = root / files["a"]
+    log.write_bytes(log.read_bytes().replace(b"1178.4561", b"1178.4561i"))
+    changed = review(question)["reported_conditions"]
+    assert "raw_cm1" not in changed["a"] and "reason" in changed["a"]
+    assert changed["b"] == handoff["reported_conditions"]["b"]
+
 
 def _formic_rrho_inputs(root):
     """PySCF 2.15.1 formic acid excerpts; host paths and iterative SCF chatter removed."""

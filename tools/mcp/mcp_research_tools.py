@@ -158,7 +158,7 @@ def _gas_workload_handoff(scope: JsonDict, engine: str | None, *, inventory: boo
     }
 
 
-def _pyscf_reported_conditions(raw: bytes, *, include_symmetry: bool = False) -> JsonDict:
+def _pyscf_reported_conditions(raw: bytes, *, include_symmetry: bool = False, modes: bool = False) -> JsonDict:
     """Inventory only, never a fragment, success receipt or proof of a gas phase."""
     text = raw.decode("utf-8", errors="replace").replace("\r\n", "\n")
     result: JsonDict = {"environment": None}
@@ -175,6 +175,13 @@ def _pyscf_reported_conditions(raw: bytes, *, include_symmetry: bool = False) ->
         rows = re.findall("^" + re.escape(prefix) + r"(.*)$", text, re.M)
         match = re.fullmatch(pattern, rows[0]) if len(rows) == 1 else None
         result[key] = convert(match[1]) if match else None
+    if modes:
+        try:
+            from chem_compute_campaign.pyscf_ensemble import printed_mode_inventory
+
+            result["raw_cm1"] = printed_mode_inventory(raw)
+        except (ImportError, ValueError, OverflowError):
+            result["reason"] = "review_original_pyscf_mode_table"
     if include_symmetry:
         values = re.findall(r"^Symmetry number (.*)$", text, re.M)
         result["rotational_symmetry_number"] = (
@@ -351,8 +358,16 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         and not re.search(r"溶剂|水相|水里|水中|溶液|同位素|\b(?:water|aqueous|solvent|solution|isotope)\b", question)
         and not _new_quantum_run_requested(question)
     )
+    distinguish_ir = bool(
+        kind == "spectroscopy" and len(sources) == 2 and not (thermal_ir or imaginary)
+        and re.search(r"构象|\bconformers?\b", question)
+        and re.search(r"红外|\b(?:ir|infrared)\b", question)
+        and re.search(r"区分|识别|辨别|\b(?:distinguish|discriminate)\w*\b", question)
+        and not _new_quantum_run_requested(question)
+    )
     # A single-log question with several supplied files remains ambiguous.
-    if batch and not irc and not reuse and not minima and not thermal_ir and not re.search(
+    pair_ir = distinguish_ir and re.search(r"[两二2]种构象|\btwo conformers\b", question)
+    if batch and not irc and not reuse and not minima and not thermal_ir and not pair_ir and not re.search(
         r"分别|逐个|逐份|逐一|各自|这些|多份|一批|批量|所有|哪些文件|比较|对比|[两二三四五六七八九十0-9][份个]|"
         r"\b(?:each|these|both|compare|separately|logs|outputs|files)\b", question,
     ):
@@ -382,7 +397,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     allowed = {"project_root", "workspace_root", "engine", "backend", "log_path", "local_outputs"}
     if population and (not batch or "parameters" in scope):
         return None
-    log_review = population or (reuse and _water_order_review(question) and len(sources) == 2)
+    log_review = population or distinguish_ir or (reuse and _water_order_review(question) and len(sources) == 2)
     if log_review and len({Path(v) for v in sources.values() if isinstance(v, str)}) != len(sources):
         return None
     if workload or (reuse and (not log_review or "source_path" in scope)):
@@ -481,11 +496,13 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                         if re.search(rb"(?m)^method = ddCOSMORHF\r?$", header):
                             solvent_logs.append(label)
                         stream.seek(0)
-                        if population or (media_review and len(sources) <= 3):
+                        if population or distinguish_ir or (media_review and len(sources) <= 3):
                             raw = stream.read(16 * 1024 * 1024 + 1)
                             if len(raw) <= 16 * 1024 * 1024:
                                 digest = hashlib.sha256(raw).hexdigest()
-                                conditions[label] = _pyscf_reported_conditions(raw, include_symmetry=thermal_ir)
+                                conditions[label] = _pyscf_reported_conditions(
+                                    raw, include_symmetry=thermal_ir, modes=distinguish_ir,
+                                )
                             elif population:
                                 return None
                             else:
@@ -663,6 +680,23 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                 "明确 product_atom_mapping。用返回的 irc_endpoint_template 补入 path_sources 及各自"
                 "经核实的 atom_map、共同 electronic_model、bond_scale 与 max_rmsd_angstrom。"
                 "不预设正反支归属。仅 IRC 末帧不能代替优化及频率,匹配也不证明起点就是该过渡态。"
+            ),
+        }
+    if distinguish_ir and conditions:
+        if len(conditions) != len(sources):
+            return None
+        return {
+            "independent_sources": routes, "reported_conditions": conditions,
+            "comparison_performed": False, "intensities_verified": False,
+            "broadening_template": {"server": "spectroscopy", "tool": "spectroscopy_broaden_ir",
+                                    "arguments": {"equal_amounts_preview": True}},
+            "next_action": (
+                "raw_cm1 是各自打印的未缩放波数,按数组下标对应 PySCF 零基模式号,不是红外强度或极小值证明。"
+                "按 expected_sha256 核实原输出、收敛与几何;复核物种、模型和介质。用位移确认模式,不按峰序对应。"
+                "先找各自偶极导数与模式存档,按原始几何与模式文件摘要、mode_1based 和波数核实。"
+                "给 broadening_template 补 project_root、computed_ir_files 两份已核实的单模式 JSON、"
+                "共同 x_min、x_max、step 和 fwhm。比较 spectra 的 raw、km_mol 和不同展宽的 strict_maxima_cm1。"
+                "等量假设不代表布居,局部峰不代表全谱。缺强度只列波数,实验窗口还需核对缩放、介质和分辨率。"
             ),
         }
     if reuse or (thermal_ir and conditions):

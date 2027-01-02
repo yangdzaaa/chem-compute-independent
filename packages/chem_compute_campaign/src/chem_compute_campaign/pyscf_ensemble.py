@@ -33,6 +33,48 @@ def _matrix(lines, symbols, columns):
     return peak
 
 
+def _mode_table(line, lines, symbols):
+    frequencies = []
+    while line.startswith("Mode "):
+        ids = line.split()[1:]
+        if not 1 <= len(ids) <= 3 or ids != [str(len(frequencies)+i) for i in range(len(ids))]:
+            raise ValueError("pyscf_mode_sequence_invalid")
+        if next(lines) != "Irrep":
+            raise ValueError("pyscf_incomplete_mode_table")
+        freq = next(lines)
+        if freq.startswith("Freq [cm^-1]") and re.search(r"\d[ij](?:\s|$)", freq):
+            raise ValueError("pyscf_imaginary_mode_not_minimum")
+        frequencies.extend(_numbers(freq, "Freq [cm^-1]", len(ids)))
+        if min(frequencies[-len(ids):]) < 0:
+            raise ValueError("pyscf_imaginary_mode_not_minimum")
+        for prefix in ("Reduced mass [au]", "Force const [Dyne/A]", "Char temp [K]"):
+            _numbers(next(lines), prefix, len(ids))
+        if next(lines).split() != ["Normal", "mode", *(["x", "y", "z"] * len(ids))]:
+            raise ValueError("pyscf_normal_modes_required")
+        if not _matrix(lines, symbols, 3 * len(ids)):
+            raise ValueError("pyscf_empty_normal_modes")
+        line = next(lines)
+    return frequencies, line
+
+
+def printed_mode_inventory(raw):
+    """Positions only, not a successful run, an IR intensity or a minimum."""
+    text = raw.decode().replace("\r\n", "\n")
+    symbols = re.findall(r"^\[INPUT\][ \t]*[0-9]+[ \t]+([A-Za-z]+)[ \t]", text, re.M)
+    if (not 2 <= len(symbols) <= 100 or re.findall(r"^\[INPUT\] num\. atoms = (.*)$", text, re.M) != [str(len(symbols))]
+            or len(re.findall(r"^Mode[ \t]+0(?:[ \t]|$)", text, re.M)) != 1):
+        raise ValueError("single_small_molecule_mode_table_required")
+    lines = iter(text.splitlines())
+    try:
+        values, tail = _mode_table(next(line for line in lines if line.startswith("Mode ")), lines, symbols)
+    except StopIteration as exc:
+        raise ValueError("pyscf_incomplete_mode_table") from exc
+    if (not tail.startswith("temperature ") or len(values) not in (3 * len(symbols) - 6, 3 * len(symbols) - 5)
+            or any(line.startswith(("Mode ", "Freq [")) for line in lines)):
+        raise ValueError("pyscf_incomplete_or_ambiguous_mode_table")
+    return values
+
+
 def _thermal(text, symbols, electronic):
     def one(pattern):
         matches = re.findall(pattern, text, re.M)
@@ -54,26 +96,7 @@ def _thermal(text, symbols, electronic):
     line = next((line for line in lines if line.startswith("Mode ")), None)
     if line is None:
         raise ValueError("pyscf_normal_modes_required")
-    frequencies = []
-    while line.startswith("Mode "):
-        ids = line.split()[1:]
-        if not 1 <= len(ids) <= 3 or ids != [str(len(frequencies)+i) for i in range(len(ids))]:
-            raise ValueError("pyscf_mode_sequence_invalid")
-        if next(lines) != "Irrep":
-            raise ValueError("pyscf_incomplete_mode_table")
-        freq = next(lines)
-        if freq.startswith("Freq [cm^-1]") and re.search(r"\d[ij](?:\s|$)", freq):
-            raise ValueError("pyscf_imaginary_mode_not_minimum")
-        frequencies.extend(_numbers(freq, "Freq [cm^-1]", len(ids)))
-        if min(frequencies[-len(ids):]) < 0:
-            raise ValueError("pyscf_imaginary_mode_not_minimum")
-        for prefix in ("Reduced mass [au]", "Force const [Dyne/A]", "Char temp [K]"):
-            _numbers(next(lines), prefix, len(ids))
-        if next(lines).split() != ["Normal", "mode", *(["x", "y", "z"] * len(ids))]:
-            raise ValueError("pyscf_normal_modes_required")
-        if not _matrix(lines, symbols, 3 * len(ids)):
-            raise ValueError("pyscf_empty_normal_modes")
-        line = next(lines)
+    frequencies, line = _mode_table(line, lines, symbols)
     if line != one(r"^temperature \S+ \[K\]$") or next(lines) != one(r"^pressure \S+ \[Pa\]$"):
         raise ValueError("pyscf_thermal_conditions_required")
     temperature = float(line.split()[1])
