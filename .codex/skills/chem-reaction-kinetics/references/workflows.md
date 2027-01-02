@@ -2762,7 +2762,7 @@ run1,cathode,HCOO-,final,600,9,3,-0.4,RHE,0,600
 分别把这两份原始 `document` 交给 `visualization_scientific_plot`（经 `chem_compute_call_tool`、`server="visualization"`），指定授权的 `project_root`、`operation="save"`，用不同 `path` 如 `rate.plot.json`、`fe.plot.json`。同路径用 `operation="load"` 重开，`operation="export",formats=["svg"]` 导出。保留 JSON：`datasets[0].source.source_ref` 含两表摘要，`analysis_input_identity.electrolysis` 留有工况和电子数来源，`point_sources` 一段一条，含原值、单位换算、取补液收支、电荷和警告。重开不重新校验原表或重算，不把同一次电解的时段当独立重复。
 
 <a id="verify-sample-plot"></a>
-### 这张分段图还是当前数据吗？核对电解速率、FE 图档与两份源表
+### 这张分段图还是当前数据吗？取样量修订后核对时段结论、速率与 FE
 
 先用 `chem_compute_call_tool` 在授权项目重开旧图。它只说明图档可读，不说明数据仍有效。请替换路径：
 
@@ -2783,6 +2783,12 @@ python -B scripts/check_batch_windows.py --plot /path/to/project/rate.plot.json 
 ```
 
 `matched` 表示和所给回执重建的图完全一致；`liquid_changed` / `current_changed` 表示相应表摘要已变（遇首个不符即停），`source_missing` 表示找不到源文件，不能据此判断表中数据；其他失败也不宣称已验证。两表相符但 `figure_differs` 时查 `points_match`、`evidence_matches`，区分端点变化与样式、标注或处理版本差异，不自动判定改动原因。旧图仍可作历史记录；只给 SVG、缺来源或无法确认回复时效均不足以验证当前数据。
+
+**改了一行取样量，哪些时段要更新？** `liquid_changed` 只说明原图绑定的是旧表。保留旧图、旧表与原回复，不覆盖、不取消摘要锁定。若已确认修订，基于上一步生成的参数**另建**核算：换新 `task_id`，将 `flow_table.path` 和 `sha256` 指向已核实的新表和新摘要，其余条件、物种、计量及电流表摘要保持不变。先查体积闭合；只改取出体积却无法与实测终体积相符时，核查取补液及终量记录，不自动补齐。不要将新回复交给旧图的 `--plot` 冒充同源验证。
+
+对照新旧 `flow_table.sample_intervals.windows`，按同一时间原点的 `window_s` 对齐，不按行号。先核对每段电荷、边界、参比、物种和电子数，再分列净量、窗均速率、FE 与 `cumulative_net_amounts_mol` 的变化。未配对、缺测、净消耗的 FE 不作差。没有旧回复时，仅就旧图 `source.point_sources` 中可核实的窗口和指标比较。时间分界若已改变，不宣称逐段可比。
+
+例如合成甲酸根记录，600 s 取 1 mL，取前有 10 mL。样品浓度由 2.2 修正为 2.8 mM，取前库存增加 6 µmol，取出量增加 0.6 µmol。故截至 600 s 的该段净量增加 6 µmol，紧接一段减少 5.4 µmol。之后若库存及转移记录不变，后续各段净量和 FE 不变，但累计净量仍多 0.6 µmol。新图另存；一张图需要更新，不等于每个时段的数值都变了。
 
 **哪段净生成最快，哪段 FE 最高？** 对同一产物分别从 `windows` 的 `window_mean_net_rates_mol_s` 和 `efficiency_fractions` 比较，报告各自的 `window_s`；零电荷时没有 FE，不能把仍能计算的库存变化归因于电流。净消耗保留负号，不当作生成；缺项和 `null` 不参加比较，有缺测只报告可核算段内的最高值。查看超额电荷等警告，不能用异常值推荐运行条件。
 
