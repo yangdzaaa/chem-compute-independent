@@ -90,12 +90,55 @@ def _source(project, source, *, restart=False, history=3):
     return snapshot, {"source_dir": str(path)}
 
 
+def _collected_band(project, arguments):
+    """Snapshot only the files pinned by the selected, still-current NEB event."""
+    from chem_compute_ops.output_identity import verified_output_snapshot
+    from chem_compute_ops.project_task_store import _matches_retained_collection, task_recovery_card
+    from chem_compute_ops.retained_collection import _canonical_collection, _trusted_task
+    from chem_compute_ops.task_record_storage import (
+        incomplete_collection_names,
+        parse_task_record_ref,
+    )
+
+    if "source_dir" in arguments or "parent_task_id" in arguments:
+        raise ValueError("exactly_one_neb_source_required")
+    reference = arguments["collection_record_ref"]
+    task, event = parse_task_record_ref(reference, str(project))
+    key = {"project_root": str(project), "task_id": task}
+    record = _trusted_task(key)
+    if (not record or not event or record.get("event_id") != event
+            or record["context"].get("task_family") != "neb" or not record.get("job_ids")
+            or not _matches_retained_collection(record) or incomplete_collection_names(record)
+            or task_recovery_card(record)["next_action"] in {"monitor", "reconcile"}):
+        raise ValueError("current_retained_neb_event_required")
+    manifest = record["retained_vasp_collection"]
+    directory, collection = _canonical_collection(project, manifest)
+    with verified_output_snapshot(
+        [directory / name for name in manifest["expected"]], relative_root=directory,
+        collection=collection, max_total_bytes=128_000_000,
+    ) as checked:
+        snapshot = neb_band_reader.read_band(
+            str(checked.directory), history_steps=arguments.get("history_steps", 3), allow_missing_images=True,
+        )
+    if (latest_task(key) or {}).get("event_id") != event:
+        raise ValueError("retained_vasp_collection_event_changed")
+    return snapshot, {"collection_record_ref": reference, "directory_relative": manifest["directory_relative"],
+                      "output_identity": checked.identity}
+
+
 @bind_mcp_task_integrations
 def vasp_neb_band_diagnostics(arguments):
     try:
-        snapshot, source = _source(resolve_project_root(arguments["project_root"]), arguments,
-                                   history=arguments.get("history_steps", 3))
+        project = resolve_project_root(arguments["project_root"])
+        if "collection_record_ref" in arguments:
+            snapshot, source = _collected_band(project, arguments)
+        else:
+            snapshot, source = _source(project, arguments, history=arguments.get("history_steps", 3))
         result = diagnose_band(snapshot, arguments.get("top_atoms", 3), arguments.get("moment_atoms_1based"))
+        if "collection_record_ref" in source:
+            for image, issue in result["collection_issues_by_image"].items():
+                if issue.get("error") == "latest_complete_neb_frame_unverified":
+                    issue["check_files"] = [image + "/OUTCAR", image + "/OSZICAR"]
         return {**result, "source": source}
     except (ValueError, KeyError, TypeError, OSError, IndexError) as exc:
         return {"status": "blocked", "blockers": [str(exc)], "can_promote_to_success": False}

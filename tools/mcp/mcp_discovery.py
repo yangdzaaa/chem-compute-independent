@@ -1007,27 +1007,39 @@ def _mcp_discovery_view(
 _JOB_NUMBER = r"[0-9]{1,20}(?:[_+][0-9]{1,20})?"
 _JOB_LIST = re.compile(rf"{_JOB_NUMBER}(?:(?:\s*[,、\uff0c和及]\s*|\s+){_JOB_NUMBER})*")
 _RESTART_QUESTION = re.compile(r"续算|接着算|(?:失败|中断|超时|没收敛).*继续")
+_NEB_TOKEN = re.compile(r"(?<![a-z0-9_])neb(?![a-z0-9_])", re.I)
+
+
+def _band_question(query: str) -> bool:
+    """Distinguish reaction-path images from file paths and ordinary diagrams."""
+    return bool(
+        (_NEB_TOKEN.search(query) or ("路径" in query and re.search(r"图像|哪张图|中间图", query)))
+        and re.search(r"共同步|最后一步|最高|峰值|缺.*(?:输出|文件)", query)
+    )
 
 
 def _collection_job_ids(query: str) -> list[str]:
-    """Recognize one list for collection or an explicitly labelled restart review."""
+    """Recognize one collection list or an explicitly labelled restart or band review."""
     match = _JOB_LIST.search(query)
     if not match:
         return []
     left = query[:match.start()].rstrip(" :\uff1a")
     right = query[match.end():].lstrip(" ,、\uff0c")
     intent = re.sub(r"(?i)\bslurm\s*(?=作业)", "", left) + right
+    band = _band_question(query)
+    if band:
+        intent = _NEB_TOKEN.sub("", intent)
     if not re.fullmatch(r"[\u4e00-\u9fff\s,\uff0c?\uff1f。]+", intent):
         return []  # Preserve other identifiers, parameter names, units and extra numbers.
     ids = list(dict.fromkeys(re.findall(_JOB_NUMBER, match[0])))
     explicit = re.search(r"作业(?:号|编号)?$", left) or re.match(r"(?:这(?:几|批|些)个?)?作业", right)
     if re.match(r"(?:号?原子|度|摄氏|开尔文|号?订单|号?样品)", right):
         return []
-    if _RESTART_QUESTION.search(intent):
+    if band or _RESTART_QUESTION.search(intent):
         labelled = re.search(r"作业(?:号|编号)?$", left) or (
             not left and re.match(r"(?:这(?:几[个项]?|两[个项]|些|批))?作业", right)
         )
-        if not labelled or re.match(r"号?(?:步|模型|温度|帧|层|轮|次)", right):
+        if not labelled or re.match(r"号?(?:步|模型|温度|帧|层|轮|次|图)", right):
             return []
         return ids
     # A bare number plus "补缺" could be a step count or an unrelated file.
@@ -1581,7 +1593,9 @@ def chem_compute_list_tools(arguments: JsonDict, *, catalog: Callable) -> JsonDi
         # Request recorded evidence only, not executable task continuations.
         root = os.environ.get("CHEM_COMPUTE_PROJECT_ROOT", "").strip() or str(Path.cwd())
         fields = ["target", "recorded_at_ns", "review.collection", "metrics", "recovery_children"]
-        if _RESTART_QUESTION.search(arguments["query"]):
+        if _band_question(arguments["query"]):
+            fields.extend(["task_record_ref", "collection_repair", "collection_repair.local_files"])
+        elif _RESTART_QUESTION.search(arguments["query"]):
             fields.extend(["restart_review", "vasp_evidence"])
         page["next_call"] = {
             "tool": "chem_compute_project_tasks",

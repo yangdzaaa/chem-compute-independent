@@ -992,6 +992,10 @@ Use `chem_compute_project_collect` with `parse=true`, `analysis_kind="dos"` and 
 
 ## NEB Extra Gate
 
+按作业号查已收回的路径时，在 `chem_compute_project_tasks` 用 `view="results"`、`job_ids` 和 `fields=["task_record_ref","collection_repair","collection_repair.local_files"]`。先排除同号歧义。原清单匹配后原样调用 `collection_repair.next_call`，由 `vasp_neb_band_diagnostics` 核验当次 `collection_record_ref` 并只读本地快照。不要拼入 `parent_task_id`（远端）或 `source_dir`。引用过期或原件有变时重新查档，不换目录绕过核验。
+
+报告 `last_common_sample.step` 和 `highest_internal_images`（同一步比较内部图像的 OSZICAR F 与 OUTCAR TOTEN），不能混用各图最后一行、σ→0 能量或力峰 `peak_images`。默认只查最近 3 步，需要时可把 `history_steps` 增至 20。无共同样本时点明检查窗口及 `collection_issues_by_image` 的具体文件；`check_files` 是待核原始证据，不是断定丢失。另查 `image_review` 的电子状态、`last_common_sample_with_tangent` 的投影证据。图像能量峰不证明过渡态、收敛或势垒。
+
 - [路径与逐像诊断](references/workflows.md#路径与逐像诊断)。核实初末态、图像编号、原子对应和同一步的优化器力。
 - [路径续算](references/workflows.md#路径续算)。先确认父任务终态和各像步号。状态未确认先对账，续算使用新任务与新目录。
 - [路径导出与鞍点候选](references/workflows.md#路径导出与鞍点候选)。保留原始能量及采样点。最高像只能作为候选。

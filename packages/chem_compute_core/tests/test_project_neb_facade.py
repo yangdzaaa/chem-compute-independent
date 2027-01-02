@@ -817,3 +817,91 @@ def test_partial_neb_collection_reopens_numbered_scope_without_remote_checks(neb
     assert set(preview["arguments"]["expected_partial_sha256"]) == set(by_name) == set(record["output_identity"])
     assert call(preview["tool"], preview["arguments"])["status"] == "planned"
     assert case.calls == calls and latest_task(args)["event_id"] == record["event_id"]
+
+
+def test_job_number_to_bound_neb_last_common_sample(neb_collection, monkeypatch):
+    import project_tasks
+
+    case = neb_collection
+    args = case.collection_arguments
+    # Image 01 is one step ahead. Comparing latest energies would pick image 02.
+    case.contents.clear()
+    case.contents["INCAR"] = b"IMAGES=2; EDIFFG=-0.02\n"
+    for image in ("00", "01", "02", "03"):
+        case.contents[image + "/POSCAR"] = b"test\n1\n10 0 0\n0 10 0\n0 0 10\nH O\n1 1\nDirect\n0.2 0 0\n0.8 0.8 0.8\n"
+        if image in ("00", "03"):
+            continue
+        log = " vasp.6.2.1\n executed on Linux\n"
+        summary = ""
+        for step, energy in enumerate(([-1, -2] if image == "01" else [-1.5]), 1):
+            summary += f" {step} F= {energy} E0= {energy}\n"
+            log += (f" Iteration {step}( 1)\n POSITION TOTAL-FORCE\n ---\n 2 0 0 0.3 0 0\n 8 8 8 0 0 0\n ---\n"
+                    f" total drift: 0 0 0\n free energy TOTEN = {energy} eV\n NEB: Tangent\n"
+                    " NEB: projections on to tangent (spring, REAL) 0.03 0.3\n"
+                    " FORCES: max atom, RMS 0.3 0.01\n LOOP+: cpu time 8: real time 1\n")
+        case.contents[image + "/OSZICAR"] = summary.encode()
+        case.contents[image + "/OUTCAR"] = log.encode()
+    args["artifact_names"] = list(case.contents)
+    project_tasks.save_task_event(args, action="status", result=dict(
+        status="completed", job_ids=["123"], scheduler_terminal_confirmed=True,
+    ))
+    assert case.server.chem_compute_project_collect(args)["status"] == "collected"
+    before = project_tasks.latest_task(args)
+    case.calls.clear()
+    tools = case.server.build_tools("compute")
+    module = load_mcp_module("servers.vasp_neb_band")
+    monkeypatch.setattr(module, "_remote_band", lambda *_: pytest.fail("must be offline"))
+
+    def call(tool, arguments):
+        response = case.server.invoke_mcp_tool("compute", tool, tools, arguments, execution_mode="assist")
+        assert response["call_status"] == "ok", response.get("error")
+        return response["payload"]
+
+    def discover(q):
+        return call("chem_compute_list_tools", dict(query=q, detail="index")).get("next_call", {})
+
+    for q in ("作业号123的NEB路径最后一步哪张图能量最高\uff0c缺哪些文件\uff1f",
+              "作业号123\uff0c上次算的路径最后一步哪张图最高\uff0c哪里缺原始输出\uff1f"):
+        lookup = discover(q)
+        assert lookup["tool"] == "chem_compute_project_tasks"
+        assert lookup["arguments"]["job_ids"] == ["123"] and "execute" not in lookup["arguments"]
+    for q in ("路径第123步哪张图最高", "作业号123 NEB 最高 unknown_parameter", "温度123度 NEB 最高",
+              "模型编号123 作业NEB路径最高图像"):
+        assert discover(q).get("tool") != "chem_compute_project_tasks"
+    row, = call(**lookup)["tasks"]
+    follow = row["collection_repair"]["next_call"]
+    inputs = follow["arguments"]["arguments"]
+    assert inputs == {"project_root": str(case.project), "collection_record_ref": row["task_record_ref"]}
+    # Only recorded image files may enter the diagnostic snapshot.
+    (case.output / "04").mkdir()
+    band = call(**follow)["result"]
+    assert band["common_step"] is None
+    assert band["last_common_sample"]["highest_internal_images"] == ["01"]
+    assert band["last_common_sample"]["step"] == 1
+    assert not band["internal_energy_profile"]["barrier_verified"] and not band["can_promote_to_success"]
+    assert band["source"]["output_identity"] == before["output_identity"]
+    for extra in (dict(parent_task_id=args["task_id"]), dict(source_dir=args["local_dir"]),
+                  dict(collection_record_ref=row["task_record_ref"].rsplit("/", 1)[0])):
+        spec = dict(follow["arguments"], arguments={**inputs, **extra})
+        assert call(follow["tool"], spec)["result"]["status"] == "blocked"
+    changed = case.output / "01/OUTCAR"
+    original = changed.rename(case.output / "backup")
+    changed.symlink_to(original)
+    assert call(**follow)["result"]["status"] == "blocked"
+    changed.unlink()
+    changed.write_bytes(original.read_bytes().replace(b"TOTEN = -1", b"TOTEN = -9"))
+    assert call(**follow)["result"]["status"] == "blocked"
+    (case.output / "02/OSZICAR").unlink()
+    altered, = call(**lookup)["tasks"]
+    repair = altered["collection_repair"]
+    assert "next_call" not in repair and repair["local_files"]["01/OUTCAR"] == "changed"
+    assert repair["preview"]["arguments"]["artifact_names"] == ["02/OSZICAR"]
+    assert not case.calls and project_tasks.latest_task(args) == before
+
+    changed.write_bytes(case.contents["01/OUTCAR"])
+    (case.output / "02/OSZICAR").write_bytes(case.contents["02/OSZICAR"])
+    project_tasks.save_task_event(args, action="status", result=dict(
+        status="completed", job_ids=["123"], scheduler_terminal_confirmed=True,
+    ))
+    assert call(**follow)["result"]["blockers"] == ["current_retained_neb_event_required"]
+    assert not case.calls

@@ -986,6 +986,12 @@ def neb_tools(_handlers) -> list[ToolSpec]:
                 "project_root": {"type": "string", "minLength": 1},
                 "source_dir": {"type": "string", "minLength": 1},
                 "parent_task_id": {"type": "string", "minLength": 1},
+                "collection_record_ref": {
+                    "type": "string", "minLength": 1,
+                    "description": "Read only this current project NEB event's retained local files, "
+                                   "checking recorded hashes. Exclusive with parent_task_id and source_dir. "
+                                   "See last_common_sample for the latest aligned internal energy maximum, not a barrier.",
+                },
                 "history_steps": {"type": "integer", "minimum": 1, "maximum": 20, "default": 3},
                 "moment_atoms_1based": {
                     "type": "array", "items": {"type": "integer", "minimum": 1},

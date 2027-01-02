@@ -1718,6 +1718,17 @@ def collection_repair_preview(
         if any(state != "matches_digest" for state in checks.values()):
             result["status"] = "local_review_required"
             result["warnings"] = ["当前副本未全部匹配。原分析只代表历史文件。先核来源, 保留本地修改, 不重投。"]
+        elif record["context"].get("task_family") == "neb":
+            from chem_compute_ops.task_record_storage import task_record_ref
+
+            result["next_call"] = {"tool": "chem_compute_call_tool", "arguments": {
+                "server": "vasp", "tool": "vasp_neb_band_diagnostics", "execution_mode": mode,
+                "arguments": {"project_root": root, "collection_record_ref": task_record_ref(record)},
+            }}
+            result["next_step"] = (
+                "本地对照 last_common_sample.highest_internal_images 和步号。无完整共同样本时"
+                "查 collection_issues_by_image 与 image_review。peak_images 是力峰, 不是能量峰或能垒。"
+            )
     return result
 
 
