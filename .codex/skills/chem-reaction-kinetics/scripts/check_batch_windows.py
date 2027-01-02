@@ -25,6 +25,62 @@ def receipt(path, kind="batch_net_amounts"):
     return data
 
 
+def intervals_csv(path):
+    """Export saved interval values, never integrate the trace or difference cumulative FE."""
+    from chem_compute_campaign.kinetic_sweep_artifact import _cell
+
+    result = receipt(path)
+    table, fe, products = result["flow_table"], result["faradaic"], result["products"]
+    series, trace, src = table["sample_intervals"], table["current_trace"], fe["source"]
+    require(series["split_sample_s"] == "all" and series["windows"], "need split_sample_s=all receipt")
+    require(table["condition_id"] == src["condition_id"] and src["collection_window_s"] == src["charge_window_s"]
+            and len(set(products)) == len(products) and set(products) == src["electron_equivalents"].keys(),
+            "inconsistent condition, windows or products")
+    cursor, stop = src["collection_window_s"]
+    rows, total = [], 0.
+    for row in series["windows"]:
+        start, end = row["window_s"]
+        dt = end - start
+        require(start == cursor and math.isfinite(dt) and dt > 0, "inconsistent interval boundaries")
+        cursor = end
+        q = row["signed_charge_c"]
+        total += q
+        require(math.isfinite(q) and total == row["cumulative_signed_charge_c"], "interval charge mismatch")
+        amounts, rates, shares = row["net_amounts_mol"], row["window_mean_net_rates_mol_s"], row["efficiency_fractions"]
+        require(amounts.keys() == rates.keys() and shares.keys() <= amounts.keys() <= set(products)
+                and set(products) - amounts.keys() == set(row["missing_products"]), "inconsistent measured products")
+        for name in products:
+            amount, rate, share = amounts.get(name), rates.get(name), shares.get(name)
+            hourly = None if rate is None else rate * 3.6e9  # mol/s to micromol/h
+            if amount is not None:
+                require(math.isfinite(hourly) and math.isclose(rate * dt, amount), "interval rate mismatch")
+            reason = ("unmeasured" if amount is None else "net_consumption" if amount < 0 else row["unavailable"])
+            require((share is None) == bool(reason), "inconsistent interval FE availability")
+            if share is not None:
+                require(q and math.isfinite(share) and share >= 0, "invalid interval FE")
+                if "faraday_c_per_mol" in fe:
+                    require(math.isclose(share * abs(q), amount * fe["faraday_c_per_mol"] * src["electron_equivalents"][name]),
+                            "interval FE mismatch")
+            rows.append(dict(
+                condition_id=table["condition_id"], species=name, start_s=start, end_s=end, duration_s=dt,
+                interval_net_mol=amount, mean_net_rate_mol_s=rate, mean_net_rate_umol_h=hourly,
+                fe_percent=None if share is None else share * 100, fe_unavailable=reason,
+                interval_signed_charge_c=q, cumulative_net_mol=row["cumulative_net_amounts_mol"].get(name),
+                cumulative_signed_charge_c=total, warnings=row["warnings"], boundary=result["boundary"],
+                potential_v=table["potential_v"], potential_scale=table["potential_scale"],
+                electrons_per_product=src["electron_equivalents"][name], scope=series["scope"],
+                basis=series["boundary_basis"], amount_source=src["amount_source"], charge_source=src["charge_source"],
+                table_sha256=table["sha256"], current_sha256=trace["sha256"],
+            ))
+    require(cursor == stop and math.isclose(total, trace["signed_charge_c"])
+            and math.isclose(abs(total), src["absolute_charge_c"]), "intervals do not span the saved charge window")
+    output = io.StringIO(newline="")
+    writer = csv.DictWriter(output, fieldnames=list(rows[0]))
+    writer.writeheader()
+    writer.writerows({k: _cell(v) for k, v in row.items()} for row in rows)
+    return output.getvalue()
+
+
 def check(liquid, current, early, late, whole):
     raw = Path(liquid).read_bytes()
     hashes = hashlib.sha256(raw).hexdigest(), hashlib.sha256(Path(current).read_bytes()).hexdigest()
@@ -368,6 +424,9 @@ def replay_plot(path, response=None):
 
 if __name__ == "__main__":
     try:
+        if len(sys.argv) == 3 and sys.argv[1] == "--intervals-csv":
+            sys.stdout.write(intervals_csv(sys.argv[2]))
+            sys.exit(0)
         if len(sys.argv) in (3, 4) and sys.argv[1] == "--plot":
             output = replay_plot(*sys.argv[2:])
         elif len(sys.argv) == 9 and sys.argv[1] == "--currents" and sys.argv[6] == "--disjoint":
@@ -382,7 +441,7 @@ if __name__ == "__main__":
         elif len(sys.argv) == 6 and sys.argv[1] != "--phases":
             output = check(*sys.argv[1:])
         else:
-            sys.exit("Expected --plot archive.plot.json [reply.json] OR liquid.csv current.csv early.json late.json whole.json OR --currents first.json second.json"
+            sys.exit("Expected --intervals-csv reply.json OR --plot archive.plot.json [reply.json] OR liquid.csv current.csv early.json late.json whole.json OR --currents first.json second.json"
                      " OR --currents liquid1 gas1 liquid2 gas2 [--disjoint proof1 proof2] OR --phases liquid.json gas.json [--disjoint evidence.json]")
         print(json.dumps(output, ensure_ascii=False, allow_nan=False, indent=2))
     except PhaseOverlap as exc:

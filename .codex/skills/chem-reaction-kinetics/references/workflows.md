@@ -2797,6 +2797,14 @@ one,cell,CO,600,55,umol,-0.5,RHE,0,600
 
 每行重复同一全程起止秒数，同一物种按时间严格递增，起点须有明确的累计零基准。多物种共用时点，缺测留空；每个时点都须有同钟电流。上例逐窗增量为 20、24、11 µmol，分段 FE 分别为 38.59%、60.54%、49.95%，不是相邻累计 FE 的差。查 `flow_table.sample_intervals.windows[].cumulative_readings` 的原行号与首尾值；用 `sum_of_intervals_mol`、`amount_residual_mol` 和 `signed_charge_residual_c` 复核分段和减全程值。缺读数时相邻差留空，该产物不报加和或残差，不能把缺项当作闭合。全程 FE 用末次累计净量与全程电荷单独算，不平均各段 FE。没有取样校正依据时先核实记录，或用下述库存表。
 
+**旧回执直接导出各段 FE、每段净量与小时速率。** 在本 Skill 目录、已加载项目 Python 包的环境中，将已保存的 `split_sample_s="all"` 成功回执（累计净量或液相库存）传入：
+
+```bash
+python -B scripts/check_batch_windows.py --intervals-csv reply.json > intervals.csv
+```
+
+每行对应一个时段的一种产物。比较 `fe_percent` 和 `mean_net_rate_umol_h`，后者是窗口平均净速率换算为 µmol/h，并非实测整小时产量。窗口净量为 `interval_net_mol`，勿拿 `cumulative_net_mol` 当本段量。未测留空，净消耗保留负速率，FE 缺口看 `fe_unavailable`。同窗多产物共用同一电荷，不重复相加。这是一次实验的相邻窗口，不是独立重复；只核对回执内部一致性，不读取或验证原始 CSV。
+
 ### 直接读取取样、补液记录：浓度和体积换算净量
 
 前述甲酸根对照的第三行不必先生成净量文件。把甲酸根示例的 `flow_table.path` 指向以下项目 CSV，加 `"liquid_inventory":"initial_sample_refill_final"`，保留 `current_trace`、顶层 `unit:"umol"` 及甲酸根核算依据。若已有手填电荷而非电流表，则各行照常附上四个电荷列，不传 `current_trace`。

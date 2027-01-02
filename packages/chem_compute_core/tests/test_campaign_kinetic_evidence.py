@@ -1903,6 +1903,24 @@ def test_batch_net_amounts_differences_only_corrected_cumulative_records(run):
     assert [r["net_amounts_mol"]["CO"] for r in rows] == pytest.approx([20e-6, 24e-6, 11e-6])
     assert [r["signed_charge_c"] for r in rows] == pytest.approx([-9.6, -8.1, -5.25])
     assert all(r["missing_products"] == ["H2"] for r in rows)
+    import csv
+    import io
+
+    export = runpy.run_path(str(ROOT / ".codex/skills/chem-reaction-kinetics/scripts/check_batch_windows.py"))["intervals_csv"]
+    reply = run.project_root / "interval-reply.json"
+    reply.write_text(json.dumps(full))
+    table_rows = list(csv.DictReader(io.StringIO(export(reply))))
+    measured = [r for r in table_rows if r["species"] == "CO"]
+    assert [float(r["mean_net_rate_umol_h"]) for r in measured] == pytest.approx([600, 480, 132])
+    assert [float(r["cumulative_net_mol"]) for r in measured] == pytest.approx([20e-6, 44e-6, 55e-6])
+    assert [float(r["fe_percent"]) for r in measured] == pytest.approx([r["efficiency_fractions"]["CO"] * 100 for r in rows])
+    missing = [r for r in table_rows if r["species"] == "H2"]
+    assert len(missing) == 3 and all(r["fe_unavailable"] == "unmeasured" and not r["fe_percent"]
+                                     and not r["mean_net_rate_umol_h"] for r in missing)
+    rows[1]["net_amounts_mol"] = rows[1]["cumulative_net_amounts_mol"]
+    reply.write_text(json.dumps(full))
+    with pytest.raises(ValueError, match="interval rate mismatch"):
+        export(reply)
     sheet.write_text(body.replace(",0.02,", ",,"))
     split = run(data)["flow_table"]["sample_intervals"]
     assert not split["sum_of_intervals_mol"] and not split["amount_residual_mol"]
