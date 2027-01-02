@@ -560,7 +560,11 @@ def geometry_tools(_handlers) -> list[ToolSpec]:
                             "exact structure path instead of shared order. IDs must be unique, "
                             "non-placeholder strings. Use each result's candidate_id with its initial_frame. "
                             "No fallback to shared path. Check each result's reference_path, endpoint_identity "
-                            "and adsorption.fragment_contacts; geometry grouping cannot transfer labels."
+                            "and adsorption.fragment_contacts; geometry grouping cannot transfer labels. "
+                            "Join initial candidate previews by candidate_manifest_sha256 and zero-based "
+                            "manifest_index, never filtered row number. Narrow manifest_indices only to "
+                            "matching preview entries. Review rows retain provenance, not clearance; "
+                            "preview uses the initial POSCAR, not the endpoint."
                         ),
                         "properties": {
                             "paths_by_structure": {

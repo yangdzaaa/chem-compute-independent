@@ -365,17 +365,18 @@ def bind_candidate(arguments: JsonDict, structure: JsonDict, reference: bytes | 
     """Resolve roles by source digest, never by guessing from element names."""
     source = _parse_poscar_bytes(reference) if reference is not None else structure
     digest = "sha256:" + source["source_poscar_sha256"]
-    manifest = json.loads(Path(arguments["candidate_manifest_path"]).read_bytes())
+    manifest_bytes = Path(arguments["candidate_manifest_path"]).read_bytes()
+    manifest = json.loads(manifest_bytes)
     if manifest.get("identity_schema") != "chem_compute.atom_identity_map.v1":
         raise ValueError("candidate_identity_schema_mismatch")
     candidates = [
-        row
-        for row in manifest["candidates"]
+        (index, row)
+        for index, row in enumerate(manifest["candidates"])
         if row["constraint_verification"]["poscar_sha256"] == digest
     ]
     if len(candidates) != 1:
         raise ValueError("candidate_manifest_requires_unique_poscar_match")
-    candidate = candidates[0]
+    manifest_index, candidate = candidates[0]
     # A copied POSCAR may match by content, but a registered path cannot
     # silently switch to a sibling's map. Never open paths from the manifest.
     supplied = arguments["reference"]["path"] if reference is not None else arguments.get("structure_path")
@@ -429,7 +430,10 @@ def bind_candidate(arguments: JsonDict, structure: JsonDict, reference: bytes | 
         roles[row["role"]].append(j)
         if not any(masks[i]):
             fixed.append(j)
-    result = dict(arguments, _candidate_map_sha256=checksum)
+    result = dict(
+        arguments, _candidate_map_sha256=checksum, _manifest_index=manifest_index,
+        _candidate_manifest_sha256=hashlib.sha256(manifest_bytes).hexdigest(),
+    )
     record = _mapped_adsorbate(candidate,mapping)
     if record:
         if (

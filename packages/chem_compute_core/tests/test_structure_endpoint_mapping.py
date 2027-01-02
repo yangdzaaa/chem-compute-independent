@@ -320,6 +320,7 @@ def test_same_bidentate_endpoint_different_initial_contacts(tmp_path):
         for row in run(key, request)["results"]:
             assert "duplicate_endpoint_candidate_id" in row["problems"]
             assert row["status"] == "invalid" and "initial_frame" not in row
+            assert "manifest_index" not in row
         del bindings[swapped]["candidate_id"]
         remaining, missing_id = run(key, request)["results"]
         assert remaining == mapped[0]
@@ -385,6 +386,7 @@ def test_pinned_reference_keeps_unwrapped_images_and_inverts_target_rows(tmp_pat
         [ambiguous] = run(tool, args)["results"]
         assert ambiguous["reference_mapping_review"]["status"] == "ambiguous"
         assert "initial_frame" not in ambiguous
+        assert "manifest_index" not in ambiguous
 
 
 def test_constraint_changes_name_reference_rows_after_wrapping_and_permutation(tmp_path):
@@ -520,6 +522,19 @@ def test_manifest_cannot_reassign_an_initial_path_to_a_sibling(tmp_path):
         assert bad["candidate_id"] == "ads0" and "initial_frame" not in bad
         assert replaced["equivalence"]["groups"] == [[1], [2]]
         assert replaced["results"][1:] == before[1:]
+        # Filtered endpoint indices are not builder indices. Only use a
+        # manifest index with its exact manifest, never as clearance.
+        paths = list(refs)
+        ordered = dict(args, structure_paths=[paths[2], paths[0], paths[1]])
+        shuffled = run(tool, ordered)["results"]
+        assert [r.get("manifest_index") for r in shuffled] == [2, None, 1]
+        assert [r["candidate_id"] for r in shuffled] == ["ads2", "ads0", "ads1"]
+        assert shuffled[0]["status"] == "review" and shuffled[0]["review_reasons"]
+        assert not any(r["can_promote_to_success"] for r in shuffled)
+        manifest = Path(made["manifest_path"])
+        digest = sha256(manifest.read_bytes()).hexdigest()
+        assert [r.get("candidate_manifest_sha256") for r in shuffled] == [digest, None, digest]
+        assert [r["manifest_index"] for r in shuffled if r["status"] == "ok"] == [1]
 
         # A separately archived copy of the original is still usable by digest.
         archived = tmp_path / "archived.POSCAR"

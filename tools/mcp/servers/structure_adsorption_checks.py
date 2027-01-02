@@ -245,7 +245,13 @@ def structure_adsorption_preflight(arguments: JsonDict) -> JsonDict:
             "status": "invalid",
             "structure_path": str(structure_path),
             "source_poscar_sha256": structure["source_poscar_sha256"],
-            "problems": ["adsorption_mapping_invalid:" + str(exc)],
+            # Preserve the existing batch preview error for a substituted
+            # builder POSCAR. A mismatched endpoint reference is distinct.
+            "problems": [
+                "candidate_batch_manifest_row_mismatch"
+                if reference_bytes is None and str(exc) == "candidate_manifest_path_digest_conflict"
+                else "adsorption_mapping_invalid:" + str(exc)
+            ],
             "warnings": [],
             "can_promote_to_success": False,
         }
@@ -659,6 +665,9 @@ def structure_adsorption_preflight(arguments: JsonDict) -> JsonDict:
         result["status"] = "invalid"
     if "candidate_manifest_path" in arguments:
         result["atom_identity_map_sha256"] = arguments["_candidate_map_sha256"]
+        if result["status"] != "invalid" and not result.get("reference_mapping_review"):
+            result["manifest_index"] = arguments["_manifest_index"]
+            result["candidate_manifest_sha256"] = arguments["_candidate_manifest_sha256"]
         if arguments.get("_mapped_adsorbate"):
             result["mapped_adsorbate"] = arguments["_mapped_adsorbate"]
             result["potcar_order"] = structure["symbols"]
@@ -964,6 +973,8 @@ def structure_adsorption_batch_preflight(arguments: JsonDict) -> JsonDict:
                 row["status"] = "invalid"
                 row["problems"].append("duplicate_endpoint_candidate_id")
                 row.pop("initial_frame", None)
+                row.pop("manifest_index", None)
+                row.pop("candidate_manifest_sha256", None)
         results.append(row)
     policy = arguments.get("adsorption", {})
     for key in ("symprec_A", "slab_symprec_A"):
