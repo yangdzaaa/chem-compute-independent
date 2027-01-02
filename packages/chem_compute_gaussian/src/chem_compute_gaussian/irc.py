@@ -328,6 +328,20 @@ def checkpoint_links(segment: str) -> dict[str, str]:
     return links
 
 
+def retry_origin(segment):
+    """Identity evidence only; an interrupted path has no accepted endpoint."""
+    steps = list(IRC_STEP.finditer(segment))
+    route = _route_text(segment)
+    if (not steps or int(steps[0][1]) != 1 or len({s[2].lower() for s in steps}) != 1
+            or IRC_POINT.search(segment) or _CONSTRAINT_OPTIONS.search(route)
+            or re.search(r"(?i)ONIOM|counterpoise|normal termination of Gaussian", segment)):
+        raise ValueError("review_interrupted_gaussian_irc_origin")
+    record, _ = printed_orientations(segment[:steps[0].start()], "retry_origin")
+    if len(record["frames"]) != 1:
+        raise ValueError("unique_printed_irc_origin_required")
+    return dict(record, route=route, direction=steps[0][2].lower())
+
+
 def endpoint_record(segment, role, *, family_evidence=None, previous=None, thermal_metadata=None):
     termination = re.search(r"(?im)^[ \t]*Normal termination of Gaussian\b[^\r\n]*", segment)
     if termination is None or re.search(

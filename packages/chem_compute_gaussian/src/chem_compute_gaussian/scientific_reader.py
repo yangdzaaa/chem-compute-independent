@@ -485,6 +485,11 @@ def read_scientific(
     sp_seed = (irc_prepare is not None and irc_prepare.get("phase") == "stationary_sp"
                and irc_role in ("stationary", "frequency"))
     irc_seed = irc_prepare is not None and irc_role == "frequency" and not sp_seed
+    if irc_role == "retry_origin" and parser is Gaussian and not scoped_segment:
+        from .irc import retry_origin
+
+        return {**retry_origin(segment), "segment": source, "echoed_candidate_id": _candidate_title(segment),
+                **_spin_values(parse_spin_diagnostics(segment))}
     if ((irc_role in ("forward", "reverse", "transition_state") or irc_seed)
         and summary_level is None and parser is Gaussian and not scoped_segment):
         from .irc import endpoint_record

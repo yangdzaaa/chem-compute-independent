@@ -306,6 +306,26 @@ def endpoint_record(segment, role, *, path=None, irc_source=None, thermal_temper
     segment = without_credits(segment)
     if re.search(r"\bQM/?MM\b", segment, re.I):
         raise ValueError(role + "_orca_molecular_energy_scope_required")
+    if role == "retry_origin":
+        # Read only an explicit, unique TS frame before the first displaced
+        # point. Neither a trajectory guess nor an accepted path endpoint.
+        banners = list(_DIRECTION.finditer(segment))
+        step = IRC_POINT.search(segment)
+        if (len(banners) != 1 or not step or int(step[1]) != 1 or step.start() < banners[0].end()
+                or _CONSTRAINTS.search(segment) or NORMAL_END.search(segment)):
+            raise ValueError("review_interrupted_orca_irc_origin")
+        direction = (banners[0][1] or banners[0][2]).lower().replace("backward", "reverse")
+        headers = list(ANGSTROM_TABLE.finditer(segment, 0, step.start()))
+        if len(headers) != 1:
+            raise ValueError("unique_printed_irc_origin_required")
+        state = []
+        for label in ("Total Charge", "Multiplicity"):
+            values = printed_state_values(segment, label, 1 if label == "Multiplicity" else None)
+            if len(values) != 1:
+                raise ValueError("irc_origin_state_missing_or_mixed")
+            state.append(next(iter(values)))
+        return dict(frames=[printed_frame(segment, role, headers[0].end(), step.start())],
+                    state=state, route=electronic_route(segment), direction=direction)
     termination = NORMAL_END.search(segment)
     if role != "observation" and OPTIMIZATION_FAILURE.search(segment):
         raise ValueError("orca_optimization_not_converged")

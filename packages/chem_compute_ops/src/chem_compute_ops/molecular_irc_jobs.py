@@ -134,23 +134,13 @@ def prepare_irc_jobs(service, request):
         source["canonical_to_printed"] = order
     held = {}
     if phase == "paths":
-        from chem_compute_ops.project_file_store import ProjectFileError
-
         for direction, name in names.items():
             row = {"status": "blocked", "task_id": name}
             if _existing_attempt(service, engine, name, record["inputs"][direction], row, standalone_deck=True):
                 held[direction] = row
                 continue
-            # Local files need not belong to a tracked task. Never claim or
-            # schedule over a checkpoint, wavefunction or existing output.
-            for suffix in (".log", ".out", ".chk" if engine == "gaussian" else ".gbw"):
-                try:
-                    with service.files.open_binary(name + suffix):
-                        held[direction] = dict(row, reason="review_existing_irc_artifact", path=name + suffix)
-                        break
-                except ProjectFileError as exc:
-                    if exc.status_code != 404:
-                        raise
+            if artifact := _existing_path_artifact(service, engine, name):
+                held[direction] = dict(row, reason="review_existing_irc_artifact", path=artifact)
     jobs = [_write_job(service, engine, name, direction, phase, record["inputs"][direction])
             for direction, name in names.items() if direction not in held]
     status = "inputs_ready" if not held else "partial" if jobs else "blocked"
@@ -159,6 +149,20 @@ def prepare_irc_jobs(service, request):
         **({"held_directions": held} if held else {}),
         "input_origin_marker": title, "jobs": jobs, "scientifically_qualified": False,
     }}
+
+
+def _existing_path_artifact(service, engine, name):
+    """Untracked output or checkpoint collisions require review, not automatic reuse."""
+    from chem_compute_ops.project_file_store import ProjectFileError
+
+    for suffix in (".log", ".out", ".chk" if engine == "gaussian" else ".gbw"):
+        try:
+            with service.files.open_binary(name + suffix):
+                return name + suffix
+        except ProjectFileError as exc:
+            if exc.status_code != 404:
+                raise
+    return None
 
 
 def _parent_spec(request, settings):
@@ -591,7 +595,20 @@ def _next_jobs(service, request, settings, stem):
                     "incomplete_or_mixed_path", "point_geometry_missing",
                 )}
             ):
+                try:
+                    prior, _, _ = read(spec, "retry_origin")
+                    if prior["direction"] != direction:
+                        raise ValueError(direction + "_retry_direction_mismatch")
+                    first = _checked_frames(prior, spec.get("atom_map", parent_map), numbers,
+                                            "retry_origin", parent["state"], model, masses, settings)[0]
+                    distance = _rmsd(numbers, origin, first)
+                    if distance > limit:
+                        raise ValueError(direction + "_origin_mismatch")
+                except _OUTPUT_ERRORS as conflict:
+                    row.update(retry_blocker=str(conflict), next_action="verify_original_irc_input_and_ts_before_retry")
+                    continue
                 row["retry_source"] = {
+                    "origin_rmsd_angstrom": distance, "direction": direction, "route": prior["route"],
                     "path": spec["path"], "sha256": snapshot(spec["path"])[1], "reason": reason,
                     **{key: spec[key] for key in ("task_id", "segment_index") if key in spec},
                 }
@@ -790,6 +807,10 @@ def _next_jobs(service, request, settings, stem):
         row = rows[direction]
         try:
             if _existing_attempt(service, engine, name, text, row):
+                continue
+            if (phase == "paths" and row.get("retry_source", {}).get("path")
+                    and (artifact := _existing_path_artifact(service, engine, name))):
+                row.update(reason="review_existing_irc_artifact", path=artifact)
                 continue
             job = _write_job(service, engine, name, direction, phase, text)
         except _OUTPUT_ERRORS as exc:

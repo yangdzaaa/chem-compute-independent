@@ -359,3 +359,41 @@ def test_partial_irc_previews_mapped_minimum_without_assigning_other_side(irc, e
         complete["status"] == "endpoints_matched"
         and complete["endpoint_check"]["assignment"] == settings["irc"]["expected_assignment"]
     )
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_interrupted_irc_retry_checks_printed_origin_before_preparing_a_fresh_branch(irc, engine):
+    root, run = irc
+    batch(root, engine)
+    forward = (root / "forward.out").read_text()
+    reverse = (root / "reverse.out").read_text().rsplit("\n", 2)[0]
+    for index, (text, reason) in enumerate((
+        (forward.rsplit("\n", 2)[0], "reverse_retry_direction_mismatch"),
+        (reverse.replace("def2-SVP", "def2-TZVP"), "method_or_basis_not_confirmed"),
+        (reverse.replace("1.4 ", "2.2 "), "reverse_origin_mismatch"),
+        (reverse, None),
+    )):
+        path = root / f"archive-{engine}-{index}.out"
+        path.write_text(text)
+        pin = hashlib.sha256(path.read_bytes()).hexdigest()
+        paths = {"forward": dict(path="forward.out", atom_map=[0, 1, 2]),
+                 "reverse": dict(path=path.name, atom_map=[0, 1, 2], expected_sha256=pin)}
+        opts = dict(paths=paths, minima={"product": dict(path="product.out", atom_map=[0, 1, 2])},
+                    directions=["reverse"], retry_directions=["reverse"])
+        stem = f"branch-{engine}-{index}"
+        result = run(engine, "irc_next", stem, **opts)["result"]
+        assert result["directions"]["forward"]["status"] == "endpoint_collected"
+        assert "reaction_request" not in result and not result["scientifically_qualified"]
+        if reason:
+            assert result["directions"]["reverse"]["retry_blocker"] == reason
+            assert not result["jobs"] and not list(root.glob(stem + "-*"))
+        else:
+            job, = result["jobs"]
+            assert job["restart_from"] == "transition_state" and job["retry_source"]["origin_rmsd_angstrom"] == 0
+            assert job["retry_source"]["sha256"] == pin and job["direction"] == "reverse"
+            prior = root / (stem + "-held-reverse.log")
+            prior.write_text("occupied")
+            held = run(engine, "irc_next", stem + "-held", **opts)["result"]
+            assert not held["jobs"] and held["directions"]["reverse"]["path"] == prior.name
+            assert prior.read_text() == "occupied"
+        assert path.read_text() == text and (root / "forward.out").read_text() == forward
