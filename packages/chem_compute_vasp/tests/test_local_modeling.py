@@ -374,6 +374,9 @@ def test_double_oh_orbits_respect_cu111_distortion_and_fixed_rows() -> None:
     )
     ideal = enumerate_adsorbate_candidates(request)
     assert [c.metadata["site_ids"] for c in ideal] == [["ontop-0", "ontop-1"], ["ontop-0", "ontop-4"]]
+    key = "equivalent_site_combination_indices"
+    assert [len(c.metadata[key]) for c in ideal] == [27, 9]
+    assert sorted(i for c in ideal for i in c.metadata[key]) == list(range(36))
     source = ideal[0].structure
     assert source.constraints == (tuple(range(9)),)
     xyz = np.asarray(source.fractional_coordinates[:27])
@@ -391,9 +394,24 @@ def test_double_oh_orbits_respect_cu111_distortion_and_fixed_rows() -> None:
         rows = enumerate_adsorbate_candidates(changed)
         assert len(rows) == count
         assert rows[0].metadata["enumeration"]["equivalent_seeds_omitted"] == 36 - count
-    assert len(enumerate_adsorbate_candidates(request.model_copy(update={"retain_equivalent_seeds": True}))) == 36
+        assert sorted(i for c in rows for i in c.metadata[key]) == list(range(36))
+        assert all(c.metadata[key][0] == c.metadata["site_combination_index"] for c in rows)
+    all_seeds = enumerate_adsorbate_candidates(request.model_copy(update={"retain_equivalent_seeds": True}))
+    assert len(all_seeds) == 36 and all(key not in c.metadata for c in all_seeds)
     bounded = enumerate_adsorbate_candidates(request.model_copy(update={"max_configurations": 3}))
     assert bounded[0].metadata["enumeration"]["unsampled"] == 33
+    assert bounded[0].metadata[key] == [0, 1, 2]
+    # Artificial separation cutoff rejects all nearest-neighbour pairs. The
+    # same combination at another coverage/angle is not an extra member.
+    filtered = enumerate_adsorbate_candidates(request.model_copy(update={
+        "distance_angstrom": 2.8, "min_interatomic_distance_angstrom": 2.6,
+        "coverage_fractions": (1 / 9, 2 / 9), "azimuth_angles_deg": (0., 90.), "max_configurations": 90,
+    }))
+    assert len(filtered) == 4
+    for c in filtered:
+        expected = ideal[1].metadata[key] if c.metadata["coverage_site_count"] == 2 else list(range(9))
+        assert c.metadata[key] == expected
+        assert c.metadata["enumeration"]["collision_rejections"] == {"substrate_or_other_adsorbate": 54}
 
 
 def test_mcp021_classifies_fcc_hcp_hollows_and_enumerates_azimuths() -> None:

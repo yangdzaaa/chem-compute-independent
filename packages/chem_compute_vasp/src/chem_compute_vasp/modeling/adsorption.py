@@ -323,11 +323,11 @@ def place_adsorbate_candidate(
 
 
 def _surface_representatives(
-    snapshots: list[LocalStructureSnapshot], slab: LocalStructureSnapshot, molecule_size: int,
-) -> set[str]:
+    seeds: list[LocalModelCandidate], slab: LocalStructureSnapshot, molecule_size: int,
+) -> dict[str, list[int]]:
     """Compare whole placed molecules under symmetries of the constrained bare slab."""
-    if len(snapshots) < 2:
-        return {s.structure_id for s in snapshots}
+    if len(seeds) < 2:
+        return {s.candidate_id: [s.metadata["site_combination_index"]] for s in seeds}
     import spglib
     from scipy.spatial import cKDTree
 
@@ -338,20 +338,22 @@ def _surface_representatives(
              for a in slab.atom_identity]
     symmetry = spglib.get_symmetry((cell, slab.fractional_coordinates, types), symprec=tol)
     if not symmetry:
-        return {s.structure_id for s in snapshots}
+        return {s.candidate_id: [s.metadata["site_combination_index"]] for s in seeds}
     rotations, shifts = symmetry["rotations"], symmetry["translations"].copy()
     # Preserve the signed height above the same face. Only a,b images may differ.
     shifts[:, 2] -= np.rint(shifts[:, 2])
     keep = (rotations[:, 2, :] == [0, 0, 1]).all(axis=1) & (np.abs(shifts[:, 2]) < 1e-12)
     rotations, shifts = rotations[keep], shifts[keep]
     representatives = []
-    unique = set()
-    for snapshot in snapshots:
+    members: dict[str, list[int]] = {}
+    for seed in seeds:
+        snapshot = seed.structure
+        index = seed.metadata["site_combination_index"]
         poses = np.asarray(snapshot.fractional_coordinates[len(types):]).reshape(-1, molecule_size, 3)
         # Allow permutations of identical copies, not row swaps within a molecule.
         # The fractional nearest anchor proposes a map only; verify every atom in Å.
         transformed = poses @ rotations[:, None].swapaxes(-1, -2) + shifts[:, None, None]
-        for reference, anchors in representatives:
+        for representative_id, reference, anchors in representatives:
             indices = anchors.query(transformed[:, :, 0] % 1)[1]
             bijective = (np.sort(indices, axis=1) == np.arange(len(poses))).all(axis=1)
             if not bijective.any():
@@ -359,14 +361,15 @@ def _surface_representatives(
             delta = transformed[bijective] - reference[indices[bijective]]
             delta[..., :2] -= np.rint(delta[:, :, :1, :2])
             if (np.linalg.norm(delta @ cell, axis=-1) <= tol).all(axis=(1, 2)).any():
+                members[representative_id].append(index)
                 break
         else:
-            unique.add(snapshot.structure_id)
+            members[seed.candidate_id] = [index]
             # Modulo of a tiny negative coordinate can round up to exactly 1.
             wrapped = poses[:, 0] % 1
             wrapped[wrapped == 1] = 0
-            representatives.append((poses, cKDTree(wrapped, boxsize=1)))
-    return unique
+            representatives.append((seed.candidate_id, poses, cKDTree(wrapped, boxsize=1)))
+    return members
 
 
 def enumerate_adsorbate_candidates(
@@ -528,7 +531,7 @@ def enumerate_adsorbate_candidates(
                 )
     if not candidates and last_collision is not None:
         raise last_collision
-    unique_structure_ids: set[str] = set()
+    members: dict[str, list[int]] = {}
     if not request.retain_equivalent_seeds:
         # A full-cell StructureMatcher fit can absorb a change of registry
         # of a small adsorbate on a large slab. Compare like seed classes
@@ -543,17 +546,15 @@ def enumerate_adsorbate_candidates(
             if site.kind == "hollow" else site.kind
             for site in sites
         }
-        groups: dict[tuple[float, tuple[str, ...]], list[LocalStructureSnapshot]] = {}
+        groups: dict[tuple[float, float, tuple[str, ...]], list[LocalModelCandidate]] = {}
         for candidate in candidates:
             registry = tuple(sorted(kinds[key] for key in candidate.metadata["site_ids"]))
-            group = (candidate.metadata["azimuth_angle_deg"], registry)
-            groups.setdefault(group, []).append(candidate.structure)
-        for snapshots in groups.values():
-            unique_structure_ids.update(
-                _surface_representatives(snapshots, supercell_slab, len(request.adsorbate.species))
-            )
+            group = (candidate.metadata["coverage_fraction"], candidate.metadata["azimuth_angle_deg"], registry)
+            groups.setdefault(group, []).append(candidate)
+        for seeds in groups.values():
+            members.update(_surface_representatives(seeds, supercell_slab, len(request.adsorbate.species)))
     retained = [candidate for candidate in candidates if request.retain_equivalent_seeds
-                or candidate.structure.structure_id in unique_structure_ids]
+                or candidate.candidate_id in members]
     repeated = sum(
         row.metadata["coverage_site_count"] > 0
         and row.metadata["first_matching_azimuth_deg"] != row.metadata["azimuth_angle_deg"]
@@ -572,7 +573,13 @@ def enumerate_adsorbate_candidates(
         "post_fit_equivalence": "not_evaluated",
     }
     return tuple(
-        candidate.model_copy(update={"metadata": {**candidate.metadata, "enumeration": accounting}})
+        candidate.model_copy(update={"metadata": {
+            **candidate.metadata, "enumeration": accounting,
+            # Only visited, collision-free seeds at this coverage and angle.
+            # Not an orbit size for a truncated search or a statistical weight.
+            **({"equivalent_site_combination_indices": members[candidate.candidate_id]}
+               if not request.retain_equivalent_seeds else {}),
+        }})
         for candidate in retained
     )
 
