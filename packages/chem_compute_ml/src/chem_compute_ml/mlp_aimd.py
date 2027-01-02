@@ -102,7 +102,7 @@ def _verify_label(frame, label, mapped):
 
     source = _geometry(frame["geometry"])
     labeled = _geometry(label)
-    atoms, labeled_atoms = source.to_ase(), labeled.to_ase()
+    atoms, labeled_atoms = source.aimd_archive_atoms(), labeled.aimd_archive_atoms()
     n = len(atoms)
     order = label["source_to_label_atom_index"]
     if len(labeled_atoms) != n or len(order) != n or any(type(i) is not int for i in order):
@@ -200,6 +200,26 @@ def _qe_smearing_contract(label):
     return {"kind": "gaussian", "degauss_ry": width}
 
 
+def _surface_contract(label, contract):
+    """Reconcile the declared QE surface cohort with each native force label."""
+    refs = label.get("artifact_refs", {})
+    upfs = {k.removeprefix("qe_upf:"): v.get("sha256") for k, v in refs.items() if k.startswith("qe_upf:")}
+    grid = label.get("qe_kpoint_review", {})
+    cuts = label.get("qe_input_cutoffs_ry")
+    if (
+        label.get("force_source") != "qe_pwscf"
+        or not re.fullmatch(r"[0-9a-f]{64}", refs.get("input_path", {}).get("sha256", ""))
+        or not isinstance(cuts, dict)
+        or not all(finite_json_number(cuts.get(k)) and cuts[k] > 0 for k in ("ecutwfc", "ecutrho"))
+        or not upfs or any(not re.fullmatch(r"[0-9a-f]{64}", v or "") for v in upfs.values())
+        or label.get("qe_upf_review", {}).get("check") != "matched"
+        or grid.get("check") != "on_grid" or not grid.get("declared")
+        or contract != dict(pbc=label["pbc"], input_cutoffs_ry=cuts,
+                            kpoints=grid["declared"], upf_sha256=upfs)
+    ):
+        raise MlpError("aimd_qe_surface_contract_mismatch", label["frame_id"])
+
+
 def import_aimd_labels(
     report, bindings, *, energy_reference, expected_manifest=None, previous=None
 ):
@@ -233,6 +253,7 @@ def import_aimd_labels(
     else:
         planned = None
     frames = []
+    surface_contract = (report.get("mlp_lineage") or {}).get("qe_surface_contract")
     qualifiers = {k: v for k, v in report.items() if k != "status"}
     for row in accepted:
         frame_id, frame, label = row["frame_id"], row["frame"], row["label"]
@@ -290,6 +311,10 @@ def import_aimd_labels(
         if artifact_ref is not None and artifact_ref.get("sha256") != artifact_sha:
             raise MlpError("aimd_label_source_digest_mismatch", frame_id)
         geometry, forces = _verify_label(frame, label, row["mapped_forces_ev_per_angstrom"])
+        if not all(geometry.pbc) and (evidence_kind == "native" or surface_contract is not None):
+            _surface_contract(label, surface_contract)
+        elif all(geometry.pbc) and surface_contract is not None:
+            raise MlpError("aimd_qe_surface_contract_mismatch", frame_id)
         stress_options = {}
         native_stress = label.get("stress_ev_per_angstrom3")
         if native_stress is not None:
@@ -350,7 +375,7 @@ def import_aimd_labels(
             sample_weight=binding.sample_weight,
             **stress_options,
         )
-        _, _, _, canonical_stress = canonical_labels(resolved)
+        _, _, _, canonical_stress = canonical_labels(resolved, aimd_archive=True)
         if (
             native_stress is not None and binding.stress is not None
             and not np.allclose(
@@ -447,7 +472,13 @@ def import_aimd_labels(
         return time_fs is None, time_fs, digest(row["geometry"]), frame_id
 
     frames.sort(key=order)
+    surfaces = sum(not all(row["geometry"]["pbc"]) for row in frames)
     return {
+        **({"surface_archive": {
+            "frames_count": surfaces, "training_eligible": False,
+            "qe_surface_contract": surface_contract,
+            "scope": "Inspect original PBC and labels only. Fitting and engine use require full periodicity.",
+        }} if surfaces else {}),
         "frame_order": "time_geometry_v1",
         "status": "empty" if not frames else "partial" if missing or rejected else "ok",
         "frames": frames,

@@ -59,6 +59,12 @@ class MlpGeometry(MlpInput):
     pbc: tuple[StrictBool, StrictBool, StrictBool]
 
     def to_ase(self) -> Atoms:
+        if not all(self.pbc):
+            raise MlpError("full_periodicity_required")
+        return self.aimd_archive_atoms()
+
+    def aimd_archive_atoms(self) -> Atoms:
+        """Validate a bound label in its original cell, not eligibility for an engine."""
         import numpy as np
         from ase import Atoms
         from ase.data import atomic_numbers
@@ -67,8 +73,8 @@ class MlpGeometry(MlpInput):
             raise MlpError("atom_count_mismatch")
         if any(not atomic_numbers.get(symbol) for symbol in self.species):
             raise MlpError("unknown_species")
-        if not all(self.pbc):
-            raise MlpError("full_periodicity_required")
+        if sum(self.pbc) < 2:
+            raise MlpError("aimd_archive_requires_bulk_or_surface")
         cell = np.asarray(self.cell_angstrom)
         if np.max(np.abs(cell)) > 150 or np.linalg.det(cell) <= 1e-6 or np.linalg.cond(cell) > 200:
             raise MlpError("invalid_periodic_cell", "requires a right-handed full-rank cell")
@@ -703,12 +709,12 @@ def _extxyz_selection(
     return text, frame_count
 
 
-def canonical_labels(frame):
+def canonical_labels(frame, *, aimd_archive=False):
     import numpy as np
     from ase import units
     from ase.stress import voigt_6_to_full_3x3_stress
 
-    atoms = frame.geometry.to_ase()
+    atoms = frame.geometry.aimd_archive_atoms() if aimd_archive else frame.geometry.to_ase()
     if frame.source.electronic_state is not None:
         frame.source.electronic_state.check_atoms(atoms)
     n = len(atoms)
