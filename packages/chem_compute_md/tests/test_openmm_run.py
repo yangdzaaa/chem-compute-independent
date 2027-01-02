@@ -291,6 +291,29 @@ def test_openmm_engine_stdio(tmp_path):
             assert reopened["thermo_inputs"] == recovered["thermo_inputs"]
             assert reopened["reopen_inputs"]["max_segments"] == 0
             assert reopened["verification_only"] and not reopened["files_written"]
+            # Only the explicitly pinned final child may be exported into a separate folder.
+            folder = tmp_path / "gromacs-input"
+            folder.mkdir()
+            pin40 = reopened["gro_export_pin"]
+            assert pin40["step"] == 40 and checked["gro_export_pin"]["step"] == 32
+
+            async def export_gro(pin, directory):
+                return await engine(reopened["reopen_inputs"] | dict(
+                    export_verified_gro=dict(pin=pin, directory=str(directory)),
+                ))
+
+            assert (await export_gro(checked["gro_export_pin"], folder))["status"] == "BLOCK"
+            assert (await export_gro(pin40, child))["status"] == "BLOCK"
+            assert not list(folder.iterdir())
+            exported = await export_gro(pin40, folder)
+            assert exported["export_only"] and not exported["execution_performed"]
+            assert exported["files_written"] and not exported["verification_only"]
+            gro40 = exported["replicas"][0]["final_gro"]
+            assert gro40["step"] == 40 and gro40["source_checkpoint_sha256"] == pin40["checkpoint_sha256"]
+            assert Path(gro40["path"]).parent == folder
+            existing = await export_gro(pin40, folder)
+            assert existing["replicas"][0]["final_gro"]["status"] == "blocked"
+            assert not existing["files_written"] and not existing["execution_performed"]
             assert second["segments"][:-1] == branch["segments"]
             assert second["last_step"] == 40 and second["new_segments"] == 0
             assert second["segments"][-1]["parent_checkpoint_sha256"] == chain["history"][0]["checkpoint_sha256"]

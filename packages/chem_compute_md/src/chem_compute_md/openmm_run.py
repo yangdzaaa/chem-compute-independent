@@ -615,7 +615,8 @@ def _explicit_elements(topology, amber) -> list[int] | None:
 
 
 def _export_final_frame(
-    seed_dir, numbers, run, sim, protocol, *, gro_source=None, top=None, label_top=None
+    seed_dir, numbers, run, sim, protocol, *, gro_source=None, top=None, label_top=None,
+    exclusive=False,
 ):
     """Publish the last saved structure only after matching it to the live checkpoint."""
     import mdtraj as md
@@ -690,6 +691,8 @@ def _export_final_frame(
             os.link(staging, path)
             reused = False
         except FileExistsError:
+            if exclusive:
+                raise ValueError("GRO destination already exists; choose a fresh directory") from None
             if path.is_symlink() or not path.is_file() or _hash(path) != digest:
                 raise ValueError(f"existing final frame differs or is unsafe: {path}") from None
             reused = True
@@ -971,16 +974,22 @@ def _advance(
     _bind_interface(run, topology_info, analysis_topology, numbers)
     if umbrella is not None:
         _umbrella_evidence(sim, run, umbrella, protocol, topology_info)
+    external = extension.get("gro_directory") if extension else None
+    if external is not None and (
+        not run["complete"] or created or extension["gro_pin"] != _gro_pin(run)
+    ):
+        raise ValueError("export_verified_gro does not match the verified extension endpoint")
     for key, enabled in (("final_frame", export), ("final_gro", export_gro)):
         if not enabled or not run["complete"]:
             continue
         try:
             run[key] = _export_final_frame(
-                seed_dir,
+                external if external is not None else seed_dir,
                 numbers,
                 run,
                 sim,
                 protocol,
+                exclusive=external is not None,
                 gro_source=analysis_topology if key == "final_gro" else None,
                 label_top=prepared[1]
                 if key == "final_gro" and topology_info.get("gro_openmm_aliases")
@@ -1009,6 +1018,14 @@ def _advance(
             # A derived-file conflict does not invalidate the completed run.
             run[key] = dict(status="blocked", diagnostic=str(exc))
     return run
+
+
+def _gro_pin(run):
+    return dict(
+        step=run["last_step"],
+        checkpoint_sha256=run["checkpoint_chain"]["last_checkpoint_sha256"],
+        trajectory_sha256=run["interface_inputs"]["openmm_binding"]["trajectory_sha256"],
+    )
 
 
 def _production_action(runs, target, segment_steps):
@@ -1167,6 +1184,10 @@ def run_openmm(arguments):
         from .openmm_current import fixed_charges
 
         charges = fixed_charges(prepared[2], None if amber else prepared[1])
+    gro_request = arguments.get("export_verified_gro")
+    if gro_request is not None and (amber or max_segments or "extend_from" not in arguments
+                                    or arguments.get("execute") is not True):
+        raise ValueError("export_verified_gro requires a GRO/TOP extension's zero-budget reopen_inputs")
     export = arguments.get("export_final_frame", False)
     if type(export) is not bool:
         raise ValueError("export_final_frame must be boolean")
@@ -1289,6 +1310,17 @@ def run_openmm(arguments):
             output=destination,
             verify=not max_segments,
         )
+        if gro_request is not None:
+            folder = Path(gro_request["directory"])
+            if folder.is_symlink() or not folder.is_dir():
+                raise ValueError("export_verified_gro requires an existing non-symlink directory")
+            folder = folder.resolve(strict=True)
+            if not folder.is_relative_to(root) or folder == root or any(
+                folder.is_relative_to(other) or other.is_relative_to(folder) for other in roots
+            ):
+                raise ValueError("GRO export requires a separate directory under the evidence root")
+            extension.update(gro_directory=folder, gro_pin=gro_request["pin"])
+            export_gro = True
         output = source
     if not output.is_relative_to(root) or output == root:
         raise ValueError("output_dir must be an isolated child of CHEM_COMPUTE_EVIDENCE_ROOT")
@@ -1393,7 +1425,7 @@ def run_openmm(arguments):
             protocol.segment_steps,
         )
     if max_segments == 0:
-        result["verification_only"] = True
+        result["verification_only"] = gro_request is None
         if "legacy_gro_input" in topology_info:
             result["legacy_gro_input"] = topology_info["legacy_gro_input"]
     if grid is not None and complete:
@@ -1408,6 +1440,13 @@ def run_openmm(arguments):
             "Equilibration unassessed."
             if complete else "Inspect the extension failure and its reserved directory before retrying."
         )
+    if gro_request is not None:
+        result["export_only"] = True
+        result["next_action"] = (
+            "Use replicas[0].final_gro.structure_inputs and final_gro in md_system_preflight "
+            "for a new GROMACS calculation, not checkpoint continuation."
+            if complete else "Inspect final_gro.diagnostic. Do not repeat dynamics."
+        )
     if complete and not umbrellas and all(
         row["checkpoint_chain"]["status"] == "verified_parents" for row in runs
     ):
@@ -1418,6 +1457,8 @@ def run_openmm(arguments):
             if extension else thermo_inputs(output, runs)
         )
         if extension:
+            if not amber:
+                result["gro_export_pin"] = _gro_pin(runs[0])
             result["reopen_inputs"] = dict(
                 coordinate=str(coordinate), topology=str(topology), output_dir=str(extension["output"]),
                 seeds=seeds, protocol=protocol.model_dump(), extend_from=arguments["extend_from"],

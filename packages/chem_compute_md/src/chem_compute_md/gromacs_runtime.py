@@ -231,7 +231,7 @@ def tools() -> list[ToolSpec]:
                             "one unbiased seed, use a new output_dir. Preview verifies parent; "
                             "execute with max_segments=1 adds one segment, 0 verifies the branch. "
                             "Use next_extend_from to continue a branch; no snapshot restart. "
-                            "No exports, current, advance_seeds or msd_handoff. Combined "
+                            "No in-place exports, current, advance_seeds or msd_handoff. Combined "
                             "interface_inputs and thermo_inputs; not a separate replica."
                         )
                     },
@@ -245,10 +245,22 @@ def tools() -> list[ToolSpec]:
                         "description": (
                             "Maximum new production segments per seed within the original target. "
                             "Not an extension: production_steps is part of checkpoint identity. "
-                            "With execute=true, zero only verifies committed checkpoints and recovers analysis inputs; no propagation or export. "
+                            "With execute=true, zero only verifies committed checkpoints and recovers analysis inputs; no propagation. Only explicit export_verified_gro can write a separate GRO. "
                             "Check checkpoint_chain.barostat for pressure proposal timing after a "
                             "restart. Verified hashes do not imply bitwise continuation."
                         ),
+                    },
+                    "export_verified_gro": object_schema({
+                        "directory": {"type": "string", "minLength": 1},
+                        "pin": object_schema({
+                            "step": {"type": "integer", "minimum": 1},
+                            "checkpoint_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                            "trajectory_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                        }, required=["step", "checkpoint_sha256", "trajectory_sha256"]),
+                    }, required=["directory", "pin"]) | {
+                        "description": "已延长的 OpenMM 末帧导出给 GROMACS 新计算。Add to verified "
+                        "GRO/TOP extension reopen_inputs with gro_export_pin and a separate existing "
+                        "directory. Writes one new GRO only, no propagation or overwrite. Not a restart."
                     },
                     "export_final_gro": {
                         "type": "boolean", "default": False,
