@@ -360,6 +360,9 @@ def test_advance_keeps_alignment_in_parent_only(project):
                "stage_incar_overrides": {"IBRION": -1, "NSW": 0, "ISTART": 0, "ICHARG": 2}}
     result = tool("advance", None)(request)
     assert result["status"] == "planned", result
+    local = result["static_preview"]
+    assert local["source_binding"] == "local_workdir"
+    assert local["source_contcar_sha256"] == local["planned_poscar_sha256"] == hashlib.sha256(poscar.encode()).hexdigest()
     assert result["assessment"]["endpoint_alignment"]["dft_gate_passed"]
     assert result["next_task"]["scientific_spec"] == args["scientific_spec"]
     assert "endpoint_alignment" in request["scientific_spec"]
@@ -470,8 +473,21 @@ def test_public_collected_source_reaches_actual_assessment_and_continuation(
         "parameter_reasons": STATIC_PARAMETER_REASONS,
         "vasp_version": "6.6.1",
     }
+    parent = latest_task(minimal)
     preview = _public(case, "advance", continuation)
     assert preview["status"] == "planned", preview
+    link = preview["static_preview"]
+    assert link["source_binding"] == "retained_collection"
+    assert link["parent_task_id"] == minimal["task_id"]
+    assert link["parent_calculation_id"] == parent["calculation_id"]
+    pinned = _public(case, "tasks", {
+        "project_root": minimal["project_root"], "record_ref": link["parent_record_ref"],
+        "view": "full", "fields": ["event_id", "output_identity.CONTCAR"],
+    })["task"]
+    assert pinned["event_id"] == parent["event_id"] == latest_task(minimal)["event_id"]
+    assert pinned["output_identity"]["CONTCAR"]["sha256"] == link["source_contcar_sha256"]
+    assert link["planned_poscar_sha256"] != link["source_contcar_sha256"]
+    assert not latest_task(dict(minimal, task_id=continuation["new_task_id"]))
     assert "chem.compute.retained-vasp-collection.v1" not in json.dumps(preview)
     destination = Path(preview["next_task"]["workdir"])
     assert destination.relative_to(case.arguments["project_root"]).parts == (
@@ -488,6 +504,7 @@ def test_public_collected_source_reaches_actual_assessment_and_continuation(
     assert prepared["status"] == "stage_inputs_prepared", prepared
     assert not prepared["submission_performed"]
     assert (destination / "POSCAR").read_bytes() == case.final_geometry
+    assert hashlib.sha256((destination / "POSCAR").read_bytes()).hexdigest() == link["planned_poscar_sha256"]
     assert (case.collected_directory / "CONTCAR").read_bytes() == case.payloads["CONTCAR"]
     assert (case.original / "POSCAR").read_bytes() == case.original_geometry
     assert (destination / "KPOINTS").read_bytes() == (case.original / "KPOINTS").read_bytes()

@@ -32,6 +32,7 @@ from chem_compute_ops.project_task_store import (
     remote_geometry_context,
     vasp_review_spec,
 )
+from chem_compute_ops.task_record_storage import task_record_ref
 from chem_compute_vasp.incar_annotations import (
     missing_task_parameter_reasons,
     render_annotated_incar,
@@ -1614,10 +1615,23 @@ class _ProjectVaspActions:
                 "next_action": "review_displacement_axes", "incar_preview": annotated_incar,
             }
         if values.get("execute") is not True:
+            preview = {}
+            if next_stage == "static":
+                # The relaxation receipt covers CONTCAR, not the velocity-free
+                # bytes the child will use. This preview creates no child record.
+                preview["static_preview"] = {
+                    "parent_task_id": record["task_id"],
+                    "parent_calculation_id": record.get("calculation_id"),
+                    "parent_record_ref": task_record_ref(record) if record.get("event_id") else None,
+                    "source_binding": "retained_collection" if binding is not None else "local_workdir",
+                    "source_contcar_sha256": assessment["input_sha256"][str(geometry)],
+                    "planned_poscar_sha256": hashlib.sha256(data["POSCAR"]).hexdigest(),
+                }
             return {
                 "status": "planned",
                 "assessment": assessment,
                 "next_task": next_values,
+                **preview,
                 **({"warnings": [warning]} if warning else {}),
                 "incar_preview": annotated_incar,
                 "missing_incar_parameter_reasons": missing,
@@ -2180,6 +2194,8 @@ def _project_vasp_action_tools(actions):
         ToolSpec(
             "chem_compute_project_advance",
             "Assess collected outputs and prepare/optionally submit the next static or local-frequency stage. "
+            "For a planned static, compare static_preview parent IDs and planned_poscar_sha256 "
+            "with existing child records before preparing. local_workdir is not a retained transfer. "
             "Incompatible displacement axes warn on preparation and block automatic submission. "
             "If next_action=reconcile, check next_task.task_id before any retry.",
             object_schema(
