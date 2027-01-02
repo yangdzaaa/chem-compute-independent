@@ -502,7 +502,9 @@ def _archived_media_review(scope, sources):
             "独立 smiles、rmsd_angstrom 和必要的 atom_maps。只在唯一匹配时查 single_point_review 的 "
             "missing_solvent_candidate,按 gas_source 和 frame_index 定位缺少对应单点记录的气相几何。"
             "未找到不等于未运行,先查其他目录、在途任务及实际退出回执,不自动补算。"
-            "固定几何电子能不是溶液自由能或布居。"
+            "回执齐备后,在 review_template 的 gas_sources 和 sources 各补实际 exit_code,"
+            "替换 geometry_template.parameters.single_point_review 复读。仅预览 observations 中"
+            "与缺项 candidate_id 相同的 run_template,不执行。固定几何电子能不是溶液自由能或布居。"
         )
     return result
 
@@ -592,12 +594,14 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         and not re.search(r"别读|禁止访问|不得|远程|集群|do not access", question)
         and not _new_quantum_run_requested(question)
     )
-    # A follow-up can omit both media. Require one supplied folder and both
-    # intents; only the verified RHF/ddCOSMO contents can establish the route.
+    # A follow-up may ask to compare or only to preview the missing water SP.
+    # Require one supplied folder; only verified RHF/ddCOSMO contents establish the route.
     folder_gap = (
         isinstance(candidate_sources, dict) and len(candidate_sources) == 1
-        and re.search(r"比较|对比|\bcompare\b", question)
-        and re.search(r"没(?:有)?算|未算|漏算|还缺|缺哪|\b(?:missing|not calculated)\b", question)
+        and re.search(r"没(?:有)?算|未算|漏算|还缺|缺哪|缺失|缺的|\b(?:missing|not calculated)\b", question)
+        and (re.search(r"比较|对比|\bcompare\b", question)
+             or (re.search(r"水中|水相|水里|水溶液", question)
+                 and "单点" in question and re.search(r"输入|模板", question)))
     )
     media_order = (
         (_water_order_review(question) or re.search(r"气相|\bgas[- ]phase\b", question))

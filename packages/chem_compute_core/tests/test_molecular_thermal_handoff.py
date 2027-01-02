@@ -12162,7 +12162,7 @@ def test_one_solvent_output_identifies_unmatched_gas_frame_from_folder(analysis)
     point = folder / "other.txt"
     for missing, name in enumerate(("cis", "trans")):
         point.write_bytes((fixtures / f"{name}-ddcosmo.txt").read_bytes())
-        args, review = inspect("够比较吗?没算的那个是哪一个?")
+        args, review = inspect("现有几何能不能只生成缺失的水中单点输入?" if missing else "够比较吗?没算的那个是哪一个?")
         assert review["status"] == "review_source_candidates" and not review["scientifically_qualified"]
         assert not {"printed_gap_preview", "gas_comparison", "run_template"} & review.keys()
         gap = review["missing_solvent_candidate"]
@@ -12174,6 +12174,17 @@ def test_one_solvent_output_identifies_unmatched_gas_frame_from_folder(analysis)
         assert gap["candidate_id"] not in policy["sources"]
         args["parameters"]["single_point_review"] = policy
         assert call(**args)["blockers"] == ["pyscf_actual_exit_code_required"]
+
+        # Synthetic success receipts exercise the replay path only; never execute the template.
+        for pin in (*policy["gas_sources"].values(), *policy["sources"].values()):
+            pin["exit_code"] = 0
+        replay = call(**args)
+        report = replay["single_point_review"]
+        assert report["status"] == "awaiting_outputs" and "gas_comparison" not in report
+        pending, = (row for row in report["observations"] if "run_template" in row)
+        assert pending["candidate_id"] == gap["candidate_id"] and pending["frame_index"] == missing
+        fragment, model = map(json.loads, pending["run_template"]["arguments"]["args"])
+        assert fragment == replay["candidates"][missing]["pyscf_start"] and model == gap["printed_model"]
 
     # Unmatched coordinates do not establish which other calculation is missing.
     point.write_text(point.read_text().replace("-0.024607810500", "-0.224607810500"))
