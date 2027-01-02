@@ -2207,8 +2207,15 @@ def _child_workload(service, engine, policy, proposals, target_temperature_k):
                 member = {"optimization": parent, "single_point": pin}
                 settings = dict(settings, followup_kind="single_point")
             check = _review_children(service, engine, settings, member, limit, row,
-                                     allow_rejection=False, reviewed_deck=inputs[role], frequency_output=row,
-                                     target_temperature_k=target_temperature_k)
+                                     allow_rejection=role == "frequency", reviewed_deck=inputs[role],
+                                     frequency_output=row, target_temperature_k=target_temperature_k)
+            if check["status"] == "frequency_rejected":
+                entry.update(status="unresolved", reason=check["reason"])
+                # Only attribute modes after the deck, state, frame and graph match.
+                if check["reason"] == "followup_minimum_frequency_evidence_invalid" and check.get("imaginary_cm1"):
+                    entry.update(imaginary_cm1=check["imaginary_cm1"],
+                                 next_action="inspect_mode_and_stationarity_before_retry")
+                continue
             entry["status"] = check["status"]
             if "temperature_review" in check:
                 entry["temperature_review"] = check["temperature_review"]
@@ -2352,8 +2359,13 @@ def optimization_workload(service, request, params, rows, writer, suffix):
     # Frequency receipts remain visible, but an electronic SP comparison
     # never requires buying a missing gas-phase frequency calculation.
     roles = ("single_point",) if separate else ("frequency", "single_point") if high else ("frequency",)
+    # A printed imaginary mode is evidence to inspect, not a missing
+    # calculation. Keep its cost ceiling but do not suggest the same deck.
+    inspect_modes = [row["candidate_id"] for row in children
+                     if row.get("imaginary_cm1") and "frequency" in roles]
     gaps = [{"candidate_id": title, "role": role}
-            for title in proposals for role in roles if (title, role) not in verified]
+            for title in proposals for role in roles if (title, role) not in verified
+            and not (role == "frequency" and title in inspect_modes)]
     previews = []
     if preview:
         # Never truncate a deck, reissue a retained sibling, or overwrite files.
@@ -2369,7 +2381,9 @@ def optimization_workload(service, request, params, rows, writer, suffix):
                              "optimization_source": proposals[title]["parameters"]["optimization_source"]})
     upper = len(reps) + unresolved if reps else len(items)
     action = "review_existing_child_outputs_before_submission"
-    if unresolved or gaps:
+    if inspect_modes:
+        action = "inspect_mode_and_stationarity_before_retry"
+    elif unresolved or gaps:
         action = "check_active_jobs_and_recover_logs_before_submission"
     elif checked and reps:
         action = ("review_fixed_geometry_electronic_energies_only" if separate
@@ -2388,6 +2402,7 @@ def optimization_workload(service, request, params, rows, writer, suffix):
         "reviewed_representative_input_ids": reps, "geometry_review_blocker": group.get("reason"),
         **({"unverified_input_previews": previews, "omitted_preview_count": len(gaps) - len(previews),
             "preview_scope": "original_model_only_no_target_thermochemistry_or_submission"} if preview else {}),
+        **({"frequency_mode_review_ids": inspect_modes} if inspect_modes else {}),
         **({"child_inventory": children, "reusable_child_counts": retained,
             "unverified_representative_jobs": gaps} if checked else {}),
         "additional_job_upper_bounds": {

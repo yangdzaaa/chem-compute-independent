@@ -9070,9 +9070,18 @@ def test_review_optimization_workload_rechecks_decks_and_outputs_without_dispatc
         assert available["matching_table_count"] == 1
         assert available["parameters_patch"] == {"select_thermal_by_temperature": True}
         freq_path.write_text(freq)
-    freq_path.write_text(freq.replace("3500.00", "-3500.00"))
+    freq_path.write_text(freq.replace("3500.00", "-2.00"))
+    policy["preview_unverified_inputs"] = True
     invalid = audit()
-    assert "temperature_review" not in invalid["child_inventory"][0]
+    del policy["preview_unverified_inputs"]
+    suspect = invalid["child_inventory"][0]
+    assert "temperature_review" not in suspect and suspect["status"] == "unresolved"
+    assert suspect["source"]["expected_sha256"] == hashlib.sha256(freq_path.read_bytes()).hexdigest()
+    assert suspect["imaginary_cm1"] == [-2.0]
+    assert invalid["frequency_mode_review_ids"] == [job["candidate_id"]]
+    assert invalid["next_action"] == suspect["next_action"] == "inspect_mode_and_stationarity_before_retry"
+    assert not invalid["unverified_input_previews"] and not invalid["unverified_representative_jobs"]
+    assert invalid["reusable_child_counts"] == {"frequency": 0, "single_point": 1}
     assert invalid["additional_job_upper_bounds"] == {"optimization": 0, "frequency": 1, "single_point": 0}
     freq_path.write_text(freq)
     last.write_text(distinct)
