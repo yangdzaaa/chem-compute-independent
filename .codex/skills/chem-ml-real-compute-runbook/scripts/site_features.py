@@ -158,6 +158,32 @@ def endpoint_rows(rows, raw, previews, receipt, expected_sha256, root):
                    endpoint_group=expected_sha256 + ":" + ",".join(map(str, group)))
 
 
+def attach_splits(rows, path):
+    """Import partitions only, not old features, labels or equivalence groups."""
+    raw = path.read_bytes()
+    reader = csv.DictReader(StringIO(raw.decode("utf-8-sig"), newline=""), strict=True)
+    names = reader.fieldnames or []
+    if (not {"sample_id", "structure_sha256", "split"}.issubset(names)
+            or len(names) != len(set(names)) or not all(names)):
+        raise ValueError("expected unique CSV columns including sample_id, structure_sha256, split")
+    pending = {r["sample_id"]: r for r in rows}
+    for number, old in enumerate(reader, 1):
+        row = pending.pop(old["sample_id"], None)
+        if row is None or None in old or None in old.values():
+            raise ValueError(f"unknown, duplicate or malformed CSV record {number}")
+        for field in ("structure_sha256", "parent", "review_sha256", "review_row_1based",
+                      "initial_poscar", "initial_poscar_sha256", "final_contcar", "final_contcar_sha256"):
+            if field in old and old[field] != str(row[field if field in row else field + "_sha256"]):
+                raise ValueError(f"CSV record {number}: mismatched {field}")
+        split = old["split"]
+        if not split or not split[0].isalnum() or not split.isprintable() or split != split.strip():
+            raise ValueError(f"invalid split at CSV record {number}")
+        row.update(split=split, split_source_record_1based=number)
+    if pending:
+        raise ValueError("existing CSV does not cover the candidate batch")
+    return sha256(raw).hexdigest()
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("result", type=Path)
@@ -166,6 +192,7 @@ def main():
     parser.add_argument("--sha256")
     parser.add_argument("--output-root", type=Path)
     parser.add_argument("--previews", nargs="+", type=Path)
+    parser.add_argument("--existing-splits", type=Path, help="audit an existing CSV against qualified endpoints")
     args = parser.parse_args()
     raw = args.result.read_bytes()
     rows = records(raw)
@@ -179,6 +206,15 @@ def main():
         except (KeyError, TypeError, ValueError, OSError) as exc:
             parser.error(f"endpoint review rejected: {exc}")
         groups.append("endpoint_group")
+    if args.existing_splits:
+        if not args.qualification:
+            parser.error("--existing-splits requires endpoint review")
+        try:
+            split_digest = attach_splits(rows, args.existing_splits)
+        except (ValueError, OSError, csv.Error) as exc:
+            parser.error(f"existing splits rejected: {exc}")
+        # freeze_dataset reports the first leakage. Check the endpoint before its parent.
+        groups = ["endpoint_group", "parent"]
     with args.new_csv.open("x", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=list(rows[0]))
         writer.writeheader()
@@ -186,6 +222,8 @@ def main():
     refs = ["sha256:" + sha256(raw).hexdigest()]
     if args.qualification:
         refs.append("sha256:" + args.sha256)
+    if args.existing_splits:
+        refs.append("sha256:" + split_digest)
     request = dict(
         dataset_id="surface.geometry.preview", source_path=str(args.new_csv.resolve()), source_refs=refs,
         split_strategy=dict(strategy_id="group", strategy="fixed_column", split_column="split",

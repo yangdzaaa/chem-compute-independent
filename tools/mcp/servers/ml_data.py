@@ -89,6 +89,7 @@ def tools() -> list[ToolSpec]:
         ToolSpec(
             name="ml_data_freeze_dataset",
             description=(
+                "训练集划分与分组泄漏检查。对同一终态的样本用 ML Skill site_features.py 先关联末态等价组。 "
                 "Validate a project-local CSV and return its frozen ML dataset snapshot, "
                 "including independent group leakage and electrochemical provenance checks. "
                 "Read-only; does not save the snapshot, train a model or qualify science."

@@ -731,6 +731,13 @@ python .codex/skills/chem-ml-real-compute-runbook/scripts/site_features.py poses
 - 按 `review_sha256`、`review_row_1based` 查原行与身份事件；`retain_initial_label=False` 的轨迹保留供核查，
   不能把末态能量贴回原位点。`endpoint_group` 是同一回执内的几何防泄漏组，不是独立稳定态数。
   不可直接拼接不同批次判断等价，需统一复核。
-- 同上冻结预览；若审核已有划分，在另存副本按 sample_id 写入原 split，改 request 的 source_path，
-  保留 `group_columns=["parent","endpoint_group"]`。任一组跨划分即 `split_leakage`，不要删掉组列绕过。
-  同一母体不能证明跨材料泛化；未添加能量列，亦不把末态信息作为预测特征。
+要核对现有训练集，把 `--existing-splits old.csv` 加到上面的命令（在 `--previews` 前），
+用一个未占用的输出文件名。旧 CSV 须覆盖同批全部候选：每个 `sample_id` 唯一，`structure_sha256`
+为建模候选摘要，`split` 为原分区。行序任意；缺列或身份依据不足时先向数据提供方索取映射，不按顺序填。
+原表有 parent、review_sha256、review_row_1based、initial_poscar 或 final_contcar（后两者也支持
+带 _sha256 后缀）时一并核对。仅引入划分，按 `split_source_record_1based`（不含表头）和
+request 最后一个 source_refs 摘要回查旧表；不复用旧组号、标签或特征，不改原件。
+
+将返回的 request 原样交 `ml_data_freeze_dataset`。此模式先检查 endpoint_group 再查 parent；
+若报 `split_leakage`，在新 CSV 按报错组查所有 sample_id 与 split。入口只报首个冲突，不要删掉组列绕过。
+通过只说明该预览未见这两类跨区冲突，不验证旧表标签、模型或独立泛化；只有一个母体不能作为跨材料盲测。
