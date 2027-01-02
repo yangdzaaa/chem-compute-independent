@@ -200,6 +200,8 @@ potential_new_pairs 是可新增配对行数，potential_completed_facets 是可
 只有回算可比且成功才有这些增益，不保证精度，不预留或提交。勿与四态复核 contrast_review_budget 混用。
 按下段回填后，改用新回执和更新后的累计预算复核，不要沿用旧名额。
 
+**只补模型判反的完整配对**：在 contrast_completion_budget 内设 `"priority":"opposite_only"` 替代默认 coverage，预算不叠加。单一回执比较森林和 Ridge；有 compare_to 则比较已配对的基准和扩展模型。只选训练区两列都空、同一行同一位点、两模型差值都超出原简并带且异号者；不按测试误差选样。读 selected 的 file_sha256、csv_record_number、group、reaction_context、missing_layers 和两模型方向；备选的 in_challenge_plan 表示是否入选。每个连通组最多一行，不够两项不拆；无合适行不自动改为覆盖率补齐。挑战不是独立盲测；同一金属多个位点也不等于多个验证组。
+
 **已在途的配对**：在上述预算内加 `task_receipts`，每个在途或已处理的分支提供一条当前声明，例如
 `[{"panel_receipt_sha256":"<原面板 receipt_sha256>","sample_id":"Nb-111","layer":"NOH","task_id":"sim-1","status":"running","accounting":"reserved"}]`。
 总额 2、已花 0、预留 1（已含此任务）时，仅续算该训练行的 NHO；只读 `selected`，不再叠加其他备选。

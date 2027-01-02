@@ -741,3 +741,29 @@ def test_adsorption_csv_joins_by_site_without_subtracting_distinct_species(
     assert "requires_one_material_id_per_element" in invoke()["message"]
     descriptors.pop()
     assert "descriptor_missing_sample" in invoke()["message"]
+
+
+def test_opposite_budget_uses_intact_training_pairs_without_refit() -> None:
+    from chem_compute_ml.sparse_multiobjective import ContrastCompletionBudget, _contrast_completion
+
+    keys = ["NOH", "NHO"]
+    context = dict(facet="111", site="atop")
+    gap = dict(sample_id="a", material_id="Nb", split="train", reaction_context=context, missing_layers=keys)
+    branches = {k: dict(sample_id="a", prediction=value, ridge_prediction=-value,
+                        training_element_status="unseen", outside_features=[]) for k, value in zip(keys, [.1, 0], strict=True)}
+    forecast = dict(split="train", material_id="Nb", reaction_context=context, branches=branches,
+                    prediction=.1, ridge_prediction=-.1)
+    panel: JsonDict = dict(
+        table_audit=dict(column_keys=keys, missing_branches=[gap], file_sha256=digest("fixture")),
+        layers={k: dict(observations=[]) for k in keys}, groups={"a": "g"}, folds={"a": 0},
+        energy_contrast=dict(left="NOH", right="NHO", degeneracy_ev=.03, unlabelled_predictions={"a": forecast}),
+    )
+    budget = ContrastCompletionBudget(cost_unit="covered_states", total=2, spent=0, reserved=0, priority="opposite_only")
+    row, = _contrast_completion(panel, budget)["selected"]
+    assert row["direction_check"] == "opposite" and row["group"] == "g" and row["cost"] == 2
+    assert not _contrast_completion(panel, budget.model_copy(update={"reserved": 1}))["selected"]
+    panel["energy_contrast"]["degeneracy_ev"] = .1
+    assert _contrast_completion(panel, budget)["status"] == "no_opposite_pairs"
+    branches["NHO"]["sample_id"] = "other-site"
+    with pytest.raises(ValueError, match="branch_mismatch"):
+        _contrast_completion(panel, budget)

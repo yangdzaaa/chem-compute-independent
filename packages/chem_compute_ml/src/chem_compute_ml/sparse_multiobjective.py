@@ -1098,6 +1098,10 @@ class ContrastTaskReceipt(_Record):
 
 
 class ContrastCompletionBudget(AcquisitionBalance):
+    priority: Literal["coverage", "opposite_only"] = Field(
+        default="coverage", exclude_if=lambda value: value == "coverage",
+        description="Replace coverage with fully unlabelled training pairs of opposite resolved signs.",
+    )
     task_receipts: list[ContrastTaskReceipt] = Field(
         default_factory=list, min_length=1, max_length=256, exclude_if=lambda v: not v,
         description="Optional per-branch snapshot included in cumulative balance. Continue only named pairs.",
@@ -1124,7 +1128,9 @@ def _contrast_tasks(panel: JsonDict, gaps: JsonDict, budget: ContrastCompletionB
     return tasks
 
 
-def _contrast_completion(panel: JsonDict, budget: ContrastCompletionBudget) -> JsonDict:
+def _contrast_completion(
+    panel: JsonDict, budget: ContrastCompletionBudget, compare_to: JsonDict | None = None,
+) -> JsonDict:
     """Count recoverable training pairs only, never predicted accuracy gains."""
     audit = panel.get("table_audit", {})
     if budget.cost_unit != "covered_states" or "missing_branches" not in audit:
@@ -1133,6 +1139,16 @@ def _contrast_completion(panel: JsonDict, budget: ContrastCompletionBudget) -> J
     labels = {k: {r["sample_id"] for r in panel["layers"][k]["observations"]} for k in keys}
     gaps = {r["sample_id"]: r for r in audit["missing_branches"] if r["split"] == "train"}
     tasks = _contrast_tasks(panel, gaps, budget)
+    eligible = gaps
+    challenge = budget.priority == "opposite_only"
+    if challenge:
+        if not panel.get("energy_contrast") or (compare_to is not None and not compare_to.get("energy_contrast")):
+            raise ValueError("opposite_pairs_require_saved_contrast")
+        baseline = compare_to["energy_contrast"] if compare_to is not None else None
+        options = _unlabelled_contrasts(panel, None, baseline)
+        eligible = {sid: row for sid, row in options.items() if row["direction_check"] == "opposite"}
+        if tasks.keys() - eligible.keys():
+            raise ValueError("contrast_tasks_outside_opposite_pairs_review_original_budget")
     available = max(0, budget.total - budget.spent - budget.reserved)
     pending = []
     continuation: JsonDict = {}
@@ -1140,6 +1156,8 @@ def _contrast_completion(panel: JsonDict, budget: ContrastCompletionBudget) -> J
         missing = sorted(k for k in keys if sid not in labels[k])
         if missing != sorted(gaps.get(sid, {}).get("missing_layers", [])):
             raise ValueError("contrast_csv_gap_inventory_mismatch:" + sid)
+        if sid not in eligible:
+            continue
         if tasks:
             if sid not in tasks:
                 continue
@@ -1158,7 +1176,10 @@ def _contrast_completion(panel: JsonDict, budget: ContrastCompletionBudget) -> J
         if missing:
             pending.append((len(missing), sid, missing))
     choices = _affordable_bundles(pending, panel["groups"], available, len(gaps))
-    selected = [dict(gaps[sid], cost=cost) for cost, sid, _ in choices]
+    selected = [dict(eligible[sid], cost=cost) for cost, sid, _ in choices]
+    if challenge:
+        for item in selected:
+            item.update(group=panel["groups"][item["sample_id"]], file_sha256=audit["file_sha256"])
     if tasks:
         for item in selected:
             item.update(continuation[item["sample_id"]])
@@ -1169,7 +1190,7 @@ def _contrast_completion(panel: JsonDict, budget: ContrastCompletionBudget) -> J
     chosen = {r["sample_id"] for r in selected}
     remaining = {(r["material_id"], r["reaction_context"]["facet"]) for sid, r in gaps.items() if sid not in chosen}
     if not pending:
-        status = "awaiting_task_review" if tasks else "complete"
+        status = "awaiting_task_review" if tasks else ("no_opposite_pairs" if challenge else "complete")
     elif not selected:
         status = "insufficient_budget" if available else "budget_exhausted"
     else:
@@ -1184,6 +1205,8 @@ def _contrast_completion(panel: JsonDict, budget: ContrastCompletionBudget) -> J
         scope=("Declared tasks only; cumulative charges counted once. No retries or reassignment. "
                "A task is not a label. Gains require successful comparable returns from every branch. "
                if tasks else "") +
+              ("Opposite signs on unlabelled training pairs only, in place of coverage. Targeted challenges, "
+               "not blind validation. " if challenge else "") +
               "Missing training labels only, one covered state per empty cell. Cheapest complete rows, "
               "then sample ID, one per family. A material/facet completes only if all its rows pair. "
               "Conditional on comparable returns. No assumed accuracy gain, authorization or reservation.",
@@ -1404,9 +1427,9 @@ def _compare_contrasts(panel: JsonDict, base: JsonDict, completion: JsonDict | N
     return comparison
 
 
-def _contrast_alternatives(
-    comparison: JsonDict, panel: JsonDict, completion: JsonDict | None, *, baseline: JsonDict | None = None,
-) -> None:
+def _unlabelled_contrasts(
+    panel: JsonDict, completion: JsonDict | None, baseline: JsonDict | None,
+) -> JsonDict:
     b = panel["energy_contrast"]
     after = panel["table_audit"]
     models = (("baseline", baseline, "prediction"), ("extended", b, "prediction")) if baseline is not None else (
@@ -1429,7 +1452,8 @@ def _contrast_alternatives(
                 raise ValueError("contrast_comparison_candidate_mismatch:" + sid)
             branches = forecast["branches"]
             value = forecast[field]
-            if value != _contrast_delta(branches[result["left"]][field], branches[result["right"]][field]):
+            if (any(branches[result[key]].get("sample_id") != sid for key in ("left", "right"))
+                    or value != _contrast_delta(branches[result["left"]][field], branches[result["right"]][field])):
                 raise ValueError("contrast_comparison_branch_mismatch:" + sid)
             item[title] = dict(
                 prediction=value, direction=_direction(value, result["degeneracy_ev"]),
@@ -1451,15 +1475,26 @@ def _contrast_alternatives(
                 item.update(task_review_status=task.get("status", "outside_task_scope"),
                             to_calculate=task.get("to_calculate", []))
                 cost = len(item["to_calculate"])
-            item.update(cost=cost, affordable_alone=0 < cost <= available,
-                        in_coverage_plan=any(r["sample_id"] == sid for r in completion["selected"]))
+            selected = any(r["sample_id"] == sid for r in completion["selected"])
+            item.update(cost=cost, affordable_alone=0 < cost <= available)
+            if completion["budget"].get("priority") == "opposite_only":
+                item["in_challenge_plan"] = selected
+            else:
+                item["in_coverage_plan"] = selected
         alternatives[sid] = item
+    return alternatives
+
+
+def _contrast_alternatives(
+    comparison: JsonDict, panel: JsonDict, completion: JsonDict | None, *, baseline: JsonDict | None = None,
+) -> None:
+    alternatives = _unlabelled_contrasts(panel, completion, baseline)
     if alternatives:
         comparison["unlabelled"] = alternatives
         comparison["scope"] += (
             " Unlabelled directions are hypotheses, not accuracy or kinetics. Disagreement can motivate a "
-            "targeted check; agreement is not validation. Affordable alone means instead of the coverage "
-            "plan, never additional spending. No ranking, reservation or new independent groups."
+            "targeted check; agreement is not validation. Affordable alone means against the original balance, "
+            "never additional spending. No ranking, reservation or new independent groups."
         )
 
 
@@ -1742,7 +1777,7 @@ def review_sparse_panel(
         )}
         if "adsorption_sources" in plan:
             retained["adsorption_sources"] = plan["adsorption_sources"]
-    completion = _contrast_completion(panel, completion_budget) if completion_budget else None
+    completion = _contrast_completion(panel, completion_budget, compare_to) if completion_budget else None
     if completion is not None and compare_to is None and panel.get("energy_contrast", {}).get("rows") is not None:
         completion["direction_review"] = _direction_review(panel, completion)
     adsorption = None
