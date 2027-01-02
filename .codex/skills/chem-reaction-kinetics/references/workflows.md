@@ -2575,6 +2575,10 @@ Discover `schema=external_kinetics_replay` and apply this fragment to the matchi
 
 这是各独立初态的瞬时体积源项（kmol m⁻³ s⁻¹）。检查 `within_thermo_range`。按反应式书写方向，净贡献 = 目标净计量数 ×（正向进度速率 − 逆向进度速率）；负数为净消耗。相同计量的旁观部分抵消。各温度的 `contributions` 保留净贡献绝对值前十及所有温度的主要生成和消耗步。用零基 `reaction_index` 跨温度对照，不按行号匹配。`leaders.production/consumption` 指单向生成/消耗最大项，`net_source/net_sink` 指正逆抵消后的最大净源/汇；空值表示无该方向的贡献或净值未超过 `roundoff_allowance`。净值明确跨零表示该步贡献反向，未列出不等于零。总值含未展示反应，用 `native_net` 核对。不能据此推断出口收率、稳态或控速步骤。
 
+已有上述气相回执时，无需重算。向同一工具传 `handoff={"cantera_rate_plot":{"prediction":{"archive":{"path":"gas.json"}}}}`；首次读取后用 `prediction_archive` 固定来源。查 `reversals`：按温度从低到高，仅比较相邻两点均收录且方向可分辨的同编号反应（相同反应式可能有不同编号）。空列表不排除未收录通道反转。总值变号也不意味着某一条反应变号。
+
+将 `document` 交给 `visualization_scientific_plot` 先 save 再 export（format=csv）。`total` 是所有反应合计，不与分项相加；`R数字` 为零基编号。`production` 与 `consumption` 均为非负大小，`net` 保留符号。`not_retained` 的速率留空。气相体积源项不能和按表面积计的通量混合。
+
 For a native Cantera surface calculation, discover the domain schema with a gated microkinetics handoff of `{"cantera_schema":"surface"}`, then pass `cantera_surface` as below. The built-in mechanism and phase names are allowlisted. The fixed gas state uses K, Pa and mole fractions summing to one. Interface production rates for both phases are in kmol m⁻² s⁻¹, and the coverage derivative is in s⁻¹. Read the requested transient times in `history`. With `steady_state=true`, the endpoint rates and coverage refer to the subsequent steady solve. The selectivity uses molar net gas production through the interface, for the named products only. A missing Cantera installation or an unknown bare mechanism name blocks the request. Correct the input or retry in a runtime with Cantera available. [Cantera 3.1 kinetics API](https://cantera.org/3.1/python/kinetics.html)
 
 ### 项目已有 Cantera 表面反应机理 YAML · 比较不同温度下 CO 和 CO2 的净生成速率

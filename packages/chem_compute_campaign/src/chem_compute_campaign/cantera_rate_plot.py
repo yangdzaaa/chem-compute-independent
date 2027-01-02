@@ -32,7 +32,7 @@ class CanteraRatePlot(Input):
         "Neither denominator is narrowed by the displayed species.",
     )
     prediction: dict | ArchiveReference = Field(
-        description='Full cantera_surface required_followups[0] or {"archive":{"path":"run.json"}}. '
+        description='Full cantera_surface or instantaneous cantera_gas (net_rate only) required_followups[0] or {"archive":{"path":"run.json"}}. '
         'Reuse returned prediction_archive as archive to pin project and file.'
     )
     species: list[Name] | None = Field(
@@ -548,6 +548,10 @@ def checked_comparison(prediction):
 
 def rate_plot(data):
     request = CanteraRatePlot.model_validate(data)
+    if isinstance(request.prediction, dict) and request.prediction.get("type") == "cantera_gas_instantaneous":
+        if request.metric != "net_rate" or request.species not in (None, [request.prediction.get("target_species")]):
+            raise ValueError("expected_recorded_cantera_gas_target_net_rate")
+        return _gas_plot(request.prediction)
     result, first, surface_id, feed, legacy = checked_comparison(request.prediction)
     if not surface_id:
         raise ValueError("inconsistent_cantera_mechanism_or_initial_coverages")
@@ -762,7 +766,12 @@ def rate_csv(document: ScientificPlot) -> str:
 
     if not document.datasets or not all(series.points for series in document.datasets):
         raise ValueError("expected_cantera_temperature_comparison")
-    if document.figure_id.startswith("pair-window-"):
+    if document.figure_id.startswith("cantera-gas-"):
+        try:
+            rows = _gas_csv_rows(document)
+        except (KeyError, TypeError, AttributeError) as exc:
+            raise ValueError("inconsistent_cantera_gas_source") from exc
+    elif document.figure_id.startswith("pair-window-"):
         try:
             rows = _pair_rows(document)
         except (KeyError, TypeError, AttributeError, ArithmeticError) as exc:
@@ -838,4 +847,137 @@ def _rate_rows(document: ScientificPlot):
                         consumed_carbon_products=raw.get("consumed_carbon_products"))
                    if carbon else dict(consumed_products=raw.get("consumed_products")) if shares else {}),
             ))
+    return rows
+
+
+class _GasRates(_Recorded):
+    production: Annotated[float, Field(ge=0)]
+    consumption: Annotated[float, Field(ge=0)]
+    net: float
+
+
+class _GasStep(_GasRates):
+    reaction_index: Annotated[int, Field(ge=0)]
+    equation: Name
+    target_net_stoich: float
+    forward_rop: Annotated[float, Field(ge=0)]
+    reverse_rop: Annotated[float, Field(ge=0)]
+
+
+class _GasPoint(_GasRates):
+    temperature_k: Annotated[float, Field(gt=0)]
+    native_net: float
+    within_thermo_range: bool
+    roundoff_allowance: Annotated[float, Field(ge=0)]
+    omitted_count: Annotated[int, Field(ge=0)]
+    contributions: list[_GasStep]
+
+
+def _gas_plot(prediction):
+    """Align one feed receipt by reaction index, never by rank or equation text."""
+    from .cantera_flux import CanteraGasInput
+
+    feed = CanteraGasInput.model_validate({k: prediction.get(k) for k in CanteraGasInput.model_fields})
+    conditions = [_GasPoint.model_validate(item) for item in prediction.get("conditions", [])]
+    if (prediction.get("units") != "kmol_m^-3_s^-1"
+            or prediction.get("basis") != "independent_feed_TPX_not_steady_yield_or_rate_control"
+            or not all(prediction.get(k) for k in ("mechanism_sha256", "cantera_version", "phase"))
+            or abs(math.fsum(feed.gas_mole_fractions.values()) - 1) > 1e-10
+            or [row.temperature_k for row in conditions] != feed.temperatures_k
+            or len(set(feed.temperatures_k)) != len(conditions)):
+        raise ValueError("inconsistent_cantera_gas_feed_record")
+    conditions.sort(key=lambda r: r.temperature_k)
+    labels, records = {}, []
+    for row in conditions:
+        lookup = {}
+        tol = row.roundoff_allowance
+        if abs(row.net - row.native_net) > tol or abs(row.production - row.consumption - row.net) > tol:
+            raise ValueError("inconsistent_cantera_gas_totals")
+        for part in row.contributions:
+            i, nu = part.reaction_index, part.target_net_stoich
+            key = part.equation, nu
+            if i in lookup or labels.setdefault(i, key) != key or not nu:
+                raise ValueError("inconsistent_cantera_gas_reaction_index")
+            f, r = nu * part.forward_rop, -nu * part.reverse_rop
+            if (abs(part.production - max(f, r)) > tol or abs(part.consumption + min(f, r)) > tol
+                    or abs(part.net - part.production + part.consumption) > tol):
+                raise ValueError("inconsistent_cantera_gas_direction")
+            lookup[i] = part
+        for key in ("production", "consumption"):
+            delta = getattr(row, key) - math.fsum(getattr(part, key) for part in lookup.values())
+            if delta < -tol or (row.omitted_count == 0 and delta > tol):
+                raise ValueError("inconsistent_cantera_gas_totals")
+        records.append(lookup)
+    context = {k: prediction[k] for k in (*CanteraGasInput.model_fields, "mechanism_sha256", "phase",
+                                         "cantera_version", "units", "basis")}
+    identity = digest(prediction)
+    datasets, reversals = [], []
+    omitted = 0
+    unit = "kmol m^-3 s^-1"
+    for index in [None, *sorted(labels)]:
+        points, sources = [], {}
+        previous = None
+        for j, (row, lookup) in enumerate(zip(conditions, records, strict=True)):
+            part = row if index is None else lookup.get(index)
+            y = part.net if part else None
+            omitted += y is None
+            points.append(PlotPoint(point_id=str(j), x=row.temperature_k, y=y))
+            source = row.model_dump(exclude={"contributions", "production", "consumption", "net", "native_net"})
+            source.update(production=None, consumption=None, net=None, direction="not_retained")
+            if index is not None:
+                source.update(reaction_index=index, equation=labels[index][0], target_net_stoich=labels[index][1])
+            if part:
+                source.update(part.model_dump(exclude={"contributions"}))
+                direction = ("unresolved" if abs(y) <= row.roundoff_allowance else "source" if y > 0 else "sink")
+                source["direction"] = direction
+                if (index is not None and previous in ("source", "sink")
+                        and direction in ("source", "sink") and previous != direction):
+                    reversals.append(dict(reaction_index=index, equation=part.equation,
+                                          from_k=points[-2].x, to_k=row.temperature_k, before=previous, after=direction))
+            sources[str(j)] = source
+            previous = source["direction"]
+        name = "total" if index is None else f"R{index}"
+        datasets.append(PlotDataset(
+            dataset_id=name, label=name, x_unit="K", y_unit=unit, points=points,
+            style=PlotSeriesStyle(marker="circle"),
+            source=PlotSource(engine="Cantera", output_origin="caller_supplied_prediction",
+                              source_ref=dict(prediction_sha256=identity),
+                              analysis_input_identity=dict(gas_feed=context), point_sources=sources,
+                              data_note="Zero-based step indices. Missing is not zero. Total includes omitted steps.")))
+    plot = ScientificPlot(
+        figure_id="cantera-gas-" + digest([identity, context, {s.dataset_id: s.source.point_sources for s in datasets}])[:16],
+        title=f"{feed.mechanism} | {feed.target_species} | initial feed at {feed.pressure_pa:g} Pa",
+        kind="scatter", x_axis=PlotAxis(label="Temperature", unit="K"),
+        y_axis=PlotAxis(label="Net gas source", unit=unit), datasets=datasets)
+    return dict(type="cantera_rate_plot", status="partial" if omitted or any(r.omitted_count for r in conditions) else "ok",
+                solver_invocations=0, scientific_qualification="not_assessed", omitted_points=omitted,
+                reversals=reversals, reversal_scope="resolved_steps_recorded_at_adjacent_sorted_temperatures_only",
+                document=plot.model_dump(mode="json"), figure_identity=plot.identity())
+
+
+def _gas_csv_rows(document):
+    first = document.datasets[0].source
+    context = first.analysis_input_identity["gas_feed"]
+    identity = first.source_ref["prediction_sha256"]
+    sources = {s.dataset_id: s.source.point_sources for s in document.datasets}
+    unit = "kmol m^-3 s^-1"
+    if (document.figure_id != "cantera-gas-" + digest([identity, context, sources])[:16]
+            or (document.x_axis.unit, document.y_axis.unit) != ("K", unit) or context["units"] != "kmol_m^-3_s^-1"):
+        raise ValueError("inconsistent_cantera_gas_source")
+    rows = []
+    for series in document.datasets:
+        style = series.style
+        source = series.source
+        if (source.analysis_input_identity != first.analysis_input_identity or source.source_ref != first.source_ref
+                or (series.x_unit, series.y_unit) != ("K", unit)
+                or (style.x_scale, style.y_scale, style.x_offset, style.y_offset) != (1, 1, 0, 0)
+                or sorted(p.point_id for p in series.points) != sorted(source.point_sources)):
+            raise ValueError("inconsistent_cantera_gas_series")
+        for point in series.points:
+            data = source.point_sources[point.point_id]
+            if (point.x, point.y) != (data["temperature_k"], data["net"]):
+                raise ValueError("inconsistent_cantera_gas_point")
+            rows.append(dict(context, prediction_sha256=identity, series=series.dataset_id,
+                             reaction_index=None, equation=None, target_net_stoich=None, forward_rop=None, reverse_rop=None)
+                        | data)
     return rows

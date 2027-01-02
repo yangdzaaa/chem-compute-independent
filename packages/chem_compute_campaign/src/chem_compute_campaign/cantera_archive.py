@@ -29,7 +29,7 @@ def _unique(pairs):
     return row
 
 
-def _extract(payload, project):
+def _extract(payload, project, *, allow_gas=False):
     if not isinstance(payload, dict):
         raise ValueError("expected_cantera_archive_object")
     response = payload.get("response", payload)
@@ -43,7 +43,10 @@ def _extract(payload, project):
         prediction = rows[0]
     else:
         prediction = response
-    if not isinstance(prediction, dict) or prediction.get("type") != "cantera_surface_transient":
+    allowed = ["cantera_surface_transient"]
+    if allow_gas:
+        allowed.append("cantera_gas_instantaneous")
+    if not isinstance(prediction, dict) or prediction.get("type") not in allowed:
         raise ValueError("expected_cantera_surface_prediction")
     request = payload.get("request", {})
     if not isinstance(request, dict):
@@ -63,7 +66,7 @@ def _extract(payload, project):
     return prediction, declared
 
 
-def bind_prediction(options, reader):
+def bind_prediction(options, reader, *, allow_gas=False):
     source = options.get("prediction")
     if not isinstance(source, dict) or "archive" not in source:
         return options, {}
@@ -78,7 +81,7 @@ def bind_prediction(options, reader):
         raise ValueError("cantera_archive_sha256_mismatch")
     try:
         payload = json.loads(raw.decode("utf-8-sig"), object_pairs_hook=_unique)
-        prediction, declared = _extract(payload, project)
+        prediction, declared = _extract(payload, project, allow_gas=allow_gas)
         identity = digest(prediction)
     except (RecursionError, UnicodeError, json.JSONDecodeError) as exc:
         raise ValueError("invalid_cantera_archive_json") from exc

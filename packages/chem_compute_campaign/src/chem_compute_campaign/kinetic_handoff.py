@@ -373,7 +373,7 @@ def kinetic_transient(data, *, read_mechanism=None):
     if "cantera_reaction_flux" in data or "cantera_rate_plot" in data:
         from .cantera_archive import bind_prediction
 
-        options, source = bind_prediction(next(iter(data.values())), read_mechanism)
+        options, source = bind_prediction(next(iter(data.values())), read_mechanism, allow_gas="cantera_rate_plot" in data)
         if "cantera_reaction_flux" in data:
             from .cantera_flux import reaction_flux
 

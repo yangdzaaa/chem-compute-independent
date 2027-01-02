@@ -2477,3 +2477,46 @@ def test_gas_retains_hidden_sink_and_reversed_source_across_temperatures(run):
             assert high["leaders"]["net_sink"] == 52
         else:
             assert low["leaders"]["net_sink"] == high["leaders"]["net_source"] == 115
+
+
+def test_reopen_gas_steps_align_duplicate_equations_and_missing_ranks(run):
+    import csv
+    import io
+
+    from chem_compute_campaign.cantera_rate_plot import rate_csv
+    from chem_compute_core.scientific_plot import ScientificPlot
+
+    def part(i, f, r):
+        return dict(reaction_index=i, equation="2 HO2 <=> H2O2 + O2", target_net_stoich=-2,
+                    forward_rop=f, reverse_rop=r, production=2*r, consumption=2*f, net=2*(r-f))
+
+    def point(t, f, r, steps):
+        return dict(temperature_k=t, production=2*r, consumption=2*f, net=2*(r-f), native_net=2*(r-f),
+                    within_thermo_range=True, roundoff_allowance=1e-12, omitted_count=2-len(steps), contributions=steps)
+
+    record = dict(type="cantera_gas_instantaneous", units="kmol_m^-3_s^-1", phase="gri30",
+                  basis="independent_feed_TPX_not_steady_yield_or_rate_control",
+                  mechanism="gri30.yaml", mechanism_sha256="1"*64, cantera_version="fixture",
+                  target_species="HO2", pressure_pa=101325, gas_mole_fractions={"HO2": .5, "O2": .5},
+                  temperatures_k=[2000, 1000], conditions=[
+                      point(2000, 1, 3, [part(115, 1, 3)]),
+                      point(1000, 4, 1, [part(114, 2, 0), part(115, 2, 1)])])
+    path = run.project_root / "feed.json"
+    path.write_text(json.dumps(record))
+    source = dict(archive=dict(path=path.name))
+    result = run(dict(cantera_rate_plot=dict(prediction=source)))
+    assert result["solver_invocations"] == 0 and result["status"] == "partial"
+    assert [step["reaction_index"] for step in result["reversals"]] == [115]
+    plot = ScientificPlot.model_validate(result["document"])
+    rows = list(csv.DictReader(io.StringIO(rate_csv(plot))))
+    assert [(r["reaction_index"], r["net"]) for r in rows[2:]] == [
+        ("114", "-4.0"), ("114", ""), ("115", "-2.0"), ("115", "4.0")]
+    assert rows[3]["direction"] == "not_retained"
+    plot.datasets[-1].points[-1].y = 0
+    with pytest.raises(ValueError, match="inconsistent_cantera_gas_point"):
+        rate_csv(plot)
+    run(dict(cantera_reaction_flux=dict(prediction=source)), "expected_cantera_surface_prediction")
+    record["conditions"][0]["contributions"][0]["equation"] = "unrelated"
+    run(dict(cantera_rate_plot=dict(prediction=record)), "inconsistent_cantera_gas_reaction_index")
+    record["units"] = "kmol_m^-2_s^-1"
+    run(dict(cantera_rate_plot=dict(prediction=record)), "inconsistent_cantera_gas_feed_record")
