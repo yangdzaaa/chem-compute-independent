@@ -9,7 +9,6 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from chem_compute_vasp.modeling._generated_geometry import _surface_image_shifts
 from chem_compute_vasp.modeling.adapters import (
-    deduplicate_snapshots,
     pymatgen_supercell,
     snapshot_from_pymatgen,
     snapshot_from_pymatgen_supercell,
@@ -323,6 +322,53 @@ def place_adsorbate_candidate(
     )
 
 
+def _surface_representatives(
+    snapshots: list[LocalStructureSnapshot], slab: LocalStructureSnapshot, molecule_size: int,
+) -> set[str]:
+    """Compare whole placed molecules under symmetries of the constrained bare slab."""
+    if len(snapshots) < 2:
+        return {s.structure_id for s in snapshots}
+    import spglib
+    from scipy.spatial import cKDTree
+
+    tol = 1e-5  # Cartesian angstrom, independent of vacuum and slab atom count.
+    cell = np.asarray(slab.lattice_angstrom)
+    labels: dict[tuple[str, str], int] = {}
+    types = [labels.setdefault((a.element, a.constraint_identity), len(labels) + 1)
+             for a in slab.atom_identity]
+    symmetry = spglib.get_symmetry((cell, slab.fractional_coordinates, types), symprec=tol)
+    if not symmetry:
+        return {s.structure_id for s in snapshots}
+    rotations, shifts = symmetry["rotations"], symmetry["translations"].copy()
+    # Preserve the signed height above the same face. Only a,b images may differ.
+    shifts[:, 2] -= np.rint(shifts[:, 2])
+    keep = (rotations[:, 2, :] == [0, 0, 1]).all(axis=1) & (np.abs(shifts[:, 2]) < 1e-12)
+    rotations, shifts = rotations[keep], shifts[keep]
+    representatives = []
+    unique = set()
+    for snapshot in snapshots:
+        poses = np.asarray(snapshot.fractional_coordinates[len(types):]).reshape(-1, molecule_size, 3)
+        # Allow permutations of identical copies, not row swaps within a molecule.
+        # The fractional nearest anchor proposes a map only; verify every atom in Å.
+        transformed = poses @ rotations[:, None].swapaxes(-1, -2) + shifts[:, None, None]
+        for reference, anchors in representatives:
+            indices = anchors.query(transformed[:, :, 0] % 1)[1]
+            bijective = (np.sort(indices, axis=1) == np.arange(len(poses))).all(axis=1)
+            if not bijective.any():
+                continue
+            delta = transformed[bijective] - reference[indices[bijective]]
+            delta[..., :2] -= np.rint(delta[:, :, :1, :2])
+            if (np.linalg.norm(delta @ cell, axis=-1) <= tol).all(axis=(1, 2)).any():
+                break
+        else:
+            unique.add(snapshot.structure_id)
+            # Modulo of a tiny negative coordinate can round up to exactly 1.
+            wrapped = poses[:, 0] % 1
+            wrapped[wrapped == 1] = 0
+            representatives.append((poses, cKDTree(wrapped, boxsize=1)))
+    return unique
+
+
 def enumerate_adsorbate_candidates(
     request: AdsorbateModelingRequest,
 ) -> tuple[LocalModelCandidate, ...]:
@@ -450,7 +496,7 @@ def enumerate_adsorbate_candidates(
                         source_structure_ref=request.slab.structure_id,
                         structure=snapshot,
                         decision_context=request.decision_context,
-                        algorithm_id="pymatgen.AdsorbateSiteFinder+StructureMatcher",
+                        algorithm_id="pymatgen.AdsorbateSiteFinder+surface_symmetry",
                         algorithm_version=dependency_version("pymatgen"),
                         input_payload={
                             **request.model_dump(mode="json", exclude={"decision_context"}),
@@ -504,7 +550,7 @@ def enumerate_adsorbate_candidates(
             groups.setdefault(group, []).append(candidate.structure)
         for snapshots in groups.values():
             unique_structure_ids.update(
-                snapshot.structure_id for snapshot in deduplicate_snapshots(snapshots)
+                _surface_representatives(snapshots, supercell_slab, len(request.adsorbate.species))
             )
     retained = [candidate for candidate in candidates if request.retain_equivalent_seeds
                 or candidate.structure.structure_id in unique_structure_ids]

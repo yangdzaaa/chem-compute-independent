@@ -355,6 +355,47 @@ def test_surface_terminations_coverage_and_defects_are_bounded_candidates() -> N
         )
 
 
+def test_double_oh_orbits_respect_cu111_distortion_and_fixed_rows() -> None:
+    import numpy as np
+
+    slab = LocalStructureSnapshot.from_payload(
+        structure_id="Cu111", species=["Cu"] * 3,
+        lattice_angstrom=[[1.8, 0, -1.8], [0, 1.8, -1.8], [0, 0, 43.2]],
+        fractional_coordinates=[[0, 0, z / 12] for z in (5, 6, 7)], constraints=((0,),),
+    )
+    request = AdsorbateModelingRequest(
+        request_id="pair", slab=slab, decision_context=_context(),
+        adsorbate=LocalStructureSnapshot.from_payload(
+            structure_id="OH", species=["O", "H"], lattice_angstrom=(10 * np.eye(3)).tolist(),
+            fractional_coordinates=[[0, 0, 0], [0, 0, .097]], pbc=(False,) * 3,
+        ),
+        distance_angstrom=1.9, site_kinds=("ontop",), surface_supercell=(3, 3, 1),
+        orientation_anchor_index=0, symm_reduce=0, coverage_fractions=(2 / 9,), max_configurations=36,
+    )
+    ideal = enumerate_adsorbate_candidates(request)
+    assert [c.metadata["site_ids"] for c in ideal] == [["ontop-0", "ontop-1"], ["ontop-0", "ontop-4"]]
+    source = ideal[0].structure
+    assert source.constraints == (tuple(range(9)),)
+    xyz = np.asarray(source.fractional_coordinates[:27])
+    # Pinning one middle atom leaves threefold rotations and mirrors. Moving
+    # it along x leaves just one mirror: six fixed pairs and fifteen pairs of pairs.
+    for move, count in ((False, 9), (True, 21)):
+        coords = xyz.copy()
+        if move:
+            coords[9] += np.array([.2, 0, 0]) @ np.linalg.inv(source.lattice_angstrom)
+        marked = LocalStructureSnapshot.from_payload(
+            structure_id="marked", species=source.species[:27], lattice_angstrom=source.lattice_angstrom,
+            fractional_coordinates=coords.tolist(), constraints=(tuple(range(9 if move else 10)),),
+        )
+        changed = request.model_copy(update={"slab": marked, "surface_supercell": (1, 1, 1)})
+        rows = enumerate_adsorbate_candidates(changed)
+        assert len(rows) == count
+        assert rows[0].metadata["enumeration"]["equivalent_seeds_omitted"] == 36 - count
+    assert len(enumerate_adsorbate_candidates(request.model_copy(update={"retain_equivalent_seeds": True}))) == 36
+    bounded = enumerate_adsorbate_candidates(request.model_copy(update={"max_configurations": 3}))
+    assert bounded[0].metadata["enumeration"]["unsampled"] == 33
+
+
 def test_mcp021_classifies_fcc_hcp_hollows_and_enumerates_azimuths() -> None:
     context = _context()
     slab = build_slab_candidate(
