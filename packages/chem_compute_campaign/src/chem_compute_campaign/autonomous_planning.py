@@ -68,10 +68,15 @@ from chem_compute_campaign.workflow_recipe_registry import (
 
 def _batch_fe_clarification(text: str) -> str | None:
     """Ask about a measured time series, never infer a correction or dispatch a calculation."""
-    if not ("电流" in text and re.search(r"效率|(?<![A-Za-z])FE(?![A-Za-z])", text)
-            and re.search(r"累计|累积|取样|采样|样品|浓度", text)
+    if "电流" not in text or not re.search(r"效率|(?<![A-Za-z])FE(?![A-Za-z])", text):
+        return None
+    if not (re.search(r"累计|累积|取样|采样|样品|浓度", text)
             and re.search(r"产量|产物|净量|生成量|浓度|取样量|样品体积", text)
             and re.search(r"分段|各段|哪段|时段|窗口|哪一段|每段|区间", text)):
+        if (re.search(r"分电流密度|产物电流密度", text)
+                and re.search(r"电位|比较|对比|兼顾|取舍|权衡", text)
+                and not re.search(r"建模|构建|结构|模拟|预测|拟合|动力学|机理|势垒|求解|提交|重算|DFT|Cantera", text, re.I)):
+            return "partial_current_fe_records_required"
         return None
     if (not re.search(r"(?:累计|累积)(?:净)?(?:生成量|产量|产物|量)", text)
             or re.search(r"浓度|体积|取样量|样品量|(?:未|没|没有|不曾)(?:做过|做|经|经过)?(?:校正|扣|修正|纠正)", text)):
@@ -759,6 +764,18 @@ def _clarification_requests_for_information(
             question = "请提供要研究的材料或结构文件路径\uff0c并说明每个路径对应的材料。"
             answer_type = "path"
             required_for = route_stage_ids or ["route-selection"]
+        elif reason_code == "partial_current_fe_records_required":
+            question = (
+                "请按条件 ID 提供目标产物、电位与参比、同一电极和共同采集时间窗的起止、"
+                "校正进料与取样后的净生成量和单位、产物电子数与依据。"
+                "另需同窗总电流时间表(时钟对齐、极性、单位及来源)或实测总电荷量(C)与来源。"
+                "请注明每个电极的面积(cm²)、定义和依据; 几何面积与 ECSA 不混比。"
+                "已有数据用 chem_compute_campaign_plan_followups 的 microkinetics schema=flow_review, "
+                "按 flow_table.operation=list_conditions 核对条件后用 bridge_batch 逐条件读取。"
+                "并列比较目标产物的窗均分电流密度幅值和法拉第效率; 若两者取舍相反, 请指定最低要求或优先项。"
+            )
+            answer_type = "mapping"
+            required_for = ["flow_review"]
         elif reason_code == "cumulative_fe_tables_required":
             from .kinetic_flow_review import CumulativeNet
 

@@ -1877,6 +1877,26 @@ def test_batch_net_amounts_read_only_clarification_uses_schema(run):
     assert "time_s,current,current_unit,charge_source" in template
 
 
+def test_partial_current_fe_clarification_stays_with_measured_records(run):
+    def plan(query):
+        result = run.call("chem_compute_research_orchestrate", research_question=query,
+                          project_root=str(run.project_root), execute=False,
+                          available_resources={"project_root": str(run.project_root)})
+        assert "plan" in result, result
+        return result["plan"]
+
+    reason = "partial_current_fe_records_required"
+    for goal in ("想同时兼顾 CO 分电流密度和效率,哪个电位更好?", "H₂ 分电流密度与 FE 怎么取舍?",
+                 "比较不同电位的甲酸分电流密度和法拉第效率"):
+        result = plan(goal)
+        assert result["needs_information"] == [reason] and not result["steps"]
+        prompt = result["clarification_requests"][0]["question"]
+        for term in ("净生成量", "总电流", "共同采集时间窗", "几何面积", "ECSA", "flow_review", "bridge_batch"):
+            assert term in prompt
+    for prefix in ("建模预测", "用动力学模拟", "拟合机理后"):
+        assert reason not in plan(prefix + goal)["needs_information"]
+
+
 def test_batch_net_amounts_differences_only_corrected_cumulative_records(run):
     sheet, trace = run.project_root / "cumulative.csv", run.project_root / "decay.csv"
     body = ("condition_id,boundary,species,time_s,cumulative_net_amount,unit,potential_v,potential_scale,"
