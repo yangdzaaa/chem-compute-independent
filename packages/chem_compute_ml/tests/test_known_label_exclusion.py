@@ -334,7 +334,8 @@ def test_prospective_guard_checks_original_import_even_outside_declared_score_co
         check_prospective_pool(FIXTURE["import_candidates"](request).request, records)
 
 
-def test_imported_ranking_previews_pin_each_selected_poscar_without_replacement(tmp_path, monkeypatch):
+@pytest.fixture
+def guarded_pair(tmp_path, monkeypatch):
     import hashlib
 
     from chem_compute_ml.active_learning import MlActiveLearningBridgeRequest
@@ -342,7 +343,7 @@ def test_imported_ranking_previews_pin_each_selected_poscar_without_replacement(
 
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools/mcp"))
     from servers import ml_reopen
-    from servers.ml_selection_handoff import RankingSelection, ranked_structures
+    from servers.ml_selection_handoff import RankingSelection
 
     request, payload, case_input = case(tmp_path)
     rows = _rows(request)
@@ -373,7 +374,13 @@ def test_imported_ranking_previews_pin_each_selected_poscar_without_replacement(
     ))
     parsed = MlActiveLearningBridgeRequest.model_validate_json(json.dumps(ranking))
     guarded, _ = ml_reopen.protect_prospective_round(tmp_path, options.prospective_guard.model_dump(), parsed)
-    snapshot = build_ml_ranking_snapshot(guarded)
+    return build_ml_ranking_snapshot(guarded), options, rows
+
+
+def test_imported_ranking_previews_pin_each_selected_poscar_without_replacement(tmp_path, guarded_pair):
+    from servers.ml_selection_handoff import ranked_structures
+
+    snapshot, options, rows = guarded_pair
     (tmp_path / "0.poscar").write_bytes((tmp_path / "1.poscar").read_bytes())
     result = ranked_structures(tmp_path, snapshot, "d"*64, options)
     assert result["blocked"] == {"candidate.A": "structure_digest_mismatch"}
@@ -382,3 +389,38 @@ def test_imported_ranking_previews_pin_each_selected_poscar_without_replacement(
     assert item["selection"]["cost"] == 1
     assert item["preview_call"]["arguments"]["expected_structure_sha256"] == rows[1]["structure_sha256"]
     assert not item["preview_call"]["arguments"]["write"] and not result["submission_requested"]
+
+
+def test_partial_static_ranking_retains_xml_but_never_subtracts_generic_target(tmp_path, guarded_pair, monkeypatch):
+    import hashlib
+
+    pytest.importorskip("pymatgen.io.vasp.inputs")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "packages/chem_compute_core/tests"))
+    from servers.ml_selection_handoff import (
+        RankedStaticResults,
+        ranked_static_observations,
+        ranked_structures,
+    )
+    from test_electronic_adsorption import xml
+
+    snapshot, options, _ = guarded_pair
+    options = options.model_copy(update={"kpoints": [1]*3})
+    binding = ranked_structures(tmp_path, snapshot, "d"*64, options)
+    path = tmp_path / "first.xml"
+    text = xml(["Cu", "Cu"], -3, 1).replace(".5 .5 .5", ".5 .5 .0")
+    for vector in ("4 0 0", "0 4 0", "0 0 4"):
+        text = text.replace(vector, vector.replace("4", "5"))
+    path.write_text(text)
+    task = snapshot.bridge.campaign_task_proposals[0]
+    sample = dict(task_id=task.campaign_task_ref, path=path.name, source_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+    results = RankedStaticResults.model_validate(dict(
+        expected_handoff_sha256=binding["handoff_sha256"], evidence_kind="synthetic", samples={task.candidate_ref: sample},
+    ))
+    request = options.model_copy(update={"static_results": results})
+    answer = ranked_static_observations(tmp_path, snapshot, binding, request)
+    assert answer["observations"]["candidate.A"]["total_ev"] == -3
+    assert answer["blocked"] == {"candidate.B": "missing_static_result"}
+    assert answer["comparison"]["blocked"]["candidate.A"] == "static_prediction_requires_total_energy_eV_per_cell"
+    assert not answer["comparison"]["compared"] and not answer["comparison"]["independent_validation"]
+    with pytest.raises(ValueError, match="matching_handoff"):
+        ranked_static_observations(tmp_path, snapshot, dict(binding, handoff_sha256="e"*64), request)

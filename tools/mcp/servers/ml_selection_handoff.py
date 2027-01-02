@@ -94,11 +94,18 @@ class _ResolvedStaticResults(StaticResults):
     samples: dict[str, StaticEnergy] = Field(max_length=32)
 
 
+class RankedStaticResults(StaticResults):
+    """Static results keyed by selected candidate, task_id equal to its original campaign_task_ref."""
+
+    expected_handoff_sha256: str = Field(pattern="^[0-9a-f]{64}$")
+
+
 class RankingSelection(BaseModel):
     """Recheck the archived family guard and imported POSCARs before static previews."""
 
     model_config = SelectionSource.model_config
     prospective_guard: ProspectiveGuard
+    static_results: RankedStaticResults | None = None
     periodic_boundary_flags: list[bool] = Field(min_length=3, max_length=3)
     kpoints: list[Annotated[int, Field(ge=1)]] = Field(min_length=3, max_length=3)
 
@@ -725,7 +732,7 @@ def ranked_structures(
     source = request.candidate_predictions.request
     plan = dict(selected=selected, plan_sha256=snapshot_sha256, pool_sha256=source.pool_artifact.sha256,
                 artifact_sha256=source.evaluation_receipt.request.model_artifact.sha256)
-    settings = dict(task_family="static", **options.model_dump(exclude={"prospective_guard"}))
+    settings = dict(task_family="static", **options.model_dump(exclude={"prospective_guard", "static_results"}))
     return _poscar_preview(project, plan, str(project), settings, "ranking", ranking_context=dict(
         decision=decision.model_dump(mode="json"), acquisition_function=request.acquisition_function,
         score_unit=source.score_unit, target_unit=source.target_unit,
@@ -736,6 +743,66 @@ def ranked_structures(
                             reserved_family=records[key]["candidate_family"] in reserved)
                   for key in budget.exclude_candidates},
     ))
+
+
+def ranked_static_observations(
+    project: Path, snapshot: MlRankingSnapshot, binding: JsonDict, options: RankingSelection,
+) -> JsonDict:
+    """Compare only selected, same-context final energies. This is not a holdout."""
+    from collections import Counter
+
+    from chem_compute_ml.dataset_ops import _read_csv_rows
+    from chem_compute_ml.prediction_evaluation import _bounded_read
+
+    results = options.static_results
+    imported = snapshot.request.candidate_predictions
+    if not results or not imported or results.expected_handoff_sha256 != binding["handoff_sha256"]:
+        raise ValueError("ranking_static_requires_matching_handoff")
+    tasks = {p.candidate_ref: p.campaign_task_ref for p in snapshot.bridge.campaign_task_proposals}
+    items = {
+        key: dict(item, selection=dict(task_id=tasks[key], source_sha256=None))
+        for key, item in binding["items"].items()
+    }
+    settings = _PreviewSettings(workdir=str(project), task_family="static",
+                                periodic_boundary_flags=options.periodic_boundary_flags, kpoints=options.kpoints)
+    report = stream_static_observations(project, dict(binding, items=items), settings, results)
+    source = imported.request
+    evaluation = source.evaluation_receipt.request
+    dataset = evaluation.dataset_snapshot
+    target = report["target"]
+    # The frozen prediction dataset, never the prospective guard's unrelated
+    # label table, must supply the reference and method before subtraction.
+    path = dataset.source_hashes[0].source_path
+    _check_dataset_paths(project, {path})
+    raw = _bounded_read(Path(path), evaluation.max_dataset_bytes)
+    if sha256(raw).hexdigest() != dataset.content_hash:
+        raise ValueError("ranking_static_dataset_changed")
+    rows, _ = _read_csv_rows(raw)
+    contexts = {(r.get("target_unit"), r.get("reference"), r.get("settings_hash"))
+                for r in rows if r[dataset.split_strategy.split_column].strip() == "train"}
+    known = {r["source_sha256"].lower() for r in rows if r.get("source_sha256")}
+    predictions = {p.candidate_ref: p for p in imported.candidate_scores}
+    counts = Counter(r["xml_sha256"] for r in report["observations"].values())
+    compared, blocked = {}, dict(report["blocked"])
+    for key, row in report["observations"].items():
+        if source.target_unit != target["unit"] or dataset.feature_recipe.target_column != target["name"]:
+            blocked[key] = "static_prediction_requires_total_energy_eV_per_cell"
+        elif contexts != {(target["unit"], target["source"], row["settings_hash"])}:
+            blocked[key] = "static_training_unit_reference_or_method_mismatch"
+        elif row["xml_sha256"] in known or counts[row["xml_sha256"]] > 1:
+            blocked[key] = "static_label_duplicate_xml"
+        else:
+            score = predictions[key]
+            compared[key] = dict(
+                candidate_row_sha256=score.candidate_row_sha256, prediction=score.prediction,
+                observed=row["total_ev"], prediction_minus_observed=score.prediction - row["total_ev"],
+            )
+    report["comparison"] = dict(
+        dataset_sha256=dataset.content_hash, unit=target["unit"], compared=compared, blocked=blocked,
+        independent_validation=False, scope="Selected diagnostics only; frozen training context is declared.",
+    )
+    report.pop("report_sha256")
+    return dict(report, report_sha256=digest(report))
 
 
 def _poscar_preview(

@@ -132,6 +132,7 @@ from servers.ml_selection_handoff import (
     RankingSelection,
     ScreenStaticResults,
     SelectionStructures,
+    ranked_static_observations,
     ranked_structures,
     screen_static_results,
     selected_structures,
@@ -755,6 +756,10 @@ def tools() -> list[ToolSpec]:
                 "Previews without evaluations retain historical replay. "
                 "已导入的预算排名可传 selection_structures={prospective_guard,periodic_boundary_flags,kpoints}, "
                 "复查同源排除和入选 POSCAR, 返回只读静态预览参数; 原身份列须含 poscar_path 和 structure_sha256。 "
+                "Optional selection_structures.static_results={expected_handoff_sha256,evidence_kind,samples} "
+                "rechecks returned XMLs by candidate ID with task_id=campaign_task_ref, path, source_sha256. "
+                "Signed selected-only residuals require total_energy in eV/cell and frozen training "
+                "target_unit, reference=vasp.final_energy.v1 and matching settings_hash. "
                 "Neither path authenticates model execution or scientific validity."
             ),
             input_schema=_artifact_scope_schema(_ranking_schema(restore=True)),
@@ -1739,10 +1744,12 @@ def _ranking_operation(arguments: JsonDict, *, restore: bool) -> JsonDict:
         exported = snapshot.model_dump(mode="json")
         selection = {}
         if restore and "selection_structures" in arguments and not snapshot.bridge.blockers:
-            selection["selection_structures"] = ranked_structures(
-                project, snapshot, arguments["snapshot_sha256"],
-                RankingSelection.model_validate(arguments["selection_structures"]),
-            )
+            options = RankingSelection.model_validate(arguments["selection_structures"])
+            selection["selection_structures"] = ranked_structures(project, snapshot, arguments["snapshot_sha256"], options)
+            if options.static_results:
+                selection["static_observations"] = ranked_static_observations(
+                    project, snapshot, selection["selection_structures"], options,
+                )
         return result(
             **selection,
             status="BLOCK" if snapshot.bridge.blockers else "ok",

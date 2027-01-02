@@ -43,6 +43,10 @@ def training_element_budget(rows, owners, budget):
 
 读 `selection_structures.ranking_context` 的预算、排除族及关联划分，按 `items` 内每项的 `selection` 说明 ID、母体、成本、名次与采集分数。仅对未阻断项按顺序调用返回的 `canonical_call`、`preview_call`（静态、只读）；`blocked` 不补位、不退预算，快照中的后续动作不是提交授权。勿把候选行摘要当几何摘要。无此交接时，重开排名本身不重查 POSCAR。
 
+**已回一部分单点**时，保持 `ml_train_validate_ranking` 原参数，在 `selection_structures` 内增加 `static_results={expected_handoff_sha256,evidence_kind,samples}`。用上述交接摘要，`evidence_kind` 为 `synthetic` 或 `replay`。只给已收回项：`samples[候选ID]={task_id,path,source_sha256}`，路径指向项目内 XML，摘要为 XML 原件字节。此声明式链要求回执的任务标识就是该提案的 `campaign_task_ref`；不能改写不同的真实任务号来通过核验。未知进度不填，缺件不等于任务失败。
+
+先读 `static_observations.observations` 与 `blocked`，再读 `comparison`。仅当原预测以 `total_energy` 为目标且单位为 `eV/cell`，原冻结训练行已声明一致的 `target_unit=eV/cell`、`reference=vasp.final_energy.v1`、与 XML 方法上下文完全一致的 `settings_hash` 时，才看预测减观测的有符号差。不得看到回执后补造方法声明；`settings_hash` 含电子数等项，跨组成不能假定一致。不能用采集分数、EMT 或吸附能做差。仅为主动入选项的诊断，不是独立误差、不更新训练表或重派任务。
+
 其他 `ml_train_rank_candidates` 快照不同于已有 `selection_structures` 的采集计划。重开后只遍历
 `snapshot.bridge.ranked_candidate_refs`，用精确 ID 连接 `campaign_task_proposals[].candidate_ref`、
 `snapshot.request.round_budget.candidates` 和独立保存的构型清单（同一候选池、ID、母体、元素、
