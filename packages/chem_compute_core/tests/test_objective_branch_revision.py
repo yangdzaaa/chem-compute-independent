@@ -235,3 +235,68 @@ def test_deferred_branch_does_not_supersede_existing_dispatch_evidence(project):
     original = latest_task(requests["unstarted"])
     assert submit(requests["unstarted"])["blockers"] == ["research_plan_branch_deferred"]
     assert latest_task(requests["unstarted"]) == original
+
+
+def test_deferred_branch_cards_keep_evidence_and_only_replace_new_dispatch(project):
+    import json
+
+    from chem_compute_ops.project_task_store import (
+        TaskIntegrations,
+        save_task_event,
+        task_integrations_scope,
+    )
+
+    server, params, _ = project
+    tools = server.build_tools("compute")
+    root = params["project_root"]
+    store = ResearchPlanStore(root)
+    a = dict(branch_ref="a", research_question_ref="question.a")
+    b = dict(branch_ref="b", research_question_ref="question.b")
+    scope = dict(branches=[dict(a, question="Path A?"), dict(b, question="Path B?")])
+    ref, other = (store.capture_objective(title, scope_manifest=scope)["objective_ref"]
+                  for title in ("Stop only the disconnected path", "Independent study"))
+
+    def call(name="project_tasks", **arguments):
+        reply = server.invoke_mcp_tool(
+            "compute", "chem_compute_" + name, tools, dict(project_root=root, **arguments), execution_mode="assist",
+        )
+        assert reply["call_status"] == "ok"
+        return reply["payload"]
+
+    with task_integrations_scope(TaskIntegrations(thread_identity=lambda: "old")):
+        for key, branch, goal in (("other", a, other), ("next", b, ref), ("stopped", a, ref)):
+            save_task_event(dict(params, **branch, task_id=key, objective_ref=goal), action="prepare",
+                            result=dict(status="prepared"))
+    initial = call()
+    assert all(row["next_action"] == "submit" for row in initial["tasks"])
+    store.update_objective(ref, branch_updates=[dict(
+        a, status="deferred", source="user", reason="H-H distance above limit", evidence_refs=["a.xyz"],
+    )])
+    held = call(if_task_version=initial["task_version"])
+    plans = call("research_list_plans", objective_ref=ref)
+    assert plans["objective"]["branch_states"]["a"]["evidence_refs"] == ["a.xyz"]
+    context = call(view="compact", session_id="old")["hookSpecificOutput"]["additionalContext"]
+    cards = json.loads(context.removeprefix("Chem Compute 持久任务恢复 "))
+    for rows in (held["tasks"], plans["tasks"], cards, call(view="results", fields=["next_call"])["tasks"]):
+        indexed = {row["task_id"]: row for row in rows}
+        stopped = indexed["stopped"]
+        assert stopped["next_action"] == "review" and stopped["stage"] == "prepared"
+        assert stopped["branch_deferral"] == {"branch_ref": "a", "reason": "H-H distance above limit"}
+        assert "research_plan_branch_deferred" in stopped["blockers"]
+        assert indexed["next"]["next_action"] == "submit"
+        if rows is not plans["tasks"]:
+            assert indexed["other"]["next_action"] == "submit"
+        if rows is not held["tasks"]:
+            assert stopped["next_call"] == {"tool": "chem_compute_research_list_plans",
+                                            "arguments": {"project_root": root, "objective_ref": ref}}
+    for key, result, expected in (
+        ("lost", dict(status="uncertain", submission_uncertain=True), "reconcile"),
+        ("live", dict(status="submitted", job_id="230"), "monitor"),
+        ("finished", dict(status="completed", job_ids=["231"], scheduler_terminal_confirmed=True), "collect"),
+    ):
+        save_task_event(dict(params, **a, task_id=key, objective_ref=ref),
+                        action="status" if key == "finished" else "submit", result=result)
+        assert call(task_id=key)["task"]["next_action"] == expected
+    store.update_objective(ref, branch_updates=[dict(a, status="pending", source="user", reason="Resume A")])
+    resumed = call(task_id="stopped")["task"]
+    assert resumed["submission_state"] == "submit_ready" and "branch_deferral" not in resumed

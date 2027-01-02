@@ -2481,7 +2481,7 @@ def chem_compute_research_list_plans(arguments: JsonDict) -> JsonDict:
                         if entry["payload"].get("objective_ref") != objective_ref:
                             continue
                         record = entry["payload"].get("record") or entry["payload"]
-                        card = task_recovery_card(record)
+                        card = task_recovery_card(record, objective=result["objective"])
                         prior = prior_task_scope(result["objective"], record)
                         if prior is not None:
                             card["previous_scope_index"] = prior

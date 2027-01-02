@@ -1835,9 +1835,40 @@ def scheduler_identity_rejection(record: JsonDict) -> str | None:
     return retained if retained in rejections else None
 
 
-def task_recovery_card(record: JsonDict) -> JsonDict:
+def apply_branch_deferral(
+    card: JsonDict, record: JsonDict, objective: JsonDict | None, *, include_call: bool = True,
+) -> None:
+    """Overlay the current user decision on a read card, never on stored execution facts."""
+    from chem_compute_ops.research_plan_store import prior_task_scope
+
+    if (not objective or objective.get("objective_ref") != record.get("objective_ref")
+            or card.get("next_action") not in {"prepare", "configure", "submit"}):
+        return
+    state = objective["branch_states"].get(record.get("branch_ref"))
+    if (not state or state.get("research_question_ref") != record.get("research_question_ref")
+            or state.get("status") != "deferred" or state.get("source") != "user"
+            or prior_task_scope(objective, record) is not None):
+        return
+    card.update(
+        next_action="review", retry_permitted=False,
+        branch_deferral={"branch_ref": record["branch_ref"], "reason": _safe_authority_text(state.get("reason"))[:240]},
+        blockers=list(dict.fromkeys([*card.get("blockers", []), "research_plan_branch_deferred"])),
+    )
+    if "submission_state" in card:
+        card["submission_state"] = "deferred"
+    card.pop("next_call", None)
+    if include_call and record.get("project_root"):
+        card["next_call"] = {"tool": "chem_compute_research_list_plans", "arguments": {
+            "project_root": record["project_root"], "objective_ref": record["objective_ref"],
+        }}
+
+
+def task_recovery_card(record: JsonDict, *, objective: JsonDict | None = None) -> JsonDict:
     """Project a short, read-only continuation from an existing task event."""
-    return _recovery_card(record, _bound_analysis(record))
+    card = _recovery_card(record, _bound_analysis(record))
+    if objective:
+        apply_branch_deferral(card, record, objective)
+    return card
 
 
 def _recovery_card(record: JsonDict, analysis: JsonDict | None) -> JsonDict:

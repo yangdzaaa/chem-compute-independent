@@ -8,6 +8,7 @@ import re
 import uuid
 from contextlib import suppress
 from datetime import UTC, datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -74,7 +75,7 @@ _TASK_LIST_KEYS = (
     "local_run_id", "local_process_status", "local_terminal_confirmed", "exit_code", "failure_domain", "failure_codes",
 )
 _TASK_FIELD_GUARDS = {
-    "task_id", "job_ids", "stage", "next_action", "status", "blockers", "warnings",
+    "task_id", "job_ids", "stage", "next_action", "status", "blockers", "warnings", "branch_deferral",
     "failure_codes", "scheduler_failure_stage", "submission_uncertain", "scientific_warnings", "scientific_qualification_passed",
     "assessment_status", "source_rechecked", "unit", "units", "can_promote_to_success", "historical",
 }
@@ -634,6 +635,15 @@ class _ProjectTaskActions:
                     row["missing_field_count"] = selection["missing_count"]
             return row
 
+        @lru_cache(maxsize=16)
+        def objective_for(ref):
+            from chem_compute_ops.research_plan_store import ResearchPlanStore
+
+            with suppress(OSError, ValueError):
+                root = configured_authorization_context(arguments)["project_root"]
+                return ResearchPlanStore(root).read_objective(ref)
+            return None
+
         def project_record(record, *, single=False, historical=False):
             revisions.append(record.get("event_id"))
             if not historical and view in {"summary", "results"}:
@@ -683,6 +693,12 @@ class _ProjectTaskActions:
                                last_check_status=attempt.get("status"), last_checked_at=attempt.get("observed_at"))
                 if not single and "fields" not in arguments:
                     row = {k: row[k] for k in _TASK_LIST_KEYS if k in row}
+            if (not historical and view in {"summary", "results"} and record.get("objective_ref")
+                    and row.get("next_action") in {"prepare", "configure", "submit"}):
+                _store.apply_branch_deferral(
+                    row, record, objective_for(record["objective_ref"]),
+                    include_call=include_call or (single and view == "summary"),
+                )
             if historical and view != "full":
                 # An executable continuation by task_id addresses the latest
                 # allocation, not the one selected by a historical event ref.
@@ -1150,7 +1166,7 @@ class _ProjectTaskActions:
                 record = _store._latest_from_payload(values, directory, project, entry)
                 if record is None or record.get("codex_thread_id") != session_id:
                     continue
-                card = task_recovery_card(record)
+                card = task_recovery_card(record, objective=objectives.get(record.get("objective_ref")))
                 cards.append({
                     key: card[key]
                     for key in (
@@ -1159,6 +1175,7 @@ class _ProjectTaskActions:
                         "next_action",
                         "next_call",
                         "submission_uncertain",
+                        "branch_deferral",
                         "retry_permitted",
                         "blockers",
                         "input_revision",
