@@ -126,3 +126,46 @@ def test_only_selected_last_run_exported_not_phonopy_or_a_previous_run(tmp_path,
         result["status"] == "partial"
         and result["outcar_frequency_summary"]["observed_mode_count"] == 3
     )
+
+
+def test_missing_initial_mapping_does_not_turn_a_displaced_contcar_into_a_hessian_mask(tmp_path):
+    def frame(i, x):
+        return (
+            f"Iteration {i}( 1)\naborting loop because EDIFF is reached\n"
+            f"POSITION TOTAL-FORCE (eV/Angst)\n---\n0 0 0 0 0 0\n{x} 1 1 {1 - x} 0 0\n---\n"
+        )
+
+    header = (
+        "IBRION=5; NFREE=2\nNIONS=2\nVRHFIN =Cu:\nVRHFIN =H:\nions per type = 1 1\n"
+        "direct lattice vectors reciprocal lattice vectors\n4 0 0\n0 4 0\n0 0 4\n"
+        "position of ions in fractional coordinates\n0 0 0\n.25 .25 .25\n"
+    )
+    poscar = "CuH\n1\n4 0 0\n0 4 0\n0 0 4\nCu H\n1 1\nSelective dynamics\nCartesian\n0 0 0 F F F\n1 1 1 T F F\n"
+    (tmp_path / "CONTCAR").write_text(poscar.replace("1 1 1 T F F", ".985 1 1 T T T"))
+    footer = "1 f = 3 THz 100 cm-1 12.4 meV\n" + _TAIL
+    start = header + frame(1, 1) + frame(2, 1.015)
+    out = tmp_path / "OUTCAR"
+    settings = dict(expected_mode_count=1, transition_state=False, temperature_k=300)
+    for end in ("", frame(3, 1.015)):
+        out.write_text(start + end + footer)
+        parsed = _parse(tmp_path, **settings)
+        assert parsed["frequency_count"] == 1
+        assert parsed["harmonic_thermochemistry"]["status"] == "unavailable"
+        assert "frequency_missing_opposite_displacements" in parsed["state_mode_review"]["blockers"]
+
+    out.write_text(start + frame(3, .985) + footer)
+    review = _parse(tmp_path)["outcar_frequency_summary"]
+    assert review["status"] == "REVIEW"
+    observed = review["displacement_review"]["central_difference_review"]
+    assert observed["expected_pairs"] is None and observed["aligned_pairs"] == 1
+    thermal = _parse(tmp_path, **settings)["harmonic_thermochemistry"]
+    assert thermal["zero_point_energy_ev"] == pytest.approx(.0062)
+    assert thermal["zero_point_scope"] == review["zero_point_scope"]
+    assert not thermal["zero_point_scope"]["initial_order_verified"]
+    assert thermal["zero_point_scope"]["active_cartesian_components"] is None
+
+    (tmp_path / "POSCAR").write_text(poscar)
+    mapped = _parse(tmp_path, **settings)["harmonic_thermochemistry"]["zero_point_scope"]
+    assert mapped["basis"] == "active_subset"
+    assert mapped["initial_order_verified"] and not mapped["full_hessian_verified"]
+    assert mapped["active_cartesian_components"] == 1 and mapped["total_cartesian_components"] == 6

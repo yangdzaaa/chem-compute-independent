@@ -626,6 +626,27 @@ def observe_frequency_outcar(outcar: Path, *, summary: JsonDict | None = None) -
     displacements = observed_displacements(outcar.with_name("POSCAR"), summary, requested_ibrion=requested)
     if displacements:
         issues.extend(displacements["blockers"])
+    initial = summary.get("initial_geometry") or {}
+    nions = summary.get("nions") or len(initial.get("positions_direct") or [])
+    active = (displacements or {}).get("requested_components")
+    subset = bool(nions and active is not None and active < 3 * nions)
+    has_input = outcar.with_name("POSCAR").is_file()
+    zpe_scope = {
+        "basis": "active_subset" if subset else "reported_modes_only",
+        "active_cartesian_components": active,
+        "total_cartesian_components": 3 * nions if nions else None,
+        "initial_poscar_present": has_input,
+        "initial_order_verified": bool(
+            count and has_input and displacements and not displacements["blockers"]
+            and initial.get("cell_ang") and initial.get("positions_direct") and initial.get("species_blocks")
+        ),
+        "central_difference_check": (summary.get("central_difference_review") or {}).get("status", "not_checked"),
+        "full_hessian_verified": False,
+        "review": "Recover the original POSCAR and check ordered atoms and selective flags; "
+                  "do not infer them from CONTCAR." if not has_input else
+                  "Use only for the stated active subspace; check matching constraints across states." if subset else
+                  "Verify the intended modes and reference geometry before applying this correction.",
+    }
     tail_only = outcar.name.endswith(".tail")
     complete = bool(summary.get("completed") and not summary.get("truncated") and not tail_only)
     verified = bool(
@@ -634,7 +655,8 @@ def observe_frequency_outcar(outcar: Path, *, summary: JsonDict | None = None) -
         and summary.get("electronic_cycles", {}).get("all_cycles_converged")
     )
     return {
-        "status": "REVIEW" if issues or zero or imaginary or not count or not verified else "PASS",
+        "status": "REVIEW" if issues or zero or imaginary or not count or not verified or not has_input else "PASS",
+        "zero_point_scope": zpe_scope,
         "execution_verified": verified,
         "zero_mode_count": zero,
         "mode_blockers": issues,

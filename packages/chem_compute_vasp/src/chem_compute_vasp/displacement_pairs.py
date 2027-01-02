@@ -49,8 +49,8 @@ class DisplacementPairs:
             self.issues.setdefault("scf_failed" if scf is False else "scf_unknown", self.frames)
         cell = geometry.input_cell
         positions = geometry.input_positions
-        if (not forces.mask or not forces.last or not cell or not positions or
-                len(positions) != len(forces.mask) or len(forces.last_positions) != len(positions)):
+        if (not forces.last or not cell or not positions or len(forces.last_positions) != len(positions)
+                or (forces.mask and len(positions) != len(forces.mask))):
             self.issues.setdefault("reference_unavailable", self.frames)
             return
         try:
@@ -69,7 +69,7 @@ class DisplacementPairs:
             self.issues.setdefault("unexpected_displacement", self.frames)
             return
         atom, axis = map(int, moved[0])
-        if not forces.mask[atom][axis]:
+        if forces.mask and not forces.mask[atom][axis]:
             self.issues.setdefault("fixed_component_displaced", self.frames)
             return
         row = self.rows.setdefault((atom, axis), {"atom_1based": atom + 1, "axis": "xyz"[axis]})
@@ -80,8 +80,8 @@ class DisplacementPairs:
             return
         row[side] = {**info, "displacement_ang": shift, "force_ev_per_ang": forces.last[atom][axis]}
 
-    def review(self, forces: ForceMetrics, cycles: int) -> dict[str, Any]:
-        expected = sum(sum(flags) for flags in forces.mask or ())
+    def review(self, forces: ForceMetrics, cycles: int, modes: int) -> dict[str, Any]:
+        expected = sum(sum(flags) for flags in forces.mask) if forces.mask else None
         issues = dict(self.issues)
         if not self.reference or not forces.latest_complete or self.frames != cycles:
             issues.setdefault("incomplete_force_series", None)
@@ -97,7 +97,12 @@ class DisplacementPairs:
             complete += 1
             if self.forces:
                 row["reference_force_ev_per_ang"] = self.forces[atom][axis]
-        if not expected or complete != expected:
+        # Without a POSCAR we can test the directions actually printed, but
+        # neither CONTCAR nor the mode count establishes the requested mask.
+        if expected is None and complete and modes and complete != modes:
+            issues.setdefault("printed_mode_pair_count_mismatch", None)
+        directions = len(self.rows) if expected is None else expected
+        if complete != directions or (not directions and self.reference):
             issues.setdefault("missing_opposite_displacements", None)
         if not issues:
             for row in self.rows.values():
@@ -109,7 +114,7 @@ class DisplacementPairs:
                     row["mean_force_minus_reference_ev_per_ang"] = a / 2 + b / 2 - row["reference_force_ev_per_ang"]
         return {
             "scope": "IBRION=5 NFREE=2; printed Cartesian diagonal -dF/dx only, not a Hessian or mode validation",
-            "status": "needs_review" if issues else "paired",
+            "status": "needs_review" if issues else "paired" if expected is not None else "observed_pairs_only",
             "reference": self.reference or None, "complete_tables": self.frames,
             "expected_pairs": expected, "aligned_pairs": complete, "position_tolerance_ang": _TOL,
             "first_problem_table_1based": issues,

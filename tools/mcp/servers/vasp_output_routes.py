@@ -907,6 +907,7 @@ def vasp_parse_phonon(arguments: JsonDict) -> JsonDict:
                 expected_mode_count=arguments["expected_mode_count"],
                 transition_state=arguments.get("transition_state", False),
             )
+            result["harmonic_thermochemistry"]["zero_point_scope"] = observation["zero_point_scope"]
     except (ImportError, KeyError, OSError, ValueError) as exc:
         key = (
             "harmonic_thermochemistry"

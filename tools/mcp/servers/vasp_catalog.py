@@ -1927,7 +1927,8 @@ def output_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="vasp_parse_phonon",
-            description="Read phonon artifacts, compute harmonic corrections, or solve an ordered local VASP displacement force series with Phonopy/phono3py.",
+            description="Read phonon artifacts, compute harmonic corrections, or solve an ordered local VASP displacement force series with Phonopy/phono3py. "
+                        "VASP 振动频率与零点能校正 (ZPE). 从 OUTCAR 复核位移、虚频和活动子集。CONTCAR 不能替代初始 POSCAR。",
             input_schema=object_schema(
                 {
                     "workdir": {"type": "string"},

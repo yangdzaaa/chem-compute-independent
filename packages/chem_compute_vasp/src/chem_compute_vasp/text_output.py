@@ -567,7 +567,7 @@ def outcar_collector(
 
     health = IonicHealth(health_options) if health_options is not None else None
     pairs = None
-    if capture_initial_geometry and forces.mask:
+    if capture_initial_geometry:
         from chem_compute_vasp.displacement_pairs import DisplacementPairs
 
         pairs = DisplacementPairs()
@@ -813,7 +813,7 @@ def outcar_collector(
         summary["last_ionic_iteration"], summary["last_electronic_iteration"] = cycles.last_iteration or (None, None)
         summary.update(forces.result())
         if pairs is not None and pairs.enabled:
-            summary["central_difference_review"] = pairs.review(forces, cycles.cycles)
+            summary["central_difference_review"] = pairs.review(forces, cycles.cycles, len(frequency_modes))
         if health is not None:
             summary["trajectory_health"] = health.result(forces, structure.parent, structure)
             if health.capture_identity and relaxation is not None:

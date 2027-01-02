@@ -313,7 +313,7 @@ def read_outcar_spectrum(
     """Parse frequency records and validate the execution envelope once."""
     poscar = outcar.parent / "POSCAR"
     consume_summary, get_summary = outcar_collector(
-        poscar, history_limit=1, capture_initial_geometry=poscar.is_file(),
+        poscar, history_limit=1, capture_initial_geometry=True,
         capture_frequency_rows=capture_frequency_rows,
     )
     parsed = electronic_and_modes(outcar, observe=consume_summary)

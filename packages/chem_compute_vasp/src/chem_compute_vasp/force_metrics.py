@@ -380,6 +380,11 @@ def observed_displacements(
     frame = frequency_frame_conflicts(summary, poscar)
     pairs = summary.get("central_difference_review")
     ibrion = str((summary.get("ionic_settings") or {}).get("IBRION", "5" if pairs else requested_ibrion))
+    if pairs and not poscar.is_file():
+        return {
+            "status": "review", "ibrion": "5", "requested_components": None,
+            "central_difference_review": pairs, "blockers": pairs["blockers"],
+        }
     if ibrion not in {"5", "6"} and requested_ibrion in {"5", "6"}:
         return {"status": "review", "blockers": ["frequency_executed_ibrion_mismatch", *frame]}
     if ibrion not in {"5", "6"} or not poscar.is_file():
