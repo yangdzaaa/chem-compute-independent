@@ -8,6 +8,7 @@ from .cantera_archive import ArchiveReference
 from .cantera_kinetics import (
     CanteraSurfaceInput,
     _load_cantera,
+    _rates,
     _surface_inventory,
     _surface_state,
     surface_source_digest,
@@ -35,6 +36,9 @@ class CanteraReactionFlux(Input):
         default=None, description="Optional exact mechanism element (e.g. C) for all-phase instantaneous balance, "
         "including surface accumulation; not outlet yield or atom provenance."
     )
+    surface_intermediate: Name | None = Field(
+        default=None, description="Exact surface species for a simultaneous directional balance, competing "
+        "consumption shares and coverage residual at this state, not gas selectivity.")
     limit: int = Field(default=8, ge=1, le=32, description="Largest gross contributions; totals include all reactions.")
     project_mechanism: ProjectMechanism | None = Field(
         default=None, description="For project YAML only, explicitly repeat the original project path and SHA256."
@@ -163,7 +167,8 @@ def _replay(request, source, coverage, read_mechanism):
         raise ValueError("cantera_mechanism_or_reaction_order_mismatch")
     if set(coverage) != set(surface.species_names):
         raise ValueError("cantera_incomplete_endpoint_coverage")
-    indices, compositions, _ = _surface_inventory(surface)
+    inventory = _surface_inventory(surface)
+    indices, compositions, _ = inventory
     k = indices[gas.name].start + gas.species_index(request.species)
     forward, reverse = surface.forward_rates_of_progress, surface.reverse_rates_of_progress
     if "history_index" in source:
@@ -177,10 +182,49 @@ def _replay(request, source, coverage, read_mechanism):
                            for v, w in zip(saved, computed, strict=True))):
                 raise ValueError("cantera_saved_progress_mismatch")
         forward, reverse = rates["forward_rates_of_progress"], rates["reverse_rates_of_progress"]
+    result = _parts(surface, k, equations, forward, reverse, request.limit)
+    if request.element is not None:
+        result["element_balance"] = _element_balance(request.element, surface, gas, indices, compositions)
+    name = request.surface_intermediate
+    if name is not None:
+        if name not in coverage:
+            result["surface_balance"] = dict(status="unavailable", reason="unknown_surface_intermediate",
+                                             species=name, available_species=surface.species_names)
+            return result
+        fraction = float(surface.coverages[surface.species_index(name)])
+        if not math.isclose(fraction, coverage[name], rel_tol=1e-9, abs_tol=1e-15):
+            raise ValueError("cantera_saved_coverage_mismatch")
+        index = indices[surface.name].start + surface.species_index(name)
+        balance = _parts(surface, index, equations, forward, reverse, request.limit, cancel_spectators=True)
+        steady = request.prediction.get("steady")
+        tolerance = steady.get("tolerance_s_inv") if isinstance(steady, dict) else None
+        if type(tolerance) not in (float, int) or not math.isfinite(tolerance) or tolerance <= 0:
+            result["surface_balance"] = dict(status="unavailable", reason="cantera_coverage_tolerance_required",
+                                             species=name)
+            return result
+        state = _rates(surface, gas, inventory, tolerance)
+        residual = state["max_abs_coverage_derivative_s_inv"]
+        resolution = state["residual_resolution_s_inv"]
+        loss = balance["consumption"]
+        for row in balance["contributions"]:
+            row["consumption_share"] = row["consumption"] / loss if loss > balance["roundoff_allowance"] else None
+        result["surface_balance"] = dict(
+            status="evaluated", species=name, phase=surface.name, coverage_fraction=fraction,
+            units="kmol_m^-2_s^-1", basis="directional_surface_turnover_cancel_unchanged_species_not_product_yield",
+            coverage_derivative_s_inv=state["coverage_derivative_s_inv"][name],
+            stationarity=dict(max_abs_coverage_derivative_s_inv=residual, residual_resolution_s_inv=resolution,
+                              tolerance_s_inv=tolerance, within_tolerance=max(residual, resolution) <= tolerance),
+            **balance)
+    return result
+
+
+def _parts(surface, k, equations, forward, reverse, limit, *, cancel_spectators=False):
     parts = []
     for i, equation in enumerate(equations):
         a = surface.reactant_stoich_coeff(k, i)
         b = surface.product_stoich_coeff(k, i)
+        if cancel_spectators:
+            a, b = max(a - b, 0), max(b - a, 0)
         if not (a or b):
             continue
         production = float(b * forward[i] + a * reverse[i])
@@ -192,11 +236,8 @@ def _replay(request, source, coverage, read_mechanism):
     parts.sort(key=lambda r: r["production"] + r["consumption"], reverse=True)
     totals = {key: math.fsum(row[key] for row in parts) for key in ("production", "consumption", "net")}
     allowance = math.ulp(max(totals["production"], totals["consumption"])) * 64 * surface.n_reactions
-    result = dict(**totals, roundoff_allowance=allowance, contributions=parts[:request.limit],
-                  omitted_count=max(0, len(parts) - request.limit))
-    if request.element is not None:
-        result["element_balance"] = _element_balance(request.element, surface, gas, indices, compositions)
-    return result
+    return dict(**totals, roundoff_allowance=allowance, contributions=parts[:limit],
+                omitted_count=max(0, len(parts) - limit))
 
 
 def _element_balance(element, surface, gas, indices, compositions):

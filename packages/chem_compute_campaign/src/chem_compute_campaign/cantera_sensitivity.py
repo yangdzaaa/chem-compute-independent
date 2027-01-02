@@ -38,10 +38,13 @@ class RateSensitivity(Input):
     species: Name
     target: Literal["net_production", "net_consumption"]
     time_s: float = Field(gt=0)
+    surface_intermediate: Name | None = Field(
+        default=None, description="Optional exact surface name. Replay target gas flux, intermediate balance "
+        "and coverage residual at the same recorded time for baseline and both perturbations.")
     plan: MissingTemperatures | None = None
 
 
-def _sample(run, request, read_mechanism):
+def _sample(run, request, read_mechanism, *, with_flux=False):
     source = run.prediction.model_dump() if isinstance(run.prediction, ArchiveReference) else run.prediction
     options, binding = bind_prediction({"prediction": source}, read_mechanism)
     raw, project = options["prediction"], run.project_mechanism
@@ -65,6 +68,13 @@ def _sample(run, request, read_mechanism):
                    standard_state=state.model_dump(), reaction_equations=raw["reaction_equations"])
     evidence = dict(project_mechanism=project.model_dump(), prediction_sha256=digest(raw),
                     raw_rate=signed, target_rate=value, resolution=floor, **binding)
+    if with_flux and request.surface_intermediate is not None:
+        from .cantera_flux import reaction_flux
+
+        evidence["flux"] = reaction_flux(dict(
+            prediction=raw, project_mechanism=project, temperature_k=record.temperature_k, time_s=request.time_s,
+            species=request.species, surface_intermediate=request.surface_intermediate,
+        ), read_mechanism=read_mechanism)
     return context, json.loads(model), evidence, raw["steady"]["tolerance_s_inv"] if request.plan else None
 
 
@@ -151,7 +161,8 @@ def _same_experiment(base, other):
 
 def rate_sensitivity(data, read_mechanism):
     request = RateSensitivity.model_validate(data)
-    samples = {k: _sample(getattr(request, k), request, read_mechanism) for k in ("baseline", "minus", "plus")}
+    samples = {k: _sample(getattr(request, k), request, read_mechanism, with_flux=True)
+               for k in ("baseline", "minus", "plus")}
     context = samples["baseline"][0]
     if any(row[0] != context for row in samples.values()):
         raise ValueError("cantera_sensitivity_condition_mismatch")

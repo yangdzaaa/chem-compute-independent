@@ -2563,6 +2563,10 @@ Keep the parent prediction when handing off `temperature_comparison`: its `prove
 
 只比较同温压、进料、初始覆盖度的记录。只允许一组正数 A 同步乘 exp(±h)，从文件推断 `changes` 和 `log_step`。三个目标均为可分辨正值时，`sensitivity` 为 (ln r₊ − ln r₋)/(2h)，不重新求解。对照另一组更小步长核查差分稳定性。正反两个单向反应一起改和只改单向不是同一问题；结果仅代表所选参数组对该时刻目标的响应，不自动判稳态控速步。
 
+**哪步消耗了中间体，哪步改变了气相目标速率？** 在 `cantera_rate_sensitivity` 同一请求中加 `"surface_intermediate":"CO(S)"`（替换为机理表面相中的确切物种名），`species` 仍填气相目标如 CO2。无需再传一组预测；查 `sources.baseline.flux`、`sources.minus.flux`、`sources.plus.flux`，按 `reaction_index` 与 `changes` 对应。只回放已存状态，不重新积分。单档也可在 `cantera_reaction_flux` 传同一字段。
+
+先核对 `flux.status` 和 `flux.surface_balance.status` 均为 `evaluated`。前者看气相带符号净速率（消耗目标会反号），后者看表面覆盖分数、生成/消耗/净速率（kmol/m²/s）和各步 `consumption_share`。抵消反应两侧未变的物种，按正、逆方向消耗量之和在所有反应间分配，不按显示条数重归一；无可分辨消耗则份额为空。该份额不是产品收率，更不是速率控制程度。核对三份 `stationarity.within_tolerance`：仅指该采样时刻全表面覆盖度变化及其数值分辨限是否满足记录容差，不套用随后稳态解的结论。缺状态或机理不符时不拼接归因。
+
 ### Cantera 温度扫描 · 有限预算只补缺失温度的灵敏度对照
 
 已有一个温度同组完整三份记录时，给原 `cantera_rate_sensitivity` 加 `plan`。从温扫取所需温度，不把内置机理的温扫终点当项目 YAML 对照。按优先顺序列温度，`available` 列出其余已有记录（包括其他温度的完整或部分对照，每份都用上面的 `prediction` 与 `project_mechanism`）。不自动扫描目录。

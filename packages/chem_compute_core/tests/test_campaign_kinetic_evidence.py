@@ -1233,6 +1233,21 @@ def test_cantera_flux_uses_exact_saved_progress_not_later_steady_solution(run):
         assert src["history_index"] == i and src["subsequent_steady_solve_excluded"]
         assert src["denominator_species"] == ["CO", "CO2"]
         sources.append(src)
+    # At a recorded transient time, not the subsequent steady solve, separate intermediate losses.
+    query = dict(request, time_s=1e-5, surface_intermediate="CO(S)")
+    balance = run(dict(cantera_reaction_flux=query))["surface_balance"]
+    sample = prediction["history"][1]
+    assert balance["coverage_fraction"] == pytest.approx(sample["coverages"]["CO(S)"])
+    assert balance["net"] == pytest.approx(sample["rates"]["species_net_production"]["CO(S)"])
+    assert not balance["stationarity"]["within_tolerance"]
+    losses = {row["reaction_index"]: row["consumption_share"] for row in balance["contributions"]}
+    assert sum(losses.values()) == pytest.approx(1)
+    assert losses[15] > 0 and losses[17] > 0
+    limited = run(dict(cantera_reaction_flux=dict(query, limit=1)))["surface_balance"]
+    item, = limited["contributions"]
+    assert item["consumption_share"] == losses[item["reaction_index"]] and limited["omitted_count"] > 0
+    other = run(dict(cantera_reaction_flux=dict(query, surface_intermediate="CO")))
+    assert other["status"] == "evaluated" and other["surface_balance"]["reason"] == "unknown_surface_intermediate"
     assert len({s["prediction_sha256"] for s in sources}) == 1
     assert len({s["coverage_sha256"] for s in sources}) == 3
     run(dict(cantera_reaction_flux=dict(request, time_s=2e-5)), "cantera_recorded_history_temperature_and_time_required")
@@ -1699,6 +1714,16 @@ def test_saved_cantera_prefactor_sensitivity(run):
         archived[key]["prediction"] = dict(archive=dict(path=path.name))
     review = run(dict(cantera_rate_sensitivity=archived))
     assert review["sensitivity"] == result["sensitivity"]
+    linked = run(dict(cantera_rate_sensitivity=dict(archived, surface_intermediate="X")))
+    assert linked["sensitivity"] == review["sensitivity"]
+    for evidence in linked["sources"].values():
+        flux = evidence["flux"]
+        assert flux["source"]["prediction_sha256"] == evidence["prediction_sha256"]
+        assert flux["net"] == pytest.approx(-evidence["target_rate"])
+        # A + X => B + X does not turn over the unchanged site.
+        balance = flux["surface_balance"]
+        assert balance["stationarity"]["within_tolerance"]
+        assert balance["consumption"] == balance["production"] == 0 and not balance["contributions"]
     for key, evidence in review["sources"].items():
         assert evidence["prediction_sha256"] == result["sources"][key]["prediction_sha256"]
         archived[key]["prediction"]["archive"] = evidence["prediction_archive"]
