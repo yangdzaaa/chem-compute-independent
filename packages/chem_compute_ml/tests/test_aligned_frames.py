@@ -759,12 +759,26 @@ def test_screen_static_returns_require_verified_geometry_and_settings(call, tmp_
         assert not result["training_executed"]
         return result["receipt"]
 
+    budget = dict(remaining_slots=1, unavailable={})
+    req["validation_follow_up"] = budget
     initial = review()
     assert not initial["audit"]["validated"]
+    assert initial["validation_follow_up"]["purpose"] == "no_usable_labels"
+    assert not initial["validation_follow_up"]["selected"]
     req.update(expected_settings_hash=initial["static_observations"]["observations"]["0"]["settings_hash"],
                confirmed_valid_ids=selected)
     a, b = selected[1:]
-    assert review()["observed_top_k_outside_kept"] == [b]
+    checked = review()
+    assert checked["observed_top_k_outside_kept"] == [b]
+    follow = checked["validation_follow_up"]
+    tail, = set(paths) - set(selected)
+    assert follow["purpose"] == "targeted_miss_review"
+    assert follow["remaining_after_plan"] == 0 and follow["selected"][0]["triggered_by"] == [b]
+    assert list(follow["static_preview_calls"]) == [tail]
+    assert checked["audit"]["unvalidated_ids"] == [tail]
+    budget["unavailable"] = {tail: "running"}
+    assert not review()["validation_follow_up"]["selected"]
+    budget["unavailable"] = {}
     altered = tmp_path / refs[b]["path"]
     altered.write_text(altered.read_text().replace('name="ENMAX">450', 'name="ENMAX">520'))
     refs[b]["source_sha256"] = pin(altered)
@@ -772,6 +786,7 @@ def test_screen_static_returns_require_verified_geometry_and_settings(call, tmp_
     partial = review()
     assert partial["blocked"] == {a: "energy_step_geometry_mismatch", b: "static_label_settings_mismatch"}
     assert partial["audit"]["validated"] == 1
+    assert not partial["validation_follow_up"]["selected"]
     assert partial["audit"]["design_sha256"] == audit["design_sha256"]
     assert partial["audit"]["top_k_recall"] is None
     assert pin(path) == req["screen_request"]["expected_file_sha256"]

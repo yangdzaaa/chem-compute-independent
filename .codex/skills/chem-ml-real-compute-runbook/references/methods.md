@@ -138,6 +138,24 @@ enter `candidates` as final total energy in eV/cell. Read `blocked`,
 not definite full-pool misses. This does not authenticate runs or POTCAR
 bytes, recover relaxation outcomes, or write into a training dataset.
 
+**Choose the next validation checks, not a training batch.** On the same
+`screen_static_results_v1` request, add e.g.
+`validation_follow_up={"remaining_slots":1,"unavailable":{"pose-1":"running","pose-4":"completed"}}`.
+Supply 0–32 **uncommitted** single-point slots after spend and reservations.
+List every other unavailable candidate (reserved, running, completed, failed
+or excluded); use an empty map only after checking. Files alone do not show
+what is running. Returned or quarantined attempts are not retried.
+
+Review `validation_follow_up.static_preview_calls` and `remaining_after_plan`.
+With no usable labels, first resolve the reported blockers. Otherwise finish
+the original draw before expanding. An observed top-K challenger outside
+the retained set triggers checks of other unvalidated rejects in that same
+stratum and first rejection stage. Frozen-design and ID hashes only break
+ties; they give no predicted performance. Verify the preview and actual method
+separately. Keep these targeted checks outside the original draw's probability
+estimates and outside training. The plan neither reserves nor submits jobs;
+refresh the status map before reuse.
+
 For held-out force calibration, keep all parent, material, sample, rotation
 and source identifiers through splitting. Declare the held-out metals before
 fitting. Verify that the training set excludes them. Examine independent

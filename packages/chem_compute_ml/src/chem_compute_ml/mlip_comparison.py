@@ -82,13 +82,24 @@ def _screen_review(screen: JsonDict) -> JsonDict:
     if "static_preview" not in screen:
         return result
 
+    if not result["design_pinned"] or "missing_planned_validation_ids" not in result:
+        raise ValueError("static_preview_requires_pinned_unpaged_draw")
+    result["static_preview_calls"] = screen_static_preview_calls(
+        screen, result["design_sha256"], result["missing_planned_validation_ids"],
+    )
+    result["static_preview_scope"] = (
+        "Unexecuted calls. The compiler must verify each POSCAR digest. "
+        "Missing validation is not a job status or permission to submit."
+    )
+    return result
+
+
+def screen_static_preview_calls(screen: JsonDict, design_sha256: str, pending: list[str]) -> JsonDict:
     from pathlib import Path
 
     from chem_compute_ml.aligned_validation import digest
     from chem_compute_ml.mlp_relaxation_seed import SeedPreview
 
-    if not result["design_pinned"] or "missing_planned_validation_ids" not in result:
-        raise ValueError("static_preview_requires_pinned_unpaged_draw")
     options = screen["static_preview"]
     if not isinstance(options, dict) or set(options) != {
         "project_root", "poscar_paths", "periodic_boundary_flags", "kpoints",
@@ -105,7 +116,6 @@ def _screen_review(screen: JsonDict) -> JsonDict:
     settings = dict(**preview.model_dump(mode="json"), write=False, defer_potcar=True, prefer_vaspkit=False)
     if digest(settings) != screen["dft_settings_hash"]:
         raise ValueError("screen_static_preview_settings_mismatch")
-    pending = result["missing_planned_validation_ids"]
     if len(pending) > 32:
         raise ValueError("screen_static_preview_exceeds_32_structures")
     rows = {row["candidate_id"]: row for row in screen["candidates"]}
@@ -121,18 +131,13 @@ def _screen_review(screen: JsonDict) -> JsonDict:
         relative = Path(name)
         if relative.is_absolute() or ".." in relative.parts or relative.name.upper().startswith("POTCAR"):
             raise ValueError(f"invalid_screen_poscar_path:{key}")
-        stem = root / "selection-preview" / result["design_sha256"] / sha
+        stem = root / "selection-preview" / design_sha256 / sha
         calls[key] = dict(
             server="vasp", tool="vasp_input_bundle_compile",
             arguments=dict(**settings, project_root=str(root), workdir=str(stem),
                            poscar_path=str(root / relative), expected_structure_sha256=sha),
         )
-    result["static_preview_calls"] = calls
-    result["static_preview_scope"] = (
-        "Unexecuted calls. The compiler must verify each POSCAR digest. "
-        "Missing validation is not a job status or permission to submit."
-    )
-    return result
+    return calls
 
 
 def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:

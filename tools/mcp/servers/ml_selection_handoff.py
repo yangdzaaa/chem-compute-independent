@@ -377,6 +377,65 @@ def stream_static_observations(
     return dict(report, report_sha256=digest(report))
 
 
+class ValidationFollowUp(BaseModel):
+    """One remaining slot buys one static check. Do not recount prior spend or reservations."""
+
+    model_config = SelectionSource.model_config
+    remaining_slots: int = Field(ge=0, le=32)
+    unavailable: dict[str, Literal["reserved", "running", "completed", "failed", "excluded"]]
+
+
+def _validation_follow_up(screen: JsonDict, report: JsonDict, budget: ValidationFollowUp) -> JsonDict:
+    """Keep adaptive checks separate from the frozen probability sample."""
+    from chem_compute_ml.candidate_eligibility import reference_exclusion
+    from chem_compute_ml.mlip_comparison import screen_static_preview_calls
+
+    audit = report["audit"]
+    rows = {r["candidate_id"]: r for r in screen["candidates"]}
+    if not budget.unavailable.keys() <= rows.keys():
+        raise ValueError("unknown_validation_candidate")
+    # An unusable return needs human review, not another automatic charge.
+    excluded = set(budget.unavailable) | {
+        key for key in rows if rows[key].get("valid") or report["blocked"].get(key) not in (None, "missing_static_result")
+    }
+    used = {rows[key].get("structure_sha256") for key in excluded}
+    missed = report["observed_top_k_outside_kept"]
+
+    def stratum(key: str):
+        row = rows[key]
+        return row.get("stratum"), row.get("first_rejected_stage") if "selection_stages" in screen else None
+
+    pending = audit["missing_planned_validation_ids"]
+    if pending:
+        purpose = "complete_frozen_draw"
+        pool = pending
+    else:
+        purpose = "targeted_miss_review"
+        strata = {stratum(key) for key in missed}
+        pool = [key for key in audit["unvalidated_ids"] if not rows[key]["kept"] and stratum(key) in strata]
+    selected = []
+    for key in sorted(pool, key=lambda k: digest([audit["design_sha256"], k])):
+        if len(selected) >= budget.remaining_slots or not audit["validated"]:
+            break
+        row = rows[key]
+        sha = row.get("structure_sha256")
+        if key in excluded or not sha or sha in used or "duplicate_of" in row or reference_exclusion(row):
+            continue
+        selected.append(key)
+        used.add(sha)
+    calls = screen_static_preview_calls(screen, audit["design_sha256"], selected)
+    return dict(
+        purpose=purpose if audit["validated"] else "no_usable_labels",
+        design_sha256=audit["design_sha256"], budget=budget.model_dump(),
+        remaining_after_plan=budget.remaining_slots - len(selected), static_preview_calls=calls,
+        selected=[dict(candidate_id=k, stratum=stratum(k)[0], first_rejected_stage=stratum(k)[1],
+                       triggered_by=[m for m in missed if stratum(m) == stratum(k)] if not pending else [])
+                  for k in selected],
+        scope="Validation only; deterministic tie order, not predicted merit. Jobs are caller-declared. "
+              "Keep targeted follow-ups outside the frozen draw estimates and training.",
+    )
+
+
 class ScreenStaticResults(BaseModel):
     """Read back one pinned, initially unlabelled MLIP validation draw."""
 
@@ -386,6 +445,7 @@ class ScreenStaticResults(BaseModel):
     static_results: StaticResults
     expected_settings_hash: str | None = Field(default=None, pattern="^[a-f0-9]{64}$")
     confirmed_valid_ids: list[str] = Field(default_factory=list, max_length=32)
+    validation_follow_up: ValidationFollowUp | None = None
 
 
 def screen_static_results(project: Path, request: ScreenStaticResults) -> JsonDict:
@@ -453,7 +513,7 @@ def screen_static_results(project: Path, request: ScreenStaticResults) -> JsonDi
     if audit.get("energy_conflict_count"):
         raise ValueError("incompatible_screen_energy_convention")
     observed = top_k_with_ties(energies, screen["k"], screen["degeneracy_ev"])
-    return dict(
+    result = dict(
         static_observations=parsed, blocked=blocked, expected_settings_hash=request.expected_settings_hash,
         candidates=list(rows.values()), audit=audit, validity_rule=screen["validity_rule"],
         observed_top_k_outside_kept=sorted(key for key in observed if not rows[key]["kept"]),
@@ -461,6 +521,9 @@ def screen_static_results(project: Path, request: ScreenStaticResults) -> JsonDi
         scope="Observed subset only, not full-pool recall. Caller confirms validity against the frozen rule. "
               "Task IDs are declared candidate IDs; XML identity and geometry do not authenticate execution.",
     )
+    if request.validation_follow_up:
+        result["validation_follow_up"] = _validation_follow_up(screen, result, request.validation_follow_up)
+    return result
 
 
 def _poscar_preview(
