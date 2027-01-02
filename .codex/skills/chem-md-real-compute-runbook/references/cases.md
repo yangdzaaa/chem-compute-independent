@@ -90,6 +90,8 @@ CP2K 恒温示例沿用下方 `local-aimd-prepare` 的 H₂，按本机版本填
 }
 ```
 
+比较两种 QE 吸附初态，先用 `status.compare_qe_to.kind="configuration"` 核对同网格能差，再按两边 `qe_force_review.atoms[].pwscf_atom_number` 查笛卡尔力（eV/Å）。单点低能或法向力都不能判定弛豫后的稳定性。准备固定胞弛豫时，复用核过的原输入坐标、顺序、晶胞、物理周期轴、UPF 和参数，改为 `task="optimization"` 并给 `steps`。仅在明确指定整原子固定时填 `method.fixed_atom_indices_1based`；按输入行从 1 起数，不是从 0 起的 `atom_index`。检查 `prepare.input_text` 中对应行的 `0 0 0`、其余行自由、网格与偏移；未给则不固定，不推断或替代部分轴约束。此处仅固定占据，弛豫用 `nosym=.true.`，不能假定不可约点数不变。
+
 从另一条连接用 `status` 查询运行。原入口重发同一尝试也只返回已有状态。进程退出未确认时保留原目录并查询回执。已有明确失败的回执时，用同一输入、上次 `receipt_sha256` 和下一个 `attempt` 重试原任务。状态查询发现已发布文件被替换时会撤下导入参数。
 
 接续固定胞 NVE 时先确认父回执有 `checkpoint`。给新 `prepare` 和 `run` 请求加入 `continuation={"run_id":"parent-md","attempt":1,"receipt_sha256":"<父回执 SHA-256>"}`。保持原始输入几何、精确版本、基组或赝势、时间步、方法和显式初速度一致，使用新的 `run_id`。CP2K 用 `EXT_RESTART` 恢复位置、速度和步数。PWscf 用 `restart_mode='restart'`，核对原生 XML、电荷密度、波函数与位置 Verlet 的两个坐标层。PWscf 的 `steps` 是本次新增步数。其检查点位置在下一次力评估之前，因此 `checkpoint.native_step` 比 `parsed_trajectory.last_native_step` 多一步。续段首个力评估须和该检查点的原子顺序、位置、步数与时间相符。把两份 `ingest_segment` 的文件路径解析到各自尝试目录后，按父段在前导入，保留已有 `trajectory_id`。 [CP2K EXT_RESTART](https://manual.cp2k.org/cp2k-2025_1-branch/CP2K_INPUT/EXT_RESTART.html) · [QE restart_mode](https://www.quantum-espresso.org/Doc/INPUT_PW.html#restart_mode)

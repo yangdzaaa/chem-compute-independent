@@ -244,6 +244,29 @@ def test_local_aimd_stdio_prepare_execute_and_import(tmp_path, engine, task):
                                        segments=[restored["ingest_segment"]]))
             assert analysis["pbc"] == flags
         if engine == "qe" and task == "optimization":
+            # Reuse a surface mesh without inferring any frozen layer from PBC.
+            slab = deepcopy(prepare)
+            slab["protocol"]["geometry"]["periodic_boundary_flags"] = [True, False, True]
+            method = slab["protocol"]["method"]
+            method.update(kpoints=[2, 1, 3], kpoints_strategy="monkhorst-pack")
+            mobile = _ok(await _engine(client, slab))
+            assert not read(StringIO(mobile["input_text"]), format="espresso-in").constraints
+            method["fixed_atom_indices_1based"] = [1]
+            frozen = _ok(await _engine(client, slab))
+            assert not frozen["execution_performed"] and frozen["input_sha256"] != mobile["input_sha256"]
+            deck = frozen["input_text"]
+            assert "K_POINTS automatic\n2 1 3  1 0 0" in deck and "'relax'" in deck
+            atoms = read(StringIO(deck), format="espresso-in")
+            assert list(atoms.symbols) == ["O", "H"]
+            assert atoms.constraints[0].get_indices().tolist() == [0]
+            for indices in ([1, 1], [3], [1, 2]):
+                method["fixed_atom_indices_1based"] = indices
+                assert "mobile atom" in (await _engine(client, slab))["result"]["diagnostic"]
+            method["fixed_atom_indices_1based"] = [1]
+            slab["protocol"].pop("steps")
+            slab["protocol"]["task"] = "single_point"
+            assert "fixed atoms require QE optimization" in (await _engine(client, slab))["result"]["diagnostic"]
+
             # With nstep=1 the trailing card is an unevaluated proposal.
             first = log.partition("ATOMIC_POSITIONS")[0]
             limit = "     The maximum number of steps has been reached.\n"

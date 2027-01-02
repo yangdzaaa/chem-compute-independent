@@ -7,6 +7,7 @@ from typing import Annotated, Literal
 
 import numpy as np
 from ase import Atoms, units
+from ase.constraints import FixAtoms
 from ase.data import atomic_numbers
 from ase.geometry import find_mic
 from ase.io.espresso import write_espresso_in
@@ -38,7 +39,7 @@ class Geometry(Parameters):
 
     periodic_boundary_flags: list[StrictBool] | None = Field(
         default=None, min_length=3, max_length=3, exclude_if=lambda value: value is None,
-        description="Physical sampling axes a,b,c for QE single points. Supercell remains 3D periodic.",
+        description="Physical sampling axes a,b,c for QE single points or fixed-cell relaxation. Supercell remains 3D periodic.",
     )
 
     def atoms(self):
@@ -99,7 +100,7 @@ class QeSampling(Parameters):
 
     kpoints: Mesh | None = Field(
         default=None, exclude_if=lambda value: value is None,
-        description="QE single point only: a*, b*, c* divisions before symmetry.",
+        description="QE single point or fixed-cell relaxation: a*, b*, c* divisions before symmetry.",
     )
     kpoints_strategy: Literal["gamma", "gamma-only", "monkhorst-pack"] | None = Field(
         default=None, exclude_if=lambda value: value is None,
@@ -158,6 +159,11 @@ class Qe(QeSampling):
     kinds: dict[Species, QeSpecies] = Field(min_length=1, max_length=16)
     cutoff_ry: float = Field(ge=10, le=100)
     density_cutoff_ry: float = Field(ge=40, le=400)
+    fixed_atom_indices_1based: list[Annotated[int, Field(strict=True, ge=1)]] | None = Field(
+        default=None, min_length=1, max_length=31, exclude_if=lambda value: value is None,
+        description="QE fixed-cell optimization only: explicitly freeze whole ATOMIC_POSITIONS rows "
+                    "(1-based, if_pos=0 0 0). Other atoms are mobile. No inferred or partial masks.",
+    )
     gaussian_smearing_ry: float | None = Field(
         default=None, strict=True, gt=0, exclude_if=lambda value: value is None,
         description="QE single point only: explicit Gaussian occupation width (degauss in Ry). "
@@ -196,13 +202,19 @@ class Protocol(Parameters):
         if self.method.engine == "qe" and self.method.gaussian_smearing_ry is not None and self.task != "single_point":
             raise ValueError("Gaussian smearing requires a QE single point")
         flags = self.geometry.periodic_boundary_flags
-        if self.task == "single_point" and self.method.engine == "qe":
+        if self.method.engine == "qe" and (fixed := self.method.fixed_atom_indices_1based):
+            if self.task != "optimization":
+                raise ValueError("fixed atoms require QE optimization")
+            count = len(self.geometry.symbols)
+            if len(set(fixed)) != len(fixed) or max(fixed) > count or len(fixed) >= count:
+                raise ValueError("choose distinct in-range fixed atoms and leave at least one mobile atom")
+        if self.task in ("single_point", "optimization") and self.method.engine == "qe":
             self.method.sampling(flags)
         elif flags is not None or (self.method.engine == "qe" and (
             self.method.kpoints is not None or self.method.kpoints_strategy is not None
             or self.method.vasp_kpoints is not None
         )):
-            raise ValueError("explicit sampling requires a QE single point")
+            raise ValueError("explicit sampling requires a QE single point or fixed-cell optimization")
         if (self.task == "single_point") != (self.steps is None):
             raise ValueError("supply steps for MD or optimization only")
         if (self.timestep_fs is None) != (self.task != "md"):
@@ -359,6 +371,9 @@ def _qe(protocol, atoms, *, restart):
                 ions["ion_velocities"] = "from_input"
     elif protocol.task == "optimization":
         ions = dict(ion_dynamics="bfgs")
+        if fixed := method.fixed_atom_indices_1based:
+            # ASE write_espresso_in emits if_pos only for restricted atoms.
+            atoms.set_constraint(FixAtoms(indices=[i - 1 for i in fixed]))
     atoms.set_masses([method.kinds[symbol].mass_amu for symbol in atoms.symbols])
     stream = io.StringIO()
     sampling = method.sampling(protocol.geometry.periodic_boundary_flags)

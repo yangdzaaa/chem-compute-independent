@@ -1284,11 +1284,11 @@ def _execute(
         )
     try:
         summary, output_artifacts, last_frame = _readback(path, segment, protocol, parent)
-        if "qe_upf_paths" in segment:
+        if engine == "qe" and protocol.geometry.periodic_boundary_flags is not None:
             # Native PWscf readback uses the 3D supercell. Preserve any explicitly
             # requested physical axes for subsequent trajectory analysis only.
-            if protocol.geometry.periodic_boundary_flags is not None:
-                segment["pbc"] = list(summary["qe_single_point"]["periodic_boundary_flags"])
+            segment["pbc"] = list(protocol.geometry.periodic_boundary_flags)
+        if "qe_upf_paths" in segment:
             # Seal the exact readback, not a later directory snapshot. PWscf may not print MD5.
             if (
                 output_artifacts[_DECK]["sha256"] != _digest(deck.encode())
