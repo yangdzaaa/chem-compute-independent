@@ -126,7 +126,12 @@ from servers.ml_reopen import (
 )
 from servers.ml_round_evaluation import tools as round_evaluation_tools
 from servers.ml_round_preparation import tools as round_preparation_tools
-from servers.ml_selection_handoff import SelectionStructures, selected_structures
+from servers.ml_selection_handoff import (
+    ScreenStaticResults,
+    SelectionStructures,
+    screen_static_results,
+    selected_structures,
+)
 from servers.ml_selection_sheet import continued_selection, expand_responses, review_selection
 from servers.ml_sparse_preview import SparsePreview, review_completion_sources, sparse_preview
 from servers.ml_state_admission import tools as state_admission_tools
@@ -423,6 +428,9 @@ def tools() -> list[ToolSpec]:
                 " predict_grouped_v1 and the complete labeled request. No solver or holdout scoring implied."
                 " For model_family=pysr supply symbolic operators, complexity and iteration settings. It requires offline pinned Julia and an external evidence root. For model_family=sissopp supply the sissopp options for a one-descriptor fit using a server-configured, SHA-256-pinned SISSO++ 1.2.6 executable. The Fortran SISSO remains an external workflow. Both formula artifacts replay without their training runtime."
                 " Optional tuning runs Optuna within each outer training fold. Inner-fold feature selection never sees its validation labels. Each trial averages connected-group MAEs within folds. A request time budget can return a partial tuning_checkpoint and digest; pass them as tuning.resume and tuning.expected_resume_sha256 with the same training inputs. n_trials is the total per study. Calibration/test labels cannot determine selected parameters."
+                " screen_static_results_v1 replays one pinned MLIP draw (screen_request={receipt_path,"
+                "expected_file_sha256}) with static_results={evidence_kind,samples} keyed by candidate ID. "
+                "Review parsed settings; bind expected_settings_hash and confirmed_valid_ids before comparison."
                 " vasp_trajectory_labels_v1 reads hash-pinned project XML and OUTCAR for selected one-based"
                 " ionic steps. Optional oszicar={path,sha256} checks aligned relaxation F against the"
                 " PV-corrected energy. Review steps and revision_request before ml_train_mlp; no training or submission."
@@ -839,7 +847,7 @@ def _evaluation_schema() -> JsonDict:
         "oneOf": [ContrastEndpoint.model_json_schema(), PreflightEndpoint.model_json_schema()],
     }}
     for model in (
-        GroupedRegression, EmtRefit, MatrixRegression, StudyRegression, PredictGrouped, FeatureExplanation, GroupedParity, ElectronicTable, VaspTrajectoryLabels,
+        GroupedRegression, EmtRefit, MatrixRegression, StudyRegression, PredictGrouped, FeatureExplanation, GroupedParity, ElectronicTable, VaspTrajectoryLabels, ScreenStaticResults,
         MultiobjectiveFit, MultiobjectivePredict, SparseMultiobjective, SparseAdsorptionTable, ContrastTable, AdsorptionTable, ReviewedAdsorptionTable, AdsorptionPanel,
     ):
         regression = _dataset_schema("request", model)
@@ -1167,6 +1175,7 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
             "adsorption_panel_v1",
             "adsorption_table_v1",
             "vasp_trajectory_labels_v1",
+            "screen_static_results_v1",
             "multiobjective_matrix_v1",
             "sparse_multiobjective_v1",
             "predict_multiobjective_v1",
@@ -1181,6 +1190,9 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                     "sparse_multiobjective_v1",
                 ):
                     raw, electronic = reopen_electronic(project, raw)
+                if operation == "screen_static_results_v1":
+                    report = screen_static_results(project, ScreenStaticResults.model_validate(raw))
+                    return _preview_result(operation, mode, receipt=report, independent_validation=False)
                 if operation == "vasp_trajectory_labels_v1":
                     return _preview_result(operation, mode, receipt=vasp_trajectory_labels(project, raw))
                 if operation == "adsorption_panel_v1":

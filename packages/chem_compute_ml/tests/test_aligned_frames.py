@@ -708,6 +708,75 @@ def test_screen_pending_static_calls_use_frozen_ids_and_settings(call, tmp_path)
     assert call(request)["blockers"] == ["screen_static_preview_settings_mismatch"]
 
 
+def test_screen_static_returns_require_verified_geometry_and_settings(call, tmp_path, monkeypatch):
+    import hashlib
+    import json
+
+    pytest.importorskip("pymatgen.io.vasp.inputs")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "chem_compute_core/tests"))
+    from _mcp_router_helpers import load_chem_mcp_server
+    from test_electronic_adsorption import xml
+
+    def pin(path):
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    rows, refs, paths = [], {}, {}
+    for i in range(4):
+        key = str(i)
+        pos = tmp_path / f"{key}.vasp"
+        coords = f".5 .5 {0.3 + i * 0.05}"
+        pos.write_text(f"FeH\n4\n1 0 0\n0 1 0\n0 0 1\nFe H\n1 1\nDirect\n0 0 0\n{coords}\n")
+        paths[key] = pos.name
+        rows.append(dict(candidate_id=key, kept=i == 0, valid=None, structure_sha256=pin(pos)))
+        output = tmp_path / f"{key}.xml"
+        text = xml(["Fe", "H"], -i, 1).replace(".5 .5 .5", coords)
+        output.write_text(text)
+        refs[key] = dict(path=output.name, source_sha256=pin(output), task_id=key)
+
+    axes = dict(periodic_boundary_flags=[True]*3, kpoints=[1]*3)
+    recipe = dict(**axes, task_family="static", write=False, defer_potcar=True, prefer_vaspkit=False)
+    screen = dict(
+        composition="FeH", model_version="fixture", dft_settings_hash=digest(recipe),
+        validity_rule="converged static", k=1, degeneracy_ev=0, sampling="stratified_srswor",
+        draw=dict(seed=7, rejected_per_stratum=2), candidates=rows,
+    )
+    args = dict(result_rows=[], screens=[screen])
+    audit = call(args)["screens"][0]
+    screen.update(expected_design_sha256=audit["design_sha256"],
+                  static_preview=dict(project_root=str(tmp_path), poscar_paths=paths, **axes))
+    path = tmp_path / "screen.json"
+    path.write_text(json.dumps(args))
+    selected = audit["missing_planned_validation_ids"]
+    req = dict(operation="screen_static_results_v1",
+               screen_request=dict(receipt_path=str(path), expected_file_sha256=pin(path)),
+               static_results=dict(evidence_kind="synthetic", samples={k: refs[k] for k in selected}))
+
+    def review():
+        result = load_chem_mcp_server().chem_compute_call_tool(dict(
+            server="ml-train", tool="ml_train_evaluate_predictions", execution_mode="assist",
+            arguments=dict(project_root=str(tmp_path), request=req),
+        ))["result"]
+        assert not result["training_executed"]
+        return result["receipt"]
+
+    initial = review()
+    assert not initial["audit"]["validated"]
+    req.update(expected_settings_hash=initial["static_observations"]["observations"]["0"]["settings_hash"],
+               confirmed_valid_ids=selected)
+    a, b = selected[1:]
+    assert review()["observed_top_k_outside_kept"] == [b]
+    altered = tmp_path / refs[b]["path"]
+    altered.write_text(altered.read_text().replace('name="ENMAX">450', 'name="ENMAX">520'))
+    refs[b]["source_sha256"] = pin(altered)
+    refs[a].update(refs["0"], task_id=a)
+    partial = review()
+    assert partial["blocked"] == {a: "energy_step_geometry_mismatch", b: "static_label_settings_mismatch"}
+    assert partial["audit"]["validated"] == 1
+    assert partial["audit"]["design_sha256"] == audit["design_sha256"]
+    assert partial["audit"]["top_k_recall"] is None
+    assert pin(path) == req["screen_request"]["expected_file_sha256"]
+
+
 def test_recorded_stratified_draw_preserves_withdrawal_and_pins_membership(call):
     rows = [
         dict(candidate_id=str(i), kept=i == 0, sampled=i < 3,

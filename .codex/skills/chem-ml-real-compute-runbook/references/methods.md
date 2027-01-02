@@ -117,6 +117,27 @@ requirements separately. This recipe does not pin a full electronic method.
 A preview is not a DFT result. Report unvalidated IDs and recall bounds, not
 full-pool recall from the subset.
 
+**Read back a static validation subset.** Save the original unlabelled
+`{result_rows:[],screens:[...]}` arguments with the pinned draw and
+`static_preview` as a project JSON. In `ml_train_evaluate_predictions` use
+`request.operation="screen_static_results_v1"`, `screen_request={receipt_path,
+expected_file_sha256}` for that JSON and `static_results={evidence_kind,samples}`.
+Set `evidence_kind` to `synthetic` or `replay`. Key samples by selected ID;
+each carries `task_id` equal to that candidate ID (declared mapping, not a
+scheduler identity), local XML `path` and file `source_sha256`.
+
+Inspect `static_observations.observations` first. Compare the actual method,
+electron count, potential titles and corrections with the intended reference;
+do not choose the first or majority method by default. Reissue with the reviewed
+`expected_settings_hash` from that context (not the preview recipe hash) and
+`confirmed_valid_ids` for results independently checked against the frozen
+validity rule. Re-supply all XML pins each round. Only matching single points
+enter `candidates` as final total energy in eV/cell. Read `blocked`,
+`audit.missing_planned_validation_ids`, `audit.unvalidated_ids` and
+`observed_top_k_outside_kept`. The latter describes observed competitors,
+not definite full-pool misses. This does not authenticate runs or POTCAR
+bytes, recover relaxation outcomes, or write into a training dataset.
+
 For held-out force calibration, keep all parent, material, sample, rotation
 and source identifiers through splitting. Declare the held-out metals before
 fitting. Verify that the training set excludes them. Examine independent

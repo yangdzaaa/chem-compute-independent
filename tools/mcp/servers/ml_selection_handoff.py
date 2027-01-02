@@ -306,7 +306,7 @@ def stream_selected_structures(project: Path, page: JsonDict, options: StreamSel
 
 
 def stream_static_observations(
-    project: Path, binding: JsonDict, options: StreamSelection, results: StaticResults,
+    project: Path, binding: JsonDict, options: _PreviewSettings, results: StaticResults,
 ) -> JsonDict:
     """Review same-geometry single points, never relabel a low-fidelity model in place."""
     from chem_compute_vasp.electronic_descriptors import unchanged, verified_file
@@ -375,6 +375,92 @@ def stream_static_observations(
               "Check actual method and references before separate training. Never substitute for ASE EMT.",
     )
     return dict(report, report_sha256=digest(report))
+
+
+class ScreenStaticResults(BaseModel):
+    """Read back one pinned, initially unlabelled MLIP validation draw."""
+
+    model_config = SelectionSource.model_config
+    operation: Literal["screen_static_results_v1"]
+    screen_request: SavedRegression
+    static_results: StaticResults
+    expected_settings_hash: str | None = Field(default=None, pattern="^[a-f0-9]{64}$")
+    confirmed_valid_ids: list[str] = Field(default_factory=list, max_length=32)
+
+
+def screen_static_results(project: Path, request: ScreenStaticResults) -> JsonDict:
+    from collections import Counter
+
+    from chem_compute_ml.candidate_eligibility import reference_exclusion
+    from chem_compute_ml.dft_validation import screening, top_k_with_ties
+    from chem_compute_ml.mlip_comparison import mlip_compare_model_agreement
+
+    raw = _read_project_json(project, request.screen_request)
+    if (not isinstance(raw, dict) or set(raw) != {"result_rows", "screens"} or raw["result_rows"] != []
+            or not isinstance(raw["screens"], list) or len(raw["screens"]) != 1):
+        raise ValueError("one_saved_screen_request_required")
+    replay = mlip_compare_model_agreement(raw)
+    if not replay.get("screens"):
+        raise ValueError("screen_replay_failed:" + str(replay.get("blockers")))
+    plan = replay["screens"][0]
+    screen = raw["screens"][0]
+    rows = {row["candidate_id"]: row for row in screen["candidates"]}
+    if ("static_preview_calls" not in plan or screen["static_preview"]["project_root"] != str(project)
+            or any(row.get("valid") is not None or row.get("dft_ev") is not None for row in rows.values())):
+        raise ValueError("original_unlabelled_project_static_draw_required")
+    # The static reader produces only Vasprun.final_energy, not adsorption
+    # energies or referenced deltas declared by other screen workflows.
+    if any(row.get("energy_kind", "total_energy") != "total_energy"
+           or row.get("energy_reference", "vasp.final_energy.v1") != "vasp.final_energy.v1"
+           for row in (screen, *rows.values())):
+        raise ValueError("screen_requires_static_total_energy")
+    calls = plan["static_preview_calls"]
+    refs = request.static_results.samples
+    confirmed = set(request.confirmed_valid_ids)
+    if not confirmed <= refs.keys() or not refs.keys() <= calls.keys():
+        raise ValueError("results_require_selected_screen_candidates")
+    items = {}
+    for key, call in calls.items():
+        args = call["arguments"]
+        items[key] = dict(
+            selection=dict(task_id=key, source_sha256=rows[key].get("source_sha256")),
+            structure_sha256=args["expected_structure_sha256"],
+            canonical_call=dict(arguments=dict(structure_path=args["poscar_path"])),
+        )
+    binding = dict(items=items, blocked={}, handoff_sha256=request.screen_request.expected_file_sha256)
+    options = _PreviewSettings(workdir=str(project), task_family="static",
+                               periodic_boundary_flags=screen["static_preview"]["periodic_boundary_flags"],
+                               kpoints=screen["static_preview"]["kpoints"])
+    parsed = stream_static_observations(project, binding, options, request.static_results)
+    blocked = dict(parsed["blocked"])
+    counts = Counter(row["xml_sha256"] for row in parsed["observations"].values())
+    energies = {}
+    for key, label in parsed["observations"].items():
+        if reason := reference_exclusion(rows[key]):
+            blocked[key] = reason
+        elif counts[label["xml_sha256"]] > 1:
+            blocked[key] = "static_label_duplicate_xml"
+        elif not request.expected_settings_hash:
+            blocked[key] = "review_static_settings_hash"
+        elif request.expected_settings_hash != label["settings_hash"]:
+            blocked[key] = "static_label_settings_mismatch"
+        elif key not in confirmed:
+            blocked[key] = "screen_validity_not_confirmed"
+        else:
+            energies[key] = label["total_ev"]
+            rows[key].update(valid=True, dft_ev=label["total_ev"])
+    audit = screening(screen)
+    if audit.get("energy_conflict_count"):
+        raise ValueError("incompatible_screen_energy_convention")
+    observed = top_k_with_ties(energies, screen["k"], screen["degeneracy_ev"])
+    return dict(
+        static_observations=parsed, blocked=blocked, expected_settings_hash=request.expected_settings_hash,
+        candidates=list(rows.values()), audit=audit, validity_rule=screen["validity_rule"],
+        observed_top_k_outside_kept=sorted(key for key in observed if not rows[key]["kept"]),
+        review_only=True, training_performed=False,
+        scope="Observed subset only, not full-pool recall. Caller confirms validity against the frozen rule. "
+              "Task IDs are declared candidate IDs; XML identity and geometry do not authenticate execution.",
+    )
 
 
 def _poscar_preview(
