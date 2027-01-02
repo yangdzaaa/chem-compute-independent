@@ -84,7 +84,7 @@ def analysis(tmp_path_factory):
                 return call_mcp_tool(process, tool, arguments, next(ids))
             if tool == "spectroscopy_broaden_ir":
                 return invoke("chem_compute_call_tool", server="spectroscopy", tool=tool, arguments=kw)
-            if tool in {"gaussian_render_qst2", "gaussian_gate_transition_state"}:
+            if tool in {"gaussian_render_qst2", "gaussian_gate_transition_state", "gaussian_compare_electronic_states"}:
                 return invoke("chem_compute_call_tool", server="gaussian", tool=tool, arguments=kw)
             if tool not in schemas:
                 other = invoke("chem_compute_list_tools", server="visualization", tool=tool, detail="input")
@@ -11610,3 +11610,65 @@ def test_gaussian_endpoint_to_independent_orca_single_point_preview(analysis):
     assert "export_template" not in ask()["analysis_handoff"]
     log.write_text(opt + "--Link1--\n" + opt)
     assert ask()["analysis_handoff"]["reason"] == "select_gaussian_optimization_segment"
+
+
+def test_existing_single_point_geometry_audit(analysis):
+    from pathlib import Path
+
+    root, call = analysis
+    log = root / "first.log"
+    log.write_bytes((Path(__file__).parent / "fixtures/reference_state_calibration/h2_thermo_41472.log").read_bytes())
+    # Synthetic rotated H2 SP for the public two-segment Gaussian archive.
+    point = root / "second.out"
+    point.write_text("""! HF STO-3G SP TightSCF NoAutoStart
+Total Charge Charge .... 0
+Multiplicity Mult .... 1
+Number of Electrons NEL .... 2
+Hartree-Fock type HFTyp .... RHF
+CARTESIAN COORDINATES (ANGSTROEM)
+--------------------------------
+H 1 0 0
+H 1.712236 0 0
+
+*** SCF CONVERGED AFTER 5 CYCLES ***
+FINAL SINGLE POINT ENERGY -1.10
+****ORCA TERMINATED NORMALLY****
+""")
+
+    def ask(question):
+        return call(tool="chem_compute_research_orchestrate", research_question=question,
+                    available_resources=dict(local_outputs={"B": point.name, "A": log.name}))
+
+    result = ask("第二份单点用的是第一份优化后的结构吗?")
+    assert not result["side_effects_executed"]
+    h = result["analysis_handoff"]
+    assert not h["comparison_performed"]
+    request = h["summary_request"]
+    rows = {r["path"]: r for r in call(**request)["rows"]}
+    assert rows[log.name]["segment"] == 1 and "Freq" in rows[log.name]["route"]
+    for source in request["parameters"]["sources"]:
+        source["segment_index"] = 0
+    rows = {r["path"]: r for r in call(**request)["rows"]}
+    assert rows[log.name]["optimization_converged"] and "Opt" in rows[log.name]["route"]
+    assert "SP" in rows[point.name]["route"]
+    doc = call(**h["import_template"], engine="gaussian", source_path=log.name, segment_index=0)["document"]
+    assert doc["source"]["sha256"] == rows[log.name]["sha256"]
+    xyz = call(**h["export_template"], document=doc, output_path="reference-h2.xyz",
+               parameters=dict(frame_index=len(doc["data"]["atomcoords"]) - 1))
+    check = h["verification_template"]
+    for item in check["arguments"]["candidates"]:
+        source = item["source"]
+        row = rows[source["path"]]
+        assert source["engine"] == row["engine"] and "role" not in source
+        item.update(charge=0, multiplicity=1)
+        source.update(role="optimization" if source["path"] == log.name else "single_point",
+                      sha256=row["sha256"], segment_index=row["segment"])
+    report = call(tool=check["tool"], project_root=str(root), **check["arguments"],
+                  geometry_path=xyz["path"], geometry_sha256=xyz["sha256"],
+                  model=dict(method="HF", basis="STO-3G", environment="gas", reference="RHF"),
+                  max_rmsd_angstrom=.0001, spin_tolerance=.05)
+    assert report["call_status"] == "ok", report
+    report = report["result"]
+    assert all(c["status"] == "verified" and c["source"]["rmsd_angstrom"] < 1e-8 for c in report["candidates"])
+    assert not report["comparable_pairs"]
+    assert "verification_template" not in ask("换 ORCA 做单点,不再优化").get("analysis_handoff", {})

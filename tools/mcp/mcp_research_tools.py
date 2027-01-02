@@ -427,6 +427,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         _peak_redraw,
         _peak_shift_inventory,
         _population_ir_review,
+        _single_point_geometry_audit,
         _smiles_conformer_ir,
         _vibration_stability_review,
         _water_order_review,
@@ -447,6 +448,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     question = request.research_question.casefold()
     imaginary = _imaginary_mode_review(question) and "spectroscopy" in plan.research_task_kinds
     inventory = _molecular_output_inventory(question) and "quantum_output_analysis" in plan.research_task_kinds
+    sp_audit = inventory and _single_point_geometry_audit(question)
     minima = inventory and _minimum_population_inventory(question)
     identity = not minima and _optimized_conformer_review(question)
     stability = identity or (not minima and _vibration_stability_review(question))
@@ -482,6 +484,9 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         return None
     if transfer and (len(sources) != 1 or "engine" in scope
                      or re.search(r"(?:别|勿|不|不要|禁止)\s*(?:读|打开|分析|使用)", question)):
+        return None
+    if sp_audit and (len(sources) != 2 or not all(isinstance(v, str) for v in sources.values())
+                     or len({Path(v) for v in sources.values()}) != 2 or "parameters" in scope):
         return None
     shared_irc = irc and (len(sources) == 1 or set(sources) == {"irc", "reactant", "product"})
     if irc and not shared_irc and not candidate_gap and set(sources) != {"forward", "reverse", "reactant", "product"}:
@@ -519,7 +524,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     pair_ir = distinguish_ir and re.search(r"[两二2]种构象|\btwo conformers\b", question)
     peak_identity = (kind == "spectroscopy" and len(sources) == 2 and _peak_identity_review(question)
                      and any(isinstance(v, str) and v.lower().endswith(".csv") for v in sources.values()))
-    if batch and not (irc or reuse or minima or thermal_ir or pair_ir or peak_identity) and not re.search(
+    if batch and not (irc or reuse or minima or sp_audit or thermal_ir or pair_ir or peak_identity) and not re.search(
         r"分别|逐个|逐份|逐一|各自|这些|多份|一批|批量|所有|哪些文件|比较|对比|[两二三四五六七八九十0-9][份个]|"
         r"\b(?:each|these|both|compare|separately|logs|outputs|files)\b", question,
     ):
@@ -850,6 +855,32 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                 "sources": recognized, "include_thermal_sources": True, "detail": "compact",
             }},
         }
+        if sp_audit:
+            handoff["next_action"] = (
+                "按 summary_request 逐份核实引擎、路径、sha256、段号、终止和优化收敛,确认哪段是优化、哪段是单点,"
+                "不按文件顺序猜角色。多段摘要可能只见末段频率,用 sources[].segment_index 分段复查。"
+                "给 import_template 补 engine、source_path 和优化段 segment_index,核实末帧、原子顺序及 Å。"
+                "获准后用 export_template 加 document、新 output_path 和 parameters.frame_index 导出该帧。"
+                "用 verification_template 核对两个来源各自相对该帧的 rmsd_angstrom 与 blockers,检查能量对应帧。"
+                "电荷、自旋、基组、方法、溶剂及同位素另核;几何一致不证明来源或能量可比,模型不同也不等于几何不同。"
+            )
+            if len(recognized) == 2:
+                handoff["import_template"] = dict(operation="import")
+                handoff["export_template"] = dict(operation="export_data", format="xyz")
+                handoff["verification_template"] = dict(
+                    server="gaussian", tool="gaussian_compare_electronic_states",
+                    arguments=dict(candidates=[dict(id=f"log-{i}", source=dict(engine=r["engine"], path=r["path"]))
+                                               for i, r in enumerate(recognized)]),
+                    required_model_fields=["method", "basis", "environment"],
+                    required_source_fields=["sha256", "segment_index", "role"],
+                    roles=["optimization", "single_point"],
+                    required_candidate_fields=["charge", "multiplicity"],
+                    required_arguments=["project_root", "geometry_path", "geometry_sha256", "model",
+                                        "spin_tolerance", "max_rmsd_angstrom"],
+                )
+            else:
+                handoff["next_action"] = "先用 summary_request 核对已识别来源,补齐未识别或不可读的文件后再查几何。"
+            return handoff
         if mixed_population and not minima:
             if len(recognized) == len(sources) == 2:
                 handoff["summary_request"]["parameters"]["conformer_identity_review"] = True

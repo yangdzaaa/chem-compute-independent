@@ -946,8 +946,23 @@ def _mixed_population_inventory(goal: str) -> bool:
     )
 
 
+def _single_point_geometry_audit(goal: str) -> bool:
+    """Existing SP provenance, not a request to generate the next calculation."""
+    return bool(
+        re.search(r"单点|\bsingle[- ]point\b", goal)
+        and re.search(r"优化|\boptimi[sz]ed\b", goal)
+        and re.search(r"结构|几何|构型|构象|\b(?:geometry|structure)\b", goal)
+        and re.search(r"用的是|是否(?:沿用|使用|相同|一致)|是不是同一|一致吗|相同吗|"
+                      r"\b(?:did .{0,50}use|used|match(?:es)?)\b", goal)
+        and not re.search(r"(?:换|改用|准备|生成|再做|重算|提交).{0,24}单点|vasp|分子动力学", goal)
+        and not _new_quantum_run_requested(goal)
+    )
+
+
 def _molecular_output_inventory(goal: str) -> bool:
     """Inspect old molecular outputs before deciding on a calculation or comparison."""
+    if _single_point_geometry_audit(goal):
+        return True
     return _minimum_population_inventory(goal) or _mixed_population_inventory(goal) or bool(
         re.search(r"分子计算|量化计算|量子化学|分子量化|\b(?:gaussian|orca|molecular calculations?)\b", goal)
         and re.search(r"以前|已有|原来|之前|旧|文件|日志|输出|\b(?:existing|previous|files?|logs?|outputs?)\b", goal)
