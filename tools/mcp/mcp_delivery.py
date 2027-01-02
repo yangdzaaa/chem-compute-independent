@@ -501,10 +501,23 @@ def _md_observations(tool: object, result: dict) -> dict:
         ), 256)
         runs = result.get("replicas")
         if isinstance(runs, list) and 0 < len(runs) <= 8:
-            summary["replicas"] = [
-                _pick(row, ("seed", "last_step", "reused_segments", "new_segments"), 32)
-                for row in runs if isinstance(row, dict)
-            ]
+            replicas = []
+            for row in runs:
+                if not isinstance(row, dict):
+                    continue
+                replica = _pick(row, ("seed", "last_step", "reused_segments", "new_segments"), 32)
+                if isinstance(diag := row.get("minimization_diagnostic"), dict) and diag:
+                    replica["minimization_diagnostic"] = _pick(diag, (
+                        "raw_max_force_kj_mol_nm", "requested_max_force_kj_mol_nm",
+                        "max_relative_constraint_error", "constraint_tolerance",
+                        "constraints_within_tolerance", "tangent_max_force_kj_mol_nm", "scope",
+                    ), 192, budget=512)
+                replicas.append(replica)
+            summary["replicas"] = replicas
+            if any(r.get("minimization_diagnostic") for r in replicas):
+                from chem_compute_md.openmm_run import minimization_action
+
+                summary["next_action"] = minimization_action(replicas)
         return summary
     if tool == "md_analysis_energy_table" and result.get("source_engine") == "openmm":
         summary = _pick(result, (
@@ -585,6 +598,10 @@ def _receipt_summary(data: dict[str, object]) -> dict[str, object]:
         summary["result"] = _batch_failures(result, budget=1024)
     elif isinstance(result, dict) and _evidence_gap(result):
         summary["result"] = _gap_summary(result)
+        if data.get("canonical_tool") == "md_engine_openmm_run":
+            observed = _md_observations(data["canonical_tool"], result)
+            if any(r.get("minimization_diagnostic") for r in observed.get("replicas", [])):
+                summary["result"].update(observed)
     elif (
         data.get("canonical_tool") == "md_system_preflight"
         and isinstance(result, dict) and result.get("warnings")

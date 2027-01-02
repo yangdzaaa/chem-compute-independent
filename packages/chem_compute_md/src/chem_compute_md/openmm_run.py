@@ -1109,8 +1109,38 @@ def _gro_pin(run):
     )
 
 
+def minimization_action(runs):
+    """Also used when rendering old partial receipts with generic resume advice."""
+    failures = [r["minimization_diagnostic"] for r in runs if r.get("minimization_diagnostic")]
+    if len(failures) != len(runs):
+        return (
+            "Raw force rejected minimization for diagnosed seeds; no checkpoint for those seeds. "
+            "Check constraint errors and tangent residuals. Review other seeds separately; "
+            "preserve their checkpoints."
+        )
+    prefix = "Raw force rejected minimization; no checkpoint to resume. "
+    if not all(d.get("constraints_within_tolerance") is True for d in failures):
+        return prefix + "Check constraint lengths, initial geometry and topology before interpreting forces."
+    if all(
+        isinstance(d.get("tangent_max_force_kj_mol_nm"), (float, int))
+        and isinstance(d.get("requested_max_force_kj_mol_nm"), (float, int))
+        and 0 <= d["tangent_max_force_kj_mol_nm"] <= d["requested_max_force_kj_mol_nm"]
+        for d in failures
+    ):
+        return prefix + (
+            "Small tangent residual: review forces normal to constraints and the raw-force criterion. "
+            "Not convergence or permission to change the threshold."
+        )
+    return prefix + (
+        "Check contacts and tangent forces. If still high, compare a larger minimization "
+        "iteration budget at unchanged threshold in a fresh directory."
+    )
+
+
 def _production_action(runs, target, segment_steps):
     """A segment budget cannot extend the protocol recorded in a checkpoint."""
+    if any(row.get("minimization_diagnostic") for row in runs):
+        return minimization_action(runs)
     if any("error" in row for row in runs):
         return (
             "Check replica errors and the original inputs, seed and protocol. Changing "

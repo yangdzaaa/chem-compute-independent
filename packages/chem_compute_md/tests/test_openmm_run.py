@@ -1735,3 +1735,53 @@ def test_rigid_triplet_diagnostic_is_not_a_relaxed_force_gate():
     assert _rigid_triplet_diagnostic(sim, forces, 10) is None
     system.setConstraintParameters(5, 2, 5, 0.1)
     assert _rigid_triplet_diagnostic(sim, forces, 10) is None
+
+
+def test_minimization_text_receipt_keeps_partial_status_and_original_record(monkeypatch):
+    import json
+
+    from chem_compute_md.openmm_run import _production_action
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools" / "mcp"))
+    from mcp_delivery import _short_reply, bounded_reply
+
+    diag = dict(
+        raw_max_force_kj_mol_nm=1000.0, requested_max_force_kj_mol_nm=10.0,
+        max_relative_constraint_error=1e-8, constraint_tolerance=1e-5,
+        constraints_within_tolerance=True, tangent_max_force_kj_mol_nm=20.0,
+        scope="projection only",
+    )
+    failed = dict(seed=11, complete=False, error="rejected", minimization_diagnostic=diag)
+    runs = [failed]
+    old = dict(
+        status="partial", source_mode="real.local", blockers=["original"],
+        scientific_qualification_passed=False, can_promote_to_success=False,
+        replicas=runs, next_action="Verify with max_segments=0", padding="x"*1500,
+    )
+
+    def summary():
+        data = dict(canonical_tool="md_engine_openmm_run", status="partial", result=old)
+        original = json.dumps(data)
+        reply = bounded_reply(_short_reply(data, data, False))
+        assert json.dumps(reply.structuredContent) == original
+        view = json.loads(reply.content[0].text)["result"]
+        assert view["blockers"] == ["original"] and view["status"] == "partial"
+        assert not view["can_promote_to_success"] and not view["scientific_qualification_passed"]
+        assert view["next_action"] == _production_action(runs, 24, 8)
+        assert "max_segments" not in view["next_action"]
+        assert view["replicas"][0]["minimization_diagnostic"] == diag
+        return view
+
+    assert "iteration budget" in summary()["next_action"]
+    diag["tangent_max_force_kj_mol_nm"] = 1.5
+    assert "Not convergence" in summary()["next_action"]
+    diag.pop("tangent_max_force_kj_mol_nm")
+    diag.update(constraints_within_tolerance=False, max_relative_constraint_error=0.01)
+    assert "topology" in summary()["next_action"]
+    runs.append(dict(seed=13, last_step=16, reused_segments=1, new_segments=0))
+    mixed = summary()
+    assert "preserve their checkpoints" in mixed["next_action"]
+    assert mixed["replicas"][1] == runs[1]
+    runs.pop(0)
+    data = dict(canonical_tool="md_engine_openmm_run", status="partial", result=old)
+    assert "replicas" not in json.loads(bounded_reply(_short_reply(data, data, False)).content[0].text)["result"]
