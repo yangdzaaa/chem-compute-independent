@@ -107,6 +107,7 @@ def test_project_facade_mlip_batch_preview_uses_valid_lease_without_remote_execu
         manifest_path=manifest_path,
         task_id="mlip-preview",
     )
+    arguments["structure_sha256"] = ["b" * 64, "a" * 64]
     arguments["execute"] = False
 
     with execution_mode_scope("assist"):
@@ -126,6 +127,7 @@ def test_project_facade_mlip_batch_preview_uses_valid_lease_without_remote_execu
     assert call["arguments"]["project_lease_path"] == str(lease["lease_path"])
     assert call["arguments"]["manifest_path"] == manifest_path
     assert call["arguments"]["structures"] == arguments["structures"]
+    assert call["arguments"]["structure_sha256"] == arguments["structure_sha256"]
 
 
 def test_project_facade_mlip_batch_executes_once_and_resumes_by_manifest_path(

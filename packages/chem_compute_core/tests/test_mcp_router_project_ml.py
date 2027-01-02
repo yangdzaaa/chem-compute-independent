@@ -870,3 +870,67 @@ def test_compute_router_project_facade_routes_non_vasp_status_and_ml_collect(
         ("mlip", "mlip_collect_batch_results"),
     ]
     assert delegated[-1]["arguments"]["dry_run"] is True
+
+
+def test_project_ml_batch_pins_survive_submit_reopen_and_history(monkeypatch, tmp_path):
+    server = load_chem_mcp_server()
+    calls = []
+    review = {
+        "status": "unverified", "failure_class": "mlip_batch_structure_digest_mismatch",
+        "structure_index_zero_based": 1,
+    }
+
+    def delegate(**kwargs):
+        calls.append(kwargs)
+        return router_stub_result(server, kwargs, {
+            "status": "partial",
+            "result": {"status": "partial", "historical_status": "completed", "structure_file_review": review},
+        } if kwargs["tool"] != "mlip_submit_batch" else {"status": "dry_run"})
+
+    monkeypatch.setattr(load_mcp_module("mcp_project_adapters"), "lifecycle_delegate_tool", delegate)
+    batch = {
+        "engine": "ml", "backend": "remote", "target": "fixture-target",
+        "project_root": str(tmp_path), "task_id": "batch-pin",
+        "manifest_path": "/remote/project/batch.json", "execute": False,
+    }
+    new = {"structures": ["/remote/project/z.xyz", "/remote/project/a.xyz"],
+           "structure_sha256": ["b" * 64, "a" * 64]}
+    saved = {"manifest_sha256": "c" * 64}
+    specs = {tool.name: tool for tool in server.build_tools("compute").values()}
+    for action, tool, extra in [
+        ("submit", "mlip_submit_batch", new),
+        ("submit", "mlip_submit_batch", saved),
+        ("status", "mlip_batch_status", saved),
+        ("collect", "mlip_collect_batch_results", saved),
+    ]:
+        name = f"chem_compute_project_{action}"
+        payload = {**batch, **extra}
+        assert not server.validate_mcp_arguments(specs[name].input_schema, payload)
+        result = getattr(server, name)(payload)
+        assert calls and calls[-1]["tool"] == tool, result
+        delegated = calls[-1]["arguments"]
+        for key, value in extra.items():
+            assert delegated.get(key) == value, delegated
+            assert key in specs[name].input_schema["properties"]
+        if action != "status":
+            assert delegated["dry_run"]
+        if action in ("status", "collect"):
+            assert result["status"] == "partial"
+            assert result["structure_file_review"] == review
+            assert result["historical_status"] == "completed"
+    assert len(calls) == 4
+
+    for bad in [
+        {"structure_sha256": ["a" * 64]},
+        {**new, "structure_sha256": ["a" * 64]},
+        {**new, **saved},
+        {**saved, "submit_arguments": {"manifest_sha256": "d" * 64}},
+        {"parameters": saved},
+        {**saved, "backend": "local"},
+    ]:
+        result = server.chem_compute_project_submit({**batch, **bad})
+        assert result["status"] == "blocked", result
+    assert len(calls) == 4
+
+    check = load_mcp_module("mcp_project_context")._project_facade_remote_ml_manifest_error
+    assert check({"engine": "md", **saved, **new}, backend="remote", action="submit") is None

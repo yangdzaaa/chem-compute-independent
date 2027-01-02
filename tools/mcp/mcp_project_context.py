@@ -423,17 +423,41 @@ def _project_facade_remote_ml_manifest_error(
     backend: str,
     action: str,
 ) -> JsonDict | None:
-    """Reject ambiguous manifest paths before remote ML calls."""
+    """Reject ambiguous manifest paths and file pins before remote ML calls."""
 
-    if str(backend).lower() == "local":
+    if normalize_engine_name(arguments.get("engine")) != "ml":
         return None
-    manifest_value: object = arguments.get("manifest_path")
-    nested_key = f"{action}_arguments"
-    if action in {"submit", "collect"} and isinstance(arguments.get(nested_key), dict):
-        nested = arguments[nested_key]
-        if "manifest_path" in nested:
-            manifest_value = nested["manifest_path"]
-    manifest_path = optional_string(manifest_value)
+
+    nested = arguments.get(f"{action}_arguments")
+    nested = nested if action in {"submit", "collect"} and isinstance(nested, dict) else {}
+    manifest_path = optional_string(nested.get("manifest_path", arguments.get("manifest_path")))
+    # Check before composing aliases: nested overrides must not silently replace a pin.
+    keys = {"structure_sha256", "manifest_sha256"}
+    for supplied in (arguments, nested):
+        params = supplied.get("parameters")
+        if isinstance(params, dict) and keys.intersection(params):
+            return {"status": "blocked", "blockers": ["mlip_batch_digest_outside_parameters_required"]}
+    local = str(backend).lower() == "local"
+    if keys.intersection(arguments) or keys.intersection(nested):
+        if local or not manifest_path:
+            return {"status": "blocked", "blockers": ["mlip_batch_digest_requires_remote_manifest"]}
+        for key in ("manifest_path", "structures", "structure_sha256", "manifest_sha256"):
+            if key in arguments and key in nested and arguments[key] != nested[key]:
+                return {"status": "blocked", "blockers": [f"mlip_batch_argument_conflict:{key}"]}
+        batch = {**arguments, **nested}
+        if "manifest_sha256" in batch:
+            digest = batch["manifest_sha256"]
+            if not isinstance(digest, str) or not re.fullmatch("[a-f0-9]{64}", digest):
+                return {"status": "blocked", "blockers": ["mlip_batch_manifest_sha256_invalid"]}
+            if action == "submit" and "structures" in batch:
+                return {"status": "blocked", "blockers": ["digest_requires_saved_manifest"]}
+        if "structure_sha256" in batch:
+            from chem_compute_ml.mlip_runtime import _invalid_batch_pins
+
+            if action != "submit" or not batch.get("structures") or _invalid_batch_pins(batch):
+                return {"status": "blocked", "blockers": ["mlip_batch_structure_sha256_invalid"]}
+    if local:
+        return None
     if not manifest_path:
         return None
     if "\\" in manifest_path:
@@ -717,6 +741,12 @@ def _project_facade_projection(
         execution_performed = execution_performed or remote_execution.get("status") == "completed"
     mode = active_execution_mode() or configured_execution_mode()
     extra_payload = dict(extra or {})
+    if engine == "ml" and action in {"status", "collect"}:
+        batch = job_context.get("result")
+        if isinstance(batch, dict) and "structure_file_review" in batch:
+            extra_payload["structure_file_review"] = batch["structure_file_review"]
+            if "historical_status" in batch:
+                extra_payload["historical_status"] = batch["historical_status"]
     if action == "submit":
         job_id = _project_submission_job_id(job_context)
         reused = raw_status == "already_running" or job_context.get("submission_reused") is True

@@ -80,6 +80,8 @@ def _project_facade_ml_call(*, action, arguments, delegate, filter_arguments):
             if tool == "mlip_batch_status"
             else {"target": arguments.get("target")}
         )
+        if "manifest_sha256" in arguments:
+            call_arguments["manifest_sha256"] = arguments["manifest_sha256"]
         return delegate(server="mlip", tool=tool, arguments=call_arguments)
     if action in {"submit", "collect"}:
         tool = "mlip_submit_batch" if action == "submit" else "mlip_collect_batch_results"
@@ -97,9 +99,12 @@ def _project_facade_ml_call(*, action, arguments, delegate, filter_arguments):
             "target": arguments.get("target"),
             "dry_run": _project_facade_dry_run(arguments),
         }
+        if "manifest_sha256" in arguments:
+            call_arguments["manifest_sha256"] = arguments["manifest_sha256"]
         if action == "submit":
-            if "structures" in arguments:
-                call_arguments["structures"] = arguments["structures"]
+            for key in ("structures", "structure_sha256"):
+                if key in arguments:
+                    call_arguments[key] = arguments[key]
             parameters = arguments.get("parameters")
             parameters = parameters if isinstance(parameters, dict) else {}
             for key in ("model", "operation", "weight_ref", "steps", "fmax", "task"):

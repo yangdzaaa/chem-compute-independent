@@ -634,6 +634,10 @@ def project_prepare_tools(_handlers, StructureScreeningWorkflowRequest) -> list[
 def project_action_tools(_handlers, native_output_definitions, native_output_schema, project_source_attestation_definitions, project_source_attestation_schema) -> list[ToolSpec]:
     from project_status_overview_anomalies import ANOMALY_REASONS
 
+    mlip_manifest_digest = {
+        "type": "string", "pattern": "^[a-f0-9]{64}$",
+        "description": "Remote MLIP task only: expected SHA-256 of the saved manifest. Omit for a new batch.",
+    }
     return [
         ToolSpec(
             name="chem_compute_project_status",
@@ -711,6 +715,7 @@ def project_action_tools(_handlers, native_output_definitions, native_output_sch
                         "description": "In overviews, use the explicit timeout to obtain native VASP evidence or bounded logs from matched Gaussian, ORCA, GROMACS or recorded native LAMMPS jobs. An unchanged file version can reuse parsed evidence."},
                     "require_authenticated_source": {"type": "boolean"},
                     "manifest_path": {"type": "string"},
+                    "manifest_sha256": dict(mlip_manifest_digest),
                     "execute": {"type": "boolean", "default": True},
                     "execution_mode": {
                         "type": "string",
@@ -812,6 +817,12 @@ def project_action_tools(_handlers, native_output_definitions, native_output_sch
                     "project_lease_path": {"type": "string", "description": "Existing project lease whose target, operation, paths and explicit resource scope authorize this request."},
                     "lease_id": {"type": "string"},
                     "manifest_path": {"type": "string"},
+                    "manifest_sha256": dict(mlip_manifest_digest),
+                    "structure_sha256": {
+                        "type": "array", "minItems": 1, "items": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+                        "description": "New remote MLIP batch only: one complete file digest per structures entry, "
+                                       "in the same order. Preview does not verify bytes; reopen with manifest_sha256.",
+                    },
                     "structures": {
                         "type": "array",
                         "minItems": 1,
@@ -924,6 +935,7 @@ def project_action_tools(_handlers, native_output_definitions, native_output_sch
                         "project_lease_path": {"type": "string"},
                         "lease_id": {"type": "string"},
                         "manifest_path": {"type": "string"},
+                        "manifest_sha256": dict(mlip_manifest_digest),
                         "logical_task_id": {"type": "string"},
                         "parameters": {"type": "object"},
                         "resources": {"type": "object"},
