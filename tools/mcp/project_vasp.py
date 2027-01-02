@@ -10,10 +10,12 @@ import posixpath
 import re
 import subprocess
 from collections.abc import Callable
+from contextlib import nullcontext
 from functools import wraps
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+from chem_compute_core.file_lock import project_file_lock
 from chem_compute_core.recovery_receipts import (
     submission_requires_reconciliation as _requires_reconciliation,
 )
@@ -1614,19 +1616,32 @@ class _ProjectVaspActions:
                 "warnings": [warning], "blockers": [warning], "submission_performed": False,
                 "next_action": "review_displacement_axes", "incar_preview": annotated_incar,
             }
-        if values.get("execute") is not True:
-            preview = {}
-            if next_stage == "static":
-                # The relaxation receipt covers CONTCAR, not the velocity-free
-                # bytes the child will use. This preview creates no child record.
-                preview["static_preview"] = {
-                    "parent_task_id": record["task_id"],
-                    "parent_calculation_id": record.get("calculation_id"),
-                    "parent_record_ref": task_record_ref(record) if record.get("event_id") else None,
-                    "source_binding": "retained_collection" if binding is not None else "local_workdir",
-                    "source_contcar_sha256": assessment["input_sha256"][str(geometry)],
-                    "planned_poscar_sha256": hashlib.sha256(data["POSCAR"]).hexdigest(),
+        pinned = "expected_static_preview" in arguments
+        preview = {}
+        if next_stage == "static" and (pinned or values.get("execute") is not True):
+            # Compare the very same bytes that will be written below. A velocity
+            # change can affect the source digest without changing the POSCAR.
+            preview["static_preview"] = {
+                "parent_task_id": record["task_id"],
+                "parent_calculation_id": record.get("calculation_id"),
+                "parent_record_ref": task_record_ref(record) if record.get("event_id") else None,
+                "source_binding": "retained_collection" if binding is not None else "local_workdir",
+                "source_contcar_sha256": assessment["input_sha256"][str(geometry)],
+                "planned_poscar_sha256": hashlib.sha256(data["POSCAR"]).hexdigest(),
+            }
+        if pinned:
+            expected = arguments["expected_static_preview"]
+            actual = preview.get("static_preview")
+            if (not actual or not isinstance(expected, dict) or expected.keys() != actual.keys()
+                    or not all(isinstance(v, str) and v for v in expected.values())):
+                raise ValueError("invalid_expected_static_preview")
+            if expected != actual:
+                return {
+                    "status": "blocked", "blockers": ["static_preview_changed"],
+                    "changed_fields": sorted(k for k in actual if expected[k] != actual[k]),
+                    "submission_performed": False, "next_action": "review",
                 }
+        if values.get("execute") is not True:
             return {
                 "status": "planned",
                 "assessment": assessment,
@@ -1637,14 +1652,24 @@ class _ProjectVaspActions:
                 "missing_incar_parameter_reasons": missing,
                 "submission_performed": False,
             }
-        destination.mkdir(parents=True, exist_ok=False)
-        for name, content in data.items():
-            write_new_bytes(destination / name, content)
-        save_task_event(
-            next_values, action="prepare", result={"status": "stage_inputs_prepared", "job_ids": [],
-                "lineage": {"parent_task_id": values["task_id"], "parent_calculation_id": record.get("calculation_id"),
-                            "reason": "stage_transition:" + next_stage}}
-        )
+        # Serialize the last parent check with project event writers. Child
+        # creation still requires a fresh directory and a distinct task ID.
+        lock = project_file_lock(task_directory(values)[0] / "events") if pinned else nullcontext()
+        with lock:
+            if pinned:
+                if (latest_task(values) or {}).get("event_id") != record["event_id"]:
+                    raise ValueError("task_context_changed_during_operation")
+                if latest_task(next_values):
+                    raise ValueError("new_task_identity_required")
+            destination.mkdir(parents=True, exist_ok=False)
+            for name, content in data.items():
+                write_new_bytes(destination / name, content)
+            save_task_event(
+                next_values, action="prepare", result={"status": "stage_inputs_prepared", "job_ids": [],
+                    "lineage": {"parent_task_id": values["task_id"], "parent_calculation_id": record.get("calculation_id"),
+                                "reason": "stage_transition:" + next_stage}},
+                expected_record={} if pinned else None,
+            )
         result = {
             "status": "stage_inputs_prepared",
             "assessment": assessment,
@@ -2195,7 +2220,8 @@ def _project_vasp_action_tools(actions):
             "chem_compute_project_advance",
             "Assess collected outputs and prepare/optionally submit the next static or local-frequency stage. "
             "For a planned static, compare static_preview parent IDs and planned_poscar_sha256 "
-            "with existing child records before preparing. local_workdir is not a retained transfer. "
+            "with existing child records before preparing. Pass static_preview unchanged as expected_static_preview "
+            "to pin the reviewed parent and geometry. local_workdir is not a retained transfer. "
             "Incompatible displacement axes warn on preparation and block automatic submission. "
             "If next_action=reconcile, check next_task.task_id before any retry.",
             object_schema(
@@ -2206,6 +2232,12 @@ def _project_vasp_action_tools(actions):
                     "source_dir": {"type": "string"},
                     "stage": {"type": "string", "enum": ["relax", "static"]},
                     "stage_incar_overrides": {"type": "object"},
+                    "expected_static_preview": {
+                        "type": "object",
+                        "description": "Copy the entire static_preview from execute=false. Re-preview on any "
+                                       "change. A changed source_contcar_sha256 alone need not mean changed geometry. "
+                                       "This checks the parent and structures only, not method settings or permission.",
+                    },
                     "parameter_reasons": {
                         "type": "object",
                         "additionalProperties": {"type": "string"},

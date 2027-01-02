@@ -500,7 +500,9 @@ def test_public_collected_source_reaches_actual_assessment_and_continuation(
     assert missing["blockers"] == ["missing_incar_parameter_reasons"]
     assert set(missing["missing_incar_parameter_reasons"]) == set(STATIC_PARAMETER_REASONS)
     assert not destination.exists()
-    prepared = _public(case, "advance", continuation | {"execute": True, "submit_next": False})
+    # Keep the unpinned legacy path covered as well as exact receipt replay.
+    pin = {"expected_static_preview": link} if case.layout == "outputs" else {}
+    prepared = _public(case, "advance", continuation | pin | {"execute": True, "submit_next": False})
     assert prepared["status"] == "stage_inputs_prepared", prepared
     assert not prepared["submission_performed"]
     assert (destination / "POSCAR").read_bytes() == case.final_geometry
@@ -845,3 +847,87 @@ def test_explicit_unbound_local_scientific_directory_cannot_advance(
     assert result["status"] == "blocked", result
     assert "scientific_source_binding_required_for_advance" in json.dumps(result)
     assert not destination.exists()
+
+
+def test_local_static_preview_rechecks_source_and_version_before_writing(project, monkeypatch):
+    from project_tasks import latest_task, save_task_event
+
+    server, args, _ = project
+    case = SimpleNamespace(server=server, mode="assist")
+    args.update(task_family="relax", remote_workdir="/scratch/project/calculations/Cu111_clean_relax_01",
+                display_name="Cu111_纯Cu_结构优化", remote_name="Cu111_clean_relax")
+    args, source = scientific_source(args, workdir=Path(args["project_root"]) / "03_计算" / "Cu111_纯Cu_结构优化_01")
+    request = {
+        "project_root": args["project_root"], "task_id": args["task_id"], "new_task_id": "static-next",
+        "new_remote_workdir": "/scratch/project/calculations/Cu111_clean_static_01",
+        "stage_incar_overrides": {"IBRION": -1, "NSW": 0, "ISTART": 0, "ICHARG": 2},
+        "parameter_reasons": STATIC_PARAMETER_REASONS, "submit_next": False,
+    }
+    preview = _public(case, "advance", request)
+    pin = preview["static_preview"]
+    target = Path(preview["next_task"]["workdir"])
+    child = dict(project_root=args["project_root"], task_id=request["new_task_id"])
+
+    def blocked(expected, *changes):
+        result = _public(case, "advance", dict(request, execute=True, expected_static_preview=expected))
+        assert result["status"] == "blocked" and not result.get("submission_performed")
+        assert not target.exists() and not latest_task(child)
+        if changes:
+            assert result["blockers"] == ["static_preview_changed"]
+            assert result["changed_fields"] == sorted(changes)
+        else:
+            assert result["blockers"] == ["invalid_expected_static_preview"]
+
+    blocked({k: v for k, v in pin.items() if k != "parent_record_ref"})
+    blocked(dict(pin, planned_poscar_sha256=[]))
+    contcar, outcar = source / "CONTCAR", source / "OUTCAR"
+    original, output = contcar.read_text(), outcar.read_text()
+    contcar.write_text(original + "\n0.1 0.2 0.3\n")
+    blocked(pin, "source_contcar_sha256")
+    contcar.write_text(original.replace("0 0 0 T T T", "0.2 0 0 T T T"))
+    outcar.write_text(output.replace("0 0 0 .04", "0.2 0 0 .04"))
+    blocked(pin, "source_contcar_sha256", "planned_poscar_sha256")
+    contcar.write_text(original)
+    outcar.write_text(output)
+    save_task_event(args, action="status", result={"status": "completed"})
+    blocked(pin, "parent_record_ref")
+
+    current = _public(case, "advance", request)["static_preview"]
+    # The event may also advance while the scientific source is being read.
+    import project_vasp
+
+    scoped = project_vasp.scoped_paths
+
+    def refresh(*values, **options):
+        result = scoped(*values, **options)
+        save_task_event(args, action="status", result={"status": "completed", "scheduler_terminal_confirmed": True})
+        assert not current["parent_record_ref"].endswith(latest_task(args)["event_id"])
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(project_vasp, "scoped_paths", refresh)
+        race = _public(case, "advance", dict(request, execute=True, expected_static_preview=current))
+        assert race["blockers"] == ["task_context_changed_during_operation"]
+        assert not target.exists() and not latest_task(child)
+
+    current = _public(case, "advance", request)["static_preview"]
+    # A later edit cannot substitute new bytes between the check and the write.
+    import chem_compute_core.file_output as output_port
+
+    write = output_port.write_new_bytes
+
+    def edit_then_write(path, content):
+        contcar.write_text("changed after review")
+        write(path, content)
+
+    monkeypatch.setattr(output_port, "write_new_bytes", edit_then_write)
+    execute = dict(request, execute=True, expected_static_preview=current)
+    made = _public(case, "advance", execute)
+    assert made["status"] == "stage_inputs_prepared" and not made["submission_performed"]
+    assert (target / "POSCAR").read_text() == original and contcar.read_text() != original
+    contcar.write_text(original)
+    save_task_event(child, action="submit", result={"status": "submitted", "job_id": "124"})
+    old = latest_task(child)
+    retry = _public(case, "advance", execute)
+    assert retry["blockers"] == ["new_task_identity_required"]
+    assert latest_task(child)["event_id"] == old["event_id"] and old["job_ids"] == ["124"]
