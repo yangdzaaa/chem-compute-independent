@@ -600,6 +600,19 @@ def test_paired_csv_keeps_ids_missing_and_common_holdout(
 
     left, right = endpoint("NOH", 4), endpoint("NHO", 3)
     assert screen(right, left)["status"] == "compared"
+    # A single panel also has two stored directions. Never require another fit to check H ownership.
+    single_panel = {k: v for k, v in frozen.items() if k != "compare_to"}
+    for expected, owner in (("compared", 3), ("endpoint_conflict", 4)):
+        result = ml(dict(single_panel, contrast_csv=csv_pin(),
+                         contrast_endpoints=[left, dict(right, hydrogen_owners_1based=[[5, owner]])]))
+        assert not result["training_executed"]
+        check = result["receipt"]["contrast_returns"]["rows"]["Au"]
+        assert check["status"] == expected
+        if owner == 3:
+            assert check["forest"]["prediction"] == candidate["extended"]["prediction"]
+        else:
+            assert check["eligible_layers"] == ["NOH"] and check["excluded_layers"] == ["NHO"]
+            assert "observed" not in check and "ridge" not in check
     lost = endpoint("NHO", 3, lost=True)
     rejected = screen(left, lost)
     assert rejected["identity_conflicts"] == ["NHO"] and "observed" not in rejected

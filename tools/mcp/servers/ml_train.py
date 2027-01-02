@@ -633,7 +633,9 @@ def tools() -> list[ToolSpec]:
                 "For relaxed returns bind contrast_endpoints to pinned VASP assessments by sample and branch; "
                 "pass the same receipts to CSV refit. If any new branch is excluded, inspect endpoint_review; "
                 "no partial fit or label edits. "
-                "Before refit, compare both archived predictions with a filled contrast_csv in review_only "
+                "For a single previous_panel with review_only and updated contrast_csv, inspect contrast_returns.rows"
+                " for eligible_layers, excluded_layers and original forest/Ridge predictions. Review budget separately."
+                " Before refit, compare both archived predictions with a filled contrast_csv in review_only "
                 "with previous_panel and compare_to, no budget; inspect contrast_comparison.returns. "
                 "For missing paired CSV branches add contrast_completion_budget={cost_unit:covered_states,"
                 "total,spent,reserved} to review_only. Read contrast_completion.selected, potential_new_pairs "
@@ -1303,7 +1305,7 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                             returns = (returned, read_table(project, returned))
                         endpoints = None
                         if "contrast_endpoints" in raw:
-                            if not returns or not baseline:
+                            if not returns:
                                 raise ValueError("contrast_endpoints_require_csv_return_review")
                             endpoints = contrast_endpoints(project, raw["contrast_endpoints"])
                         review = review_sparse_panel(parent, balance, material=material, source=content, returns=returns,

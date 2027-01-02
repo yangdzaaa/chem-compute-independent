@@ -1598,7 +1598,7 @@ def contrast_endpoint_review(
 
 
 def _review_returns(
-    panel: JsonDict, comparison: JsonDict, source: tuple[ContrastCsv, bytes],
+    panel: JsonDict, comparison: JsonDict | None, source: tuple[ContrastCsv, bytes],
     endpoints: dict[tuple[str, str], JsonDict] | None,
 ) -> JsonDict:
     """Validate the exact training delta before refit, not against regenerated fold predictions."""
@@ -1607,13 +1607,19 @@ def _review_returns(
                             features=panel["features"], seed=panel["seed"], trees=panel["trees"])
     raw, audit = expand_contrast_csv(request, source[1], panel)
     labels = {layer["key"]: {r["sample_id"]: r["label"] for r in layer["observations"]} for layer in raw["layers"]}
+    if comparison is None:
+        forecasts = _unlabelled_contrasts(panel, None, None)
+        models = ("forest", "ridge")
+    else:
+        forecasts = comparison.get("unlabelled", {})
+        models = ("baseline", "extended")
     returns: JsonDict = {}
     gaps = {g["sample_id"]: g for g in panel["table_audit"]["missing_branches"]}
     numbers = {sid: n for n, sid in enumerate(audit["record_sample_ids"], 2)}
     review = contrast_endpoint_review(panel, audit, endpoints) if endpoints is not None else None
     for sid in sorted({entry["sample_id"] for entry in audit["added"]}):
         gap = gaps[sid]
-        forecast = comparison.get("unlabelled", {}).get(sid)
+        forecast = forecasts.get(sid)
         values = {k: layer[sid] for k, layer in labels.items() if sid in layer}
         row = returns[sid] = dict(
             sample_id=sid, material_id=gap["material_id"], reaction_context=gap["reaction_context"],
@@ -1634,7 +1640,7 @@ def _review_returns(
             row.update(status="no_paired_prior_predictions")
             continue
         row.update(status="compared")
-        for key in ("baseline", "extended"):
+        for key in models:
             pred = forecast[key]
             sign = pred["direction"]
             row[key] = dict(
@@ -1787,12 +1793,16 @@ def review_sparse_panel(
             adsorption = _compare_adsorption_round(panel, compare_to)
         else:
             comparison = _compare_contrasts(panel, compare_to, completion)
+    returned = None
     if returns:
-        if not comparison or completion:
-            raise ValueError("contrast_returns_require_saved_comparison_without_budget")
-        comparison["returns"] = _review_returns(panel, comparison, returns, endpoints)
+        if completion or balance or material or not panel.get("energy_contrast"):
+            raise ValueError("contrast_returns_require_saved_contrast_without_budget")
+        returned = _review_returns(panel, comparison, returns, endpoints)
+        if comparison is not None:
+            comparison["returns"] = returned
     return dict(
         source_receipt_sha256=panel["receipt_sha256"], label_inventory=inventory,
+        **({"contrast_returns": returned} if returned is not None and comparison is None else {}),
         **({"contrast_baselines": _contrast_baselines(panel["energy_contrast"])} if panel.get("energy_contrast") else {}),
         **({"contrast_comparison": comparison} if comparison is not None else {}),
         **({"adsorption_comparison": adsorption} if adsorption is not None else {}),

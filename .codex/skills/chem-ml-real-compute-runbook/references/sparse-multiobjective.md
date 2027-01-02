@@ -168,6 +168,8 @@ ridge_prediction 和 ridge_direction（线性对照），training_mean_predictio
 这是声明数据的只读核对，不是独立测试或计费。核实后再按下文用同一文件和旧扩展面板回填，
 不要拿新模型的折外预测冒充旧预测。
 
+**只有一份旧配对回执**（例如森林与 Ridge 的方向挑战）时，用 `review_only=true`、`previous_panel` 和更新后的 `contrast_csv`，不传 compare_to；看 `contrast_returns.rows`。有松弛时按下段传 `contrast_endpoints`。即使 missing_layers 为空也须检查 excluded_layers：填入数字不代表保留了目标构型。单支合格不能比较整对，只有两支通过才对照旧预测。另用原回执和 contrast_completion_budget 对账，两项都已收费则 spent 包含两项，各自 task_receipts 标 spent；完成执行不表示标签有效，不因拒收自动退款、重算或再次扣费。
+
 **结构松弛后再认领旧位点**：在上述只读返回复核中加 `contrast_endpoints`。
 为每个新增单元格提供一条记录，含 `sample_id,layer,facet,site`（与原表一致）、`receipt_path,expected_file_sha256`
 （项目内完整 VASP 评估 JSON，或 `vasp_acceptance_by_family` 的整个 result），并从原任务和返回清单绑定
