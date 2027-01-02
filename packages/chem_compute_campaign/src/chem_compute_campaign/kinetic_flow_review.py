@@ -4,6 +4,7 @@ import csv
 import io
 import math
 from itertools import pairwise
+from statistics import mean, stdev
 from typing import Annotated, Literal
 
 from pydantic import Field, field_validator
@@ -148,7 +149,9 @@ class FaradaicReview(FaradaicBasis, ChargeRecord):
 
 
 class BatchReplicates(Input):
-    """Explicit independent runs in the same file, in addition to the selected batch."""
+    """Explicit independent runs in the same file, in addition to the selected batch.
+    Supply faradaic.electrode_area only if its value, basis and evidence apply to every run.
+    """
 
     additional_condition_ids: list[Name] = Field(min_length=1)
     evidence: Name = Field(description="Independent electrolyses, matching protocol, temperature, pH and feed.")
@@ -770,6 +773,7 @@ def _sample_plots(request, table, cfg, name):
 def _replicates(request, selected):
     """Separate equal-run and charge-weighted estimates on the same measured subset."""
     runs, sources, conditions = {}, set(), set()
+    area = request.faradaic.electrode_area
     for key, (_, table, cfg) in selected.items():
         if cfg.charge_source in sources:
             raise ValueError("duplicate_batch_charge_source")
@@ -779,6 +783,9 @@ def _replicates(request, selected):
         runs[key] = dict(records=table["records"], charge_source=cfg.charge_source, charge_c=cfg.absolute_charge_c,
                          fractions=result.get("efficiency_fractions", {}), warnings=result.get("warnings", []),
                          product_charge_c=result.get("signed_charge_c", {}), unavailable=result.get("reason"))
+        if area:
+            current = result.get("window_mean_current", {})
+            runs[key]["partial_magnitude_a_per_cm2"] = current.get("partial_magnitude_a_per_cm2", {})
     if len(conditions) != 1:
         raise ValueError("batch_replicates_require_matching_potential_scale_and_window")
     products = {}
@@ -790,13 +797,23 @@ def _replicates(request, selected):
         if len(included) < 2 or "net_consumption" in excluded.values():
             summary["status"] = "insufficient_repeats" if len(included) < 2 else "net_consumption"
             continue
+        fractions = [runs[k]["fractions"][name] for k in included]
         charge = math.fsum(runs[k]["charge_c"] for k in included)
         summary.update(
             status="partial" if excluded else "evaluated", included_charge_c=charge,
-            arithmetic_mean=math.fsum(runs[k]["fractions"][name] for k in included) / len(included),
+            arithmetic_mean=mean(fractions), sample_sd=stdev(fractions), observed_range=[min(fractions), max(fractions)],
             pooled_efficiency=math.fsum(runs[k]["product_charge_c"][name] for k in included) / charge,
         )
+        if area:
+            densities = [runs[k]["partial_magnitude_a_per_cm2"].get(name) for k in included]
+            if None in densities:
+                summary["density_unavailable"] = "missing_current_density_for_included_run"
+            else:
+                summary["partial_magnitude_a_per_cm2"] = dict(
+                    arithmetic_mean=mean(densities), sample_sd=stdev(densities),
+                    observed_range=[min(densities), max(densities)])
     return dict(evidence=request.batch_replicates.evidence, runs=runs, products=products,
+                shared_electrode_area=area.model_dump() if area else None,
                 scope="selected_runs_only_independence_declared_not_verified")
 
 

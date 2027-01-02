@@ -1555,6 +1555,18 @@ def test_batch_replicates_use_only_matching_distinct_electrolyses(run):
     assert products["CO"]["pooled_efficiency"] == pytest.approx(f * 35 / 40)
     assert products["H2"]["status"] == "insufficient_repeats"
     assert products["H2"]["excluded"] == {"b": "missing_amount"}
+    assert products["CO"]["sample_sd"] == pytest.approx(f * 1.5 / math.sqrt(2))
+    assert "partial_magnitude_a_per_cm2" not in products["CO"]
+    area = data["faradaic"]["electrode_area"] = dict(cm2=2, basis="geometric", source="matched masks")
+    repeated = run(data)["batch_replicates"]
+    assert repeated["shared_electrode_area"] == area
+    assert repeated["runs"]["b"]["partial_magnitude_a_per_cm2"] == pytest.approx({"CO": f * 15 / 120})
+    density = repeated["products"]["CO"]["partial_magnitude_a_per_cm2"]
+    assert density["arithmetic_mean"] == pytest.approx(f * 17.5 / 120)
+    assert density["sample_sd"] == pytest.approx(f * 5 / (120 * math.sqrt(2)))
+    assert density["observed_range"] == pytest.approx([f * 15 / 120, f * 20 / 120])
+    assert "sample_sd" not in repeated["products"]["H2"]
+    assert "partial_magnitude_a_per_cm2" not in repeated["products"]["H2"]
     for key, issue in [("a", "duplicate_batch_condition_id"), ("clone", "duplicate_batch_charge_source"),
                        ("other", "matching_potential_scale_and_window")]:
         data["batch_replicates"]["additional_condition_ids"] = [key]
