@@ -533,7 +533,7 @@ def _read_input_sources(
     return copied_files, source_sha256
 
 
-def _apply_compilation_constraints(arguments, planned, poscar_path, write):
+def _apply_compilation_constraints(arguments, planned, poscar_path, write, *, render_preview=False):
     selective_policy_summary = None
     if arguments.get("selective_dynamics_policy") is not None:
         try:
@@ -542,6 +542,7 @@ def _apply_compilation_constraints(arguments, planned, poscar_path, write):
                     planned.get("POSCAR"),
                     arguments["selective_dynamics_policy"],
                     execute_vaspkit=write,
+                    render_preview=render_preview,
                     working_directory=(
                         str(poscar_path.parent)
                         if write
@@ -1053,8 +1054,9 @@ def _compile_input_bundle(arguments: JsonDict, *, batch_child: bool = False) -> 
             }
         planned["POTCAR"] = combined
     write = bool(arguments.get("write"))
+    inline_adsorption_preview = family == "adsorption" and inline_poscar is not None and not write
     selective_policy_summary = _apply_compilation_constraints(
-        arguments, planned, poscar_path, write
+        arguments, planned, poscar_path, write, render_preview=inline_adsorption_preview,
     )
     native_tasks, incar_annotations, vaspkit_executions = _generate_native_inputs(
         arguments,
@@ -1162,6 +1164,8 @@ def _compile_input_bundle(arguments: JsonDict, *, batch_child: bool = False) -> 
         planned,
         family,
     )
+    if inline_adsorption_preview:
+        files["POSCAR"] = planned["POSCAR"].decode("utf-8")
     required = [name for name in matrix["required_inputs"] if not native_spacing or name != "KPOINTS"]
     density = None
     if family == "dos_band":
@@ -1297,11 +1301,30 @@ def vasp_input_bundle_compile(arguments: JsonDict) -> JsonDict:
     return _checked_input_bundle(arguments)
 
 
+def _preview_constraint_rows(raw: bytes, source: JsonDict, flags: list[list[bool]]) -> bytes:
+    """Render a review copy only. Persistence still requires native 402 and its readback."""
+    from servers.structure_poscar import _parse_poscar_bytes
+
+    lines = raw.splitlines()
+    existing = source["selective_dynamics"]
+    if not existing:
+        lines.insert(7, b"Selective dynamics")
+    for i, row in enumerate(flags, start=9):
+        fields = lines[i].split()
+        fields[3:6 if existing else 3] = [b"T" if mobile else b"F" for mobile in row]
+        lines[i] = b" ".join(fields)
+    rendered = b"\n".join(lines) + b"\n"
+    if vaspkit_constraint_readback(source, _parse_poscar_bytes(rendered), flags):
+        raise ValueError("adsorption_preview_constraint_readback_failed")
+    return rendered
+
+
 def apply_selective_dynamics_policy_to_poscar(
     raw_poscar: bytes | None,
     raw_policy: object,
     *,
     execute_vaspkit: bool = False,
+    render_preview: bool = False,
     working_directory: str | Path | None = None,
 ) -> tuple[bytes, JsonDict]:
     if not raw_poscar:
@@ -1357,6 +1380,9 @@ def apply_selective_dynamics_policy_to_poscar(
         menu = vaspkit_constraint_menu(resolved, version="1.5.0")
         summary = {**resolved["summary"], "vaspkit_runs": []}
         if not execute_vaspkit:
+            if render_preview:
+                raw_poscar = _preview_constraint_rows(raw_poscar, structure, resolved["expected_flags"])
+                summary["preview_mask_readback"] = "verified_in_memory_not_native_output"
             return raw_poscar, {
                 **summary,
                 "generation_source": "preview_requires_vaspkit_402" if menu else "preview",

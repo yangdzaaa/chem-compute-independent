@@ -652,3 +652,73 @@ def _check_adsorbate_self_images(run):
         lattice = np.array(snapshot["lattice_angstrom"])
         coords = np.array(snapshot["fractional_coordinates"]) @ lattice
         assert find_mic(coords[-1] - coords[-2], lattice, pbc=slab.pbc)[1] == pytest.approx(2.32)
+
+
+def test_adsorption_layer_preview_checks_existing_mask_and_reordered_rows(tmp_path):
+    pytest.importorskip("pymatgen")
+    from ase.io import read
+    from packages.chem_compute_core.tests._mcp_router_helpers import load_chem_mcp_server
+
+    server = load_chem_mcp_server()
+
+    def run(tool, **arguments):
+        reply = server.chem_compute_call_tool({
+            "server": "vasp", "tool": tool, "execution_mode": "assist", "arguments": arguments,
+        })
+        assert reply.get("result"), reply.get("error")
+        return reply["result"]
+
+    cut = "vasp_modeling_slab_candidates"
+    seed = skill_example("chem-scientific-modeling", cut, case="cu_surface")
+    slab = run(cut, **seed["arguments"])["candidates"][0]["structure"]
+    # Put the uppermost Cu first, and reverse the rows of upright C-down CO.
+    support = LocalStructureSnapshot.from_payload(
+        structure_id="reordered", species=slab["species"], lattice_angstrom=slab["lattice_angstrom"],
+        fractional_coordinates=[slab["fractional_coordinates"][i] for i in [2, 0, 1]],
+        pbc=slab["pbc"],
+    )
+    molecule = LocalStructureSnapshot.from_payload(
+        structure_id="OC", species=["O", "C"], lattice_angstrom=(np.eye(3) * 10).tolist(),
+        fractional_coordinates=[[0, 0, 0.114], [0, 0, 0]], pbc=(False, False, False),
+    )
+
+    def recommend(source, count):
+        [pose] = run(
+            "vasp_modeling_adsorbate_candidates", request_id="oc", slab=source.model_dump(mode="json"),
+            adsorbate=molecule.model_dump(mode="json"), distance_angstrom=1.8,
+            orientation_anchor_index=1, site_kinds=["ontop"], surface_supercell=[3, 3, 1],
+        )["candidates"]
+        return run(
+            "vasp_recommend_task_settings", workdir=str(tmp_path), backend="local",
+            task_family="adsorption", modeling_candidate=pose,
+            periodic_boundary_flags=[True, True, False], fixed_layer_count=count,
+        )
+
+    frozen = support.model_copy(update={"constraints": ((1,),)})
+    conflict = recommend(frozen, 2)
+    assert conflict["blockers"] == ["modeling_candidate_fixed_layers_conflict_with_existing_mask"]
+    assert conflict["application_plan"]["preview_parameters"] is None
+    review = conflict["recommendation"]["selective_dynamics"]
+    assert len(review["fixed_atom_indices"]) == 9
+    assert len(review["requested_layer_review"]["fixed_atom_indices"]) == 18
+    assert recommend(support, 3)["blockers"] == ["modeling_candidate_requested_fixed_layers_unresolved"]
+    for source, layer_count in [(support, 2), (frozen, 1)]:
+        plan = recommend(source, layer_count)
+        args = plan["application_plan"]["preview_parameters"]
+        destination = tmp_path / "preview"
+        result = run(
+            "vasp_input_bundle_compile", **args, project_root=str(tmp_path), workdir=str(destination),
+        )
+        assert result["status"] == "preview" and not destination.exists()
+        text = result["files"]["POSCAR"]["content"]
+        assert result["structure_identity"]["planned_sha256"] == hashlib.sha256(text.encode()).hexdigest()
+        actual = read(StringIO(text), format="vasp")
+        original = read(StringIO(args["poscar_content"]), format="vasp")
+        np.testing.assert_allclose(actual.positions, original.positions)
+        assert actual.get_chemical_symbols() == ["Cu"] * 27 + ["O", "C"]
+        assert sorted(actual.constraints[0].get_indices()) == list(range(9, 9 + 9 * layer_count))
+        if layer_count == 2:
+            assert result["selective_dynamics_policy"]["generation_source"] == "preview_requires_vaspkit_402"
+            assert not original.constraints
+        else:
+            assert text == args["poscar_content"]

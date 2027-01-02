@@ -230,6 +230,8 @@ SD 吸附物的 `mapped_adsorbate.source_ctab_atoms` 按输入顺序列出同位
 
 若要比较单个 CO 的不同起点，沿用下方 3×3×1 板层，改用 `site_kinds=["ontop","bridge","fcc","hcp"]` 和默认对称约化，先读回位点数 N，再用 `coverage_fractions=[1/N]`（传实际数值）。本例 N=4，表示每个构型放一个分子，不是 1/4 单层。候选按方位角和已枚举的位点类别组合分别做结构去重，避免把空心位并入桥位。不要叠加指定 `hollow` 与其细分类作为覆盖分母。若按 C、O 行顺序改为 O 端朝下，须将 O 放在原点、C 朝局部 +z，同时把锚点改为 1；只改锚点不会翻转分子。沿分子轴转动可能产生相同方向，查 `first_matching_azimuth_deg`。将选中候选原样交给 `vasp_recommend_task_settings.modeling_candidate`，以返回的 `application_plan.preview_parameters` 调用 `vasp_input_bundle_compile` 只读预览；这些是起始几何，不是弛豫后的稳定性排名。
 
+若只放开三层板的最上层和 CO，逐条传入同一母板的 `modeling_candidate`，共用 `task_family="adsorption"`、`periodic_boundary_flags=[true,true,false]` 和 `fixed_layer_count=2`，不要复用上一条的原子编号。已有约束冲突时先对照 `recommendation.selective_dynamics.requested_layer_review`，保留原设置可省略层数，确需重选则从母结构重新生成。每条预览分别核对 `modeling_source` 中的一基原子角色和编译结果 `files.POSCAR.content` 的晶格、物种顺序及逐行标记，不能把推荐时的原始 `poscar_content` 当作已冻结。本例应有底两层 18 个 Cu 为 F F F，其余 9 个 Cu 和 C、O 为 T T T。`preview_requires_vaspkit_402` 表示只核过内存预览，未执行原生写入，不能把预览摘要当作落盘证明。
+
 切面前先核对母结构的标记。快照的 `constraints` 是从 0 起算的整原子冻结行号组；母位点的每个周期副本都会被冻结，并不代表只冻底层。部分轴冻结须在切面与重定向后按最终晶格另行核对，不能把旧轴布尔值当行号或原样套用。若 `metadata.source_site_mapping=verified_replication`，每个副本有独立的 `atom_identity[].source_index`，其 `parent_source_index` 指向母位点。带标记的母结构若因原胞化无法保留一一对应，改用 `primitive=false` 重试；未标记的常规结构可保留 `unresolved` 的几何候选。裸表面全部冻结时不能直接转为结构优化。
 
 1. 选定返回的终止面，将 `candidates[i].structure` 作为 `slab`。按表面法向投影选底层，再用含约束和对应哈希的新快照。将沿分子局部 +z 的 CO 作为非周期 `adsorbate`，C、O 距离 1.14 Å，C 在原点。

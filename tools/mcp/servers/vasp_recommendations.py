@@ -550,8 +550,7 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
         structure_summary["surface_axis"] = None
     structure_summary["boundary"] = boundary
     atom_indices_index_base = arguments.get("atom_indices_index_base")
-    selective = vasp_recommend_selective_dynamics(
-        poscar,
+    selective_options: JsonDict = dict(
         family=family,
         system_type=system_type,
         surface_axis=surface_axis,
@@ -568,6 +567,22 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
         boundary=boundary,
         legacy_flags=flags if legacy_axis else None,
     )
+    selective = vasp_recommend_selective_dynamics(poscar, **selective_options)
+    if family == "adsorption" and "modeling_candidate" in arguments and "fixed_layer_count" in arguments:
+        # Snapshot masks are personal choices. Check the requested support
+        # layers independently, never silently replace or ignore either.
+        current = selective["recommendation"]
+        requested = current
+        if current["strategy"] == "preserve_existing":
+            requested = vasp_recommend_selective_dynamics(
+                {**poscar, "selective_dynamics": False}, **selective_options,
+            )["recommendation"]
+            current["requested_layer_review"] = requested
+        if requested["strategy"] != "fix_bottom_slab_layers":
+            blockers.append("modeling_candidate_requested_fixed_layers_unresolved")
+        elif (current.get("partial_atom_indices")
+              or set(current["fixed_atom_indices"]) != set(requested["fixed_atom_indices"])):
+            blockers.append("modeling_candidate_fixed_layers_conflict_with_existing_mask")
     warnings.extend(selective["warnings"])
     assumptions.extend(selective["assumptions"])
     recommendation = {
