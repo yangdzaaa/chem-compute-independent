@@ -368,6 +368,10 @@ def test_experimental_ir_csv_retains_overlapping_candidates_and_raw_positions(tm
         assert not discover("室温下怎么修红外遥控器?")
         assert discover("有没有比 OH 伸缩更合适的识别峰?")[0]["name"] == "spectroscopy_broaden_ir"
 
+        isotope = discover("假如只把乙醇羟基那个H换成D,之前的计算够不够?")[0]
+        assert isotope["name"] == "spectroscopy_broaden_ir"
+        assert all(term in isotope["description"] for term in ("isotope_stretch", "Hessian", "同一几何"))
+
         def compare(**overrides):
             args = dict(project_root=str(root), experimental_csv=source.name, tolerance=2)
             if "experimental_pair" in overrides:
