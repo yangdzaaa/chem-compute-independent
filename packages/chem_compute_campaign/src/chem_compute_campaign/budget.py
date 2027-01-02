@@ -137,7 +137,8 @@ def budget_schema():
         "require independently verified artifacts (e.g. separately extracted segments), not renamed "
         "results or source references. Review conflicts before planning any rerun. "
         "verified_reuse checks supplied fields only. No files, ledger or acceptance are reopened. "
-        "For molecular children rerun conformer_inputs workload_review, match retained child_inventory "
+        "For molecular children pass this budget to conformer_inputs review_only workload_review.budget. "
+        "Replace receipts with workload.budget_handoff.receipts only for a child-only estimate. Match retained child_inventory "
         "to details by optimized candidate_id (structure_sha256), role (frequency = vibration) and "
         "input_sha256, not display IDs. Require matching conditions and a separate review of the same "
         "output; use its pinned digest and the fresh source.expected_sha256 as observed_sha256."
@@ -385,4 +386,89 @@ def preview_budget(spec):
         next_removed_offset=stop if stop < len(removed) else None,
         error_count=len(errors), errors=errors[start:stop],
         next_error_offset=stop if data.detail_limit and stop < len(errors) else None,
+    )
+
+
+def molecular_budget_handoff(params, engine, inventory):
+    """Filter supplied Freq/SP reviews against this invocation's child inventory, never I/O."""
+    policy = params["workload_review"]
+    try:
+        data = _Budget.model_validate(policy["budget"])
+    except ValidationError as exc:
+        raise ValueError("invalid_budget_specification") from exc
+    errors, bindings = [], {}
+    jobs = _roster(data, "items", errors, bindings)
+    approved = _replacements(data.receipts, jobs, errors)
+    identities = {key: identity for _, key, identity in bindings.values()}
+    rows = {}
+    for position, child in enumerate(inventory):
+        rows.setdefault((child["candidate_id"], child.get("role")), []).append(position)
+
+    # A single deck matching multiple distinct cost keys cannot establish
+    # which version or reference conditions were reviewed.
+    def signature(job):
+        return job["structure_sha256"], job["stage"], job.get("input_sha256")
+
+    counts = Counter(map(signature, jobs.values()))
+    checks, refreshed = [], []
+    for key, job in jobs.items():
+        candidate, stage, deck = signature(job)
+        check = dict(key=key, stage=stage, structure_sha256=candidate)
+        checks.append(check)
+        if stage == "optimization":
+            check.update(status="outside_child_review")
+            continue
+        identity = identities.get(key)
+        role = "frequency" if stage == "vibration" else "single_point"
+        positions = rows.get((candidate, role), [])
+        if not deck or not positions:
+            check.update(status="missing", reason="input_sha256_required" if not deck else "child_output_missing")
+            continue
+        if len(positions) != 1 or counts[signature(job)] != 1 or not identity:
+            check.update(status="ambiguous", child_indices=positions)
+            continue
+        child = inventory[positions[0]]
+        check["child_index"] = positions[0]
+        if child.get("reason") == "ambiguous_followup_output":
+            check.update(status="ambiguous")
+            continue
+        model = policy.get("electronic_model" if role == "frequency" else "single_point_model") or {}
+        medium = model.get("environment", "")
+        if model.get("solvation_model"):
+            medium = f"{model['solvation_model']}({medium})"
+        if (identity["engine"] != engine or identity["constraints"] != "none"
+                or identity["charge"] != params["charge"] or identity["multiplicity"] != params["multiplicity"]
+                or identity["method"] != f"{model.get('method')}/{model.get('basis')}"
+                or identity["environment"].casefold() != medium.casefold()):
+            check.update(status="mismatch", reason="child_settings_mismatch")
+            continue
+        if deck != child.get("expected_input_sha256") or deck != child.get("observed_input_sha256"):
+            check.update(status="mismatch", reason="child_input_not_confirmed")
+            continue
+        if key not in approved:
+            check.update(status="unreviewed", reason="eligible_prior_receipt_required")
+            continue
+        index = approved[key][1]
+        check["receipt_index"] = index
+        prior = data.receipts[index]
+        pin = child.get("source") or {}
+        digest = pin.get("expected_sha256")
+        if not digest:
+            check.update(status="missing", reason=child.get("reason", "output_not_confirmed"))
+        elif (pin.get("path") != prior["source_ref"] or pin.get("candidate_id") != candidate
+              or pin.get("expected_segment_sha256") != digest):
+            check.update(status="mismatch", reason="single_reviewed_output_required")
+        elif prior["artifact_sha256"] != digest:
+            check.update(status="changed")
+            refreshed.append(dict(prior, observed_sha256=digest, integrity_passed=False))
+        elif child["status"] != "retained":
+            check.update(status="unresolved", reason=child.get("reason"))
+        else:
+            check.update(status="matched")
+            refreshed.append(dict(prior))
+    return dict(
+        checks=checks, errors=errors, receipts=refreshed, acceptance_independently_verified=False,
+        scope="child_files_only_prior_acceptance_and_engine_version_supplied_not_verified",
+        next_action="Replace efficiency.budget.receipts with receipts for this child-only estimate. "
+                    "Resolve missing or ambiguous evidence before rerunning; no new approval or submission.",
     )

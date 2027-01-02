@@ -55,6 +55,11 @@ def tools() -> list[ToolSpec]:
                 "candidate's review_sources entry plus input_path from artifacts and the returned log path or task_id. "
                 "Inspect child_inventory and unverified_representative_jobs. No scheduler lookup or thermal "
                 "qualification. Missing logs do not authorize resubmission. "
+                "Optionally supply workload_review.budget (original efficiency.budget with child demands and "
+                "prior receipts; structure_sha256=optimized candidate_id, input_sha256=deck digest, method=method/basis, "
+                "environment=gas or CPCM(water), constraints=none, source_ref=reviewed output path). "
+                "Replace budget.receipts with workload.budget_handoff.receipts for a conditional child-only "
+                "estimate, not new acceptance. "
                 "For approved fixed gas geometry plus a CPCM SP only, use workload_review.single_point_approximation="
                 "solvent_on_gas_geometry with gas electronic_model and named-solvent single_point_model. "
                 "For separate input preparation use the same flag with followup_kind=single_point. "
@@ -205,10 +210,19 @@ def visualization_molecular_analysis(arguments: JsonDict) -> JsonDict:
             )
             from chem_compute_orca.inputs import conformer_input, conformer_template
 
-            return service.conformer_inputs(arguments, {
+            response = service.conformer_inputs(arguments, {
                 "orca": conformer_input, "gaussian": gaussian,
                 "orca_template": conformer_template, "gaussian_template": gaussian_template,
             })
+            params = arguments["parameters"]
+            workload = response.get("result", {}).get("workload")
+            if workload is not None and "budget" in params["workload_review"]:
+                from chem_compute_campaign.budget import molecular_budget_handoff
+
+                workload["budget_handoff"] = molecular_budget_handoff(
+                    params, arguments["engine"], workload["child_inventory"],
+                )
+            return response
         return service.execute(arguments)
     except (ValueError, OSError, KeyError, TypeError, IndexError) as exc:
         return {"status": "blocked", "blockers": [str(exc)], "error_code": getattr(exc, "code", type(exc).__name__)}

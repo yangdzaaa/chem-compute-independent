@@ -2145,7 +2145,7 @@ def _archived_frequency_review(service, rows, policy):
     return result
 
 
-def _child_workload(service, engine, policy, proposals, target_temperature_k):
+def _child_workload(service, engine, policy, proposals, target_temperature_k, *, partial=False):
     """Count only current, verified child outputs of the selected representatives."""
     from chem_compute_core.molecular_analysis import finite
     from chem_compute_core.molecular_followup import (
@@ -2255,11 +2255,16 @@ def _child_workload(service, engine, policy, proposals, target_temperature_k):
         key = entry["candidate_id"], entry["level"]
         # Allow equal energy labels only when distinct verified decks
         # disambiguate the gas frequency and solvent single point.
-        roles = seen.setdefault(key, set())
+        siblings = seen.setdefault(key, {})
         role = entry.get("role") if "observed_input_sha256" in entry else None
-        if roles and (None in roles or role is None or role in roles):
-            raise ValueError("ambiguous_followup_output")
-        roles.add(role)
+        for other, previous in siblings.items():
+            if other is not None and role is not None and other != role:
+                continue
+            if not partial:
+                raise ValueError("ambiguous_followup_output")
+            previous.update(status="unresolved", reason="ambiguous_followup_output")
+            entry.update(status="unresolved", reason="ambiguous_followup_output")
+        siblings.setdefault(role, entry)
     return results
 
 
@@ -2276,8 +2281,10 @@ def optimization_workload(service, request, params, rows, writer, suffix):
             or not isinstance(policy.get("geometry_review"), dict)
             or policy.keys() - {"sources", "electronic_model", "geometry_review", "spin_tolerance",
                                 "single_point_model", "single_point_approximation", "child_review", "temperature_k",
-                                "preview_unverified_inputs"}):
+                                "preview_unverified_inputs", "budget"}):
         raise ValueError("explicit_optimization_workload_policy_required")
+    if "budget" in policy and ("child_review" not in policy or not isinstance(policy["budget"], dict)):
+        raise ValueError("budget_requires_child_review")
     preview = policy.get("preview_unverified_inputs", False)
     if type(preview) is not bool or (preview and "child_review" not in policy):
         raise ValueError("input_preview_requires_child_review")
@@ -2301,7 +2308,7 @@ def optimization_workload(service, request, params, rows, writer, suffix):
             or any(word in route.lower() for word in ("freq", "irc", "modredundant"))):
         raise ValueError("workload_requires_plain_optimization_route")
     check_model(route, policy["electronic_model"])
-    options = {k: v for k, v in policy.items() if k not in {"sources", "child_review", "temperature_k", "preview_unverified_inputs"}}
+    options = {k: v for k, v in policy.items() if k not in {"sources", "child_review", "temperature_k", "preview_unverified_inputs", "budget"}}
     if separate:
         options["followup_kind"] = "single_point"
     resources = ("nprocs", "maxcore_mb") if engine == "orca" else ("nprocshared", "memory")
@@ -2370,7 +2377,9 @@ def optimization_workload(service, request, params, rows, writer, suffix):
             proposals[review["candidate_id"]] = review["followup_request"]
             if preview:
                 decks[review["candidate_id"]] = review["_child_decks"]
-    children = _child_workload(service, engine, policy["child_review"], proposals, target) if checked else []
+    children = _child_workload(
+        service, engine, policy["child_review"], proposals, target, partial="budget" in policy,
+    ) if checked else []
     verified = {(row["candidate_id"], row["role"]) for row in children if row["status"] == "retained"}
     retained = {role: sum(kind == role for _, kind in verified) for role in ("frequency", "single_point")}
     # Frequency receipts remain visible, but an electronic SP comparison

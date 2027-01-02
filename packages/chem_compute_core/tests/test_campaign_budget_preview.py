@@ -596,23 +596,26 @@ def test_conditional_budget_reopens_molecular_children_stdio(tmp_path):
         for i, parent in enumerate(audit()["candidates"]):
             params["optimization_source"] = parent["optimization_source"]
             child, = molecular(**req)["candidates"]
-            for role in (["single_point"] if i else ["frequency", "single_point"]):
+            for role in ("frequency", "single_point"):
                 stage = "vibration" if role == "frequency" else role
                 model = policy["electronic_model" if role == "frequency" else "single_point_model"]
                 deck = child["artifacts"][role]
                 items.append(dict(id=f"{i}-{role}", structure_sha256=child["candidate_id"], stages=[stage],
                                   method=model["method"] + "/" + model["basis"], environment=model["environment"],
                                   input_sha256=deck["sha256"], charge=child["charge"], multiplicity=child["multiplicity"]))
-                if not i:  # Second candidate's SP has only an input, no reviewed output.
-                    path = f"{role}.out"
-                    (root / path).write_text(_outputs("gaussian", child["candidate_id"])[0][1 if role == "frequency" else 2])
+                if not i or role == "frequency":  # Second SP has only an input.
+                    path = f"{i}-{role}.out"
+                    output = _outputs("gaussian", child["candidate_id"])[0][1 if role == "frequency" else 2]
+                    (root / path).write_text(output.replace("0.97", "1.04") if i else output)
                     sources.append(dict(child["review_sources"][role], input_path=deck["path"], path=path))
         policy["child_review"] = dict(sources=sources[::-1], max_rmsd_angstrom=0.001)
 
-        def plan(receipts):
-            spec = dict(defaults=dict(engine="gaussian", version="16", constraints="none"),
+        def budget(receipts):
+            return dict(defaults=dict(engine="gaussian", version="16", constraints="none"),
                         items=items[::-1], receipts=receipts)
-            args = dict(tasks=[], efficiency=dict(budget=spec))
+
+        def plan(receipts):
+            args = dict(tasks=[], efficiency=dict(budget=budget(receipts)))
             result = call_mcp_tool(server, TOOL, args, next(ids))
             assert not result["can_promote_to_success"]
             return result["efficiency"]["budget"]
@@ -639,22 +642,66 @@ def test_conditional_budget_reopens_molecular_children_stdio(tmp_path):
         for job in before["details"]:
             if job["result_id"]:
                 assert approved[job["receipt_index"]]["key"] == job["key"]
-        path = root / "frequency.out"
+        # A retained log without its prior review cannot create acceptance.
+        policy["budget"] = budget([])
+        assert audit()["budget_handoff"]["receipts"] == []
+        policy["budget"] = budget(approved[::-1])
+        handoff = audit()["budget_handoff"]
+        assert sorted(c["status"] for c in handoff["checks"]) == ["matched"] * 3 + ["missing"]
+        assert not handoff["acceptance_independently_verified"]
+        assert plan(handoff["receipts"])["required"] == before["required"]
+
+        policy["child_review"]["sources"].append(dict(sources[0]))
+        ambiguous = audit()["budget_handoff"]
+        assert sorted(c["status"] for c in ambiguous["checks"]) == ["ambiguous", "matched", "matched", "missing"]
+        assert len(ambiguous["receipts"]) == 2
+        policy["child_review"]["sources"].pop()
+
+        path = root / "0-frequency.out"
         path.write_text(path.read_text().replace("0.97", "1.15"))
         assert plan(approved) == before  # Offline replay cannot see the edit.
         assert not before["reuse_basis"]["artifacts_reopened"]
         assert not before["reuse_basis"]["acceptance_independently_verified"]
         current = audit()
-        assert current["reusable_child_counts"] == dict(frequency=0, single_point=1)
+        assert current["reusable_child_counts"] == dict(frequency=1, single_point=1)
         failed, = [r for r in current["child_inventory"] if r["status"] != "retained"]
         assert failed["reason"] == "optimization_frequency_geometry_mismatch"
-        refreshed = []
-        for review in reversed(approved):
-            match, = [r for r in current["child_inventory"] if budget_key(r) == review["key"]
-                      and r["source"]["path"] == review["source_ref"]]
-            refreshed.append(dict(review, observed_sha256=match["source"]["expected_sha256"],
-                                  integrity_passed=match["status"] == "retained"))
-        revised = plan(refreshed)
+        handoff = current["budget_handoff"]
+        assert sorted(c["status"] for c in handoff["checks"]) == ["changed", "matched", "matched", "missing"]
+        revised = plan(handoff["receipts"])
         assert revised["errors"][0]["reason"] == "identity_mismatch"
-        assert revised["unique"] == dict(optimization=0, single_point=2, vibration=1)
+        assert revised["unique"] == dict(optimization=0, single_point=2, vibration=2)
         assert revised["required"] == dict(optimization=0, single_point=1, vibration=1)
+
+
+def test_budget_handoff_does_not_rebind_review_to_another_deck_source_or_version():
+    from chem_compute_campaign.budget import molecular_budget_handoff
+
+    spec = roster(1, 0)
+    item, = spec["items"]
+    item.update(input_sha256="c"*64, stages=["single_point"])
+    job, = preview(spec)["details"]
+    spec["receipts"] = [review(job)]
+    settings = dict(charge=0, multiplicity=1, workload_review=dict(
+        budget=spec, single_point_model=dict(method="PBE0", basis="def2-SVP", environment="gas")))
+    child = dict(candidate_id=job["structure_sha256"], role="single_point", status="retained",
+                 expected_input_sha256="c"*64, observed_input_sha256="c"*64,
+                 source=dict(candidate_id=job["structure_sha256"], path="test",
+                             expected_sha256="a"*64, expected_segment_sha256="a"*64))
+
+    def check(expected):
+        result = molecular_budget_handoff(settings, "orca", [child])
+        assert not result["receipts"]
+        assert {row["status"] for row in result["checks"]} == {expected}
+
+    child["source"]["path"] = "other"
+    check("mismatch")
+    child["source"]["path"] = "test"
+    child["observed_input_sha256"] = "b"*64
+    check("mismatch")
+    child["observed_input_sha256"] = "c"*64
+    spec["items"].append(dict(item, id="second", version="6.1"))
+    check("ambiguous")
+    spec["items"].pop()
+    spec["receipts"][0]["acceptance_withdrawn"] = True
+    check("unreviewed")
