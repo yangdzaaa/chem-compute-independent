@@ -1981,6 +1981,14 @@ def test_batch_net_amounts_one_trace_split_at_measured_sample(run):
     assert split["early"]["net_amounts_mol"]["HCOO-"] == pytest.approx(11e-6)
     assert split["late"]["net_amounts_mol"]["HCOO-"] == pytest.approx(56.7e-6)
     assert result["faradaic"]["net_amounts_mol"]["HCOO-"] == pytest.approx(67.7e-6)
+    for label, seconds, coulombs in (("early", 200, 3), ("late", 1000, 20)):
+        row = split[label]
+        mean = row["window_mean_current"]
+        assert mean["duration_s"] == seconds
+        assert mean["total_magnitude_a"] == pytest.approx(coulombs / seconds)
+        assert mean["partial_magnitude_a"] == pytest.approx({
+            "HCOO-": row["efficiency_fractions"]["HCOO-"] * coulombs / seconds,
+        })
     delta = split["late_minus_early"]
     assert delta["window_mean_net_rates_mol_s"]["HCOO-"] == pytest.approx(1.7e-9)
     assert delta["efficiency_fractions"]["HCOO-"] == pytest.approx(-.160487269)

@@ -669,6 +669,7 @@ def _sample_intervals(request, table, cfg, parts, integrate):
             raise ValueError("window_mean_net_rates_out_of_range")
         row = dict(window_s=[a, b], signed_charge_c=trace["signed_charge_c"],
                    net_amounts_mol=amounts, window_mean_net_rates_mol_s=rates,
+                   window_mean_current=review.get("window_mean_current"),
                    charge_minus_signed_products_c=review.get("charge_minus_signed_products_c"),
                    efficiency_fractions=review.get("efficiency_fractions", {}),
                    warnings=review.get("warnings", []), unavailable=review.get("reason"))
