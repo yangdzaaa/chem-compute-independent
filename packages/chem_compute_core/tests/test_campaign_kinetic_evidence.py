@@ -2573,3 +2573,47 @@ def test_gas_plot_union_keeps_total_and_legend_visible():
     assert len({(line.get_color(), line.get_marker()) for line in ax.lines}) == 21
     assert list(ax.lines[0].get_ydata()) == [11, 11]
     assert all(line.get_linestyle() == "None" and np.isnan(line.get_ydata()).sum() == 1 for line in ax.lines[1:])
+
+
+def test_closed_flux_skill_brackets_only_observed_signs(tmp_path):
+    review = runpy.run_path(str(ROOT / ".codex/skills/chem-reaction-kinetics/scripts/closed_flux.py"))["review"]
+    # A <-> B <-> C: B starts as product of one step and reactant of the other.
+    rates = [dict(reactant=a, product=b, ts=a+b, forward_s_inv=1., reverse_s_inv=1.)
+             for a, b in ("AB", "BC")]
+
+    def point(t, a, b, c):
+        return dict(time_s=t, coverage=dict(A=a, B=b, C=c), net_flux_per_site_s=dict(AB=a-b, BC=b-c))
+
+    # Synthetic algebraic samples only (no trajectory inference).
+    history = [point(0, 1., 0., 0.), point(1, .25, .5, .25)]
+    result = dict(type="closed_single_site_transient", temperature_k=300, initial=history[0]["coverage"],
+                  time_s=1., rates=rates, history=history)
+    path = tmp_path / "run.json"
+
+    def check(species="B"):
+        path.write_text(json.dumps(dict(response=dict(status="ok", required_followups=[result]))))
+        return review(path, species)
+
+    report = check()
+    change, = report["sign_change_brackets"]
+    assert change["direction"] == "to_consumption" and change["right"]["y"] == -.5
+    series, = report["document"]["datasets"]
+    assert series["source"]["source_sha256"] == sha256(path.read_bytes()).hexdigest()
+    assert series["y_unit"] == "s⁻¹" and series["x_unit"] == "s"
+    assert check("A")["sign_change_brackets"][0]["direction"] == "to_production"
+    history.insert(1, point(.25, 1/3, 1/3, 1/3))
+    report = check()
+    assert report["sampled_zero_s"] == [.25]
+    bracket, = report["sign_change_brackets"]
+    assert (bracket["left"]["x"], bracket["right"]["x"]) == (0, 1)
+    assert [p["y"] for p in report["document"]["datasets"][0]["points"]] == [1., 0., -.5]
+    history[-1] = point(1, 1/3, math.nextafter(1/3, 1.), 1/3)
+    report = check()
+    assert report["roundoff_unresolved_s"] == [1] and not report["sign_change_brackets"]
+    history.pop()
+    assert check()["sign_change_brackets"] == []  # hitting zero need not imply crossing
+    history.pop(0)
+    assert check()["sampled_zero_s"] == [.25] and not check()["sign_change_brackets"]
+    del history[0]["net_flux_per_site_s"]["BC"]
+    with pytest.raises(ValueError, match="incomplete channel"):
+        check()

@@ -3293,6 +3293,20 @@ the fixed gas reservoirs and endpoint residuals. For mapped open networks verify
 balances and rates. Examine failed conditions separately in a comparison.
 The closed transient warning applies to `closed_single_site_transient`.
 
+<a id="closed-flux"></a>
+
+### 产物什么时候开始净消耗？从已存封闭网络画图
+
+在项目 Python 环境中，从仓库根目录读取获准的旧 JSON。可用下节请求返回的成功结果（或其外层 `response`），也可直接给单条 `closed_single_site_transient`。必须有 `history`；只有末点不能定位变号。末尾参数为目标物种 ID，不是 TS 名。
+
+```sh
+python -B .codex/skills/chem-reaction-kinetics/scripts/closed_flux.py run.json B
+```
+
+只读，不再传播。按 `rates` 方向以正向减逆向核对历史通量；目标在产物侧加、反应物侧减，合计所有相关步骤。读 `sign_change_brackets` 中首个 `to_consumption` 的 `left/right`（x 秒，y 每位点净生成速率 s⁻¹）。这是采样能夹住的区间，不是第一次切换的精确时刻、寿命或产率。首点已为负则可能更早就在消耗。单点、仅到零或没有变号不能排除区间内漏变。恰为零的点列在 `sampled_zero_s`；`roundoff_unresolved_s` 只标出相消后不超过正逆绝对通量和 16 个浮点间距的非零值，不是实验检出限。两类点都保留，不独自判反转。
+
+把输出 `document` 原样交给 `chem_compute_call_tool`（`server="visualization", tool="visualization_scientific_plot"`），以授权 `project_root`、新 `path="net.plot.json"`、`operation="save"` 保存；同路径 `load` 核对，`export` 加 `formats=["svg","png"]` 出图。图轴默认放大首次观测到的转消耗区间，去掉两轴 `bounds` 可看全程。图稿保留全部样点；按 `source.point_sources` 的零基 `history_index`、`terms[].rate_index` 反查原件，复用前核 `source_sha256`。不适用于气相体积源项或固定储库的界面通量。
+
 ### Fast closed reactions from a free-energy receipt
 
 Use the following synthetic reversible pair to check very fast interconversion. Request `chem_compute_project_free_energy` first. Insert its entire successful result as `task.handoff.free_energy` in the second request. Keep state identifiers, references, atom counts and endpoint connectivity together. Replay checks source failures, energy units and supplied electronic components. When provided, use consistent nonblank strings for `method_version`, `energy_reference`, `support_id` and `system_ref` throughout this single-site network. If the receipt contradicts its source, rebuild it from the corrected records before solving.
