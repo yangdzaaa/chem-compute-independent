@@ -848,12 +848,19 @@ def _response_summary(request, result):
                     native_step=source["native_step"],
                     analysis_pbc=item["geometry"]["pbc"],
                 )
-            if "static_geometry" not in item:
+            if "cp2k_optimization_frame" in item:
+                row.update({
+                    key: item[key] for key in (
+                        "source_scf", "source_optimization_termination", "source_optimization_boundary",
+                        "cp2k_optimization_frame", "cp2k_optimization_scope",
+                    ) if key in item
+                })
+            elif "static_geometry" not in item:
                 continue
             row["source"] = {
                 key: source[key] for key in ("segment", "native_step", "source_frame", "task_ref", "method_ref")
             }
-            if index in reviews or not source_segments:
+            if "static_geometry" not in item or index in reviews or not source_segments:
                 continue
             pwscf = source_segments[index]["companions"].get("pwscf", {})
             original = pwscf.get("input_metadata") or {}

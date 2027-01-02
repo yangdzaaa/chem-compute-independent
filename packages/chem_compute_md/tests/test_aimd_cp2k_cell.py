@@ -371,6 +371,35 @@ def test_geo_opt_restart_uses_last_geometry_and_checks_boundary(tmp_path):
                     static_geometry_format="cp2k", static_steps=[end["step"]]
                 ))
                 assert [row["step"] for row in chosen["frames"]] == [3]
+                [row] = chosen["frames"]
+                [saved] = json.loads((tmp_path / chosen["manifest_path"]).read_text())["frames"]
+                for key in ("source_optimization_boundary", "source_optimization_termination",
+                            "cp2k_optimization_frame"):
+                    assert row[key] == saved[key] == end[key]
+                assert row["source_scf"] == "converged"
+                assert "no constraints" in row["cp2k_optimization_scope"]
+                assert saved["import_status"] == "needs_dft_label"
+                if name == "same":
+                    other = await call("select", execute=True, destination="qe", options=dict(
+                        static_geometry_format="qe", static_steps=[1, 2, 3]
+                    ))
+                    assert [item["cp2k_optimization_frame"]["role"] for item in other["frames"]] == [
+                        "step_limit_numbered_step", "intermediate", "converged_numbered_step",
+                    ]
+                    assert other["frames"][-1]["frame_id"] == row["frame_id"]
+                    # Simulate a pre-role audit with a segment-level success marker.
+                    with sqlite3.connect(tmp_path / "same.db") as db:
+                        db.execute("UPDATE segments SET audit=json_remove(audit, "
+                                   "'$.companions.cp2k_optimization_endpoint', "
+                                   "'$.companions.cp2k_optimization_boundary') WHERE idx=1")
+                    legacy = await call("select", execute=True, destination="legacy", options=dict(
+                        static_geometry_format="qe", static_steps=[3]
+                    ))
+                    [old_row] = legacy["frames"]
+                    assert old_row["frame_id"] == row["frame_id"]
+                    assert old_row["source_optimization_termination"] == "converged"
+                    assert old_row["cp2k_optimization_frame"]["role"] == "unverified"
+                    assert old_row["source_optimization_boundary"]["check"] == "unverified"
 
             for case in ("truncated", "unknown_scf", "unpaired_xyz"):
                 source = segment(case, 0, 2, [0, 1], " *** GEOMETRY OPTIMIZATION COMPLETED ***\n")

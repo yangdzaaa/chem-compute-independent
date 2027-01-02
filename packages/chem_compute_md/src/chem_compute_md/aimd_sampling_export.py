@@ -40,6 +40,7 @@ from .aimd_selection_cache import (
 )
 from .aimd_trajectory import (
     _json,
+    cp2k_optimization_evidence,
     read_aimd_frame,
     trajectory_metadata,
     trajectory_snapshot,
@@ -1003,6 +1004,24 @@ def export_aimd_frames(
                 )
                 raise ValueError(
                     f"static step {target['step']} requires parser refresh: inspect the sources, then {repair}"
+                )
+            # Keep these annotations outside the immutable selection identity:
+            # older manifests did not include a per-frame optimization review.
+            source = frame["source"]
+            segment = metadata["segments"][source["segment"]]
+            companions = segment.get("companions", {})
+            review = cp2k_optimization_evidence(companions, source["native_step"], frame["source_scf"])
+            if review or companions.get("cp2k_input", {}).get("run_type") == "GEO_OPT":
+                review.setdefault("source_optimization_termination", "unverified")
+                review.setdefault("cp2k_optimization_frame", dict(
+                    role="unverified", reason="missing_frame_evidence_reingest_original_logs_in_new_store"
+                ))
+                if source["segment"]:
+                    review.setdefault("source_optimization_boundary", dict(check="unverified"))
+                frame.update(review)
+                frame["cp2k_optimization_scope"] = (
+                    "Segment-local role only. Check the preceding boundary separately. "
+                    "Geometry export carries no constraints, restart state or single-point label."
                 )
             manifest["frames"].append({**frame, **target})
         if event_page is None and (request.pair_event or request.interface_event):
