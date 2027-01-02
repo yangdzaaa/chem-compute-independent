@@ -633,6 +633,13 @@ E0、仅符合含 PV 能量的值不能替代。核查摘要关联的任务身�
 
 从原记录追溯材料、母体、旋转组、逐样本来源摘要和元素符号。来源摘要不能用整表摘要代替。相关构型共用相应组标识，不按行编造独立性。至少两个类别，每类至少两个独立来源组；同源组跨类别或标签不全时，先回查数据，无法确认就报告证据不足。
 
+已有审核过的单目标吸附标签表，先用 `metal_split_csv` 查既有 split 的元素交叉，再按以下示例整元素留出。
+材料和母体按真实来源分组，不把不同位点当独立基底，也不要把确实独立的不同材料来源全改名为元素符号；
+由 element 列负责整元素隔离。这与稀疏多目标按 material_id 绑定元素的入口不同。
+将拟合回执用 `grouped_parity_v1`、`scope=out_of_fold` 重开查 transfer.element_rows 和 overlapping_parent_rows。
+即使母体无交叉，seen 仍表示这一折见过同一元素，unknown 也不能证明未见。比较 macro_mae 和
+macro_baseline_mae（训练折中位数），勿用行数代替金属数或把折外误差冒充独立测试。
+
 **Fragment:** 单金属留一元素：按真实来源填写 element、material_id、parent_id、rotation_group、source_sha256；合金和同金属换面不适用。仅内部交叉验证，不证明泛化能力。
 ```json mcp=ml_train_evaluate_predictions case=unseen-metal
 {

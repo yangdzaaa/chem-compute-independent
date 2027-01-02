@@ -614,4 +614,5 @@ def test_discover_sparse_adsorption_completion_without_server(monkeypatch):
         found = find(query)
         assert next(iter(found)) == tool
         assert all(x in found[tool] for x in ("按金属分组", "element_transfer", "sparse_multiobjective_v1"))
+    assert next(iter(find("VASP 吸附能预测 留出金属"))) == tool
     assert tool not in find("金属材料的声子频率怎么求?")
