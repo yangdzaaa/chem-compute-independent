@@ -9,7 +9,7 @@ from pathlib import Path
 from chem_compute_core.scientific_plot import ScientificPlot
 
 
-def review(path, species):
+def review(path, species, window_s=None):
     raw = Path(path).read_bytes()
     saved = json.loads(raw)
     receipt = saved.get("response", saved)
@@ -54,7 +54,8 @@ def review(path, species):
         scale = math.fsum(abs(x["forward"])+abs(x["reverse"]) for x in terms)
         pid = f"sample-{i}"
         points.append(dict(point_id=pid, x=t, y=net))
-        sources[pid] = dict(history_index=i, time_s=t, terms=terms, net_per_site_s=net)
+        sources[pid] = dict(history_index=i, time_s=t, coverage=theta[species],
+                            terms=terms, net_per_site_s=net)
         if net == 0:
             zeros.append(t)
         elif abs(net) <= 16*math.ulp(scale):
@@ -64,6 +65,23 @@ def review(path, species):
                 brackets.append(dict(direction="to_consumption" if net < 0 else "to_production",
                                      left=previous, right=points[-1]))
             previous = points[-1]
+
+    window = {}
+    if window_s is not None:
+        start, end = window_s
+        if not start < end:
+            raise ValueError("need increasing window endpoints in seconds")
+        by_time = {row["time_s"]: row for row in sources.values()}
+        missing = [t for t in window_s if t not in by_time]
+        if missing:
+            raise ValueError(f"need recorded history at {missing} s; no interpolation")
+        first, last = by_time[start], by_time[end]
+        # One closed pool: signed accumulation is a state difference, even
+        # when a channel reverses between sparse observations.
+        window["inventory_window"] = dict(
+            start=first, end=last, basis="closed_single_site_coverage_difference",
+            net_change_per_site=last["coverage"] - first["coverage"], net_change_unit="per_site",
+        )
 
     source = dict(source_sha256=hashlib.sha256(raw).hexdigest(),
                   source_ref=dict(file=Path(path).name, pointer=pointer),
@@ -89,15 +107,17 @@ def review(path, species):
                        style=dict(marker="circle", marker_hollow=False), source=source)])
     return dict(species=species, unit="per_site_s", sign_change_brackets=brackets,
                 sampled_zero_s=zeros, roundoff_unresolved_s=unresolved,
-                document=doc.model_dump(mode="json"))
+                document=doc.model_dump(mode="json"), **window)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("receipt")
     parser.add_argument("species")
+    parser.add_argument("--window-s", type=float, nargs=2, metavar=("START", "END"),
+                        help="net population change per site between two recorded samples")
     args = parser.parse_args()
     try:
-        print(json.dumps(review(args.receipt, args.species), ensure_ascii=False, allow_nan=False))
+        print(json.dumps(review(args.receipt, args.species, args.window_s), ensure_ascii=False, allow_nan=False))
     except (KeyError, TypeError, ValueError, AttributeError, OverflowError) as exc:
         parser.error(f"check closed kinetics receipt: {exc}")

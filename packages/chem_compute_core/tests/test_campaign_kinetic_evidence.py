@@ -2617,3 +2617,33 @@ def test_closed_flux_skill_brackets_only_observed_signs(tmp_path):
     del history[0]["net_flux_per_site_s"]["BC"]
     with pytest.raises(ValueError, match="incomplete channel"):
         check()
+
+
+def test_closed_flux_window_uses_saved_population_not_sparse_quadrature(tmp_path):
+    review = runpy.run_path(str(ROOT / ".codex/skills/chem-reaction-kinetics/scripts/closed_flux.py"))["review"]
+    # Rounded snapshots of a synthetic A <-> B and A <-> C closed network.
+    rates = [dict(reactant="A", product=b, ts="ts"+b, forward_s_inv=k, reverse_s_inv=r)
+             for b, k, r in [("B", 4., 4.), ("C", 1., .1)]]
+
+    def point(t, a, b, c):
+        return dict(time_s=t, coverage=dict(A=a, B=b, C=c),
+                    net_flux_per_site_s=dict(tsB=4*a-4*b, tsC=a-.1*c))
+
+    record = dict(type="closed_single_site_transient", initial=dict(A=1, B=0, C=0),
+                  time_s=.4, rates=rates, temperature_k=300,
+                  history=[point(.3, .426113, .393396, .180491), point(.4, .384821, .396325, .218854)])
+    path = tmp_path / "closed.json"
+    path.write_text(json.dumps(record))
+    a, b, c = [review(path, name, (.3, .4))["inventory_window"] for name in "ABC"]
+    assert abs(sum(w["net_change_per_site"] for w in [a, b, c])) < 1e-12
+    assert a["start"]["terms"][0]["contribution"] < 0 < a["end"]["terms"][0]["contribution"]
+    assert a["end"]["net_per_site_s"] < 0 and a["net_change_per_site"] < 0
+    assert b["end"]["net_per_site_s"] < 0 and b["net_change_unit"] == "per_site"
+    assert b["net_change_per_site"] == pytest.approx(.002929)
+    with pytest.raises(ValueError, match="need recorded history"):
+        review(path, "B", (.3, .35))
+    with pytest.raises(ValueError, match="increasing"):
+        review(path, "B", (.4, .3))
+    path.write_text(json.dumps(dict(record, type="open_mass_action")))
+    with pytest.raises(ValueError, match="closed_single_site"):
+        review(path, "B", (.3, .4))
