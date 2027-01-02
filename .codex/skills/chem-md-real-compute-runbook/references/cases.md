@@ -48,7 +48,9 @@ CP2K 恒温示例沿用下方 `local-aimd-prepare` 的 H₂，按本机版本填
 
 若要复用同一对末行输入只改截断，把 `preview` 中的 `mesh` 换成两个明确值，如 `"cutoff_ry":45,"density_cutoff_ry":200`，保留 `upf_paths`。只有一对归档也可传一行；不据此声称网格已收敛。看 `cutoff_preview` 的 `contrast`、`changed_cutoffs` 和两份输入：从 40/200 Ry 到 45/200 仅改 ecutwfc，40/240 仅改 ecutrho，48/240 只能评估联合影响。两值相同于原设置、密度截断不足波函数截断四倍时不生成新计划。以上为示例，不是推荐值。预览的 `baseline_gap_mev_per_cell` 来自原归档，没有新差值。
 
-网格检查不能判断截断误差。`cutoff_review` 标记未测试，给出可复用的末组行号与输入中的 ecutwfc、ecutrho（Ry）。要单独看截断敏感性，在该网格找一对较高截断的同构型记录，保持赝势、偏移及其他方法不变，记录两项截断如何调整。用 `compare_qe_to.kind="configuration"` 分别核对两组有符号能差，统一单位后相减；不要混入网格序列。一次对照不是截断收敛证明。
+网格检查不能判断截断误差。`cutoff_review` 标记未测试，给出可复用的末组行号与输入中的 ecutwfc、ecutrho（Ry）。要单独看截断敏感性，在该网格找一对较高截断的同构型记录，保持赝势、偏移及其他方法不变，记录两项截断如何调整。不要混入网格序列。
+
+**已有两档截断结果。** 重开项目后用 `status` 读回四项 run_id、attempt、receipt_sha256。按上文配对格式传 `qe_gap_scan={"axis":"cutoff","pairs":[基准对,对照对]}`，保持 current 和 reference 的构型次序不变，外层查第二对 current；不传网格容差或预览。核对 `rows` 的原始截断、网格、偏移、XML 与输入摘要。仅在 `status="compared"` 时读 `gap_change_mev_per_cell`，即第二对（current − reference）减第一对，不是任一构型总能漂移。两项截断都变时 `contrast="joint"`，不能归因单项。单侧改值、交换位点或换赝势时查看逐行差异和 `reason`。一次对照不是截断收敛证明。
 
 回读 QE 展宽单点，先在 `md_analysis_aimd` 的 `inspect_engine_run` 查看 `log.qe_smearing`；归档后 `frame` 和 `label` 中的 `qe_smearing` 区分输入 `input_degauss_ry` 与输出原文 `stdout.width_ry`。例如 `0.02004` 和 `0.0200` 只在打印精度内相容，不等于两个输入的展宽相同。未核实（`unverified`）时查原始输入或 XML；冲突（`conflict`）时保留诊断帧，核对文件配对后再导出 `electronic_free_energy_ev` 标签。旧缓存提示 `parser_refresh_from_segment` 时按原始文件用 `replace_changed_suffix=true` 刷新。
 

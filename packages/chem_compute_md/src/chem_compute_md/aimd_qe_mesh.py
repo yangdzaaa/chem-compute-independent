@@ -3,6 +3,7 @@
 import hashlib
 import json
 import math
+import re
 from collections import Counter
 from io import StringIO
 
@@ -280,7 +281,35 @@ def compare_configurations(current, prior, reference, read_deck):
     )
 
 
-def _gap_row(pair, read_attempt, read_deck):
+def _cutoff_binding(record, config, point, deck, xml):
+    """Prove the per-pose deck stays identical apart from the two generated cutoff lines."""
+    xml_hash = hashlib.sha256(xml).hexdigest()
+    if (xml_hash != record["output_artifacts"][NATIVE_XML]["sha256"]
+            or hashlib.sha256(deck).hexdigest() != config["input_deck_sha256"]):
+        raise ValueError("changed source")
+    root, status = parse_qe_xml(xml, single_point=True)
+    if (status or root.get("Units") != "Hartree atomic units"
+            or float(root.findtext("output/total_energy/etot") or "") != point["xml_total_energy_hartree"]):
+        raise ValueError("unverified XML energy")
+    for key in ("ecutwfc", "ecutrho"):
+        expected = config["input_cutoffs_ry"][key]
+        for path in ("input/basis/", "output/basis_set/"):
+            nodes = root.findall(path + key)
+            if len(nodes) != 1 or not math.isclose(2 * float(nodes[0].text or ""), expected, rel_tol=1e-12):
+                raise ValueError("XML cutoff mismatch")
+        # A standalone assignment only: never erase other settings sharing a line.
+        pattern = rb"(?m)^[ \t]*" + key.encode() + rb"[ \t]*=[ \t]*[0-9.eE+\-]+[ \t]*$"
+        deck, count = re.subn(pattern, key.encode(), deck)
+        if count != 1:
+            raise ValueError("unsupported cutoff line")
+    return dict(
+        input_except_cutoffs_sha256=hashlib.sha256(deck).hexdigest(), xml_sha256=xml_hash,
+        input_deck_sha256=config["input_deck_sha256"], potential_sha256=config["potential_sha256"],
+        version=config["version"],
+    )
+
+
+def _gap_row(pair, read_attempt, read_deck, read_xml=None):
     row = pair.model_dump(mode="json")
     records = {}
     for role in ("current", "reference"):
@@ -295,6 +324,13 @@ def _gap_row(pair, read_attempt, read_deck):
             return row | dict(reason=f"{role}_evidence_changed")
         records[role] = record
     comparison = compare_configurations(records["current"], records["reference"], pair.reference, read_deck)
+    if read_xml:
+        for role in records:
+            if config := comparison.get(role + "_configuration"):
+                row[role]["input_cutoffs_ry"] = config["input_cutoffs_ry"]
+        if ("input_cutoffs_ry" in row["current"] and "input_cutoffs_ry" in row["reference"]
+                and row["current"]["input_cutoffs_ry"] != row["reference"]["input_cutoffs_ry"]):
+            return row | dict(reason="current_reference_cutoffs_differ")
     if "reason" in comparison:
         return row | dict(reason=comparison["reason"])
     if comparison["energy_source"] != "xml_hartree_checked_against_stdout":
@@ -312,7 +348,48 @@ def _gap_row(pair, read_attempt, read_deck):
         if not series:
             return row | dict(reason=f"{role}_missing_series_identity")
         row[role].update(series_sha256=series, executable_sha256=records[role]["executable"]["sha256"])
+        if read_xml:
+            record = records[role]
+            try:
+                row[role].update(_cutoff_binding(
+                    record, comparison[role + "_configuration"], comparison[role + "_point"],
+                    read_deck(record), read_xml(record),
+                ))
+            except (KeyError, OSError, ValueError):
+                return row | dict(reason=f"{role}_cutoff_evidence_unverified")
     return row
+
+
+def compare_cutoff_pairs(scan, request, read_attempt, read_deck, read_xml):
+    rows = [_gap_row(pair, read_attempt, read_deck, read_xml) for pair in scan.pairs]
+    result = dict(
+        axis="cutoff", status="unassessed", rows=rows, difference="current_minus_reference",
+        energy_source="fixed_occupation_xml_hartree_checked_against_stdout",
+        scientific_qualification="not_evaluated",
+        scope="Second signed configuration gap minus first in meV/cell. Joint changes do not isolate either "
+              "cutoff. One contrast is not a convergence test, error bound or stability verdict.",
+    )
+    anchor = scan.pairs[-1].current
+    if (anchor.run_id, anchor.attempt) != (request.run_id, request.attempt):
+        return result | dict(reason="last_current_must_match_status_attempt")
+    if any("reason" in row for row in rows):
+        return result | dict(reason="incomplete_or_inconsistent_pairs")
+    a, b = rows
+    for key in ("mesh", "offsets", "periodic_boundary_flags"):
+        if a[key] != b[key]:
+            return result | dict(reason=f"changed_{key}")
+    for role in ("current", "reference"):
+        for key in ("version", "executable_sha256", "potential_sha256", "input_except_cutoffs_sha256"):
+            if a[role][key] != b[role][key]:
+                return result | dict(reason=f"{role}_changed_{key}")
+    changed = [k for k, v in a["input_cutoffs_ry"].items() if v != b["input_cutoffs_ry"][k]]
+    if not changed:
+        return result | dict(reason="unchanged_cutoffs")
+    return result | dict(
+        status="compared", changed_cutoffs=changed,
+        contrast="joint" if len(changed) == 2 else changed[0] + "_only",
+        gap_change_mev_per_cell=b["gap_mev_per_cell"] - a["gap_mev_per_cell"],
+    )
 
 
 def refinement_protocol(record, raw, upf_paths, series_identity, mesh, targets):

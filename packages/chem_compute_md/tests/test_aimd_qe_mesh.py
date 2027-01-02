@@ -345,3 +345,54 @@ def test_gap_preview_reuses_sealed_pair_and_checks_both_before_offering_prepare(
     records["reference"]["parsed_trajectory"]["qe_single_point"]["series_sha256"] = "0"*64
     failed = preview([4, 1, 2])
     assert failed["role"] == "reference" and "current" not in failed
+
+
+def test_cutoff_contrast_requires_the_same_change_on_both_poses(sealed):
+    import hashlib
+
+    from chem_compute_md.aimd_local_run import Status
+    from chem_compute_md.aimd_qe_mesh import compare_cutoff_pairs
+
+    def compare(wfc=45, rho=200, *, one_side=False, move=False, potential="a", wrong_xml=False):
+        records, pairs = {}, []
+        for i in range(2):
+            pair = {}
+            for x, role in enumerate(("current", "reference")):
+                name = f"{role}{i}"
+                energy = -100 - i - (0 if x else (.001 + .0002*i))
+                w, r = (wfc, rho) if i and not (one_side and x) else (40, 200)
+                item = records[name] = sealed(name, x + (.1 if i and x and move else 0), energy,
+                                              cutoff=w, potential=potential if i else "a")
+                deck = item["deck"].replace(b", ecutwfc=", f"\necutrho={r}\necutwfc=".encode())
+                item["deck"] = deck
+                item["output_artifacts"]["aimd.in"]["sha256"] = hashlib.sha256(deck).hexdigest()
+                etot = energy / units["Hartree"]
+                basis = f"<ecutwfc>{w/2}</ecutwfc><ecutrho>{r/2}</ecutrho>"
+                reported = basis.replace(">22.5<", ">20<") if wrong_xml and x else basis
+                xml = (
+                    '<q:espresso xmlns:q="urn:qes" Units="Hartree atomic units">'
+                    f'<input><basis>{basis}</basis></input><output><basis_set>{reported}</basis_set>'
+                    f'<total_energy><etot>{etot}</etot></total_energy></output><exit_status>0</exit_status></q:espresso>'
+                ).encode()
+                item["xml"] = xml
+                item["output_artifacts"][NATIVE_XML] = dict(sha256=hashlib.sha256(xml).hexdigest())
+                item["parsed_trajectory"]["qe_single_point"].update(
+                    series_sha256=name, verification="xml_and_stdout", xml_total_energy_hartree=etot
+                )
+                pair[role] = dict(run_id=name, receipt_sha256=item["receipt_sha256"])
+            pairs.append(pair)
+        request = Status(operation="status", run_id="current1", project_root="/project",
+                         qe_gap_scan=dict(axis="cutoff", pairs=pairs))
+        return compare_cutoff_pairs(request.qe_gap_scan, request, lambda pin: records[pin.run_id],
+                                    lambda rec: rec["deck"], lambda rec: rec["xml"])
+
+    result = compare()
+    assert result["contrast"] == "ecutwfc_only"
+    assert result["gap_change_mev_per_cell"] == pytest.approx(-.2)
+    assert "target_met" not in result and "mesh_followup" not in result
+    assert compare(40, 240)["contrast"] == "ecutrho_only"
+    assert compare(45, 240)["contrast"] == "joint"
+    for blocked in (compare(40), compare(one_side=True), compare(move=True),
+                    compare(potential="b"), compare(wrong_xml=True)):
+        assert blocked["status"] == "unassessed" and "gap_change_mev_per_cell" not in blocked
+        assert blocked["rows"][0]["gap_mev_per_cell"] == pytest.approx(-1)

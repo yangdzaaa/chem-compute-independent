@@ -154,11 +154,20 @@ class QeGapScan(Parameters):
     tolerance_mev_per_cell: float = Field(gt=0, strict=True)
 
 
+class QeCutoffContrast(Parameters):
+    axis: Literal["cutoff"]
+    pairs: list[QeGapPair] = Field(
+        min_length=2, max_length=2,
+        description="Baseline then contrast. Same current and reference poses and grid, only cutoffs vary. "
+        "Pin four QE XML-verified fixed-occupation attempts. Query the second current attempt.",
+    )
+
+
 class Status(Attempt):
     operation: Literal["status"]
-    qe_gap_scan: QeGapScan | None = Field(
-        default=None, description="Check the range of the last three signed configuration gaps "
-        "against a supplied tolerance. Local sampling check only, not global convergence.",
+    qe_gap_scan: QeGapScan | QeCutoffContrast | None = Field(
+        default=None, description="Default: local mesh check of the last three signed gaps against a tolerance. "
+        "Alternatively axis=cutoff: change between two signed gaps, not a convergence test.",
     )
     compare_qe_to: QeReference | None = Field(
         default=None,
@@ -1414,17 +1423,24 @@ def local_aimd_run(arguments, *, check_path, qe_source_mobility=None):
                 except (OSError, ValueError, TrajectorySourceError) as exc:
                     current["qe_force_review"] = dict(status="unavailable", diagnostic=str(exc))
             if scan := request.qe_gap_scan:
-                from .aimd_qe_mesh import compare_gap_scan
+                from .aimd_qe_mesh import compare_cutoff_pairs, compare_gap_scan
 
                 def read_attempt(pin):
                     if (pin.run_id, pin.attempt) == (request.run_id, request.attempt):
                         return current
                     return _state(_attempt(project, pin))
 
-                current["qe_gap_scan"] = compare_gap_scan(
-                    scan, request, read_attempt, lambda record: _read(Path(record["attempt_path"]) / _DECK, _LIMIT)
-                )
-                if scan.preview:
+                def read_deck(record):
+                    return _read(Path(record["attempt_path"]) / _DECK, _LIMIT)
+
+                if isinstance(scan, QeCutoffContrast):
+                    current["qe_gap_scan"] = compare_cutoff_pairs(
+                        scan, request, read_attempt, read_deck,
+                        lambda record: _read(_qe_path(Path(record["attempt_path"]), NATIVE_XML), _LIMIT),
+                    )
+                else:
+                    current["qe_gap_scan"] = compare_gap_scan(scan, request, read_attempt, read_deck)
+                if isinstance(scan, QeGapScan) and scan.preview:
                     key = "cutoff_preview" if isinstance(scan.preview, QeCutoffPreview) else "mesh_preview"
                     current["qe_gap_scan"][key] = _gap_preview(
                         project, scan, current["qe_gap_scan"], read_attempt, check_path
