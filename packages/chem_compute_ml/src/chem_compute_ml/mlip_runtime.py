@@ -5,6 +5,7 @@ import hashlib
 import json
 import os
 import posixpath
+import re
 import uuid
 from datetime import UTC, datetime
 from pathlib import Path
@@ -488,6 +489,13 @@ def tools() -> list[ToolSpec]:
             "mlip_relax_short",
         }:
             specification.input_schema["properties"].update(LOCAL_FIELDS)
+        if specification.name in {"mlip_prepare_batch_manifest", "mlip_submit_batch"}:
+            specification.input_schema["properties"]["structure_sha256"] = {
+                "type": "array", "minItems": 1, "items": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+                "description": "Optional SHA-256 of each complete structure file, in structures order. "
+                               "Checked on target before creation and on reopen; dry_run checks no file bytes. "
+                               "Reopen with manifest_sha256 to protect these pins.",
+            }
         if specification.name in {"mlip_submit_batch", "mlip_batch_status", "mlip_collect_batch_results"}:
             specification.input_schema["properties"]["manifest_sha256"] = {
                 "type": "string", "pattern": "^[a-f0-9]{64}$",
@@ -723,6 +731,15 @@ def mlip_relax_short(arguments: JsonDict) -> JsonDict:
     )
 
 
+def _invalid_batch_pins(arguments: JsonDict) -> bool:
+    pins = arguments.get("structure_sha256")
+    items = arguments.get("structures")
+    return "structure_sha256" in arguments and (
+        not isinstance(pins, list) or not isinstance(items, list) or len(pins) != len(items)
+        or any(not isinstance(pin, str) or not re.fullmatch("[a-f0-9]{64}", pin) for pin in pins)
+    )
+
+
 def _mlip_batch_manifest(arguments: JsonDict, selection: JsonDict) -> JsonDict:
     structures = [str(item) for item in arguments.get("structures") or []]
     manifest_path = str(arguments["manifest_path"])
@@ -734,12 +751,67 @@ def _mlip_batch_manifest(arguments: JsonDict, selection: JsonDict) -> JsonDict:
         "weight_ref": selection["weight_ref"],
         "task": optional_string(arguments.get("task")),
         "structures": structures,
+        **({"structure_sha256": arguments["structure_sha256"]} if "structure_sha256" in arguments else {}),
         "steps": _bounded_int(arguments.get("steps"), default=20, minimum=0, maximum=50),
         "fmax": _bounded_float(arguments.get("fmax"), default=0.08, minimum=0.001, maximum=1.0),
         "results_path": manifest_path + ".results.jsonl",
         "summary_path": manifest_path + ".summary.json",
         "evidence_boundary": EVIDENCE_BOUNDARY,
     }
+
+
+def _batch_input_guard() -> str:
+    """Same target-side check before writing and before dispatching a saved manifest."""
+    return f"""import re, stat
+
+def reject(reason, index=None):
+    error = dict(status='blocked', failure_class=reason)
+    if index is not None:
+        error['structure_index_zero_based'] = index
+    print(json.dumps(error))
+    raise SystemExit(2)
+
+root = pathlib.Path({REMOTE_MLIP_ROOT!r}).resolve()
+lease = pathlib.Path(os.environ.get('CHEM_MLIP_LEASE_ROOT', str(root))).resolve()
+def confined(candidate):
+    parents = candidate.resolve().parents
+    return root in parents and lease in parents
+
+def check_structures(payload, history=False):
+    def issue(reason, index):
+        if not history:
+            reject(reason, index)
+        return dict(status="unverified", failure_class=reason, structure_index_zero_based=index)
+
+    items = payload.get('structures')
+    if not isinstance(items, list) or not items:
+        reject('mlip_batch_structures_required')
+    for item in items:
+        if not isinstance(item, str) or not os.path.isabs(item) or not confined(pathlib.Path(item)):
+            reject('mlip_batch_input_outside_scope')
+    if 'structure_sha256' not in payload:
+        return dict(status="unpinned")
+    pins = payload['structure_sha256']
+    if (not isinstance(pins, list) or len(pins) != len(items)
+            or any(not isinstance(p, str) or not re.fullmatch('[a-f0-9]{{64}}', p) for p in pins)):
+        reject('mlip_batch_structure_sha256_invalid')
+    for index, (item, pin) in enumerate(zip(items, pins)):
+        structure = pathlib.Path(item)
+        if structure.is_symlink() or not structure.is_file():
+            return issue('mlip_batch_structure_file_required', index)
+        h = hashlib.sha256()
+        try:
+            with os.fdopen(os.open(structure, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as stream:
+                if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                    return issue('mlip_batch_structure_file_required', index)
+                for block in iter(lambda: stream.read(1048576), b''):
+                    h.update(block)
+        except OSError:
+            return issue('mlip_batch_structure_file_required', index)
+        if h.hexdigest() != pin:
+            return issue('mlip_batch_structure_digest_mismatch', index)
+    return dict(status='matched', file_count=len(items))
+"""
 
 
 def _mlip_batch_manifest_script(
@@ -755,6 +827,8 @@ def _mlip_batch_manifest_script(
             f"path = pathlib.Path({manifest_path!r})",
             f"contents = {contents!r}",
             "payload = json.loads(contents)",
+            _batch_input_guard(),
+            "if 'structure_sha256' in payload: check_structures(payload)",
             "try:",
             "    if any(os.path.lexists(payload[key]) for key in ('summary_path', 'results_path')):",
             "        raise FileExistsError",
@@ -766,6 +840,7 @@ def _mlip_batch_manifest_script(
             "" if emit_receipt else "raise SystemExit(0)",
             "print(json.dumps(dict(status='ok', manifest_path=str(path),",
             "    manifest_sha256=hashlib.sha256(path.read_bytes()).hexdigest(),",
+            "    structure_sha256_checked='structure_sha256' in payload,",
             "    task_count=len(payload['structures']), summary_path=payload['summary_path'],",
             "    results_path=payload['results_path'])))",
             "PY",
@@ -774,6 +849,8 @@ def _mlip_batch_manifest_script(
 
 
 def mlip_prepare_batch_manifest(arguments: JsonDict) -> JsonDict:
+    if _invalid_batch_pins(arguments):
+        return {"status": "blocked", "blockers": ["mlip_batch_structure_sha256_invalid"]}
     if not arguments.get("structures"):
         return {"status": "blocked", "blockers": ["mlip_batch_structures_required"]}
     selection = mlip_select_model_weight(arguments)
@@ -813,17 +890,8 @@ def _batch_read_guard(arguments: JsonDict, *, run: bool, digest: str | None = No
     return f"""model=$(python3 - <<'PY'
 import hashlib, json, os, pathlib
 
-def reject(reason):
-    print(json.dumps(dict(status='blocked', failure_class=reason)))
-    raise SystemExit(2)
-
+{_batch_input_guard()}
 source = pathlib.Path({arguments['manifest_path']!r})
-root = pathlib.Path({REMOTE_MLIP_ROOT!r}).resolve()
-lease = pathlib.Path(os.environ.get('CHEM_MLIP_LEASE_ROOT', str(root))).resolve()
-def confined(candidate):
-    parents = candidate.resolve().parents
-    return root in parents and lease in parents
-
 if source.is_symlink() or not confined(source) or not source.is_file():
     reject('mlip_manifest_path_invalid')
 raw = source.read_bytes()
@@ -847,24 +915,21 @@ if {run!r}:
         reject('mlip_manifest_invalid')
     if type(fmax) not in (int, float) or not 0.001 <= fmax <= 1:
         reject('mlip_manifest_invalid')
-items = payload.get('structures')
-if not isinstance(items, list) or not items:
-    reject('mlip_batch_structures_required')
-for item in items:
-    if not isinstance(item, str) or not os.path.isabs(item) or not confined(pathlib.Path(item)):
-        reject('mlip_batch_input_outside_scope')
+review = check_structures(payload, history={not run!r})
 for key, extension in [('results_path', '.results.jsonl'), ('summary_path', '.summary.json')]:
     sidecar = str(source) + extension
     if payload.get(key, sidecar) != sidecar or os.path.islink(sidecar):
         reject('mlip_batch_output_path_invalid')
     if {run!r} and os.path.lexists(sidecar):
         reject('mlip_batch_path_exists')
-print(payload.get('model', ''))
+print(payload.get('model', '') if {run!r} else json.dumps(review))
 PY
 ) || {{ printf '%s\\n' "$model"; exit 2; }}"""
 
 
 def mlip_submit_batch(arguments: JsonDict) -> JsonDict:
+    if _invalid_batch_pins(arguments):
+        return {"status": "blocked", "blockers": ["mlip_batch_structure_sha256_invalid"]}
     manifest_path = str(arguments["manifest_path"])
     selection = None
     manifest = None
@@ -942,9 +1007,14 @@ def _read_batch(arguments: JsonDict, operation: str, tool_id: str) -> JsonDict:
         operation,
         str(arguments["manifest_path"]),
     ]
-    return _run_mlip_remote_shell_script(
+    result = _run_mlip_remote_shell_script(
         arguments=arguments,
-        script=_batch_read_guard(arguments, run=False) + "\n" + quote_linux_args(remote_args),
+        script="\n".join([
+            _batch_read_guard(arguments, run=False),
+            # A non-JSON prefix cannot masquerade as a successful runner receipt.
+            """printf 'MLIP_INPUTS=%s\\n' "$model" """,
+            quote_linux_args(remote_args),
+        ]),
         timeout_seconds=_bounded_int(
             arguments.get("timeout_seconds"), default=120, minimum=1, maximum=300
         ),
@@ -952,6 +1022,21 @@ def _read_batch(arguments: JsonDict, operation: str, tool_id: str) -> JsonDict:
         side_effect_level="P3_remote_read",
         selection=None,
     )
+    # Historical outputs remain accessible after input replacement/removal.
+    # Never present them as validated against the current structures.
+    remote = result.get("remote_execution") or {}
+    batch = result.get("result")
+    if isinstance(batch, dict) and result.get("status") in ("ok", "partial"):
+        line = str(remote.get("stdout", "")).partition("\n")[0]
+        review = {"status": "unverified"}
+        if line.startswith("MLIP_INPUTS="):
+            with contextlib.suppress(ValueError, RecursionError):
+                review = parse_json_record(line.removeprefix("MLIP_INPUTS="))
+        batch["structure_file_review"] = review
+        if review.get("status") not in ("matched", "unpinned"):
+            result["status"] = "partial"
+            batch.update(historical_status=batch.get("status"), status="partial")
+    return result
 
 
 def project_batch_receipt(

@@ -74,6 +74,7 @@ def test_prepared_manifest_matches_remote_bytes(prepare, tmp_path):
     assert result["status"] == "ok"
     assert result["result"]["manifest_sha256"] == hashlib.sha256(manifest).hexdigest()
     assert json.loads(manifest)["structures"] == prepare["structures"]
+    assert result["result"]["structure_sha256_checked"] is False
 
 
 def test_prepare_empty_batch_cannot_leave_a_manifest(prepare, tmp_path):
@@ -162,3 +163,82 @@ def test_silent_batch_cannot_inherit_success_from_manifest_creation(prepare, mon
     assert result["result"] is None
     assert (tmp_path / "batch.json").is_file()
     assert not (tmp_path / "batch.json.running").exists()
+
+
+def test_pinned_batch_dry_run_only_builds_checks(monkeypatch, tmp_path):
+    monkeypatch.setattr(mlip, "REMOTE_MLIP_ROOT", str(tmp_path))
+    monkeypatch.setattr(mlip, "REMOTE_RUNTIME_ROOT", str(tmp_path))
+    monkeypatch.setattr(mlip, "active_execution_mode", lambda: mlip.ExecutionMode.CONTROLLED)
+    monkeypatch.setattr(mlip, "normalize_remote_target", lambda _: "fixture")
+    monkeypatch.setattr(mlip, "run_remote_process", lambda **kw: pytest.fail("no remote operations"))
+    args = dict(manifest_path=str(tmp_path / "new.json"), structures=[str(tmp_path / "missing.xyz")],
+                model="chgnet", structure_sha256=["a"*64], dry_run=True)
+    for spec in mlip.tools():
+        if spec.name in ("mlip_prepare_batch_manifest", "mlip_submit_batch"):
+            assert "structure_sha256" in spec.input_schema["properties"]
+            result = spec.handler(args)
+            assert result["status"] == "dry_run" and result["remote_execution"] is None
+            assert "a"*64 in result["command_preview"] and not (tmp_path / "new.json").exists()
+            for bad in ([], ["bad"], ["a"*64, "b"*64]):
+                assert spec.handler(dict(args, structure_sha256=bad))["status"] == "blocked"
+
+
+def test_pinned_batch_preserves_order_and_rechecks_bytes(prepare, tmp_path, monkeypatch):
+    second = tmp_path / "another.xyz"
+    second.write_bytes(b"1\nCu\nCu 0 0 0\n")
+    structures = [*prepare["structures"], str(second)]
+    pins = [hashlib.sha256(open_file.read_bytes()).hexdigest() for open_file in
+            (tmp_path / "input with spaces.xyz", second)]
+    args = dict(prepare, structures=structures, structure_sha256=pins)
+    path = tmp_path / "batch.json"
+    for tool in (mlip.mlip_prepare_batch_manifest, mlip.mlip_submit_batch):
+        bad = tool(dict(args, structure_sha256=pins[::-1]))
+        assert bad["result"]["failure_class"] == "mlip_batch_structure_digest_mismatch"
+        assert not path.exists()
+    receipt = mlip.mlip_prepare_batch_manifest(args)["result"]
+    assert receipt["structure_sha256_checked"] is True
+    saved = json.loads(path.read_bytes())
+    assert saved["structures"] == structures and saved["structure_sha256"] == pins
+    read = dict(manifest_path=str(path), manifest_sha256=receipt["manifest_sha256"])
+    scripts = tmp_path / "scripts"
+    scripts.mkdir()
+    runner = scripts / "mlip_batch.py"
+    runner.write_text('#!/usr/bin/env python3\nprint(\'{"status":"ok","mock":true}\')\n')
+    runner.chmod(0o700)
+    monkeypatch.setattr(mlip, "REMOTE_RUNTIME_ROOT", str(tmp_path))
+    original = mlip.mlip_batch_status(read)["result"]
+    assert original["mock"] and original["structure_file_review"] == {"status": "matched", "file_count": 2}
+    second.write_bytes(b"1\nCu\nCu 0 1 0\n")
+    blocked = mlip.mlip_submit_batch(read)["result"]
+    assert blocked["failure_class"] == "mlip_batch_structure_digest_mismatch"
+    assert blocked["structure_index_zero_based"] == 1
+    for tool in (mlip.mlip_batch_status, mlip.mlip_collect_batch_results):
+        history = tool(read)
+        assert history["status"] == history["result"]["status"] == "partial"
+        assert history["result"]["mock"] and history["result"]["historical_status"] == "ok"
+        assert history["result"]["structure_file_review"]["failure_class"] == blocked["failure_class"]
+    second.unlink()
+    assert mlip.mlip_collect_batch_results(read)["result"]["structure_file_review"]["failure_class"] == (
+        "mlip_batch_structure_file_required"
+    )
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == read["manifest_sha256"]
+    path.write_text(json.dumps(dict(saved, structure_sha256=pins[:1])))
+    assert mlip.mlip_batch_status(dict(manifest_path=str(path)))["result"]["failure_class"] == (
+        "mlip_batch_structure_sha256_invalid"
+    )
+
+
+def test_pinned_batch_scope_and_regular_files_before_digest(prepare, tmp_path, monkeypatch):
+    work = tmp_path / "permitted"
+    work.mkdir()
+    monkeypatch.setenv("CHEM_MLIP_LEASE_ROOT", str(work))
+    args = dict(prepare, manifest_path=str(work / "batch.json"), structure_sha256=["0"*64])
+    assert mlip.mlip_prepare_batch_manifest(args)["result"]["failure_class"] == "mlip_batch_input_outside_scope"
+    fifo = work / "pipe"
+    os.mkfifo(fifo)
+    link = work / "alias"
+    link.symlink_to(fifo)
+    for item in (fifo, link, work / "missing"):
+        result = mlip.mlip_prepare_batch_manifest(dict(args, structures=[str(item)]))
+        assert result["result"]["failure_class"] == "mlip_batch_structure_file_required"
+    assert not (work / "batch.json").exists()
