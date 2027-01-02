@@ -708,6 +708,41 @@ def test_screen_pending_static_calls_use_frozen_ids_and_settings(call, tmp_path)
     assert call(request)["blockers"] == ["screen_static_preview_settings_mismatch"]
 
 
+def test_validation_task_lookup_project_and_poscar_scope(tmp_path, monkeypatch):
+    monkeypatch.delenv("CHEM_COMPUTE_TASK_AUTHORITY_DSN", raising=False)
+    monkeypatch.delenv("CHEM_COMPUTE_PROJECT_ROOT", raising=False)
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "evidence"))
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools/mcp"))
+    from chem_compute_ops.project_task_store import save_task_event
+    from servers.ml_selection_handoff import _validation_task_lookup
+
+    project = tmp_path / "project"
+    rows = {k: dict(structure_sha256=digest(k)) for k in ("a", "b", "c")}
+
+    def record(root, name, status, key):
+        root.mkdir(exist_ok=True)
+        identity = {"POSCAR": dict(sha256=digest(key), bytes=100)} if key else {}
+        save_task_event(
+            dict(project_root=str(root), task_id=name, engine="vasp", task_family="static", backend="local"),
+            action="status", result=dict(status=status, input_identity=identity,
+                                         submission_uncertain=status == "unknown",
+                                         scheduler_terminal_confirmed=status == "completed"),
+        )
+
+    record(project, "alias", "running", "a")
+    record(project, "archive", "completed", "b")
+    record(tmp_path / "other", "alias", "running", "c")
+    scoped = _validation_task_lookup(project, rows)
+    assert scoped["unavailable"] == {"a": "running", "b": "completed"}
+    assert scoped["matches"]["a"][0]["task_id"] == "alias"
+    record(project, "lost", "unknown", "c")
+    record(project, "retry", "running", "b")
+    record(project, "no-pin", "running", None)
+    review = _validation_task_lookup(project, rows)
+    assert review["unavailable"] == {"a": "running", "b": "excluded", "c": "excluded"}
+    assert review["unbound"][0]["task_id"] == "no-pin"
+
+
 def test_screen_static_returns_require_verified_geometry_and_settings(call, tmp_path, monkeypatch):
     import hashlib
     import json

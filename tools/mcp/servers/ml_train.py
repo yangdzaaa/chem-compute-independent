@@ -433,6 +433,8 @@ def tools() -> list[ToolSpec]:
                 "Review parsed settings; bind expected_settings_hash and confirmed_valid_ids before comparison."
                 " Optional validation_follow_up={remaining_slots,unavailable} previews unfinished checks first, "
                 "then targeted same-stratum misses separately from training and the original sample."
+                " Use unavailable='project_tasks' for a read-only project static task check by exact POSCAR hash,"
+                " or supply a reviewed candidate status map."
                 " vasp_trajectory_labels_v1 reads hash-pinned project XML and OUTCAR for selected one-based"
                 " ionic steps. Optional oszicar={path,sha256} checks aligned relaxation F against the"
                 " PV-corrected energy. Review steps and revision_request before ml_train_mlp; no training or submission."

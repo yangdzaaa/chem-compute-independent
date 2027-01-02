@@ -146,6 +146,14 @@ List every other unavailable candidate (reserved, running, completed, failed
 or excluded); use an empty map only after checking. Files alone do not show
 what is running. Returned or quarantined attempts are not retried.
 
+Alternatively set `"unavailable":"project_tasks"` to read registered static VASP
+tasks in this project (up to 999 VASP records). Check
+`validation_follow_up.project_tasks` for matches by exact POSCAR SHA256 even
+under different task names. Multiple or uncertain matches stay excluded;
+missing POSCAR identity pauses planning. Reconcile unbound tasks, changed
+bytes, unregistered work or a truncated project list using a reviewed map.
+This neither polls the scheduler nor establishes method agreement or labels.
+
 Review `validation_follow_up.static_preview_calls` and `remaining_after_plan`.
 With no usable labels, first resolve the reported blockers. Otherwise finish
 the original draw before expanding. An observed top-K challenger outside

@@ -382,20 +382,63 @@ class ValidationFollowUp(BaseModel):
 
     model_config = SelectionSource.model_config
     remaining_slots: int = Field(ge=0, le=32)
-    unavailable: dict[str, Literal["reserved", "running", "completed", "failed", "excluded"]]
+    unavailable: dict[str, Literal["reserved", "running", "completed", "failed", "excluded"]] | Literal["project_tasks"]
 
 
-def _validation_follow_up(screen: JsonDict, report: JsonDict, budget: ValidationFollowUp) -> JsonDict:
+def _validation_task_lookup(project: Path, rows: JsonDict) -> JsonDict:
+    """Project records can prevent duplicate work, not supply labels or certify settings."""
+    from chem_compute_ops.project_task_store import read_task_authority_page
+
+    page = read_task_authority_page(dict(project_root=str(project), engine="vasp"), limit=999)
+    if page["has_more"]:
+        raise ValueError("validation_project_tasks_truncated_use_reviewed_map")
+    by_hash: JsonDict = {}
+    unbound = []
+    for entry in page["entries"]:
+        task = entry["payload"]
+        if task.get("task_family") != "static":
+            continue
+        pin = task.get("input_identity", {}).get("POSCAR", {}).get("sha256")
+        evidence = {k: task.get(k) for k in (
+            "task_id", "event_id", "status", "lifecycle_stage", "submission_uncertain", "scheduler_terminal_confirmed"
+        )}
+        if not pin:
+            unbound.append(evidence)
+            continue
+        by_hash.setdefault(pin, []).append(dict(evidence, structure_sha256=pin))
+    matches, unavailable = {}, {}
+    for key, row in rows.items():
+        tasks = by_hash.get(row.get("structure_sha256"))
+        if not tasks:
+            continue
+        matches[key] = tasks
+        state = "excluded"
+        if len(tasks) == 1 and not tasks[0]["submission_uncertain"]:
+            stage = tasks[0]["lifecycle_stage"]
+            if stage == "running":
+                state = "running"
+            elif stage in ("completed", "failed") and tasks[0]["scheduler_terminal_confirmed"]:
+                state = stage
+            elif stage in ("prepared", "submitted"):
+                state = "reserved"
+        unavailable[key] = state
+    return dict(unavailable=unavailable, matches=matches, unbound=unbound,
+                scope="Registered static tasks by exact POSCAR bytes only. Not live status, settings or label proof.")
+
+
+def _validation_follow_up(project: Path, screen: JsonDict, report: JsonDict, budget: ValidationFollowUp) -> JsonDict:
     """Keep adaptive checks separate from the frozen probability sample."""
     from chem_compute_ml.candidate_eligibility import reference_exclusion
     from chem_compute_ml.mlip_comparison import screen_static_preview_calls
 
     audit = report["audit"]
     rows = {r["candidate_id"]: r for r in screen["candidates"]}
-    if not budget.unavailable.keys() <= rows.keys():
+    lookup = _validation_task_lookup(project, rows) if budget.unavailable == "project_tasks" else None
+    unavailable = lookup["unavailable"] if lookup else budget.unavailable
+    if not unavailable.keys() <= rows.keys():
         raise ValueError("unknown_validation_candidate")
     # An unusable return needs human review, not another automatic charge.
-    excluded = set(budget.unavailable) | {
+    excluded = set(unavailable) | {
         key for key in rows if rows[key].get("valid") or report["blocked"].get(key) not in (None, "missing_static_result")
     }
     used = {rows[key].get("structure_sha256") for key in excluded}
@@ -413,6 +456,8 @@ def _validation_follow_up(screen: JsonDict, report: JsonDict, budget: Validation
         purpose = "targeted_miss_review"
         strata = {stratum(key) for key in missed}
         pool = [key for key in audit["unvalidated_ids"] if not rows[key]["kept"] and stratum(key) in strata]
+    if lookup and lookup["unbound"]:
+        purpose, pool = "reconcile_unbound_tasks", []
     selected = []
     for key in sorted(pool, key=lambda k: digest([audit["design_sha256"], k])):
         if len(selected) >= budget.remaining_slots or not audit["validated"]:
@@ -427,11 +472,12 @@ def _validation_follow_up(screen: JsonDict, report: JsonDict, budget: Validation
     return dict(
         purpose=purpose if audit["validated"] else "no_usable_labels",
         design_sha256=audit["design_sha256"], budget=budget.model_dump(),
+        **({"project_tasks": lookup} if lookup else {}),
         remaining_after_plan=budget.remaining_slots - len(selected), static_preview_calls=calls,
         selected=[dict(candidate_id=k, stratum=stratum(k)[0], first_rejected_stage=stratum(k)[1],
                        triggered_by=[m for m in missed if stratum(m) == stratum(k)] if not pending else [])
                   for k in selected],
-        scope="Validation only; deterministic tie order, not predicted merit. Jobs are caller-declared. "
+        scope="Validation only; deterministic tie order, not predicted merit. Verify unregistered or changed inputs separately. "
               "Keep targeted follow-ups outside the frozen draw estimates and training.",
     )
 
@@ -522,7 +568,7 @@ def screen_static_results(project: Path, request: ScreenStaticResults) -> JsonDi
               "Task IDs are declared candidate IDs; XML identity and geometry do not authenticate execution.",
     )
     if request.validation_follow_up:
-        result["validation_follow_up"] = _validation_follow_up(screen, result, request.validation_follow_up)
+        result["validation_follow_up"] = _validation_follow_up(project, screen, result, request.validation_follow_up)
     return result
 
 
