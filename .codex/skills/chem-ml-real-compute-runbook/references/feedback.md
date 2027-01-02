@@ -37,6 +37,22 @@ def training_element_budget(rows, owners, budget):
 
 4. 把返回值放回 request.round_budget，调用 `ml_train_rank_candidates`。核对 `snapshot.bridge.ranked_candidate_refs` 的每一项归属，再看 `round_decision.skipped`、费用与停止原因。若 Ag 整体预留，另一母体的 Ag 也要排除；验证区 Cu、未见元素及未知项同样不进训练补标。保留对应表和排除原因，换池、换划分时重做，不将资格通过视为模型有效。
 
+## 把预算排名交给结构预览
+
+普通 `ml_train_rank_candidates` 快照不同于已有 `selection_structures` 的采集计划。重开后只遍历
+`snapshot.bridge.ranked_candidate_refs`，用精确 ID 连接 `campaign_task_proposals[].candidate_ref`、
+`snapshot.request.round_budget.candidates` 和独立保存的构型清单（同一候选池、ID、母体、元素、
+POSCAR 路径与 SHA-256）。核对排除项、停止原因和入选成本总和。**排名本身不证明结构身份**；
+缺少构型或匹配不唯一就报告缺项，不按元素、文件名或排名顺序猜配，不自动递补。新建构型须另标为新起点。
+
+对每项先调 `structure_prepare_canonical_package`，传 `structure_path`、`task_family=static`、
+`source_record={raw_hash:"sha256:<摘要>",content_format:"poscar"}`，查
+`structure_package.task_family_structure_gate_status` 和 `structure_package.canonical_object.structure_hash`。
+再用 `vasp_input_bundle_compile` 只读核对：同一 `poscar_path`，`expected_structure_sha256` 不带前缀，
+独立空 workdir，显式物理周期轴和 k 网格，`task_family=static,write=false,defer_potcar=true,prefer_vaspkit=false`。
+若 POSCAR 在 `copied_files` 而非 `files`，仅当 `structure_identity.source_sha256`、`planned_sha256`
+和原件摘要一致时，才能从原件核对计划中的原子顺序和冻结约束。预览不代表赝势、磁态或方法获批，不是吸附能。
+
 ## 选择补算候选
 
 先对照候选池、预测和预算中的母体标识。`parent_id` 和 `parent_ref` 表示同一母体，也可出现在 `identity_refs` 中。声明必须彼此一致，并与 `round_budget.candidates` 中该行的 `parent_ref` 对应。旧分数未声明母体时沿用成本表。保留标识大小写，`Na` 可指钠。`?`、`unknown`、`NaN`、`null`、`none`、`n/a` 和 `<NA>` 都不能标识母体、目标单位、成本单位或停选证据。先在源数据中还原身份，再生成预测和成本清单，不能按候选编号猜测独立性。

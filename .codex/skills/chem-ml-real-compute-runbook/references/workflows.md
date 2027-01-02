@@ -114,7 +114,7 @@
 
 检查 `receipt.selection_structures`：`blocked` 逐样本说明无法交接的项，不会换选其他候选。保留 `handoff_sha256`，核对 `plan_sha256`、`items` 中的入选依据、费用、原任务和原子标签。按以下顺序把每个样本的调用对象交给 `chem_compute_call_tool`：
 
-1. `canonical_call` → `structure_prepare_canonical_package`，确认结构门禁通过、`canonical_object.structure_hash` 等于 `sha256:` 加该项 `structure_sha256`。
+1. `canonical_call` → `structure_prepare_canonical_package`，确认结构门禁通过、`structure_package.canonical_object.structure_hash` 等于 `sha256:` 加该项 `structure_sha256`。
 2. `preview_call` → `vasp_input_bundle_compile`，复核 `structure_identity.source_sha256`、INCAR、KPOINTS、选择性约束和原子顺序。两步均绑定原文件摘要，不改原结构。预览不写文件、不读 POTCAR、不提交；缺少可用赝势时不是可运行的输入。
 
 [POSCAR 规范](https://vasp.at/wiki/index.php/POSCAR)要求结合原子计数与 POTCAR 顺序判定物种。原子序号和文件摘要用于回查，不能替代赝势与方法审核。结构包中的周期晶胞表示不等于取样使用的物理周期轴。若 `descriptor_task_verified=false`，仅能确认提交的标识相符，未核实项目作业身份；此处不重新解析原始 XML。描述符方法是历史记录，不会被自动用作新计算条件。只能预览该样本已核对的几何；不要用吸附态结构替代缺失的洁净基底或孤立参考，避免重复计算已有结果。
