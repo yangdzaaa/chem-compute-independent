@@ -1305,3 +1305,23 @@ def test_static_page_holds_rewrapped_geometry_without_reassigning_budget(tmp_pat
     assert list(preview["items"]) == ["first", "other"]
     assert preview["blocked"] == {"renamed": "duplicate_static_geometry_review:first"}
     assert len(page["follow_up"]["selected"]) == 3 and not preview["submission_requested"]
+
+    # Previous page only contributes previously excluded structures. Never
+    # trust an unpinned geometry, reassign a slot or copy its energy.
+    prior = tmp_path / "preview.json"
+    prior.write_text(json.dumps(dict(selection_structures=preview)))
+    next_options = StreamSelection.model_validate(dict(
+        options.model_dump(exclude_unset=True), previous_selection=dict(
+            receipt_path=str(prior), expected_file_sha256=hashlib.sha256(prior.read_bytes()).hexdigest(),
+        ),
+    ))
+    page["follow_up"].update(selected=[selected[1]], exclude_sample_ids=["first", "other"])
+    replay = stream_selected_structures(tmp_path, page, next_options)
+    assert not replay["items"] and replay["blocked"] == {"renamed": "duplicate_static_geometry_review:first"}
+    assert replay["previous_handoff_sha256"] == preview["handoff_sha256"]
+    changed = next_options.model_copy(update={"kpoints": [4]*3})
+    with pytest.raises(ValueError, match="previous_selection_geometry_or_settings_changed"):
+        stream_selected_structures(tmp_path, page, changed)
+    page["follow_up"]["exclude_sample_ids"] = []
+    with pytest.raises(ValueError, match="previous_selection_requires_excluded_static_page"):
+        stream_selected_structures(tmp_path, page, next_options)

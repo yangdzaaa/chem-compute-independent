@@ -93,6 +93,11 @@
 
 按体系指定周期性、任务和采样参数，不照搬示例。只读本页入选项的结构；按 `selection_structures.items[sample_id]` 核对 `selection`、`structure_sha256`、`canonical_call` 与 `preview_call`，不根据行号猜文件。检查 `blocked`，缺件、元素或摘要不符的项没有调用，不会自动递补。全周期静态预览无 INCAR 覆盖、无选择性约束时，同页相同晶格、元素次序和周期结构指纹只转交首项，后续列为 `duplicate_static_geometry_review:<首项ID>`。不合并标签或递补预算；仍需跨页核实重复及磁态差异。换序或更换源文件后须重新筛选并固定新计划；换页用该页自己的摘要。只返回预览参数，不写计算输入或提交，不证明描述符和结构对应，也不把筛选模型的能量当作 DFT 标签。
 
+跨页换名复核：将先前含 `selection_structures` 的整页 result 保存在项目内。沿 next_call 取回本页计划（新一轮则在 follow_up.exclude_sample_ids 列出上次入选 ID，budget 填实际剩余复核名额）。
+重放本页预览时加 `selection_structures.previous_selection={receipt_path,expected_file_sha256}` 指向该整页 JSON。
+仅复核一份指定旧页；须同池、同模型、同工作目录、相同全周期静态参数且无 INCAR 覆盖和选择性约束，旧 items 的全部 ID 必须已排除。重读旧 POSCAR；错摘要、参数或几何变化时暂停核对。
+检查 previous_handoff_sha256 和 blocked：同构项不再交接，不自动补位或退回复核名额。旧预览不是旧计算，不能据此复用能量或认定已花费；若有旧 XML，按下节在原页核验。不传此字段时，游标只按已有身份键排除旧家族，不跨页打开旧结构。
+
 ### 补算返回后逐项核对静态总能
 
 保持上述静态预览参数不变，在 `selection_structures` 内加以下字段。样本键取本页入选 ID，任务 ID 取其 `selection.task_id`，路径相对项目根目录，摘要取实际 XML 字节。合成演练须用 `synthetic`，不可作为真实标签。

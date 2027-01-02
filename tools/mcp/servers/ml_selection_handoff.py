@@ -2,6 +2,7 @@
 
 from hashlib import sha256
 from pathlib import Path
+from re import fullmatch
 from typing import Annotated, Literal
 
 from chem_compute_core.engine_worker import worker_local_directory
@@ -13,7 +14,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from servers.authorization import AuthorizationTicketRootPolicyError, assert_no_reparse_path
 from servers.ml_adsorption_table import StaticEnergy, _read_evidence, _RunIssue
 from servers.ml_data import _check_dataset_paths, sha256_file
-from servers.ml_reopen import SavedRegression
+from servers.ml_reopen import SavedRegression, _read_project_json
 
 
 class DosRequestRef(BaseModel):
@@ -87,6 +88,9 @@ class StreamSelection(_PreviewSettings):
 
     expected_plan_sha256: str = Field(pattern="^[0-9a-f]{64}$")
     static_results: StaticResults | None = None
+    previous_selection: SavedRegression | None = Field(
+        default=None, description="Pinned prior stream result. Recheck excluded static POSCARs for aliases, not labels.",
+    )
 
 
 class SelectionStructures(_PreviewSettings):
@@ -275,9 +279,30 @@ def stream_selected_structures(project: Path, page: JsonDict, options: StreamSel
         raise ValueError("stream_requires_nonempty_follow_up")
     if options.expected_plan_sha256 != plan["plan_sha256"]:
         raise ValueError("selected_structure_plan_mismatch")
-    settings = options.model_dump(exclude={"workdir", "expected_plan_sha256", "static_results"}, exclude_unset=True)
+    settings = options.model_dump(
+        exclude={"workdir", "expected_plan_sha256", "static_results", "previous_selection"}, exclude_unset=True,
+    )
     bound = dict(plan, pool_sha256=page["pool_sha256"], model_sha256=page["model_sha256"])
-    return _poscar_preview(project, bound, options.workdir, settings, "stream")
+    owners: dict[str, str] = {}
+    if options.previous_selection:
+        # Replay the original attachment checks with today's preview settings. Never
+        # accept caller-supplied fingerprints or propagate a previous energy.
+        old = _read_project_json(project, options.previous_selection).get("selection_structures", {})
+        items = old.get("items", {})
+        if (options.task_family != "static" or not all(options.periodic_boundary_flags)
+                or options.incar_overrides or not items or len(items) > 32
+                or not fullmatch("[a-f0-9]{64}", old.get("plan_sha256", ""))
+                or old.get("pool_sha256") != bound["pool_sha256"]
+                or old.get("model_sha256") != bound["model_sha256"]
+                or not items.keys() <= set(plan["exclude_sample_ids"])
+                or old.get("handoff_sha256") != digest({k: v for k, v in old.items() if k != "handoff_sha256"})):
+            raise ValueError("previous_selection_requires_excluded_static_page")
+        prior = dict(bound, plan_sha256=old["plan_sha256"], selected=[v["selection"] for v in items.values()])
+        checked = _poscar_preview(project, prior, options.workdir, settings, "stream", owners)
+        if checked["items"] != items or len(owners) != len(items):
+            raise ValueError("previous_selection_geometry_or_settings_changed")
+        bound["previous_handoff_sha256"] = old["handoff_sha256"]
+    return _poscar_preview(project, bound, options.workdir, settings, "stream", owners)
 
 
 def stream_static_observations(
@@ -354,13 +379,14 @@ def stream_static_observations(
 
 def _poscar_preview(
     project: Path, plan: JsonDict, workdir: str, settings: JsonDict, origin: Literal["mixed_csv", "stream"],
+    prior_geometries: dict[str, str] | None = None,
 ) -> JsonDict:
     from servers.ml_reopen import _structure_reader
 
     root = _workdir(project, workdir)
     read = _structure_reader(project)
     items, blocked = {}, {}
-    geometry_owners: dict[str, str] = {}
+    geometry_owners = prior_geometries if prior_geometries is not None else {}
     check_static = (origin == "stream" and settings["task_family"] == "static"
                     and all(settings["periodic_boundary_flags"]) and not settings.get("incar_overrides"))
     for choice in plan["selected"]:
@@ -403,6 +429,7 @@ def _poscar_preview(
     result = dict(
         plan_sha256=plan["plan_sha256"], pool_sha256=plan["pool_sha256"],
         **({"model_sha256": plan["model_sha256"]} if origin == "stream" else {"artifact_sha256": plan["artifact_sha256"]}),
+        **({"previous_handoff_sha256": plan["previous_handoff_sha256"]} if "previous_handoff_sha256" in plan else {}),
         items=items, blocked=blocked, submission_requested=False, preview_only=True, source_xml_reread=False,
         scope="Pinned POSCAR bytes only; correspondence to descriptors and label method not independently verified.",
     )

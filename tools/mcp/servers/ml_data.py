@@ -69,6 +69,8 @@ def tools() -> list[ToolSpec]:
                 "Replay next_call unchanged for more families within the remaining review budget. "
                 "With row poscar_path and structure_sha256, replay the same review with top-level "
                 "selection_structures.expected_plan_sha256 for selected-only input previews. "
+                "Optional selection_structures.previous_selection pins one previous stream result to "
+                "recheck excluded static geometries across pages, not to transfer labels. "
                 "Optional selection_structures.static_results checks pinned static XML by sample, task, geometry "
                 "and mesh, returning separate observations and per-item issues. "
                 "Optional window_audit checks declared labels against a complete pinned window review "
