@@ -1378,3 +1378,15 @@ def test_minimum_and_vibrations_from_one_smiles(structured_modeling):
     index, = checked["selection"]["frame_indices"]
     start = checked["candidates"][index]["pyscf_start"]
     assert start["charge"] == start["spin"] == 0 and len(start["atom"]) == 6
+
+    # A specified bond stretch asks for a wavenumber, not necessarily an IR intensity.
+    goal = "只给乙醇 SMILES: CCO,想看看 O\u2013H 伸缩在哪,能先算个便宜的参考吗?"
+    reference = ask(goal)
+    assert not reference["side_effects_executed"] and not reference["plan"]["steps"]
+    preview = reference["analysis_handoff"]
+    assert preview["search_template"]["arguments"]["smiles"] == "CCO"
+    assert "stretch_comparison" in preview["next_action"] and "plan_dipoles" not in preview["next_action"]
+    other = ask("SMILES: CN 想查 N-H 键伸缩频率")["analysis_handoff"]
+    assert other["search_template"]["arguments"]["smiles"] == "CN"
+    assert "analysis_handoff" not in ask("SMILES: CCO,已有日志,如何比较 O-H 伸缩?")
+    assert "analysis_handoff" not in ask("SMILES: CCO,想算材料拉伸时的伸缩率")

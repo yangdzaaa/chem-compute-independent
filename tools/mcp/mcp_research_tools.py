@@ -259,6 +259,9 @@ def _peak_receipt_handoff(raw, routes, conditions, label, infrared, window):
 
 def _conformer_search_preview(question: str, scope: JsonDict, *, minimum: bool, ensemble_ir: bool) -> JsonDict | None:
     """Pass one explicit, case-sensitive SMILES as data to the existing RDKit validator."""
+    from chem_compute_campaign.research_goal_classification import _explicit_bond_stretch
+
+    stretch = minimum and _explicit_bond_stretch(question)
     if (set(scope) - {"project_root", "workspace_root", "backend", "smiles"}
             or scope.get("backend", "local") != "local"
             or re.search(r"不要|禁止|不许|不做|不使用|\b(?:never|without|avoid|do not)\b", question, re.I)):
@@ -278,7 +281,7 @@ def _conformer_search_preview(question: str, scope: JsonDict, *, minimum: bool, 
                 return None
             prose = re.sub(r"(?<![A-Za-z])(?:[CHONSPF][-\u2010-\u2014\u2212][CHONSPF]|IR)(?![A-Za-z])",
                            "", token[2])
-            if (not re.search(r"红外|(?<![a-z])ir(?![a-z])", token[2], re.I)
+            if (not (stretch or re.search(r"红外|(?<![a-z])ir(?![a-z])", token[2], re.I))
                     or not re.fullmatch(r"[一-鿿 ,;\uff0c\u3002\uff1b\uff1f?]+", prose)
                     or re.search(r"^(?:和|与|及|还有)|溶剂|溶液|温度|压力|电荷|自旋|多重度|基组|约束", prose)):
                 return None
@@ -295,10 +298,18 @@ def _conformer_search_preview(question: str, scope: JsonDict, *, minimum: bool, 
     followup = (validation if minimum else
                 "确认环境、方法与授权后才做单点。力场排序和固定几何电子能都不证明量化极小值、自由能或布居。")
     reuse = ""
-    if minimum and re.search(r"红外|(?<![a-z0-9_])(?:infrared|ir)(?![a-z0-9_])", question, re.I):
+    infrared = re.search(r"红外|(?<![a-z0-9_])(?:infrared|ir)(?![a-z0-9_])", question, re.I)
+    if minimum and (stretch or infrared):
         reuse = "先查项目中同物种、同构象、同级同态的优化与频率回执,能复用则跳过筛选及已完成计算。"
-        followup = (validation + "按末帧键和方向核对模式。已有 PySCF 模式时按 Skill ir_from_dipoles.py "
-                    "的 plan_dipoles 对账正负位移,只补缺失的偶极,不把一支模式当完整谱。")
+        if stretch:
+            followup += (
+                "核实目标键和原子映射,按末帧各模式沿键的相对位移筛查,不按频率排序猜归属。"
+                "有两套可比模式可用 spectroscopy_broaden_ir 的 stretch_comparison 核对。"
+                "仅需位置时报告构象和方法下的未缩放谐频参考,非实验值,不必补算偶极。"
+            )
+        if infrared:
+            followup += ("按末帧键和方向核对模式。已有 PySCF 模式时按 Skill ir_from_dipoles.py "
+                         "的 plan_dipoles 对账正负位移,只补缺失的偶极,不把一支模式当完整谱。")
     if ensemble_ir:
         followup = (
             "力场排序与采样次数都不是布居。逐个代表做优化与频率验证。" + validation
