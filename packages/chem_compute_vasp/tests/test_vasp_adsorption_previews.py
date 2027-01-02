@@ -280,3 +280,74 @@ def _check_group_publication(run, project, seed, paths, monkeypatch):
         for name, digest in row["file_sha256"].items():
             assert hashlib.sha256((folder / name).read_bytes()).hexdigest() == digest
     assert run(tool, **args)["blockers"] == ["local_output_exists"]
+
+
+def test_cu111_oh_initial_contact_ranges_survive_recommendation_and_compile(tmp_path):
+    from ase.build import fcc111
+    from ase.io import write
+
+    slab = tmp_path / "POSCAR.slab"
+    write(slab, fcc111("Cu", size=(3, 3, 3), a=3.61, vacuum=10), format="vasp", direct=True)
+    atom = tmp_path / "OH.xyz"
+    atom.write_text("2\nOH\nO 0 0 0\nH 0 0 0.97\n")
+    ids = count(2)
+    with start_mcp_server("compute", env_overrides={
+        "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path), "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path),
+    }) as server:
+        initialize_mcp(server)
+
+        def run(tool, **kwargs):
+            return call_mcp_tool(server, "chem_compute_call_tool", {
+                "server": tool.split("_")[0], "tool": tool, "arguments": kwargs,
+            }, next(ids))["result"]
+
+        built = run(
+            "structure_build_adsorption_sites", slab_path=str(slab), adsorbate_path=str(atom),
+            output_dir=str(tmp_path / "poses"), height=1.9,
+            freeze_policy={"mode": "bottom_layers", "layer_count": 1},
+        )
+        key = "vasp_recommend_task_settings"
+        args = dict(
+            skill_example("chem-vasp-real-compute-runbook", key, case="adsorption_batch")["arguments"],
+            workdir=str(tmp_path), candidate_batch={
+                "min_adsorbate_slab_distance": 1.65, "adsorbate_source_bond_pairs": [[0, 1]],
+            },
+        )
+        assert run(key, **args)["summary"]["preview"] == 3
+        policy = dict(ranges={"Cu-Cu": [0.5, 1.3], "Cu-O": [0.5, 1.2], "Cu-H": [0.5, 1.2],
+                              "H-O": [0.65, 1.3]}, symprec_A=1e-5)
+        check = run(
+            "structure_adsorption_batch_preflight", structure_paths=[c["path"] for c in built["candidates"]],
+            candidate_manifest_path=built["manifest_path"], adsorption=policy,
+            min_adsorbate_slab_distance=1.65, adsorbate_bond_pairs=[[27, 28]],
+        )
+        args["candidate_batch"]["adsorption"] = policy
+        plan = run(key, **args)
+        for row, source in zip(plan["results"], check["results"], strict=True):
+            assert source["candidate_manifest_sha256"] == plan["candidate_manifest_sha256"]
+            for field in ("manifest_index", "review_reasons", "key_bond_lengths"):
+                assert row[field] == source[field]
+        hollow = plan["results"][2]
+        assert hollow["review_reasons"] == ["adsorption_uncontacted_fragments"]
+        assert hollow["status"] == "review" and "application_plan" not in hollow
+        dest = tmp_path / "draft"
+        draft = dict(plan["batch_preview_parameters"], project_root=str(tmp_path), workdir=str(dest))
+        batch = draft["adsorption_batch"]
+        assert batch["settings"]["candidate_batch"] == args["candidate_batch"]
+        assert batch["manifest_indices"] == [0, 1]
+        result = run("vasp_input_bundle_compile", **draft)
+        assert [r["manifest_index"] for r in result["results"]] == [0, 1]
+        batch["manifest_indices"] = [2]
+        refused = run("vasp_input_bundle_compile", **draft)
+        assert refused["blockers"] == ["adsorption_batch_selected_candidate_not_ready"]
+        assert not dest.exists()
+
+        policy["ranges"]["Cu-O"][1] = 1.25
+        assert run(key, **args)["summary"]["preview"] == 3
+        policy["ranges"]["H-O"][1] = 0.9
+        mismatch = run(key, **args)
+        assert mismatch["batch_preview_parameters"] is None
+        for row in mismatch["results"]:
+            assert row["status"] == "review"
+            assert row["unconfirmed_bond_pairs"] == [[27, 28]]
+            assert "candidate_batch_source_bonds_unconfirmed" in row["review_reasons"]

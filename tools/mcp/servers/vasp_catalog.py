@@ -90,11 +90,31 @@ def vasp_structure_selection_properties() -> JsonDict:
                 "min_adsorbate_slab_distance": {"type": "number", "minimum": 0},
                 "min_lateral_image_distance": {"type": "number", "minimum": 0},
                 "min_vacuum_thickness": {"type": "number", "minimum": 0},
+                "adsorption": {
+                    "type": "object", "additionalProperties": False, "required": ["ranges"],
+                    "description": (
+                        "Reuse initial structure_adsorption_batch_preflight element-pair ranges "
+                        "(distance / sum of covalent radii, not angstrom). Omission runs only "
+                        "the baseline screen. symprec_A may accompany ranges but does not filter "
+                        "candidates. Do not transfer endpoint or per-row contact assignments."
+                    ),
+                    "properties": {
+                        "ranges": {
+                            "type": "object", "minProperties": 1,
+                            "additionalProperties": {
+                                "type": "array", "minItems": 2, "maxItems": 2,
+                                "items": {"type": "number", "minimum": 0},
+                            },
+                        },
+                        "symprec_A": {"type": "number", "exclusiveMinimum": 0},
+                    },
+                },
                 "adsorbate_source_bond_pairs": {
                     "type": "array",
                     "description": (
                         "Optional zero-based bonds in source adsorbate order, not POSCAR rows. "
-                        "Use [] for a single atom. Omit to use declared bonds from the builder."
+                        "Use [] for a single atom. Omit to use declared bonds from the builder. "
+                        "When adsorption.ranges are supplied, listed bonds must match them for preview."
                     ),
                     "items": {
                         "type": "array", "minItems": 2, "maxItems": 2,

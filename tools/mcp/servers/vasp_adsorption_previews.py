@@ -12,6 +12,13 @@ from chem_mcp_shared import JsonDict
 
 def _preflight_settings(options: JsonDict, candidate: JsonDict) -> JsonDict:
     settings = dict(options)
+    if "adsorption" in settings:
+        policy = settings["adsorption"]
+        if (
+            not isinstance(policy, dict) or set(policy) - {"ranges", "symprec_A"}
+            or not isinstance(policy.get("ranges"), dict) or not policy["ranges"]
+        ):
+            raise ValueError("candidate_batch_requires_element_pair_ranges")
     pairs = settings.pop("adsorbate_source_bond_pairs", None)
     if pairs is not None:
         indices = {
@@ -73,6 +80,14 @@ def _screen(
         raise ValueError("candidate_batch_manifest_row_mismatch")
     row["parent_refs"] = receipt["parent_refs"]
     row["adsorbate_record_sha256"] = receipt["operation_parameters"].get("adsorbate_record_sha256")
+    if "adsorption" in opts and opts.get("adsorbate_bond_pairs"):
+        observed = {tuple(sorted(pair)) for pair in check["adsorption"]["bonds"]}
+        missing = [pair for pair in opts["adsorbate_bond_pairs"] if tuple(sorted(pair)) not in observed]
+        if missing:
+            row["unconfirmed_bond_pairs"] = missing
+            return {**row, "status": "review", "review_reasons": [
+                *row["review_reasons"], "candidate_batch_source_bonds_unconfirmed",
+            ]}
     if check["status"] != "ok":
         return {**row, "status": "review"}
     request = {k: v for k, v in arguments.items() if k != "candidate_batch"}

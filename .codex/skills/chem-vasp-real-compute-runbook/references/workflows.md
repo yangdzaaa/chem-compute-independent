@@ -497,6 +497,8 @@ Available operations include:
 
 `adsorbate_source_bond_pairs` 按原吸附物文件的零基顺序输入，单原子用空数组；有原始成键信息时可省略。按 `results` 的清单顺序复核接触距离、真空和冻结层，`invalid`、`review` 不产生编译参数。来自不同母结构或吸附物帧的候选不能当作一组位点对照。复核每项 `recommendation` 的网格和 INCAR 建议，只有预览参数中明确转交的覆盖项才会实际覆盖模板。结构优化步数默认由任务模板提供；显式选 `method_profile="relax"` 时，若推荐 `NSW` 与任务模板不同，预览会带上该值。需另选步数时，仅更新预览的 `incar_overrides.NSW` 并补充依据，保留其他覆盖项，写后检查 INCAR 生效值。逐项处理时，只把 `preview` 项的 `application_plan.preview_parameters` 交给编译器，每项使用独立的新目录。该筛选只检查初态几何和映射，不预测弛豫能、稳定性或活性。
 
+若初态已用 `structure_adsorption_batch_preflight` 检查接触，请将原 `adsorption.ranges` 原样传到 `candidate_batch.adsorption.ranges`（元素名按字母序，如 `Cu-O`）。这些范围是距离除以共价半径之和，不是 Å。`min_adsorbate_slab_distance` 只限制最近距离下限，不能检查是否离得太远。省略范围不会自动继承上次的判据。若同时声明必须保留的 `adsorbate_source_bond_pairs`，范围无法确认这些键时只给诊断；`unconfirmed_bond_pairs` 用零基 POSCAR 行号，不是原分子的行号。`symprec_A` 可随同传递，但不据此筛除对称构型。逐行接触对、片段和末态判据不能直接套在整批初态上；按同一 `candidate_manifest_sha256` 及 `manifest_index` 将预览项与先前 `ok` 项取交集，待核者保留诊断，不加入本轮。交集为空就停下复核，勿回退为全选。
+
 ### 同一批初态共用参数和依据
 
 1. 从上一步取 `batch_preview_parameters`（通用入口在 `recommendation_result` 下）。若只优化部分位点，缩减 `adsorption_batch.manifest_indices`，使用原清单零基下标，不按通过筛选后的顺序重编号。被筛掉、换帧或失效的项不能直接加回。
