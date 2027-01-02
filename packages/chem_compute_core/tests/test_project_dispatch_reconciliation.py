@@ -238,3 +238,26 @@ def test_discovered_lease_stage_closes_receipts_and_rechecks_each_attempt(projec
     else:
         assert result["transfer_summary"]["reused_files"] == 0
         assert not result["input_identity"] and result["blockers"]
+
+
+def test_lost_intent_with_old_lock_does_not_hide_another_running_job(project):
+    from chem_compute_ops.project_task_store import save_task_event
+
+    _, args, _ = project
+    save_task_event(args, action="submit_intent", result={"status": "started", "submission_uncertain": True})
+    before = latest_task(args)
+    path = args["remote_workdir"]
+    request = dict(project_root=args["project_root"], task_id=args["task_id"])
+    header = f"WORKDIR={path}\nACCOUNT_USER=fixture\n"
+    active = f"222|{path}|{_stamp()}\n"
+    seen = header + "LOCK_JOB=111\n" + active + f"ACCOUNT|111|COMPLETED|0:0|fixture|{path}|{_stamp(-60)}\n"
+    reconcile = tool("reconcile", lambda **_: dict(status="completed", stdout=seen, exit_code=0))
+    conflict = reconcile(dict(request, execute=True))
+    assert conflict["lock_job_id"] == "111" and conflict["competing_active_job_ids"] == ["222"]
+    assert conflict["submission_uncertain"] and not conflict["retry_permitted"]
+    assert latest_task(args) == before
+
+    seen = header + "LOCK_JOB=222\n" + active
+    assert reconcile(dict(request, execute=True))["persistence_status"] == "saved"
+    row = tool("tasks", None)(dict(request, view="results"))["task"]
+    assert row["job_ids"] == ["222"] and row["next_action"] == "monitor"

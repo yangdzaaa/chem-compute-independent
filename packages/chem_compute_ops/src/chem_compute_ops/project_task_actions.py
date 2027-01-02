@@ -1428,6 +1428,20 @@ class _ProjectTaskActions:
         if expected_owner and owner != expected_owner and (owner is not None or not record.get("job_ids")):
             return {**self.blocked("scheduler_reconciliation_owner_mismatch"), "next_action": "reconcile",
                     "submission_uncertain": bool(record.get("submission_uncertain"))}
+        # With no task-owned ID we queried the entire owner queue for this
+        # directory. A surviving lock can belong to an earlier calculation.
+        if not search_jobs and indexed_jobs:
+            competing = sorted({
+                job for job, raw in queue_rows
+                if job not in indexed_jobs and SLURM_ALLOCATION_ID.fullmatch(job)
+                and raw.partition("|")[0] == scheduler_workdir
+                and (array_index is None or job.endswith(f"_{array_index}"))
+            })
+            if competing:
+                return {**self.blocked("scheduler_reconciliation_job_conflict"),
+                        "lock_job_id": indexed_jobs[0], "competing_active_job_ids": competing,
+                        "submission_uncertain": True, "next_action": "reconcile",
+                        "next_step": "同目录活跃作业与目录锁编号冲突。先核对本次提交回执和作业号, 不重复提交。"}
         accounting = {}
         accounting_times = {}
         requeue_candidates = {}
