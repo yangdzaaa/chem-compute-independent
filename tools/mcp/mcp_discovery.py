@@ -1030,7 +1030,10 @@ def _collection_job_ids(query: str) -> list[str]:
         if not labelled or re.match(r"号?(?:步|模型|温度|帧|层|轮|次)", right):
             return []
         return ids
-    if not re.search(r"取回|收回|收齐|收全|补收|回收|还缺|缺文件", intent):
+    # A bare number plus "补缺" could be a step count or an unrelated file.
+    file_repair = (re.search(r"作业(?:号|编号)$", left) and "文件" in intent
+                   and re.search(r"补[齐回上]?缺", intent) and not re.match(r"号?(?:步|模型|温度|帧|层|轮|次)", right))
+    if not file_repair and not re.search(r"取回|收回|收齐|收全|补收|回收|还缺|缺文件", intent):
         return []
     # Without a job label require both a batch receipt question and missing
     # output context. A list of atom indices or a bare number isn't enough.

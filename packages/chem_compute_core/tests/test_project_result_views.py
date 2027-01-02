@@ -582,6 +582,15 @@ def test_project_handoff_by_scheduler_numbers(project, monkeypatch):
         assert restart["tool"] == name and restart["arguments"]["job_ids"] == ["51", "51_3"]
         assert "restart_review" in restart["arguments"]["fields"] and "execute" not in restart["arguments"]
         assert "restart_review" not in handoff["arguments"]["fields"]
+        repair = discover("作业编号 00051、51_3\uff0c文件只补齐缺的", 34)["next_call"]
+        assert repair["tool"] == name and repair["arguments"]["job_ids"] == ["00051", "51_3"]
+        assert repair["arguments"]["fields"] == handoff["arguments"]["fields"]
+        assert "execute" not in repair["arguments"]
+        for number, text in enumerate((
+            "51 文件只补缺的", "订单号 51 文件只补缺的", "作业号 51 步文件只补缺的",
+            "模型编号 51 文件只补缺的", "作业号 51 文件只补缺的 unknown_parameter",
+        ), 35):
+            assert discover(text, number).get("next_call", {}).get("tool") != name
         lookup = call_mcp_tool(process, name, restart["arguments"], 27)
         assert lookup["ambiguous_job_ids"] == ["51"] and not lookup["live_state_verified"]
         for number, text in enumerate((

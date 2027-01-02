@@ -1502,7 +1502,11 @@ def test_reopen_jobs_after_source_resolution_timeout(retained_case, monkeypatch)
     assert invoke(**preview)["status"] == "planned" and not endpoint.exists() and not sent
     # Reopen with the exact comparison field as well: only a missing file
     # can be offered for repair, even alongside a same-length local edit.
-    checked = dict(request, fields=["collection_repair", "collection_repair.local_files"])
+    snapshot = invoke(tool, dict(request, fields=["review.collection"]))["task"]
+    scope = snapshot["review"]["collection"]
+    assert not scope.get("missing") and not snapshot["source_rechecked"]
+    assert scope["inspect_fields"] == ["collection_repair", "collection_repair.local_files"]
+    checked = dict(request, fields=scope["inspect_fields"])
     before = case.tasks.latest_task(keys["405"])
     edit = original.replace(b"12.3456", b"11.3456")
     path.write_bytes(edit)

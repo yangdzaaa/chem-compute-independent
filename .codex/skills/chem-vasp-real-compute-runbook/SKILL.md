@@ -51,6 +51,14 @@ For convergence or parameter advice, request `kind=method, query=EDIFFG` and com
 
 Use the database task reference returned by MCP for continuation and audit. Query `chem_compute_project_tasks` for existing receipts; add new scientific checks with `view=annotate`, `note` and `evidence_refs` on that task. Do not copy full receipts into `current_run.json`, `submission_review*.json` or caches. Keep actual VASP inputs/outputs/checkpoints as files and export reviews only when requested. Upload only INCAR/POSCAR/KPOINTS/POTCAR, required NEB image inputs and explicitly selected restart files; source/path JSON and hash manifests stay local. Read background event evidence through `events`/`snapshot` and acknowledge handled events.
 
+### 重开已回收的作业
+
+问“收过哪些”时，用 `chem_compute_project_tasks` 的 `view="results"`、`job_ids` 查历史回执。`review.collection.missing=[]` 不保证今天文件还在。同号多项按 `job_matches` 的站点、工作目录和任务号区分，不能默认选最新。
+
+问“只补缺件、保留改动”时，按确认的 `task_ids` 复查，把 `review.collection.inspect_fields` 原样作为 `fields`。有完整归档的任务须同时取 `["collection_repair","collection_repair.local_files"]`；仅父字段不比对内容，预览仍是原清单。中断未收齐时沿用该项自己的检查字段，不套用完整归档的规则。
+
+核对 `collection_repair.local_files`。改名也会使原路径显示 `missing`，先确认有无移走的原件；`changed`、`size_changed` 保留本地修改，`unverified` 先查证。只用这次核对返回的 `collection_repair.preview` 预览缺件，保留作业和文件摘要。未返回预览就不要用旧请求替代。预览不查远端、也不传文件；恢复后再核对原清单，历史分析不代表当前副本。
+
 ## Core Rule
 
 ### Select the structure before reviewing settings
