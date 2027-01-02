@@ -11269,6 +11269,41 @@ def test_research_formic_gas_and_ddcosmo_gaps_share_frames_and_sign(analysis):
     bad["parameters"].update(smiles="C(O)=O", charge=0, multiplicity=1, rmsd_angstrom=.1, symmetry_aware=True)
     refused = call(**bad)["single_point_review"]
     assert refused["status"] == "unresolved" and "review_template" not in refused
+    # The gas population question must retain the independent solvent inventory,
+    # not turn the two extra SCF logs into members of the thermal ensemble.
+    question = "旧频率能不能估气相含量,水中还差哪一步?"
+    plan = call(tool="chem_compute_research_orchestrate", research_question=question,
+                available_resources=dict(source_path=xyz.name, local_outputs=logs), execute=True)
+    route = plan["analysis_handoff"]
+    assert not plan["side_effects_executed"] and not route["population_inferred"]
+    assert set(route["solvent_candidates"]) == {"a", "d"} and set(route["member_templates"]) == {"b", "c"}
+    assert "水中单点不能直接加气相热修正" in route["next_action"]
+    assert "转动对称数不是构象简并度" in route["next_action"]
+    frame_review = route["geometry_template"]
+    frame_review["parameters"].update(smiles="C(O)=O", charge=0, multiplicity=1, rmsd_angstrom=.1, symmetry_aware=True)
+    geometry = call(**frame_review)
+    policy = geometry["single_point_review"]["review_template"]
+    gas = route["gas_template"]
+    members = []
+    for candidate in geometry["candidates"]:
+        pin = policy["gas_sources"][candidate["candidate_id"]]
+        assert pin in route["member_templates"].values() and candidate["degeneracy"] is None
+        members.append(dict(**pin, exit_code=0, pyscf_fragment=candidate["pyscf_start"]))
+    gas["parameters"].update(
+        temperature_k=298.15, method="RHF", basis="6-31g*", environment="gas", reference="1atm", target="1atm",
+        species=dict(formic=dict(smiles="C(O)=O", charge=0, multiplicity=1, atomnos=[6, 8, 8, 1, 1],
+                                 rmsd_angstrom=.1, role="minimum", conformers=members)),
+    )
+    assert call(**gas)["status"] == "blocked"
+    for m in members:
+        m["degeneracy"] = 1  # Conditional unit-weight scenario only.
+    trans, cis = call(**gas)["conformers"]
+    gap = (-188.73853 + 188.74787) * 2625.49964
+    assert trans["relative_g_kj_mol"] == 0 and cis["relative_g_kj_mol"] == pytest.approx(gap)
+    assert cis["weight"] == pytest.approx(1 / (1 + math.exp(gap * 1000 / (8.314462618 * 298.15))))
+    short = call(tool="chem_compute_research_orchestrate", research_question=question,
+                 available_resources=dict(local_outputs=pair))
+    assert "gas_template" not in short["analysis_handoff"]
     question = "水里甲酸的两个构象还和气相一样稳定吗?"
     pending = mixed(dict(pair, c=logs["c"]), source_path=xyz.name)["geometry_template"]
     settings = pending["parameters"]

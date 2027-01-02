@@ -308,6 +308,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     from chem_compute_campaign.research_goal_classification import (
         _bond_mode_inventory,
         _conformer_population_review,
+        _gas_population_water_gaps,
         _imaginary_mode_review,
         _minimum_population_inventory,
         _mixed_population_inventory,
@@ -466,7 +467,8 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                 }
             return _gas_workload_handoff(scope, requested)
         allowed.add("source_path")
-    media_review = reuse and _water_order_review(question)
+    separate_phases = population and _gas_population_water_gaps(question)
+    media_review = separate_phases or (reuse and _water_order_review(question))
     compare_media = media_review and "source_path" in scope and len(sources) == 4
     solvent_inventory = reuse and "source_path" in scope and (
         len(sources) <= 2 or compare_media or (media_review and len(sources) == 3))
@@ -809,7 +811,10 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         if any(r["engine"] == "pyscf" for r in routes.values()):
             if not all(r["engine"] == "pyscf" for r in routes.values()):
                 return None
-            if solvent_logs and not population:
+            paired = None
+            if solvent_logs and (not population or (
+                separate_phases and solvent_inventory and len(routes) - len(solvent_logs) == 2
+            )):
                 partial = media_review and len(solvent_logs) < len(routes) < 4
                 gas_pair = partial and len(routes) - len(solvent_logs) == 2
                 if partial:
@@ -833,7 +838,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                         digest = hashlib.file_digest(stream, "sha256").hexdigest()
                 except (ValueError, OSError):
                     return None
-                return {
+                paired = {
                     "server": "visualization", "tool": "visualization_molecular_analysis",
                     "independent_sources": routes, "comparison_performed": False,
                     **({"reported_conditions": conditions, "population_inferred": False} if partial else {}),
@@ -857,6 +862,8 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                         + guidance
                     ),
                 }
+                if not separate_phases:
+                    return paired
             if not log_review:
                 return None
             handoff = {
@@ -865,6 +872,21 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
             }
             if population:
                 handoff["reported_conditions"] = conditions
+                if separate_phases:
+                    handoff.update(solvent_candidates=solvent_logs, population_inferred=False)
+                    if paired:
+                        handoff["geometry_template"] = paired["geometry_template"]
+                    guidance = (
+                        "气相仅按同一物种不同极小值、已核实的简并度和热平衡假设估计。简并度未知只给假设情景,"
+                        "转动对称数不是构象简并度。水中单点不能直接加气相热修正算水相布居。"
+                        "先查水中各构象同模型优化、频率、热修正与统一温度和标准态,只补确实缺的证据。"
+                        + (paired["next_action"] if paired else "水相单点另核原几何、模型和回执。" + guidance)
+                    )
+                    routes = {k: r for k, r in routes.items() if k not in solvent_logs}
+                    conditions = {k: conditions[k] for k in routes}
+                    if len(routes) < 2:
+                        handoff["next_action"] = "至少还需核实两个不同气相极小值的频率记录。" + guidance
+                        return handoff
                 guidance = (
                     "按来源核对 reported_conditions 与原始输入。空值表示未确认,不默认气相、中性或具体室温。"
                     "打印值不是目标条件,也不证明极小值或任务成功。" + guidance
@@ -884,7 +906,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                 conflicting = [key for key in fields if len({v.get(key) for v in conditions.values()}) > 1
                                and key not in missing]
                 handoff.update(missing_or_ambiguous=["environment", *missing], differing_conditions=conflicting)
-                if (solvent_logs or missing or set(conflicting) - {"temperature_k"}
+                if ((solvent_logs and not separate_phases) or missing or set(conflicting) - {"temperature_k"}
                         or any(v["spin"] != 0 or v["method"] != "RHF" for v in conditions.values())):
                     handoff["next_action"] = ("先找同一电子态与模型的完整频率、热化学记录和输入回执;"
                                               "单点不产生布居。" + guidance)
