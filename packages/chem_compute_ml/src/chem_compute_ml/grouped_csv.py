@@ -129,6 +129,13 @@ class _DescriptorOrigin(_Origin):
     structure_sha256: str | None = Field(default=None, pattern="^[a-f0-9]{64}$")
 
 
+class ProspectiveCandidate(_DescriptorOrigin):
+    """Unlabelled identities only; predeclared means reserved before seeing errors."""
+
+    element: ExactIdentifier
+    selection_basis: Literal["predeclared", "error_directed", "unknown"] = "unknown"
+
+
 class _PoolOrigin(_Origin):
     material_class: GroupKey | None = Field(default=None, exclude_if=lambda v: v is None)
     element: str | None = Field(default=None, exclude_if=lambda v: v is None)
@@ -813,6 +820,54 @@ def _family_records(
         if fingerprint := links.get(origin.sample_id):
             records[-1].update(structure_fingerprint=fingerprint, structure_partitions=sorted(partitions.get(fingerprint, set())))
     return records
+
+
+def prospective_review(batch: GroupedRegression, candidates: list[ProspectiveCandidate]) -> JsonDict:
+    """Project new identities against every archived partition, never just the worst fold."""
+    if set(r.sample_id for r in batch.candidates) & {c.sample_id for c in candidates}:
+        raise ValueError("prospective_sample_already_in_prediction_pool")
+    records = _family_records(batch, list(candidates))
+    partitions: dict[str | None, set[str]] = defaultdict(set)
+    for row in batch.rows:
+        partitions[row.element].add(row.split or "train")
+    states = training_element_states(partitions)
+    complete = all(is_identifier(getattr(r, k)) for r in batch.rows for k in GROUP_KEYS)
+    groups = components(candidates)
+    members: dict[int, list[ProspectiveCandidate]] = defaultdict(list)
+    for group, candidate in zip(groups, candidates, strict=True):
+        members[group].append(candidate)
+    # A companion site must not turn a directed challenge into a blind validation group.
+    directed = {c.element for c in candidates if c.selection_basis != "predeclared"}
+    for index, record in enumerate(records):
+        family = members[groups[index]]
+        basis = record["selection_basis"]
+        element = record["element"]
+        status = states.get(element, "unknown")
+        if record["linked_partitions"]:
+            purpose = "linked_family_diagnostic_only"
+        elif not complete or not all(is_identifier(getattr(c, k)) for c in family for k in GROUP_KEYS):
+            purpose = "incomplete_family_identity"
+        elif len({c.element for c in family}) > 1:
+            purpose = "conflicting_family_elements"
+        elif basis == "error_directed":
+            purpose = "directed_challenge_only"
+        elif element in directed or status == "unknown":
+            purpose = "unresolved_selection_or_element"
+        elif status == "seen":
+            purpose = "review_new_parent_same_element"
+        else:
+            purpose = "review_new_element_reservation"
+        record.update(
+            candidate_family=min(c.sample_id for c in family), archived_element=status,
+            element_partitions=sorted(partitions.get(element, set())), purpose=purpose,
+        )
+    return dict(
+        records=records, independent_validation=False,
+        scope="Identity review only against all archived labelled partitions (OOF rows belong to train). "
+              "Count connected candidate families, not sites. Predeclaration and IDs are not verified. "
+              "Freeze genuinely untouched groups before selection; never recycle a targeted challenge as a blind test. "
+              "Check geometry, target, method and reference separately. No prediction, split change or selection.",
+    )
 
 
 def _follow_up(options: FollowUp, records: list[JsonDict], artifact: JsonDict) -> JsonDict:

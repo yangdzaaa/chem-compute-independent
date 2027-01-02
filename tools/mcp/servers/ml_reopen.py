@@ -14,8 +14,10 @@ from chem_compute_ml.grouped_csv import (
     CandidateCsv,
     CsvReference,
     JoinedCsv,
+    ProspectiveCandidate,
     check_training_table,
     expand_pool,
+    prospective_review,
 )
 from chem_compute_ml.grouped_parity import budget_guidance, grouped_parity
 from chem_compute_ml.grouped_regression import GroupedRegression, _dataset_version, label_provenance
@@ -182,6 +184,7 @@ class GroupedParity(SavedRegression):
     expected_formula_sha256: str | None = Field(default=None, pattern="^[0-9a-f]{64}$")
     source_table: JoinedCsv | None = None
     review: ResidualReview | None = None
+    prospective_candidates: list[ProspectiveCandidate] | None = Field(default=None, min_length=1, max_length=128)
     compare_to: SavedRegression | None = None
     feedback_round: bool = False
     feedback_evidence: SavedRegression | None = Field(
@@ -255,12 +258,21 @@ def parity_report(project: Path, request: JsonDict) -> JsonDict:
         source = options.source_table
         check_training_table(receipt, source, partial(read_table, project))
         table_sha = source.expected_file_sha256
-    return grouped_parity(
+    if options.prospective_candidates and (
+        options.layer or options.compare_to or options.linear_feature or options.expected_formula_sha256
+    ):
+        raise ValueError("prospective_review_requires_one_stored_regression_without_refit")
+    report = grouped_parity(
         receipt, options.expected_file_sha256, options.scope,
         options.evaluation_weights, options.export_format, options.linear_feature, table_sha, comparison, options.plot, options.feedback_round,
         review=options.review.model_dump() if options.review else None, layer=options.layer,
         formula=options.expected_formula_sha256 is not None, feedback=feedback,
     )
+    if options.prospective_candidates:
+        report["prospective_review"] = prospective_review(
+            GroupedRegression.model_validate(receipt["request"]), options.prospective_candidates,
+        )
+    return report
 
 
 def _checked_bytes(project: Path, source: SavedRegression) -> tuple[bytes, str]:

@@ -445,3 +445,33 @@ def test_narrow_total_energy_axes_keep_absolute_reference(tmp_path: Path) -> Non
             assert a.text == b.text and a.text is not None
             assert abs((float(a.text) - lo) / (hi - lo) * 500 - i * 125) <= 0.5
             assert a.attrib["textLength"] == b.attrib["textLength"] == "78"
+
+
+def test_prospective_review_separates_holdout_siblings_from_directed_challenges() -> None:
+    from chem_compute_ml.grouped_csv import ProspectiveCandidate, prospective_review
+    from chem_compute_ml.grouped_regression import GroupedRegression
+
+    batch = GroupedRegression.model_validate(_transfer())
+    held = ProspectiveCandidate(
+        sample_id="a", element="Cu", parent_id="test-11", material_id="m", rotation_group="r",
+        selection_basis="predeclared",
+    )
+    fresh = ProspectiveCandidate(
+        sample_id="b", element="Xe", parent_id="new", material_id="fresh", rotation_group="new",
+        selection_basis="predeclared",
+    )
+    candidates = [
+        held, held.model_copy(update=dict(sample_id="sibling", parent_id="alias")),
+        fresh, fresh.model_copy(update=dict(sample_id="c")),
+        fresh.model_copy(update=dict(sample_id="d", element="W", parent_id="other", material_id="w",
+                                     rotation_group="w", selection_basis="error_directed")),
+    ]
+    report = prospective_review(batch, candidates)
+    a, sibling, b, c, d = report["records"]
+    assert a["parent_scope"] == "held_out_parent" and sibling["linked_partitions"] == ["test"]
+    assert sibling["purpose"] == "linked_family_diagnostic_only"
+    assert a["element_partitions"] == ["calibration", "test"]
+    assert b["candidate_family"] == c["candidate_family"] and b["purpose"] == "review_new_element_reservation"
+    assert d["purpose"] == "directed_challenge_only" and not report["independent_validation"]
+    with pytest.raises(ValueError, match="repeated_identity"):
+        prospective_review(batch, [held.model_copy(update=dict(sample_id=batch.rows[0].sample_id))])
