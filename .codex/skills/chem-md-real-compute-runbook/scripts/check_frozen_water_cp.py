@@ -177,6 +177,10 @@ def check(path, raw_logs, center=None, water=None, summary=None):
     result = dict(source=ab["source"], step=ab["step"], time_ps=ab["time_ps"], model=model,
                   center_ids=rows["center"]["particle_ids"], water_ids=rows["water"]["particle_ids"],
                   original_receipt_sha256=digest(raw), raw_kj_mol=uncorrected, cp_status="unavailable")
+    result.update(joined_frame=ab["joined_frame"], dimer_sha256=ab["fragment_sha256"],
+                  ordered_sites=[[i, s] for i, (s, _) in atoms.items()],
+                  grid_level=field(logs["dimer"], r"^grids dens level: (.+)$"),
+                  scf_tol=field(logs["dimer"], r"^SCF conv_tol = (.+)$"))
     try:
         a, b = (ghost(p, role, digest(raw), rows, atoms, model, logs)
                 for p, role in ((center, "center"), (water, "water")))
@@ -201,6 +205,61 @@ def check(path, raw_logs, center=None, water=None, summary=None):
             result["summary"] = "matched"
         except (KeyError, OSError, TypeError, ValueError, IndexError, AttributeError, OverflowError):
             result["summary"] = "missing_or_conflicting_do_not_use_summary"
+    return result
+
+
+def _contrast(pair):
+    """Two observations of the same ordered pair in one trajectory segment."""
+    require(len(pair) == 2, "need exactly two observations for this basis")
+    require(all(type(r["step"]) is int and type(r["joined_frame"]) is int
+                and type(r["time_ps"]) in (float, int) and math.isfinite(r["time_ps"]) for r in pair),
+            "require numeric frame clocks")
+    first, last = sorted(pair, key=lambda row: row["time_ps"])
+    same = ("model", "ordered_sites", "center_ids", "water_ids", "grid_level", "scf_tol")
+    require(all(first[k] == last[k] for k in same), "different pair, model or numerical settings")
+    sources = [re.fullmatch(r"([0-9a-f]{64}:seed=\d+:segment=\d+):frame=(\d+):topology=([0-9a-f]{64})",
+                            row["source"]) for row in (first, last)]
+    a, b = sources
+    require(a and b and a.group(1, 3) == b.group(1, 3), "different or unverified trajectory segment")
+    require(int(a[2]) < int(b[2]) and all(first[k] < last[k] for k in ("step", "time_ps", "joined_frame")),
+            "duplicate or inconsistent frame clocks")
+    result = dict(steps=[first["step"], last["step"]], time_ps=[first["time_ps"], last["time_ps"]],
+                  raw_delta_kj_mol=last["raw_kj_mol"]-first["raw_kj_mol"])
+    if first["cp_status"] == last["cp_status"] == "observed":
+        result["cp_delta_kj_mol"] = last["counterpoise_kj_mol"]-first["counterpoise_kj_mol"]
+    else:
+        result["cp_unavailable"] = "both frames require verified ghost calculations"
+    return result
+
+
+def compare(*inputs):
+    """Recheck explicit file sets. Never take tabulated energies as inputs."""
+    return _compare_rows([check(**item) for item in inputs])
+
+
+def _compare_rows(rows):
+    require(rows, "no evidence supplied")
+    groups = {}
+    for row in rows:
+        groups.setdefault(row["model"]["basis"], []).append(row)
+    contrasts = {}
+    for basis, pair in groups.items():
+        try:
+            contrasts[basis] = _contrast(pair)
+        except ValueError as exc:
+            contrasts[basis] = dict(unavailable=str(exc))
+    result = dict(rows=rows, later_minus_earlier=contrasts)
+    if len(groups) > 1:
+        def identity(pair):
+            keys = ("source", "step", "time_ps", "joined_frame", "dimer_sha256", "center_ids",
+                    "water_ids", "ordered_sites", "grid_level", "scf_tol")
+            return [([r[k] for k in keys], {k: v for k, v in r["model"].items() if k != "basis"})
+                    for r in sorted(pair, key=lambda row: row["time_ps"])]
+
+        pairs = iter(groups.values())
+        complete = all("unavailable" not in item for item in contrasts.values())
+        reference = identity(next(pairs)) if complete else None
+        result["same_raw_frames_except_basis"] = complete and all(identity(pair) == reference for pair in pairs)
     return result
 
 

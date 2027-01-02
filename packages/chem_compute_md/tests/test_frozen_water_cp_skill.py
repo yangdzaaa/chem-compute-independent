@@ -69,3 +69,36 @@ XC functionals = pbe
     files[2].write_text(text.replace("ghost-O", "O"))
     with pytest.raises(ValueError):
         verify()
+
+
+def test_cp_contrasts_never_fill_missing_frames_from_other_basis():
+    compare = skill["_compare_rows"]
+
+    def row(frame, basis, raw, cp):
+        return dict(source="a"*64 + f":seed=7:segment=1:frame={frame}:topology=" + "b"*64,
+                    model=dict(method="RKS", xc="pbe", basis=basis), joined_frame=frame,
+                    center_ids=[6, 7, 8], water_ids=[9, 10, 11], grid_level="3", scf_tol="1e-10",
+                    ordered_sites=[[i, s] for i, s in enumerate("OHHOHH", 6)],
+                    step=4*frame, time_ps=0.5*frame, dimer_sha256=str(frame),
+                    raw_kj_mol=raw, cp_status="observed", counterpoise_kj_mol=cp)
+
+    a, b = row(2, "small", -8, -2), row(5, "small", -6, -4)
+    c, d = row(2, "larger", -4, -3), row(5, "larger", -8, -6)
+    out = compare([d, b, a, c])
+    assert out["same_raw_frames_except_basis"]
+    values = out["later_minus_earlier"]
+    assert values["small"]["raw_delta_kj_mol"] == 2
+    assert values["small"]["cp_delta_kj_mol"] == -2
+    assert values["larger"]["raw_delta_kj_mol"] == -4
+    assert values["larger"]["cp_delta_kj_mol"] == -3
+    mixed = compare([a, d])
+    assert not mixed["same_raw_frames_except_basis"]
+    assert all("unavailable" in r for r in mixed["later_minus_earlier"].values())
+    assert compare([a, b, d])["later_minus_earlier"]["small"] == values["small"]
+    assert not compare([a, b, c, dict(d, dimer_sha256="other")])["same_raw_frames_except_basis"]
+    partial = compare([c, dict(d, cp_status="unavailable")])["later_minus_earlier"]["larger"]
+    assert "cp_delta_kj_mol" not in partial and partial["raw_delta_kj_mol"] == -4
+    for bad in (a, dict(b, grid_level="5"), dict(b, model=dict(b["model"], xc="other")),
+                dict(b, water_ids=[3, 4, 5]), dict(b, time_ps=a["time_ps"]),
+                dict(b, source=b["source"].replace("seed=7", "seed=8"))):
+        assert "unavailable" in compare([a, bad])["later_minus_earlier"]["small"]

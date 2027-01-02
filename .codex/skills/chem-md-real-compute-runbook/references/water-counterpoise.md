@@ -23,6 +23,25 @@ python scripts/check_frozen_water_cp.py "$original_receipt" \
 - 执行回执的 `result.stdout` 是单个 JSON，含 `input_sha256`（请求字符串）、`sha256`（日志）、`converged/energy_ha/atom_charges/nelectron/spin/ao_per_site`。核对日志的打印坐标、电子态、核排斥、基组函数数、收敛能量、积分网格等级及 SCF 容差。无实核的 O/H 中心仍有基函数，单体仍只有 10 个电子。
 - `--summary` 可省略。若提供，按 `rows[].original_receipt_sha256` 核对每帧的日志与能量，不按文件名或行号认领。冲突时弃用旧汇总；跨帧差值用核过的各帧重算。无 ghost 原件时省略相应选项，报告 `cp_status=unavailable`，不能从汇总倒推或补造证据。原三件不匹配则停止，不报原始数。
 
+## 两帧和多个基组：按原件复核，不按行号相减
+
+从 Skill 目录使用下例。每行输入沿用上一节的明确授权文件，不能传整理过的能量表或上次打印的结果。无需固定文件名；四行可以任意排序。只有一个基组时只传它的两个构型。
+
+```python
+from scripts.check_frozen_water_cp import compare
+
+# original 为 [AB_log, A_log, B_log]；每组 ghost 为 [args_json, run_json, log]。
+def files(receipt, original, center_ghost=None, water_ghost=None):
+    return dict(path=receipt, raw_logs=original, center=center_ghost, water=water_ghost)
+
+# 各变量是按 files(...) 准备的文件组。重读日志，不启动求解器。
+report = compare(small_early, small_late, larger_early, larger_late)
+print(report)
+```
+
+- 看 `rows` 的来源、模型、原子和各帧单值。只在同一轨迹段、种子、拓扑、中心与伙伴全局粒子及元素顺序一致，且帧号、步数、时间顺序相符时，读 `later_minus_earlier` 的**各基组内部**差值（kJ/mol）。若两帧能量都为负，差值为正表示后帧吸引减弱，为负表示增强。两个基组分别只有早帧和晚帧时没有差值，不能拼表。重复帧或基组内方法混用时，请分清来源再选两份。
+- 跨基组讨论排序是否改变，必须先见 `same_raw_frames_except_basis=true`：同一时刻的 AB 片段摘要、选区、来源、RKS 泛函、网格等级与 SCF 容差匹配。这只核原始帧；还要分别检查每组有无 `cp_delta_kj_mol`。有一份 ghost 缺失或错帧时只保留该基组的原始差，不拿另一基组的反校结果补缺。此复核不证明不同版本、所有数值选项或基组极限等价。
+
 ## 如何回答
 
 同一轨迹和同一组选定的氧、氢全局 ID 才能按同一对水比较，另核同一模型与数值设置。对照两帧的 `raw_kj_mol` 与 `counterpoise_kj_mol`；后者为 E(AB) − E(A 用 AB 基组) − E(B 用 AB 基组)。`correction_kj_mol` 为后者减前者。越负吸引越强。任一帧缺 CP，不把一帧校正值与另一帧原值混排。
