@@ -66,6 +66,9 @@ def test_ordinary_descriptors_to_static_labels_to_group_cv(
     assert first["clean_task"] == "id:Cu" and first["sample_id"] == "id:003"
     assert first["clean_ev"] == "-10.0" and first["radius"] == "1.09"
     train = report["regression_request"]
+    assert train["rows"][0]["element"] == "Cu" and train["rows"][0]["species"] == "H"
+    assert report["substrate_audit"]["by_sample"]["003"]["covered_formula"] == "CuH"
+    assert report["substrate_audit"]["unary_elements"] == ["Co", "Cu", "Fe", "Ni"]
     assert train["rows"][0]["label_evidence"]["artifact_sha256"] == export["sha256"]
     trained = ml(train)
     assert trained["status"] == "ok" and trained["training_executed"], str(trained)[:500]
@@ -120,6 +123,9 @@ def test_ordinary_descriptors_to_static_labels_to_group_cv(
     only["atoms_1based"] = [3]
     single = ml(request)["receipt"]
     assert single["regression_request"] is None and single["rows"][0]["delta_e_ev"] == -1
+    audit = single["substrate_audit"]
+    assert audit["by_sample"]["003"]["clean_formula"] == "CuO" and not audit["unary_elements"]
+    assert audit["by_sample"]["003"]["element"] is None and audit["isolated_formula"] == "H"
     clean.write_text(clean.read_text().replace(".5 .5 .5", ".4 .5 .5"))
     only["clean"]["source_sha256"] = sha256(clean.read_bytes()).hexdigest()
     reject(request, "not_a_frozen_slab_pair")

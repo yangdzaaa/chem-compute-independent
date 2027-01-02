@@ -261,6 +261,11 @@ def _write_table(rows: list[JsonDict], train: list[JsonDict], features: list[Col
     return dict(format="csv", media_type="text/csv", content=content, sha256=sha256(content.encode()).hexdigest())
 
 
+def _cell_formula(symbols: list[str]) -> str:
+    """Unreduced composition in first-occurrence order, not a bonding assignment."""
+    return "".join(k + (str(n) if n != 1 else "") for k, n in Counter(symbols).items())
+
+
 def adsorption_table(
     project: Path, raw: JsonDict, *, selected_poscars: dict[str, bytes] | None = None,
 ) -> JsonDict:
@@ -326,6 +331,8 @@ def adsorption_table(
     cells: dict[str, JsonDict] = {}
     strains: list[float] = []
     observed: list[JsonDict] = []
+    substrate_rows: dict[str, JsonDict] = {}
+    materials_by_element: dict[str, set[str]] = {}
     train: list[JsonDict] = []
     sources: set[str] = set()
     owners: dict[str, tuple[str, str]] = {}
@@ -400,7 +407,18 @@ def adsorption_table(
             isolated_species=" ".join(gas["symbols"]), isolated_numerator=amount.numerator, isolated_denominator=amount.denominator,
             scaled_isolated_ev=term["total_ev"], isolated_ev=gas["total_ev"], delta_e_ev=value, delta_e_ev_unit="eV/cell", **surface,
         ))
-        train.append(dict(entry, label=value, source_sha256=ref.source_sha256, structure_sha256=geometry))
+        # Keep the original export/observation pins stable. Never infer a substrate
+        # from the material name or the composition including the adsorbate.
+        elements = set(clean["symbols"])
+        unary = next(iter(elements)) if len(elements) == 1 else None
+        if unary:
+            materials_by_element.setdefault(unary, set()).add(material)
+        substrate_rows[key] = dict(
+            material_id=material, element=unary, clean_formula=_cell_formula(clean["symbols"]),
+            covered_formula=_cell_formula(ads["symbols"]), facet=pair.facet, site=pair.site_label,
+        )
+        train.append(dict(entry, label=value, source_sha256=ref.source_sha256, structure_sha256=geometry,
+                          element=unary, species="".join(spec.species)))
     unchanged(stamps)
     structures_by_role = {
         role: {k: cache[getattr(sample, role)] for k, sample in spec.samples.items()}
@@ -445,6 +463,14 @@ def adsorption_table(
                        features=[c.model_dump() for c in spec.features], seed=spec.seed, folds=spec.folds)
         GroupedRegression.model_validate(request)
     return dict(
+        substrate_audit=dict(
+            by_sample=substrate_rows, unary_elements=sorted(materials_by_element),
+            fragmented_material_ids={k: sorted(v) for k, v in materials_by_element.items() if len(v) > 1},
+            adsorbate_formula=_cell_formula(spec.species), isolated_formula=_cell_formula(gas["symbols"]),
+            scope="XML cell counts only; null element for mixed substrates. Independent groups are not "
+                  "independent elements. For new-element validation hold out all sites and materials of each "
+                  "element together. Declared sites and molecular identity are not verified.",
+        ),
         strain_comparison=(
             "not_assessed_fixed_cell" if not axes else "unverified" if not strains
             else "matched_equibiaxial" if max(strains) - min(strains) <= 1e-6 else "different_equibiaxial"

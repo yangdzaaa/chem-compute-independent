@@ -417,6 +417,14 @@ request["additional_batches"].append({**source, "labels": new_labels})
   逐原子能或活性。不同参考/计量、晶面、位点、覆盖度或方法要分批。
   孤立物可用不同的胞、k 点和自旋。去掉指定原子后要求与空基底周期几何等价，
   不适用于独立弛豫的空基底。位点、覆盖度、母体和描述符来源仍需人工核实。
+- 可否交训练：先按 sample_id 对照 `substrate_audit.by_sample` 与 rows。clean_formula 仅取裸基底 XML，
+  covered_formula 包含吸附物；adsorbate_formula 和 isolated_formula 是整胞元素计数，不证明键合或异构体身份。
+  按 `fragmented_material_ids` 查同元素跨材料分组的风险，independent_groups 不是独立金属数。
+  regression_request 行的 element 只来自单元素空基底，混合基底留空；species 按吸附物原子顺序拼写。
+  若要检验新金属，确认真实母体及 rotation_group 后用 leave_out_by=element 整组留出；
+  只有一种金属时不能验证该目标。已有拆分时用 metal_split_csv 复核，formula 填 clean_formula。
+  单独导出的 CSV 不替代源 XML、位点或参照证据。若某行身份或计量不符，不得只删错误字段；
+  保留原档，另用样本一致的 CSV 子集和 samples 重审合格行。缺证据的行回上游核验。
 - 每个吸附胞只有 1 个 H，但孤立参考为 H₂ 时，仍用 `species=["H"]` 和一个吸附原子行号，
   将 isolated 换为真实 H₂ 任务，设 `isolated_coefficient={"numerator":1,"denominator":2}`。
   支持一份明确参考的最简正整数比（默认 1/1），按实际元素计量与电子数核对，不从物种名猜。
