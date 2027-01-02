@@ -1196,6 +1196,7 @@ def assess_directory(
     stage: str = "relax",
     input_directory: Path | None = None,
     verify_oszicar: bool | None = None,
+    expected_poscar_sha256: str | None = None,
 ) -> dict[str, Any]:
     if stage not in {"relax", "static", "frequency"}:
         raise ValueError("scientific_stage_invalid")
@@ -1307,6 +1308,16 @@ def assess_directory(
     )
     electronic = electronic_snapshot(identity)
     blockers = list(geometry["blockers"])
+    prepared_check = None
+    if expected_poscar_sha256 is not None:
+        observed = hashes[str(original_poscar)]
+        prepared_check = {
+            "status": "matched" if observed == expected_poscar_sha256 else "mismatch",
+            "expected_sha256": expected_poscar_sha256, "observed_sha256": observed,
+            "scope": "prepared_local_bundle.POSCAR",
+        }
+        if observed != expected_poscar_sha256:
+            blockers.append("upstream_input_identity_changed:POSCAR")
     warnings: list[str] = []
     if "surface_site_reference_missing" in endpoint["evidence_gaps"]:
         warnings.append("surface_site_reference_missing")
@@ -1631,6 +1642,7 @@ def assess_directory(
         "method_profile_source": "registered" if method else "caller_declared",
         "method_check": method_check,
         **thresholds,
+        **({"prepared_poscar_check": prepared_check} if prepared_check else {}),
         "input_sha256": hashes,
         "stage": stage,
         "method_profile": spec["method_profile"],

@@ -1335,6 +1335,7 @@ class _ProjectVaspActions:
         )
         from vasp_science_source import (
             infer_vasp_stage,
+            original_input_digest,
             resolve_science_directories,
             revalidate_science_source,
         )
@@ -1375,8 +1376,19 @@ class _ProjectVaspActions:
                 assert_no_reparse_path(project, parent)
                 if not parent.resolve().is_relative_to(project):
                     raise ValueError("scientific_parent_outside_project")
+        # A local prepared bundle is not a retained collection. Use the task's
+        # original POSCAR identity only for its own directory, never an independent observation.
+        prepared = (record or {}).get("prepared_local_bundle_dir")
+        expected_poscar = None
+        if (
+            binding is None and stage == "relax" and prepared
+            and (project / prepared).resolve() == input_directory
+            and "POSCAR" in (record.get("input_identity") or {})
+        ):
+            expected_poscar = original_input_digest(record, "POSCAR")
         result = assess_directory(
             directory, spec, stage=stage, input_directory=input_directory,
+            expected_poscar_sha256=expected_poscar,
             verify_oszicar=None if binding is None else any(
                 item["name"] == "OSZICAR" for item in binding["artifacts"]
             ),
