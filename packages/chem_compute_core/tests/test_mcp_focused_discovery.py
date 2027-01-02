@@ -1141,6 +1141,11 @@ def test_chinese_question_discovery_stdio(tmp_path):
         ]
         assert names(query.replace("H₂", "H₂⁺")) == names(query + "unknown_parameter") == []
         flow = "chem_compute_campaign_plan_followups"
+        assert names("我有电流和取补液记录\uff0c想看哪一段甲酸根生成得最快")[0] == flow
+        assert names("从水轨迹挑四个相邻的水分子\uff0c算个气相单点")[0] == "md_analysis_interface"
+        assert names("md_interface")[0] == flow
+        handoff = search(server="compute", tool=flow, detail="full")["tools"][0]["description"]
+        assert "split_sample_s='all'" in handoff and "shell.water_cluster" in handoff
         for q in ("前10分钟和后10分钟目标产物的 FE 是否相同\uff1f", "前 7 分钟与后 7 分钟产物的 FE 一样吗\uff1f",
                   "前15分钟和后15分钟的法拉第效率一样吗\uff1f", "比较不同面积电极的单位面积产率",
                   "几何面积和 ECSA 归一的产物速率能直接比较吗\uff1f"):
