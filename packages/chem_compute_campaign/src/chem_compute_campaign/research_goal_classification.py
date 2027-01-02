@@ -853,9 +853,22 @@ def _minimum_population_inventory(goal: str) -> bool:
     )
 
 
+def _mixed_population_inventory(goal: str) -> bool:
+    """Two native log formats to audit, not an atomic population analysis."""
+    return bool(
+        all(_goal_has_term(goal, name) for name in ("orca", "gaussian"))
+        and re.search(r"日志|输出|已有结果|\b(?:outputs?|logs?|results?)\b", goal)
+        and re.search(r"构象|同(?:一|一个)?分子|\b(?:conformers?|same molecule)\b", goal)
+        and re.search(r"布居|构象的?(?:占比|丰度|比例)|\bpopulations?\b", goal)
+        and not re.search(r"原子|轨道|电子布居|自旋布居|布居分析|分子动力学|"
+                          r"\b(?:mulliken|lowdin|löwdin|nbo|npa|atomic|orbital|electronic|vasp|md)\b", goal)
+        and not _new_quantum_run_requested(goal)
+    )
+
+
 def _molecular_output_inventory(goal: str) -> bool:
     """Inspect old molecular outputs before deciding on a calculation or comparison."""
-    return _minimum_population_inventory(goal) or bool(
+    return _minimum_population_inventory(goal) or _mixed_population_inventory(goal) or bool(
         re.search(r"分子计算|量化计算|量子化学|分子量化|\b(?:gaussian|orca|molecular calculations?)\b", goal)
         and re.search(r"以前|已有|原来|之前|旧|文件|日志|输出|\b(?:existing|previous|files?|logs?|outputs?)\b", goal)
         and re.search(r"复用|沿用|重用|还能用|\breus(?:e|able)\b", goal)

@@ -290,6 +290,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         _conformer_population_review,
         _imaginary_mode_review,
         _minimum_population_inventory,
+        _mixed_population_inventory,
         _molecular_output_inventory,
         _new_quantum_run_requested,
         _optimized_conformer_review,
@@ -439,7 +440,8 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         if not batch or not (modes or _peak_shift_inventory(question)):
             return None
         unspecified_shift = True
-    if not stability and re.search(r"自由能|gibbs|free energy", question):
+    mixed_population = inventory and _mixed_population_inventory(question)
+    if not stability and not mixed_population and re.search(r"自由能|gibbs|free energy", question):
         return None
     if batch and any(not label.strip() or len(label) > 128 for label in sources):
         return None
@@ -556,7 +558,11 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
             routes[label] = {"import_request": {"operation": "import", "engine": engine, "source_path": path}}
         else:
             routes[label] = _ir_handoff(engine, path)
-    if inventory:
+    # Even when the question omits engine names, a single-engine ensemble
+    # request cannot represent one Gaussian and one ORCA source.
+    if population and {r.get("engine") for r in routes.values()} == {"gaussian", "orca"}:
+        mixed_population = True
+    if inventory or mixed_population:
         recognized = [r for r in routes.values() if "engine" in r]
         if not recognized:
             return None
@@ -567,6 +573,21 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                 "sources": recognized, "include_thermal_sources": True, "detail": "compact",
             }},
         }
+        if mixed_population and not minima:
+            if len(recognized) == len(sources) == 2:
+                handoff["summary_request"]["parameters"]["conformer_identity_review"] = True
+            handoff["next_action"] = (
+                "用 summary_request 按 path、段号和摘要核实实际引擎及终止情况,不要按文件顺序配对。"
+                "thermal_source 只固定来源。核对 evidence.geometry.state、终态连接、同位素与去重;"
+                "若缺优化证据先找原优化记录。相同极小值的两次计算不能作为两个构象。"
+                "比较 route 的方法、基组、色散及溶剂设置,核对 evidence.vibrations 的虚频与模式完整性、"
+                "evidence.thermochemistry 的温度与压力,另核标准态及热修正约定。缺条件不推定一致。"
+                "仅温压不同先查同条件的表或从可核验频率重算热项。模型不一致先选共同口径,"
+                "查找并复用匹配的优化、频率和单点,只补不匹配或缺失的阶段。"
+                "不同引擎名本身不能判定可比性。reaction_free_energies 每次只接受一种引擎,"
+                "不可混填或把各自单成员权重拼成布居。仅经核实的同条件自由能和简并度可用于平衡预测。"
+            )
+            return handoff
         if minima:
             return {
                 **handoff,

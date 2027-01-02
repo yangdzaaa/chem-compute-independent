@@ -10440,6 +10440,48 @@ def test_gaussian_scan_dihedral_lowest_frame_retains_axis_on_free_opt(analysis):
     assert "optimization_source_revision_mismatch" in stale["blockers"]
 
 
+def test_mixed_population_query_reviews_native_conditions_and_duplicate_geometry(analysis):
+    root, call = analysis
+    files = {"a": "first-oh.log", "b": "second-oh.out"}
+    combined = {}
+    for path, engine in zip(files.values(), ("gaussian", "orca"), strict=True):
+        (opt, freq, _), _, end = _outputs(engine, "oh")
+        start = " Frequencies --" if engine == "gaussian" else "VIBRATIONAL FREQUENCIES"
+        tail = freq[freq.index(start):].replace("Eh\nFINAL SINGLE POINT ENERGY -75.0\n****ORCA", "Eh\n****ORCA")
+        combined[path] = opt.replace("SVP Opt", "SVP Opt Freq").removesuffix(end) + tail
+        if engine == "orca":
+            freq = freq.replace("HF def2-SVP", "B3LYP def2-TZVP").replace("298.15", "320").replace("1.00 atm", "2.00 atm")
+        (root / path).write_text(freq)
+
+    def review(question):
+        plan = call(tool="chem_compute_research_orchestrate", research_question=question,
+                    available_resources={"local_outputs": files}, execute=True)
+        assert not plan["side_effects_executed"]
+        return plan.get("analysis_handoff", {})
+
+    question = "ORCA 和 Gaussian 各有一份同分子的日志,能否比较布居,若不能下一步最少补什么?"
+    handoff = review(question)
+    assert not handoff["comparison_performed"] and handoff["inventory_only"]
+    assert "不同引擎名" in handoff["next_action"] and "热项" in handoff["next_action"]
+    assert review("气相两个构象的频率日志能比较布居吗?")["summary_request"] == handoff["summary_request"]
+    report = call(**handoff["summary_request"])
+    a, b = report["rows"]
+    assert [a["engine"], b["engine"]] == ["gaussian", "orca"]
+    assert "HF/def2-SVP" in a["route"] and "B3LYP def2-TZVP" in b["route"]
+    assert all(r["thermal_source"]["expected_sha256"] == r["sha256"] and "weight" not in r for r in (a, b))
+    thermo = [r["evidence"]["thermochemistry"] for r in (a, b)]
+    assert [(r["temperature_kelvin"], r["pressure_atm"]) for r in thermo] == [(298.15, 1), (320, 2)]
+    assert report["conformer_identity_review"]["status"] == "unresolved"
+    # Matched settings, but both optimizations refer to the very same OH radical.
+    for path, text in combined.items():
+        (root / path).write_text(text)
+    same = call(**review("比较 Gaussian 与 ORCA 两份构象输出的布居")["summary_request"])
+    identity = same["conformer_identity_review"]
+    assert not identity["ranking_performed"] and identity["possible_map_rmsd_angstrom"] < 1e-6, identity
+    assert not review("不要读取文件," + question)
+    assert "summary_request" not in review("Gaussian 和 ORCA 的同分子日志能比较 Mulliken 原子布居吗?")
+
+
 def test_research_vibration_stability_reviews_conditions_before_choosing_energy(analysis):
     root, call = analysis
     files = {"a": "first-oh.log", "b": "second-oh.out"}
