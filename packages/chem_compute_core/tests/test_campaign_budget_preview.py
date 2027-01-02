@@ -432,3 +432,81 @@ def test_invalid_budget_diagnostics_omit_unsafe_labels_and_extra_keys():
     assert [(e["section"], e["index"], e["id"]) for e in errors if "id" in e] == [
         ("items", 3, "bad-state"), ("previous", 0, "bad-state"),
     ]
+
+
+def test_single_point_medium_partial_scope_and_dag_reopen_stdio(tmp_path):
+    """Synthetic H2: change only the SP, not the optimizer or the gas H reference."""
+    from chem_compute_core.recovery_receipts import build_completion_output_receipt
+
+    old = roster(0, 0)
+    old["items"] = [
+        dict(id="opt", stages=["optimization"], structure_sha256=sha256(
+            b"2\nsynthetic\nH 0 0 0\nH 0 0 0.90\n").hexdigest()),
+        dict(id="sp", stages=["single_point"], structure_sha256=sha256(
+            b"2\nsynthetic\nH 0 0 0\nH 0 0 0.74\n").hexdigest()),
+        dict(id="gas-H", stages=["single_point"], role="reference", multiplicity=2,
+             structure_sha256=sha256(b"1\nsynthetic\nH 0 0 0\n").hexdigest()),
+        dict(id="unbound-freq", stages=["vibration"]),
+    ]
+    budget = deepcopy(old)
+    budget["previous"] = old
+    budget["items"][1]["environment"] = "CPCM(water)"
+    budget["items"].reverse()
+    budget["rates"] = dict(currency="CNY", source_ref="fixture", minor_per_stage={"single_point": 20})
+    parent = dict(task_id="opt", run_id="run", attempt_id="one", state="COMPLETED",
+                  gate_status="PENDING", completion_receipt=build_completion_output_receipt(
+                      task_id="opt", run_id="run", attempt_id="one", output_refs=["synthetic/final.xyz"]
+                  ).model_dump(mode="json"))
+    child = dict(task_id="sp", state="STAGED", deps=["opt"])
+    env = dict(CHEM_COMPUTE_PROJECT_ROOT=str(tmp_path), CHEM_COMPUTE_EVIDENCE_ROOT=str(tmp_path),
+               CHEM_COMPUTE_TASK_AUTHORITY_DSN="")
+    with start_mcp_server("compute", env_overrides=env) as server:
+        initialize_mcp(server)
+
+        def plan(spec, message):
+            args = dict(tasks=[], efficiency=dict(budget=spec))
+            return call_mcp_tool(server, TOOL, args, message)["efficiency"]["budget"]
+
+        def dag(message):
+            return call_mcp_tool(server, "chem_compute_campaign_plan_dag", dict(tasks=[parent, child]), message)
+
+        budget["receipts"] = [dict(review(r), result_id=r["ids"][0]) for r in plan(old, 2)["details"]]
+        assert not dag(3)["ready_task_ids"]
+        result = plan(budget, 4)
+        parent["gate_status"] = "PASS"
+        assert dag(5)["ready_task_ids"] == ["sp"]
+        assert plan(budget, 6) == result
+        assert result["required"] == dict(optimization=0, single_point=1, vibration=0)
+        assert result["verified_reuse"] == dict(optimization=1, single_point=1, vibration=0)
+        assert result["estimated_fee_minor"]["required"] is None and result["added"] is None
+        assert result["status"] == "partial" and not result["submitted"]
+        assert result["errors"][0]["id"] == "unbound-freq"
+        comparison = result["bound_stage_comparison"]
+        assert comparison["compared_demands"] == 3 and comparison["changed_demands"] == 1
+        assert comparison["changed_required_unique"] == result["required"]
+        changed, = comparison["changes"]
+        assert (changed["index"], changed["previous_index"]) == (2, 1)
+        assert changed["changed_fields"] == ["environment"]
+        assert changed["key"] == next(r["key"] for r in result["details"] if r["ids"] == ["sp"])
+
+
+def test_partial_changes_compare_only_unique_bound_pairs_and_deduplicate_shared_keys():
+    old = roster(0, 0)
+    row = dict(id="first", stages=["single_point"], structure_sha256="c"*64)
+    old["items"] = [row, dict(row, id="second"), dict(row, id="duplicate"), dict(row, id="duplicate"),
+                    dict(row, id="later"), dict(id="unbound", stages=["vibration"])]
+    current = deepcopy(old)
+    current["items"].pop(3)
+    current["items"].pop(3)
+    current["defaults"]["environment"] = "water"
+    current.update(previous=old, detail_limit=1)
+    first = preview(current)
+    comparison = first["bound_stage_comparison"]
+    assert comparison["compared_demands"] == comparison["changed_demands"] == 2
+    assert comparison["changed_required_unique"]["single_point"] == 1
+    assert comparison["changes"][0]["index"] == 0
+    second = preview(dict(current, offset=comparison["next_offset"]))["bound_stage_comparison"]
+    assert second["changes"][0]["index"] == 1 and second["next_offset"] is None
+    reused = preview(dict(current, receipts=[review(first["details"][0])]))["bound_stage_comparison"]
+    assert reused["changed_demands"] == 2 and not any(reused["changed_required_unique"].values())
+    assert reused["changes"][0]["verified_reuse"]

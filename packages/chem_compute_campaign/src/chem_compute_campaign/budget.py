@@ -112,7 +112,10 @@ def budget_schema():
         "For children awaiting optimized geometry, omit structure_sha256; never use the initial frame. "
         "unbound_geometry_demands counts otherwise valid unique-ID requests before deduplication, "
         "not ready jobs or savings. Match errors[].id to chem_compute_campaign_plan_dag dependency_blockers "
-        "and ready_task_ids; bind only a reviewed output geometry."
+        "and ready_task_ids; bind only a reviewed output geometry. For incomplete plans "
+        "bound_stage_comparison compares only valid, unique IDs with a shared stage. "
+        "changed_required_unique counts distinct current jobs for changed demands without "
+        "verified reuse; not net additions, prices or DAG readiness."
     )
     # Per-row validation belongs to the planner so one bad entry cannot drop a batch.
     fields = _Request.model_json_schema()["properties"]
@@ -137,7 +140,7 @@ def budget_schema():
 _DEFAULT_FIELDS = sorted(set(_Request.model_fields) - {"id", "structure_sha256", "role", "stages"})
 
 
-def _roster(data, section, errors):
+def _roster(data, section, errors, bindings=None):
     if data.defaults.keys() - set(_DEFAULT_FIELDS):
         raise ValueError("invalid_budget_defaults")
     ids = Counter(item["id"] for item in data.items if isinstance(item, dict) and isinstance(item.get("id"), str))
@@ -181,6 +184,8 @@ def _roster(data, section, errors):
         for stage in item.stages:
             payload = json.dumps(["budget.v1", stage, identity], sort_keys=True, separators=(",", ":"))
             key = hashlib.sha256(payload.encode()).hexdigest()
+            if bindings is not None and ids[item.id] == 1:
+                bindings[item.id, stage] = (first_valid_index[item.id], key, identity)
             job = jobs.setdefault(key, dict(stage=stage, structure_sha256=item.structure_sha256,
                                             demand_count=0, reference_count=0, ids=[]))
             job["demand_count"] += 1
@@ -188,6 +193,35 @@ def _roster(data, section, errors):
             if len(job["ids"]) < 10:
                 job["ids"].append(item.id)
     return jobs
+
+
+def _bound_stage_comparison(current, previous, replacements, offset, limit):
+    """Only common ID/stage pairs can establish changes; unmatched rows are not deletions."""
+    compared = changed = 0
+    changes = []
+    required = {}
+    for pair, (index, key, identity) in current.items():
+        if pair not in previous:
+            continue
+        compared += 1
+        old_index, old_key, prior = previous[pair]
+        if key == old_key:
+            continue
+        if key not in replacements:
+            required[key] = pair[1]
+        if offset <= changed < offset + limit:
+            changes.append(dict(
+                index=index, previous_index=old_index, stage=pair[1], key=key, previous_key=old_key,
+                changed_fields=sorted(k for k in identity.keys() | prior.keys() if identity.get(k) != prior.get(k)),
+                verified_reuse=key in replacements,
+            ))
+        changed += 1
+    counts = Counter(required.values())
+    return dict(
+        scope="valid_unique_id_stage_pairs_only", compared_demands=compared, changed_demands=changed,
+        changed_required_unique={stage: counts[stage] for stage in STAGES},
+        changes=changes, next_offset=offset + limit if limit and offset + limit < changed else None,
+    )
 
 
 def _unbound_geometry_demands(items, errors):
@@ -247,10 +281,11 @@ def preview_budget(spec):
     except ValidationError as exc:
         raise ValueError("invalid_budget_specification") from exc
     errors = []
-    jobs = _roster(data, "items", errors)
+    current_bindings, prior_bindings = {}, {}
+    jobs = _roster(data, "items", errors, current_bindings if data.previous else None)
     unbound = _unbound_geometry_demands(data.items, errors)
     complete = not errors
-    previous = _roster(data.previous, "previous", errors) if data.previous else {}
+    previous = _roster(data.previous, "previous", errors, prior_bindings) if data.previous else {}
     comparable = not errors
     replacements = _replacements(data.receipts, jobs, errors)
     keys, old = jobs.keys(), previous.keys()
@@ -285,6 +320,10 @@ def preview_budget(spec):
         if not complete:
             prices = dict.fromkeys(prices)
     if not comparable:
+        if data.previous:
+            breakdown["bound_stage_comparison"] = _bound_stage_comparison(
+                current_bindings, prior_bindings, replacements, data.offset, data.detail_limit,
+            )
         for field in ("retained", "added", "removed", "added_required"):
             breakdown[field] = None
             if prices is not None:
