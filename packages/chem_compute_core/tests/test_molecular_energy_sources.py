@@ -339,6 +339,35 @@ def test_wigner_irc_ensemble_skill_through_stdio(tmp_path, engine):
         assert rebuilt["reused_sources"] == rebuilt["parsed_sources"]
         isotope["arguments"]["molecular"] = rebuilt
         assert call(isotope, 12) == corrected
+        assert channel["harmonic_zpe"]["reason"] == "single_conformer_per_state_required"
+
+        # Only change one real reactant mode in the heavy fixture. TS imaginary
+        # modes differ but must not contribute to either harmonic half-sum.
+        single = deepcopy(analyze)
+        first, second = single["arguments"]["parameters"]["cases"][:2]
+        single["arguments"]["parameters"]["cases"] = [first, second]
+        for spec in (first, second):
+            for state in spec["parameters"]["species"].values():
+                state["conformers"] = state["conformers"][:1]
+        heavy = project / "heavy-reactant.out"
+        heavy.write_text(heavy.read_text().replace(" 400", " 320"))
+        one = deepcopy(classical)
+        one["arguments"]["molecular"] = call(single, 17)["result"]
+        one["arguments"]["pairs"] = [dict(numerator="light", denominator="heavy")]
+        result = call(one, 18)["comparisons"][0]["rates"][0]
+        zpe = result["harmonic_zpe"]
+        assert zpe["denominator"]["states"]["ts"]["excluded_imaginary_cm1"] == [-75]
+        assert zpe["denominator_minus_numerator_kj_mol"] == pytest.approx(
+            dict(forward=0.5 * Planck * c * 100 * 80 * R / Boltzmann / 1000, reverse=0)
+        )
+        member = one["arguments"]["molecular"]["runs"][1]["conformers"][0]
+        member["frequencies_cm1"].pop()
+        assert call(one, 19)["comparisons"][0]["reason"] == "invalid_molecular_spectrum"
+        member["frequencies_cm1"].append(320.0)
+        del member["expected_mode_count"]  # legacy G evidence, no independent mode count
+        incomplete = call(one, 20)["comparisons"][0]["rates"][0]
+        assert incomplete["harmonic_zpe"]["status"] == "unavailable"
+        assert incomplete["forward"] == result["forward"]
     finally:
         process.terminate()
         process.wait(timeout=10)

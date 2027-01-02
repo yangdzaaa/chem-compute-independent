@@ -42,7 +42,8 @@ def tools() -> list[ToolSpec]:
         ToolSpec(
             "reaction_profile_isotope_rates",
             "Compare forward and reverse Eyring rates from matching isotope cases of a "
-            "reaction_free_energies batch, optionally with ensemble-weighted Wigner correction.",
+            "reaction_free_energies batch, optionally with ensemble-weighted Wigner correction. "
+            "Report harmonic ZPE separately for complete single-conformer channels.",
             object_schema({
                 "molecular": {"type": "object", "description": "The molecular.cycles.v1 report."},
                 "rate_model": {
@@ -273,6 +274,7 @@ def reaction_profile_isotope_rates(arguments: JsonDict) -> JsonDict:
                         for prefix, (member,) in (("numerator", members_a), ("denominator", members_b)):
                             rate["wigner"][prefix + "_imaginary_cm1"] = member["imaginary_cm1"]
                             rate["wigner"][prefix + "_dimensionless_frequency"] = member["dimensionless_frequency"]
+                rate["harmonic_zpe"] = _isotope_zpe(a, b, rate)
                 contrasts.append(rate)
             row.update(status="compared", temperature_k=a["conditions"]["temperature_k"],
                        conditions=a["conditions"],
@@ -296,6 +298,53 @@ def reaction_profile_isotope_rates(arguments: JsonDict) -> JsonDict:
         )
     return boundary(payload, status="ok" if successes == len(rows) else "partial" if successes else "BLOCK",
         side_effect_level="P0_readonly")
+
+
+def _isotope_zpe(a, b, rate):
+    """Diagnostic only: exclude the unstable coordinate; never change Eyring barriers."""
+    from scipy.constants import Avogadro, Planck, c
+
+    factor = 0.5 * Planck * c * 100 * Avogadro / 1000  # cm^-1 to kJ/mol
+    states = {}
+    try:
+        for side, run in (("numerator", a), ("denominator", b)):
+            terms = {}
+            for role in ("reactant", "product", "ts"):
+                rows = [r for r in run["conformers"] if r["species"] == rate[role]]
+                if len(rows) != 1:
+                    return {"status": "unavailable", "reason": "single_conformer_per_state_required"}
+                member = rows[0]
+                modes = member.get("frequencies_cm1")
+                if role == "ts":
+                    _wigner_mode(member)  # validates the unique imaginary mode, not a rate correction
+                elif (
+                    not isinstance(modes, list) or not modes or len(modes) != member.get("expected_mode_count")
+                    or member.get("imaginary_cm1") != []
+                    or any(not _finite_number(v) or v <= 0 for v in modes)
+                ):
+                    raise ValueError("incomplete_minimum_frequencies")
+                positive = [v for v in modes if v > 0]
+                terms[role] = dict(
+                    zpe_kj_mol=factor * math.fsum(positive), real_modes=len(positive),
+                    excluded_imaginary_cm1=member["imaginary_cm1"],
+                    sha256=member["sha256"], segment_index=member["segment_index"],
+                )
+            states[side] = dict(
+                states=terms,
+                forward_kj_mol=terms["ts"]["zpe_kj_mol"] - terms["reactant"]["zpe_kj_mol"],
+                reverse_kj_mol=terms["ts"]["zpe_kj_mol"] - terms["product"]["zpe_kj_mol"],
+            )
+    except ISOTOPE_CASE_ERRORS:
+        return {"status": "unavailable", "reason": "complete_harmonic_mode_evidence_required"}
+    return dict(
+        status="compared", **states,
+        denominator_minus_numerator_kj_mol={
+            direction: states["denominator"][key] - states["numerator"][key]
+            for direction, key in (("forward", "forward_kj_mol"), ("reverse", "reverse_kj_mol"))
+        },
+        scope="Half-sum of positive supplied wavenumbers only; TS minus each minimum. "
+              "Not a Gibbs barrier or an additional correction to the reported barriers.",
+    )
 
 
 def _apply_wigner_correction(run, rates, max_frequency_cm1, max_dimensionless_frequency):
