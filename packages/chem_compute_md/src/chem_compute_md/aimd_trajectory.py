@@ -72,6 +72,22 @@ def _parser_version(source: dict) -> str:
 _OVERLAP_POLICY = "earliest_frame_retained_after_comparing_geometry_and_common_evidence_and_scf_veto"
 
 
+def _legacy_fixed_review(source, audit):
+    """Advisory only: a new constraint check need not invalidate saved geometries."""
+    cp = audit.get("companions", {}).get("cp2k_input", {})
+    if (cp.get("run_type") != "GEO_OPT" or source.get("allow_partial_tail")
+            or not source.get("log_path") or not source.get("input_path")
+            or "fixed_atoms_review_version" in cp):
+        return False
+    review = cp.get("fixed_atoms_review")
+    if not review:
+        return "FIXED_ATOMS" in cp.get("sampling_declarations", {}).get("constraint_sections", [])
+    return review.get("status") == "unverified" and review.get("reason") in {
+        "initial_geo_opt_evaluation_required", "literal_atom_numbers_required",
+        "unpaired_geo_opt_evaluation",
+    }
+
+
 def _current_parser(source, audit):
     if audit.get("parser_version") != _parser_version(source):
         return False
@@ -305,6 +321,27 @@ def trajectory_metadata(connection: sqlite3.Connection, *, extent: bool = True) 
         if not _current_parser(item["source"], item):
             metadata["parser_refresh_from_segment"] = item["index"]
             break
+    for item in segments:
+        if not _legacy_fixed_review(item["source"], item):
+            continue
+        start = item["index"]
+        suffix = segments[start:]
+        metadata["cp2k_fixed_atoms_refresh"] = dict(
+            reason="legacy_unverified_fixed_atoms_review",
+            from_segment=start,
+            next_step="Inspect with report_stale_segments=true. Verify original files before replay. "
+                      "Use ordered segments.items[].source in a new store_path to retain the old cache.",
+            scope="Reparse may check QUICKSTEP startup, LIST ranges and tail positions. "
+                  "No mask inferred from the cache.",
+        )
+        if not any(seg["source"].get("allow_partial_tail") or
+                   (start and seg["source"].get("fill_missing_steps")) for seg in suffix):
+            metadata["cp2k_fixed_atoms_refresh"]["optional_suffix_replay"] = dict(
+                operation="ingest", start_segment=start, replace_changed_suffix=True,
+                requires="Resupply all original segments from start_segment through the end, "
+                         "with confirmed expected_last_step for each. This replaces cached rows.",
+            )
+        break
     if extent:
         first, last = connection.execute(
             "SELECT (SELECT step FROM frames ORDER BY step LIMIT 1), "
@@ -460,6 +497,10 @@ def read_aimd_frame(connection: sqlite3.Connection, step: int, *, review_forces=
     smearing = pwscf.get("qe_smearing")
     if smearing:
         frame["qe_smearing"] = smearing
+    if _legacy_fixed_review(source, audit):
+        frame["cp2k_fixed_atoms_refresh"] = dict(
+            reason="legacy_unverified_fixed_atoms_review", operation="inspect", report_stale_segments=True
+        )
     if not _current_parser(source, audit):
         frame["parser_refresh_from_segment"] = frame["segment"]
     return dict(
@@ -882,6 +923,8 @@ def _append(connection, index: int, segment: Segment, *, prior_audit=None, meter
             step=observed_last,
         )
     cp2k = companions.get("cp2k_input", {})
+    if "fixed_atoms_review" in cp2k:
+        cp2k["fixed_atoms_review_version"] = "quickstep-startup.v1"
     if "fixed_atoms_review" in cp2k and companions.get("cp2k_optimization_termination") == "multiple_runs":
         cp2k["fixed_atoms_review"] = dict(status="unverified", reason="multiple_runs")
     if (previous and first_new_step is not None and last_segment != index
@@ -1137,7 +1180,8 @@ def _replay_changed_suffix(connection, sources, start, check_source, meter):
                 previous is None
                 or source != Segment.model_validate_json(previous["spec"])
                 or previous["receipts"] != receipts
-                or not _current_parser(source.model_dump(), json.loads(previous["audit"]))
+                or not _current_parser(source.model_dump(), previous_audit := json.loads(previous["audit"]))
+                or _legacy_fixed_review(source.model_dump(), previous_audit)
             ):
                 first_changed = index
                 break

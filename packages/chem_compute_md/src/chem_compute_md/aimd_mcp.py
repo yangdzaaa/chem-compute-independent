@@ -1167,6 +1167,9 @@ def _execute(operation, paths, store):
             ]
             result["status"] = "partial" if result["stale_segment_indices"] else "ok"
             result["frames_available_for_analysis"] = not result["stale_segment_indices"]
+            if result["stale_segment_indices"] and (hint := result.get("cp2k_fixed_atoms_refresh")):
+                hint.pop("optional_suffix_replay", None)
+                hint["next_step"] = "Restore the original sources and verify them before rechecking constraints."
             result["segments"] = _window(
                 segments, operation.segment_offset, operation.segment_limit
             )

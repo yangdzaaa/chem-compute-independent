@@ -471,7 +471,8 @@ def test_geo_opt_first_saved_step_one_checks_quickstep_startup_without_inventing
                     (tmp_path / (name+suffix)).write_text(data)
                 segment = dict(format="cp2k_xyz", path=name+".xyz", input_path=name+".inp",
                                log_path=name+".out", source_kind="synthetic",
-                               fixed_cell_angstrom=(12*np.eye(3)).tolist())
+                               fixed_cell_angstrom=(12*np.eye(3)).tolist(),
+                               expected_last_step=3 if name == "mixed" else None)
                 return await _call(client, tmp_path, "ingest", execute=True,
                                    store_path=name+".db", segments=[segment])
 
@@ -501,6 +502,43 @@ def test_geo_opt_first_saved_step_one_checks_quickstep_startup_without_inventing
             assert numbered["cp2k_optimization_frame"]["role"] == "converged_numbered_step"
             extra = await frame("mixed", 3)
             assert extra["scf"] == "unknown" and extra["cp2k_optimization_frame"]["role"] == "unverified"
+            # Legacy readers never looked for initial coordinates before step 1.
+            with sqlite3.connect(tmp_path / "mixed.db") as db:
+                db.execute("""UPDATE segments SET audit=json_set(
+                    json_remove(audit, '$.companions.cp2k_input.fixed_atoms_review_version'),
+                    '$.companions.cp2k_input.fixed_atoms_review',
+                    json('{"status":"unverified","reason":"initial_geo_opt_evaluation_required"}')
+                )""")
+            db.close()
+            old = await frame("mixed")
+            assert old["cp2k_fixed_atoms"]["status"] == "unverified"
+            hint = old["cp2k_fixed_atoms_refresh"]
+            report = _ok(await _call(client, tmp_path, hint["operation"], store_path="mixed.db",
+                                     report_stale_segments=hint["report_stale_segments"]))
+            assert not report["stale_segment_indices"]
+            [stored] = report["segments"]["items"]
+            original = stored["source"]
+            assert original["expected_last_step"] == 3
+            cached = _ok(await _call(client, tmp_path, "ingest", store_path="mixed.db",
+                                     segments=[original], execute=True))
+            assert cached["normalized_source_frames_read"] == 0 and "cp2k_fixed_atoms_refresh" in cached
+            replay = report["cp2k_fixed_atoms_refresh"]["optional_suffix_replay"]
+            assert replay["start_segment"] == 0 and replay["replace_changed_suffix"]
+            (tmp_path / "mixed.out").write_text(log+"changed")
+            stale = (await _call(client, tmp_path, "inspect", store_path="mixed.db",
+                                 report_stale_segments=True))["result"]
+            assert stale["stale_segment_indices"] == [0]
+            assert "optional_suffix_replay" not in stale["cp2k_fixed_atoms_refresh"]
+            (tmp_path / "mixed.out").write_text(log)
+            args = dict(execute=True, store_path="mixed.db", segments=[original],
+                        start_segment=replay["start_segment"], replace_changed_suffix=True)
+            restored = _ok(await _call(client, tmp_path, "ingest", **args))
+            assert restored["normalized_source_frames_read"] == 3
+            assert "cp2k_fixed_atoms_refresh" not in restored
+            current = await frame("mixed")
+            assert current["artifacts"] == old["artifacts"]
+            assert current["cp2k_fixed_atoms"] == numbered["cp2k_fixed_atoms"]
+            assert _ok(await _call(client, tmp_path, "ingest", **args))["normalized_source_frames_read"] == 0
             wrong = await ingest("wrong", inp=deck.replace("H 8 0 0", "H 8 0 1"))
             assert wrong["result"]["error"]["code"] == "cp2k_input_geometry_conflict"
             cases = [
