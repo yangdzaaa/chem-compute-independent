@@ -241,6 +241,12 @@ SD 吸附物的 `mapped_adsorbate.source_ctab_atoms` 按输入顺序列出同位
 
 沿 c 跨胞的周期薄板应先按 a、b 的法向找最大周期空隙。吸附位查找与 `vasp_task_family_check` 真空扫描按整根 c 向量平移跨界原子，保留倾斜方向的横向偏移。若需重新切分且最大空隙并列，先明确薄板的连续周期像。真空扫描的 `values` 是整个胞的法向总空隙（Å）。用 `mode="preflight"` 读回每个 `points[].input_bundle_arguments.poscar_content`，核对法向厚度、层间距离与冻结行。
 
+## 只把通过初态检查的位置交给 MLIP 预优化
+
+1. **先选原件，不生成 DFT 输入。** 用 `structure_adsorption_batch_preflight` 对建模清单中的原 POSCAR 检查接触和键对。只取 `results[].status="ok"` 的行，以 `candidate_manifest_sha256` 和零基 `manifest_index` 定位，勿按筛选后行号或文件名重编号。若已有同判据的 VASP 推荐，再与其 `batch_preview_parameters.adsorption_batch.manifest_indices` 及 `preview` 行取交集。清单摘要不同、索引歧义或原件摘要不符，先重核；交集为空不回退为全选。例：Cu(111) 上 OH 的顶位、桥位是 0、1，空心位 2 报 `adsorption_uncontacted_fragments` 时保留其诊断，只送 0、1。
+2. **逐项保留来源。** 对照清单的 `constraint_verification.poscar_sha256`（带 `sha256:` 前缀）、预检的 `source_poscar_sha256` 和实际文件字节。保存每项的清单摘要、原编号、`atom_identity_map_sha256`、`adsorbate_indices`、`selective_dynamics.frozen_direct_axes`、输入摘要与交件路径。例中 27 Cu 后 O、H 为 27、28，底层 0–8 三轴冻结；按实际 POSCAR 读回，不套用示例编号。不得用丢失约束的普通 XYZ 替换，或把居中预览摘要当原件摘要。
+3. **区别计划和运行。** 按 [MLIP 受控批次说明](../../chem-ml-real-compute-runbook/SKILL.md#controlled-mlip-manifest)，在已授权的目标范围内用 `mlip_prepare_batch_manifest`，按上述映射传 `structures`（目标端绝对路径列表）、新 `manifest_path`、`model`、`weight_ref`、`operation="relax_short"`、`steps`、`fmax`。此接口不上传本地文件；v1 清单只按路径列结构，不含上述原编号和逐项摘要。目标文件仍需逐项核验。权重、环境或输入未核时只看 `dry_run=true` 的计划，不提交。`result.status="dry_run"` 且 `remote_execution=null` 时，即使生命周期显示 `prepared` 也不代表已写清单或运行模型。真实准备后另核 `task_count` 和 `manifest_sha256`；后者是 MLIP 清单摘要，不是结构清单或各 POSCAR 的摘要。
+
 ## 本地读回已回收的 MLIP 预优化
 
 用 `vasp_modeling_import_remote_mlip_relaxation` 读取已有文件。给出 `project_root`、项目内的 `allowed_local_root`、`input_path`、`output_path`、`candidate_id`、原始 `source_structure`、未改动的 `summary`、`model`、`model_ref`、`model_version` 和 `model_weights_sha256`。本步骤不运行模型。核对权重来源和文件对应关系，v1 回执无法单独证明两者。
