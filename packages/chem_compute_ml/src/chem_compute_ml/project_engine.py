@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+from collections import Counter
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -14,12 +16,72 @@ from chem_compute_core.project_engine import (
 from chem_compute_core.project_runtime_ports import project_runtime_scope
 
 from chem_compute_ml import mlip_runtime
+from chem_compute_ml.json_records import parse_json_record
+
+
+def _archive_review(summary: dict[str, Any], rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Reconcile the two archived files, not current inputs or scientific quality."""
+    issues: set[str] = set()
+    counts: Counter[str] = Counter()
+    seen: dict[str, set[Any]] = {"row": set(), "candidate_id": set(), "task_id": set()}
+    non_success, missing_energy, duplicates = [], [], []
+    identified = any("candidate_id" in row for row in rows)
+    for index, row in enumerate(rows):
+        status = row.get("status")
+        if not isinstance(status, str) or not status.strip():
+            status = "unknown"
+            issues.add("missing_row_status")
+        counts[status] += 1
+        if status not in ("ok", "completed"):
+            non_success.append(index)
+        elif type(row.get("energy_ev")) not in (int, float):
+            missing_energy.append(index)
+        fingerprint = hashlib.sha256(json.dumps(row, sort_keys=True).encode()).digest()
+        for key, values in seen.items():
+            value = fingerprint if key == "row" else row.get(key)
+            if key != "row" and (type(value) not in (str, int) or not str(value).strip()):
+                if key == "candidate_id" and identified:
+                    issues.add("missing_candidate_id")
+                continue
+            if value in values:
+                issues.add("duplicate_" + key)
+                duplicates.append(index)
+            values.add(value)
+    if not rows:
+        issues.add("empty_results")
+    if non_success:
+        issues.add("non_success_rows")
+    if missing_energy:
+        issues.add("missing_or_invalid_energy_ev")
+    if ("status" in summary and summary["status"] not in ("ok", "completed")) or any(
+        summary.get(key) for key in ("failed", "unknown", "errors", "blockers")
+    ):
+        issues.add("summary_not_successful")
+    if "task_count" in summary and (
+        type(summary["task_count"]) is not int or summary["task_count"] != len(rows)
+    ):
+        issues.add("task_count_mismatch")
+    if "status_counts" in summary:
+        reported = summary["status_counts"]
+        if (not isinstance(reported, dict) or any(type(n) is not int or n < 0 for n in reported.values())
+                or Counter(reported) != counts):
+            issues.add("status_counts_mismatch")
+    missing = [key for key in ("task_count", "status_counts") if key not in summary]
+    return {
+        "status": "partial" if issues else "unverified" if missing or not identified else "consistent",
+        "candidate_ids_present": len(seen["candidate_id"]),
+        "scope": "archive_only", "structure_file_review": "not_checked",
+        "issues": sorted(issues), "missing_summary_fields": missing,
+        "row_count": len(rows), "row_status_counts": dict(counts),
+        "non_success_rows_zero_based": non_success, "missing_energy_rows_zero_based": missing_energy,
+        "duplicate_rows_zero_based": sorted(set(duplicates)),
+    }
 
 
 class MlProjectEngine(NativeProjectEngine):
     engine_id = "ml"
     adapter_version = "chem.compute.ml.manifest-batch.v1"
-    analysis_version = "mlip.batch-results.v1"
+    analysis_version = "mlip.batch-results.v2"
     capabilities: ClassVar[dict[str, Any]] = {
         "input_mode": "existing_chem_mlip_batch_manifest_v1",
         "supported_task_families": ["existing_mlip_score_relax_batch"],
@@ -146,9 +208,13 @@ class MlProjectEngine(NativeProjectEngine):
         contents = arguments.get("_analysis_bytes") or {}
         def read(name):
             return contents[name].decode("utf-8") if name in contents else (workdir / name).read_text(encoding="utf-8")
-        summary = json.loads(read(names[1]))
-        rows = [json.loads(line) for line in read(names[0]).splitlines() if line.strip()]
-        return {"status": "analyzed", "result": {"summary": summary, "results": rows},
-                "details": {"analysis": {"summary": summary, "results": rows}}, "output_parsed": True,
-                "parser_contract": "mlip.batch-results.v1",
-                "warnings": [mlip_runtime.EVIDENCE_BOUNDARY]}
+        summary = parse_json_record(read(names[1]))
+        rows = [parse_json_record(line) for line in read(names[0]).splitlines() if line.strip()]
+        review = _archive_review(summary, rows)
+        payload = {"summary": summary, "results": rows, "archive_review": review}
+        return {"status": "partial" if review["issues"] else "analyzed", "result": payload,
+                "details": {"analysis": payload}, "output_parsed": True,
+                "parser_contract": self.analysis_version,
+                "warnings": [mlip_runtime.EVIDENCE_BOUNDARY,
+                             "Archive consistency only. Check the bound collection's structure_file_review "
+                             "before reuse; row counts do not prove independent structures."]}

@@ -319,3 +319,56 @@ def test_native_preflight_compares_manifest_pins_to_measured_files(prepare, tmp_
     assert engine.check(contents, args)["can_submit"]
     invalid = {"batch.json": json.dumps(dict(manifest, structure_sha256=[]))}
     assert "mlip_batch_structure_sha256_invalid" in engine.check(invalid, args)["blockers"]
+
+
+def test_native_analysis_reviews_archived_rows_without_requalifying_inputs(tmp_path):
+    from unittest.mock import Mock
+
+    from chem_compute_ml.project_engine import MlProjectEngine
+
+    runtime = Mock()
+    engine = MlProjectEngine(runtime)
+    args = {"remote_workdir": "/fixture", "input_file": "batch.json"}
+    results, summary = engine.output_names(args)
+    stored = {}
+
+    def analyze(request, parser):
+        return parser(tmp_path, {**request, "_analysis_bytes": stored})
+
+    runtime.analyze.side_effect = analyze
+    first = {"candidate_id": "A", "status": "completed", "energy_ev": 0}
+    second = {"candidate_id": "B", "status": "completed", "energy_ev": -1}
+    complete = {"status": "completed", "task_count": 2, "status_counts": {"completed": 2}}
+
+    def read(rows, header=complete):
+        stored[summary] = json.dumps(header).encode()
+        stored[results] = b"\n".join(json.dumps(row).encode() for row in rows)
+        return engine.call("analyze", args)
+
+    for rows, issue in [
+        ([first], "task_count_mismatch"),
+        ([first, first], "duplicate_row"),
+        ([first, {"status": "completed", "energy_ev": -1}], "missing_candidate_id"),
+        ([first, dict(second, candidate_id="A")], "duplicate_candidate_id"),
+        ([first, {"candidate_id": "B"}], "missing_row_status"),
+        ([first, dict(second, energy_ev=None)], "missing_or_invalid_energy_ev"),
+        ([first, {"candidate_id": "B", "status": "failed", "reason": "input_error"}], "status_counts_mismatch"),
+    ]:
+        result = read(rows)
+        assert result["status"] == "partial"
+        assert result["output_parsed"] and result["result"]["results"] == rows
+        assert issue in result["result"]["archive_review"]["issues"]
+    partial = read([first, dict(second, status="failed")], {
+        "status": "partial", "task_count": 2, "status_counts": {"completed": 1, "failed": 1},
+    })
+    assert partial["status"] == "partial"
+    assert partial["result"]["archive_review"]["non_success_rows_zero_based"] == [1]
+    good = read([first, second])
+    assert good["status"] == "analyzed"
+    assert good["result"]["archive_review"]["issues"] == []
+    assert good["result"]["archive_review"]["structure_file_review"] == "not_checked"
+    assert good["result"]["results"][0]["energy_ev"] == 0
+    assert runtime.analyze.call_args.args[0]["analysis_method_version"] != "mlip.batch-results.v1"
+    legacy = read([first], {})
+    assert legacy["result"]["results"] == [first]
+    assert legacy["result"]["archive_review"]["status"] == "unverified"
