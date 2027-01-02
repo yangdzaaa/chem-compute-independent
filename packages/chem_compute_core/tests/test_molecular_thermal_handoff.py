@@ -11269,9 +11269,28 @@ def test_research_formic_gas_and_ddcosmo_gaps_share_frames_and_sign(analysis):
     bad["parameters"].update(smiles="C(O)=O", charge=0, multiplicity=1, rmsd_angstrom=.1, symmetry_aware=True)
     refused = call(**bad)["single_point_review"]
     assert refused["status"] == "unresolved" and "review_template" not in refused
-    for question in ("气相还是水里哪个构象更稳定?", "气相频率和水中单点能能否用于构象布居?",
-                     "只有气相优化和频率,水相有几个单点,能不能直接算水中构象比例?"):
-        plan = call(tool="chem_compute_research_orchestrate", research_question=question,
+    question = "水里甲酸的两个构象还和气相一样稳定吗?"
+    pending = mixed(dict(pair, c=logs["c"]), source_path=xyz.name)["geometry_template"]
+    settings = pending["parameters"]
+    settings.update(smiles="C(O)=O", charge=0, multiplicity=1, rmsd_angstrom=.1, symmetry_aware=True)
+    partial = settings["single_point_review"] = call(**pending)["single_point_review"]["review_template"]
+    assert len(partial["gas_sources"]) == 2 and len(partial["sources"]) == 1
+    for receipt in (*partial["sources"].values(), *partial["gas_sources"].values()):
+        receipt["exit_code"] = 0
+    preview = call(**pending)["single_point_review"]
+    assert preview["status"] == "awaiting_outputs"
+    assert preview["gas_second_minus_first_kj_mol"] == pytest.approx(25.648858)
+    assert "gas_comparison" not in preview and "second_minus_first_kj_mol" not in preview
+    missing, present = preview["observations"]
+    assert missing["gas_point"]["path"] == "trans.log" and "run_template" in missing
+    assert present["gas_point"]["path"] == "cis.log" and "run_template" not in present
+    assert not preview["population_inferred"] and not preview["thermal_corrections_applied"]
+    # The pending trans point must still have an independently matched gas reference.
+    partial["gas_sources"][missing["candidate_id"]] = partial["gas_sources"][present["candidate_id"]]
+    assert call(**pending)["blockers"] == ["pyscf_input_geometry_mismatch"]
+    for query in ("气相还是水里哪个构象更稳定?", "气相频率和水中单点能能否用于构象布居?",
+                  "只有气相优化和频率,水相有几个单点,能不能直接算水中构象比例?", question):
+        plan = call(tool="chem_compute_research_orchestrate", research_question=query,
                     available_resources=dict(source_path=xyz.name, local_outputs=logs), execute=True)
         assert not plan["side_effects_executed"] and not plan["plan"]["steps"]
         assert plan["plan"]["research_task_kinds"] == ["conformer_reuse"]

@@ -811,6 +811,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                 return None
             if solvent_logs and not population:
                 partial = media_review and len(solvent_logs) < len(routes) < 4
+                gas_pair = partial and len(routes) - len(solvent_logs) == 2
                 if partial:
                     # Keep every source visible, but do not treat an unmatched gas
                     # calculation as the second solvent point or as a correction.
@@ -841,13 +842,16 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                             "expected_sha256": digest, "review_only": True,
                             "single_point_review": {"unassigned_outputs": [
                                 dict(path=r["path"], expected_sha256=r["expected_sha256"]) for label, r in routes.items()
-                                if not partial or label in solvent_logs
+                                if not partial or gas_pair or label in solvent_logs
                             ]},
                         }},
                     "next_action": (
                         "在 geometry_template 补齐核实的 smiles、charge、multiplicity、rmsd_angstrom 和必要的 atom_maps。"
                         "读取 single_point_review 的匹配候选;不按文件名或先后认领。核实来源、电子模型及实际 exit_code 后"
                         "才用 review_template 替换 single_point_review 并复读。未匹配不代表没运行。"
+                        + ("核实两份气相与水相记录对应的构象,先读 gas_second_minus_first_kj_mol。"
+                           "仅对缺水相回执的构象查看 run_template,先查已有结果与在途任务,不重算气相。"
+                           if gas_pair else "")
                         + ("两种介质都按同一 selection 的第二项减第一项,检查 gas_comparison。"
                            "不能直接从单点能差或叠加气相热修正推水中构象比例。先查已有水中优化与频率,只补确认缺项。" if compare_media else "")
                         + guidance

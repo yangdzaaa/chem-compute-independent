@@ -325,8 +325,8 @@ def _ddcosmo_model(model):
 def _propose_ddcosmo_sources(preview, outputs, read):
     """Suggest exact printed-frame matches. No invented exit code, reuse claim or run template."""
     selection = preview["selection"]
-    if len(selection["frame_indices"]) != 2 or not isinstance(outputs, list) or len(outputs) not in (1, 2, 4):
-        raise ValueError("two_representatives_and_one_two_or_four_logs_required")
+    if len(selection["frame_indices"]) != 2 or not isinstance(outputs, list) or not 1 <= len(outputs) <= 4:
+        raise ValueError("two_representatives_and_one_to_four_logs_required")
     rows = [preview["candidates"][i] for i in selection["frame_indices"]]
     if any(not r.get("pyscf_start") or r["pyscf_start"]["spin"] != 0 for r in rows):
         raise ValueError("closed_shell_pyscf_start_required")
@@ -340,7 +340,7 @@ def _propose_ddcosmo_sources(preview, outputs, read):
         text = raw.decode().replace("\r\n", "\n")
         basis = re.findall(r"^basis = (.+)$", text, re.M)
         eps = re.findall(r"^eps = (.+)$", text, re.M)
-        gas = len(outputs) == 4 and not eps
+        gas = len(outputs) >= 3 and not eps
         if len(basis) != 1 or (not gas and len(eps) != 1):
             raise ValueError("pyscf_ddcosmo_settings_unconfirmed")
         model = (dict(method="RHF", basis=basis[0], environment="gas") if gas else
@@ -361,7 +361,7 @@ def _propose_ddcosmo_sources(preview, outputs, read):
     result = dict(status="unresolved", matches=matches, scientifically_qualified=False)
     solvents = [m["printed_model"] for m in matches if "solvation_model" in m["printed_model"]]
     if (len(sources) + len(gases) == len(outputs)
-            and (len(outputs) != 4 or len(gases) == 2)
+            and (len(outputs) < 3 or len(gases) == 2)
             and len({m["candidates"][0]["version"] for m in matches}) == 1
             and len({m["printed_model"]["basis"] for m in matches}) == 1
             and all(m == solvents[0] for m in solvents)):
@@ -483,8 +483,9 @@ def solvent_pair(preview, policy, read):
     if not isinstance(receipts, dict) or set(receipts) - {c["candidate_id"] for c in candidates}:
         raise ValueError("unexpected_pyscf_single_point_source")
     gas = policy.get("gas_sources")
-    if "gas_sources" in policy and (not isinstance(gas, dict) or set(gas) != set(receipts) or len(gas) != 2):
-        raise ValueError("two_gas_and_two_solvent_receipts_required")
+    if "gas_sources" in policy and (not isinstance(gas, dict) or not receipts
+                                    or set(gas) != {c["candidate_id"] for c in candidates}):
+        raise ValueError("two_gas_and_one_or_two_solvent_receipts_required")
     observations = []
     for row in candidates:
         fragment = row.get("pyscf_start")
@@ -496,26 +497,30 @@ def solvent_pair(preview, policy, read):
             result["run_template"] = _ddcosmo_template(fragment, model)
         else:
             result.update(_point_observation(read, receipts[key], fragment, model))
-            if gas:
-                point = _point_observation(read, gas[key], fragment, model, gas=True)
-                if point["version"] != result["version"]:
-                    raise ValueError("same_version_pyscf_outputs_required")
-                result["gas_point"] = point
+        if gas:
+            point = _point_observation(read, gas[key], fragment, model, gas=True)
+            if key in receipts and point["version"] != result["version"]:
+                raise ValueError("same_version_pyscf_outputs_required")
+            result["gas_point"] = point
         observations.append(result)
     report = dict(status="awaiting_outputs", electronic_model=model, observations=observations,
                   quantity="fixed_geometry_electronic_energy_only", scientifically_qualified=False,
                   population_inferred=False, thermal_corrections_applied=False)
+    a, b = observations
+    if gas:
+        first, second = a["gas_point"], b["gas_point"]
+        if first["version"] != second["version"]:
+            raise ValueError("same_version_pyscf_outputs_required")
+        if first["sha256"] == second["sha256"] or first["scf_conv_tol"] != second["scf_conv_tol"]:
+            raise ValueError("independent_same_tolerance_gas_points_required")
+        report["gas_second_minus_first_kj_mol"] = (second["energy_hartree"] - first["energy_hartree"]) * _JMOL / 1000
     if len(receipts) == 2:
-        a, b = observations
         if a["version"] != b["version"] or a["sha256"] == b["sha256"]:
             raise ValueError("independent_same_version_pyscf_outputs_required")
         report.update(status="complete", second_minus_first_kj_mol=(
             b["energy_hartree"] - a["energy_hartree"]) * _JMOL / 1000)
         if gas:
-            if (a["gas_point"]["sha256"] == b["gas_point"]["sha256"]
-                    or a["gas_point"]["scf_conv_tol"] != b["gas_point"]["scf_conv_tol"]):
-                raise ValueError("independent_same_tolerance_gas_points_required")
-            gap = (b["gas_point"]["energy_hartree"] - a["gas_point"]["energy_hartree"]) * _JMOL / 1000
+            gap = report["gas_second_minus_first_kj_mol"]
             solvent = report["second_minus_first_kj_mol"]
             report["gas_comparison"] = dict(
                 frame_indices=indices, gas_second_minus_first_kj_mol=gap,
