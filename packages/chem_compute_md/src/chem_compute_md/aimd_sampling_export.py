@@ -1300,6 +1300,7 @@ class DFTLabel(BaseModel):
     forces_ev_per_angstrom: list[list[float]]
     energy_ev: float
     energy_kind: str = Field(min_length=1)
+    unit_conversion: dict | None = Field(default=None, exclude_if=lambda value: value is None)
     qe_upf_review: dict | None = Field(default=None, exclude_if=lambda value: value is None)
     qe_input_cutoffs_ry: dict | None = Field(default=None, exclude_if=lambda value: value is None)
     qe_kpoint_review: dict | None = Field(default=None, exclude_if=lambda value: value is None)
@@ -1391,6 +1392,7 @@ def aimd_dft_label_from_frame(frame, frame_id, energy_kind, source_to_label_atom
         forces_ev_per_angstrom=frame["forces_ev_per_angstrom"],
         energy_ev=energy,
         energy_kind=energy_kind,
+        unit_conversion=frame.get("unit_conversion"),
         qe_upf_review=frame.get("qe_upf_review"),
         qe_input_cutoffs_ry=frame.get("qe_input_cutoffs_ry"),
         qe_kpoint_review=frame.get("qe_kpoint_review"),

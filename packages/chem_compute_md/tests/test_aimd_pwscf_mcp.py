@@ -1182,3 +1182,53 @@ def test_qe_relax_frame_raw_and_projected_maxima_survive_paging(tmp_path):
                 assert review["fully_free_max"]["norm_ev_per_angstrom"] < raw[1]
 
     asyncio.run(run())
+
+
+def test_single_point_conversion_receipts_are_parser_specific(tmp_path):
+    from ase import units
+    from packages.chem_compute_md.tests.test_aimd_mcp import _cp2k, _segment
+
+    (tmp_path / "label.pwo").write_text(_HEADER + _RESULTS.replace("-21.2", "-5.1") + "\n JOB DONE.\n")
+    (tmp_path / "label.pwi").write_text(_INPUT.replace("MODE", "scf"))
+    qe = dict(format="qe_pw_output", path="label.pwo", input_path="label.pwi",
+              source_kind="synthetic", task_ref="qe-single", method_ref="qe-pbe")
+    xyz = tmp_path / "pos.xyz"
+    _cp2k(xyz, [0])
+    (tmp_path / "cp.out").write_text(
+        " GLOBAL| Run type ENERGY_FORCE\n *** SCF run converged in 8 steps ***\n"
+        " ENERGY| Total FORCE_EVAL ( QS ) energy [hartree] -2\n"
+        " ATOMIC FORCES in [a.u.]\n 1 1 H 0.01 0 0\n SUM OF ATOMIC FORCES\n"
+    )
+    cp = _segment(xyz, last=0, log_path="cp.out")
+
+    async def run():
+        async with _router(tmp_path) as client:
+            for name, spec, energy, atom_map in [
+                ("qe", qe, -5.1, [0, 1]), ("cp", cp, -2, [0])
+            ]:
+                store = dict(store_path=f"{name}.db")
+                _ok(await _call(client, tmp_path, "ingest", **store, execute=True, segments=[spec]))
+                frame = _ok(await _call(client, tmp_path, "frame", **store, step=0))
+                label = _ok(await _call(
+                    client, tmp_path, "label", **store, frame_id="a"*64, label_step=0,
+                    source_to_label_atom_index=atom_map, energy_kind="potential_ev", detail="full",
+                ))
+                proof = label["unit_conversion"]
+                assert proof == frame["unit_conversion"]
+                assert proof["ase_version"] == ase.__version__
+                assert proof["force_source"] == label["force_source"]
+                assert label["energy_ev"] == pytest.approx(energy * proof["energy_to_ev"], abs=1e-12)
+                force = label["forces_ev_per_angstrom"][0][0]
+                assert force == pytest.approx(0.01 * proof["force_to_ev_per_angstrom"], abs=1e-14)
+                if name == "qe":
+                    assert proof["energy_unit"] == "Ry" and proof["force_unit"] == "Ry/bohr"
+                    assert proof["energy_to_ev"] == create_units("2006").Ry
+                    # ASE default constants are not the ones used by its Espresso reader.
+                    error = abs(label["energy_ev"] - energy * units.Ry)
+                    assert error == pytest.approx(5.505e-6, abs=1e-9)
+                else:
+                    assert proof["energy_unit"] == "hartree"
+                    assert proof["force_unit"] == "hartree/bohr"
+                    assert proof["energy_to_ev"] == units.Hartree
+
+    asyncio.run(run())

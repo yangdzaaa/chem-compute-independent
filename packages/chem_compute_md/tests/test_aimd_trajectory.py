@@ -752,3 +752,24 @@ def test_velocity_restarts_match_units_and_reject_conflicting_overlap(tmp_path):
     resumed = ingest_aimd_trajectory(store, [second], start_segment=1)
     assert resumed["frame_count"] == 3 and resumed["discontinuities"] == 0
     assert get_aimd_frame(store, 2)["velocities_angstrom_per_fs"][0] == pytest.approx([0.01, 0, 0])
+
+
+def test_cp2k_indexed_forces_keep_explicit_ev_per_angstrom(tmp_path):
+    import sqlite3
+
+    pos, force, store = (tmp_path / name for name in ("pos.xyz", "force.xyz", "run.db"))
+    _positions(pos, [(0, 0, -2, [("H", [1, 0, 0])])])
+    _positions(force, [(0, 0, -2, [("H", [0.01, 0, 0])])])
+    spec = _cp2k(pos, last=0, force_path=str(force), cp2k_force_unit="eV/angstrom")
+    assert ingest_aimd_trajectory(store, [spec])["status"] == "ok"
+    frame = get_aimd_frame(store, 0)
+    assert frame["unit_conversion"]["force_to_ev_per_angstrom"] == 1
+    assert frame["forces_ev_per_angstrom"][0][0] == 0.01
+    # A legacy store cannot be retroactively certified by the reader's installed ASE.
+    with sqlite3.connect(store) as conn:
+        audit = json.loads(conn.execute("SELECT audit FROM segments").fetchone()[0])
+        del audit["unit_conversion"]
+        conn.execute("UPDATE segments SET audit=?", (json.dumps(audit),))
+    legacy = get_aimd_frame(store, 0)
+    assert "unit_conversion" not in legacy
+    assert legacy["forces_ev_per_angstrom"] == frame["forces_ev_per_angstrom"]

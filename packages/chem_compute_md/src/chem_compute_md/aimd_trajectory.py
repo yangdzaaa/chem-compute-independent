@@ -406,6 +406,17 @@ def read_aimd_frame(connection: sqlite3.Connection, step: int, *, review_forces=
     forces = frame.pop("forces")
     source = json.loads(segment["spec"])
     audit = json.loads(segment["audit"])
+    if conversion := audit.get("unit_conversion"):
+        frame["unit_conversion"] = conversion
+        if forces is not None:
+            origin = frame["force_source"]
+            unit = (source["cp2k_force_unit"] if origin == "indexed_xyz"
+                    else conversion["energy_unit"] + "/bohr")
+            conversion.update(
+                force_source=origin, force_unit=unit,
+                force_to_ev_per_angstrom=1.0 if unit == "eV/angstrom"
+                else conversion["energy_to_ev"] / conversion["bohr_to_angstrom"],
+            )
     pwscf = audit.get("companions", {}).get("pwscf", {})
     if pwscf:
         frame["qe_upf_review"] = pwscf.get("qe_upf_review", {"check": "unbound"})
@@ -587,6 +598,30 @@ def _store_late_velocity(connection, index, segment, symbols, native_step, row):
     structure["velocity_source"] = "indexed_xyz"
     connection.execute("UPDATE frames SET structure=? WHERE step=?", (_json(structure), step))
     return True
+
+
+def _unit_conversion(segment, prior_audit):
+    """Freeze parser factors at ingest; never reconstruct old evidence with today's ASE."""
+    if segment.format == "qe_pw_output":
+        from ase.io.espresso import units
+
+        provider, energy_unit = "ase.io.espresso.units", "Ry"
+        factor, bohr = units["Ry"], units["Bohr"]
+    elif segment.format == "cp2k_xyz":
+        from ase import units
+
+        provider, energy_unit = "ase.units", "hartree"
+        factor, bohr = units.Hartree, units.Bohr
+    else:
+        return {}
+    conversion = dict(
+        provider=provider, ase_version=ase.__version__, energy_unit=energy_unit,
+        energy_to_ev=factor, bohr_to_angstrom=bohr,
+    )
+    # A resumed segment may contain previously committed rows with unknown factors.
+    if prior_audit is not None and prior_audit.get("unit_conversion") != conversion:
+        return {}
+    return {"unit_conversion": conversion}
 
 
 def _append(connection, index: int, segment: Segment, *, prior_audit=None, meter=None) -> dict:
@@ -813,6 +848,7 @@ def _append(connection, index: int, segment: Segment, *, prior_audit=None, meter
 
         companions["pwscf"]["qe_upf_review"] = qe_upf_review(segment)
     return dict(
+        **_unit_conversion(segment, prior_audit),
         source_frames=rows,
         added_frames=added,
         recovered_frames=recovered,
