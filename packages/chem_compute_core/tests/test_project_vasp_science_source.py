@@ -985,3 +985,45 @@ def test_static_preview_pins_structure_not_cutoff_or_sampling(project):
     assert (folder / "KPOINTS").read_bytes() == grid == (source / "KPOINTS").read_bytes()
     assert (folder / "INCAR").read_text() == plan["incar_preview"]
     assert "ENCUT=400" in (source / "INCAR").read_text()
+
+
+@pytest.mark.parametrize("static", [False, True])
+def test_advance_checks_saved_local_assessment_outcar(project, monkeypatch, static):
+    from project_tasks import latest_task, save_task_event
+
+    server, args, _ = project
+    case = SimpleNamespace(server=server, mode="assist")
+    args, path = scientific_source(args)
+    if static:
+        (path / "INCAR").write_text("IBRION=-1\nNSW=0\nISTART=0\nICHARG=2\n")
+        save_task_event(args, action="submit_intent", result={"status": "submitted", "job_id": "123"})
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", args["project_root"])
+    key = {"task_id": args["task_id"]}
+    outcar = path / "OUTCAR"
+    body = outcar.read_text()
+    outcar.write_text("vasp.6.4.3\n" + body)
+    request = dict(
+        key, new_task_id="next", execute=False,
+        new_remote_workdir="/scratch/project/calculations/next_01",
+        stage_incar_overrides={"ISTART": 0, "ICHARG": 2, **(
+            {"IBRION": 5, "NSW": 7, "NFREE": 2, "POTIM": 0.015} if static else {"IBRION": -1, "NSW": 0}
+        )},
+    )
+    assert _public(case, "advance", request)["status"] == "planned"  # no recorded assessment
+    old = _public(case, "vasp_assess", dict(key, execute=True))
+    preview = _public(case, "advance", request)
+    assert preview["status"] == "planned"
+    outcar.write_text("vasp.5.4.4\n" + body)
+    current = _public(case, "vasp_assess", key)
+    assert current["status"] == "accepted" and not current["scientific_qualification_passed"]
+    for options in ([{}] if static else [{}, {"expected_static_preview": preview["static_preview"]}]):
+        changed = _public(case, "advance", dict(request, **options))
+        assert changed["status"] == "blocked" and not changed["submission_performed"]
+        assert changed["blockers"] == ["saved_assessment_source_changed:OUTCAR"]
+        assert changed["saved_outcar_sha256"] == old["summary"]["source_sha256"]
+        assert changed["assessment"]["summary"]["version_line"] == "vasp.5.4.4"
+        assert "next_task" not in changed and "static_preview" not in changed
+    assert not latest_task(dict(args, task_id="next"))
+    assert not Path(preview["next_task"]["workdir"]).exists()
+    _public(case, "vasp_assess", dict(key, execute=True))
+    assert _public(case, "advance", request)["status"] == "planned"

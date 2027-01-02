@@ -1462,6 +1462,24 @@ class _ProjectVaspActions:
                 "assessment": assessment,
                 "submission_performed": False,
             }
+        # A local observation has no retained collection pins. A previous
+        # accepted assessment of this stage and directory still identifies
+        # the OUTCAR the user reviewed, even if the geometry is unchanged.
+        saved = (record.get("operation_results") or {}).get("assess") or {}
+        if (
+            binding is None and saved.get("status") == "accepted"
+            and saved.get("stage") == previous_stage and saved.get("source_dir") == str(source)
+        ):
+            digest = (saved.get("summary") or {}).get("source_sha256")
+            if (re.fullmatch(r"[0-9a-f]{64}", str(digest))
+                    and digest != assessment["summary"]["source_sha256"]):
+                return {
+                    "status": "blocked", "blockers": ["saved_assessment_source_changed:OUTCAR"],
+                    "saved_outcar_sha256": digest, "assessment": assessment,
+                    "next_action": "review", "submission_performed": False,
+                    "next_step": "OUTCAR 与已保存的验收记录不同。请核对计算来源, 恢复原件或确认新结果后"
+                                 "用 chem_compute_project_vasp_assess 显式保存复核结果, 再重新预览。",
+                }
         advance_inputs = ("INCAR", "POSCAR", "KPOINTS")
         potential = input_directory / "POTCAR"
         if binding is not None and (potential.exists() or potential.is_symlink()):
