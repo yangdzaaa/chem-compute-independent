@@ -288,6 +288,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         _molecular_output_inventory,
         _optimized_conformer_review,
         _peak_shift_inventory,
+        _population_ir_review,
         _smiles_conformer_ir,
         _vibration_stability_review,
         _water_order_review,
@@ -634,6 +635,13 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
             "气相几何只作水中优化初猜;水中自由能还需对应极小值、频率热修正、统一温度与标准态。"
             "1 atm 转 1 M 不是溶剂化。明确接受近似时才比较固定气相几何的水中单点电子能,不能当水中自由能。"
         )
+        if population and _population_ir_review(question):
+            guidance += (
+                "先确认是否适用热平衡;不确定时仅作条件预测。按同一终态和模型绑定各自的模式与积分强度。"
+                "两份单模式存档可用 spectroscopy_broaden_ir 统一展宽。等量预览不是布居加权;"
+                "按核实的 weight 乘各自未归一的曲线再相加,不要再乘简并度。"
+                "两支峰不代表全谱,还需核查邻峰、分辨率和噪声,不能由峰高反推丰度。"
+            )
         if any(r["engine"] == "pyscf" for r in routes.values()):
             if not all(r["engine"] == "pyscf" for r in routes.values()):
                 return None

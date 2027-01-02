@@ -9330,6 +9330,31 @@ def test_pyscf_anonymous_population_inventories_each_log_without_defaulting_cond
     assert solvent["reported_conditions"]["b"]["method"] == "ddCOSMORHF"
 
 
+def test_gas_population_and_ir_visibility_review_is_not_a_peak_ratio(analysis):
+    from pathlib import Path
+
+    root, call = analysis
+    files = {"a": "cis.log", "b": "trans.log"}
+    for path in files.values():
+        archive = Path(__file__).parent / "fixtures" / "pyscf" / Path(path).with_suffix(".txt")
+        (root / path).write_bytes(archive.read_bytes())
+
+    def review(question):
+        result = call(tool="chem_compute_research_orchestrate", research_question=question,
+                      available_resources=dict(local_outputs=files))
+        assert not result["side_effects_executed"]
+        return result.get("analysis_handoff", {})
+
+    for question in ("气相构象的平衡比例能预测吗,指纹区两支峰能看到吗?", "气相构象布居和红外峰谁更明显?"):
+        route = review(question)
+        assert route["gas_template"]["parameters"] == {"ensemble_only": True}
+        assert route["missing_or_ambiguous"] == ["environment"] and not route["comparison_performed"]
+        assert "spectroscopy_broaden_ir" in route["next_action"] and "热平衡" in route["next_action"]
+    for question in ("气相红外指纹区峰强度比例如何?", "气相两个构象的红外峰分布是否不同?",
+                     "水溶液中构象比例和气相红外差别大吗?"):
+        assert "gas_template" not in review(question)
+
+
 def test_pyscf_gas_rrho_uses_native_final_geometry_and_modes(analysis):
     """PySCF 2.15.1 formic acid excerpts; host paths and iterative SCF chatter removed."""
     from pathlib import Path

@@ -607,7 +607,12 @@ def _classify_goal(user_goal_text: str) -> _GoalClassification:
         and re.search(r"水溶液|水相|水中|\b(?:water|aqueous)\b", goal)
         and re.search(r"重算|复用|沿用|重新计算|\b(?:reuse|recalculate|rerun|redo)\b", goal)
     ):
-        matches.append(("conformer_reuse", "molecular_system", ("existing_calculation_inventory",)))
+        reuse_properties = ("existing_calculation_inventory",)
+        if population and _population_ir_review(goal) and all(item[0] == "spectroscopy" for item in matches):
+            # Visibility depends on the population review, not a separate new IR calculation.
+            matches = []
+            reuse_properties += ("conformer_population", "infrared_spectrum")
+        matches.append(("conformer_reuse", "molecular_system", reuse_properties))
     torsion_review = (re.search(r"扫描|\bscans?\b", goal)
                       and re.search(r"旋转|二面角|扭转|\b(?:rotational?|dihedral|torsion(?:al)?)\b", goal)
                       and not _new_quantum_run_requested(goal))
@@ -767,6 +772,15 @@ def _smiles_conformer_ir(goal: str) -> bool:
     )
 
 
+def _population_ir_review(goal: str) -> bool:
+    """A peak distribution alone is not an ensemble population question."""
+    return bool(
+        re.search(r"指纹区|红外|\b(?:fingerprint region|infrared|ir)\b", goal)
+        and re.search(r"构象的?(?:平衡)?(?:占比|比例|丰度|布居|分布)|\bconformer populations?\b", goal)
+        and not re.search(r"拉曼|\braman\b", goal)
+    )
+
+
 def _conformer_population_review(goal: str) -> bool:
     """Review existing conformers; room temperature is not a numeric condition."""
     return bool(
@@ -774,7 +788,8 @@ def _conformer_population_review(goal: str) -> bool:
          or (re.search(r"极小值|\bminima\b", goal) and re.search(r"重复|去重|\bduplicates?\b", goal)))
         and (re.search(r"室温|常温|\b(?:room|ambient) temperature\b", goal)
              or (re.search(r"气相|\bgas[- ]phase\b", goal)
-                 and re.search(r"频率|热化学|\b(?:frequenc(?:y|ies)|thermochemistry)\b", goal)))
+                 and (_population_ir_review(goal)
+                      or re.search(r"频率|热化学|\b(?:frequenc(?:y|ies)|thermochemistry)\b", goal))))
         and re.search(r"常见|占比|比例|丰度|布居|分布|\b(?:populations?|abundance|prevalent)\b", goal)
         and not re.search(r"溶剂|水相|水里|水中|溶液|动力学|轨迹|\b(?:water|aqueous|solvent|solution|trajectory|md)\b", goal)
         and not _new_quantum_run_requested(goal)
