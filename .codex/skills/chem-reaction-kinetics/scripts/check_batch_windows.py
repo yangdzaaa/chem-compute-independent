@@ -127,7 +127,34 @@ def _product_key(label):
     return re.sub(r"\s*\((?:aq|g|l)\)$", "", label.strip()).translate(str.maketrans("₀₁₂₃₄₅₆₇₈₉", "0123456789"))
 
 
-def combine_phases(liquid, gas):
+def _confirmed_pair(proof, digest, components, overlaps, q, duration):
+    """Only a named, measured pair may be pooled, never all formula matches."""
+    fields = {"pair_sha256", "species", "liquid_product", "gas_product", "identity_source",
+              "liquid_collector", "gas_collector", "disjoint_source"}
+    require(isinstance(proof, dict) and set(proof) == fields and
+            all(isinstance(v, str) and v.strip() for v in proof.values()), "incomplete disjoint collection evidence")
+    require(proof["pair_sha256"] == digest, "evidence belongs to different receipts")
+    require(proof["liquid_collector"].strip().casefold() != proof["gas_collector"].strip().casefold(),
+            "need distinct collection points")
+    names = {p: proof[p + "_product"] for p in components}
+    require(all(names[p] in components[p] for p in components), "unknown product in phase evidence")
+    require(all(hit["first"] == dict(phase="liquid", name=names["liquid"]) and
+                hit["second"] == dict(phase="gas", name=names["gas"]) for hit in overlaps),
+            "other unresolved overlapping products")
+    parts = [components[p][names[p]] for p in components]
+    require(all(part["status"] == "measured" for part in parts), "need measured net formation at both collectors")
+    require(parts[0]["electrons"] == parts[1]["electrons"], "different electron counts")
+    products = {name: row for phase, rows in components.items() for name, row in rows.items() if name != names[phase]}
+    species = proof["species"].strip()
+    require(_product_key(species) not in {_product_key(k) for k in products}, "combined label already in use")
+    charge = math.fsum(part["signed_charge_c"] for part in parts)
+    products[species] = dict(phase="liquid_and_gas", status="measured", electrons=parts[0]["electrons"],
+                             net_mol=math.fsum(part["net_mol"] for part in parts), signed_charge_c=charge,
+                             efficiency_fraction=charge/q, partial_magnitude_a=charge/duration)
+    return products
+
+
+def combine_phases(liquid, gas, disjoint=None):
     """One electrode, one current integral, disjoint net products in two archived observations."""
     batch, flow = receipt(liquid), receipt(gas, "flow_review")
     left, right = current_record(batch), current_record(flow)
@@ -177,22 +204,30 @@ def combine_phases(liquid, gas):
                                   net_mol=n, electrons=z, signed_charge_c=charge,
                                   efficiency_fraction=charge/q if n >= 0 else None,
                                   partial_magnitude_a=charge/duration if n >= 0 else None)
-    if overlaps:
+    digest = hashlib.sha256(json.dumps([batch, flow], sort_keys=True, allow_nan=False).encode()).hexdigest()
+    evidence = dict(pair_sha256=digest, amount_sources={"liquid": batch["faradaic"]["source"]["amount_source"],
+                                                        "gas": flow["faradaic"]["source"]["amount_source"]})
+    if disjoint is not None:
+        products = _confirmed_pair(disjoint, digest, components, overlaps, q, duration)
+        evidence.update(declared_disjoint=disjoint, phase_products=components,
+                        electron_sources={"liquid": batch["faradaic"]["source"]["electron_source"],
+                                          "gas": flow["faradaic"]["source"]["electron_source"]})
+    elif overlaps:
         raise PhaseOverlap(dict(
             status="review_product_identity_and_collection", condition_id=left["condition_id"],
             window_s=left["window_s"], charge_source=left["charge_source"], absolute_charge_c=q,
             possible_overlaps=overlaps, phase_products=components,
-            amount_sources={phase: result["faradaic"]["source"]["amount_source"]
-                            for phase, result in (("liquid", batch), ("gas", flow))},
+            **evidence,
             total_listed_efficiency_fraction=None, charge_minus_measured_formation_c=None,
         ))
-    products = components["liquid"] | components["gas"]
+    else:
+        products = components["liquid"] | components["gas"]
     formed = math.fsum(p["signed_charge_c"] for p in products.values() if p["status"] == "measured")
     complete = all(p["status"] == "measured" for p in products.values())
     return dict(condition_id=left["condition_id"], boundary=left["boundary"], window_s=left["window_s"],
                 potential_v=left["potential_v"], potential_scale=left["potential_scale"],
                 charge_source=left["charge_source"], current_trace=trace, absolute_charge_c=q,
-                tables_sha256=[left["table_sha256"], right["table_sha256"]], products=products,
+                tables_sha256=[left["table_sha256"], right["table_sha256"]], products=products, **evidence,
                 total_listed_efficiency_fraction=formed/q if complete else None,
                 measured_formation_fraction=formed/q, charge_minus_measured_formation_c=q-formed,
                 mean_total_magnitude_a=q/duration, mean_gap_a=(q-formed)/duration,
@@ -234,11 +269,13 @@ if __name__ == "__main__":
             output = compare_currents(*sys.argv[2:])
         elif len(sys.argv) == 4 and sys.argv[1] == "--phases":
             output = combine_phases(*sys.argv[2:])
-        elif len(sys.argv) == 6:
+        elif len(sys.argv) == 6 and sys.argv[1] == "--phases" and sys.argv[4] == "--disjoint":
+            output = combine_phases(sys.argv[2], sys.argv[3], json.loads(Path(sys.argv[5]).read_text(encoding="utf-8")))
+        elif len(sys.argv) == 6 and sys.argv[1] != "--phases":
             output = check(*sys.argv[1:])
         else:
             sys.exit("Expected liquid.csv current.csv early.json late.json whole.json OR --currents first.json second.json"
-                     " OR --phases liquid.json gas.json")
+                     " OR --phases liquid.json gas.json [--disjoint evidence.json]")
         print(json.dumps(output, ensure_ascii=False, allow_nan=False, indent=2))
     except PhaseOverlap as exc:
         print(json.dumps(exc.details, ensure_ascii=False, allow_nan=False, indent=2))

@@ -1255,6 +1255,19 @@ def test_flow_review_share_one_trace_with_gas_and_liquid_products(run):
     assert review["charge_minus_measured_formation_c"] is None
     assert review["phase_products"]["liquid"]["CO(aq)"]["net_mol"] == pytest.approx(20e-6)
     assert review["phase_products"]["gas"]["carbon monoxide"]["net_mol"] == pytest.approx(10e-6)
+    proof = dict(pair_sha256=review["pair_sha256"], species="CO", liquid_product="CO(aq)",
+                 gas_product="carbon monoxide", identity_source="synthetic CO calibration",
+                 liquid_collector="catholyte", gas_collector="outlet",
+                 disjoint_source="synthetic independent inventory and outflow; no recovery into liquid")
+    pooled = combine(left, right, proof)
+    assert pooled["products"]["CO"]["net_mol"] == pytest.approx(30e-6)
+    assert pooled["total_listed_efficiency_fraction"] == pytest.approx(sum(fractions))
+    assert pooled["phase_products"] == review["phase_products"]
+    assert pooled["declared_disjoint"] == proof
+    with pytest.raises(ValueError, match="different receipts"):
+        combine(left, right, dict(proof, pair_sha256="0" * 64))
+    with pytest.raises(ValueError, match="collection points"):
+        combine(left, right, dict(proof, gas_collector="catholyte"))
     gas.write_text(gas.read_text().replace(",carbon monoxide,CO,", ",CO,CO,"))
     left.write_text(json.dumps(batch))
     flow["flow_table"]["current_trace"]["sha256"] = "0" * 64

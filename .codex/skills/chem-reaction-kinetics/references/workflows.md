@@ -2692,6 +2692,16 @@ python3 -B scripts/check_batch_windows.py --phases liquid.json gas.json
 
 **同一产物气液两相都有读数。** `--phases` 比对原名、数字下标、末尾相态标记 `(aq)/(l)/(g)` 及气相记录的分子式。例如液相 `CO(aq)` 与气相 `carbon monoxide`（`formula=CO`）会提示可能重复。此时退出码非零，标准输出 JSON 的 `phase_products` 保留两相原名、净量、各自 FE 和分电流，`possible_overlaps`、`amount_sources` 用于核实，合计与缺口留空。分子式相同不是同一物质的证明，名称不同也不能证明独立。检查气体计量点在捕集前还是捕集后、液相是否已含这部分回收量；只有独立边界的增量可相加，已回收并计入液相的量不能再按上游气体全量计一次。不要改名绕过核查。
 
+**已独立核实同物种、两个互不重叠的收集端。** 仅在有物种鉴定和分开计量依据时，用首次 `--phases` 返回的 `pair_sha256` 绑定这两份回执。另备 `evidence.json`，例如（合成示意，替换为实际依据）：
+
+```json
+{"pair_sha256":"首次输出的摘要","species":"CO","liquid_product":"CO(aq)","gas_product":"carbon monoxide",
+ "identity_source":"两端 CO 标样与鉴定记录","liquid_collector":"阴极液库存","gas_collector":"独立出口气",
+ "disjoint_source":"管路和采样记录确认出口气未回收至液相，液相只计溶解库存净增"}
+```
+
+在本 Skill 目录运行 `python3 -B scripts/check_batch_windows.py --phases liquid.json gas.json --disjoint evidence.json`。一次只确认一对原名；保留 `phase_products` 和 `declared_disjoint`，合计只用 `products`，切勿再次叠加分项。两端须均有净生成读数、同一电子计量，其他重叠必须先澄清。工具核对声明与回执的一致性，不代替化学鉴定或管路核实。若已有捕集回流、物种归属或缺测未核实，保留首次分项，不声明互斥。
+
 **多次取样、补液后怎样从浓度得到净量？** `batch_net_amounts` 默认读净量；已有下列格式的浓度记录时，可选用液相换算。按 [电催化 EC12](../../chem-electrocatalysis/references/decisions.md) 在同一液相边界、同一时间窗先核算：
 
 `净量 = 终浓度 × 终体积 − 初浓度 × 初体积 + Σ(取样浓度 × 取样体积) − Σ(补液浓度 × 补液体积)`。校正稀释后用 mM × mL 得 µmol。各次先取样再补液，默认终态按最后一次取样前的实测库存记，勿再加该次样品。
