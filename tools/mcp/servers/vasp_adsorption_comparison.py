@@ -201,6 +201,7 @@ def _geometry_groups(rows: list[JsonDict], frames: dict[int, JsonDict], toleranc
     groups = []
     skipped = []
     partitions = defaultdict(list)
+    alignments = []
     for row in rows:
         index = row["index"]
         if index not in frames:
@@ -211,7 +212,10 @@ def _geometry_groups(rows: list[JsonDict], frames: dict[int, JsonDict], toleranc
         # Use a stable representative order even if the original request is reversed.
         indices.sort(key=lambda i: frames[i]["source_poscar_sha256"])
         try:
-            result = _batch_equivalence([frames[i] for i in indices], policy)
+            result = _batch_equivalence([frames[i] for i in indices], policy, align_slab_origins=True)
+            for entry in result["slab_alignments"]:
+                alignments.append(dict(entry, index=indices[entry["index"]],
+                                       origin_index=indices[entry["origin_index"]]))
         except (ImportError, ValueError, RuntimeError, ArithmeticError, OSError):
             skipped.extend(dict(index=i, reason="symmetry_review_unavailable") for i in indices)
             continue
@@ -224,9 +228,12 @@ def _geometry_groups(rows: list[JsonDict], frames: dict[int, JsonDict], toleranc
                 rows[i-1]["final_site"]["geometry_group_indices"] = group
     return dict(
         **policy, groups=sorted(groups), skipped=sorted(skipped, key=lambda e: e["index"]),
+        slab_alignments=alignments,
         status="not_evaluated" if not groups else "partial" if skipped else "ok",
         scope="One-based rows. Candidate matches to a representative within compatible cell, mask, "
-              "source and atom-order partitions. Not an independent-site count or physical degeneracy. "
+              "source and atom-order partitions. Subtract only a common rigid displacement of all ordered "
+              "slab rows modulo a,b on scratch geometries. origin_index identifies a slab origin, not a site. "
+              "Not an independent-site count or physical degeneracy. "
               "Review energy discrepancies within groups; no task removed or energy averaged.",
     )
 

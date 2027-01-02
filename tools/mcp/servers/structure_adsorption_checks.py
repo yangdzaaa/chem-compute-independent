@@ -711,11 +711,39 @@ def _checked_batch_frame(row: JsonDict):
     return frame, labels
 
 
-def _batch_equivalence(rows: list[JsonDict], policy: JsonDict) -> JsonDict:
+def _align_slab_origins(frames, slab: list[int], tolerance: float):
+    """Rebase scratch frames only for a common, ordered, rigid slab shift."""
+    import numpy as np
+    from ase.geometry import find_mic
+
+    atol = min(1e-8, tolerance)
+    anchors = []
+    for j, frame in enumerate(frames):
+        for i in anchors:
+            reference = frames[i]
+            if not np.allclose(frame.cell, reference.cell, atol=atol, rtol=0):
+                continue
+            delta = frame.positions[slab] - reference.positions[slab]
+            # The VASP surface branch explicitly uses a,b periodicity. A
+            # wrapped atom may carry a different lattice translation.
+            _, error = find_mic(delta - delta[0], frame.cell, pbc=[True, True, False])
+            if max(error) > atol:
+                continue
+            shift, length = find_mic(delta[0], frame.cell, pbc=[True, True, False])
+            if length > atol:
+                frame.positions[:] -= shift
+                yield j, i, shift.tolist()
+            break
+        else:
+            anchors.append(j)
+
+
+def _batch_equivalence(rows: list[JsonDict], policy: JsonDict, *, align_slab_origins: bool = False) -> JsonDict:
     """Keep original batch indices, including gaps, for advisory symmetry groups."""
     from chem_compute_ml.adsorption import equivalence
 
     partitions: dict[tuple, dict] = {}
+    alignments = []
     skipped = {}
     groups = []
     for index, row in enumerate(rows):
@@ -750,6 +778,10 @@ def _batch_equivalence(rows: list[JsonDict], policy: JsonDict) -> JsonDict:
             # Use the same normal as the contact review, including local
             # facets. The default cell normal can identify the opposite face.
             first = rows[members[0][0]]
+            if align_slab_origins:
+                for j, anchor, shift in _align_slab_origins(frames, first["slab_indices"], policy["symprec_A"]):
+                    alignments.extend(dict(index=k, origin_index=members[anchor][0], subtracted_angstrom=shift)
+                                      for k in members[j])
             report = equivalence(
                 frames,
                 {**policy, "adsorbate_indices": first["adsorbate_indices"], "normal": first["adsorption"]["normal"]},
@@ -766,6 +798,7 @@ def _batch_equivalence(rows: list[JsonDict], policy: JsonDict) -> JsonDict:
     return {
         "status": "not_evaluated" if not evaluated else "partial" if skipped else "ok",
         "scope": "geometry only; no filtering",
+        **({"slab_alignments": alignments} if align_slab_origins else {}),
         "symprec_A": policy["symprec_A"],
         "groups": groups,
         "evaluated_count": evaluated,

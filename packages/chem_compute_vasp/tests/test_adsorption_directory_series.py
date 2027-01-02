@@ -461,6 +461,24 @@ def test_builder_to_initial_site_ticks_and_reopened_energy_plot(tmp_path, monkey
         check = _call(args)["endpoint_summary"]
         assert check["by_final_contacts"]["bridge_like"] == [1, 2]
         assert check["geometry_equivalence"]["groups"] == expected
+    # Rebase wrapped cells using all slab rows, never the adsorbate.
+    shifted = read(project / "two" / "CONTCAR", format="vasp")
+    shifted.positions += [3.2, .3, .1]
+    shifted.wrap()
+    for atom, expected in ((None, [[1, 2]]), (-1, [[1], [2]]), (0, [[1], [2]])):
+        frame = shifted.copy()
+        if atom is not None:
+            frame.positions[atom, 2] += .05
+        write(moved, frame, format="vasp", direct=True)
+        saved = moved.read_bytes()
+        items[0]["expected_contcar_sha256"] = sha256(saved).hexdigest()
+        sync_last_force_table()
+        checked = _call(config)
+        assert moved.read_bytes() == saved
+        geometry = checked["endpoint_summary"]["geometry_equivalence"]
+        assert geometry["groups"] == expected
+        assert bool(geometry["slab_alignments"]) == (atom != 0)
+        assert checked["configuration_comparison"]["delta_ev_per_cell"] == pytest.approx(-.2)
     items[0]["expected_contcar_sha256"] = "0" * 64
     assert _call(args)["rows"][0]["final_site"]["reason"] == "final_hash_unverified"
     items[1]["candidate_manifest_path"] = str(project / "one" / "poses" / "adsorption_candidates.json")

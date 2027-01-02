@@ -856,7 +856,7 @@ The small example uses atom counts 1, 2 and 3 to exercise composition closure. R
 
 查 `endpoint_summary` 的原表行号：`by_final_contacts` 按末态接触分组，相似接触不代表相同结构；`original_label_review_indices` 列出不能直接沿用原标签的项，`energy_review_indices` 单列能量可查的项，两者可重叠。图上有待复核标签时不连覆盖度曲线，`none` 表示无接触，`split?` 和 `map?` 分别提示疑似解离与映射歧义。
 
-要查不同起点是否落到重合末态，在 `endpoint_check` 里显式给 `symprec_A`（Å，按几何精度选）。查看 `endpoint_summary.geometry_equivalence.groups` 的原始行号和 `skipped`。只对已绑定、连通性检查通过且仍有接触的末态，在同份数、面数及相容结构来源和原子次序下匹配完整 CONTCAR；考虑周期平移、保持表面法向的正旋转及约束，不做镜像或吸附物原子换号。CSV 的 `final_site.geometry_group_indices` 及图中点来源保留同组记录。接触类型相同或能量相等不代表重合；同组不同能量先查磁态、计算条件和收敛，不平均。孤立组不保证独立位点，组大小也不是物理简并度。
+要查不同起点是否落到重合末态，在 `endpoint_check` 里显式给 `symprec_A`（Å，按几何精度选）。查看 `endpoint_summary.geometry_equivalence.groups` 的原始行号和 `skipped`。只对已绑定、连通性检查通过且仍有接触的末态，在同份数、面数及相容结构来源和原子次序下匹配完整 CONTCAR；考虑周期平移、保持表面法向的正旋转及约束，不做镜像或吸附物原子换号。若同序基底的所有行扣除面内周期后仅差同一刚性位移，在比对副本上整体扣除该位移；见 `slab_alignments` 的行号、基底原点参照行及所减向量（Å）。仅对几何，不保证外场等条件下能量相同。CSV 的 `final_site.geometry_group_indices` 及图中点来源保留同组记录。接触类型相同或能量相等不代表重合；同组不同能量先查磁态、计算条件和收敛，不平均。孤立组不保证独立位点，组大小也不是物理简并度。
 
 已在项目中导入的目录可用 `chem_compute_project_tasks` 的 `view="results"`、`fields=["vasp_adsorption_run"]` 获取逐项 `run`。先检查 `scientific_warnings` 中是否有 `relaxation_final_force_geometry_mismatch`；`files_match_at_lookup` 只核对文件是否变动，不核对文件间的几何一致性。保留 `expected_output_sha256` 中的 OUTCAR、vasprun.xml 摘要和结构摘要，按实际情况填写 `run_label`、原子数与独立执行依据。查询后输出若变动，旧回执不再给吸附能差，仍可检查当前各项原始能量。要分析新版本，重新导入或按新来源独立指定目录；不要把新读数归到旧回执。
 
