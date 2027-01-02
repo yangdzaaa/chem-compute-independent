@@ -2097,3 +2097,37 @@ def test_failed_relaxation_without_transfer_manifest(retained_case):
     assert repair["local_files"] == {"OUTCAR": "changed", "CONTCAR": "present_without_digest"}
     assert out.read_text() == "user edit" and (folder / "CONTCAR").read_text() == "unbound"
     assert not case.calls and case.tasks.latest_task(key) == before
+
+
+def test_repair_review_does_not_analyze_missing_local_copy(retained_case):
+    case = retained_case
+    case.tasks.save_task_event(case.arguments, action="status", result=dict(
+        status="completed", job_ids=["123"], scheduler_terminal_confirmed=True,
+    ))
+    assert case.server.chem_compute_project_collect(case.arguments)["status"] == "collected"
+    before = case.tasks.latest_task(case.arguments)
+    case.calls.clear()
+    tools = case.server.build_tools("compute")
+
+    def read(**extra):
+        request = dict(project_root=str(case.project), view="results", job_ids=["123"],
+                       fields=["collection_repair", "next_call", "review.collection"])
+        return case.server.invoke_mcp_tool(
+            "compute", "chem_compute_project_tasks", tools, {**request, **extra},
+        )["payload"]
+
+    first = read()
+    original, = first["tasks"]
+    assert original["next_action"] == "analyze" and not original["collection_repair"]["local_metadata_gaps"]
+    moved = case.file.rename(case.file.with_name("saved"))
+    row, = read(if_task_version=first["task_version"])["tasks"]
+    assert row["collection_repair"]["local_metadata_gaps"] == {"OUTCAR": "missing"}
+    assert row["stage"] == "collected" and row["next_action"] == "review" and "next_call" not in row
+    assert row["review"] == original["review"] and not row["source_rechecked"]
+    case.file.write_bytes(b"edit")
+    edited, = read()["tasks"]
+    assert edited["collection_repair"]["local_metadata_gaps"] == {"OUTCAR": "size_changed"}
+    assert edited["next_action"] == "review" and "next_call" not in edited
+    case.file.write_bytes(moved.read_bytes())
+    assert read(if_task_version=first["task_version"])["not_modified"]
+    assert case.tasks.latest_task(case.arguments) == before and not case.calls

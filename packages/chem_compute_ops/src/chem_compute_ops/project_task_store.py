@@ -1575,6 +1575,29 @@ def _legacy_relaxation_files(record: JsonDict) -> JsonDict:
     }
 
 
+def _retained_local_gaps(root: Path, artifacts: list[JsonDict]) -> dict[str, str]:
+    """Metadata only for explicitly requested repair. Equal length is not a hash check."""
+    import stat
+
+    gaps = {}
+    for item in artifacts:
+        path = root / item["relative_path"]
+        name = item["name"]
+        try:
+            assert_no_reparse_path(root, path)
+            info = path.lstat()
+        except FileNotFoundError:
+            gaps[name] = "missing"
+        except (OSError, RuntimeError, ValueError):
+            gaps[name] = "unverified"
+        else:
+            if not stat.S_ISREG(info.st_mode):
+                gaps[name] = "unverified"
+            elif info.st_size != item["bytes"]:
+                gaps[name] = "size_changed"
+    return gaps
+
+
 def collection_repair_preview(record: JsonDict, card: JsonDict, mode: str) -> JsonDict:
     """Reopen the retained scope, never infer filenames or check the remote here."""
     if card["next_action"] in {"monitor", "reconcile"}:
@@ -1604,6 +1627,7 @@ def collection_repair_preview(record: JsonDict, card: JsonDict, mode: str) -> Js
     root = record["project_root"]
     return {
         "status": "compare_local_first", "source_rechecked": False,
+        "local_metadata_gaps": _retained_local_gaps(Path(root), manifest["artifacts"]),
         "local_check": {"tool": "chem_compute_campaign_hash_manifest", "arguments": {
             "execution_mode": mode, "source_root": root,
             "paths": [item["relative_path"] for item in manifest["artifacts"]],

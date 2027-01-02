@@ -147,6 +147,8 @@ def project_task_tools(executor: Any, *, facade: Any=None) -> Any:
                                        "before using TOTEN. Check review.collection.missing separately from unverified. "
                                        "For current remote VASP results request collection_repair for local_check and "
                                        "a non-executing preview pinned to the original files and allocation. "
+                                       "local_metadata_gaps lists absent, resized or unverified paths, not hash checks. "
+                                       "Compare local_check hashes before parsing; missing locally is not job failure. "
                                        "For older failed relaxations without a manifest, collection_repair.local_files "
                                        "checks only OUTCAR and CONTCAR in the recorded workdir. Unbound is not missing. "
                                        "A completed job is not a complete local collection. For retained VASP files "
