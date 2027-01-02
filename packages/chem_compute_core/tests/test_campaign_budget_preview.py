@@ -553,8 +553,9 @@ def test_medium_receipt_aliases_are_not_independent_results_stdio(tmp_path):
         assert independent["status"] == "ok" and independent["estimated_fee_minor"]["required"] == 0
 
 
-def test_conditional_budget_reopens_molecular_children_stdio(tmp_path):
-    """Synthetic Gaussian reviews; the molecular reader, not the budget, reopens files."""
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_conditional_budget_reopens_molecular_children_stdio(tmp_path, engine):
+    """Synthetic Gaussian and ORCA reviews; the molecular reader, not the budget, reopens files."""
     from test_molecular_thermal_handoff import _example, _outputs
 
     root = tmp_path / "project"
@@ -574,20 +575,23 @@ def test_conditional_budget_reopens_molecular_children_stdio(tmp_path):
             return receipt["result"].get("result", receipt["result"])
 
         (root / "oh.xyz").write_text("2\nOH\nO 0 0 0\nH 0.94 0 0\n2\nOH\nO 0 0 0\nH 1.04 0 0\n")
-        req = _example("gaussian", "optimized_inputs")
+        req = _example(engine, "optimized_inputs")
         params = req["parameters"]
-        opts = dict(route="#p HF/def2-SVP Opt", smiles=params["smiles"], charge=0, multiplicity=2,
-                    nprocshared=params["nprocshared"], memory=params["memory"], rmsd_angstrom=0.001)
-        base = dict(operation="conformer_inputs", engine="gaussian", source_path="oh.xyz", output_stem="oh")
+        opts = dict(smiles=params["smiles"], charge=0, multiplicity=2, rmsd_angstrom=0.001)
+        if engine == "orca":
+            opts.update(keywords="HF def2-SVP Opt", nprocs=params["nprocs"], maxcore_mb=params["maxcore_mb"])
+        else:
+            opts.update(route="#p HF/def2-SVP Opt", nprocshared=params["nprocshared"], memory=params["memory"])
+        base = dict(operation="conformer_inputs", engine=engine, source_path="oh.xyz", output_stem="oh")
         opts["selection"] = molecular(**base, parameters=dict(opts, review_only=True))["selection"]
         seeds = molecular(**base, parameters=opts)["candidates"]
         policy = {k: params[k] for k in ("electronic_model", "single_point_model", "spin_tolerance")}
         policy.update(sources=[], geometry_review=dict(rmsd_angstrom=0.001))
         for i, seed in enumerate(seeds):
             path = f"opt-{i}.out"
-            text = _outputs("gaussian", seed["candidate_id"])[0][0]
+            text = _outputs(engine, seed["candidate_id"])[0][0]
             (root / path).write_text(text.replace("0.97", "1.04") if i else text)
-            policy["sources"].append(dict(engine="gaussian", path=path, candidate_id=seed["candidate_id"], level="SCF"))
+            policy["sources"].append(dict(engine=engine, path=path, candidate_id=seed["candidate_id"], level="SCF" if engine == "gaussian" else "FINAL"))
 
         def audit():
             return molecular(**base, parameters=dict(opts, review_only=True, workload_review=policy))["workload"]
@@ -596,6 +600,15 @@ def test_conditional_budget_reopens_molecular_children_stdio(tmp_path):
         for i, parent in enumerate(audit()["candidates"]):
             params["optimization_source"] = parent["optimization_source"]
             child, = molecular(**req)["candidates"]
+            if not i and engine == "orca":
+                water = deepcopy(req)
+                water["output_stem"] = "water"
+                water["parameters"].update(
+                    single_point_model=dict(params["single_point_model"], environment="Water", solvation_model="CPCM"),
+                    single_point_approximation="solvent_on_gas_geometry", charge=0, multiplicity=2,
+                    followup_kind="single_point",
+                )
+                aqueous, = molecular(**water)["candidates"]
             for role in ("frequency", "single_point"):
                 stage = "vibration" if role == "frequency" else role
                 model = policy["electronic_model" if role == "frequency" else "single_point_model"]
@@ -605,13 +618,16 @@ def test_conditional_budget_reopens_molecular_children_stdio(tmp_path):
                                   input_sha256=deck["sha256"], charge=child["charge"], multiplicity=child["multiplicity"]))
                 if not i or role == "frequency":  # Second SP has only an input.
                     path = f"{i}-{role}.out"
-                    output = _outputs("gaussian", child["candidate_id"])[0][1 if role == "frequency" else 2]
+                    output = _outputs(engine, child["candidate_id"])[0][1 if role == "frequency" else 2]
+                    if engine == "orca":
+                        output = output.replace("def2-SVP Freq", "def2-SVP Freq NoAutoStart")
+                        output = output.replace("def2-TZVP SP", "def2-TZVP SP NoAutoStart")
                     (root / path).write_text(output.replace("0.97", "1.04") if i else output)
                     sources.append(dict(child["review_sources"][role], input_path=deck["path"], path=path))
         policy["child_review"] = dict(sources=sources[::-1], max_rmsd_angstrom=0.001)
 
         def budget(receipts):
-            return dict(defaults=dict(engine="gaussian", version="16", constraints="none"),
+            return dict(defaults=dict(engine=engine, version="16" if engine == "gaussian" else "6.0", constraints="none"),
                         items=items[::-1], receipts=receipts)
 
         def plan(receipts):
@@ -657,6 +673,30 @@ def test_conditional_budget_reopens_molecular_children_stdio(tmp_path):
         assert len(ambiguous["receipts"]) == 2
         policy["child_review"]["sources"].pop()
 
+        if engine == "orca":
+            sp = root / "0-single_point.out"
+            gas = sp.read_text()
+            water_text = gas.replace("def2-TZVP SP", "def2-TZVP CPCM(Water) SP")
+            sp.write_text(gas + water_text)
+            source = next(r for r in sources if r["path"] == sp.name)
+            source["segment_index"] = 0
+            multi = audit()
+            pin = next(r["source"] for r in multi["child_inventory"] if r["path"] == sp.name)
+            assert pin["expected_segment_sha256"] == sha256(gas.encode()).hexdigest() != pin["expected_sha256"]
+            assert plan(multi["budget_handoff"]["receipts"])["required"]["single_point"] == 2
+            source.pop("segment_index")
+            sp.write_text(gas)
+            other = root / "other.out"
+            other.write_text(water_text)
+            policy["child_review"]["sources"].append(dict(
+                aqueous["review_sources"]["single_point"], path=other.name,
+                input_path=aqueous["artifacts"]["single_point"]["path"],
+            ))
+            mixed = audit()
+            assert mixed["child_inventory"][-1]["reason"] == "followup_input_revision_mismatch"
+            assert plan(mixed["budget_handoff"]["receipts"])["required"] == before["required"]
+            policy["child_review"]["sources"].pop()
+
         path = root / "0-frequency.out"
         path.write_text(path.read_text().replace("0.97", "1.15"))
         assert plan(approved) == before  # Offline replay cannot see the edit.
@@ -693,6 +733,11 @@ def test_budget_handoff_does_not_rebind_review_to_another_deck_source_or_version
         result = molecular_budget_handoff(settings, "orca", [child])
         assert not result["receipts"]
         assert {row["status"] for row in result["checks"]} == {expected}
+
+    unknown = dict(child, status="unresolved", reason="missing_followup_input")
+    del unknown["observed_input_sha256"]
+    mixed = molecular_budget_handoff(settings, "orca", [child, unknown])
+    assert not mixed["receipts"] and mixed["checks"][0]["status"] == "ambiguous"
 
     child["source"]["path"] = "other"
     check("mismatch")

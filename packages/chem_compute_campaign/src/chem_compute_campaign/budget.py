@@ -424,6 +424,18 @@ def molecular_budget_handoff(params, engine, inventory):
         if not deck or not positions:
             check.update(status="missing", reason="input_sha256_required" if not deck else "child_output_missing")
             continue
+        # The same geometry and level can have separate gas and solvent decks.
+        # Exclude only a proven different input, never an unreadable sibling.
+        if len(positions) > 1:
+            positions = [i for i in positions if not (
+                inventory[i].get("reason") == "followup_input_revision_mismatch"
+                and inventory[i].get("expected_input_sha256") == deck
+                and inventory[i].get("observed_input_sha256")
+                and inventory[i]["observed_input_sha256"] != deck
+            )]
+            if not positions:
+                check.update(status="mismatch", reason="child_input_not_confirmed")
+                continue
         if len(positions) != 1 or counts[signature(job)] != 1 or not identity:
             check.update(status="ambiguous", child_indices=positions)
             continue
