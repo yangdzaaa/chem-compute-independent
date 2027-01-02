@@ -751,3 +751,69 @@ def test_neb_retained_image_hash_drift_blocks_before_parser_or_download(
     assert not result.get("analysis_id")
     assert not result.get("output_identity")
     assert case.calls == calls
+
+
+def test_partial_neb_collection_reopens_numbered_scope_without_remote_checks(neb_collection, monkeypatch):
+    from chem_compute_ops.project_task_store import latest_task, save_task_event
+    from chem_compute_ops.task_record_storage import (
+        incomplete_collection_names,
+        interrupted_artifact_names,
+    )
+
+    case = neb_collection
+    args = case.collection_arguments
+    save_task_event(args, action="status", result={
+        "status": "completed", "job_ids": ["123"], "scheduler_terminal_confirmed": True,
+        "scheduler_identity_verified": True, "scheduler_states": ["COMPLETED"],
+    })
+    ports = load_mcp_module("mcp_project_results")
+    resolve = ports.resolve_remote_transfer_source
+
+    def source(target, path, **kwargs):
+        if path.endswith("/01/OUTCAR"):
+            return {"status": "failed", "exit_code": 65, "stderr": "remote_transfer_read_block|source_missing"}
+        if path.endswith("/02/OUTCAR"):
+            return {"status": "timeout"}
+        return resolve(target, path, **kwargs)
+
+    monkeypatch.setattr(ports, "resolve_remote_transfer_source", source)
+    collected = case.server.chem_compute_project_collect(args)
+    assert collected["status"] == "blocked"
+    calls = list(case.calls)
+    record = latest_task(args)
+    assert record["incomplete_collection"] == sorted(case.contents)
+    legacy = dict(record, incomplete_collection=["INCAR"])
+    assert incomplete_collection_names(legacy) == set(case.contents)
+    unsafe = {"vasp_collection": {"expected": ["INCAR", "00/OUTCAR", "01/../OUTCAR", "03/secret", "/OUTCAR"]}}
+    assert interrupted_artifact_names(unsafe) == {"INCAR"}
+    assert interrupted_artifact_names(unsafe, neb=True) == {"INCAR", "00/OUTCAR"}
+
+    (case.output / "00/OUTCAR").unlink()
+    (case.output / "01/CONTCAR").write_bytes(b"")
+    tools = case.server.build_tools("compute")
+
+    def call(tool, arguments):
+        response = case.server.invoke_mcp_tool("compute", tool, tools, arguments, execution_mode="assist")
+        assert response["call_status"] == "ok", response.get("error")
+        return response["payload"]
+
+    row, = call("chem_compute_project_tasks", {
+        "project_root": str(case.project), "view": "results", "job_ids": ["123"], "fields": ["collection_repair"],
+    })["tasks"]
+    repair = row["collection_repair"]
+    scope = repair["collection"]
+    assert scope["expected_names"] == sorted(case.contents)
+    assert scope["inspect_fields"] == ["collection_repair"]
+    assert scope["missing"] == ["01/OUTCAR"] and scope["unverified"] == ["02/OUTCAR"]
+    assert scope["without_recorded_identity"] == ["01/OUTCAR", "02/OUTCAR"]
+    check = repair["local_check"]
+    files = call(check["tool"], check["arguments"])["files"]
+    by_name = {Path(f["path"]).relative_to(case.output).as_posix(): f for f in files}
+    assert by_name["00/OUTCAR"]["status"] == "missing"
+    assert by_name["01/CONTCAR"]["size"] == 0
+    preview = repair["preview"]
+    assert preview["arguments"]["execute"] is False
+    assert preview["arguments"]["artifact_names"] == args["artifact_names"]
+    assert set(preview["arguments"]["expected_partial_sha256"]) == set(by_name) == set(record["output_identity"])
+    assert call(preview["tool"], preview["arguments"])["status"] == "planned"
+    assert case.calls == calls and latest_task(args)["event_id"] == record["event_id"]

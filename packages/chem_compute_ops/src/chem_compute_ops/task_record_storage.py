@@ -9,6 +9,8 @@ from typing import Any, cast
 
 from chem_compute_core.runtime_support import JsonDict
 
+from chem_compute_ops.output_identity import safe_output_name
+
 # Physical identifiers shared by writers, workers, discovery and reconciliation.
 # Changing any address in isolation can hide an active job or defeat its lock.
 DB_SCHEMA = "chem_compute_daily"
@@ -185,12 +187,20 @@ def matching_vasp_collection(record: JsonDict) -> JsonDict:
 
 def incomplete_collection_names(record: JsonDict) -> set[str]:
     """Restore the expected set, including partial receipts written before it was persisted."""
+    neb = (record.get("context") or {}).get("task_family") == "neb"
     if "incomplete_collection" in record:
-        return set(record["incomplete_collection"]) | set(interrupted_vasp_analysis(record).get("expected", []))
+        pending = set(record["incomplete_collection"]) | set(interrupted_vasp_analysis(record).get("expected", []))
+        # Older partial NEB events saved only flat names (often just INCAR).
+        # Recover numbered paths only from the matching failed transfer.
+        if neb:
+            band = matching_vasp_collection(record)
+            if band.get("collection_status") == "failed":
+                pending.update(interrupted_artifact_names({"vasp_collection": band}, neb=True))
+        return pending
     identity = record.get("output_identity")
     vasp = matching_vasp_collection(record)
     if vasp.get("collection_status") == "failed":
-        return set(identity or {}) | interrupted_artifact_names({"vasp_collection": vasp})
+        return set(identity or {}) | interrupted_artifact_names({"vasp_collection": vasp}, neb=neb)
     if not identity:
         return set()
     receipt = (record.get("operation_results") or {}).get("collect")
@@ -200,14 +210,17 @@ def incomplete_collection_names(record: JsonDict) -> set[str]:
     return set(identity) | interrupted_artifact_names(receipt)
 
 
-def interrupted_artifact_names(receipt: JsonDict) -> set[str]:
+def interrupted_artifact_names(receipt: JsonDict, *, neb: bool = False) -> set[str]:
     """Combined analysis and older collectors can carry only named failures."""
     collection = receipt.get("collection")
     expected = collection.get("expected_names") if isinstance(collection, dict) else None
     names = list(expected) if isinstance(expected, list) else []
     vasp = receipt.get("vasp_collection")
+    images: set[str] = set()
     if isinstance(vasp, dict) and isinstance(vasp.get("expected"), list):
         names.extend(vasp["expected"])
+        if neb:
+            images = {n for n in vasp["expected"] if safe_output_name(n) and "/" in n}
     for blocker in receipt.get("blockers") or []:
         reason, _, name = str(blocker).partition(":")
         if reason in {
@@ -215,8 +228,7 @@ def interrupted_artifact_names(receipt: JsonDict) -> set[str]:
             "artifact_publication_failed", "collected_output_conflict",
         }:
             names.append(name)
-    return {name for name in names if isinstance(name, str) and name not in {".", ".."}
-            and re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", name)}
+    return images | {name for name in names if safe_output_name(name) and "/" not in name}
 
 
 def compact_operation_payload(result: JsonDict) -> JsonDict:

@@ -552,19 +552,20 @@ def _analysis_values(record: Any, previous: Any, result: dict[str, Any], *, acti
             selected = prior
     if selected:
         record["selected_artifacts"] = selected
+    neb = record["context"].get("task_family") == "neb" and record["context"].get("engine") == "vasp"
     if action in {"collect", "analyze"} and result.get("collection_status") == "interrupted":
         # Even a failed transfer with no published output saw the manifest.
         # A combined collect/parse request is persisted as an analyze event.
-        pending.update(interrupted_artifact_names(result))
+        pending.update(interrupted_artifact_names(result, neb=neb))
     elif (action == "collect" and record["output_identity"] and record.get("output_origin") == "collected"
           and isinstance(result.get("vasp_collection"), dict)
           and result["vasp_collection"].get("collection_status") == "failed"):
         # A verified OUTCAR alone is not the requested OUTCAR + XML. Keep
         # the original scope through later scheduler-only observations.
-        pending.update(interrupted_artifact_names(result))
+        pending.update(interrupted_artifact_names(result, neb=neb))
     elif collecting and result.get("collection_status") == "partial":
         pending.update(record["output_identity"])
-        pending.update(interrupted_artifact_names(result))
+        pending.update(interrupted_artifact_names(result, neb=neb))
     elif (collecting and same_calculation and previous.get("lifecycle_stage") == "running"
           and record.get("job_ids") and record["job_ids"] == previous.get("job_ids")
           and not record.get("scheduler_terminal_confirmed") and result.get("output_identity")

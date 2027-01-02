@@ -27,13 +27,18 @@ _DIGEST = re.compile(r"[a-fA-F0-9]{64}")
 _MAX_BYTES = 128_000_000
 
 
+def safe_output_name(name: object) -> bool:
+    """Flat artifact names or a single numbered VASP image and a known leaf."""
+    return isinstance(name, str) and name not in {".", ".."} and bool(_NAME.fullmatch(name))
+
+
 def safe_file_identity(value: object) -> dict[str, dict[str, Any]]:
     """Keep only portable names and content facts, never paths or arbitrary text."""
     safe: dict[str, dict[str, Any]] = {}
     if not isinstance(value, Mapping):
         return safe
     for name, item in value.items():
-        if not isinstance(name, str) or not _NAME.fullmatch(name) or name in {".", ".."}:
+        if not safe_output_name(name):
             continue
         if not isinstance(item, Mapping) or item.get("name", name) != name:
             continue

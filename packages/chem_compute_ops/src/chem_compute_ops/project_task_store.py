@@ -21,7 +21,11 @@ from typing import Any
 
 from chem_compute_core.runtime_support import JsonDict
 
-from chem_compute_ops.output_identity import matches_input_identity, safe_file_identity
+from chem_compute_ops.output_identity import (
+    matches_input_identity,
+    safe_file_identity,
+    safe_output_name,
+)
 from chem_compute_ops.project_authorization import (
     EVIDENCE_ROOT_ENV,
     assert_no_reparse_path,
@@ -933,7 +937,9 @@ def _task_review(record: JsonDict, bound: JsonDict | None, *, replay: bool = Fal
     if collection := matching_vasp_collection(record):
         details = review.setdefault("collection", {})
         if "partial_collection" in flags:
-            details["inspect_fields"] = ["local_outcar", "collection_repair"]
+            details["inspect_fields"] = (
+                ["collection_repair"] if review.get("task_family") == "neb" else ["local_outcar", "collection_repair"]
+            )
         for field in ("transfer_summary", "missing", "unverified", "empty"):
             if field in collection:
                 details[field] = collection[field]
@@ -1474,8 +1480,8 @@ def _partial_collect_preview(record: JsonDict, mode: str) -> JsonDict:
         return {}
     names = receipt.get("expected")
     artifacts = receipt.get("artifacts")
-    if (not isinstance(names, list) or not all(isinstance(n, str) and n not in {".", ".."}
-                                               and re.fullmatch(r"[a-zA-Z0-9_.-]{1,128}", n) for n in names)
+    neb = record["context"].get("task_family") == "neb"
+    if (not isinstance(names, list) or not all(safe_output_name(n) and (neb or "/" not in n) for n in names)
             or len(names) != len(set(names)) or set(names) != incomplete_collection_names(record)
             or not files.keys() <= set(names) or not isinstance(artifacts, list) or len(artifacts) != len(files)
             or not all(isinstance(a, dict) and isinstance(a.get("name"), str) for a in artifacts)
@@ -1489,6 +1495,9 @@ def _partial_collect_preview(record: JsonDict, mode: str) -> JsonDict:
         return {}
     try:
         assert_no_reparse_path(root, local)
+        if neb:
+            for name in names:
+                assert_no_reparse_path(root, local / name)
         for artifact in artifacts:
             name = artifact["name"]
             pin = files[name]
@@ -1507,12 +1516,18 @@ def _partial_collect_preview(record: JsonDict, mode: str) -> JsonDict:
     except (OSError, ValueError, RuntimeError):
         return {"preview_blocker": "collection_directory_requires_review",
                 "next_step": "原目录不符合当前回收布局。可独立核查原件, 不自动换目录或重新下载。"}
-    return {"preview": {"tool": "chem_compute_project_collect", "arguments": {
+    hint = {"preview": {"tool": "chem_compute_project_collect", "arguments": {
         "project_root": str(root), "execution_mode": mode, "task_id": record["task_id"],
         "execute": False, "parse": False, "local_dir": str(local), "artifact_names": names,
         "expected_allocation_sha256": collection_allocation_digest(record),
         "expected_partial_sha256": {name: item["sha256"] for name, item in files.items()},
     }}}
+    if neb:
+        hint["local_check"] = {"tool": "chem_compute_campaign_hash_manifest", "arguments": {
+            "execution_mode": mode, "source_root": str(root),
+            "paths": [(relative / name).as_posix() for name in files],
+        }}
+    return hint
 
 
 def _legacy_relaxation_files(record: JsonDict) -> JsonDict:
