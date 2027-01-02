@@ -876,6 +876,7 @@ def test_static_summary_distinguishes_qe_declarations_from_written_geometry(tmp_
                 ))
                 [row] = result["frames"]
                 assert row["step"] == 12 and row["source"]["native_step"] == 0
+                assert row["source_scf"] == "converged"
                 assert row["source"]["segment"] == 0 and row["source"]["method_ref"] == "qe-pbe"
                 [review] = result["qe_input_constraints"]
                 assert review["segment"] == 0 and review["applied_to_static_geometry"] is False

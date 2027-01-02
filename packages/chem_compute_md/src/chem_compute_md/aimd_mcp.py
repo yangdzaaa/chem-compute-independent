@@ -852,6 +852,7 @@ def _response_summary(request, result):
                     "frame_id",
                     "step",
                     "time_fs",
+                    "source_scf",
                     "stratum",
                     "filename",
                     "pair_event",
@@ -881,7 +882,7 @@ def _response_summary(request, result):
             if "cp2k_optimization_frame" in item:
                 row.update({
                     key: item[key] for key in (
-                        "source_scf", "source_optimization_termination", "source_optimization_boundary",
+                        "source_optimization_termination", "source_optimization_boundary",
                         "cp2k_optimization_frame", "cp2k_optimization_scope",
                     ) if key in item
                 })

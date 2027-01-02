@@ -4442,6 +4442,7 @@ def test_reopened_training_keeps_each_cp2k_conversion_and_atom_map(tmp_path):
             ))
             labels = []
             for frame in selected["frames"]:
+                assert frame["source_scf"] == "unknown"
                 i = frame["step"]
                 atoms = ["O 0 0 0", f"H {1 + i / 10} 0 0"]
                 forces = ["O 0.01 0 0", "H -0.01 0 0"]
@@ -4467,6 +4468,8 @@ def test_reopened_training_keeps_each_cp2k_conversion_and_atom_map(tmp_path):
             built = _ok(await _call(client, project, "bind", **common, labels=labels[::-1],
                                     execute=True, destination="first", mlp_backfill=model))
             assert built["accepted_count"] == 2, built
+            assert all(item["source_scf"] == "unknown" and item["label_scf"] == "converged"
+                       for item in built["accepted"])
 
         async with _router(project) as client:
             async def carry(file, digest, **kwargs):
