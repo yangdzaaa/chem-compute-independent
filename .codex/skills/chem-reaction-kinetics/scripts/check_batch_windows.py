@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import math
+import re
 import sys
 from pathlib import Path
 
@@ -113,6 +114,19 @@ def current_record(result):
                 charge_gap_c=fe["charge_minus_signed_products_c"], current=mean)
 
 
+class PhaseOverlap(ValueError):
+    """Keep the original phase values readable even though no combined balance is safe."""
+
+    def __init__(self, details):
+        super().__init__("overlapping products: verify identity and independent collection before adding")
+        self.details = details
+
+
+def _product_key(label):
+    # Match explicit phase annotations; keep case (CO vs Co), charge and structure.
+    return re.sub(r"\s*\((?:aq|g|l)\)$", "", label.strip()).translate(str.maketrans("₀₁₂₃₄₅₆₇₈₉", "0123456789"))
+
+
 def combine_phases(liquid, gas):
     """One electrode, one current integral, disjoint net products in two archived observations."""
     batch, flow = receipt(liquid), receipt(gas, "flow_review")
@@ -128,10 +142,7 @@ def combine_phases(liquid, gas):
     require(trace["polarity"] == ("negative" if trace["signed_charge_c"] < 0 else "positive"),
             "inconsistent polarity")
     duration = left["current"]["duration_s"]
-    digits = str.maketrans("₀₁₂₃₄₅₆₇₈₉", "0123456789")
-    labels = [k.translate(digits) for rec in (left, right) for k in rec["electron_equivalents"]]
-    require(len(set(labels)) == len(labels), "overlapping products: resolve phase attribution first")
-    products = {}
+    components, labels, overlaps = {}, {}, []
     for phase, result, rec in (("liquid", batch, left), ("gas", flow, right)):
         fe = result["faradaic"]
         src = fe["source"]
@@ -145,7 +156,17 @@ def combine_phases(liquid, gas):
         require(src["amount_source"] and src["electron_source"], "missing assay or electron-count evidence")
         require(set(fe["net_amounts_mol"]) == set(fe["signed_charge_c"]) and
                 set(rec["missing_products"]) == set(fe.get("missing_products", [])), "inconsistent measured products")
+        products = components[phase] = {}
         for name, z in rec["electron_equivalents"].items():
+            key = _product_key(name)
+            aliases = {key}
+            if phase == "gas":
+                # Gas names may be assay labels; the flow receipt also declares the formula.
+                aliases.add(_product_key(flow["species"][name]["formula"]))
+            for alias in sorted(aliases):
+                if alias in labels and (alias == key or labels[alias]["phase"] == "liquid"):
+                    overlaps.append(dict(match=alias, first=labels[alias], second=dict(phase=phase, name=name)))
+            labels[key] = dict(phase=phase, name=name)
             if name in rec["missing_products"]:
                 products[name] = dict(phase=phase, status="unmeasured")
                 continue
@@ -156,6 +177,16 @@ def combine_phases(liquid, gas):
                                   net_mol=n, electrons=z, signed_charge_c=charge,
                                   efficiency_fraction=charge/q if n >= 0 else None,
                                   partial_magnitude_a=charge/duration if n >= 0 else None)
+    if overlaps:
+        raise PhaseOverlap(dict(
+            status="review_product_identity_and_collection", condition_id=left["condition_id"],
+            window_s=left["window_s"], charge_source=left["charge_source"], absolute_charge_c=q,
+            possible_overlaps=overlaps, phase_products=components,
+            amount_sources={phase: result["faradaic"]["source"]["amount_source"]
+                            for phase, result in (("liquid", batch), ("gas", flow))},
+            total_listed_efficiency_fraction=None, charge_minus_measured_formation_c=None,
+        ))
+    products = components["liquid"] | components["gas"]
     formed = math.fsum(p["signed_charge_c"] for p in products.values() if p["status"] == "measured")
     complete = all(p["status"] == "measured" for p in products.values())
     return dict(condition_id=left["condition_id"], boundary=left["boundary"], window_s=left["window_s"],
@@ -209,5 +240,8 @@ if __name__ == "__main__":
             sys.exit("Expected liquid.csv current.csv early.json late.json whole.json OR --currents first.json second.json"
                      " OR --phases liquid.json gas.json")
         print(json.dumps(output, ensure_ascii=False, allow_nan=False, indent=2))
+    except PhaseOverlap as exc:
+        print(json.dumps(exc.details, ensure_ascii=False, allow_nan=False, indent=2))
+        sys.exit(str(exc))
     except (ValueError, TypeError, KeyError, IndexError, AttributeError, OSError, csv.Error, OverflowError) as exc:
         sys.exit(f"Cannot compare archived windows: {exc}")

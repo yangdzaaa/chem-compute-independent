@@ -1242,6 +1242,20 @@ def test_flow_review_share_one_trace_with_gas_and_liquid_products(run):
     left.write_text(json.dumps(batch).replace("HCOO-", "CO"))
     with pytest.raises(ValueError, match="overlapping products"):
         combine(left, right)
+    # A recovered gas may already be included in a trap assay under a different label.
+    left.write_text(json.dumps(batch).replace("HCOO-", "CO(aq)"))
+    gas.write_text(gas.read_text().replace(",CO,CO,", ",carbon monoxide,CO,"))
+    alias = run(dict(data, products=["carbon monoxide"],
+                     faradaic=dict(data["faradaic"], electron_equivalents={"carbon monoxide": 2})))
+    right.write_text(json.dumps(alias))
+    with pytest.raises(ValueError, match="overlapping products") as exc:
+        combine(left, right)
+    review = exc.value.details
+    assert review["total_listed_efficiency_fraction"] is None
+    assert review["charge_minus_measured_formation_c"] is None
+    assert review["phase_products"]["liquid"]["CO(aq)"]["net_mol"] == pytest.approx(20e-6)
+    assert review["phase_products"]["gas"]["carbon monoxide"]["net_mol"] == pytest.approx(10e-6)
+    gas.write_text(gas.read_text().replace(",carbon monoxide,CO,", ",CO,CO,"))
     left.write_text(json.dumps(batch))
     flow["flow_table"]["current_trace"]["sha256"] = "0" * 64
     right.write_text(json.dumps(flow))

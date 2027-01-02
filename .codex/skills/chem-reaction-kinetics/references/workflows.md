@@ -2690,6 +2690,8 @@ python3 -B scripts/check_batch_windows.py --phases liquid.json gas.json
 ```
 仅使用上面同次电流曲线形成的两份回执，不重新积分。读 `products` 的逐相净量、电子数、FE 分数和平均分电流幅值（A）。`total_listed_efficiency_fraction` 仅指所列产物，遇缺测或净消耗为 `null`；`measured_formation_fraction` 只小计实测净生成项。相应 `charge_minus_measured_formation_c` 为一次实测电荷减去该小计对应电荷，负数表示超额，不归一。条件、窗、参比、电流来源或摘要不符及重复物种均不合并。先核实两表名称指代、转移与捕集边界，脚本不能识别所有同物异名、验证校准或排除跨相重复计量。
 
+**同一产物气液两相都有读数。** `--phases` 比对原名、数字下标、末尾相态标记 `(aq)/(l)/(g)` 及气相记录的分子式。例如液相 `CO(aq)` 与气相 `carbon monoxide`（`formula=CO`）会提示可能重复。此时退出码非零，标准输出 JSON 的 `phase_products` 保留两相原名、净量、各自 FE 和分电流，`possible_overlaps`、`amount_sources` 用于核实，合计与缺口留空。分子式相同不是同一物质的证明，名称不同也不能证明独立。检查气体计量点在捕集前还是捕集后、液相是否已含这部分回收量；只有独立边界的增量可相加，已回收并计入液相的量不能再按上游气体全量计一次。不要改名绕过核查。
+
 **多次取样、补液后怎样从浓度得到净量？** `batch_net_amounts` 默认读净量；已有下列格式的浓度记录时，可选用液相换算。按 [电催化 EC12](../../chem-electrocatalysis/references/decisions.md) 在同一液相边界、同一时间窗先核算：
 
 `净量 = 终浓度 × 终体积 − 初浓度 × 初体积 + Σ(取样浓度 × 取样体积) − Σ(补液浓度 × 补液体积)`。校正稀释后用 mM × mL 得 µmol。各次先取样再补液，默认终态按最后一次取样前的实测库存记，勿再加该次样品。
