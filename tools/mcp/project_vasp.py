@@ -1051,6 +1051,45 @@ def _launch_profile(values):
     }, sort_keys=True)
 
 
+def _saved_assessment_check(record, directory, current, *, unavailable=None):
+    """Compare only hashes already captured by local VASP assessments, never reopen saved paths."""
+    saved = ((record or {}).get("operation_results") or {}).get("assess") or {}
+    if (
+        saved.get("status") != "accepted" or saved.get("source_dir") != str(directory)
+        or saved.get("input_dir") != str(directory) or saved.get("scientific_qualification_passed")
+        or (not unavailable and saved.get("stage") != current.get("stage"))
+    ):
+        return None
+
+    def digests(result):
+        values = {
+            "OUTCAR": (result.get("summary") or {}).get("source_sha256"),
+            "OSZICAR": (result.get("electronic") or {}).get("oszicar_sha256"),
+            "vasprun.xml": (result.get("vasprun_xml") or {}).get("source_sha256"),
+        }
+        for name in ("POSCAR", "CONTCAR", "INCAR", "KPOINTS"):
+            values[name] = (result.get("input_sha256") or {}).get(str(directory / name))
+        return {name: v for name, v in values.items() if isinstance(v, str) and re.fullmatch("[a-f0-9]{64}", v)}
+
+    prior = digests(saved)
+    if "OUTCAR" not in prior:
+        return None
+    observed = digests(current)
+    changed = sorted(k for k in prior.keys() & observed.keys() if prior[k] != observed[k])
+    added = sorted(observed.keys() - prior.keys())
+    # An early parse failure says nothing about the other files.
+    missing = [unavailable] if unavailable else sorted(prior.keys() - observed.keys())
+    return {
+        "scope": "local_assessment_file_hashes_only", "reuse_authorized": False,
+        "status": "incomplete" if missing else "changed" if changed or added else "matched",
+        "changed": changed, "added": added, "missing_or_unavailable": missing,
+        "unchecked": sorted(prior.keys() - observed.keys() - set(missing)),
+        "saved_sha256": prior, "current_sha256": observed,
+        "saved_version_line": saved["summary"].get("version_line"),
+        "current_version_line": (current.get("summary") or {}).get("version_line"),
+    }
+
+
 class _ProjectVaspActions:
     def __init__(self, executor, *, facade=None):
         self.executor = executor
@@ -1302,8 +1341,17 @@ class _ProjectVaspActions:
     def assess(self, arguments):
         values, record = hydrate_task(arguments)
         try:
-            result, _, _, binding, _ = self.assess_source(values, record)
+            result, source, _, binding, _ = self.assess_source(values, record)
         except ValueError as exc:
+            missing = str(exc).removeprefix("scientific_input_missing_or_symlink:")
+            if (arguments.get("execute") is not True and record and not record.get("retained_vasp_collection")
+                    and missing != str(exc) and missing in {"OUTCAR", "POSCAR", "INCAR", "KPOINTS"}):
+                from vasp_science_source import resolve_science_directories
+
+                directory, _, local_binding = resolve_science_directories(values, record)
+                if local_binding is None and (check := _saved_assessment_check(record, directory, {}, unavailable=missing)):
+                    return {"status": "blocked", "blockers": [str(exc)], "scientific_qualification_passed": False,
+                            "saved_assessment_check": check}
             if str(exc) not in {
                 "scientific_input_missing_or_symlink:" + name for name in ("INCAR", "POSCAR", "KPOINTS")
             }:
@@ -1318,6 +1366,9 @@ class _ProjectVaspActions:
         result["scientific_qualification_passed"] = (
             binding is not None and result.get("status") == "accepted"
         )
+        if (binding is None and arguments.get("execute") is not True
+                and (check := _saved_assessment_check(record, source, result))):
+            result["saved_assessment_check"] = check
         if result["scientific_qualification_passed"]:
             result["qualification_ceiling"] = "engineering_validation"
             result["_retained_vasp_collection_pin"] = binding
@@ -2260,7 +2311,9 @@ def _project_vasp_action_tools(actions):
         ToolSpec(
             "chem_compute_project_vasp_assess",
             "Check convergence, fixed single-point geometry and sampling, frozen parent, bonds, hydrogen owners "
-            "and local frequency corrections using a versioned project method. For remote restarts missing "
+            "and local frequency corrections using a versioned project method. Read-only saved_assessment_check "
+            "compares recorded file hashes in the same local directory, not permission to reuse. "
+            "For remote restarts missing "
             "collected inputs, inspect next_call for a collection preview. Use scientific_spec.parent_path "
             "for a separate comparison to a verified initial structure across restart segments.",
             object_schema(

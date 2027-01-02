@@ -1027,3 +1027,49 @@ def test_advance_checks_saved_local_assessment_outcar(project, monkeypatch, stat
     assert not Path(preview["next_task"]["workdir"]).exists()
     _public(case, "vasp_assess", dict(key, execute=True))
     assert _public(case, "advance", request)["status"] == "planned"
+
+
+def test_read_only_assessment_reports_saved_local_file_differences(project, monkeypatch):
+    server, args, _ = project
+    case = SimpleNamespace(server=server, mode="assist")
+    args, path = scientific_source(args)
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", args["project_root"])
+    key = {"task_id": args["task_id"]}
+
+    def read(**opts):
+        return _public(case, "vasp_assess", dict(key, **opts))
+
+    out = path / "OUTCAR"
+    body = out.read_text()
+    out.write_text("vasp.6.4.3\n" + body)
+    assert "saved_assessment_check" not in read()
+    old = read(execute=True)
+    assert old["status"] == "accepted"
+    same = read()["saved_assessment_check"]
+    assert same["status"] == "matched" and same["reuse_authorized"] is False
+    assert same["saved_sha256"] == same["current_sha256"]
+    assert same["saved_sha256"]["CONTCAR"] == old["input_sha256"][str(path / "CONTCAR")]
+    other = path.parent / "independent"
+    other.mkdir()
+    for name in ("INCAR", "POSCAR", "OUTCAR", "CONTCAR", "KPOINTS"):
+        (other / name).write_bytes((path / name).read_bytes())
+    assert "saved_assessment_check" not in read(source_dir=str(other))
+    out.write_text("vasp.5.4.4\n" + body)
+    changed = read()
+    assert changed["status"] == "accepted" and not changed["scientific_qualification_passed"]
+    diff = changed["saved_assessment_check"]
+    assert diff["status"] == "changed" and diff["changed"] == ["OUTCAR"]
+    assert (diff["saved_version_line"], diff["current_version_line"]) == ("vasp.6.4.3", "vasp.5.4.4")
+    out.write_text("vasp.6.4.3\nIteration 1( 1)\n")
+    partial = read()
+    assert partial["status"] == "blocked" and "relaxation_final_ionic_step_incomplete" in partial["blockers"]
+    assert partial["saved_assessment_check"]["changed"] == ["OUTCAR"]
+    out.unlink()
+    missing = read()
+    assert missing["blockers"] == ["scientific_input_missing_or_symlink:OUTCAR"]
+    diff = missing["saved_assessment_check"]
+    assert diff["status"] == "incomplete" and diff["missing_or_unavailable"] == ["OUTCAR"]
+    assert "POSCAR" in diff["unchecked"] and not diff["changed"]
+    assert diff["saved_sha256"]["OUTCAR"] == old["summary"]["source_sha256"]
+    task = _public(case, "tasks", dict(key, view="full"))["task"]
+    assert task["event_id"] == old["event_id"]
