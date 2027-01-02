@@ -663,6 +663,36 @@ def _retract_labels(selection, backfill, bundle):
     )
 
 
+def _reuse_provenance(label, frame, binding, lineage):
+    """Copy only pinned source facts, not the original label's coordinates or values."""
+    from .aimd_sampling_export import _digest
+
+    if label is None:  # Older carry-forward bundles retained only the EXTXYZ binding.
+        return {}
+    task = binding["source"]["source_ref"]
+    mapping = label["source_to_label_atom_index"]
+    if (
+        label["frame_id"] != frame["frame_id"]
+        or label["task_ref"] != task
+        or sorted(mapping) != list(range(len(frame["geometry"]["symbols"])))
+    ):
+        raise ValueError("reused label provenance disagrees with frame, task or atom permutation")
+    if "artifact_refs" in label:
+        hashes = {role: ref["sha256"] for role, ref in label["artifact_refs"].items()}
+    else:
+        hashes = label["artifact_hashes"]
+    receipt = _digest(dict(primary=label["artifact_sha256"], artifacts=hashes))
+    expected = lineage.get("dft_task_receipts", {}).get(task)
+    if expected is not None and receipt != expected:
+        raise ValueError("reused label source artifacts disagree with pinned DFT task")
+    return dict(label_provenance=dict(
+        frame_id=label["frame_id"], task_ref=task,
+        artifact_sha256=label["artifact_sha256"], artifact_hashes=hashes,
+        source_to_label_atom_index=mapping,
+        **({"unit_conversion": label["unit_conversion"]} if "unit_conversion" in label else {}),
+    ))
+
+
 def _reused_bindings(paths, request, selection, previous):
     backfill = request.mlp_backfill
     if backfill is None or not backfill.reuse_frame_ids:
@@ -685,16 +715,19 @@ def _reused_bindings(paths, request, selection, previous):
         raise ValueError("reused label lineage disagrees with the requested mother or split")
     bundle = paths.file(backfill.previous_manifest_path).parent
     inherited = {item["frame_id"]: item for item in previous.get("reused_labels", [])}
+    accepted = {item["frame_id"]: item["label"] for item in previous.get("accepted", [])}
     results = []
     for frame_id in sorted(ids):
         frame = frames[frame_id]
         name = frame["filename"]
         if receipt := inherited.get(frame_id):
+            label = receipt.get("label_provenance")
             binding = receipt["binding"]
             artifact = Path(receipt["path"])
             expected_digest = binding["source"]["source_sha256"]
             origin_manifest = receipt["manifest_sha256"]
         else:
+            label = accepted.get(frame_id)
             binding = previous["mlp_bindings"].get(name)
             artifact = bundle / name
             expected_digest = previous["file_sha256"].get(name)
@@ -731,6 +764,7 @@ def _reused_bindings(paths, request, selection, previous):
                 path=str(path),
                 binding=binding,
                 manifest_sha256=origin_manifest,
+                **_reuse_provenance(label, frame, binding, lineage),
             )
         )
     return results

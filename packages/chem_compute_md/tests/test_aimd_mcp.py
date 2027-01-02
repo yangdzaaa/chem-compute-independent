@@ -4422,3 +4422,89 @@ def test_aimd_observed_lag_handoff_to_diffusion_diagnostics(tmp_path):
                 assert rejected["status"] != "ok", rejected
 
     asyncio.run(run())
+
+
+def test_reopened_training_keeps_each_cp2k_conversion_and_atom_map(tmp_path):
+    project = tmp_path.resolve()
+    mother = project / "mother.xyz"
+    mother.write_text("2\ni=0, time=0, E=-2\nO 0 0 0\nH 1 0 0\n"
+                      "2\ni=1, time=1, E=-2\nO 0 0 0\nH 1.1 0 0\n")
+
+    async def run():
+        async with _router(project) as client:
+            _ok(await _call(
+                client, project, "ingest", execute=True, store_path="mother.db",
+                segments=[_segment(mother, last=1, trajectory_id="cp-trace")],
+            ))
+            selected = _ok(await _call(
+                client, project, "select", execute=True, store_path="mother.db",
+                destination="selected", options=dict(static_steps=[0, 1], static_geometry_format="cp2k"),
+            ))
+            labels = []
+            for frame in selected["frames"]:
+                i = frame["step"]
+                atoms = ["O 0 0 0", f"H {1 + i / 10} 0 0"]
+                forces = ["O 0.01 0 0", "H -0.01 0 0"]
+                order = [1, 0] if i == 0 else [0, 1]
+                pos = project / f"label{i}.xyz"
+                pos.write_text("2\ni=0, time=0, E=-2\n" + "".join(atoms[j]+"\n" for j in order))
+                force = project / f"force{i}.xyz"
+                force.write_text("2\ni=0, time=0\n" + "".join(forces[j]+"\n" for j in order))
+                log = project / f"cp{i}.out"
+                log.write_text(" GLOBAL| Run type ENERGY_FORCE\n *** SCF run converged in 8 steps ***\n"
+                               " ENERGY| Total FORCE_EVAL ( QS ) energy [hartree] -2\n")
+                spec = _segment(pos, last=0, force_path=force.name, log_path=log.name,
+                                cp2k_force_unit="eV/angstrom" if not i else "hartree/bohr")
+                spec["task_ref"] = f"cp-{i}"
+                store = f"label{i}.db"
+                _ok(await _call(client, project, "ingest", execute=True, store_path=store, segments=[spec]))
+                labels.append(dict(frame_id=frame["frame_id"], label_store_path=store,
+                                   label_step=0, source_to_label_atom_index=order))
+            common = dict(store_path="mother.db", selection_manifest_path="selected/manifest.json",
+                          selection_manifest_sha256=selected["manifest_sha256"],
+                          method_ref="cp2k-pbe-v1", energy_kind="potential_ev")
+            model = dict(split="train", energy_reference="cp2k-pbe")
+            built = _ok(await _call(client, project, "bind", **common, labels=labels[::-1],
+                                    execute=True, destination="first", mlp_backfill=model))
+            assert built["accepted_count"] == 2, built
+
+        async with _router(project) as client:
+            async def carry(file, digest, **kwargs):
+                return await _call(
+                    client, project, "bind", **common, labels=[], **kwargs,
+                    mlp_backfill=dict(**model, previous_manifest_path=file,
+                                      previous_manifest_sha256=digest,
+                                      reuse_frame_ids=[item["frame_id"] for item in labels]),
+                )
+
+            first = "first/manifest.json"
+            carried = _ok(await carry(first, built["manifest_sha256"], execute=True, destination="second"))
+            reopened = _ok(await carry("second/manifest.json", carried["manifest_sha256"]))
+            assert reopened["label_stores_read"] == 0
+            assert reopened["reused_labels"] == carried["reused_labels"]
+            for row in reopened["reused_labels"]:
+                evidence = row["label_provenance"]
+                i = int(evidence["task_ref"][-1])
+                ref = next(item for item in labels if item["label_store_path"] == f"label{i}.db")
+                assert row["frame_id"] == evidence["frame_id"] == ref["frame_id"]
+                assert evidence["source_to_label_atom_index"] == ref["source_to_label_atom_index"]
+                factor = evidence["unit_conversion"]["force_to_ev_per_angstrom"]
+                assert factor > 50 if i else factor == 1
+                assert read(row["path"]).get_forces()[0, 0] == pytest.approx(0.01 * factor)
+
+            data = json.loads((project / first).read_text())
+            label = data["accepted"][0]["label"]
+            del label["unit_conversion"]
+            copy = project / "first" / "copy.json"
+            copy.write_text(json.dumps(data))
+            denied = await carry("first/copy.json", built["manifest_sha256"])
+            assert "MLP_manifest_hash_or_size_mismatch" in denied["result"]["message"]
+            legacy = _ok(await carry("first/copy.json", hashlib.sha256(copy.read_bytes()).hexdigest()))
+            entry = next(row for row in legacy["reused_labels"] if row["frame_id"] == label["frame_id"])
+            assert "unit_conversion" not in entry["label_provenance"]
+            label["frame_id"] = data["accepted"][1]["frame_id"]
+            copy.write_text(json.dumps(data))
+            denied = await carry("first/copy.json", hashlib.sha256(copy.read_bytes()).hexdigest())
+            assert "provenance disagrees" in denied["result"]["message"]
+
+    asyncio.run(run())
