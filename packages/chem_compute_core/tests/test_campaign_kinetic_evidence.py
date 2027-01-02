@@ -1205,13 +1205,17 @@ def test_flow_review_charge_and_amounts_from_same_potential_record(run):
 def test_flow_review_share_one_trace_with_gas_and_liquid_products(run):
     gas, liquid, trace = (run.project_root / f"shared_{kind}.csv" for kind in ("gas", "liquid", "trace"))
     trace.write_text("condition_id,boundary,time_s,current,current_unit,charge_source\n"
-                     "a,cell,0,-10,mA,q1\na,cell,200,-20,mA,q1\na,cell,600,-10,mA,q1\n")
+                     "a,cell,0,-10,mA,q1\na,cell,200,-20,mA,q1\na,cell,600,-10,mA,q1\n"
+                     "b,cell,0,-25,mA,q2\nb,cell,600,-25,mA,q2\n")
     window = "potential_v,potential_scale,collection_start_s,collection_end_s"
     gas.write_text(f"condition_id,temperature_k,boundary,species,formula,inlet,outlet,unit,{window}\n"
                    "a,300,cell,CO2,CO2,100,97,umol/min,-0.4,RHE,0,600\n"
-                   "a,300,cell,CO,CO,0.5,1.5,umol/min,-0.4,RHE,0,600\n")
+                   "a,300,cell,CO,CO,0.5,1.5,umol/min,-0.4,RHE,0,600\n"
+                   "b,300,cell,CO2,CO2,100,97,umol/min,-0.5,RHE,0,600\n"
+                   "b,300,cell,CO,CO,0.5,1.5,umol/min,-0.5,RHE,0,600\n")
     liquid.write_text(f"condition_id,boundary,species,net_amount,unit,{window}\n"
-                      "a,cell,HCOO-,20,umol,-0.4,RHE,0,600\n")
+                      "a,cell,HCOO-,20,umol,-0.4,RHE,0,600\n"
+                      "b,cell,HCOO-,10,umol,-0.5,RHE,0,600\n")
     current = dict(path=trace.name, polarity="negative", alignment_source="same cell and clock")
     table = dict(condition_id="a", current_trace=current)
     common = dict(model="flow_review", source="synthetic", boundary="cell")
@@ -1239,6 +1243,21 @@ def test_flow_review_share_one_trace_with_gas_and_liquid_products(run):
     assert merged["absolute_charge_c"] == 9
     assert merged["total_listed_efficiency_fraction"] == pytest.approx(sum(fractions))
     assert merged["charge_minus_measured_formation_c"] == pytest.approx(9 * (1 - sum(fractions)))
+    compare = runpy.run_path(str(script))["compare_currents"]
+    with pytest.raises(ValueError, match="distinct"):
+        compare(left, right, left, right)
+    liquid_b, gas_b = run.project_root / "liquid_b.json", run.project_root / "gas_b.json"
+    liquid_b.write_text(json.dumps(run(dict(
+        common, mode="batch_net_amounts", products=["HCOO-"], unit="umol",
+        flow_table=dict(table, path=liquid.name, condition_id="b"), faradaic=dict(
+            cfg, amount_basis="net_amounts_mol", amount_source="inventory", electron_equivalents={"HCOO-": 2})))))
+    gas_b.write_text(json.dumps(run(dict(data, flow_table=dict(table, path=gas.name, condition_id="b")))))
+    delta = compare(left, right, liquid_b, gas_b)["second_minus_first"]
+    assert delta["efficiency_fraction"]["CO"] < 0 and delta["net_rate_mol_s"]["CO"] == 0
+    assert delta["mean_a"]["products"]["CO"] == 0 and delta["total_listed_efficiency_fraction"] < 0
+    assert delta["mean_a"]["total"] == pytest.approx(.010)
+    assert delta["mean_a"]["signed_gap"] + sum(delta["mean_a"]["products"].values()) == pytest.approx(.010)
+    assert "density_unavailable" in delta
     left.write_text(json.dumps(batch).replace("HCOO-", "CO"))
     with pytest.raises(ValueError, match="overlapping products"):
         combine(left, right)

@@ -2630,9 +2630,19 @@ Keep the parent prediction when handing off `temperature_comparison`: its `prove
 读 `faradaic.efficiency_fractions`（小数）：各项为 zFΔn/|Q|，按实际进料计总电子数，不按末步计。本例合计 60%，不是将已列产物电子当量归一成 100%。`charge_minus_signed_products_c` 是有符号差额；漏测、超额和净消耗查 `warnings`、`signed_fractions`，不截断、不把缺口分给某产物。负净量不报正 FE；不匹配或零电荷时保留原流量核算。
 
 <a id="batch-current"></a>
-### 换电位或电极面积后，比较 CO 和 H2 等产物的分电流与电流密度变化
+### 法拉第效率 FE 下降但产物速率或生成速度不变：换电位或电极面积后，比较 CO 和 H2 等气液产物的分电流与电流密度变化
 
-已有两份含电流曲线核算的回执，直接用下文 `--currents`。只有产物净量表和 A 或 mA 电流表时，先查批次输入，再按下文两表格式逐条件读回，并分别保存完整结果。
+已有两份含电流曲线核算的批次回执，直接用下文 `--currents`。若每个条件各有液相净量和气相进出口的两份回执，在本 Skill 目录一次读取四份，不必手拼两次 `--phases`：
+
+```bash
+python3 -B scripts/check_batch_windows.py --currents liquidA.json gasA.json liquidB.json gasB.json
+```
+
+同一条件共用一份电荷。两组按同边界、时窗、参比、极性、产物名、收集相与电子数对齐；须自行确认物种身份及回收口径。若同物跨相，仅在按下文分别核实后加 `--disjoint proofA.json proofB.json`（无重叠的那组填 `-`）。
+
+对照 `first`、`second` 和 `second_minus_first`。先看 `net_rate_mol_s` 和 `mean_a.products`（窗均分电流幅值差，A），再看 `efficiency_fraction`（FE 差，乘 100 为百分点）。相同电子数下，若 CO 分电流仍为 3.216 mA 而总电流幅值从 15 升至 25 mA，CO 的 FE 由 21.44% 降至 12.86%，不表示其生成变慢。不要用合计 FE 代替单产物 FE。缺测不算零，净消耗不算生成；气液合计的 `mean_a.signed_gap` 是扣除已测净生成的余差变化，不能指定为某个副反应。只有每组两相面积记录一致、两组面积基准相同时才比较 `mean_a_per_cm2`，与绝对分电流分开报告。
+
+只有产物净量表和 A 或 mA 电流表时，先查批次输入，再按下文两表格式逐条件读回，并分别保存完整结果。
 
 ```json mcp=chem_compute_campaign_plan_followups case=batch-current-schema
 {"task":{"task_family":"microkinetics","schema":"flow_review"}}

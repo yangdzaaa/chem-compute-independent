@@ -111,6 +111,8 @@ def current_record(result):
                 electron_equivalents=src["electron_equivalents"], warnings=fe["warnings"],
                 missing_products=sorted(set(listed) - measured.keys()),
                 net_consumed_products=fe["net_consumed_products"],
+                net_rate_mol_s={k: n / (end - start) for k, n in measured.items()},
+                efficiency_fraction={k: fe["efficiency_fractions"][k] for k in mean["partial_magnitude_a"]},
                 charge_gap_c=fe["charge_minus_signed_products_c"], current=mean)
 
 
@@ -195,7 +197,7 @@ def combine_phases(liquid, gas, disjoint=None):
                     overlaps.append(dict(match=alias, first=labels[alias], second=dict(phase=phase, name=name)))
             labels[key] = dict(phase=phase, name=name)
             if name in rec["missing_products"]:
-                products[name] = dict(phase=phase, status="unmeasured")
+                products[name] = dict(phase=phase, status="unmeasured", electrons=z)
                 continue
             n, charge = fe["net_amounts_mol"][name], fe["signed_charge_c"][name]
             require(type(z) is int and z > 0 and math.isclose(charge, z * n * fe["faraday_c_per_mol"]),
@@ -224,6 +226,9 @@ def combine_phases(liquid, gas, disjoint=None):
         products = components["liquid"] | components["gas"]
     formed = math.fsum(p["signed_charge_c"] for p in products.values() if p["status"] == "measured")
     complete = all(p["status"] == "measured" for p in products.values())
+    area = left["current"].get("electrode_area")
+    if area and area == right["current"].get("electrode_area"):
+        evidence["electrode_area"] = area
     return dict(condition_id=left["condition_id"], boundary=left["boundary"], window_s=left["window_s"],
                 potential_v=left["potential_v"], potential_scale=left["potential_scale"],
                 charge_source=left["charge_source"], current_trace=trace, absolute_charge_c=q,
@@ -234,14 +239,43 @@ def combine_phases(liquid, gas, disjoint=None):
                 scope="measured_net_formation_only_no_renormalization_or_assignment_of_gap")
 
 
-def compare_currents(first, second):
-    left, right = current_record(receipt(first)), current_record(receipt(second))
+def _phase_record(liquid, gas, proof=None):
+    pair = combine_phases(liquid, gas, proof)
+    rows = pair["products"]
+    duration = pair["window_s"][1] - pair["window_s"][0]
+    partial = {k: v["partial_magnitude_a"] for k, v in rows.items() if v["status"] == "measured"}
+    mean = dict(total_magnitude_a=pair["mean_total_magnitude_a"], partial_magnitude_a=partial,
+                signed_charge_gap_per_s_a=pair["mean_gap_a"], duration_s=duration)
+    area = pair.get("electrode_area")
+    if area:
+        require(area["cm2"] > 0, "need positive electrode areas")
+        mean.update(electrode_area=area, total_magnitude_a_per_cm2=pair["mean_total_magnitude_a"]/area["cm2"],
+                    partial_magnitude_a_per_cm2={k: v/area["cm2"] for k, v in partial.items()})
+    return dict(**pair, polarity=pair["current_trace"]["polarity"], current=mean,
+                charge_gap_c=pair["charge_minus_measured_formation_c"],
+                missing_products=sorted(k for k, v in rows.items() if v["status"] == "unmeasured"),
+                net_consumed_products=sorted(k for k, v in rows.items() if v["status"] == "net_consumption"),
+                net_rate_mol_s={k: v["net_mol"]/duration for k, v in rows.items() if "net_mol" in v},
+                efficiency_fraction={k: rows[k]["efficiency_fraction"] for k in partial},
+                electron_equivalents={k: v["electrons"] for k, v in rows.items()})
+
+
+def compare_currents(first, second, *other_pair, proofs=(None, None)):
+    if other_pair:
+        left = _phase_record(first, second, proofs[0])
+        right = _phase_record(*other_pair, proofs[1])
+        require(all(v["phase"] == right["products"].get(k, {}).get("phase")
+                    for k, v in left["products"].items()), "unmatched collection phases")
+    else:
+        left, right = current_record(receipt(first)), current_record(receipt(second))
     for key in ("boundary", "window_s", "potential_scale", "polarity", "electron_equivalents"):
         require(left[key] == right[key], f"unmatched {key}")
     require(left["condition_id"] != right["condition_id"] and left["charge_source"] != right["charge_source"],
             "select distinct conditions and charge records")
     a, b = left["current"], right["current"]
     same_coverage = left["missing_products"] == right["missing_products"]
+    if other_pair:
+        same_coverage = same_coverage and left["net_consumed_products"] == right["net_consumed_products"]
 
     def delta(unit, area_a=1., area_b=1.):
         x, y = a["partial_magnitude_" + unit], b["partial_magnitude_" + unit]
@@ -251,6 +285,15 @@ def compare_currents(first, second):
                                 if same_coverage else None))
 
     diff = dict(mean_a=delta("a"), charge_gap_c=right["charge_gap_c"] - left["charge_gap_c"] if same_coverage else None)
+    for key in ("net_rate_mol_s", "efficiency_fraction"):
+        diff[key] = {k: right[key][k] - left[key][k] if k in left[key] and k in right[key] else None
+                     for k in left["electron_equivalents"]}
+    for record in (left, right):
+        if not other_pair:
+            record["total_listed_efficiency_fraction"] = (math.fsum(record["efficiency_fraction"].values())
+                if not record["missing_products"] and not record["net_consumed_products"] else None)
+    totals = [r["total_listed_efficiency_fraction"] for r in (left, right)]
+    diff["total_listed_efficiency_fraction"] = totals[1] - totals[0] if None not in totals else None
     if not same_coverage:
         diff["gap_unavailable"] = "different_measured_product_sets"
     area_a, area_b = a.get("electrode_area"), b.get("electrode_area")
@@ -265,7 +308,10 @@ def compare_currents(first, second):
 
 if __name__ == "__main__":
     try:
-        if len(sys.argv) == 4 and sys.argv[1] == "--currents":
+        if len(sys.argv) == 9 and sys.argv[1] == "--currents" and sys.argv[6] == "--disjoint":
+            proofs = [json.loads(Path(p).read_text(encoding="utf-8")) if p != "-" else None for p in sys.argv[7:]]
+            output = compare_currents(*sys.argv[2:6], proofs=proofs)
+        elif len(sys.argv) in (4, 6) and sys.argv[1] == "--currents":
             output = compare_currents(*sys.argv[2:])
         elif len(sys.argv) == 4 and sys.argv[1] == "--phases":
             output = combine_phases(*sys.argv[2:])
@@ -275,7 +321,7 @@ if __name__ == "__main__":
             output = check(*sys.argv[1:])
         else:
             sys.exit("Expected liquid.csv current.csv early.json late.json whole.json OR --currents first.json second.json"
-                     " OR --phases liquid.json gas.json [--disjoint evidence.json]")
+                     " OR --currents liquid1 gas1 liquid2 gas2 [--disjoint proof1 proof2] OR --phases liquid.json gas.json [--disjoint evidence.json]")
         print(json.dumps(output, ensure_ascii=False, allow_nan=False, indent=2))
     except PhaseOverlap as exc:
         print(json.dumps(exc.details, ensure_ascii=False, allow_nan=False, indent=2))
