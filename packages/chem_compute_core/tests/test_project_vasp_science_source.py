@@ -931,3 +931,57 @@ def test_local_static_preview_rechecks_source_and_version_before_writing(project
     retry = _public(case, "advance", execute)
     assert retry["blockers"] == ["new_task_identity_required"]
     assert latest_task(child)["event_id"] == old["event_id"] and old["job_ids"] == ["124"]
+
+
+def test_static_preview_pins_structure_not_cutoff_or_sampling(project):
+    from _mcp_test_helpers import skill_example
+    from project_tasks import latest_task, save_task_event
+
+    server, args, _ = project
+    case = SimpleNamespace(server=server, mode="assist")
+    args, template = scientific_source(args)
+    source = Path(args["project_root"]) / "03_计算" / "Cu111_纯Cu_结构优化_01"
+    source.mkdir(parents=True)
+    for name in ("POSCAR", "CONTCAR", "POTCAR", "OUTCAR"):
+        (source / name).write_bytes((template / name).read_bytes())
+    (source / "INCAR").write_text((template / "INCAR").read_text() + "ENCUT=400\n")
+    grid = b"mesh\n0\nGamma\n2 2 1\n0 0 0\n"
+    (source / "KPOINTS").write_bytes(grid)
+    args.update(task_id="parent", task_family="relax", workdir=str(source), display_name="Cu111_纯Cu_结构优化",
+                remote_name="Cu111_clean_relax", remote_workdir="/scratch/project/calculations/Cu111_clean_relax_01")
+    save_task_event(args, action="submit_intent", result={"status": "submitted", "job_id": "125"})
+    request = skill_example("chem-vasp-real-compute-runbook", "chem_compute_project_advance", case="relax_to_static")
+    request.update(project_root=args["project_root"], task_id="parent", new_task_id="static-next",
+                   new_remote_workdir="/scratch/project/calculations/Cu111_clean_static_01",
+                   parameter_reasons={**STATIC_PARAMETER_REASONS, "ENCUT": "核查截断能对静态结果的影响。",
+                                      "KSPACING": "对照继承网格的优先顺序。"})
+    first = _public(case, "advance", request)
+    assert "ENCUT = 400" in first["incar_preview"]
+    inherited = first["inherited_kpoints"]
+    assert inherited["mesh"] == [2, 2, 1] and inherited["centering"] == "Gamma"
+    assert inherited["sha256"] == hashlib.sha256(grid).hexdigest()
+    pinned = dict(request, expected_static_preview=first["static_preview"])
+    assert _public(case, "advance", pinned)["status"] == "planned"
+    tags = request["stage_incar_overrides"]
+    for execute in (False, True):
+        conflict = _public(case, "advance", dict(pinned, execute=execute,
+                                                 stage_incar_overrides={**tags, "kpoints": [5, 5, 1]}))
+        assert conflict["blockers"] == ["kpoints_not_an_incar_override"]
+        assert conflict["inherited_kpoints"] == inherited and not conflict["submission_performed"]
+    assert not Path(first["next_task"]["workdir"]).exists()
+    assert not latest_task(dict(args, task_id="static-next"))
+
+    revised = dict(pinned, stage_incar_overrides={**tags, "ENCUT": 500, "KSPACING": 0.2})
+    plan = _public(case, "advance", revised)
+    assert plan["static_preview"] == first["static_preview"]
+    assert "ENCUT = 500" in plan["incar_preview"]
+    review = plan["sampling_review"]
+    assert review["effective_source"] == "KPOINTS" and review["mesh"] == [2, 2, 1]
+    assert review["ignored_incar"] == {"KSPACING": "0.2"}
+    prepared = _public(case, "advance", dict(revised, execute=True))
+    assert prepared["status"] == "stage_inputs_prepared" and not prepared["submission_performed"]
+    assert prepared["sampling_review"] == review and prepared["inherited_kpoints"] == inherited
+    folder = Path(prepared["next_task"]["workdir"])
+    assert (folder / "KPOINTS").read_bytes() == grid == (source / "KPOINTS").read_bytes()
+    assert (folder / "INCAR").read_text() == plan["incar_preview"]
+    assert "ENCUT=400" in (source / "INCAR").read_text()

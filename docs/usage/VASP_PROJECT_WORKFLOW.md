@@ -67,6 +67,10 @@ Codex 为每个生效的赋值分析本阶段的计算目的、采用当前数�
 
 优化转静态使用已检查的 CONTCAR，静态转频率使用该静态阶段的 POSCAR。生成前再次核对收集来源、检查使用的文件和原 KPOINTS、POTCAR 身份，变化时不创建下一阶段目录。若本地没有可信 POTCAR，则沿用原远端文件和原 SHA-256，后续准备通过现有复制核验流程检查；原哈希缺失或文件改变时停止。保存的来源与哈希随新任务恢复，不能通过参数清空或替换。预览只返回计划；生成本地输入仍需 `execute=true`，真实提交仍需 `submit_next=true` 和已有执行条件。
 
+复用优化转静态的计划时，保留最后一次预览的完整请求与回执。将回执的 `static_preview` 对象原样放入原请求的 `expected_static_preview`，再次调用同一入口。只复核就保持 `execute=false`；只准备则用 `execute=true, submit_next=false`。若出现 `static_preview_changed`，先对照 `changed_fields` 重新预览。源 CONTCAR 的速度尾部会影响源摘要，不一定影响拟写 POSCAR。
+
+该检查绑定父任务版本和结构，不证明方法相同。用 `incar_preview` 对照继承值和显式的 `stage_incar_overrides.ENCUT`。原 KPOINTS 按字节复制，`inherited_kpoints` 给出摘要和可辨认的规则网格；若有 KSPACING，`sampling_review` 标明它不生效。换网格用已核实的末态和新目录，通过 `chem_compute_project_prepare` 的 `input_bundle_arguments.kpoints` 另行预览，不在 INCAR 中写 KPOINTS。
+
 静态阶段要求明确的 `IBRION=-1`、`NSW=0`、`ISTART=0`、`ICHARG=2`。局部频率要求 `IBRION=5`、`NFREE=2`、正数 POTIM 和非零 NSW，以及明确的全新电子起点。阶段设置由调用方的方法决定，程序不会静默挑选步长、精度或科学参数。
 
 转阶段保留科学检查和输入哈希核对，不自动绑定父作业号。只有用户明确要求 Slurm 依赖时才传入 `scheduler_dependency`。已提交作业的调度条件不会因升级而改变。

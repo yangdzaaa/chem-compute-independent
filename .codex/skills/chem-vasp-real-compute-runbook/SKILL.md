@@ -587,6 +587,10 @@ ISIF 3–8 允许晶胞形状或体积变化，监控按末态晶胞核对冻结
 
 核对 `assessment.input_sha256` 中的 CONTCAR 与 `next_task` 中的 POTCAR 来源。按 `missing_incar_parameter_reasons` 为 `parameter_reasons` 补充逐项中文依据，包括继承参数，填写实际 `vasp_version` 后再预览。确认 `submission_performed=false`。预览不会创建子任务。
 
+保留原请求和最后一次预览回执。先查项目里是否已有同一父任务和版本的静态子任务，别重复建单。要复核计划，用原请求加 `expected_static_preview=回执.static_preview` 整体回传给同一工具，保持 `execute=false, submit_next=false`；不要用 `next_task` 代替原请求。确认准备时才把同一请求的 `execute` 改为 true，仍不提交。遇到 `static_preview_changed` 看 `changed_fields`，重新预览；只变 `source_contcar_sha256` 可能是速度尾部，比较 `planned_poscar_sha256`。
+
+这个检查只锁父版本和结构，不锁方法。看 `incar_preview`：未指定 ENCUT 时沿用父输入已有值，`stage_incar_overrides.ENCUT` 显式覆盖。看 `inherited_kpoints` 的网格、中心、偏移和摘要；网格未知时查原件。该入口复制 KPOINTS，`sampling_review` 会提示 KSPACING 不生效。换网格不能把 KPOINTS 写进 INCAR；另用已核实末态、新目录和 `chem_compute_project_prepare` 的 `input_bundle_arguments.kpoints` 单独预览，并复核方法与来源。
+
 ## 将 VASP 结构交给 QE 或 CP2K 复算单点
 
 确认目标是三维周期、固定晶胞的小体系单点。通过 `md-engine` 的 `md_engine_aimd_run` 复用项目中的 POSCAR 或 CONTCAR。先核对原任务的收敛和末态一致性。下例仅读几何，不要求已有赝势，也不执行计算。

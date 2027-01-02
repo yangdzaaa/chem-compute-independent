@@ -1473,8 +1473,27 @@ class _ProjectVaspActions:
         if destination.exists() or destination.is_symlink():
             raise ValueError("stage_destination_exists")
         from chem_compute_vasp.incar_annotations import normalize_incar_tags
+        from chem_compute_vasp.periodic_sampling import kspacing_review
+        from servers.vasp_input_compiler import observed_kpoints_mesh
 
         updates = normalize_incar_tags(values.get("stage_incar_overrides", {}))
+        grid_path = input_directory / "KPOINTS"
+        grid_bytes = grid_path.read_bytes()
+        digest = hashlib.sha256(grid_bytes).hexdigest()
+        if digest != assessment["input_sha256"][str(grid_path)]:
+            raise ValueError("assessed_stage_parameters_changed:KPOINTS")
+        try:
+            grid = observed_kpoints_mesh(grid_bytes.decode("utf-8"))
+        except (ImportError, ValueError, IndexError, TypeError, ArithmeticError):
+            grid = {"mesh": None, "centering": None, "shift": None}
+        sampling = {"inherited_kpoints": {"sha256": digest, **grid}}
+        if "KPOINTS" in updates:
+            return {
+                "status": "blocked", "blockers": ["kpoints_not_an_incar_override"],
+                "next_step": "此入口继承原 KPOINTS。如需更换网格, 请用新目录和已核实的末态结构"
+                             "另行预览 chem_compute_project_prepare 的 input_bundle_arguments.kpoints。",
+                **sampling, "submission_performed": False,
+            }
         incar_bytes = (input_directory / "INCAR").read_bytes()
         if (
             hashlib.sha256(incar_bytes).hexdigest()
@@ -1501,11 +1520,14 @@ class _ProjectVaspActions:
             parameter_sources={name.upper(): "explicit" for name in updates},
             vasp_version=values.get("vasp_version"),
         )
+        if review := kspacing_review(incar, grid):
+            sampling["sampling_review"] = review
         missing = list(missing_task_parameter_reasons(incar, values.get("parameter_reasons")))
         if missing and values.get("execute") is True:
             return {
                 "status": "blocked",
                 "blockers": ["missing_incar_parameter_reasons"],
+                **sampling,
                 "assessment": assessment,
                 "incar_preview": annotated_incar,
                 "missing_incar_parameter_reasons": missing,
@@ -1515,7 +1537,7 @@ class _ProjectVaspActions:
         data = {
             "POSCAR": geometry.read_bytes(),
             "INCAR": annotated_incar.encode("utf-8"),
-            "KPOINTS": (input_directory / "KPOINTS").read_bytes(),
+            "KPOINTS": grid_bytes,
         }
         if hashlib.sha256(data["POSCAR"]).hexdigest() != assessment["input_sha256"][str(geometry)]:
             raise ValueError("assessed_stage_geometry_changed")
@@ -1647,6 +1669,7 @@ class _ProjectVaspActions:
                 "assessment": assessment,
                 "next_task": next_values,
                 **preview,
+                **sampling,
                 **({"warnings": [warning]} if warning else {}),
                 "incar_preview": annotated_incar,
                 "missing_incar_parameter_reasons": missing,
@@ -1672,6 +1695,7 @@ class _ProjectVaspActions:
             )
         result = {
             "status": "stage_inputs_prepared",
+            **sampling,
             "assessment": assessment,
             "next_task": next_values,
             **({"warnings": [warning]} if warning else {}),
@@ -2218,7 +2242,7 @@ def _project_vasp_action_tools(actions):
         ),
         ToolSpec(
             "chem_compute_project_advance",
-            "Assess collected outputs and prepare/optionally submit the next static or local-frequency stage. "
+            "从优化末态预览静态单点输入。Assess collected outputs and prepare/optionally submit the next static or local-frequency stage. "
             "For a planned static, compare static_preview parent IDs and planned_poscar_sha256 "
             "with existing child records before preparing. Pass static_preview unchanged as expected_static_preview "
             "to pin the reviewed parent and geometry. local_workdir is not a retained transfer. "
@@ -2231,7 +2255,12 @@ def _project_vasp_action_tools(actions):
                     "new_remote_workdir": {"type": "string"},
                     "source_dir": {"type": "string"},
                     "stage": {"type": "string", "enum": ["relax", "static"]},
-                    "stage_incar_overrides": {"type": "object"},
+                    "stage_incar_overrides": {
+                        "type": "object",
+                        "description": "INCAR only. ENCUT overrides the parent value; inspect incar_preview. "
+                                       "This stage copies KPOINTS unchanged. Check inherited_kpoints; KSPACING "
+                                       "does not override it. For a new mesh preview a separate input bundle.",
+                    },
                     "expected_static_preview": {
                         "type": "object",
                         "description": "Copy the entire static_preview from execute=false. Re-preview on any "
