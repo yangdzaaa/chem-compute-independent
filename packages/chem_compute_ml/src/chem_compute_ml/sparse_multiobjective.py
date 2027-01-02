@@ -569,13 +569,19 @@ def _evaluate(
         if show:
             partition = f"fold:{predictions[indices[0]]['fold']}"
             equations[partition] = dict(_ridge_equation(model, x[mask], x[indices], values), training_count=int(mask.sum()))
+        # A held family can be just another facet of a fitted element.
+        # Count only labels actually present in this layer and training fold.
+        fold_states = training_element_states(s.element for s, keep in zip(train, mask, strict=True) if keep)
         for i, value in zip(indices, values, strict=True):
-            predictions[i]["ridge_prediction"] = float(value)
+            predictions[i].update(
+                ridge_prediction=float(value),
+                training_element_status=fold_states.get(train[i].element, "unknown"),
+            )
     if held or blank:
         model = make_pipeline(StandardScaler(), Ridge(alpha=1.0)).fit(x, y)
+        states = training_element_states(s.element for s in train)
     if blank:
         # Separate these outright from held predictions, residuals and observed pairs.
-        states = training_element_states(s.element for s in train)
         ridge = model.predict(np.asarray([vectors[s.sample_id] for s in blank]))
         report["unlabelled"] = {
             s.sample_id: dict(candidates[s.sample_id], ridge_prediction=float(value),
@@ -588,9 +594,11 @@ def _evaluate(
         values = model.predict(held_x)
         if show:
             equations["test"] = dict(_ridge_equation(model, x, held_x, values), training_count=len(train))
+        test_elements = {s.sample_id: s.element for s in test}
         for r, value in zip(held, values, strict=True):
             sid = r["sample_id"]
             r.update(
+                element=test_elements[sid], training_element_status=states.get(test_elements[sid], "unknown"),
                 group=groups[sid], label=obs[sid].label, baseline_prediction=median(y),
                 ridge_prediction=float(value),
             )
@@ -602,6 +610,15 @@ def _evaluate(
             r["paired_label"] = low[sid].label
     oof = _errors(predictions, layer)
     independent = _errors(held, layer)
+    for summary, records in ((oof, predictions), (independent, held)):
+        if not records:
+            continue
+        transfer = {}
+        for status in ("seen", "unseen", "unknown"):
+            subset = [r for r in records if r["training_element_status"] == status]
+            elements = sorted({r["element"] for r in subset if r["element"]})
+            transfer[status] = dict(rows=len(subset), elements=elements)
+        summary["element_transfer"] = transfer
     reasons = _assess(layer, oof, independent)
     if calibrate:
         support = {k: v for k, v in fitted["calibration"].items() if k != "tests"}

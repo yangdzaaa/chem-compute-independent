@@ -199,6 +199,25 @@ def test_median_ridge_and_group_error_recompute_on_unequal_families(panel):
     assert "insufficient_independent_test_groups" in layer["reasons"]
 
 
+def test_element_transfer_uses_only_fold_labels(panel, call):
+    # Cu has a second training facet, but only in the low layer.
+    for subject, element in zip(panel["subjects"], ["Cu", "Ag", "Cu", "Fe", "Ni", "Zn", "Cu", "Pt"], strict=True):
+        subject["element"] = element
+    for subject in panel["subjects"][6:]:
+        subject["split"] = "test"
+    layers = call(panel)["receipt"]["layers"]
+    low, high = layers["low"], layers["high"]
+    assert low["oof"]["element_transfer"]["seen"] == dict(rows=2, elements=["Cu"])
+    assert high["oof"]["element_transfer"]["seen"]["rows"] == 0
+    assert low["test"]["element_transfer"]["seen"] == dict(rows=1, elements=["Cu"])
+    assert low["test"]["element_transfer"]["unseen"] == dict(rows=1, elements=["Pt"])
+    assert high["test_predictions"][0]["training_element_status"] == "seen"
+    # Missing declarations cannot establish novelty.
+    panel["subjects"][0].pop("element")
+    low = call(panel)["receipt"]["layers"]["low"]
+    assert low["test"]["element_transfer"]["unknown"] == dict(rows=1, elements=["Pt"])
+
+
 def test_calibration_uses_only_reserved_groups_and_replays(panel, call):
     for i, subject in enumerate(panel["subjects"]):
         subject.update(element="Cu", species="O")
