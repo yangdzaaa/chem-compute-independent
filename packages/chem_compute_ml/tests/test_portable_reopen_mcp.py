@@ -610,4 +610,8 @@ def test_discover_sparse_adsorption_completion_without_server(monkeypatch):
     for query in ("陌生金属先测哪些吸附能?", "中间体缺数据,晶面怎么补算?"):
         summary = find(query)[tool]
         assert "sparse_multiobjective_v1" in summary and "预算" in summary
+    for query in ("吸附能模型换个新金属还能用吗?", "留一金属交叉验证", "同种金属不同晶面算不算独立验证?"):
+        found = find(query)
+        assert next(iter(found)) == tool
+        assert all(x in found[tool] for x in ("按金属分组", "element_transfer", "sparse_multiobjective_v1"))
     assert tool not in find("金属材料的声子频率怎么求?")

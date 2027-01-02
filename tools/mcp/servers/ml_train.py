@@ -318,8 +318,9 @@ def tools() -> list[ToolSpec]:
         ToolSpec(
             name="ml_train_evaluate_predictions",
             description=(
-                "金属晶面吸附能补算: sparse_multiobjective_v1 按预算补齐缺项。不按活性排名。 "
-                "已有模型 predict_grouped_v1: artifact={receipt_path,expected_file_sha256}。分组留出 grouped_parity_v1。 "
+                "CHON 吸附能预测: sparse_multiobjective_v1 按金属分组,查 element_transfer。按预算补算。 "
+                "已有模型 predict_grouped_v1 artifact={receipt_path,expected_file_sha256}。grouped_parity_v1。 "
+                "分组留出图用 grouped_parity_v1。 "
                 "稀疏多目标加 layer。预测需 expected_sha256、features、candidates。归档公式配具名带单位 CSV 可省 features。 "
                 "预测两行或整表均可重开模型不重训。对已保存的随机森林仅在指定 local_sample_ids 时计算局部解释。"
                 "已保存模型的候选预测与结构复核按样本核对 predictions 和 domain。最差样本请查留组误差。 "
@@ -530,7 +531,10 @@ def tools() -> list[ToolSpec]:
                 " Supply budget={cost_unit,total,spent,reserved}"
                 " for refreshed charges; retry_failed releases explicit failures only across all targets."
                 " multiobjective_matrix_v1 binds several measured targets to the same matrix and held-out identities. "
-                " 催化剂新元素外推须按金属留出。用 needs_labels 区分 C/H/O/N 描述符和中间体缺项。"
+                " 催化剂新元素外推须按金属留出。预测未见金属的吸附能,检验训练模型的泛化: 留一金属交叉验证时,同种金属跨晶面不是对新金属的独立验证。"
+                "单金属体系用相同 material_id 关联该金属所有晶面和位点,声明 element,整体留出。逐层核对 oof 和 test 的"
+                " element_transfer;seen 是已见元素,unknown 不能证明未见。金属吸附能补算不按活性排名。"
+                "用 needs_labels 区分 C/H/O/N 描述符和中间体缺项。"
                 "completion.selected 只列训练组可负担的整套补算。勿挪用留出集或把缺值填零。"
                 " To review a saved sparse panel after returns, including an unevaluable model, send only "
                 "operation=sparse_multiobjective_v1, previous_panel={receipt_path,expected_file_sha256}, "
