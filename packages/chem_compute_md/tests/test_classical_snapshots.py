@@ -444,3 +444,15 @@ def test_find_hydrogen_threshold_and_archived_pair(router):
         assert names(query)[0] == TOOL
     for query in ("催化剂和表面的相互作用能怎么求\uff1f", "氢键氢键", "前后两个季度的用水量差多少\uff1f"):
         assert TOOL not in names(query)
+
+
+def test_find_water_cluster_receipt_workflow(router):
+    from mcp_router_catalog import chem_compute_list_tools
+
+    for query in ("中心水与周围水相互作用多强", "水簇相互作用能", "冻结水簇"):
+        first = chem_compute_list_tools(dict(query=query))["tools"][0]
+        assert first["name"] == TOOL
+        assert "frozen-water-environment.md" in first["description"]
+    for query in ("中心原子磁矩", "晶簇形成能"):
+        rows = chem_compute_list_tools(dict(query=query))["tools"]
+        assert TOOL not in [row["name"] for row in rows]
