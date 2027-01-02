@@ -243,7 +243,7 @@ def _check_import_split(report, frame, split):
 
 
 def import_aimd_labels(
-    report, bindings, *, energy_reference, expected_manifest=None, previous=None
+    report, bindings, *, energy_reference, expected_manifest=None, previous=None, standalone=False
 ):
     """Recheck accepted geometry and mapping. Source hashes are declarations from upstream."""
     import numpy as np
@@ -276,6 +276,7 @@ def import_aimd_labels(
         planned = None
     frames = []
     surface_contract = (report.get("mlp_lineage") or {}).get("qe_surface_contract")
+    rejected = list(report["rejected"])
     qualifiers = {k: v for k, v in report.items() if k != "status"}
     for row in accepted:
         frame_id, frame, label = row["frame_id"], row["frame"], row["label"]
@@ -297,19 +298,29 @@ def import_aimd_labels(
             or _aimd_digest({"geometry": frame["geometry"], "source": source}) != frame_id
         ):
             raise MlpError("aimd_frame_identity_mismatch", frame_id)
-        if (
-            # Only the label calculation supplies training targets. A stopped
-            # source trajectory may still have a valid fresh single point.
+        # Standalone label files have not gone through MD's accepted/rejected
+        # partition. Keep their bindings for identity checks, never their failed forces.
+        failed = standalone and planned is not None and label["scf_status"] in ("failed", "unknown")
+        metadata = label
+        if failed:
+            metadata = label.copy()
+            status = metadata.pop("scf_status")
+            native = metadata.pop("scf", status)
+            if native == "limit_reached":
+                native = "failed"
+            if native != status or metadata.pop("electronic_converged", False) is not False:
+                raise MlpError("aimd_label_method_or_scf_mismatch", frame_id)
+        elif (
             label["scf_status"] != "converged"
             or label.get("scf", "converged") != "converged"
             or label.get("electronic_converged", True) is not True
-            or label["method_ref"] != report["method_ref"]
-            or label["energy_kind"] != report["energy_kind"]
         ):
+            raise MlpError("aimd_label_method_or_scf_mismatch", frame_id)
+        if label["method_ref"] != report["method_ref"] or label["energy_kind"] != report["energy_kind"]:
             raise MlpError("aimd_label_method_or_scf_mismatch", frame_id)
         _check_import_split(report, frame, binding.split)
         bound = binding.model_dump()
-        for record in (qualifiers, row, frame, label):
+        for record in (qualifiers, row, frame, metadata):
             check_label_binding(record, bound)
         if not finite_json_number(label["energy_ev"]):
             raise MlpError("aimd_label_invalid_energy", frame_id)
@@ -337,6 +348,12 @@ def import_aimd_labels(
         if artifact_ref is not None and artifact_ref.get("sha256") != artifact_sha:
             raise MlpError("aimd_label_source_digest_mismatch", frame_id)
         geometry, forces = _verify_label(frame, label, row["mapped_forces_ev_per_angstrom"])
+        if failed:
+            if not re.fullmatch(r"[0-9a-f]{64}", artifact_sha):
+                raise MlpError("aimd_label_source_digest_mismatch", frame_id)
+            rejected.append(dict(frame_id=frame_id, task_ref=label["task_ref"], artifact_sha256=artifact_sha,
+                                 reason="label SCF convergence required", scf_status=label["scf_status"]))
+            continue
         if not all(geometry.pbc) and (evidence_kind == "native" or surface_contract is not None):
             _surface_contract(label, surface_contract)
         elif all(geometry.pbc) and surface_contract is not None:
@@ -410,12 +427,11 @@ def import_aimd_labels(
         ):
             raise MlpError("aimd_native_stress_value_mismatch", frame_id)
         frames.append(resolved.model_dump(mode="json"))
-    rejected = report["rejected"]
     missing = set(report["missing_frame_ids"])
     rejected_ids = {row["frame_id"] for row in rejected}
     if (
         len(rejected_ids) != len(rejected)
-        or set(ids) & (missing | rejected_ids)
+        or {frame["frame_id"] for frame in frames} & (missing | rejected_ids)
         or missing & rejected_ids
     ):
         raise MlpError("conflicting_aimd_label_status")

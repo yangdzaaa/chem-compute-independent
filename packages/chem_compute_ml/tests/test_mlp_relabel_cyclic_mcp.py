@@ -57,3 +57,49 @@ def test_cyclic_relabel_history_and_holdout(tmp_path: Path) -> None:
         combined = manifest(segments=[first, second, charged])
         assert len(combined["frames"]) == 4 and combined["excluded_duplicate_or_previously_planned"] == 2
         assert sorted(frame["electronic_state"]["charge"] for frame in combined["frames"]) == [0, 0, 2, 2]
+
+
+def test_mixed_single_points_and_outstanding_retry(tmp_path: Path) -> None:
+    from packages.chem_compute_ml.tests.test_mlp_workflow import _label, _source
+
+    segment, _ = _segment(tmp_path / "pair.json", 0)
+    budget = dict(max_candidates=2, budget=2, cost_per_label=1, cost_unit="fixture")
+    plan = dict(operation="plan_relabel", segments=[segment], budget=budget)
+    with _server(tmp_path) as ml:
+        first = ml(plan)["receipt"]
+        a, b = ml(dict(operation="inspect", receipt=first, section="manifest_frames"))["value"]["items"]
+        labels = [_label(a, 0), _label(b, 1)]
+        for label in labels:
+            # _label wraps the reversed pair by 9 Å; this segment's cell is 8 Å.
+            label["positions_angstrom"][0][0] -= 1
+        labels[1]["scf_status"] = "failed"
+        files = [_source(tmp_path / f"label{i}.json", label) for i, label in enumerate(labels)]
+        bindings = [dict(split="train", **{k: row[k] for k in (
+            "frame_id", "trajectory_id", "parent_id", "electronic_state",
+        )}) for row in (a, b)]
+        feedback = dict(method_ref=labels[0]["method_ref"], energy_kind=labels[0]["energy_kind"], labels=files)
+        request = dict(operation="import_aimd", feedback_plan=first, energy_reference="fixture",
+                       bindings=bindings, single_point_feedback=feedback)
+        pending = ml(request)
+        assert pending["status"] == "partial" and pending["frames_count"] == 1
+        assert pending["rejected"][0]["frame_id"] == b["frame_id"]
+        valid, = ml(dict(operation="inspect", receipt=pending["receipt"], section="frames"))["value"]["items"]
+        assert valid["frame_id"] == a["frame_id"] and valid["forces"] == labels[0]["forces_ev_per_angstrom"][::-1]
+        retry = dict(plan, previous_plans=[first], retry_feedback=pending["receipt"], budget=dict(budget, budget=1))
+        second = ml(retry)
+        assert second["manifest"]["planned_cost"] == 1
+        assert second["manifest"]["retry_feedback_counts"]["selected_from_rejected"] == 1
+        queued = second["receipt"]
+        assert ml(request)["receipt"] == pending["receipt"]
+        assert ml(retry)["reused"]
+        assert ml(dict(retry, previous_plans=[queued, first]))["manifest"]["planned_cost"] == 0
+        # A failure of the retry itself releases its own reservation, not a sibling's.
+        failed = ml(dict(request, feedback_plan=queued, bindings=bindings[1:],
+                         single_point_feedback=dict(feedback, labels=files[1:])))
+        again = ml(dict(retry, previous_plans=[first, queued], retry_feedback=failed["receipt"]))
+        assert again["manifest"]["retry_feedback_counts"]["selected_from_rejected"] == 1
+        fixed = _source(tmp_path / "fixed.json", dict(labels[1], scf_status="converged", artifact_sha256="c"*64))
+        done = ml(dict(request, previous_import=pending["receipt"], bindings=bindings[1:],
+                       single_point_feedback=dict(feedback, labels=[fixed])))
+        assert done["status"] == "ok" and done["frames_count"] == 2
+        assert ml(dict(retry, retry_feedback=done["receipt"]))["manifest"]["planned_cost"] == 0

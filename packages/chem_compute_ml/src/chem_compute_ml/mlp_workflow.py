@@ -895,6 +895,7 @@ def _perform(
                 energy_reference=operation.energy_reference,
                 expected_manifest=manifest,
                 previous=previous,
+                standalone=feedback is not None,
             )
         case FitOperation():
             options = operation.settings.model_dump(mode="json")
@@ -1086,6 +1087,15 @@ def _perform(
                     raise MlpError("mlp_retry_frames_missing_from_plan")
                 if active_models != prior_models:
                     retry_frames = [_without_stale_disagreement(row, prior_models) for row in retry_frames]
+                # Only release reservations in the failed attempt's own history.
+                # A newer plan containing this ID is still outstanding, even if
+                # the original feedback is replayed with the plans reordered.
+                history = {digest(item): item for item in priors}
+                ancestor = feedback["feedback_manifest_sha256"]
+                while ancestor in history:
+                    ancestor = history.pop(ancestor).get("retry_of_manifest_sha256")
+                reserved = {r["frame_id"] for item in history.values() for r in item["frames"]}
+                retry_frames = [r for r in retry_frames if r["frame_id"] not in reserved]
                 retry_accepted = feedback["frames"]
             segments = [
                 _result_envelope(receipts[ref], "dynamics") for ref in operation.segments
@@ -1118,6 +1128,7 @@ def _perform(
             )
             if operation.retry_feedback is not None:
                 selected = {row["frame_id"] for row in manifest["frames"]}
+                manifest["retry_of_manifest_sha256"] = feedback["feedback_manifest_sha256"]
                 manifest["retry_feedback_counts"] = {
                     "accepted_in_prior_round": len(retry_accepted),
                     "missing_in_prior_round": len(retry_missing),
@@ -1757,7 +1768,7 @@ def run_mlp_workflow(arguments, *, project: Path):
         ):
             request_data["neb_version"] = NEB_VERSION
         if isinstance(operation, PlanOperation):
-            request_data["relabel_eligibility_revision"] = 1
+            request_data["relabel_eligibility_revision"] = 2 if operation.retry_feedback else 1
         if isinstance(operation, NebOperation):
             # Keep v2 checkpoints restorable while refreshing old summaries.
             request_data["neb_endpoint_force_revision"] = 1
