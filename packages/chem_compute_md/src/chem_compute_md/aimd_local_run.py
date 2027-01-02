@@ -28,6 +28,7 @@ from .aimd_cp2k_input import thermostat_matches
 from .aimd_engine_run import _log, inspect_engine_run
 from .aimd_local_input import (
     Digest,
+    Mesh,
     Parameters,
     PathText,
     Protocol,
@@ -124,7 +125,18 @@ class QeGapPair(Parameters):
     reference: Continuation
 
 
+class QeMeshPreview(Parameters):
+    mesh: Mesh
+    upf_paths: dict[str, PathText] = Field(
+        max_length=16, description="Map every staged name (e.g. B.upf) to a project UPF matching the sealed hash.",
+    )
+
+
 class QeGapScan(Parameters):
+    preview: QeMeshPreview | None = Field(
+        default=None, description="Read-only paired prepare preview from the final verified row. "
+        "Supply one denser common mesh with unchanged offsets and project UPF paths. No execution.",
+    )
     pairs: list[QeGapPair] = Field(
         min_length=1, max_length=32,
         description="Coarse to fine, pinned same-grid current minus reference, fixed poses across grids. "
@@ -1288,6 +1300,42 @@ def _execute(
     )
 
 
+def _gap_preview(project, scan, report, read_attempt, check_path):
+    from .aimd_qe_mesh import refinement_protocol
+
+    unavailable = dict(status="unavailable", execution_performed=False)
+    if "mesh_followup" not in report:
+        return unavailable | dict(reason="review_gap_scan_evidence_first")
+    mesh, base = scan.preview.mesh, report["rows"][-1]["mesh"]
+    if mesh == base or any(n < old for n, old in zip(mesh, base, strict=True)):
+        return unavailable | dict(reason="not_strict_mesh_refinement")
+    results = {}
+    for role in ("current", "reference"):
+        pin = getattr(scan.pairs[-1], role)
+        try:
+            record = read_attempt(pin)
+            if record.get("receipt_sha256") != pin.receipt_sha256 or record.get("state") != "finished":
+                raise ValueError("source_attempt_changed")
+            raw = _read(Path(record["attempt_path"]) / _DECK, _LIMIT)
+            protocol = refinement_protocol(record, raw, scan.preview, _physics_identity)
+            prepare = Prepare(project_root=str(project), operation="prepare", protocol=protocol)
+            deck, _, digest, _ = _plan(project, prepare, check_path)
+        except ValidationError as exc:
+            return unavailable | dict(role=role, reason=exc.errors(include_input=False)[0]["msg"])
+        except (ValueError, OSError, KeyError, IndexError, StopIteration, AssertionError) as exc:
+            return unavailable | dict(role=role, reason=str(exc)[:400])
+        results[role] = dict(
+            source=pin.model_dump(mode="json"), input_sha256=digest, input_text=deck,
+            prepare_arguments=prepare.model_dump(mode="json", exclude_none=True),
+        )
+    return dict(
+        status="prepared", execution_performed=False, mesh=mesh, upf_binding="matched_both_attempts",
+        scope="One requested mesh, not a convergence prediction. Recheck each prepare_arguments with prepare "
+              "and compare input_sha256. No executable or calculation verified by this preview.",
+        **results,
+    )
+
+
 def local_aimd_run(arguments, *, check_path, qe_source_mobility=None):
     """Prepare, start once, or observe one fixed-input attempt."""
     try:
@@ -1345,6 +1393,10 @@ def local_aimd_run(arguments, *, check_path, qe_source_mobility=None):
                 current["qe_gap_scan"] = compare_gap_scan(
                     scan, request, read_attempt, lambda record: _read(Path(record["attempt_path"]) / _DECK, _LIMIT)
                 )
+                if scan.preview:
+                    current["qe_gap_scan"]["mesh_preview"] = _gap_preview(
+                        project, scan, current["qe_gap_scan"], read_attempt, check_path
+                    )
             if reference := request.compare_qe_to:
                 from .aimd_qe_mesh import compare_configurations, compare_meshes
 

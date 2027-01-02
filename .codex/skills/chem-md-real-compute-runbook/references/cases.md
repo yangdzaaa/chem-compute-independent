@@ -44,6 +44,8 @@ CP2K 恒温示例沿用下方 `local-aimd-prepare` 的 H₂，按本机版本填
 
 `mesh_followup.minimum_additional_pairs` 是**按原顺序追加时最早可能满足末三组规则**的配对数下界，不是作业数或误差保证。上例末两组相差 1.785 meV/胞，追加一对仍会保留这两组，所以 1 meV 目标至少再需两对，2 meV 目标在当前窗口不需追加。看 `reusable_tail_rows_1based`（从 1 编号）；先找已有更密网格的同设置两态结果，只补缺失构型，每添一对即重查。真空轴不加密。缺件或错配时先修复，不按缺项猜补算数。
 
+只预览下一对时，在 `qe_gap_scan` 内加 `"preview":{"mesh":[5,3,1],"upf_paths":{"B.upf":"B.upf","N.upf":"N.upf","H.upf":"H.upf"}}`。这是从 4×2×1 加密的示例，不是推荐精度。按末对封存文件名逐项指定项目内 UPF 路径，两态须命中原哈希。读取 `mesh_preview`：仅当 `status="prepared"` 时，将 `current` 与 `reference` 的 `prepare_arguments` 分别原样传给本工具，对照各自 `input_sha256`、输入文本、坐标和 k 点。这是只读预览，不是执行。若缺项目 UPF、原输入不能精确重建或有 VASP 来源映射待保留，查 `reason` 并沿原协议准备，不用其他赝势代替；旧能差仍可查。
+
 网格检查不能判断截断误差。`cutoff_review` 标记未测试，给出可复用的末组行号与输入中的 ecutwfc、ecutrho（Ry）。要单独看截断敏感性，在该网格找一对较高截断的同构型记录，保持赝势、偏移及其他方法不变，记录两项截断如何调整。用 `compare_qe_to.kind="configuration"` 分别核对两组有符号能差，统一单位后相减；不要混入网格序列。一次对照不是截断收敛证明。
 
 回读 QE 展宽单点，先在 `md_analysis_aimd` 的 `inspect_engine_run` 查看 `log.qe_smearing`；归档后 `frame` 和 `label` 中的 `qe_smearing` 区分输入 `input_degauss_ry` 与输出原文 `stdout.width_ry`。例如 `0.02004` 和 `0.0200` 只在打印精度内相容，不等于两个输入的展宽相同。未核实（`unverified`）时查原始输入或 XML；冲突（`conflict`）时保留诊断帧，核对文件配对后再导出 `electronic_free_energy_ev` 标签。旧缓存提示 `parser_refresh_from_segment` 时按原始文件用 `replace_changed_suffix=true` 刷新。

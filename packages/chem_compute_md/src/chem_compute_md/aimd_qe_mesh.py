@@ -315,6 +315,52 @@ def _gap_row(pair, read_attempt, read_deck):
     return row
 
 
+def refinement_protocol(record, raw, preview, series_identity):
+    """Recover only a round-trippable local single point. Never infer the user's UPF paths."""
+    from ase.io.espresso import get_atomic_species
+
+    from .aimd_local_input import Protocol, render
+
+    point = record["parsed_trajectory"]["qe_single_point"]
+    sampling = point["declared_sampling"]
+    source = _configuration(record, raw)
+    if record.get("qe_source_mobility"):
+        raise ValueError("reuse_original_vasp_geometry_to_preserve_source_map")
+    if set(preview.upf_paths) != set(source["potential_sha256"]):
+        raise ValueError("provide_exact_upf_paths_for_sealed_species")
+    cards = get_atomic_species(raw.decode().splitlines(), len(source["composition"]))
+    kinds = {
+        symbol: dict(mass_amu=mass, potential=dict(path=preview.upf_paths[name],
+                                                 sha256=source["potential_sha256"][name]))
+        for symbol, mass, name in cards
+    }
+    flags = point["periodic_boundary_flags"]
+    cutoffs = source["input_cutoffs_ry"]
+
+    def build(mesh):
+        if grid := sampling.get("vasp_kpoints"):
+            settings = dict(vasp_kpoints=dict(grid, mesh=mesh))
+        else:
+            strategy = sampling["strategy"]
+            settings = dict(kpoints=mesh, kpoints_strategy="gamma" if strategy == "gamma-only" else strategy)
+        return Protocol(
+            task="single_point", method_ref=record["ingest_segment"]["method_ref"],
+            expected_version=record["reported_version"],
+            geometry=dict(symbols=source["symbols"], positions_angstrom=source["positions_angstrom"],
+                          cell_angstrom=source["cell_angstrom"], periodic_boundary_flags=flags),
+            method=dict(engine="qe", kinds=kinds, cutoff_ry=cutoffs["ecutwfc"],
+                        density_cutoff_ry=cutoffs["ecutrho"], **settings),
+        )
+
+    old = build(sampling["mesh"])
+    if render(old)[0].encode() != raw or series_identity(old, mesh_series=True) != point["series_sha256"]:
+        raise ValueError("original_protocol_required_for_exact_replay")
+    refined = build(preview.mesh)
+    if refined.method.sampling(flags)["offsets"] != sampling["offsets"]:
+        raise ValueError("refinement_would_change_grid_offsets")
+    return refined
+
+
 def _gap_followup(rows, tolerance):
     """Earliest possible passing window when appending pairs, without predicting any energy."""
     # Any older outlier still inside the terminal window prevents a pass.

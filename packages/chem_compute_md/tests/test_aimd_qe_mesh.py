@@ -261,3 +261,69 @@ def test_public_paw_pbe_components_require_the_whole_qe_tuple():
     for other in ("SLA PW PSX PSC", "SLA PW RPB PBC", "SLA PW PBX", "SLA PW PBX PBC extra"):
         with pytest.raises(ValueError, match="PBE pseudopotential"):
             check(other)
+
+
+def test_gap_preview_reuses_sealed_pair_and_checks_both_before_offering_prepare(tmp_path):
+    import hashlib
+
+    from chem_compute_md.aimd_local_input import render
+    from chem_compute_md.aimd_local_run import (
+        QeGapScan,
+        _gap_preview,
+        _physics_identity,
+        local_aimd_run,
+    )
+
+    pseudo = tmp_path / "helium.upf"
+    pseudo.write_bytes(b'<PP_HEADER element="He" functional="PBE"/>')
+    digest = hashlib.sha256(pseudo.read_bytes()).hexdigest()
+    records, pins = {}, {}
+    for i, role in enumerate(("current", "reference")):
+        protocol = Protocol(
+            task="single_point", expected_version="6.7", method_ref="test",
+            geometry=dict(symbols=["He"], positions_angstrom=[[1, 2, 3 + i]], cell_angstrom=np.eye(3)*6,
+                          periodic_boundary_flags=[True, False, True]),
+            method=dict(engine="qe", cutoff_ry=40, density_cutoff_ry=200, kpoints=[2, 1, 2],
+                        kpoints_strategy="monkhorst-pack",
+                        kinds={"He": dict(mass_amu=4, potential=dict(path=pseudo.name, sha256=digest))}),
+        )
+        raw = render(protocol)[0].encode()
+        directory = tmp_path / role
+        directory.mkdir()
+        (directory / "aimd.in").write_bytes(raw)
+        pins[role] = dict(run_id=role, receipt_sha256=str(i)*64)
+        records[role] = dict(
+            **pins[role], attempt=1, attempt_path=str(directory), state="finished",
+            reported_version="6.7", ingest_segment=dict(method_ref="test"), executable=dict(sha256="e"*64),
+            output_artifacts={"aimd.in": dict(sha256=hashlib.sha256(raw).hexdigest()), "He.upf": dict(sha256=digest)},
+            parsed_trajectory=dict(qe_single_point=dict(
+                declared_sampling=protocol.method.sampling(protocol.geometry.periodic_boundary_flags),
+                periodic_boundary_flags=protocol.geometry.periodic_boundary_flags,
+                series_sha256=_physics_identity(protocol, mesh_series=True),
+            )),
+        )
+
+    def preview(mesh):
+        scan = QeGapScan(pairs=[pins], tolerance_mev_per_cell=1,
+                         preview=dict(mesh=mesh, upf_paths={"He.upf": pseudo.name}))
+        report = dict(rows=[dict(mesh=[2, 1, 2])], mesh_followup={})
+        return _gap_preview(tmp_path, scan, report, lambda pin: records[pin.run_id], lambda _: None)
+
+    result = preview([4, 1, 2])
+    assert result["status"] == "prepared" and not result["execution_performed"]
+    for i, role in enumerate(pins):
+        args = result[role]["prepare_arguments"]
+        assert args["operation"] == "prepare"
+        assert args["protocol"]["geometry"]["positions_angstrom"] == [[1, 2, 3+i]]
+        prepared = local_aimd_run(args, check_path=lambda _: None)
+        assert prepared["input_sha256"] == result[role]["input_sha256"]
+        assert "4 1 2  1 0 1" in prepared["input_text"]
+    assert "vacuum_axis_b" in preview([4, 2, 2])["reason"]
+    assert preview([3, 1, 2])["reason"] == "refinement_would_change_grid_offsets"
+    assert preview([4, 1, 1])["reason"] == "not_strict_mesh_refinement"
+    pseudo.write_bytes(pseudo.read_bytes()+b"\n")
+    assert "SHA-256" in preview([4, 1, 2])["reason"]
+    pseudo.write_bytes(pseudo.read_bytes()[:-1])
+    records["reference"]["parsed_trajectory"]["qe_single_point"]["series_sha256"] = "0"*64
+    failed = preview([4, 1, 2])
+    assert failed["role"] == "reference" and "current" not in failed
