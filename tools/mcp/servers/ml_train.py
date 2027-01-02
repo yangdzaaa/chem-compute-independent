@@ -434,6 +434,8 @@ def tools() -> list[ToolSpec]:
                 "collection event refs, not latest task names. With unavailable='project_tasks', pass result_refs={} "
                 "to locate current collection refs before review. "
                 "Review parsed settings; bind expected_settings_hash and confirmed_valid_ids before comparison."
+                " Inspect observed_miss_relaxation_previews for original geometry, static XML evidence and "
+                "a separate read-only VASP relaxation preview_call for each observed challenger."
                 " Optional validation_follow_up={remaining_slots,unavailable} previews unfinished checks first, "
                 "then targeted same-stratum misses separately from training and the original sample."
                 " Use unavailable='project_tasks' for a read-only project static task check by exact POSCAR hash,"

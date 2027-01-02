@@ -151,6 +151,18 @@ enter `candidates` as final total energy in eV/cell. Read `blocked`,
 not definite full-pool misses. This does not authenticate runs or POTCAR
 bytes, recover relaxation outcomes, or write into a training dataset.
 
+**Review an observed miss for relaxation.** Reopen the same screened
+results to recheck the XML. For a rejected member of the observed top K
+(including ties), use `observed_miss_relaxation_previews[id]`. Compare
+`static_source` (XML path, digest, event when present, energy and method)
+with the intended conditions. Send its sibling `preview_call` unchanged to
+`chem_compute_call_tool` in assist mode. This checks the original POSCAR
+digest again in a separate, non-writing VASP relax preview, not the XML.
+Only PBC, mesh and listed overrides carry over. Check functional, potential,
+charge, spin, corrections and constraints separately. Static eV/cell is
+not a relaxed energy. No new job, budget allocation or global minimum
+is implied. Never reuse the static task or overwrite its files.
+
 **Choose the next validation checks, not a training batch.** On the same
 `screen_static_results_v1` request, add e.g.
 `validation_follow_up={"remaining_slots":1,"unavailable":{"pose-1":"running","pose-4":"completed"}}`.

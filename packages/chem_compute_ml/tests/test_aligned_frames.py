@@ -805,6 +805,23 @@ def test_screen_static_returns_require_verified_geometry_and_settings(call, tmp_
     a, b = selected[1:]
     checked = review()
     assert checked["observed_top_k_outside_kept"] == [b]
+    previews = checked["observed_miss_relaxation_previews"]
+    assert list(previews) == [b]
+    miss = previews[b]
+    assert not miss["relaxation_performed"] and not miss["submission_requested"]
+    assert miss["model_version"] == "fixture" and miss["design_sha256"] == audit["design_sha256"]
+    assert miss["static_source"]["xml_sha256"] == refs[b]["source_sha256"]
+    assert miss["static_source"]["settings_hash"] == req["expected_settings_hash"]
+    args = miss["preview_call"]["arguments"]
+    assert args["task_family"] == "relax" and not args["write"] and "task_id" not in args
+    assert args["poscar_path"] == str(tmp_path / paths[b])
+    assert args["incar_overrides"]["ENCUT"] == 450
+    compiled = load_chem_mcp_server().chem_compute_call_tool(dict(
+        **miss["preview_call"], execution_mode="assist",
+    ))["result"]
+    assert compiled["structure_identity"]["source_sha256"] == pin(tmp_path / paths[b])
+    assert compiled["deferred_inputs"] == ["POTCAR"]
+    assert not Path(args["workdir"]).exists()
     follow = checked["validation_follow_up"]
     tail, = set(paths) - set(selected)
     assert follow["purpose"] == "targeted_miss_review"
@@ -821,6 +838,7 @@ def test_screen_static_returns_require_verified_geometry_and_settings(call, tmp_
     partial = review()
     assert partial["blocked"] == {a: "energy_step_geometry_mismatch", b: "static_label_settings_mismatch"}
     assert partial["audit"]["validated"] == 1
+    assert not partial["observed_miss_relaxation_previews"]
     assert not partial["validation_follow_up"]["selected"]
     assert partial["audit"]["design_sha256"] == audit["design_sha256"]
     assert partial["audit"]["top_k_recall"] is None

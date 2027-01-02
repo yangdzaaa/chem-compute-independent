@@ -550,6 +550,32 @@ class ScreenStaticResults(BaseModel):
     validation_follow_up: ValidationFollowUp | None = None
 
 
+def _miss_relaxation_preview(
+    project: Path, screen: JsonDict, key: str, candidate: JsonDict, observation: JsonDict,
+    xml: StaticEnergy, event_ref: str | None, screen_pin: str, evidence_kind: str,
+) -> JsonDict:
+    """Carry a verified static challenger into a separate, read-only geometry review."""
+    source = dict(observation, path=xml.path, result_ref=event_ref, evidence_kind=evidence_kind,
+                  energy_unit="eV/cell", energy_reference="vasp.final_energy.v1")
+    frozen = screen["static_preview"]
+    method = source["context"]["method"]
+    # Do not transplant ionic tags, restarts, charge or magnetic initializations.
+    overrides = {k: method[k] for k in ("ENCUT", "EDIFF", "ISMEAR", "SIGMA", "IVDW", "ISPIN")
+                 if type(method.get(k)) in (int, float)}
+    settings = dict(task_family="relax", kpoints=frozen["kpoints"],
+                    periodic_boundary_flags=frozen["periodic_boundary_flags"], incar_overrides=overrides,
+                    parameter_reasons={k: "沿用已核对的同构型静态计算值。仅供弛豫预审。" for k in overrides})
+    plan = dict(candidate_id=key, model_version=screen["model_version"], ml_ev=candidate.get("ml_ev"),
+                design_sha256=screen["expected_design_sha256"], screen_sha256=screen_pin,
+                static_source=source)
+    calls = _preview_calls(project, project / frozen["poscar_paths"][key], key,
+                           source["structure_sha256"], digest(plan), settings)
+    return dict(**plan, preview_call=calls["preview_call"], relaxation_performed=False, submission_requested=False,
+                scope="Observed subset only. Original geometry and static energy, not a relaxed endpoint. "
+                      "Only axes, mesh and listed overrides carried forward. Review full method, charge, spin, "
+                      "POTCAR and constraints before separate preparation. Reopen this screen to recheck XML.")
+
+
 def screen_static_results(project: Path, request: ScreenStaticResults) -> JsonDict:
     from collections import Counter
 
@@ -639,6 +665,13 @@ def screen_static_results(project: Path, request: ScreenStaticResults) -> JsonDi
         scope="Observed subset only, not full-pool recall. Caller confirms validity against the frozen rule. "
               "Only result_refs bind project events; XML identity and geometry do not authenticate execution.",
     )
+    result["observed_miss_relaxation_previews"] = {
+        key: _miss_relaxation_preview(
+            project, screen, key, rows[key], parsed["observations"][key], results.samples[key],
+            refs[key] if retained else None, request.screen_request.expected_file_sha256, results.evidence_kind,
+        )
+        for key in result["observed_top_k_outside_kept"]
+    }
     if request.validation_follow_up:
         result["validation_follow_up"] = _validation_follow_up(project, screen, result, request.validation_follow_up)
     return result
