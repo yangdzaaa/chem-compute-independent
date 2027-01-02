@@ -485,6 +485,24 @@ def adsorption_table(
             label_evidence=dict(kind="dft", method=target["source"], unit=target["unit"],
                                 artifact_sha256=export["sha256"], observation_id=sample["sample_id"]),
         )
+    # Compare only actual input columns. Parent IDs, site declarations and XML
+    # fingerprints are provenance, not features available to the regressor.
+    vectors: dict[tuple[float, ...], list[JsonDict]] = {}
+    for row in train:
+        vectors.setdefault(tuple(row["values"]), []).append(row)
+    audit.update(
+        repeated_feature_vectors=len(train) - len(vectors),
+        feature_collisions=[
+            dict(sample_ids=sorted(r["sample_id"] for r in cohort),
+                 structure_fingerprints=len({r["structure_sha256"] for r in cohort if r["structure_sha256"]}),
+                 distinct_labels=len({r["label"] for r in cohort}),
+                 label_range_ev_per_cell=[min(r["label"] for r in cohort), max(r["label"] for r in cohort)])
+            for cohort in vectors.values() if len(cohort) > 1
+        ],
+        collision_scope="Identical supplied features cannot distinguish these rows in one deterministic fit. "
+                        "Different fingerprints or labels do not establish distinct sites. Check structures, "
+                        "site assignments and feature sources; no rows removed.",
+    )
     samples = [Sample.model_validate(row) for row in train]
     groups = components(samples)
     request = None

@@ -440,6 +440,9 @@ CSV 必须含 rotation_group，task_id 对应已核对的 slab_adsorbate。多�
   regression_request 行的 element 只来自单元素空基底，混合基底留空；species 按吸附物原子顺序拼写。
   同一物理空基底上的多个位点不能算独立母体。不同构型保留各自 sample_id、任务和原始证据，
   共享 material_id 和 parent_id；Γ 与等效 Monkhorst 网格、不同 DOS 输出选项都不会制造新母体。
+  先看 descriptor_table.feature_collisions，用 sample_ids 回查原行和结构。完全相同的特征输入在同一个
+  确定性模型下只能给出相同预测，即便标签或结构指纹不同。核查位点来源和局部几何描述符，不自动删行；
+  没有精确碰撞也不能证明学会区分位点。
   不同位点类型仍按 site_label 分批，不为成表改名。检验已知金属内的位点预测与新金属外推是不同问题。
   问“能否用于新金属”时，先检查三份 XML、计量和位点，再看 substrate_audit.element_holdout。
   sample_groups 用训练入口相同的关联规则列出每种元素的独立组；先核实 issues 和 unknown_element_samples，

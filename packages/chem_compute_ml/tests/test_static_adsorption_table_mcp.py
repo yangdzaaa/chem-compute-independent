@@ -436,3 +436,12 @@ def test_same_clean_slab_on_equivalent_mesh_is_not_a_new_group(
     assert support["sample_groups"]["Cu"] == [["003", "004"]]
     assert support["missing_groups_by_element"] == {"Cu": 1, "Fe": 1, "Co": 1, "Ni": 1}
     assert any("rotation_group" in reason for reason in support["issues"])
+    assert report["descriptor_table"]["feature_collisions"] == []
+    table.write_text(table.read_text().replace("1.2,angstrom", "1.09,angstrom"))
+    request["expected_file_sha256"] = sha256(table.read_bytes()).hexdigest()
+    collided = ml(request)["receipt"]
+    assert collided["descriptor_table"]["feature_collisions"] == [
+        dict(sample_ids=["003", "004"], structure_fingerprints=2, distinct_labels=1,
+             label_range_ev_per_cell=[-3.0, -3.0])
+    ]
+    assert collided["independent_groups"] == 4
