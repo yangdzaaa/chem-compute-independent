@@ -1,6 +1,6 @@
 ---
 name: chem-md-real-compute-runbook
-description: Use for Chem Compute MCP molecular dynamics preparation, execution, monitoring, collection and statistical assessment, including classical MD, AIMD, MLMD, restart continuity and sampling uncertainty. 分子动力学、OpenMM 与 GROMACS 单帧势能和力对账、轨迹续接、水合层进出与最近水排名、平衡与采样误差。已有势跑轨迹走这里，不默认训练。
+description: Use for Chem Compute MCP molecular dynamics preparation, execution, monitoring, collection and statistical assessment, including classical MD, AIMD, MLMD, restart continuity and sampling uncertainty. 分子动力学、冻结水对相互作用与 BSSE 反校、OpenMM 与 GROMACS 单帧势能和力对账、轨迹续接、水合层进出与最近水排名、平衡与采样误差。已有势跑轨迹走这里，不默认训练。
 ---
 
 # Chem MD Real Compute Runbook
@@ -106,6 +106,7 @@ The current `md_analysis_energy_table` returns descriptive statistics with unver
 先区分分析已有轨迹、恢复中断的模拟和新建任务。已有轨迹分析不启动新模拟。保留拓扑、原子选择、周期盒、单位、步号、时间间隔和原始来源。GROMACS 远端分析用上方项目入口。本机文件可用 `md_analysis_interface` 读取，按所需观测量只打开下列部分。
 
 - [轨迹、界面与输运](references/workflows.md#界面轨迹与自由能调用)涵盖 TRR、XTC、LAMMPS、RDF、MSD、扩散拟合、偏置和自由能。核对坐标帧、周期边界与拟合区间，短轨迹只作诊断。可用 `md_analysis_diffusion_from_msd` 的 `xvg_text` 核对原始表头和指定数据列，冲突时先检查原始曲线和单位来源。
+- [同一对水哪一帧作用更强](references/water-counterpoise.md)：分别复核未校正与 Boys–Bernardi 反校的冻结相互作用，检查排序是否翻转。
 - [中心水与整层水的相互作用](references/frozen-water-environment.md)：只读复核冻结单水、周围水簇和整体三份 RHF 日志。
 - [同一帧的势能和力是否一致](references/single-frame.md)：从已有 OpenMM 和 GROMACS 单帧记录只读比较，先核对原子顺序、周期映射和单位，不启动动力学。
 - [近邻变了是换水还是排名变化](references/workflows.md#近邻变了是换水还是排名变化)：从同一次双帧提取对照最近水身份与整壳进出，不用手填邻居编号。

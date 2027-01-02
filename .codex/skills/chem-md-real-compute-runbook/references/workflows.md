@@ -489,6 +489,8 @@ OpenMM 8.6 的 [DCDReporter](https://github.com/openmm/openmm/blob/master/wrappe
 
 **这一对分子的冻结相互作用。** 对已选定的中性单重态水二聚体，在 `shell.nearest_water` 内保留二聚体的 charge、spin、equilibrated_after_ps，另给 `"frozen_monomers":{"center":{"charge":0,"spin":0},"water":{"charge":0,"spin":0}}`（仅本例的电子态，spin 为 2S）。`handoff` 是 AB；`frozen_monomers.handoffs.center`、`.water` 是 A、B。各自直接交给 `md_interface`。仅支持多原子中心分子；单体总电荷不符不生成单体候选，仍可查 AB。沿用 AB 已跨周期取像的原坐标和粒子顺序，不分别重包裹、优化或手抄。核验三份轨迹来源、时刻、全局 ID、打印坐标和相同电子结构方法、基组、能量单位。计算 `E(AB)−E(A)−E(B)` 是该孤立构型的电子相互作用能，未做基组叠加误差校正，不代表松弛结合能、自由能、整盒或统计平均。
 
+**比较不同帧哪一对作用更强。** 以下三份日志的差未做 BSSE 校正。另有 ghost 单体或反校汇总时，按[水对反校复核](water-counterpoise.md)分列两种结果。
+
 **三份日志同框核对。** 将上述三项 `md_interface` 各自带原 `handoff.output_files.pyscf` 回执，用 `chem_compute_campaign_plan_followups` 的内联 `task_family=bridge_batch`，在 `task` 下与 `items` 并列给 `"md_frozen_pair":{"dimer":"AB","center":"A","water":"B"}`（值为实际 task_id，不按数组顺序）。无需重跑，不能和持久 batch_ref 混用。读取 `md_frozen_pair` 而非仅看批次状态。仅对同来源哈希标识、步号、时间和 joined_frame 的非周期单帧、闭壳层 RKS 日志，核对打印的泛函、基组、电子态、坐标和电荷加和；由 AB 的完整 neighbors 而非截断半径内的 contact_ids 定义 B。只比较原坐标，不能用重优化后的单体。status=observed 时读 interaction_ha 和 interaction_kj_mol。缺失、错配或打印信息不足时看 components 和 reasons，不报差值。日志与交接声明相符不证明采样充分、所有积分选项相同或具备基组极限精度，不替代上游对原轨迹的绑定核验。
 
 **丢了一份日志，先别重算。** 保留 `output_files`，按原请求回读该帧的三项。若父目录存在且仅一个已绑定的本地 PySCF 文件缺失，另外两份可核且模型相同，来源、冻结坐标和原输入摘要均匹配，读 `md_frozen_pair.missing_preview`。按 `expected_log_sha256` 先找原件；确实遗失才向用户展示这一项的 `task_id`、时刻、粒子、`pyscf` 输入及 `reference_model`（由幸存日志得到，非丢失结果的实测模型）。此时不执行，不能报相互作用能。若无预览，检查 `reasons` 和逐项 `rows[].reason`；不要把来源、方法、文件校验冲突当作缺档。恢复后重新核对原三项。
