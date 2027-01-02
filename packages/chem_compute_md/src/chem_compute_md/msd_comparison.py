@@ -58,6 +58,7 @@ def _curve(run: Record, basis: str, component: str) -> Record:
         block_sem_nm2=trace["block_sem_nm2"],
         fit_lag_ps=support,
         fit=trace.get("fit", direction.get("fit_unavailable")),
+        origin_plane=direction.get("origin_plane"),
         image_sampling=block["image_sampling"],
         source_stride=block["source_stride"],
         mobile_atom_indices=block.get("mobile_atom_indices"),
@@ -286,6 +287,19 @@ def _sampling_support(samples: list[tuple[str | None, Record, Record]], fit_ps: 
     return {"sampling_support": report}
 
 
+def normal_axis_status(members: list[Record]) -> str:
+    """Compare unsigned axes in recorded Cartesian coordinates, not material frames."""
+    planes = [member.get("origin_plane") for member in members]
+    if not all(planes):
+        return "unknown"
+    if not all(plane["fixed_axis"] for plane in planes):
+        return "varying_axis"
+    axes = np.asarray([plane["first_normal_xyz"] for plane in planes])
+    if not np.allclose(np.cross(axes, axes[0]), 0, atol=1e-12):
+        return "different_axes"
+    return "same_axis"
+
+
 def condition_lags(rows: list[Record]) -> Record:
     """Align already computed condition curves without pooling seeds across conditions."""
     motions = [row["msd_comparison"] for row in rows]
@@ -312,6 +326,8 @@ def condition_lags(rows: list[Record]) -> Record:
         values = dict(zip(motion["lag_ps"], motion["msd_nm2"], strict=True))
         series.append(dict(
             label=row["label"],
+            **({"axis_vs_reference": motion["axis_vs_reference"]}
+               if "axis_vs_reference" in motion else {}),
             msd_nm2=[values[t] for t in lags],
             matches_reference_selection=(
                 all(motion[k] == reference[k] for k in keys)
@@ -397,6 +413,12 @@ def compare_msd(
         "No diffusion or equilibrium qualification.",
         diffusion_status="unassessed",
     )
+    if not region and component != "total":
+        result["normal_axis_status"] = normal_axis_status(members)
+        result["scope"] += (
+            " Origin a cross b defines the normal. Check axes in a common Cartesian frame "
+            "and plane areas separately; matching selections do not establish direction."
+        )
     first = members[0]
     lags = first["lag_ps"]
     same_grid = all(m["lag_ps"] == lags for m in members)

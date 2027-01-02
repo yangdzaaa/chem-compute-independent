@@ -637,3 +637,49 @@ def test_clocked_support_separates_retained_frames_lag_limit_and_aliases(tmp_pat
     wider = compare(.036)
     assert [row["minimum_block_frames"] for row in wider["runs"]] == [19, 10]
     assert [row["additional_frames_for_two_minimum_blocks"] for row in wider["runs"]] == [6, 4]
+
+
+def test_directional_saved_profiles_distinguish_cell_axes(tmp_path):
+    from chem_compute_md.interface import analyze_segments
+    from chem_compute_md.interface_report import compare_profiles
+
+    _inputs(tmp_path)
+    md = pytest.importorskip("mdtraj")
+    with md.open(str(tmp_path / "walk-a.trr")) as reader:
+        xyz, time, step = reader.read()[:3]
+    ab = np.diag([2., 3., 4.])
+    bc = ab[[1, 2, 0]]
+    reverse = ab * np.array([[-1], [1], [-1]])
+    profiles = []
+    for label, cell in (("xy", ab), ("yz", bc), ("reverse", reverse), ("moving", ab), ("old", ab)):
+        boxes = np.tile(cell, (len(time), 1, 1))
+        if label == "moving":
+            boxes[5:] = bc
+        path = tmp_path / f"{label}.trr"
+        with md.open(str(path), "w") as writer:
+            writer.write(xyz, time=time, step=step, box=boxes)
+        run = analyze_segments(
+            [str(path)], str(tmp_path / "top.gro"), detail="msd", seed=7,
+            discard_ps=0, stride=1, block_frames=5, msd_block_max_lag_frames=3,
+            msd_directional=dict(mobile_atoms=[1, 2]),
+        )
+        if label == "old":
+            del run["block_msd"]["directional"]["origin_plane"]
+        profiles.append(run)
+    for component in ("normal", "parallel"):
+        report = compare_profiles(
+            profiles, [dict(label=str(i)) for i in range(len(profiles))], tmp_path / component,
+            msd_comparison=dict(basis="lab", component=component, shared_lags_only=True),
+        )
+        common = report["msd_common_lags"]["conditions"]
+        assert all(row["matches_reference_selection"] for row in common)
+        assert [row["axis_vs_reference"] for row in common] == [
+            "same_axis", "different_axes", "same_axis", "varying_axis", "unknown"
+        ]
+        assert common[0]["msd_nm2"] == common[2]["msd_nm2"] != common[1]["msd_nm2"]
+        planes = [row["msd_comparison"]["replicas"][0]["origin_plane"] for row in report["conditions"]]
+        assert planes[0]["first_normal_xyz"] == [0, 0, 1]
+        assert planes[1]["first_normal_xyz"] == [1, 0, 0]
+        assert planes[3]["area_range_nm2"] == [6, 12]
+        plot = json.loads((tmp_path / component / "msd-1.plot.json").read_text())
+        assert "different axes" in plot["title"]

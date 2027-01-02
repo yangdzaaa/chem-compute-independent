@@ -756,9 +756,13 @@ def compare_profiles(
                     meta["alignment"] = describe(run)
                     traces.append((label, run))
             if msd_comparison:
-                from .msd_comparison import compare_msd
+                from .msd_comparison import compare_msd, normal_axis_status
 
-                row["msd_comparison"] = compare_msd(profile["replicas"], **msd_comparison)
+                motion = compare_msd(profile["replicas"], **msd_comparison)
+                if "normal_axis_status" in motion:
+                    reference = rows[0]["msd_comparison"]["replicas"] if rows else []
+                    motion["axis_vs_reference"] = normal_axis_status(reference + motion["replicas"])
+                row["msd_comparison"] = motion
             if radial:
                 sites = _rdf_selection(profile["replicas"][0]["rdf"])
                 if not rows:

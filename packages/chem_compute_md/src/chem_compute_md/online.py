@@ -759,7 +759,13 @@ def observe_msd(
         m2 += change * (values - mean)
         _observe_adjacent_msd(adjacent, values[:, -1])
         if direction is not None:
-            components = _directional_msd(lab, nonaffine, box, lag_count, mobile)
+            # A resumed legacy prefix has no plane evidence. Never describe it
+            # using only later origins.
+            if block_count == 1:
+                directional["origin_plane"] = {}
+            components = _directional_msd(
+                lab, nonaffine, box, lag_count, mobile, directional.get("origin_plane")
+            )
             change = components - directional_mean
             directional_mean += change / block_count
             directional_m2 += change * (components - directional_mean)
@@ -793,10 +799,22 @@ def observe_msd(
 
 
 def _directional_msd(
-    lab: _Array, nonaffine: _Array, box: _Array, lag_count: int, mobile: int
+    lab: _Array, nonaffine: _Array, box: _Array, lag_count: int, mobile: int,
+    plane: dict[str, Any] | None,
 ) -> _Array:
     normal = np.cross(box[:, 0], box[:, 1])
-    normal /= np.linalg.norm(normal, axis=1, keepdims=True)
+    area = np.linalg.norm(normal, axis=1)
+    normal /= area[:, None]
+    if plane is not None:
+        # The last frame is never a positive-lag origin. Squared projection
+        # is sign invariant; compare axes, not directed surface normals.
+        axis = plane.setdefault("first_normal_xyz", normal[0].tolist())
+        lo, hi = plane.get("area_range_nm2", (area[0], area[0]))
+        plane.update(
+            area_range_nm2=[float(min(lo, area[:-1].min())), float(max(hi, area[:-1].max()))],
+            fixed_axis=plane.get("fixed_axis", True)
+            and bool(np.allclose(np.cross(normal[:-1], axis), 0, atol=1e-12)),
+        )
     components = np.empty((2, 3, lag_count))
     for i, series in enumerate((lab, nonaffine)):
         if series.shape[1] > mobile:
@@ -908,6 +926,7 @@ def _directional_report(
         drift_reference_atom_indices=direction.get("drift_atoms", []),
         origin_atom_pairs_per_block=(origins * mobile).tolist(),
         fit_lag_ps=fit_lags,
+        origin_plane=state.get("origin_plane"),
         plane="Origin frame a cross b; parallel and normal squared displacement sum to total",
         uncertainty="Student t across complete blocks; overlapping origins within a block do not provide independent slopes",
     )

@@ -210,6 +210,8 @@ def msd_files(
                 )
         support = motion.get("fit_lag_ps")
         title = f"{motion['basis']} {motion['component']} MSD"
+        if (axis := motion.get("axis_vs_reference")) and axis != "same_axis":
+            title += f" (normal vs first: {axis.replace('_', ' ')})"
         if motion.get("drift_reference_count"):
             refs = series[0]["drift_reference_atom_indices"]
             title += f" relative to atom {refs[0]}" if len(refs) == 1 else f" relative to {len(refs)} atoms"
