@@ -374,6 +374,39 @@ def test_dissociated_product_cannot_fill_intact_adsorption_branch(invoke):
     assert [(row["label"], row["energy_hartree"]) for row in table] == [("OH*", -10), ("O*+H*", -10.1)]
 
 
+def test_preoptimization_split_is_a_lead_not_a_verified_product(invoke):
+    intact = dict(label="OH*", intact_target=True, verified=True, evidence_ref="intact.log",
+                  energy_hartree=-10, energy_source={"method": "PBE"})
+    split = dict(label="O*+H*", identity_valid=True, dissociated=True, verified=True,
+                 evidence_ref="candidate.log", energy_hartree=-11)
+    paths = [dict(name="adsorption", required_labels=["OH*"]),
+             dict(name="split", required_labels=["O*+H*"], references=["ref"], barriers=["TS"])]
+    for marker in (
+        dict(role="preoptimization_seed_only"),
+        dict(warnings=["preoptimization_is_candidate_screening_and_not_vasp_evidence"]),
+        dict(evidence_boundary="MLIP prescreen only; not final DFT/scientific evidence"),
+    ):
+        candidate = dict(split, source={"summary": marker})
+        result = invoke(MISSING, dict(nodes=[intact, candidate], hypotheses=paths))
+        assert result["identity_issues"] == {"O*+H*": "preoptimization_candidate_only"}
+        good, incomplete = result["hypotheses"]
+        assert not good["missing"] and not good["unverified_nodes"]
+        assert incomplete["missing_states"] == ["O*+H*"]
+        assert incomplete["missing_references"] == ["ref"]
+        assert incomplete["review"]["barriers"]["not_supplied"] == ["TS"]
+        assert not invoke(TABLE, dict(nodes=[candidate]))["table"]
+    # A separately selected endpoint can replace the candidate. Compare only
+    # with the same method, not a different method hidden in a nested summary.
+    product = dict(split, attempts=[candidate], source={"summary": {"method": "PBE"}})
+    assert len(invoke(TABLE, dict(nodes=[intact, product]))["table"]) == 2
+    product["source"]["summary"]["method"] = "MLIP"
+    rejected = invoke(TABLE, dict(nodes=[intact, product]))
+    assert rejected["fields"] == ["method"] and not rejected["table"]
+    a = dict(intact, source={"fidelity": "refined"})
+    b = dict(split, energy_source={"method": "PBE", "fidelity": "screen"})
+    assert invoke(TABLE, dict(nodes=[a, b]))["fields"] == ["fidelity"]
+
+
 def test_missing_branch_barrier_is_distinct_from_unverified_results_and_controls(invoke):
     doc = pathways()
     direct = dict(doc["hypotheses"][0], required_labels=["R", "P"])

@@ -121,6 +121,13 @@ original observation and its `dissociated=true` flag; review O* + H* under its
 own label, not by clearing a failed OH* gate. Check barriers, solvation and
 experimental controls independently.
 
+A converged preoptimization seed is a lead, not independent DFT evidence.
+Keep its original screening warnings or `role=preoptimization_seed_only`
+on the selected source. Review `identity_issues` and the affected branch's
+missing states, references and barriers. Keep a subsequently evaluated DFT
+endpoint separate, with the seed only in `attempts`. Use matching methods
+and fidelity for relative energies; absent metadata cannot prove equivalence.
+
 ```json mcp=qc_workflow_manifest_create case=opt-before-freq
 {"server":"qc-workflow","tool":"qc_workflow_manifest_create","arguments":{
  "manifest_path":"qc.json","tasks":[{"task_id":"opt","workdir":"opt","status":"completed"},

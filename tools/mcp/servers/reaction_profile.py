@@ -502,6 +502,15 @@ def _profile_identity_issue(node: JsonDict) -> str | None:
     sources = reaction_source_layers(node)
     if selected := _selected_family(node):
         sources.extend(reaction_source_layers(selected))
+    # An optimizer may converge on a broken bond without a DFT endpoint.
+    # Keep the candidate identifiable, but never promote the seed via verified=true.
+    for source in sources:
+        warnings = source.get("warnings")
+        if (source.get("role") == "preoptimization_seed_only"
+                or source.get("evidence_boundary") == "MLIP prescreen only; not final DFT/scientific evidence"
+                or (isinstance(warnings, (list, tuple))
+                    and "preoptimization_is_candidate_screening_and_not_vasp_evidence" in warnings)):
+            return "preoptimization_candidate_only"
     # Confirming the identity of a product cannot make it an intact intermediate.
     if any(source.get("dissociated") for source in sources):
         if any(source.get("intact_target", False) is not False for source in sources):
@@ -547,7 +556,7 @@ def _reference_matches(key: str, expected: object, actual: object) -> bool:
     elif key == "temperature_k":
         if not _finite_number(expected) or not _finite_number(actual) or expected <= 0:
             return False
-    elif key in {"method", "energy_kind", "geometry_hash", "reference_state"} and (
+    elif key in {"method", "fidelity", "energy_kind", "geometry_hash", "reference_state"} and (
         not isinstance(expected, str) or not expected.strip()
     ):
         return False
@@ -586,6 +595,8 @@ def _selected_source_conflicts(node: JsonDict) -> bool:
 
 
 def reaction_profile_energy_table(arguments: JsonDict) -> JsonDict:
+    from chem_compute_campaign.free_energy_checks import reaction_source_layers
+
     raw = arguments.get("nodes") or []
     if arguments.get("required_labels") or arguments.get("reference_requirements"):
         inventory = reaction_profile_missing_nodes(arguments)
@@ -597,21 +608,22 @@ def reaction_profile_energy_table(arguments: JsonDict) -> JsonDict:
             )
     mixed = [
         field
-        for field in ("energy_kind", "method", "temperature_k")
+        for field in ("energy_kind", "temperature_k")
         if any(field in n for n in raw)
         and not all(_reference_matches(field, raw[0].get(field), n.get(field)) for n in raw)
     ]
     if raw and _thermal_node(raw[0]) and "temperature_k" not in raw[0]:
         mixed.append("temperature_k")
-    references = [
-        [source["reference_state"] for source in energy_source_layers(node) if "reference_state" in source]
-        for node in raw
-    ]
-    if any(references) and (not all(references) or not all(
-        _reference_matches("reference_state", references[0][0], ref)
-        for group in references for ref in group
-    )):
-        mixed.append("reference_state")
+    # Compare selected sources across nodes even when a caller did not copy
+    # their methods to the outer labels. Historical attempts are not selected.
+    layers = [reaction_source_layers(node) for node in raw]
+    for field in ("method", "fidelity", "reference_state"):
+        values = [[source[field] for source in group if field in source] for group in layers]
+        if any(values) and (not all(values) or not all(
+            _reference_matches(field, values[0][0], value)
+            for group in values for value in group
+        )):
+            mixed.append(field)
     if any(
         str(source.get(key, "hartree")).strip().lower() not in {"hartree", "eh", "ha"}
         for node in raw
