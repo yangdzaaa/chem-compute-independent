@@ -478,6 +478,11 @@ def test_experimental_ir_csv_retains_overlapping_candidates_and_raw_positions(tm
         assert not handoff["identity_confirmed"] and handoff["instrument_resolution_cm1"] is None
         template = handoff["comparison_template"]
         assert template["tool"] == overlay["name"] and template["server"] == overlay["server"]
+        unnumbered = "我想拿这次理论谱和手里的实验红外比较,哪一支能认?"
+        candidate = identify(unnumbered)["analysis_handoff"]
+        assert candidate["comparison_template"] == template and not candidate["identity_confirmed"]
+        assert "analysis_handoff" not in identify(unnumbered.replace("红外", "拉曼"))
+        assert "analysis_handoff" not in identify(unnumbered + "频率已缩放")
         check = compare(**template["arguments"])
         assert check["trace"] == handoff["independent_sources"]["trace"]
         assert check["computed_positions"][0]["sha256"] == handoff["independent_sources"]["theory"]["sha256"]

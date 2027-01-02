@@ -1050,8 +1050,18 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         and not _new_quantum_run_requested(question)
     )
     fingerprint = 2 <= len(sources) <= 5 and _conformer_fingerprint_review(question)
+    # An experimental IR trace and a theory receipt supply peak positions;
+    # the researcher need not pick a wavenumber before inspecting candidates.
+    trace_review = (
+        len(sources) == 2 and "红外" in question
+        and re.search(r"实验|实测", question) and re.search(r"理论|计算", question)
+        and re.search(r"比较|对比|对照|匹配|对应|归属", question)
+        and not re.search(r"拉曼|同位素|氘|布居|比例|叠图|绘图|重画|\b(?:raman|isotope|population)\b", question)
+        and not _new_quantum_run_requested(question)
+    )
     peak_identity = (kind == "spectroscopy"
-                     and (cross_medium or fingerprint or (len(sources) == 2 and _peak_identity_review(question)))
+                     and (cross_medium or fingerprint or trace_review
+                          or (len(sources) == 2 and _peak_identity_review(question)))
                      and any(isinstance(v, str) and v.lower().endswith(".csv") for v in sources.values()))
     modes = kind == "spectroscopy" and len(sources) == 2 and _bond_mode_inventory(question)
     if batch and not (archived_energies or isotope_rates or mixed_archive or composite_review or irc or reuse or minima or sp_audit or thermal_ir or pair_ir or peak_identity
