@@ -217,7 +217,9 @@ def _minimum_frequency_preview(row, observed, pin):
         status="preview", role="frequency", optimization_source=pin,
         input_text=text, input_sha256=hashlib.sha256(raw).hexdigest(),
         minimum_verified=False, execution_performed=False,
-        next_action="Check other outputs and active jobs for this geometry before preparing a frequency job.",
+        next_action="Check active jobs and independent logs first. For output_summaries include both sets of "
+                    "full sources with include_evidence, set include_thermal_sources=true and supply "
+                    "frequency_review={max_rmsd_angstrom, temperature_k} alongside optimization_review.",
     )
 
 
@@ -1026,7 +1028,7 @@ def _review_children(
     service: Any, engine: str, settings: dict[str, Any], member: dict[str, Any], limit: float,
     output: dict[str, Any] | None, *, allow_rejection: bool, combined: bool = False,
     frequency_output: dict[str, Any] | None = None, reviewed_deck: str | None = None,
-    target_temperature_k: float | None = None,
+    target_temperature_k: float | None = None, archived_modes: bool = False,
 ) -> dict[str, Any]:
     """Check returned fixed-geometry jobs independently of the echoed title."""
     import numpy as np
@@ -1070,7 +1072,13 @@ def _review_children(
             marker = "!" if engine == "orca" else "#"
             routes = [line.lstrip("!").casefold().split() for line in reviewed_deck.splitlines()
                       if line.startswith(marker)]
-            if routes != [record["route"].casefold().split()]:
+            printed = record["route"].casefold().split()
+            if archived_modes and engine == "orca":
+                # Restart policy is not a vibrational model. The deck-bound
+                # workload audit below still requires an exact route.
+                routes = [[w for w in route if w != "noautostart"] for route in routes]
+                printed = [w for w in printed if w != "noautostart"]
+            if routes != [printed]:
                 raise ValueError("followup_route_mismatch")
         check_spin(record, settings.get("spin_tolerance"))
         if not record["frames"]:
@@ -1102,6 +1110,13 @@ def _review_children(
             state = frequency["state"]
             _check_paired_graph(frequency, member.get("atom_map", list(range(len(z)))), settings.get("smiles"), "frequency")
             check_minimum_modes(frequency, np.asarray(reference, dtype=float), "followup")
+            if archived_modes:
+                from chem_compute_core.molecular_irc import check_isotopes
+
+                masses = frequency.get("isotope_masses_amu")
+                if not masses or frequency.get("geometry_constraints"):
+                    raise ValueError("unconstrained_frequency_with_printed_masses_required")
+                check_isotopes(masses, parent, binding["atom_map"])
         except ValueError as exc:
             if not allow_rejection:
                 raise
@@ -1114,9 +1129,12 @@ def _review_children(
                 from chem_compute_core.molecular_reactions import temperature_inventory
 
                 tables = frequency.get("printed_temperatures_k") or [frequency["temperature"]]
-                return {"status": "retained", "temperature_review": temperature_inventory(
+                result = {"status": "retained", "temperature_review": temperature_inventory(
                     frequency, target_temperature_k, tables,
                 )}
+                if archived_modes:
+                    result["max_rmsd_angstrom"] = binding["max_rmsd_angstrom"]
+                return result
             return {"status": "retained"}
     if output is None:
         return {"status": "missing", "reason": "missing_single_point_output"}
@@ -1856,6 +1874,12 @@ def summaries(service, request, *, workload_route: str | None = None):
             result["analysis_id"] = identity([result["analysis_id"], result["common_model_review"]])
     if imaginary:
         result["imaginary_review_counts"] = mode_counts
+    if "frequency_review" in p:
+        if (not reviewing or not handoff or prior is not None or page is not None or p.get("detail") == "compact"
+                or not all(isinstance(src, dict) and src.get("include_evidence") is True for src in sources)):
+            raise ValueError("full_optimization_review_with_thermal_sources_and_evidence_required")
+        result["frequency_review"] = _archived_frequency_review(service, rows, p["frequency_review"])
+        result["analysis_id"] = identity([analysis_id, result["frequency_review"]])
     if reviewing:
         result["optimization_counts"] = counts
         if page is None and prior is None:
@@ -2063,6 +2087,61 @@ def optimization_frame(
                 "completed_prefix", "expected_points", "normal_termination", "energy_label",
             )})
     return content, origins, settings
+
+
+def _archived_frequency_review(service, rows, policy):
+    """Check independent logs, not input receipts. Neither filenames nor order establish identity."""
+    from chem_compute_core.molecular_analysis import finite
+
+    if (not isinstance(policy, dict) or set(policy) != {"max_rmsd_angstrom", "temperature_k"}
+            or not all(finite(v) and v > 0 for v in policy.values())):
+        raise ValueError("explicit_frequency_rmsd_and_temperature_required")
+    limit = policy["max_rmsd_angstrom"]
+    parents = {i: r for i, r in enumerate(rows, 1)
+               if r["optimization"].get("frequency_preview", {}).get("status") == "preview"}
+    children = {i: r for i, r in enumerate(rows, 1)
+                if r.get("thermal_source") and r.get("imaginary_count") is not None}
+    if len(parents) * len(children) > 64:
+        raise ValueError("narrow_archived_frequency_review")
+    pairs = [(i, j) for i, p in parents.items() for j, f in children.items() if p["engine"] == f["engine"]]
+    if sum(parents[i]["bytes"] + children[j]["bytes"] for i, j in pairs) > 64 * 1024**2:
+        raise ValueError("narrow_archived_frequency_review")
+    matched = {i: [] for i in parents}
+    checks = []
+    for i, j in pairs:
+        parent, freq = parents[i], children[j]
+        opt = parent["optimization"]
+        preview = opt["frequency_preview"]
+        pin = freq["thermal_source"]
+        check = dict(optimization_output=i, frequency_output=j)
+        checks.append(check)
+        try:
+            n = parent["evidence"]["geometry"]["atom_count"]
+            ref = _parent_order(preview["optimization_source"], pin, n, reopen=False)
+            member = {**pin, "optimization": dict(ref, max_rmsd_angstrom=limit)}
+            review = _review_children(
+                service, parent["engine"], opt["followup_request"]["parameters"], member, limit, None,
+                allow_rejection=False, reviewed_deck=preview["input_text"], frequency_output=freq,
+                target_temperature_k=policy["temperature_k"], archived_modes=True,
+            )
+            check.update(status="compatible", temperature_review=review["temperature_review"],
+                         max_rmsd_angstrom=review["max_rmsd_angstrom"])
+            matched[i].append(j)
+        except (ValueError, KeyError, OSError, TypeError, IndexError, OverflowError) as exc:
+            check.update(status="unresolved", reason=str(exc))
+    result = dict(policy=policy, checks=checks, reusable_modes=[], ambiguous_outputs=[],
+                  unmatched_optimization_outputs=[], thermal_corrections_credited=False,
+                  scope="One-based output rows; modes only, not original input or execution receipts.",
+                  next_action="Do not rerun reusable_modes for temperature alone. Resolve ambiguous pairs; "
+                              "for unmatched outputs inspect failures and active jobs before using frequency_preview.")
+    for i, js in matched.items():
+        if not js:
+            result["unmatched_optimization_outputs"].append(i)
+        elif len(js) == 1 and sum(js[0] in hits for hits in matched.values()) == 1:
+            result["reusable_modes"].append(dict(optimization_output=i, frequency_output=js[0]))
+        else:
+            result["ambiguous_outputs"].append(i)
+    return result
 
 
 def _child_workload(service, engine, policy, proposals, target_temperature_k):

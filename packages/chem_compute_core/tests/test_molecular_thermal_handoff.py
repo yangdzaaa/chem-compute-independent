@@ -2303,6 +2303,55 @@ def test_frequency_preview_from_final_opt_separates_saddle_without_writing(analy
 
 
 @pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_frequency_review_pairs_independent_untitled_logs_by_evidence(analysis, engine):
+    root, call = analysis
+    gaussian = engine == "gaussian"
+    settings = _example(engine, "optimized_inputs")["parameters"]
+    del settings["single_point_model"], settings["optimization_source"]
+    settings.update(charge=0, multiplicity=2)
+    settings["electronic_model"].update(environment="Water", solvation_model="CPCM")
+    solvent = "SCRF=(CPCM,Solvent=Water)" if gaussian else "CPCM(Water)"
+    masses = (" AtmWgt= 15.995 1.008\n" if gaussian else
+              " NO LB ZA FRAG MASS X Y Z\n 0 O 8.0000 0 15.995 0 0 0\n 1 H 1.0000 0 1.008 0 0 0\n\n")
+    opt, freq, _ = _outputs(engine, "anonymous")[0]
+    opt, freq = (masses + s.replace("def2-SVP ", "def2-SVP " + solvent + " ") for s in (opt, freq))
+    good = freq.replace("0.97", "1.02")
+    spin = "Multiplicity = 2" if gaussian else "Mult .... 2"
+    charge = "Charge = 0" if gaussian else "Charge .... 0"
+    sources = []
+    for i, text in enumerate((
+        good, opt, freq.replace("3500.00", "-3500.00"), opt.replace("0.97", "1.02"),
+        freq.replace("Water", "Ethanol"), freq.replace("def2-SVP", "def2-TZVP"),
+        freq.replace(spin, spin[:-1]+"4"), freq.replace(charge, charge[:-1]+"1"), freq.replace("1.008", "2.014"),
+        opt.replace("Opt", "Opt=TS" if gaussian else "OptTS", 1),
+    )):
+        path = root / f"loose-{engine}-{i}.out"
+        path.write_text(text)
+        sources.append(dict(path=path.name, engine=engine, level="SCF" if gaussian else "FINAL", include_evidence=True))
+
+    def review(t, files):
+        return call(operation="output_summaries", output_stem="loose-preview", parameters=dict(
+            sources=files, include_thermal_sources=True, optimization_review={engine: settings},
+            frequency_review=dict(temperature_k=t, max_rmsd_angstrom=.001),
+        ))["frequency_review"]
+
+    inventory = review(320, sources)
+    assert inventory["reusable_modes"] == [dict(optimization_output=4, frequency_output=1)], inventory
+    assert inventory["unmatched_optimization_outputs"] == [2]
+    assert not inventory["thermal_corrections_credited"]
+    match, = [row for row in inventory["checks"] if row["status"] == "compatible"]
+    assert match["max_rmsd_angstrom"] == pytest.approx(0)
+    assert match["temperature_review"]["matching_table_count"] == 0
+    assert "320 K" in match["temperature_review"]["next_action"]
+    reversed_pair = review(298.15, [sources[3], sources[0]])
+    assert reversed_pair["checks"][0]["temperature_review"]["matching_table_count"] == 1
+    for files in ([sources[3], sources[0], sources[0]], [sources[3], sources[0], sources[3]]):
+        ambiguous = review(298.15, files)
+        assert ambiguous["ambiguous_outputs"] and not ambiguous["reusable_modes"]
+    assert not list(root.glob("loose-preview*"))
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
 def test_summary_reviews_optimization_before_offering_followup(analysis, engine):
     root, call = analysis
     (opt, _, sp), _, end = _outputs(engine, "7"*64)
