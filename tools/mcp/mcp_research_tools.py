@@ -665,16 +665,21 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         and re.search(r"看得?到|可见|观察|明显|\b(?:visible|observ\w*|prominent)\b", question)
         and re.search(r"峰|谱带|\b(?:peaks?|bands?)\b", question)
     )
+    contribution = (
+        re.search(r"构象|\bconformers?\b", question)
+        and re.search(r"峰|谱带|\b(?:peaks?|bands?)\b", question)
+        and re.search(r"贡献|\bcontribut\w*\b", question)
+    )
     # A change of temperature can require new thermal weights, not new lines.
     # Inventory both supplied files, without assuming they represent conformers.
+    temperature_bands = (
+        re.search(r"旧结果|已有|复用|沿用|\b(?:reuse|existing|previous)\b", question)
+        and re.search(r"换温|温度|\d\s*(?:k(?:elvin)?|开尔文)(?![a-z])", question)
+    )
     thermal_ir = bool(
         kind == "spectroscopy" and len(sources) == 2 and not imaginary
-        and re.search(r"气相|\bgas[- ]phase\b", question)
         and re.search(r"红外|\b(?:ir|infrared)\b", question)
-        and (ambient_bands or (
-            re.search(r"旧结果|已有|复用|沿用|\b(?:reuse|existing|previous)\b", question)
-            and re.search(r"换温|温度|\d\s*(?:k(?:elvin)?|开尔文)(?![a-z])", question)
-        ))
+        and (contribution or (re.search(r"气相|\bgas[- ]phase\b", question) and (ambient_bands or temperature_bands)))
         and not re.search(r"溶剂|水相|水里|水中|溶液|同位素|\b(?:water|aqueous|solvent|solution|isotope)\b", question)
         and not _new_quantum_run_requested(question)
     )
@@ -1373,6 +1378,12 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                         "将新 parameters、analysis_id 与 mode_sources 交给 spectroscopy_broaden_ir 的 equilibrium_scenario,"
                         "不要沿用旧权重或重复加权。两支谱线不是完整热谱,不预测热带或非谐位移。"
                     )
+                    if contribution:
+                        guidance += (
+                            "先核实实验介质、温度、分辨率与峰窗。用 spectroscopy_compare_experiment 查缩放和重叠候选。"
+                            "只在未缩放同一坐标轴上,用 equilibrium_scenario.window_cm1 比较各行 window_km_mol。"
+                            "用合理线宽复核排序;缺强度、峰错位、重叠或排序翻转时不能据此唯一归属或反推丰度。"
+                        )
                 missing = [key for key in fields if any(v.get(key) is None for v in conditions.values())]
                 if thermal_ir and any(not v.get("rotational_symmetry_number") for v in conditions.values()):
                     missing.append("rotational_symmetry_number")

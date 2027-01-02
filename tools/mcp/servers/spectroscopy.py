@@ -55,6 +55,10 @@ def tools() -> list[ToolSpec]:
                     "equilibrium_scenario": object_schema({
                         "analysis_id": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
                         "parameters": {"type": "object"},
+                        "window_cm1": {"type": "array", "minItems": 2, "maxItems": 2,
+                                       "items": {"type": "number"},
+                                       "description": "Optional ascending unscaled [low, high] inside the grid. "
+                                       "Integrate each weighted Gaussian in this band, not experimental peaks."},
                         "mode_sources": {"type": "array", "minItems": 2, "maxItems": 2, "uniqueItems": True,
                                          "items": {"type": "string", "minLength": 1}},
                     }, required=["analysis_id", "parameters", "mode_sources"]),
@@ -316,7 +320,23 @@ def _broaden_selected_modes(arguments):
             return block("invalid_spectrum_peak")
         maxima = [xy[i][0] for i in range(1, len(xy)-1) if xy[i-1][1] < xy[i][1] > xy[i+1][1]]
         if scenario:
-            result["equilibrium_scenario"].update(xy=xy, strict_maxima_cm1=maxima)
+            scenario_result = result["equilibrium_scenario"]
+            scenario_result.update(xy=xy, strict_maxima_cm1=maxima)
+            if "window_cm1" in arguments["equilibrium_scenario"]:
+                lo, hi = arguments["equilibrium_scenario"]["window_cm1"]
+                if not xy[0][0] <= lo < hi <= xy[-1][0]:
+                    return block("ascending_window_inside_ir_grid_required")
+                scenario_result["window_cm1"] = [lo, hi]
+                scale = 2 * math.sqrt(math.log(2)) / width
+                for row in scenario_result["rows"]:
+                    center = row["wavenumber_cm1"]
+                    # Integrate the unit-area Gaussian. Reflect the left tail to
+                    # avoid subtracting two values rounded to 2 in erfc.
+                    left, right = (lo-center)*scale, (hi-center)*scale
+                    if right < 0:
+                        left, right = -right, -left
+                    row["window_km_mol"] = row["weighted_km_mol"] * (math.erfc(left)-math.erfc(right))/2
+                warnings.append("selected_mode_window_not_experimental_assignment")
         else:
             result["equal_amounts_preview"] = dict(
                 xy=xy, strict_maxima_cm1=maxima,

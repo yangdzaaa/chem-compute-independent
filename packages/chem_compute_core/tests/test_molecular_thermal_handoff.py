@@ -9511,6 +9511,21 @@ def test_conditional_ir_reopens_population_and_matches_reversed_sticks(analysis)
     for line, row, area in zip([first, second], population["conformers"], [4, 5], strict=True):
         assert line["thermal_sha256"] == row["sha256"]
         assert line["weighted_km_mol"] == pytest.approx(area*row["weight"])
+    question = "实验红外多出了一个峰,能不能用两套旧构象日志判断哪个构象贡献更大?"
+    review = call(tool="chem_compute_research_orchestrate", research_question=question,
+                  available_resources=dict(local_outputs={"a": members[1]["path"], "b": members[0]["path"]}))
+    handoff = review["analysis_handoff"]
+    assert not handoff["intensities_verified"] and "environment" in handoff["missing_or_ambiguous"]
+    assert "window_cm1" in handoff["next_action"] and "唯一归属" in handoff["next_action"]
+    scenario["window_cm1"] = [second["wavenumber_cm1"] - 10, second["wavenumber_cm1"] + 10]
+    band = preview()
+    assert "selected_mode_window_not_experimental_assignment" in band["warnings"]
+    line = band["equilibrium_scenario"]["rows"][0]
+    assert line["window_km_mol"] == pytest.approx(0.76096810855 * second["weighted_km_mol"], rel=1e-8, abs=0)
+    assert band["equilibrium_scenario"]["window_cm1"] == scenario["window_cm1"]
+    scenario["window_cm1"] = [500, 300]
+    assert preview()["blockers"] == ["ascending_window_inside_ir_grid_required"]
+    del scenario["window_cm1"]
     assert preview(equal_amounts_preview=True)["status"] == "BLOCK"
     del members[0]["degeneracy"]
     assert preview()["blockers"] == ["two_conformers_with_explicit_degeneracies_required"]
