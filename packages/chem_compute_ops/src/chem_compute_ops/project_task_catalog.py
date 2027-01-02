@@ -151,6 +151,8 @@ def project_task_tools(executor: Any, *, facade: Any=None) -> Any:
                                        "Explicitly select collection_repair.local_files to compare retained file hashes "
                                        "(128 MB per task); changed means preserve local edits, missing is local only, "
                                        "unverified is not missing. Recorded analysis is historical. "
+                                       "Select both collection_repair and collection_repair.local_files for a retained "
+                                       "manifest preview limited to confirmed missing files; no missing means no preview. "
                                        "For older failed relaxations without a manifest, collection_repair.local_files "
                                        "checks only OUTCAR and CONTCAR in the recorded workdir. Unbound is not missing. "
                                        "A completed job is not a complete local collection. For retained VASP files "

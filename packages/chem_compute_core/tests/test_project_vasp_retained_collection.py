@@ -1500,6 +1500,27 @@ def test_reopen_jobs_after_source_resolution_timeout(retained_case, monkeypatch)
     assert params["expected_allocation_sha256"] == call["arguments"]["expected_allocation_sha256"]
     assert not params["execute"] and not params["parse"]
     assert invoke(**preview)["status"] == "planned" and not endpoint.exists() and not sent
+    # Reopen with the exact comparison field as well: only a missing file
+    # can be offered for repair, even alongside a same-length local edit.
+    checked = dict(request, fields=["collection_repair", "collection_repair.local_files"])
+    before = case.tasks.latest_task(keys["405"])
+    edit = original.replace(b"12.3456", b"11.3456")
+    path.write_bytes(edit)
+    mixed = invoke(tool, checked)["task"]["collection_repair"]
+    assert mixed["local_files"] == {"OUTCAR": "changed", "CONTCAR": "missing"}
+    assert mixed["local_check"] == hint["local_check"]
+    assert mixed["preview"]["arguments"] == dict(
+        params, artifact_names=["CONTCAR"], expected_partial_sha256={"CONTCAR": hashlib.sha256(old.read_bytes()).hexdigest()},
+    )
+    assert invoke(**mixed["preview"])["status"] == "planned"
+    assert not endpoint.exists() and path.read_bytes() == edit and not sent
+    endpoint.write_bytes(old.read_bytes())
+    assert "preview" not in invoke(tool, checked)["task"]["collection_repair"]
+    path.write_bytes(original)
+    assert "preview" not in invoke(tool, checked)["task"]["collection_repair"]
+    assert case.tasks.latest_task(keys["405"]) == before and not sent
+    endpoint.unlink()
+
     repair = dict(params, execute=True)
     data["CONTCAR"] = b"new attempt"
     blocked = invoke(collect, repair)

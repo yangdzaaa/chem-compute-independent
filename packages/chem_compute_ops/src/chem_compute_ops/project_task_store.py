@@ -1675,6 +1675,17 @@ def collection_repair_preview(
     }
     if compare_files:
         result["local_files"] = checks = _retained_local_files(Path(root), manifest, gaps)
+        # Keep the original local_check scope, but never ask the collector to
+        # touch a present or unverified file when repairing a checked copy.
+        missing = [name for name in manifest["expected"] if checks[name] == "missing"]
+        if missing:
+            args = result["preview"]["arguments"]
+            args["artifact_names"] = missing
+            args["expected_partial_sha256"] = {name: args["expected_partial_sha256"][name] for name in missing}
+            result["next_step"] = "只预览本地缺件。先核来源, 不覆盖现有文件。补件后按原清单复核, 不代表整套收齐。"
+        else:
+            result.pop("preview")
+            result["next_step"] = "未确认本地缺件。不补收, 保留修改并核实未匹配项。"
         result["status"] = "local_digests_match"
         if any(state != "matches_digest" for state in checks.values()):
             result["status"] = "local_review_required"
