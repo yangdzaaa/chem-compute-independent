@@ -263,3 +263,78 @@ def test_recondition_archived_coverage_without_reopening_static_outputs(tmp_path
     call(old, document=document, base_sha256=original["sha256"])
     assert call("bad.json", task=task)["status"] == "blocked"
     assert not (root / "bad.json").exists()
+
+
+def test_archived_coverage_and_che_step_share_surface_checks(tmp_path):
+    data = example(tmp_path)
+    cfg = data["che_profile"]["coverage_series"] = dict(
+        unit_formula="H", sites_per_cell=4, sites_per_adsorbate=1, site_basis_ref="synthetic four sites",
+        adsorbate_counts={"H*": 1, "H2*": 2}, plot="incremental_g_ev",
+    )
+    env = dict(CHEM_COMPUTE_PROJECT_ROOT=str(tmp_path), CHEM_COMPUTE_EVIDENCE_ROOT=str(tmp_path))
+
+    def cell(label, vector):
+        # Keep fractional and Cartesian positions unchanged (all lie along a).
+        for filename in ("POSCAR", "OUTCAR"):
+            path = tmp_path / label / filename
+            lines = path.read_text().splitlines()
+            lines[3 if filename == "POSCAR" else 2] = vector
+            path.write_text("\n".join(lines) + "\n")
+
+    with start_mcp_server("compute", env_overrides=env) as process:
+        initialize_mcp(process)
+        for seq, vector in enumerate(("0 10 0", "0 10.000001 0"), 2):
+            cell("two", vector)
+            profile = call_mcp_tool(process, FREE, data, seq)["che_profile"]
+            two = profile["coverage_energy_table"]["rows"][1]
+            assert two["conditions"][0]["average_g_ev"] == pytest.approx(-.19)
+            assert two["conditions"][0]["incremental_g_ev"] == pytest.approx(-.29)
+            assert two["conditions"][1]["incremental_g_ev"] == pytest.approx(-.14)
+        for seq, vector in enumerate(("1 10 0", "0 20 0"), 4):
+            cell("two", vector)
+            result = call_mcp_tool(process, FREE, data, seq)
+            assert result["unavailable_states"] == {"H2*": "che_surface_cell_mismatch"}
+            table = result["che_profile"]["coverage_energy_table"]
+            assert table["missing_states"] == ["H2*"]
+            assert [r["state_id"] for r in table["rows"]] == ["H*"]
+        path = deepcopy(data)
+        del path["che_profile"]["coverage_series"]
+        response = call_mcp_tool(process, FREE, path, 6)
+        step = response["che_profile"]["series"][0]["pathways"][0]["steps"][0]
+        assert step["status"] == "unresolved" and "delta_g_ev" not in step
+
+        # A separate, correctly matched cell has its own mean, not this increment.
+        cell("clean", "0 20 0")
+        single = deepcopy(data)
+        single["states"] = single["states"][1:]
+        single["che_profile"] = dict(
+            coverage_series=dict(cfg, adsorbate_counts={"H2*": 2}),
+            counts={"H2*": data["che_profile"]["counts"]["H2*"]},
+            **{k: data["che_profile"][k] for k in ("basis", "reference", "reference_ref", "conditions")},
+        )
+        alone = call_mcp_tool(process, FREE, single, 7)
+        point = alone["che_profile"]["coverage_energy_table"]["rows"][0]["conditions"][0]
+        assert point["average_g_ev"] == pytest.approx(-.19) and point["incremental_g_ev"] is None
+
+        for label in ("clean", "two"):
+            cell(label, "0 10 0")
+        for label, flag in (("one", "T"), ("two", "F")):
+            for filename in ("INCAR", "OUTCAR"):
+                p = tmp_path / label / filename
+                p.write_text(f"LSOL={flag}\n" + p.read_text())
+        profile = call_mcp_tool(process, FREE, data, 8)["che_profile"]
+        table = profile["coverage_energy_table"]
+        two = table["rows"][1]
+        assert table["status"] == "partial"
+        assert two["increment_blockers"] == ["che_surface_solvent_mismatch:LSOL"]
+        assert two["incremental_static_ev"] is None
+        assert two["conditions"][1]["average_g_ev"] == pytest.approx(-.04)
+        assert all(r["incremental_g_ev"] is None for r in two["conditions"])
+        assert table["plot"]["document"]["datasets"][0]["points"][1]["y"] is None
+
+    from chem_compute_campaign.free_energy_profile import che_profile
+
+    missing = deepcopy(result)
+    del missing["rows"][0]["static_sources"]["adsorbed"]["cell_ang"]
+    with pytest.raises(ValueError, match="coverage_requires_bound_adsorbed_cell:H"):
+        che_profile(missing, data["che_profile"])

@@ -8,6 +8,7 @@ from chem_compute_core.energy_evidence import same_evidence_value
 from pydantic import BaseModel, ConfigDict, Field
 from scipy.constants import Boltzmann, elementary_charge
 
+from .free_energy_archive import check_che_interfaces, same_surface_cell
 from .free_energy_checks import check_energy_context, formula_counts
 
 Positive = Annotated[int, Field(gt=0)]
@@ -60,9 +61,11 @@ def _check_series(
     for name, row in rows.items():
         n = cfg.adsorbate_counts[name]
         static = row.get("static_sources", {})
+        if static.get("adsorbed", {}).get("cell_ang") is None:
+            raise ValueError(f"coverage_requires_bound_adsorbed_cell:{name}")
         if (
             not same_evidence_value(support, static.get("support"))
-            or not same_evidence_value(support["cell_ang"], static["adsorbed"].get("cell_ang"))
+            or not same_surface_cell(support["cell_ang"], static["adsorbed"].get("cell_ang"))
             or not isinstance(row.get("sites"), dict) or not row["sites"] or type(row.get("charge")) is not int
             or any(not k.strip() or type(v) is not int or v <= 0 for k, v in row["sites"].items())
             or row.get("converged") is not True or type(row.get("imaginary_modes")) is not int
@@ -160,13 +163,24 @@ def coverage_table(
         partial |= n > 1 and prev not in rows
         static = row["delta_static_ev"]
         previous = rows.get(prev) if prev is not None else None
+        blockers = []
+        if previous:
+            # A common but underspecified bare reference does not prove that
+            # the two covered states share the same surface model.
+            try:
+                check_che_interfaces([previous["static_sources"]["adsorbed"], row["static_sources"]["adsorbed"]])
+            except ValueError as exc:
+                blockers.append(str(exc))
+                previous = None
+                status = "incompatible_surface_settings"
+                partial = True
         delta = static if n == 1 else None
         if previous:
             delta = static - previous["delta_static_ev"]
         conditions = []
         for condition, g in levels:
             change = g[key] if n == 1 else None
-            if prev is not None and prev in rows:
+            if previous and prev is not None:
                 change = g[key] - g[prev]
             conditions.append(dict(condition=condition, cell_g_ev=g[key], average_g_ev=g[key] / n,
                                    incremental_g_ev=change))
@@ -186,6 +200,7 @@ def coverage_table(
             **({"gas_conditions": gas_conditions} if gas else {}),
             state_id=key, adsorbate_count=n, occupied_fraction=n*cfg.sites_per_adsorbate/cfg.sites_per_cell,
             from_state=prev, increment_status=status, previous_candidates=choices,
+            **({"increment_blockers": blockers} if blockers else {}),
             cell_static_ev=static, average_static_ev=static/n,
             incremental_static_ev=delta, conditions=conditions,
             artifact_sha256=row["static_sources"]["adsorbed"]["artifact_sha256"],

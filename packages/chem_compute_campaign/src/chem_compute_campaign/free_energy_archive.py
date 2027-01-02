@@ -26,19 +26,38 @@ Record = dict[str, Any]
 _SURFACE_TAGS = ("ENCUT", "ISPIN", "LSORBIT", "LNONCOLLINEAR")
 
 
+def same_surface_cell(left: object, right: object) -> bool:
+    """Use the VASP electronic adsorption tolerance (Å), not area or atom counts alone."""
+    import numpy as np
+
+    a, b = np.asarray(left), np.asarray(right)
+    if any(cell.shape != (3, 3) or cell.dtype.kind not in "iuf" or not np.isfinite(cell).all()
+           for cell in (a, b)):
+        raise ValueError("che_surface_cell_invalid")
+    return bool(np.allclose(a, b, atol=1e-5, rtol=0))
+
+
 def _check_surface_settings(points: list[Record]) -> None:
     """Flag direct reuse, not whether a converged alternative could be justified."""
     from chem_compute_vasp.calculation_analysis import outcar_method_setting_matches
 
     groups: dict[str, dict[str, str]] = {}
+    cells: dict[str, object] = {}
     for point in points:
+        # A cell change is itself a conflict within a shared support, not
+        # another settings group that can bypass the comparison.
+        system, cell = point.get("system_ref"), point.get("cell_ang")
+        if not isinstance(system, str) or not system or cell is None:
+            continue
+        if not same_surface_cell(cells.setdefault(system, cell), cell):
+            raise ValueError("che_surface_cell_mismatch")
         review = point.get("surface_settings")
         if not review:
             continue
         if not isinstance(review, dict):
             raise ValueError("invalid_che_surface_settings")
         # Only the same support in the same cell under one declared protocol.
-        identity = [point.get(k) for k in ("system_ref", "method_profile", "method_version", "cell_ang")]
+        identity = [point.get(k) for k in ("system_ref", "method_profile", "method_version")]
         if not all(identity):
             continue
         seen = groups.setdefault(json.dumps(identity), {})
@@ -426,7 +445,7 @@ class StaticArchive:
             covered, support = self.pairs[name]
             system = support["system_ref"]
             issues = []
-            if not same_evidence_value(covered["cell_ang"], support["cell_ang"]):
+            if not same_surface_cell(covered["cell_ang"], support["cell_ang"]):
                 issues.append("different_cell")
             try:
                 counts = Counter(formula_counts(support["formula"], "support_formula"))
