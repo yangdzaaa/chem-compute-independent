@@ -712,3 +712,44 @@ def test_fixed_molecule_from_extract_is_not_a_nearest_water_request(tmp_path):
     options["equilibrated_after_ps"] = 0.1
     early = analyze_segments(**args)["fixed_molecule"]
     assert early["status"] == "before_window" and "batch" not in early
+
+
+def test_shell_scan_reports_discontinuities_without_paths(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools" / "mcp"))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    from mcp_router_call import chem_compute_call_tool
+
+    _water(tmp_path, 0, ["source.trr"])
+    args = dict(
+        paths=[str(tmp_path / "source.trr")], topology=str(tmp_path / "water.gro"), seed=11,
+        detail="msd", discard_ps=0, stride=1, block_frames=5, msd_block_max_lag_frames=3,
+        molecules=[WATER], extract=[0, 1], topology_symbols=["O", "H", "H"],
+        shell=dict(center=0, radius_nm=0.3, nearest_water=dict(scan_changes=True)),
+        step_clock=dict(first_step=0, dt_ps=0.125, origin_ps=0, max_step_gap=1),
+    )
+
+    def blocked(**updates):
+        reply = chem_compute_call_tool(dict(
+            server="md-analysis", tool=TOOL, arguments=args | updates, fields=["water_shell_events"],
+        ))
+        assert reply["status"] == "blocked", str(reply)[:900]
+        result = reply["result"]
+        assert not result["retry_permitted"] and "water_shell_events" not in result
+        assert str(tmp_path) not in str(result) and "source.trr" not in str(result)
+        return result
+
+    gap = blocked(step_interval=2)
+    assert gap["blockers"] == ["md_trajectory_step_discontinuity"]
+    assert "steps 0 -> 1" in gap["reason"] and "cadence" in gap["next_action"]
+    digest = "0" * 64
+    splice = blocked(
+        step_interval=1, expected_last_step=158,
+        openmm_binding=dict(
+            ensemble_sha256=digest, trajectory_sha256=digest,
+            segments_sha256=[digest], last_step=158,
+        ),
+    )
+    assert splice["blockers"] == ["md_trajectory_binding_mismatch"]
+    assert "segment index 0" in splice["reason"] and "per seed" in splice["next_action"]

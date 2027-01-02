@@ -438,6 +438,8 @@ OpenMM 8.6 的 [DCDReporter](https://github.com/openmm/openmm/blob/master/wrappe
 - 找出层用 `left`，入层用 `entered`（均为氧 ID）；只找排名变化用 `rank_changed=true` 且这两个列表均为空。比较 `nearest_before/after`，任一端空壳不算换排名。两种变化可同时发生。
 - 取所需事件的 `turnover_frames` 原样放入 `extract_turnover` 替代 `extract`，沿用来源与时钟，恢复上面的两帧字段；需要氧口径时同时保留 `water_shell_events`，普通 `water_shell_change` 成员按任一原子入层。只报告观测间净变化，不推断帧间过程或驻留寿命。
 
+**跨段抽帧被阻断时。** 先读 `status=blocked` 的 `blockers`、`reason` 和 `next_action`，不是零事件，不原样重试。`md_trajectory_step_discontinuity`：对照相邻步号、保存间隔与原时钟，找回缺帧或按连续段的实际起止步分别分析，不能把缺口当连续驻留。`md_trajectory_binding_mismatch`：按原清单核对片段顺序（索引从 0 起）、拓扑和种子；不删绑定强拼。独立轨迹分别处理，或用 `replicas` 与 `isolate_failures=true`，`partial` 时只读已通过的副本，检查 `failed_replicas`，不做全组统计。
+
 **比较两帧水合壳。** 以 `extract_turnover` 或整数 `extract` 取两帧，给 `shell.nearest_water` 和可靠元素表（无需电荷、自旋）。同一副本的 `water_shell_change` 按时间排序，用整颗水的粒子 ID 区分 `entered`、`left`、`retained`，不按最近水排名或几何置换重配。成员以任一原子入半径为准；`oxygen_id` 对应的中心–O 最小镜像距离是另一观测量，含壳外端点，`before_nm`、`after_nm`、`delta_nm`（后减前）均为 nm。固定拓扑顺序是前提；不同来源片段未经同一轨迹绑定时返回 `unverified_continuity`，不按号认作同一水。两端在壳内不意味着一直未离开，也不代表氢键未变。
 
 **回取变化前后的同一颗水。** 在 `observed` 回执中，从 `entered`、`left` 或 `retained` 选目标水。沿用原分子定义与轨迹绑定，用 `water_shell_change.turnover_frames` 原样传给 `extract_turnover` 替换 `extract`（不是含步号的 `frames`），以目标的 `oxygen_id` 为顶层 `fixed_molecule.center`。保留原 `shell` 并在上述 `fields` 加 `"fixed_molecule"`，即可在同一回执核对最近者、进出和固定水的两份完整坐标（nm），包括壳外端点。核对整组 `particle_ids` 与所选记录一致；帧引用只锁定来源与时刻，不指定分子。若只比较最近者换位，按两次最近水的粒子组从 `retained` 各取一次。给定半径是操作定义，不自证第一水合层边界。

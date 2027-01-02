@@ -181,6 +181,23 @@ def _gap_context(
     return context
 
 
+class TrajectoryContinuityError(ValueError):
+    """A join failure safe to describe to the caller without source paths."""
+
+    def __init__(self, reason: str, code: str, next_action: str):
+        super().__init__(reason)
+        self.code = code
+        self.next_action = next_action
+
+
+def _step_discontinuity(reason: str) -> TrajectoryContinuityError:
+    return TrajectoryContinuityError(
+        reason, "md_trajectory_step_discontinuity",
+        "Check save cadence and recover missing frames, or analyze contiguous ranges separately "
+        "with their actual step bounds and original clock. Do not bridge the gap.",
+    )
+
+
 def validate_time_batch(
     times: NDArray[np.float64],
     steps: NDArray[np.int64],
@@ -200,13 +217,13 @@ def validate_time_batch(
     gaps = np.diff(observed_steps)
     if step_interval and np.any(gaps != step_interval):
         location = _gap_context(observed_steps, int(np.argmax(gaps != step_interval)), clock, step_interval)
-        raise ValueError(f"missing saved frame or inconsistent integrator step: {location}")
+        raise _step_discontinuity(f"missing saved frame or inconsistent integrator step: {location}")
     if max_interval is None:
         if clock is not None and len(gaps):
             uniform = cadence.setdefault("step_interval", int(gaps[0]))
             if np.any(gaps != uniform):
                 location = _gap_context(observed_steps, int(np.argmax(gaps != uniform)), clock, int(uniform))
-                raise ValueError(f"nonuniform time grid or missing saved frame: {location}")
+                raise _step_discontinuity(f"nonuniform time grid or missing saved frame: {location}")
         check_cadence(t, cadence, single=clock is None)
     else:
         # Validate the complete stream, including the discarded prefix.
@@ -253,7 +270,7 @@ def check_step_clock(
     outside = (spacing <= 0) | (spacing > clock["max_step_gap"])
     if np.any(outside):
         location = _gap_context(observed, int(np.argmax(outside)), clock, step_interval)
-        raise ValueError(
+        raise _step_discontinuity(
             f"XDR integrator step clock: invalid or missing integrator step: {location}; "
             f"max_step_gap={clock['max_step_gap']}"
         )

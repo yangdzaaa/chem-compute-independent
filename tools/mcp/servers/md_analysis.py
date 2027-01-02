@@ -1344,6 +1344,7 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
     if readiness["blockers"]:
         return md_analysis_blocked_payload(readiness)
     from chem_compute_md.interface import analyze_segments
+    from chem_compute_md.online import TrajectoryContinuityError
 
     # Resumable moments must not acquire different source declarations.
     options = {
@@ -1508,7 +1509,19 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
             and options.setdefault("topology_symbols", data["elements"]) != data["elements"]
         ):
             raise ValueError("topology_symbols conflict with snapshot_elements")
-    result = analyze_segments(**options)
+    try:
+        result = analyze_segments(**options)
+    except TrajectoryContinuityError as error:
+        if not options.get("shell"):
+            raise
+        return md_boundary_payload({
+            "status": "blocked",
+            "blockers": [error.code],
+            "reason": str(error),
+            "next_action": error.next_action,
+            "retry_permitted": False,
+            "scientific_qualification_passed": False,
+        })
     if verify_charges:
         verify_charges()
     if motion and not report and result.get("status", "ok") == "ok":

@@ -9,6 +9,8 @@ import numpy as np
 from chem_compute_core.runtime_support import JsonDict
 from numpy.typing import NDArray
 
+from .online import TrajectoryContinuityError
+
 _FloatArray = NDArray[np.float64]
 
 
@@ -1150,7 +1152,10 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             except (OSError, ValueError, EOFError, RuntimeError) as error:
                 if not isolate:
                     raise
-                return dict(seed=g["seed"], error=str(error)), []
+                failure = dict(seed=g["seed"], error=str(error))
+                if isinstance(error, TrajectoryContinuityError):
+                    failure.update(code=error.code, next_action=error.next_action)
+                return failure, []
 
         active_workers = min(workers, len(groups))
         if active_workers > 1:
@@ -1217,7 +1222,14 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             carried = [run["seed"] for run in failures if states.get(str(run["seed"]))]
             partial_state.update({str(failed): states[str(failed)] for failed in carried})
             verify_sources()
+            diagnostic = {}
+            if fault := next((row for row in failures if "code" in row), None):
+                diagnostic = dict(
+                    reason=f"seed {fault['seed']}: {fault['error']}",
+                    next_action=fault["next_action"], retry_permitted=False,
+                )
             return dict(
+                **diagnostic,
                 **({"resume_state": partial_state} if partial_state else {}),
                 **({"carried_prior_state_seeds": carried} if carried else {}),
                 status="partial" if runs else "failed",
@@ -1528,9 +1540,20 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
                 and (count != len(segments) or final_step != binding["last_step"])
             )
         ):
-            raise ValueError(
-                "GROMACS interface binding mismatch: check seed, topology, clock and segments"
-                if is_gromacs else "OpenMM interface binding mismatch: check seed, topology, clock and segments"
+            engine = "GROMACS" if is_gromacs else "OpenMM"
+            mismatch = next(
+                (i for i, row in enumerate(rows[1:]) if i >= len(segments) or row["sha256"] != segments[i]),
+                None,
+            )
+            reason = (
+                f"segment index {mismatch} (zero-based) does not match the ordered segment hashes"
+                if mismatch is not None else "check seed, topology, clock and segments"
+            )
+            raise TrajectoryContinuityError(
+                f"{engine} interface binding mismatch: {reason}",
+                "md_trajectory_binding_mismatch",
+                "Restore the original ordered segments and binding per seed. Keep independent runs "
+                "separate; use replicas with isolate_failures=true to read valid runs.",
             )
         if template_digest is not None:
             from .openmm_msd import template_binding
