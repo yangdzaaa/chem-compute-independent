@@ -877,6 +877,7 @@ class _ProjectTaskActions:
                             item["next_call"] = {"tool": "chem_compute_project_tasks", "arguments": {
                                 "project_root": records[item["task_id"]]["project_root"],
                                 "execution_mode": mode.value, "view": "results", "job_ids": [job],
+                                **({"fields": arguments["fields"]} if "fields" in arguments else {}),
                                 "target": target, **({"engine": arguments["engine"]} if arguments.get("engine") else {}),
                             }}
             unique = dict.fromkeys(rows[0]["task_id"] for rows in matches.values() if len(rows) == 1)

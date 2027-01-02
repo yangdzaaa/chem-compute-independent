@@ -1173,3 +1173,61 @@ def test_clean_static_lookup_uses_project_pins_and_effective_offsets(project):
     changed = tasks(**query)
     assert changed["blockers"] == ["clean_static_sources_unverified_recheck_imports"]
     assert not changed["retry_permitted"] and not (root / "dry").exists()
+
+
+def test_site_choice_keeps_job_collection_query_separate_from_requeued_attempt(project, monkeypatch):
+    from chem_compute_ops.project_task_store import latest_task, save_task_event
+
+    _, base = project
+    monkeypatch.delenv("CHEM_COMPUTE_TASK_AUTHORITY_DSN", raising=False)
+    records = {}
+    for site in ("north", "south"):
+        args = dict(base, backend="remote", task_id=f"{site}-sample", target=site,
+                    remote_root="/validation", remote_workdir="/validation/sample")
+        save_task_event(args, action="submit", result=dict(status="submitted", job_id="981"))
+        save_task_event(args, action="status", result=dict(status="completed", job_ids=["981"],
+                                                            scheduler_terminal_confirmed=True))
+        save_task_event(args, action="collect", result=dict(
+            task_id=args["task_id"], status="partial", collection_status="partial", output_origin="collected",
+            output_identity={"OUTCAR": {"sha256": "f" * 64, "bytes": 120}},
+            vasp_collection=dict(remote_workdir=args["remote_workdir"], expected=["OUTCAR", "CONTCAR", "vasprun.xml"],
+                                 collection_status="failed", transfer_summary={"received_files": 1},
+                                 missing=["CONTCAR"], unverified=["vasprun.xml"]),
+        ))
+        if site == "south":
+            stamp = "2035-06-11T01:00:00"
+            save_task_event(args, action="reconcile", result=dict(
+                status="observed", job_ids=["981"], scheduler_terminal_confirmed=False,
+                scheduler_identity=dict(job_id="981", submit_time=stamp, restarts="1"),
+                verified_requeue_submit_times={"981": stamp},
+            ))
+            save_task_event(args, action="monitor", result=dict(status="running", job_ids=["981"]))
+        records[site] = (args, latest_task(args)["event_id"])
+
+    process = start_mcp_server("compute")
+    try:
+        initialize_mcp(process)
+        page = call_mcp_tool(process, "chem_compute_list_tools", {
+            "query": "作业号 981\uff0c计算没跑完还是文件没收全\uff1f", "detail": "index",
+        }, 2)
+        call = page["next_call"]
+        assert call["tool"] == "chem_compute_project_tasks"
+        reply = call_mcp_tool(process, call["tool"], call["arguments"], 3)
+        assert reply["ambiguous_job_ids"] == ["981"] and not reply["tasks"]
+        choices = {item["target"]: item["next_call"] for item in reply["job_matches"]["981"]}
+        rows = {}
+        for i, (site, choice) in enumerate(choices.items(), 4):
+            assert choice["tool"] == call["tool"] and choice["arguments"] == dict(call["arguments"], target=site)
+            scoped = call_mcp_tool(process, choice["tool"], choice["arguments"], i)
+            assert not scoped["live_state_verified"]
+            rows[site], = scoped["tasks"]
+        assert rows["north"]["next_action"] == "collect"
+        scope = rows["north"]["review"]["collection"]
+        assert scope["without_recorded_identity"] == ["CONTCAR", "vasprun.xml"]
+        assert scope["missing"] == ["CONTCAR"] and scope["unverified"] == ["vasprun.xml"]
+        assert rows["south"]["next_action"] == "monitor" and not rows["south"].get("review", {}).get("collection")
+        for site, (args, event) in records.items():
+            assert "next_call" not in rows[site] and latest_task(args)["event_id"] == event
+    finally:
+        process.terminate()
+        process.wait(timeout=10)

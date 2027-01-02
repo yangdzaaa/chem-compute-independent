@@ -1013,7 +1013,7 @@ def _collection_job_ids(query: str) -> list[str]:
     intent = re.sub(r"(?i)\bslurm\s*(?=作业)", "", left) + right
     if not re.fullmatch(r"[\u4e00-\u9fff\s,\uff0c?\uff1f。]+", intent):
         return []  # Preserve other identifiers, parameter names, units and extra numbers.
-    if not re.search(r"取回|收回|收齐|补收|回收|还缺|缺文件", intent):
+    if not re.search(r"取回|收回|收齐|收全|补收|回收|还缺|缺文件", intent):
         return []
     ids = list(dict.fromkeys(re.findall(_JOB_NUMBER, match[0])))
     explicit = re.search(r"作业(?:号|编号)?$", left) or re.match(r"(?:这(?:几|批|些)个?)?作业", right)
