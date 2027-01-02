@@ -2588,7 +2588,7 @@ Keep the parent prediction when handing off `temperature_comparison`: its `prove
 
 仅当采用梯形公式时使用。按每一段的实际时差对带符号气相净速率积分，`net_amount_per_area` 单位 kmol/m²；入口已有 CO 时，负值表示该窗内净消耗，不再扣一次进料。仅使用参考温度的瞬态样本，后续稳态解不作为末样本。核对 `sample_times_s` 和 `max_sample_gap_s`；稀疏采样可能漏掉尖峰或反号，应加密复算验证。`integrated_flux_resolution_per_area` 只是对通量分辨率同法积分，不是积分误差界。不能据此推得总产量、收率或转化率。
 
-### Cantera 升温后累计消耗更多吗？同一时间窗核对采样疏密与积分排序
+### Cantera 温度比较：CO 比例升高，单位面积产量也增加吗？同一时间窗核对升温后累计消耗、采样疏密与积分排序
 
 **Fragment:** 两份独立温度的已有预测须各自记录该窗端点；单张温扫的非参考温度终值不能代替历史。用项目内原档，核对机理、相、初始覆盖度与固定进料一致。替换以下路径、物种和窗口；再次复核时分别把返回的两份 `prediction_archive` 用作各自的 `archive` 以锁定项目和文件。
 
@@ -2601,13 +2601,15 @@ Keep the parent prediction when handing off `temperature_comparison`: its `prove
 
 首份与 `sampling_check.second` 各看 `end_net_rate_per_area`（窗末瞬时，kmol/m²/s）和 `net_amount_per_area`（原网格积分，kmol/m²），均带符号。比较 `sampling_check.first_common` 和 `second_common`：只用双方实际采样秒数交集，不插值。`net_amount_order_reversed` 为 true 表示去掉非共同点后两份积分的大小关系反转，不报告确定趋势；false 也不证明积分收敛。未抽稀或差值在通量分辨范围内返回 null，不能当作相等。共同点若只剩两端，尤其不能排除漏峰。需要更密的同窗记录才能检验收敛。相同时间不是相同转化率；对比相同转化率下产物分流，还需各温度下同边界的进出口摩尔流量或封闭体系初末库存，核对反应物转化率及产物分母。
 
+**按目标选温度。** 如果目标是指定时间窗内每平方米多得到多少 CO，先看两份 `net_amount_per_area.CO`，而非比例或窗末速率。两温度窗口相同，平均净速率与累计净量的排序相同；窗末瞬时速率却可能相反。即使 CO 净量下降，只要 CO 与 CO₂ 的总净量降幅更大，CO 份额仍会升高。只比较已测窗口的界面净交换，不推断出口产量、稳态或最佳温度。
+
 **两种产物的分配：窗末和累计是否不同？** 在上述 `cantera_history_window` 中显式加 `"product_pair":["CO","CO2"]`，两者须为 `species` 中不同的物种；列出的 CH4 不进入分母。各温度及共同采样复核结果的 `pair_distribution` 分列 `instantaneous`（窗末净速率除以两者净速率之和）和 `cumulative`（先各自按实际秒数积分，再除以两者累计净量之和，不平均瞬时份额）。读 `denominator_species`、`denominator`、`denominator_unit` 与 `molar_fractions`。其中任一个净消耗或未超过记录的分辨率，该口径的份额为空，查 `unavailable`，不可当零或改用绝对值。只表示指定两物种间的净摩尔分配，不等同于完整产物选择性、碳收率或进料转化率。
 
 ### Cantera 两产物瞬时份额和累计份额画在一起
 
 在上述 `cantera_history_window` 请求中同时设置 `"product_pair":["CO","CO2"],"plot_pair":true`。可用两份温度不同、其他条件一致的归档。取 `required_followups[0].pair_plot.document`，经 `chem_compute_call_tool` 调用 `server="visualization",tool="visualization_scientific_plot"`，在授权的 `project_root` 下用 `operation="save",path="pair.plot.json",document=...` 保存，随后同路径 `load` 重开或 `export` 配 `formats=["svg"]` 导出。
 
-按温度分组，四列只画指定两物种的无量纲净摩尔份额。instantaneous 是末时刻速率份额；cumulative 是全窗净量份额。原分子、分母和各自单位、采样秒数及归档摘要见 `datasets[].source.point_sources`。缺测或未分辨的柱留空，不读作零；`unavailable` 时查原结果。不是转化率，也不证明积分已收敛。
+要对照原始量，在同路径单独用 `operation="export",format="csv",output_stem="pair"`，不同时传 `formats`。按 `species` 和 `basis` 读 `numerator` 与 `numerator_unit`，不要把 `plotted_value` 当作产量。图按温度分组，四列只画指定两物种的无量纲净摩尔份额。instantaneous 是末时刻速率份额；cumulative 是全窗净量份额。原分子、分母和各自单位、采样秒数及归档摘要见 `datasets[].source.point_sources`。缺测或未分辨的柱留空，不读作零；`unavailable` 时查原结果。不是转化率，也不证明积分已收敛。
 
 <a id="flow-basis"></a>
 ### 进出口流量：核对论文的产物摩尔份额、碳基选择性分母与碳缺口

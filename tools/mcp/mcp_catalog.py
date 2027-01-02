@@ -1501,6 +1501,8 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
             name="chem_compute_campaign_plan_followups",
             description=(
                 "Cantera 温扫: 固定进料下比较升温前后的净生成与消耗速率、反应通量、前因子扰动的敏感性。"
+                "两温度同一时间窗: 用 handoff.cantera_history_window 的 product_pair 核对单位面积产量"
+                "(界面累计净量)、窗末瞬时净速率及各自的产物份额, 不是出口收率。"
                 "进出口转化率与碳收率、恒电位电解法拉第效率 (FE): microkinetics schema=flow_review。"
                 "电解取样量或浓度修订: 按时段核对 FE 和累计量, 见 chem-reaction-kinetics references/workflows.md#verify-sample-plot。"
                 "按分钟分段核对产物 FE、净增量与累计量。按电极面积比较 CO/H2 分电流和电流密度差。"

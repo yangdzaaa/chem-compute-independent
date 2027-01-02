@@ -773,6 +773,14 @@ def saved_history(run):
     return save
 
 
+def test_cantera_window_discovery_distinguishes_amount_from_share(run):
+    for query in ("CO 的比例升高,可我想提高的是单位面积产量,这两个温度究竟怎么选?",
+                  "Cantera 同一时间窗的累计净量与瞬时份额如何比较?"):
+        tools = run.call("chem_compute_list_tools", query=query, detail="full")["tools"]
+        assert tools[0]["name"] == TOOL
+        assert "cantera_history_window" in tools[0]["description"]
+
+
 def test_cantera_window_product_pair_resolves_each_basis_separately(run, saved_history):
     record = saved_history("pair.json", 800, [(0, -1), (2, -1)])
     record["standard_state"]["gas_composition"].update(CO=0, CO2=0)
