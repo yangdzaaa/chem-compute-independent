@@ -55,7 +55,8 @@ def project_task_tools(executor: Any, *, facade: Any=None) -> Any:
         ),
         ToolSpec(
             "chem_compute_project_tasks",
-            "VASP 没收敛是否值得续算: 用 view=results 的 recovery_children 核对重试来源, 分清待修复和不必重交的作业, 不按同名合并。"
+            "VASP 没收敛是否值得续算: recovery_children 核对重试来源。"
+            "failure_diagnosis 查清待修的作业与不必重交项, 不按同名合并。"
             "计算中断后补哪些文件用 vasp_evidence 分查结构、力、能量和电子检查点。昨天收回的结果查 result_window。"
             "PySCF 单点复用: view=results 配 pyscf_reuse 核对几何、方法、基组、电荷和自旋, 不重算或验收。"
             "PySCF 单点原件: 原始日志是否还在、原文件是否变动须另查。"
@@ -130,6 +131,11 @@ def project_task_tools(executor: Any, *, facade: Any=None) -> Any:
                         "type": "array", "minItems": 1, "maxItems": 32, "uniqueItems": True,
                         "items": {"type": "string", "pattern": r"^[\w-]+(?:\.[\w-]+){0,7}$", "maxLength": 256},
                         "description": "Paths in each selected task, e.g. context.remote_workdir in full, review and optional next_call in results. "
+                                       "For failed VASP tasks select recovery_children and task_record_ref in results. "
+                                       "After checking retries, pass that ref as record_ref in full with fields "
+                                       "failure_diagnosis and scheduler_terminal_confirmed. Check job_id and phase. "
+                                       "If evidence is missing, seek that attempt's scheduler exit code and first "
+                                       "error in its job log, not a resubmission. A signal alone is not a root cause. "
                                        "For PySCF single points, select task_record_ref and output_identity in results. "
                                        "Read operation_results.analyze.analysis_result.source_project_path in full "
                                        "using that record_ref. Check this project-relative path (no links or traversal) "

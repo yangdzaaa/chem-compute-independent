@@ -1930,7 +1930,7 @@ def test_same_name_retries_found_from_project_question(retained_case):
     keys = {}
 
     def record(task, job, status, parent=None):
-        key = dict(case.arguments, task_id=task, remote_workdir=f"/validation/{task}/sample")
+        key = dict(case.arguments, task_id=task, remote_root="/calc", remote_workdir=f"/calc/{task}/sample")
         keys[task] = key
         if parent:
             source = case.tasks.latest_task(keys[parent])
@@ -1959,7 +1959,7 @@ def test_same_name_retries_found_from_project_question(retained_case):
     found = invoke("chem_compute_list_tools", query="只告诉我还有哪些要修、哪些不必重交\uff1f", detail="index")
     name = found["tools"][0]["name"]
     assert name == "chem_compute_project_tasks" and "next_call" not in found
-    query = dict(project_root=str(case.project), view="results", limit=2, fields=["recovery_children"])
+    query = dict(project_root=str(case.project), view="results", limit=2, fields=["recovery_children", "task_record_ref"])
     rows = {}
     while True:
         page = invoke(name, **query)
@@ -1975,4 +1975,30 @@ def test_same_name_retries_found_from_project_question(retained_case):
         assert child["next_action"] == action
     assert rows["third"]["stage"] == "failed"
     assert rows["third"]["recovery_children"]["status"] == "none_recorded"
+    follow = invoke("chem_compute_list_tools", query="从这几项里把需要修的那一项查清", detail="index")
+    assert follow["tools"][0]["name"] == name
+    assert "failure_diagnosis" in follow["tools"][0]["description"]
+
+    def evidence(row):
+        return invoke(name, project_root=str(case.project), view="full", record_ref=row["task_record_ref"],
+                      fields=["failure_diagnosis", "scheduler_terminal_confirmed"])["task"]
+
+    original = evidence(rows["third"])
+    assert original["scheduler_terminal_confirmed"] and not original.get("failure_diagnosis")
     assert not case.calls and before == {k: case.tasks.latest_task(key)["event_id"] for k, key in keys.items()}
+
+    from test_slurm_signal_evidence import diagnose
+
+    directory = case.project / "fixture"
+    directory.mkdir()
+    (directory / "slurm-503.out").write_text("DAV: 1\nrank 0 KILLED BY SIGNAL: 11\n")
+    issue = diagnose(directory, "503", transport_path=keys["third"]["remote_workdir"], target=case.arguments["target"])
+    case.tasks.save_task_event(keys["third"], action="status", result=dict(
+        status="failed", job_ids=["503"], scheduler_terminal_confirmed=True, failure_diagnosis=issue,
+    ))
+    current = invoke(name, project_root=str(case.project), view="results", task_id="third")["task"]
+    saved = evidence(current)["failure_diagnosis"]
+    assert saved["job_id"] == "503" and saved["scheduler_exit_code"] == "127:0"
+    assert saved["phase"] == "electronic" and saved["first_observed_signal"] == 11
+    assert current["next_action"] == "review" and not saved.get("root_cause_confirmed")
+    assert evidence(rows["third"]) == original and not case.calls
