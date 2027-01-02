@@ -2,6 +2,7 @@
 
 import math
 import re
+from pathlib import Path
 
 from ase.units import Hartree, kJ, mol
 
@@ -9,7 +10,7 @@ _ROLES = ("dimer", "center", "water")
 _SOURCE = r"[0-9a-f]{64}:seed=\d+:segment=\d+:frame=\d+:topology=[0-9a-f]{64}"
 
 
-def _difference(records):
+def _difference(records, *, preview=False):
     ab, a, b = records
     if not re.fullmatch(_SOURCE, ab["source"]) or any(
         row.get(key) is None or row[key] != ab.get(key)
@@ -27,7 +28,10 @@ def _difference(records):
         return "single_isolated_dft_frame_required"
     if any(row["spin"] != 0 for row in records) or ab["charge"] != a["charge"] + b["charge"]:
         return "closed_shell_charge_partition_required"
-    observations = [row["observations"]["pyscf"] for row in records]
+    observations = [
+        row["observations"]["pyscf"] for row in records
+        if not preview or "pyscf" in row["observations"]
+    ]
     model = observations[0]["printed_model"]
     if (
         model.get("method") != "RKS"
@@ -36,7 +40,7 @@ def _difference(records):
         or any(obs["printed_model"] != model for obs in observations)
     ):
         return "same_printed_rks_model_required"
-    if len({obs["sha256"] for obs in observations}) != 3:
+    if len({obs["sha256"] for obs in observations}) != (2 if preview else 3):
         return "distinct_pyscf_logs_required"
 
     # The MD water handoff lists *all* partner sites under neighbors. Contact IDs
@@ -55,6 +59,65 @@ def _difference(records):
         if row["fragments"]["pyscf"]["atom"] != [whole[i] for i in row["particle_ids"]]:
             return "frozen_coordinates_or_elements_mismatch"
     return None
+
+
+def _preview_missing(report, ids, items, results):
+    """Only a missing local file, never an unreadable, replaced or failed calculation."""
+    from .interface_handoff import select_snapshot
+
+    failed = [role for role in _ROLES if results.get(ids[role], {}).get("status") != "ok"]
+    if len(failed) != 1 or len(report["reasons"]) != 1:
+        return
+    role, = failed
+    key = ids[role]
+    item = items.get(key, {})
+    if (
+        item.get("task_family") != "md_interface"
+        or item.get("gate_status") != "PASS"
+        or results.get(key, {}).get("caveats") != ["local_regular_output_required"]
+    ):
+        return
+    data = dict(item["handoff"])
+    files = data.pop("output_files", {})
+    if (set(files) != {"pyscf"} or data.get("exports") != ["pyscf"]
+            or data.get("single_points") or "frames" not in data):
+        return
+    pin = files["pyscf"]
+    path = Path(pin["path"].strip())
+    if not path.is_absolute() or not re.fullmatch(r"[0-9a-f]{64}", pin["sha256"]):
+        return
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        if not path.parent.is_dir():
+            return
+    except OSError:
+        return
+    else:
+        return  # includes directories and dangling symlinks
+    row = select_snapshot(data)
+    if pin["exit_code"] != 0 or row["fragment_sha256"]["pyscf"] != pin["fragment_sha256"]:
+        return
+    records = [
+        row if r == role else results[ids[r]]["required_followups"][0] for r in _ROLES
+    ]
+    if reason := _difference(records, preview=True):
+        report["reasons"].append(reason)
+        return
+    if any(pin["sha256"] == r["observations"]["pyscf"]["sha256"] for r in records if r is not row):
+        report["reasons"].append("distinct_pyscf_logs_required")
+        return
+    report["reasons"] = [f"{role}:missing_local_pyscf_log"]
+    model = next(r["observations"]["pyscf"]["printed_model"] for r in records if r is not row)
+    report["missing_preview"] = dict(
+        role=role, task_id=key, source=row["source"], step=row["step"], time_ps=row["time_ps"],
+        joined_frame=row["joined_frame"], particle_ids=row["particle_ids"],
+        pyscf=row["fragments"]["pyscf"], fragment_sha256=pin["fragment_sha256"],
+        expected_log_sha256=pin["sha256"], reference_model=model, execution_performed=False,
+        next_action="Look for the original log by SHA-256 first. Preview only this frozen "
+        "component. The model comes from the two surviving logs, not the absent file. "
+        "Recheck all three receipts before reporting an interaction.",
+    )
 
 
 def compare_pair(ids, items, results):
@@ -111,6 +174,7 @@ def compare_pair(ids, items, results):
             continue
         records.append(row)
     if reasons:
+        _preview_missing(report, ids, items, results)
         return report
     reason = _difference(records)
     if reason:

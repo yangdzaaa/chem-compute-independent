@@ -90,3 +90,28 @@ def test_md_frozen_pair(tmp_path):
     check([ab, a, changed(frames=[frame | dict(particle_ids=[3, 4, 1])], neighbors=[4, 1])])
     check([ab, a, task("B", [3, 4, 5], -76.0, shift=1)])
     check([ab, a, task("B", [3, 4, 5], -76.0, basis="sto-3g")])
+
+    # A missing log is not an excuse to waive geometry, lineage or model checks.
+    pin = b["handoff"]["output_files"]["pyscf"]
+    absent = changed(output_files={"pyscf": pin | dict(path=str(tmp_path / "lost.log"))})
+    lost = check([ab, a, absent])
+    preview = lost["missing_preview"]
+    assert preview["role"] == "water" and preview["task_id"] == "B"
+    assert preview["step"] == 250 and preview["particle_ids"] == [3, 4, 5]
+    assert preview["expected_log_sha256"] == pin["sha256"]
+    assert preview["reference_model"] == dict(method="RKS", basis="def2-svp", xc="pbe")
+    assert preview["fragment_sha256"] == pin["fragment_sha256"]
+    assert [list(atom) for atom in preview["pyscf"]["atom"]] == [
+        ["O", xyz[3]], ["H", xyz[4]], ["H", xyz[5]]
+    ]
+    assert not preview["execution_performed"]
+    conflict = absent | dict(handoff=absent["handoff"] | dict(source="another"))
+    assert "missing_preview" not in check([ab, a, conflict])
+    other = task("A", [0, 1, 2], -76.0, basis="sto-3g")
+    incompatible = check([ab, other, absent])
+    assert "same_printed_rks_model_required" in incompatible["reasons"]
+    assert "missing_preview" not in incompatible
+    a = task("A", [0, 1, 2], -76.0)
+    assert "missing_preview" not in check([ab, a, changed(output_files=a["handoff"]["output_files"])])
+    (tmp_path / "lost.log").mkdir()
+    assert "missing_preview" not in check([ab, a, absent])
