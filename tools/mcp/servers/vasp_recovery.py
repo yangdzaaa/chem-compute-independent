@@ -1101,6 +1101,12 @@ def vasp_recovery_advice(
         )
     if "rounded_ediffg_requires_original_incar" in blockers:
         recommendations.append("Recover the submitted INCAR: the printed EDIFFG cannot resolve the final step.")
+    elif evidence.get("step_budget_reached"):
+        recommendations.append(
+            "NSW reached before ionic convergence. CONTCAR may be an unevaluated trial, "
+            "not the geometry of the final energy. Review vasp_recovery_advice with "
+            "candidate_iteration=last_scf_converged for the evaluated OUTCAR geometry."
+        )
     elif "active_force_not_converged" in blockers:
         recommendations.append(
             "Compare the final active force with negative EDIFFG and check the matching POSCAR constraints "
@@ -1237,6 +1243,8 @@ def vasp_recovery_advice(
         "contcar_structure_and_constraints_valid": structure_valid,
         **({"restart_source_conflict": mixed} if mixed else {}),
         "terminal_geometry_review": diagnosis.get("terminal_geometry_review"),
+        **({"evaluated_ionic_iteration": evidence["step"], "contcar_may_be_trial": True}
+           if evidence.get("step_budget_reached") else {}),
         "observed_artifacts_only": True,
         "observed_mode_before_integrity_checks": observed_mode,
         "electronic_checkpoints": checkpoints,

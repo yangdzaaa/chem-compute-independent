@@ -907,6 +907,45 @@ def frequency_science_review(
     }
 
 
+def _exhausted_relaxation(outcar, nsw, ibrion, ediffg):
+    """Only diagnose a missed threshold, never infer success from spending NSW."""
+    import math
+
+    health = outcar.get("trajectory_health") or {}
+    segments = health.get("segments") or []
+    stop = outcar.get("ionic_stop") or {}
+    if (
+        not nsw or nsw < 1 or not ediffg or not math.isfinite(ediffg)
+        or not outcar.get("source_unchanged") or outcar.get("error_markers")
+        or len(segments) != 1 or segments[0].get("discontinuities")
+        or not health.get("latest_frame_confirmed") or not health.get("current_segment_has_frames")
+        or health.get("endpoint_scf_converged") is not True
+        or not (outcar.get("electronic_cycles") or {}).get("last_cycle_converged")
+        or stop.get("step") != nsw or not stop.get("final_force_seen")
+        or not outcar.get("latest_force_block_complete")
+    ):
+        return None
+    params = segments[0]["parameters"]
+    rows = segments[0]["frames"]
+    if (params.get("IBRION") != ibrion or int_or_none(params.get("NSW")) != nsw
+            or not rows or rows[-1]["ionic_iteration"] != nsw or rows[-1]["scf_converged"] is not True):
+        return None
+    check = ionic_stop_check(ediffg, stop, outcar)
+    if ediffg < 0:
+        if not outcar.get("active_force_available") or not outcar.get("active_degrees_of_freedom"):
+            return None
+        metric = check["active_max_force_ev_per_ang"]
+        if metric != rows[-1]["active_max_force_ev_per_ang"]:
+            return None
+    else:
+        if len(rows) < 2 or rows[-2]["ionic_iteration"] != nsw - 1 or rows[-2]["scf_converged"] is not True:
+            return None
+        metric = check["absolute_energy_change_ev"]
+    if metric is None or not math.isfinite(metric) or metric <= abs(ediffg):
+        return None
+    return dict(check, step_budget_reached=True, requested_nsw=int(nsw), endpoint_scf_converged=True)
+
+
 def classify_vasp_convergence(
     *,
     task_type: str | None,
@@ -1072,6 +1111,16 @@ def classify_vasp_convergence(
             "evidence": {"outcar_completed": completed, "nelm_reached": False},
             "reason": "Frequency output is incomplete or lacks the raw OUTCAR completion marker.",
         }
+    if (completed and not is_static and not ionic_marker and ibrion in {"1", "2", "3"}
+            and normalized_task not in {"aimd", "md", "neb"} and "IMAGES" not in incar
+            and printed_threshold and not {"NSW", "IBRION", "EDIFFG"} & observed.prior_parameters.keys()):
+        limit = _exhausted_relaxation(outcar_summary, nsw, ibrion, ediffg)
+        if limit:
+            return {
+                "status": "not_converged", "mode": "ionic_and_electronic", "criterion": "EDIFFG",
+                "thresholds": {"EDIFF": ediff, "EDIFFG": ediffg}, "evidence": limit,
+                "reason": "The final SCF converged at NSW, but the evaluated ionic criterion exceeds EDIFFG.",
+            }
     if is_static and ediff is not None and ediff > 0:
         last_step = oszicar_summary.get("last_electronic_step")
         if isinstance(last_step, dict):
