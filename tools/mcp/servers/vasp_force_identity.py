@@ -117,7 +117,9 @@ def map_review_atoms(
     return dict(result, candidate_mapping="matched", atom_identity_map_sha256=checksum, atoms=enriched)
 
 
-def continuation_review(previous: JsonDict, current: JsonDict) -> JsonDict:
+def continuation_review(
+    previous: JsonDict, current: JsonDict, outcar: JsonDict, handoff: JsonDict,
+) -> JsonDict:
     """Compare declared structures, not electronic settings, scheduler state or force windows."""
     from chem_compute_vasp.calculation_analysis import compare_geometry_text
 
@@ -127,6 +129,16 @@ def continuation_review(previous: JsonDict, current: JsonDict) -> JsonDict:
         "previous_terminal_force_geometry": terminal.get("status", "unverified"),
         "order_source": "user", "force_windows_merged": False,
     }
+    settings = outcar.get("ionic_settings") or {}
+    frame = dict(handoff.get("frame") or {})
+    incar = handoff.get("incar") or {}
+    static = (settings.get("NSW") == 0 or settings.get("IBRION") == -1 or settings.get("requested_nsw") == 0
+              or incar.get("NSW") == "0" or incar.get("IBRION") == "-1")
+    if static:
+        review.update(
+            scope="previous_CONTCAR_to_static_POSCAR_and_OUTCAR_geometry_only",
+            current_terminal_force_geometry="unverified", current_outcar_sha256=outcar.get("source_sha256"),
+        )
     issues = []
     for name, report in (("previous", previous), ("current", current)):
         mapping = report.get("step_review", {}).get("atom_mapping", {})
@@ -153,6 +165,30 @@ def continuation_review(previous: JsonDict, current: JsonDict) -> JsonDict:
             return dict(review, blockers=["structure_changed_during_review"])
         issues.extend(compare_geometry_text(start.decode(), end.decode(), {}, allow_cell_change=True)["blockers"])
         issues.extend(compare_geometry_text(end.decode(), incoming.decode(), {}, fixed_geometry=True)["blockers"])
+        if static:
+            from chem_compute_vasp.calculation_analysis import (
+                _check_static_execution,
+                static_mode_blockers,
+            )
+
+            review["static_input_matches_previous_contcar"] = not issues
+            checks = static_mode_blockers(settings, "outcar")
+            if (not outcar.get("completed") or not outcar.get("source_unchanged") or outcar.get("truncated")
+                    or outcar.get("run_header_count", 0) > 1 or not frame or not frame.get("input_positions_direct")):
+                checks.append("static_final_force_geometry_unavailable")
+            else:
+                checks.extend(_check_static_execution(
+                    incoming.decode(), review, dict(ionic_settings=settings, final_ionic_step=frame), None,
+                ))
+                review["current_force_table_line"] = frame.get("force_table_line")
+                review["current_max_position_delta_atom_1based"] = frame.get("max_position_delta_atom_1based")
+            if not checks:
+                review["current_terminal_force_geometry"] = "matched"
+            elif any(b.endswith("_mismatch") for b in checks):
+                review["current_terminal_force_geometry"] = "mismatch"
+            issues.extend(checks)
+            if terminal.get("status") != "matched":
+                issues.append("previous_terminal_frame_unverified")
     except (ValueError, IndexError, KeyError, OSError, RuntimeError, StopIteration, TypeError, ArithmeticError):
         issues.append("continuation_geometry_unavailable")
     return dict(review, status="unverified" if issues else "structure_matched", blockers=issues)

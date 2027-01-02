@@ -1064,12 +1064,14 @@ def vasp_recovery_advice(
 
     source: JsonDict = {}
     trace: JsonDict = {}
+    continuation_frame: JsonDict = {}
     shared_iterations = ionic_iterations
     locate = compact or any((candidate_iteration, previous_workdir, ionic_iterations, candidate_manifest_path))
     options = {
         "workdir": str(workdir), "capture_restart_frame": True,
         "_static_input_collector": source if include_static_recommendation and remote_file_metadata is None else None,
         "_oszicar_trace": trace if locate else None,
+        "_continuation_frame": continuation_frame if previous_workdir else None,
         "_locate_force_frames": locate, "_candidate_iteration": candidate_iteration, "_compact_recovery": compact,
         "bonds": bonds or [], "adsorbate_indices_1based": adsorbate_indices_1based or [],
     }
@@ -1322,7 +1324,7 @@ def vasp_recovery_advice(
         else:
             prior = vasp_recovery_advice(previous, compact=True, ionic_iterations=shared_iterations)
             result["previous_run"] = prior
-            result["continuation_review"] = continuation_review(prior, result)
+            result["continuation_review"] = continuation_review(prior, result, diagnosis.get("outcar_summary") or {}, continuation_frame)
     return result
 
 

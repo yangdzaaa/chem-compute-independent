@@ -586,6 +586,10 @@ def vasp_diagnose_convergence(arguments: JsonDict, *, observe_outcar: Callable[[
     )
     geometry_review = None
     terminal_frame = (outcar or {}).pop("_terminal_frame", None) or (outcar or {}).get("final_ionic_step")
+    # Private handoff from this same parse; do not truncate the history or publish positions.
+    handoff = arguments.get("_continuation_frame")
+    if isinstance(handoff, dict):
+        handoff.update(incar=incar, frame=terminal_frame)
     if contcar_path.is_file():
         from chem_compute_vasp.parse import collected_structure_issues
 

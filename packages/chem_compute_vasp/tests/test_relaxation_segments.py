@@ -638,3 +638,35 @@ def test_line_preview_uses_rendered_fixed_density_source(tmp_path, icharg, check
     assert review["required_density_file"] == checkpoint
     assert {"WAVECAR", "CHGCAR"}.intersection(result["required_inputs"]) == ({checkpoint} if checkpoint else set())
     assert not list(tmp_path.iterdir())
+
+
+def test_static_handoff_distinguishes_input_match_from_evaluated_positions(tmp_path):
+    previous, current = tmp_path / "relax", tmp_path / "static"
+    _run(previous, [0., .1], [.12, .01])
+    _run(current, [.1], [.01], stop="General timing and accounting informations\n")
+    (current / "CONTCAR").unlink()
+    for name in ("INCAR", "OUTCAR"):
+        path = current / name
+        path.write_text(path.read_text().replace("IBRION = 2", "IBRION = -1").replace("NSW = 18", "NSW = 0")
+                        .replace("IBRION=2", "IBRION=-1").replace("NSW=18", "NSW=0"))
+
+    def check(compact=True):
+        return _call(workdir=str(current), previous_workdir=str(previous), compact=compact)["continuation_review"]
+
+    match = check()
+    assert match["status"] == "structure_matched", match
+    assert match["current_terminal_force_geometry"] == "matched"
+    path = current / "OUTCAR"
+    original = path.read_text()
+    path.write_text(original.replace("0.10000 0 1", "5.10000 0 1"))
+    assert check()["status"] == "structure_matched"
+    path.write_text(original.replace("0.10000 0 1", "0.40000 0 1"))
+    conflict = check(False)
+    assert conflict["status"] == "unverified" and conflict["static_input_matches_previous_contcar"]
+    assert conflict["current_terminal_force_geometry"] == "mismatch"
+    assert "static_final_force_geometry_mismatch" in conflict["blockers"]
+    assert conflict["static_outcar_max_position_delta_ang"] == pytest.approx(.3)
+    assert conflict["current_max_position_delta_atom_1based"] == 2
+    path.write_text(original.split(" POSITION")[0] + "General timing and accounting informations\n")
+    unknown = check()
+    assert unknown["status"] == unknown["current_terminal_force_geometry"] == "unverified"
