@@ -1690,6 +1690,29 @@ def _compare_adsorption_round(panel: JsonDict, base: JsonDict) -> JsonDict:
     )
 
 
+def _contrast_baselines(contrast: JsonDict) -> JsonDict:
+    """Project saved paired metrics only; layer expansion checks answer a different question."""
+    def partition(name: str) -> JsonDict:
+        scores = contrast.get(name, {})
+        mean = scores.get("macro_training_mean_mae")
+        errors = dict(forest=scores.get("macro_mae"), ridge=scores.get("macro_ridge_mae"))
+        groups = len(scores.get("groups", {}))
+        return dict(
+            pairs=scores.get("count"), groups=groups, descriptive_only=groups < 2,
+            group_mae_ev=dict(training_mean=mean, **errors),
+            excess_over_mean_ev={k: v - mean if v is not None and mean is not None else None
+                                 for k, v in errors.items()},
+        )
+
+    return dict(
+        left=contrast["left"], right=contrast["right"], oof=partition("oof"), test=partition("test"),
+        scope="Left minus right; equal weight per declared group. Nonnegative excess means no MAE gain "
+              "over the paired training mean. Missing comparisons are not wins. Do not expand on that "
+              "basis. For transfer, predeclare new independent material groups, not more sites of the "
+              "same metal. Never tune or acquire from test errors. No model selection or authorization.",
+    )
+
+
 def review_sparse_panel(
     panel: JsonDict, balance: AcquisitionBalance | None = None, *, material: str | None = None,
     source: tuple[CsvReference, bytes] | None = None, completion_budget: ContrastCompletionBudget | None = None,
@@ -1735,6 +1758,7 @@ def review_sparse_panel(
         comparison["returns"] = _review_returns(panel, comparison, returns, endpoints)
     return dict(
         source_receipt_sha256=panel["receipt_sha256"], label_inventory=inventory,
+        **({"contrast_baselines": _contrast_baselines(panel["energy_contrast"])} if panel.get("energy_contrast") else {}),
         **({"contrast_comparison": comparison} if comparison is not None else {}),
         **({"adsorption_comparison": adsorption} if adsorption is not None else {}),
         **({"contrast_review": _review_covered_states(panel, balance)} if balance else {}),

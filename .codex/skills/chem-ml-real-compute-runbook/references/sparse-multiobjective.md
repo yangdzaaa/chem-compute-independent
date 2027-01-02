@@ -253,6 +253,12 @@ ridge_residual 画散点。ridge_direction 用同一个简并阈值，不是森�
 `training_bounds` 按两支列出训练折各列的最小、最大值；同时看 training_element_status，数值在范围内也可能是新金属。
 分别比较 oof 和 test 的 macro_ridge_mae、macro_training_mean_mae（各组等权）。training_mean_prediction
 只平均本折训练侧成对实测差值，不是两支各自均值相减；若有折无可用训练对，不报完整均值对照。
+旧回执用文首的 review_only 和 previous_panel 重开，查 contrast_baselines.oof 与 test，而非把 expansion
+中单层对照当成配对差对照。pairs 是可评分的位点对数，groups 是等权组数。看 group_mae_ev 和
+excess_over_mean_ev（模型减训练配对均值的 MAE）；非负表示未胜过常数预测，null 表示缺少可比证据。
+若两模型均未胜出，不按当前模型扩大筛选；少数组的微小差别不能证明优劣。要验证跨金属泛化，先按研究范围
+独立指定新的金属组，整组留出；同种金属增加位点不增加独立金属数。不要按测试误差反向选点或调参。
+
 问“系数能否单独解释”时，看每折的 `design_status`，再查各层 `ridge_equations.<分区>.training_design`。
 按该层有标签的训练行复算，fold:N 还要去掉第 N 折。沿用该折 StandardScaler 后再按列居中，不附加截距列或岭惩罚行。
 rank 计数大于 tolerance 的奇异值，tolerance = 最大奇异值 × max(行数,列数) × 双精度机器精度。

@@ -124,6 +124,7 @@ def test_budget_review_only_checks_complete_training_pairs(
     )
     result = ml(request)["receipt"]
     assert result["needs_labels"] == [dict(sample_id="s02", missing_layers=["A"])]
+    assert result["contrast_baselines"]["test"]["excess_over_mean_ev"] == {"forest": None, "ridge": None}
     plan = result["contrast_review"]
     assert plan["eligible_bundles"] == 1 and plan["planned_cost"] == 4
     bundle, = plan["selected"]
@@ -161,7 +162,7 @@ def test_incompatible_reference_and_incomplete_context_cannot_pair(
 def test_ridge_contrast_uses_layer_specific_fold_scales_and_physical_units(
     workflow: tuple[Path, Invoke, Invoke, Invoke],
 ) -> None:
-    _, ml, _, _ = workflow
+    project, ml, _, _ = workflow
     panel = _panel()
     panel["energy_contrast"]["include_ridge_equations"] = True
     # Only one side sees s00. Its centering and scale must not be reused on side B.
@@ -199,6 +200,21 @@ def test_ridge_contrast_uses_layer_specific_fold_scales_and_physical_units(
                             if r["split"] == "train" and r["group"] != point["group"]]
             assert point["training_mean_prediction"] == pytest.approx(fmean(paired_train))
     assert contrast["test"]["macro_training_mean_mae"] >= 0
+    path = project / "paired.json"
+    path.write_text(json.dumps(result))
+    reviewed = ml(dict(
+        operation=panel["operation"], review_only=True,
+        previous_panel=dict(receipt_path=str(path), expected_file_sha256=hashlib.sha256(path.read_bytes()).hexdigest()),
+    ))
+    assert not reviewed["training_executed"] and not reviewed["evaluation_executed"]
+    for part in ("oof", "test"):
+        summary = reviewed["receipt"]["contrast_baselines"][part]
+        original = contrast[part]
+        assert summary["groups"] == len(original["groups"]) and summary["pairs"] == original["count"]
+        assert summary["excess_over_mean_ev"] == {
+            "forest": original["macro_mae"] - original["macro_training_mean_mae"],
+            "ridge": original["macro_ridge_mae"] - original["macro_training_mean_mae"],
+        }
 
 
 def test_ridge_design_is_per_layer_per_fold_not_a_replay_gate(
