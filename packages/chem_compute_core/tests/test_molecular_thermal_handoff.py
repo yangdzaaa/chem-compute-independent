@@ -2247,6 +2247,62 @@ def test_batch_summary_reopens_analyzed_tasks_without_guessing_log_or_segment(an
     assert stale["reason"] == "task_output_identity_mismatch"
 
 @pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_frequency_preview_from_final_opt_separates_saddle_without_writing(analysis, engine):
+    root, call = analysis
+    gaussian = engine == "gaussian"
+    options = _example(engine, "optimized_inputs")["parameters"]
+    del options["optimization_source"], options["single_point_model"]
+    options.update(charge=0, multiplicity=2)
+    options["electronic_model"].update(environment="Water", solvation_model="CPCM")
+    solvent = "SCRF=(CPCM,Solvent=Water)" if gaussian else "CPCM(Water)"
+    options.update(dict(nprocshared=2, memory="2GB") if gaussian else dict(nprocs=2, maxcore_mb=1024))
+    (opt, _, _), frame, end = _outputs(engine, "anonymous")
+    opt = opt.replace(frame, frame.replace("0.97", "1.11") + frame).replace(" Opt", " Opt " + solvent)
+    negative = " Frequencies -- -350.00\n" if gaussian else (
+        "VIBRATIONAL FREQUENCIES\n" + "".join(f"{i}: {v}.00 cm**-1\n" for i, v in enumerate([0]*5 + [-350]))
+        + "NORMAL MODES\n"
+    )
+    # Matching formula, electronic state and Cartesian coordinates are not a minimum test.
+    sources = []
+    for i, raw in enumerate((
+        opt, opt.replace(" Opt ", " Opt=(TS,CalcFC) " if gaussian else " OptTS "),
+        opt.replace(end, negative + end), opt.replace(end, negative.replace("-350", "350") + end),
+    )):
+        name = f"preview-{engine}-{i}.out"
+        (root / name).write_text(raw)
+        sources.append(dict(path=name, engine=engine, level="SCF" if gaussian else "FINAL", include_evidence=True))
+    stem = "unwritten-" + engine
+    request = dict(operation="output_summaries", output_stem=stem, parameters=dict(
+        sources=sources, optimization_review={engine: options},
+    ))
+    rows = call(**request)["rows"]
+    item, saddle, imaginary, existing = [row["optimization"]["frequency_preview"] for row in rows]
+    assert saddle == imaginary == dict(status="needs_review", reason="review_saddle_or_imaginary_modes_separately")
+    assert existing["reason"] == "check_existing_frequency_output"
+    assert item["optimization_source"]["expected_sha256"] == rows[0]["sha256"]
+    assert not item["minimum_verified"] and not item["execution_performed"]
+    text = item["input_text"]
+    assert item["input_sha256"] == hashlib.sha256(text.encode()).hexdigest()
+    assert solvent in text and "HF" in text and "def2-SVP" in text and "Freq" in text and "Opt" not in text
+    assert "0 2\n" in text and "0.970000" in text and "1.110000" not in text
+    assert ("2GB" if gaussian else "1024") in text
+    # A later frequency record on a different geometry is not this Opt's Hessian.
+    tail = (root / sources[-1]["path"]).read_text().replace("0.97", "1.02")
+    linked = root / f"preview-{engine}-linked.out"
+    linked.write_text(opt + ("--Link1--\n" if gaussian else "INPUT FILE\n") + tail)
+    request["parameters"]["sources"] = [dict(sources[0], path=linked.name, segment_index=i) for i in (0, 1)]
+    earlier, later = call(**request)["rows"]
+    assert earlier["optimization"]["frequency_preview"]["input_text"] == text
+    assert later["optimization"]["frequency_preview"]["reason"] == "check_existing_frequency_output"
+    for override in (dict(charge=1), dict(multiplicity=4),
+                     dict(electronic_model=dict(options["electronic_model"], environment="Ethanol"))):
+        request["parameters"].update(sources=sources[:1], optimization_review={engine: dict(options, **override)})
+        rejected = call(**request)["rows"][0]["optimization"]
+        assert rejected["status"] == "blocked" and "frequency_preview" not in rejected
+    assert not list(root.glob(stem + "*"))
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
 def test_summary_reviews_optimization_before_offering_followup(analysis, engine):
     root, call = analysis
     (opt, _, sp), _, end = _outputs(engine, "7"*64)

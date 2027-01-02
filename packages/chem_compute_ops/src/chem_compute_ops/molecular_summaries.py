@@ -197,6 +197,30 @@ def _summary_task_source(service: Any, spec: dict[str, Any]) -> dict[str, Any]:
     return {**selection, **task, "path": path, "segment_index": segment, "expected_sha256": digest}
 
 
+def _minimum_frequency_preview(row, observed, pin):
+    """Expose the validated deck, not a second rendering or an execution receipt."""
+    import re
+
+    if re.search(r"\b(?:TS|OptTS|QST[23])\b", observed["route"], re.I) or row.get("imaginary_count"):
+        return dict(status="needs_review", reason="review_saddle_or_imaginary_modes_separately")
+    # Progress follows the tail of the file, not a selected historical job.
+    progress = row.get("progress", {})
+    if (row.get("evidence", {}).get("vibrations", {}).get("frequency_count")
+            or (progress.get("segment") == pin["segment_index"] and progress.get("frequency_count"))
+            or re.search(r"\b(?:Num|An)?Freq\b", observed["route"], re.I)):
+        return dict(status="needs_review", reason="check_existing_frequency_output")
+    text = observed["inputs"]["frequency"]
+    raw = text.encode()
+    if len(raw) > 64 * 1024:
+        return dict(status="needs_review", reason="frequency_input_preview_too_large")
+    return dict(
+        status="preview", role="frequency", optimization_source=pin,
+        input_text=text, input_sha256=hashlib.sha256(raw).hexdigest(),
+        minimum_verified=False, execution_performed=False,
+        next_action="Check other outputs and active jobs for this geometry before preparing a frequency job.",
+    )
+
+
 def _review_optimization(
     service: Any, request: dict[str, Any], spec: Any, row: dict[str, Any], geometries: dict[str, bytes],
     *, workload_route: str | None = None,
@@ -260,6 +284,9 @@ def _review_optimization(
                 [str(len(lines)), "optimized", *coordinates, ""]
             ).encode()
             review["optimization_route"] = observed["route"]
+        if (workload_route is None and set(observed["inputs"]) == {"frequency"}
+                and spec.get("include_evidence") and request["parameters"].get("detail") != "compact"):
+            review["frequency_preview"] = _minimum_frequency_preview(row, observed, pin)
         review.update(status="ready", candidate_id=candidate["candidate_id"], spin_check=candidate["spin_check"],
                       followup_request=proposal)
     except (OSError, KeyError, ValueError, TypeError, IndexError, OverflowError) as exc:
