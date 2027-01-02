@@ -382,7 +382,7 @@ def kinetic_transient(data, *, read_mechanism=None):
     if "cantera_history_window" in data:
         from .cantera_rate_plot import history_window
 
-        return history_window(data["cantera_history_window"])
+        return history_window(data["cantera_history_window"], read_mechanism)
     if "cantera_mapped" in data:
         from .cantera_kinetics import cantera_mapped_transient
 

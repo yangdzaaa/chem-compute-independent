@@ -16,7 +16,7 @@ from chem_compute_core.scientific_plot import (
 )
 from pydantic import BaseModel, ConfigDict, Field
 
-from .cantera_archive import ArchiveReference
+from .cantera_archive import ArchiveReference, bind_prediction
 from .kinetic_handoff import Input, Name, integrate_samples
 from .kinetics_inference_forward import digest
 
@@ -140,9 +140,13 @@ class _History(_SurfaceRecord):
 
 
 class CanteraHistoryWindow(Input):
-    """Approximate signed amounts per area at the reference temperature only, not yields."""
+    """Approximate signed amounts per area at each recorded reference temperature, not yields."""
 
-    prediction: dict[str, Any] = Field(description="Original cantera_surface required_followups[0] including history.")
+    prediction: dict | ArchiveReference = Field(description="Original cantera_surface required_followups[0] or project archive.")
+    compare_prediction: dict | ArchiveReference | None = Field(
+        default=None, description="Optional second history at matched feed, mechanism and initial coverages. "
+        "Compare full integration against exact common samples without interpolation."
+    )
     species: list[Name] = Field(min_length=1, description="Distinct gas species, including any consumed feed.")
     start_s: float = Field(ge=0, description="Exact recorded sample time. Zero must have been sampled.")
     end_s: float = Field(gt=0, description="Later recorded sample time, not a subsequent steady solve.")
@@ -166,9 +170,8 @@ def checked_history(prediction: dict[str, Any]) -> tuple[_History, list[float]]:
     return result, times
 
 
-def history_window(data: dict[str, Any]) -> dict[str, Any]:
-    request = CanteraHistoryWindow.model_validate(data)
-    result, times = checked_history(request.prediction)
+def _recorded_window(request, prediction):
+    result, times = checked_history(prediction)
     if request.start_s >= request.end_s or request.start_s not in times or request.end_s not in times:
         raise ValueError("choose_two_increasing_recorded_cantera_sample_times")
     window = result.history[times.index(request.start_s):times.index(request.end_s)+1]
@@ -179,26 +182,79 @@ def history_window(data: dict[str, Any]) -> dict[str, Any]:
                    or not set(names) <= sample.rates.gas_flux_resolution.keys() for sample in window)):
         raise ValueError("choose_distinct_gas_species_recorded_throughout_window")
 
+    return result, window
+
+
+def _integrals(window, names):
     gaps = [b.time_s - a.time_s for a, b in pairwise(window)]
     amounts = {k: integrate_samples([p.rates.gas_species_net_production[k] for p in window], gaps) for k in names}
     floors = {k: integrate_samples([p.rates.gas_flux_resolution[k] for p in window], gaps) for k in names}
     if not all(math.isfinite(v) for v in (*amounts.values(), *floors.values())):
         raise ValueError("nonfinite_cantera_window")
     return dict(
-        type="cantera_history_window", status="ok", solver_invocations=0,
-        formula=request.formula, sample_times_s=[p.time_s for p in window], max_sample_gap_s=max(gaps),
+        sample_times_s=[p.time_s for p in window], max_sample_gap_s=max(gaps),
         net_amount_per_area=amounts, amount_unit="kmol_m^-2", integrated_flux_resolution_per_area=floors,
         net_status={k: ("unresolved" if abs(v) <= floors[k] else "net_production" if v > 0 else "net_consumption")
                     for k, v in amounts.items()},
+    )
+
+
+def history_window(data: dict[str, Any], reader=None) -> dict[str, Any]:
+    request = CanteraHistoryWindow.model_validate(data)
+    names = request.species
+
+    def evaluate(raw):
+        options, source = bind_prediction(dict(prediction=raw), reader)
+        prediction = options["prediction"]
+        record, samples = _recorded_window(request, prediction)
+        end = samples[-1].rates
+        summary = _integrals(samples, names) | source | dict(
+            prediction_sha256=digest(prediction), temperature_k=record.temperature_k,
+            subsequent_steady_solve_excluded=record.endpoint_kind == "steady_solve",
+            end_net_rate_per_area={k: end.gas_species_net_production[k] for k in names},
+            end_rate_resolution={k: end.gas_flux_resolution[k] for k in names}, rate_unit="kmol_m^-2_s^-1",
+        )
+        return record, samples, summary
+
+    result, window, first = evaluate(request.prediction)
+    feed = result.standard_state.gas_composition
+    output = first | dict(
+        type="cantera_history_window", status="ok", solver_invocations=0, formula=request.formula,
         scope="signed_net_interface_exchange_from_saved_transient_samples_only",
         integration_error="not_estimated; flux resolution is not quadrature accuracy",
         yield_unavailable="fixed_reservoirs_without_inlet_and_outlet_flows",
-        temperature_k=result.temperature_k, pressure_pa=result.standard_state.gas_pressure_pa,
+        pressure_pa=result.standard_state.gas_pressure_pa,
         feed_mole_fractions={k: v for k, v in feed.items() if v > 0}, initial_coverages=result.initial_coverages,
-        subsequent_steady_solve_excluded=result.endpoint_kind == "steady_solve",
         mechanism=result.mechanism, mechanism_file_sha256=result.provenance.mechanism_file_sha256,
-        prediction_sha256=digest(request.prediction), scientific_qualification="not_assessed",
+        scientific_qualification="not_assessed",
     )
+    if request.compare_prediction is None:
+        return output
+
+    other, other_window, second = evaluate(request.compare_prediction)
+    for key in ("mechanism", "provenance", "cantera_version", "gas_phase", "surface_phase",
+                "standard_state", "initial_coverages"):
+        if getattr(other, key) != getattr(result, key):
+            raise ValueError(f"cantera_window_mismatch_{key}")
+    common = set(first["sample_times_s"]).intersection(second["sample_times_s"])
+    a, b = [_integrals([p for p in rows if p.time_s in common], names) for rows in (window, other_window)]
+    changed = len(common) < max(len(window), len(other_window))
+
+    def direction(left, right, name):
+        delta = right["net_amount_per_area"][name] - left["net_amount_per_area"][name]
+        floor = sum(x["integrated_flux_resolution_per_area"][name] for x in (left, right))
+        return (delta > floor) - (delta < -floor)
+
+    reversed_order = {}
+    for name in names:
+        full, subset = direction(first, second, name), direction(a, b, name)
+        reversed_order[name] = full != subset if changed and full and subset else None
+    output["sampling_check"] = dict(
+        second=second, first_common=a, second_common=b, subsampled=changed,
+        net_amount_order_reversed=reversed_order,
+        scope="exact_common_samples_only_not_convergence_or_matched_conversion",
+    )
+    return output
 
 
 def _point(row, name, steady, reference_rates):

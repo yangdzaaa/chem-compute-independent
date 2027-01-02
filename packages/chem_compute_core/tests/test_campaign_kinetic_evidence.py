@@ -754,6 +754,44 @@ def test_molecular_consumer_checks_signed_modes_and_segment_identity(run):
     assert run(data) == baseline
 
 
+def test_cantera_window_common_sampling_from_archives(run):
+    payload = example("cantera-window-sampling")
+    window = payload["cantera_history_window"]
+    window.update(species=["CH4"], end_s=2)
+
+    def save(name, temperature, points):
+        history = [dict(time_s=t, rates=dict(gas_species_net_production={"CH4": value},
+                                             gas_flux_resolution={"CH4": 0.0})) for t, value in points]
+        record = dict(type="cantera_surface_transient", kind="prediction", engine="Cantera",
+                      cantera_version="synthetic", mechanism="demo", gas_phase="gas", surface_phase="surface",
+                      temperature_k=temperature, endpoint_kind="transient", initial_coverages={"*": 1.0},
+                      units=dict(temperature="K", pressure="Pa", gas_net_interface_production="kmol_m^-2_s^-1",
+                                 gas_flux_resolution="kmol_m^-2_s^-1"),
+                      provenance=dict(mechanism_file_sha256={"demo": "a"*64}),
+                      standard_state=dict(gas_pressure_pa=101325, gas_composition={"CH4": 1.0}),
+                      history=history, rates=history[-1]["rates"])
+        (run.project_root / name).write_text(json.dumps(record))
+        return record
+
+    save("cold.json", 800, [(0, -2), (2, -2)])
+    hot = save("hot.json", 900, [(0, -3), (1, 0), (2, -3)])
+    first = run(payload)
+    check = first["sampling_check"]
+    assert first["solver_invocations"] == 0 and first["net_amount_per_area"]["CH4"] == -4
+    assert check["second"]["net_amount_per_area"]["CH4"] == -3
+    assert check["second_common"]["net_amount_per_area"]["CH4"] == -6
+    assert check["net_amount_order_reversed"]["CH4"] is True
+    window["compare_prediction"] = window["prediction"]
+    same = run(payload)["sampling_check"]
+    assert not same["subsampled"] and same["net_amount_order_reversed"]["CH4"] is None
+    window["compare_prediction"] = hot
+    hot["standard_state"]["gas_pressure_pa"] *= 2
+    run(payload, "cantera_window_mismatch_standard_state")
+    window["compare_prediction"] = {"archive": check["second"]["prediction_archive"]}
+    (run.project_root / "hot.json").write_text(json.dumps(hot))
+    run(payload, "cantera_archive_sha256_mismatch")
+
+
 def test_cantera_window_integrates_signed_history_not_steady_endpoint(run):
     pytest.importorskip("cantera")
     cfg = example("cantera-surface-native")["cantera_surface"]

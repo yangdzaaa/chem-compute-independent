@@ -2588,6 +2588,19 @@ Keep the parent prediction when handing off `temperature_comparison`: its `prove
 
 仅当采用梯形公式时使用。按每一段的实际时差对带符号气相净速率积分，`net_amount_per_area` 单位 kmol/m²；入口已有 CO 时，负值表示该窗内净消耗，不再扣一次进料。仅使用参考温度的瞬态样本，后续稳态解不作为末样本。核对 `sample_times_s` 和 `max_sample_gap_s`；稀疏采样可能漏掉尖峰或反号，应加密复算验证。`integrated_flux_resolution_per_area` 只是对通量分辨率同法积分，不是积分误差界。不能据此推得总产量、收率或转化率。
 
+### Cantera 升温后累计消耗更多吗？同一时间窗核对采样疏密与积分排序
+
+**Fragment:** 两份独立温度的已有预测须各自记录该窗端点；单张温扫的非参考温度终值不能代替历史。用项目内原档，核对机理、相、初始覆盖度与固定进料一致。替换以下路径、物种和窗口；再次复核时分别把返回的两份 `prediction_archive` 用作各自的 `archive` 以锁定项目和文件。
+
+```json mcp=chem_compute_campaign_plan_followups case=cantera-window-sampling
+{"task":{"task_family":"microkinetics","task_id":"sampling","gate_status":"PASS",
+  "handoff":{"cantera_history_window":{"prediction":{"archive":{"path":"cold.json"}},
+    "compare_prediction":{"archive":{"path":"hot.json"}},"species":["CH4","CO","CO2"],
+    "start_s":0,"end_s":0.0001,"formula":"trapezoid"}}}}
+```
+
+首份与 `sampling_check.second` 各看 `end_net_rate_per_area`（窗末瞬时，kmol/m²/s）和 `net_amount_per_area`（原网格积分，kmol/m²），均带符号。比较 `sampling_check.first_common` 和 `second_common`：只用双方实际采样秒数交集，不插值。`net_amount_order_reversed` 为 true 表示去掉非共同点后两份积分的大小关系反转，不报告确定趋势；false 也不证明积分收敛。未抽稀或差值在通量分辨范围内返回 null，不能当作相等。共同点若只剩两端，尤其不能排除漏峰。需要更密的同窗记录才能检验收敛。相同时间不是相同转化率；对比相同转化率下产物分流，还需各温度下同边界的进出口摩尔流量或封闭体系初末库存，核对反应物转化率及产物分母。
+
 <a id="flow-basis"></a>
 ### 进出口流量：核对论文的产物摩尔份额、碳基选择性分母与碳缺口
 
