@@ -754,11 +754,8 @@ def test_molecular_consumer_checks_signed_modes_and_segment_identity(run):
     assert run(data) == baseline
 
 
-def test_cantera_window_common_sampling_from_archives(run):
-    payload = example("cantera-window-sampling")
-    window = payload["cantera_history_window"]
-    window.update(species=["CH4"], end_s=2)
-
+@pytest.fixture
+def saved_history(run):
     def save(name, temperature, points):
         history = [dict(time_s=t, rates=dict(gas_species_net_production={"CH4": value},
                                              gas_flux_resolution={"CH4": 0.0})) for t, value in points]
@@ -773,8 +770,44 @@ def test_cantera_window_common_sampling_from_archives(run):
         (run.project_root / name).write_text(json.dumps(record))
         return record
 
-    save("cold.json", 800, [(0, -2), (2, -2)])
-    hot = save("hot.json", 900, [(0, -3), (1, 0), (2, -3)])
+    return save
+
+
+def test_cantera_window_product_pair_resolves_each_basis_separately(run, saved_history):
+    record = saved_history("pair.json", 800, [(0, -1), (2, -1)])
+    record["standard_state"]["gas_composition"].update(CO=0, CO2=0)
+    for row, co in zip(record["history"], [1, 3], strict=True):
+        row["rates"]["gas_species_net_production"].update(CO=co, CO2=3)
+        row["rates"]["gas_flux_resolution"].update(CO=1e-10, CO2=1e-10)
+    request = dict(prediction=record, start_s=0, end_s=2, formula="trapezoid",
+                   species=["CH4", "CO", "CO2"], product_pair=["CO", "CO2"])
+    payload = dict(cantera_history_window=request)
+    pair = run(payload)["pair_distribution"]
+    end, amount = pair["instantaneous"], pair["cumulative"]
+    assert end["time_s"] == 2 and end["denominator"] == 6 and end["denominator_unit"] == "kmol_m^-2_s^-1"
+    assert end["molar_fractions"] == {"CO": .5, "CO2": .5}
+    assert amount["denominator_species"] == ["CO", "CO2"] and amount["denominator"] == 10
+    assert amount["denominator_unit"] == "kmol_m^-2" and amount["molar_fractions"] == {"CO": .4, "CO2": .6}
+    record["rates"]["gas_species_net_production"]["CO"] = 1e-11
+    pair = run(payload)["pair_distribution"]
+    assert pair["instantaneous"]["molar_fractions"] is None
+    assert pair["instantaneous"]["unavailable"] == {"CO": "unresolved"}
+    assert pair["cumulative"]["molar_fractions"] is not None
+    request["product_pair"] = ["CH4", "CO2"]
+    pair = run(payload)["pair_distribution"]
+    for basis in ("instantaneous", "cumulative"):
+        assert pair[basis]["molar_fractions"] is None and pair[basis]["unavailable"] == {"CH4": "net_consumption"}
+    request["product_pair"] = ["CO", "CO"]
+    run(payload, "choose_two_distinct_cantera_window_species")
+
+
+def test_cantera_window_common_sampling_from_archives(run, saved_history):
+    payload = example("cantera-window-sampling")
+    window = payload["cantera_history_window"]
+    window.update(species=["CH4"], end_s=2)
+
+    saved_history("cold.json", 800, [(0, -2), (2, -2)])
+    hot = saved_history("hot.json", 900, [(0, -3), (1, 0), (2, -3)])
     first = run(payload)
     check = first["sampling_check"]
     assert first["solver_invocations"] == 0 and first["net_amount_per_area"]["CH4"] == -4

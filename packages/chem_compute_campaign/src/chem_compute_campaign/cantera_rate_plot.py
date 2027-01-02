@@ -148,6 +148,11 @@ class CanteraHistoryWindow(Input):
         "Compare full integration against exact common samples without interpolation."
     )
     species: list[Name] = Field(min_length=1, description="Distinct gas species, including any consumed feed.")
+    product_pair: list[Name] | None = Field(
+        default=None, min_length=2, max_length=2,
+        description="Two distinct entries in species. Report molar fractions within this pair only, "
+        "separately for resolved positive end net rates and integrated net amounts.",
+    )
     start_s: float = Field(ge=0, description="Exact recorded sample time. Zero must have been sampled.")
     end_s: float = Field(gt=0, description="Later recorded sample time, not a subsequent steady solve.")
     formula: Literal["trapezoid"] = Field(description="Sum (r[i]+r[i+1])/2 * (t[i+1]-t[i]) over saved history.")
@@ -185,30 +190,60 @@ def _recorded_window(request, prediction):
     return result, window
 
 
-def _integrals(window, names):
+def _pair_distribution(pair, values, floors, unit):
+    from .cantera_kinetics import _selectivity
+
+    unavailable = {
+        k: "net_consumption" if values[k] < -floors[k] else "unresolved"
+        for k in pair if values[k] <= floors[k]
+    }
+    return dict(
+        denominator_species=pair, denominator=math.fsum(values[k] for k in pair), denominator_unit=unit,
+        molar_fractions=None if unavailable else _selectivity(pair, values, floors),
+        unavailable=unavailable,
+    )
+
+
+def _integrals(window, request):
+    names = request.species
     gaps = [b.time_s - a.time_s for a, b in pairwise(window)]
     amounts = {k: integrate_samples([p.rates.gas_species_net_production[k] for p in window], gaps) for k in names}
     floors = {k: integrate_samples([p.rates.gas_flux_resolution[k] for p in window], gaps) for k in names}
     if not all(math.isfinite(v) for v in (*amounts.values(), *floors.values())):
         raise ValueError("nonfinite_cantera_window")
-    return dict(
+    summary = dict(
         sample_times_s=[p.time_s for p in window], max_sample_gap_s=max(gaps),
         net_amount_per_area=amounts, amount_unit="kmol_m^-2", integrated_flux_resolution_per_area=floors,
         net_status={k: ("unresolved" if abs(v) <= floors[k] else "net_production" if v > 0 else "net_consumption")
                     for k, v in amounts.items()},
     )
 
+    if request.product_pair:
+        end = window[-1].rates
+        summary["pair_distribution"] = dict(
+            scope="signed_net_exchange_within_specified_pair_only",
+            instantaneous=dict(time_s=window[-1].time_s, **_pair_distribution(
+                request.product_pair, end.gas_species_net_production, end.gas_flux_resolution, "kmol_m^-2_s^-1",
+            )),
+            cumulative=dict(start_s=window[0].time_s, end_s=window[-1].time_s, formula=request.formula,
+                            **_pair_distribution(request.product_pair, amounts, floors, summary["amount_unit"])),
+        )
+    return summary
+
 
 def history_window(data: dict[str, Any], reader=None) -> dict[str, Any]:
     request = CanteraHistoryWindow.model_validate(data)
     names = request.species
+
+    if request.product_pair and (len(set(request.product_pair)) != 2 or not set(request.product_pair) <= set(names)):
+        raise ValueError("choose_two_distinct_cantera_window_species")
 
     def evaluate(raw):
         options, source = bind_prediction(dict(prediction=raw), reader)
         prediction = options["prediction"]
         record, samples = _recorded_window(request, prediction)
         end = samples[-1].rates
-        summary = _integrals(samples, names) | source | dict(
+        summary = _integrals(samples, request) | source | dict(
             prediction_sha256=digest(prediction), temperature_k=record.temperature_k,
             subsequent_steady_solve_excluded=record.endpoint_kind == "steady_solve",
             end_net_rate_per_area={k: end.gas_species_net_production[k] for k in names},
@@ -237,7 +272,7 @@ def history_window(data: dict[str, Any], reader=None) -> dict[str, Any]:
         if getattr(other, key) != getattr(result, key):
             raise ValueError(f"cantera_window_mismatch_{key}")
     common = set(first["sample_times_s"]).intersection(second["sample_times_s"])
-    a, b = [_integrals([p for p in rows if p.time_s in common], names) for rows in (window, other_window)]
+    a, b = [_integrals([p for p in rows if p.time_s in common], request) for rows in (window, other_window)]
     changed = len(common) < max(len(window), len(other_window))
 
     def direction(left, right, name):

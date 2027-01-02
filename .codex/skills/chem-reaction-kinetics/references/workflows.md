@@ -2601,6 +2601,8 @@ Keep the parent prediction when handing off `temperature_comparison`: its `prove
 
 首份与 `sampling_check.second` 各看 `end_net_rate_per_area`（窗末瞬时，kmol/m²/s）和 `net_amount_per_area`（原网格积分，kmol/m²），均带符号。比较 `sampling_check.first_common` 和 `second_common`：只用双方实际采样秒数交集，不插值。`net_amount_order_reversed` 为 true 表示去掉非共同点后两份积分的大小关系反转，不报告确定趋势；false 也不证明积分收敛。未抽稀或差值在通量分辨范围内返回 null，不能当作相等。共同点若只剩两端，尤其不能排除漏峰。需要更密的同窗记录才能检验收敛。相同时间不是相同转化率；对比相同转化率下产物分流，还需各温度下同边界的进出口摩尔流量或封闭体系初末库存，核对反应物转化率及产物分母。
 
+**两种产物的分配：窗末和累计是否不同？** 在上述 `cantera_history_window` 中显式加 `"product_pair":["CO","CO2"]`，两者须为 `species` 中不同的物种；列出的 CH4 不进入分母。各温度及共同采样复核结果的 `pair_distribution` 分列 `instantaneous`（窗末净速率除以两者净速率之和）和 `cumulative`（先各自按实际秒数积分，再除以两者累计净量之和，不平均瞬时份额）。读 `denominator_species`、`denominator`、`denominator_unit` 与 `molar_fractions`。其中任一个净消耗或未超过记录的分辨率，该口径的份额为空，查 `unavailable`，不可当零或改用绝对值。只表示指定两物种间的净摩尔分配，不等同于完整产物选择性、碳收率或进料转化率。
+
 <a id="flow-basis"></a>
 ### 进出口流量：核对论文的产物摩尔份额、碳基选择性分母与碳缺口
 
