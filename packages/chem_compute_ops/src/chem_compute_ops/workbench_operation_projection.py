@@ -51,6 +51,7 @@ from chem_compute_ops.workbench_projection_values import (
     _trusted_engineering_assessment,
     _utc_now,
 )
+from chem_compute_ops.workbench_result_figures import _vasp_scalar_source
 from chem_compute_ops.workbench_result_notes import (
     WorkbenchResultNote,
     build_result_note,
@@ -376,10 +377,13 @@ def _operation_rows(
             action=safe_action,
         )
     )
-    if "OUTCAR" in source_issues:
+    if safe_engine == "vasp" and source_issues and isinstance(analysis, Mapping):
         for row in raw_results:
             if row["type"] == "energy_ev":
-                row.update(status="pending", value=None)
+                # Resolve against the unrounded observation, just like its figure.
+                source = _vasp_scalar_source(analysis, "energy_ev", analysis["energy_ev"])
+                if (source or "OUTCAR") in source_issues:
+                    row.update(status="pending", value=None)
     for row in raw_results:
         row["task_ids"] = [task_key]
         row["calculation_id"] = calculation_id

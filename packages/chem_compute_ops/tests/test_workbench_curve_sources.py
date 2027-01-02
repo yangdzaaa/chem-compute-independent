@@ -375,3 +375,30 @@ def test_vasp_energy_fallback_is_bound_to_oszicar_not_outcar(tmp_path: Path) -> 
     del out["total_energy_ev"], log["source_sha256"]
     unknown = energy()
     assert "来源未核实" in unknown["data_note"] and not unknown.get("source_ref")
+
+
+@pytest.mark.parametrize("outcar", ["absent", "sigma_only", "toten"])
+@pytest.mark.parametrize("changed", [None, "OUTCAR", "OSZICAR"])
+def test_vasp_free_energy_row_and_figure_check_the_same_source(
+    tmp_path: Path, outcar: str, changed: str | None,
+) -> None:
+    data = _source()
+    analysis = data["analysis_result"]
+    analysis["oszicar_summary"].update(last_free_energy=-95.)
+    if outcar == "absent":
+        del data["output_identity"]["OUTCAR"], analysis["outcar_summary"]
+        analysis["files"]["OUTCAR"] = False
+    else:
+        analysis["outcar_summary"]["total_energy_ev"] = -95. if outcar == "toten" else None
+    if changed and changed in data["output_identity"]:
+        data["output_identity"][changed]["sha256"] = "b" * 64
+    view = _project(tmp_path, data)
+    row = next(r for r in view["raw_results"] if r["type"] == "energy_ev")
+    figure = next(f for f in view["figures"] if f["title"].endswith("计算能量"))
+    source = "OUTCAR" if outcar == "toten" else "OSZICAR"
+    assert source in figure["data_note"]
+    if changed == source:
+        assert not figure["series"] and row["status"] == "pending" and row["value"] is None
+    else:
+        assert figure["series"][0]["points"][0]["y"] == -95.
+        assert row["status"] == "preliminary" and row["value"] == "-95 eV"
