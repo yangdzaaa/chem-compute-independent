@@ -47,6 +47,8 @@ class MlProjectEngine(NativeProjectEngine):
             blockers.append("existing_mlip_batch_manifest_required")
         elif not manifest.get("structures") or not manifest.get("model") or not manifest.get("weight_ref"):
             blockers.append("mlip_manifest_structures_model_weight_required")
+        elif mlip_runtime._invalid_batch_pins(manifest):
+            blockers.append("mlip_batch_structure_sha256_invalid")
         else:
             checked = mlip_runtime._validate_mlip_paths([str(item) for item in manifest["structures"]])
             if checked:
@@ -64,6 +66,11 @@ class MlProjectEngine(NativeProjectEngine):
             with project_runtime_scope(self.runtime):
                 remote_identity = self.runtime.inspect_dependencies(arguments,
                     [*manifest["structures"], weight_path], dependency_roots)
+            if "structure_sha256" in manifest:
+                for path, pin in zip(manifest["structures"], manifest["structure_sha256"], strict=True):
+                    if remote_identity.get(path, {}).get("sha256") != pin:
+                        blockers.append("mlip_batch_structure_digest_mismatch")
+                        break
         elif not blockers:
             configuration_blockers.append("mlip_remote_input_identity_check_required")
         remote_manifest = str(arguments.get("remote_workdir") or "").rstrip("/") + "/" + name
@@ -112,7 +119,15 @@ class MlProjectEngine(NativeProjectEngine):
                     observed = mlip_runtime.mlip_collect_batch_results(args)
                 if str(observed.get("status") or "").lower() in {"block", "blocked", "failed"}:
                     return observed
-                return self.runtime.collect(args, self.output_names(args), require_terminal=False)
+                # A verified copy of old outputs cannot validate today's structure bytes.
+                collected = self.runtime.collect(args, self.output_names(args), require_terminal=False)
+                batch = observed.get("result")
+                if isinstance(batch, dict):
+                    collected = {**collected, **{key: batch[key] for key in
+                        ("structure_file_review", "historical_status") if key in batch}}
+                if observed.get("status") == "partial" and collected.get("status") == "collected":
+                    collected = {**collected, "status": "partial", "scientific_qualification_passed": False}
+                return collected
             if action == "analyze":
                 return self.runtime.analyze({**args, "analysis_method_version": self.analysis_version,
                                              "analysis_runtime_versions": analysis_runtime_versions(),

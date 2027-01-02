@@ -242,3 +242,80 @@ def test_pinned_batch_scope_and_regular_files_before_digest(prepare, tmp_path, m
         result = mlip.mlip_prepare_batch_manifest(dict(args, structures=[str(item)]))
         assert result["result"]["failure_class"] == "mlip_batch_structure_file_required"
     assert not (work / "batch.json").exists()
+
+
+@pytest.mark.parametrize("change", ["replace", "remove", "unchanged", "legacy"])
+def test_native_collect_retains_manifest_review(prepare, tmp_path, monkeypatch, change):
+    from unittest.mock import Mock
+
+    from chem_compute_ml.project_engine import MlProjectEngine
+
+    structure = tmp_path / "input with spaces.xyz"
+    if change != "legacy":
+        prepare["structure_sha256"] = [hashlib.sha256(structure.read_bytes()).hexdigest()]
+    receipt = mlip.mlip_prepare_batch_manifest(prepare)["result"]
+    runner = tmp_path / "scripts" / "mlip_batch.py"
+    runner.parent.mkdir()
+    runner.write_text('#!/usr/bin/env python3\nprint(\'{"status":"completed"}\')\n')
+    runner.chmod(0o700)
+    monkeypatch.setattr(mlip, "REMOTE_RUNTIME_ROOT", str(tmp_path))
+    args = dict(input_file="batch.json", remote_workdir=str(tmp_path),
+                manifest_sha256=receipt["manifest_sha256"], execute=True)
+    runtime = Mock()
+    runtime.collect.return_value = {
+        "status": "collected", "output_identity": {"batch.json.summary.json": {"sha256": "a"*64}},
+        "output_collected": True, "integrity_passed": True,
+    }
+    engine = MlProjectEngine(runtime)
+    if change == "replace":
+        structure.write_bytes(b"1\nCu\nCu 0 1 0\n")
+    elif change == "remove":
+        structure.unlink()
+
+    result = engine.call("collect", args)
+    assert runtime.collect.call_count == 1
+    assert result["output_identity"] == runtime.collect.return_value["output_identity"]
+    if change in {"replace", "remove"}:
+        assert result["status"] == "partial"
+        assert result["historical_status"] == "completed"
+        assert result["structure_file_review"] == {
+            "status": "unverified", "structure_index_zero_based": 0,
+            "failure_class": ("mlip_batch_structure_digest_mismatch" if change == "replace"
+                              else "mlip_batch_structure_file_required"),
+        }
+        runtime.collect.return_value = {"status": "blocked", "blockers": ["copy_failed"]}
+        failed = engine.call("collect", args)
+        assert failed["status"] == "blocked" and failed["blockers"] == ["copy_failed"]
+        assert failed["structure_file_review"] == result["structure_file_review"]
+    else:
+        assert result["status"] == "collected"
+        assert result["structure_file_review"]["status"] == ("matched" if change == "unchanged" else "unpinned")
+
+    runtime.collect.reset_mock()
+    blocked = engine.call("collect", dict(args, manifest_sha256="0"*64))
+    assert blocked["result"]["failure_class"] == "mlip_manifest_digest_mismatch"
+    runtime.collect.assert_not_called()
+
+
+def test_native_preflight_compares_manifest_pins_to_measured_files(prepare, tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    from chem_compute_ml.project_engine import MlProjectEngine
+
+    structure = prepare["structures"][0]
+    digest = hashlib.sha256((tmp_path / "input with spaces.xyz").read_bytes()).hexdigest()
+    mlip.mlip_prepare_batch_manifest(dict(prepare, structure_sha256=[digest]))
+    manifest = json.loads((tmp_path / "batch.json").read_bytes())
+    monkeypatch.setitem(mlip.WEIGHTS["chgnet"], manifest["weight_ref"], {"path": "/fixture/model"})
+    args = dict(remote_root=str(tmp_path), remote_workdir=str(tmp_path), execute=True)
+    runtime = Mock()
+    engine = MlProjectEngine(runtime)
+    contents = {"batch.json": json.dumps(manifest)}
+    runtime.inspect_dependencies.return_value = {structure: {"sha256": "b"*64}}
+    mismatch = engine.check(contents, args)
+    assert not mismatch["can_submit"]
+    assert "mlip_batch_structure_digest_mismatch" in mismatch["blockers"]
+    runtime.inspect_dependencies.return_value = {structure: {"sha256": digest}}
+    assert engine.check(contents, args)["can_submit"]
+    invalid = {"batch.json": json.dumps(dict(manifest, structure_sha256=[]))}
+    assert "mlip_batch_structure_sha256_invalid" in engine.check(invalid, args)["blockers"]
