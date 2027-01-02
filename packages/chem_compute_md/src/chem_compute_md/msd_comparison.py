@@ -214,14 +214,97 @@ def observation_keys(run: Record) -> ObservationKeys:
     return ObservationKeys(keys, samples, origins[0] + 1 if samples and origins else 0)
 
 
+def _sampling_support(samples: list[tuple[str | None, Record, Record]], fit_ps: list[float]) -> Record:
+    """Count required retained frames, never extrapolate MSD or independent errors."""
+    from .msd_fit import inclusive_lag_bounds
+    from .online import analysis_times
+
+    if not fit_ps or not samples:
+        return {}
+    low, high = inclusive_lag_bounds(*fit_ps)
+    grids, rows = [], []
+    for label, run, curve in samples:
+        clock, sampling = run.get("validated_step_clock"), run.get("msd_sampling")
+        if not clock or not sampling or "pending_frames" not in run:
+            return {}
+        gap, used = sampling.get("selected_interval_steps"), sampling.get("complete_block_frames")
+        count = curve["completed_blocks"]
+        if not (type(gap) is int and 0 < gap <= np.iinfo(np.int64).max // 64
+                and type(count) is int and count > 0 and type(used) is int
+                and type(run["pending_frames"]) is int and clock.get("dt_ps")):
+            return {}
+        width, remainder = divmod(used, count)
+        frames = used + run["pending_frames"]
+        if (remainder or frames != run.get("frames") or not 0 <= run["pending_frames"] < width
+                or width <= len(curve["lag_ps"])):
+            return {}
+        # Same bounded clock grid as the XDR reader. Only the prefix was observed.
+        grid = analysis_times(np.arange(1, 65, dtype=np.int64) * gap, clock, relative=True).tolist()
+        lags = curve["lag_ps"]
+        if grid[:len(lags)] != lags or not np.isfinite(grid).all() or min(np.diff(grid)) <= 0:
+            return {}
+        grids.append(grid)
+        rows.append(dict(
+            label=label, seed=curve["seed"], retained_frames=frames, block_frames=width,
+            selected_interval_ps=grid[0], current_max_lag_frames=len(lags),
+            additional_frames_for_two_current_blocks=max(0, 2 * width - frames),
+        ))
+    measured = sorted(set.intersection(*(set(c["lag_ps"]) for _, _, c in samples)))
+    common = sorted(set.intersection(*(set(g) for g in grids)))
+    observed = [t for t in measured if low <= t <= high]
+    report = dict(
+        requested_fit_ps=fit_ps, measured_common_lags_ps=observed,
+        missing_to_three_lags=max(0, 3 - len(observed)), runs=rows,
+        scope="Retained frames at unchanged cadence. Three lags and two blocks are arithmetic "
+        "minima for a slope and block SEM respectively, not accuracy, independence or "
+        "diffusion. Check site limits and continuity; never sum deficits across aliases.",
+    )
+    end = next((t for t in common if inclusive_lag_bounds(0, t)[1] >= fit_ps[1]), None)
+    if end is None or sum(low <= t <= high for t in common) < 3:
+        report.update(status="window_not_supported_on_grid", next_action=(
+            "More frames alone cannot cover this window on the common grid within the "
+            "64-lag limit. Check original cadence and stride; review the requested window."
+        ))
+    else:
+        for row, grid in zip(rows, grids, strict=True):
+            lag = grid.index(end) + 1
+            minimum = lag + 1
+            frames = row["retained_frames"]
+            row.update(
+                required_max_lag_frames=lag, minimum_block_frames=minimum,
+                additional_frames_for_one_minimum_block=max(0, minimum - frames),
+                additional_frames_for_two_minimum_blocks=max(0, 2 * minimum - frames),
+            )
+        report.update(
+            status="measured" if end in measured else "outside_measured_support",
+            next_action="Check measured slopes, block counts and shared sources; no length target inferred."
+            if end in measured else
+            "Check saved frames first. Lag limit must cover the window and be below block "
+            "length; longer trajectories alone cannot change that limit. Reblocking changes "
+            "the estimator. No settings changed.",
+        )
+    return {"sampling_support": report}
+
+
 def condition_lags(rows: list[Record]) -> Record:
     """Align already computed condition curves without pooling seeds across conditions."""
     motions = [row["msd_comparison"] for row in rows]
     if any(m["status"] != "common_grid" for m in motions):
         return dict(status="condition_curve_unavailable")
     lags = sorted(set.intersection(*(set(m["lag_ps"]) for m in motions)))
+    window = motions[0].get("requested_fit_ps")
+    support = {}
+    if window and all(
+        m.get("requested_fit_ps") == window and len(row.get("runs", [])) == len(m["replicas"])
+        for row, m in zip(rows, motions, strict=True)
+    ):
+        support = _sampling_support([
+            (row["label"], run, curve)
+            for row, motion in zip(rows, motions, strict=True)
+            for run, curve in zip(row["runs"], motion["replicas"], strict=True)
+        ], window)
     if not lags:
-        return dict(status="no_shared_lags", lag_ps=[])
+        return dict(status="no_shared_lags", lag_ps=[], **support)
     keys = ("observable", "mobile_atom_indices", "mobile_site_summary", "molecules", "molecule_blocks")
     reference = motions[0]
     series = []
@@ -237,7 +320,7 @@ def condition_lags(rows: list[Record]) -> Record:
             ),
         ))
     return dict(
-        status="common_lags",
+        **support, status="common_lags",
         basis=reference["basis"],
         component=reference["component"],
         lag_ps=lags,
@@ -401,6 +484,10 @@ def compare_msd(
                 shared_seed_pairs=overlaps,
                 weighting="individual curves only; no replica aggregate",
             )
+    if fit_ps and (same_grid or shared_lags_only):
+        result.update(_sampling_support([
+            (None, run, member) for run, member in zip(runs, members, strict=True)
+        ], fit_ps))
     if not lags:
         return dict(result, status="no_shared_lags")
     if not same_grid and not shared_lags_only:

@@ -586,3 +586,54 @@ def test_offset_or_decimated_msd_copy_keeps_curves_not_replica_sem(tmp_path, off
         msd_comparison=settings,
     )
     assert report["conditions"][0]["shared_source_with"] == ["Cut"]
+
+
+def test_clocked_support_separates_retained_frames_lag_limit_and_aliases(tmp_path):
+    from chem_compute_md.interface import analyze_segments
+    from chem_compute_md.interface_report import compare_profiles
+    from chem_compute_md.msd_comparison import compare_msd
+
+    _inputs(tmp_path)
+    _walk(tmp_path / "sample.trr", 0.02, spacing=.002, steps=3, save_every=2)
+
+    def run(stride, width, discard=0):
+        return analyze_segments(
+            [str(tmp_path / "sample.trr")], str(tmp_path / "top.gro"),
+            detail="msd", seed=11, discard_ps=discard, stride=stride, block_frames=width,
+            msd_block_max_lag_frames=width - 1, msd_directional=dict(mobile_atoms=[1]),
+            step_clock=dict(first_step=0, dt_ps=.001, origin_ps=0, max_step_gap=2),
+        )
+
+    current, thin = run(1, 4), run(2, 2)
+    assert current["frames"] == 32 and thin["frames"] == 16
+    motion = dict(basis="lab", component="total", fit_ps=[.004, .008], shared_lags_only=True)
+    remaining = compare_msd([run(1, 3, .056)], **motion)["sampling_support"]["runs"][0]
+    assert remaining["retained_frames"] == 4
+    assert remaining["additional_frames_for_two_current_blocks"] == 2
+    assert remaining["additional_frames_for_one_minimum_block"] == 1
+    unavailable = compare_msd([current], **motion)
+    assert "slope_nm2_ps" not in unavailable
+    support = unavailable["sampling_support"]
+    assert support["missing_to_three_lags"] == 1
+    one, = support["runs"]
+    assert one["minimum_block_frames"] == 5
+    assert one["additional_frames_for_one_minimum_block"] == 0
+    assert "sampling_support" not in compare_msd([current | {"validated_step_clock": None}], **motion)
+    duplicate = compare_msd([current, current | {"seed": 12}], **motion)
+    assert duplicate["status"] == "shared_replica_samples" and "sampling_support" not in duplicate
+
+    def compare(end):
+        result = compare_profiles(
+            [current, thin], [dict(label="native"), dict(label="thin")], None,
+            msd_comparison=motion | dict(fit_ps=[.004, end]),
+        )
+        assert result["conditions"][0]["shared_source_with"] == ["thin"]
+        return result["msd_common_lags"]["sampling_support"]
+
+    narrow = compare(.008)
+    assert narrow["status"] == "window_not_supported_on_grid"
+    assert narrow["measured_common_lags_ps"] == [.004]
+    assert all("minimum_block_frames" not in row for row in narrow["runs"])
+    wider = compare(.036)
+    assert [row["minimum_block_frames"] for row in wider["runs"]] == [19, 10]
+    assert [row["additional_frames_for_two_minimum_blocks"] for row in wider["runs"]] == [6, 4]
