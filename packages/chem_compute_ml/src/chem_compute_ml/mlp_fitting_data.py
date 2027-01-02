@@ -280,7 +280,9 @@ def overlaps_geometry(atoms: Atoms, keys: set[str]) -> bool:
     return split_geometry_key(atoms) in keys or not keys.isdisjoint(cyclic_geometry_keys(atoms))
 
 
-def _basis_key(atoms: Atoms, scaled: NDArray[np.float64], cell: NDArray[np.float64]) -> str:
+def _basis_key(
+    atoms: Atoms, scaled: NDArray[np.float64], cell: NDArray[np.float64], *, surface: bool = False,
+) -> str:
     import numpy as np
 
     numbers = atoms.numbers.tolist()
@@ -288,11 +290,18 @@ def _basis_key(atoms: Atoms, scaled: NDArray[np.float64], cell: NDArray[np.float
     anchor_species = min(counts, key=lambda number: (counts[number], number))
 
     def representative(origin: NDArray[np.float64]) -> list[tuple[int, list[float]]]:
+        if surface:
+            delta = scaled - origin
+            delta[:, atoms.pbc] %= 1
+            delta = delta.round(7)
+            delta[:, atoms.pbc] %= 1
+            delta[delta == 0] = 0.0
+            return sorted(zip(numbers, delta.tolist(), strict=True))
         wrapped = (((scaled - origin) % 1).round(7) % 1).tolist()
         return sorted(zip(numbers, wrapped, strict=True))
 
     origins = [i for i, number in enumerate(numbers) if number == anchor_species]
-    if len(origins) >= 8:
+    if not surface and len(origins) >= 8:
         # A representative starts with the lowest atomic number, then x,y,z.
         # Ignore the common (0, 0, 0) anchor if it is in that first species.
         # Only tied minima can still win the full lexicographic comparison.
@@ -316,6 +325,21 @@ def _basis_key(atoms: Atoms, scaled: NDArray[np.float64], cell: NDArray[np.float
     gram = np.round(cell @ cell.T, 7)
     gram[gram == 0] = 0.0
     return digest(["rigid_motion_invariant", gram.tolist(), canonical])
+
+
+def completion_geometry_key(content: bytes) -> str:
+    """One explicit-PBC source per sparse subject, not a training frame or energy label."""
+    from ase.io.extxyz import key_val_str_to_dict, read_extxyz
+
+    text, _ = _extxyz_selection(content.decode("utf-8"), 1, None)
+    header = text.lstrip().splitlines()[1]
+    if "pbc" not in key_val_str_to_dict(header):
+        raise ValueError("completion_extxyz_requires_explicit_pbc")
+    atoms = next(read_extxyz(io.StringIO(text), index=0))
+    geom = MlpGeometry.from_ase(atoms)
+    geom.aimd_archive_atoms()
+    key = _basis_key(atoms, _fractional(atoms), atoms.cell.array, surface=not all(geom.pbc))
+    return digest([geom.pbc, key])
 
 
 def frame_from_force_reference(

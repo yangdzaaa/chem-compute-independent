@@ -118,7 +118,7 @@ from servers.ml_round_evaluation import tools as round_evaluation_tools
 from servers.ml_round_preparation import tools as round_preparation_tools
 from servers.ml_selection_handoff import SelectionStructures, selected_structures
 from servers.ml_selection_sheet import continued_selection, expand_responses, review_selection
-from servers.ml_sparse_preview import SparsePreview, sparse_preview
+from servers.ml_sparse_preview import SparsePreview, review_completion_sources, sparse_preview
 from servers.ml_state_admission import tools as state_admission_tools
 from servers.ml_state_artifact_archive import tools as state_artifact_archive_tools
 from servers.ml_state_artifact_materialization import tools as state_artifact_materialization_tools
@@ -547,6 +547,10 @@ def tools() -> list[ToolSpec]:
                 "reviews cheapest missing training bundles without model ranking. For a complete return "
                 "set previous_panel={receipt_path,expected_file_sha256}; repeat the same subjects, layer "
                 "definitions and budget with only new observations and their per-layer completion_key."
+                " To check an open plan for renamed held-out or duplicate geometry, repeat the original "
+                "inline request with previous_panel and completion_extxyz mapping every sample_id to an "
+                "absolute project-local single-frame ExtXYZ file with explicit PBC matching source_sha256. "
+                "Review conflicts before any DFT work. No refit."
                 " For read-only single_points previews instead repeat the original inline-feature request with "
                 "previous_panel and completion_preview={slabs,adsorbates,existing,distance_angstrom,kpoints}. "
                 "Use LocalStructureSnapshot arrays: pin slab.content_sha256 as subject.source_sha256 before planning, "
@@ -824,6 +828,9 @@ def _evaluation_schema() -> JsonDict:
                                 contrast_review_budget=AcquisitionBalance.model_json_schema()),
                 required=["operation", "previous_panel", "review_only"],
             ))
+            body["properties"]["completion_extxyz"] = dict(
+                type="object", minProperties=1, maxProperties=128, additionalProperties={"type": "string"},
+            )
             preview = _dataset_schema("completion_preview", SparsePreview)
             regression["$defs"].update(preview["$defs"])
             body["properties"]["completion_preview"] = preview["properties"]["completion_preview"]
@@ -1243,6 +1250,9 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                                                      endpoints=endpoints,
                                                      completion_budget=completion_budget, compare_to=baseline)
                         return _preview_result(operation, mode, receipt=review, independent_validation=False)
+                    if "completion_extxyz" in raw:
+                        audit = review_completion_sources(project, raw, parent)
+                        return _preview_result(operation, mode, receipt=audit, independent_validation=False)
                     if "completion_preview" in raw:
                         return _preview_result(operation, mode, receipt=sparse_preview(project, raw, parent))
                     table_audit = None

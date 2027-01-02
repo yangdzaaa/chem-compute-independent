@@ -36,6 +36,55 @@ class SparsePreview(BaseModel):
     kpoints: list[int] = Field(min_length=3, max_length=3)
 
 
+def review_completion_sources(project: Path, raw: JsonDict, previous: JsonDict | None) -> JsonDict:
+    """Replay the original budget and compare the actual selected structures against the full pool."""
+    from hashlib import sha256
+
+    from chem_compute_ml.mlp_fitting_data import completion_geometry_key
+
+    from servers.ml_data import _check_dataset_paths
+
+    if not previous:
+        raise ValueError("completion_extxyz_requires_previous_panel")
+    paths = raw["completion_extxyz"]
+    panel, plan = preview_completion(
+        {k: v for k, v in raw.items() if k not in ("previous_panel", "completion_extxyz")}, previous,
+    )
+    if set(paths) != {s.sample_id for s in panel.subjects}:
+        raise ValueError("completion_extxyz_requires_all_subjects")
+    sources: JsonDict = {}
+    for s in panel.subjects:
+        path = Path(paths[s.sample_id])
+        _check_dataset_paths(project, {str(path)})
+        with path.open("rb") as stream:
+            content = stream.read(262145)
+        if len(content) > 262144 or sha256(content).hexdigest() != s.source_sha256:
+            raise ValueError("completion_extxyz_source_mismatch:" + s.sample_id)
+        sources[s.sample_id] = dict(
+            split=s.split, parent_id=s.parent_id, source_sha256=s.source_sha256,
+            geometry_sha256=completion_geometry_key(content),
+        )
+    checked, conflicts = [], []
+    for row in plan["selected"]:
+        sid = row["sample_id"]
+        key = sources[sid]["geometry_sha256"]
+        matches = sorted(k for k, v in sources.items() if k != sid and v["geometry_sha256"] == key)
+        if matches:
+            conflicts.append(dict(sample_id=sid, matches=matches, reason=(
+                "reserved_geometry" if any(sources[k]["split"] != "train" for k in matches)
+                else "duplicate_geometry_review"
+            )))
+        else:
+            checked.append(dict(row, geometry_sha256=key))
+    return dict(
+        previous_receipt_sha256=previous["receipt_sha256"], binding_sha256=plan["binding_sha256"],
+        sources=sources, eligible_for_review=checked, conflicts=conflicts,
+        scope="Pinned completion only. Equal ordered-cell metric, explicit PBC and species positions "
+              "up to translation, permutation and periodic images (7 decimal rounding). Not a near-duplicate "
+              "or generalization test. No cost reassignment, label transfer or authorization.",
+    )
+
+
 def sparse_preview(project: Path, raw: JsonDict, previous: JsonDict | None) -> JsonDict:
     from ase import __version__ as ase_version
     from ase.calculators.emt import parameters

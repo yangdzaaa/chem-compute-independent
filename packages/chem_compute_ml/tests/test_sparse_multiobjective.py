@@ -652,3 +652,42 @@ def test_sparse_reexport_of_same_pinned_measurement_is_not_an_independent_row(pa
     rows[-1]["label_evidence"]["artifact_sha256"] = "f" * 64
     with pytest.raises(ValueError, match="sparse_reused_observation_pin"):
         fit_sparse_multiobjective(panel)
+
+
+def test_sparse_selected_extxyz_against_held_out_geometry(tmp_path, call):
+    from hashlib import sha256
+
+    from packages.chem_compute_ml.tests.test_grouped_parity_mcp import _save
+
+    paths, subjects = {}, []
+    for sid, z in (("known", 3), ("alias", 4), ("reserved", 4), ("other", 14)):
+        path = tmp_path / (sid + ".extxyz")
+        coords = f"B 0 0 1\nH 1 0 {z}\n" if sid != "alias" else "H 6 0 4\nB 0 0 1\n"
+        path.write_text('2\nLattice="5 0 0 0 5 0 0 0 10" pbc="T T F" Properties=species:S:1:pos:R:3\n' + coords)
+        paths[sid] = str(path)
+        subjects.append(dict(sample_id=sid, parent_id=sid, material_id=sid, rotation_group=sid, task_id=sid,
+                             source_sha256=sha256(path.read_bytes()).hexdigest(), values=[z],
+                             split="test" if sid == "reserved" else "train"))
+    layer = dict(
+        key="E", target=dict(name="total", unit="eV", source="fixture"), fidelity="fixture",
+        reference="fixture", settings_hash="fixture",
+        observations=[dict(sample_id="known", label=-1., label_evidence=dict(
+            method="fixture", kind="dft", unit="eV", artifact_sha256="a" * 64, observation_id="known",
+        ))],
+    )
+    panel = dict(
+        operation="sparse_multiobjective_v1", seed=1, trees=4, subjects=subjects,
+        layers=[layer], objectives={"E": "minimize"}, features=[dict(name="z", unit="A", source="structure")],
+        completion=dict(budget=dict(cost_unit="tasks", total=2, spent=0, reserved=0),
+                        max_parents=2, layer_costs={"E": 1}),
+    )
+    previous = call(panel)
+    panel.update(previous_panel=_save(tmp_path / "old.json", previous), completion_extxyz=paths)
+    result = call(panel)
+    assert not result["training_executed"]
+    review = result["receipt"]
+    assert review["conflicts"] == [dict(sample_id="alias", matches=["reserved"], reason="reserved_geometry")]
+    # A shift along the surface normal is not periodic.
+    assert [r["sample_id"] for r in review["eligible_for_review"]] == ["other"]
+    paths["reserved"] = paths["known"]
+    assert call(panel)["message"] == "completion_extxyz_source_mismatch:reserved"
