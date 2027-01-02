@@ -385,3 +385,42 @@ def test_pinned_reference_keeps_unwrapped_images_and_inverts_target_rows(tmp_pat
         [ambiguous] = run(tool, args)["results"]
         assert ambiguous["reference_mapping_review"]["status"] == "ambiguous"
         assert "initial_frame" not in ambiguous
+
+
+def test_constraint_changes_name_reference_rows_after_wrapping_and_permutation(tmp_path):
+    from ase.constraints import FixAtoms, FixScaled
+
+    server = import_structure_server()
+    built = server.structure_build_adsorption_sites(_inputs(tmp_path))
+    source = built["candidates"][0]["path"]
+    target = read(source, format="vasp")[[1, 2, 0, 3, 4]]
+    target.positions[1] += target.cell[2]
+    target.positions[2] += target.cell[0] * 0.1
+    target.positions[4] -= target.cell[0]
+    current = tmp_path / "CONTCAR"
+    args = _example("structure_adsorption_batch_preflight", "oh_endpoints", tmp_path)
+    args.update(
+        structure_paths=[str(current)],
+        reference=dict(path=source, target_indices=[2, 0, 1, 3, 4]),
+    )
+
+    def endpoint():
+        write(current, target, format="vasp", direct=True)
+        return server.structure_adsorption_batch_preflight(args)["results"][0]["endpoint_identity"]
+
+    assert "constraint_changes" not in endpoint()
+    target.positions[2, 1] += 0.15
+    target.set_constraint([FixAtoms([1]), FixScaled(2, mask=[False, False, True])])
+    changed = endpoint()
+    assert changed["constraint_changes"] == [
+        dict(
+            reference_row_1based=1, target_row_1based=3, released_direct_axes=["b"],
+            newly_frozen_direct_axes=[], moved_frozen_direct_axes=["b"],
+        )
+    ]
+    assert changed["retain_original_label"] is False
+    target.positions[1] += 0.01 * target.cell[2]
+    changes = endpoint()["constraint_changes"]
+    assert changes[0] == changed["constraint_changes"][0]
+    assert changes[1]["reference_row_1based"] == 3 and changes[1]["target_row_1based"] == 2
+    assert changes[1]["moved_frozen_direct_axes"] == ["c"]

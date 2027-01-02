@@ -447,6 +447,49 @@ def bind_candidate(arguments: JsonDict, structure: JsonDict, reference: bytes | 
     return result
 
 
+def _constraint_changes(aligned: str, geometry: bytes, mapping: list[int], blockers: list[str]):
+    """Explain existing geometry blockers in reference and endpoint POSCAR numbering."""
+    import numpy as np
+    from ase.geometry import find_mic
+    from ase.io import read
+    from chem_compute_vasp.calculation_analysis import _geometry_tolerance
+    from chem_compute_vasp.force_metrics import poscar_mask_text
+
+    current = geometry.decode()
+    before = np.asarray(poscar_mask_text(aligned, project_lattice=True))
+    after = np.asarray(poscar_mask_text(current, project_lattice=True))
+    moved = np.zeros_like(before)
+    if "frozen_parent_coordinates_changed" in blockers:
+        # Match compare_geometry_text: discard free Direct components *before*
+        # taking periodic images, including in non-orthogonal simulation cells.
+        start = read(StringIO(aligned), format="vasp")
+        end = read(StringIO(current), format="vasp")
+        delta = end.get_scaled_positions(wrap=False) - start.get_scaled_positions(wrap=False)
+        tolerance = _geometry_tolerance({}, "frozen_tolerance_ang")
+        for axes in np.unique(~before, axis=0):
+            if axes.any():
+                rows = np.flatnonzero(np.all(~before == axes, axis=1))
+                _, distances = find_mic((delta[rows] * axes) @ end.cell.array, end.cell, pbc=axes)
+                changed = rows[distances > tolerance]
+                offset = delta[changed] - np.rint(delta[changed])
+                moved[changed] = axes & (np.abs(offset) > 1e-12)
+
+    def axis_names(flags):
+        return [axis for axis, flag in zip("abc", flags, strict=True) if flag]
+
+    return [
+        {
+            "reference_row_1based": i + 1,
+            "target_row_1based": j + 1,
+            "released_direct_axes": axis_names(~before[j] & after[j]),
+            "newly_frozen_direct_axes": axis_names(before[j] & ~after[j]),
+            "moved_frozen_direct_axes": axis_names(moved[j]),
+        }
+        for i, j in enumerate(mapping)
+        if moved[j].any() or not np.array_equal(before[j], after[j])
+    ]
+
+
 def classify_endpoint(
     comparison: JsonDict, reference: bytes, geometry: bytes, structure: JsonDict
 ) -> JsonDict:
@@ -506,7 +549,7 @@ def classify_endpoint(
         retain = True
     else:
         retain = None
-    return dict(
+    result = dict(
         reference_sha256=hashlib.sha256(reference).hexdigest(),
         source_poscar_sha256=structure["source_poscar_sha256"],
         original_species_status="changed"
@@ -521,3 +564,6 @@ def classify_endpoint(
         geometry_blockers=motion["blockers"],
         evidence_ceiling="mapped_geometry_only",
     )
+    if {"frozen_parent_coordinates_changed", "selective_dynamics_mask_changed"}.intersection(motion["blockers"]):
+        result["constraint_changes"] = _constraint_changes(original, geometry, mapping, motion["blockers"])
+    return result
