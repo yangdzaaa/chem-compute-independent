@@ -915,6 +915,38 @@ def test_saved_che_alignment_uses_reaction_not_step_label(invoke):
     assert len(stale["pairs"]) == 3 and any(r["reason"] == "step_energy_mismatch" for r in stale["unmatched"])
 
 
+def test_saved_che_segment_compares_checked_contiguous_steps(invoke):
+    receipt = invoke(FREE, peroxide())
+    left = dict(path_id="peroxide", receipts={"saved": receipt}, segment_steps=["form", "release"])
+    right = dict(path_id="concerted", receipts={"saved": receipt}, segment_steps=["two"])
+    request = dict(left=left, right=right, state_map={k: k for k in ("O2+*", "H2O2+*")})
+
+    def compare():
+        task = dict(task_id="segment", task_family="periodic_review", gate_status="PASS",
+                    handoff=dict(che_step_comparison=request))
+        return invoke(TOOL, {"task": task})["required_followups"][0]
+
+    report = compare()
+    assert report["status"] == "ok" and report["solver_invocations"] == 0
+    assert not report["kinetics_evaluated"]
+    for row in report["pairs"]:
+        a, b = row["left"], row["right"]
+        assert [s["step_id"] for s in a["components"]] == ["form", "release"]
+        assert a["stoichiometry"] == b["stoichiometry"] == {"O2+*": -1, "H2O2+*": 1}
+        assert a["electrons_consumed"] == a["protons_consumed"] == 2
+        assert row["right_minus_left_ev"] == pytest.approx(0)
+        assert a["largest_step_delta_g_ev"] == pytest.approx(a["delta_g_ev"] / 2)
+    left["segment_steps"] = ["release", "form"]
+    assert not compare()["pairs"]
+    left["segment_steps"] = ["form"]
+    assert not compare()["pairs"]
+    left["segment_steps"] = ["form", "release"]
+    receipt["che_profile"]["series"][0]["pathways"][0]["steps"][1]["delta_g_ev"] += .3
+    changed = compare()
+    assert len(changed["pairs"]) == len(report["pairs"]) - 1
+    assert any(x["reason"] == "step_energy_mismatch" for x in changed["unmatched"])
+
+
 def test_saved_che_distinguishes_extent_direction_and_scale(invoke):
     doc = peroxide()
     cfg = doc["che_profile"]

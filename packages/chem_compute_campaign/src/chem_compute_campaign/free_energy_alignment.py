@@ -15,12 +15,23 @@ from chem_compute_core.electrochemistry import (
 from pydantic import Field
 
 from .free_energy_checks import check_energy_context, formula_counts
-from .free_energy_profile import ReactionStep, Reservoir, _Name, _profile_rows, _ProfileInput
+from .free_energy_profile import (
+    ReactionPath,
+    ReactionStep,
+    Reservoir,
+    _Name,
+    _profile_rows,
+    _ProfileInput,
+)
 from .periodic_handoff import _finite_number
 
 
 class PathSide(_ProfileInput):
     path_id: _Name
+    segment_steps: list[_Name] | None = Field(
+        default=None, min_length=1, max_length=32,
+        description="Optional consecutive step IDs in recorded forward order; compare their net stoichiometry.",
+    )
     receipts: dict[_Name, dict[str, Any]] = Field(
         min_length=1, description="Source ID to complete project_free_energy response, not a figure."
     )
@@ -71,6 +82,24 @@ def _checked_step(step, states, side, target, reference, temperature):
     return signature, conventions, net_refs, baseline, shifts
 
 
+def _segment(points, states, side, target, reference, temperature):
+    """Cancel only identical intermediate IDs after validating every constituent step."""
+    steps = [ReactionStep(step_id=p["step_id"], stoichiometry=p["stoichiometry"]) for p in points]
+    ReactionPath(path_id=side.path_id, steps=steps)
+    names = dict.fromkeys(k for step in steps for k in step.stoichiometry)
+    check_energy_context(states[k] for k in names)
+    terms = {k: v for k in names if (v := math.fsum(step.stoichiometry.get(k, 0) for step in steps))}
+    net = ReactionStep(step_id=steps[0].step_id, stoichiometry=terms)
+    identity, conventions, refs, _, _ = _checked_step(net, states, side, target, reference, temperature)
+    point = dict(points[0], step_id=" -> ".join(side.segment_steps), segment_steps=side.segment_steps,
+                 components=points, stoichiometry=terms, net_reference_stoichiometry=refs,
+                 system_refs={k: states[k].get("system_ref") for k in terms},
+                 largest_step_delta_g_ev=max(p["delta_g_ev"] for p in points))
+    for key in ("delta_g_ev", "electrons_consumed", "protons_consumed"):
+        point[key] = math.fsum(p[key] for p in points)
+    return point, conventions, identity
+
+
 def _record(side, receipt, source, mapping, unmatched):
     profile = receipt["che_profile"]
     temperature = receipt["temperature_k"]
@@ -94,7 +123,16 @@ def _record(side, receipt, source, mapping, unmatched):
             unmatched.append(dict(entry, reason="missing_or_ambiguous_path"))
             continue
         path = paths[0]
-        for index, raw in enumerate(path["steps"]):
+        selected = side.segment_steps
+        rows = list(enumerate(path["steps"]))
+        if selected:
+            rows = [(i, raw) for i, raw in rows if raw["step_id"] in selected]
+            if ([raw["step_id"] for _, raw in rows] != selected
+                    or rows[-1][0] - rows[0][0] + 1 != len(selected)):
+                unmatched.append(dict(entry, segment_steps=selected, reason="expected_consecutive_directed_steps"))
+                continue
+        checked = []
+        for index, raw in rows:
             point = dict(entry, path_status=path["status"], step_index=index, step_id=raw["step_id"],
                          stoichiometry=raw["stoichiometry"])
             terms = raw["stoichiometry"]
@@ -126,6 +164,17 @@ def _record(side, receipt, source, mapping, unmatched):
                 continue
             point.update(net_reference_stoichiometry=refs, delta_g_ev=raw["delta_g_ev"], electrons_consumed=ne, protons_consumed=nh,
                          system_refs={k: states[k].get("system_ref") for k in terms})
+            checked.append((point, conventions, identity))
+        if selected:
+            if len(checked) != len(selected):
+                continue
+            try:
+                checked = [_segment([item[0] for item in checked], states, side, target, reference, temperature)]
+            except (ValueError, TypeError, KeyError, ArithmeticError) as exc:
+                unmatched.append(dict(entry, segment_steps=selected, reason=str(exc)))
+                continue
+        for point, conventions, identity in checked:
+            terms = point["stoichiometry"]
             if not terms.keys() <= mapping.keys():
                 unmatched.append(dict(point, reason="unmapped_state"))
                 continue

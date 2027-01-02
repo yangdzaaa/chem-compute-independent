@@ -461,6 +461,10 @@ H₂ 的热力学差，不是平衡吸附等温线。
 
 查 `required_followups[0].pairs`，逐行读两侧 `condition`、`stoichiometry`、`delta_g_ev` 及 `right_minus_left_ev`。只有温度、pH、电位值和标度相同、映射后有向计量和载流子数一致的步骤才比较。不插值，不自动换标度。按 `sources` 的来源名和回执摘要回查。查看 `unmatched` 的异参照、重复候选、缺条件或缺态；未声明的标准态并未核实。局部步骤可用不代表整条路径可用，勿由步差排名催化速率。
 
+**在同一中间体截取两条路径的相同计量段。** 在上述左右两侧分别增设 `segment_steps`，按原方向列出连续的步骤 ID。例：两侧复用同一完整回执，左侧 `path_id="peroxide",segment_steps=["form"]`，右侧 `path_id="ET-PT",segment_steps=["ET","PT"]`，明确 `state_map={"O2+*":"O2+*","OOH*":"OOH*"}`。此例要求原档实际含这两条路径。只在段内抵消标识相同的中间体；所有未抵消的共反应物和产物都要映射。不能倒序、跳步或将原图标签当作同物种证据。未指定时仍逐步比较。
+
+逐侧查 `components` 回看原步骤、位置和计量，`delta_g_ev` 为该段净变化，`largest_step_delta_g_ev` 是书写方向各步最大 ΔG（可为负）；`right_minus_left_ev` 比的是净变化，不是最大步之差。相同起终态、条件和共同基准时两段净变化应相同，不说明动力学等效。不能沿用整条路径的限制电位作为截取段的限制电位。
+
 同一反应的写法不同也可能留在 `unmatched`。同一条件下，若映射后各物种、电子、质子和参照项按同一正倍数变化，且双方只有一个对应候选，`different_reaction_extent` 保留原式总 `delta_g_ev`，另列以左侧方程式为一份的 `extent_relative_to_left` 与 `delta_g_per_left_extent_ev`。例如右式写两份、总变化 +0.20 eV，换至左式一份为 +0.10 eV，不代表每电子或每产物。反向书写标为 `opposite_reaction_direction`，不自动翻号。相同温度和 pH 下，若仅电位标度不同而按 CHE 换至 SHE 相差不超过 10⁻¹² V，标为 `equivalent_potential_different_scale`。保留两个原始电位，不将两者自动合并；先核实 `counterpart` 指向的原记录。
 
 ## 双位点解离的无电荷转移对照
