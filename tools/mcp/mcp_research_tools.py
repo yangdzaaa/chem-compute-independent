@@ -530,10 +530,18 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     inventory = _molecular_output_inventory(question) and "quantum_output_analysis" in plan.research_task_kinds
     # A surface comparison can start by inspecting a supplied molecular reference
     # without choosing an adsorption structure or claiming model compatibility.
+    reference_query = (
+        plan.research_task_kinds == ["ambiguous"]
+        and re.search(r"(?:参考|参照|基准)(?:的)?能量?|\breference energ(?:y|ies)\b", question)
+        and re.search(r"哪个|哪一|哪段|哪项|多少|如何选|怎么选|\b(?:which|what)\b", question)
+        and not re.search(r"别读|不要打开|不许读|禁止访问|不得|远程|集群|do not access", question)
+    )
     gas_reference = (
-        plan.research_task_kinds == ["surface_adsorption"]
-        and re.search(r"气相|气体|\bgas(?:[- ]phase)?\b", question)
-        and re.search(r"参考|参照|基准|\breference\b", question)
+        (reference_query or (
+            plan.research_task_kinds == ["surface_adsorption"]
+            and re.search(r"气相|气体|\bgas(?:[- ]phase)?\b", question)
+            and re.search(r"参考|参照|基准|\breference\b", question)
+        ))
         and not _new_quantum_run_requested(question)
         and "parameters" not in request.available_resources
     )
@@ -582,6 +590,8 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         and not _new_quantum_run_requested(question)
     )
     local_kinds = ["transition_state_irc"] if endpoint_context else plan.research_task_kinds
+    if gas_reference and reference_query:
+        local_kinds = ["quantum_output_analysis"]
     reaction_identity = (
         endpoint_roles and "transition_state_irc" in plan.research_task_kinds
         and re.search(r"两边|两支|两个方向|双向|正反向|\bboth (?:directions|branches)\b", question)
@@ -598,7 +608,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     )
     irc = saddle_review or candidate_gap or reaction_identity or ("transition_state_irc" in local_kinds and connection_query)
     transfer = "fixed_geometry_review" in plan.research_task_kinds
-    kind = ("surface_adsorption" if gas_reference else
+    kind = (local_kinds[0] if gas_reference else
             "fixed_geometry_review" if transfer else "transition_state_irc" if irc else
             "conformer_reuse" if reuse else "quantum_output_analysis" if stability or inventory else
             scan or "spectroscopy")
@@ -677,7 +687,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         "composite_execution_route_unavailable", "quantum_output_engine_required",
         "quantum_output_source_scope_conflict", "two_distinct_local_conformer_logs_required",
     }
-    if endpoint_context:
+    if endpoint_context or reference_query:
         resolved.update({"target_system_missing", "target_property_missing", "research_task_kind_unclear"})
     if batch:
         resolved.add("multiple_quantum_output_engines_required")
@@ -1027,13 +1037,18 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
             handoff.update(
                 reference_compatibility="unverified",
                 next_action=(
-                    "只读分子参照,未算吸附能。执行 summary_request,核对 rows[0] 的任务段、终止、route、"
+                    "执行 summary_request 只读参照候选,未选定能量。默认仅看末段,多段用 segment_review_request "
+                    "逐段核对;超限按 progress.segment 从 0 至末段指定 segment_index 分批复核。核对各段终止、route、"
                     "电子态和 evidence.geometry 的物种、同位素及气相条件。核对 energy_selection 与 energy_hartree,"
-                    "SCF 不一定是最终相关能。看 evidence.vibrations 与 thermochemistry 的温压、零点能和热修正;"
+                    "SCF 不一定是最终相关能。查 printed_electronic.correlated_total_hartree,用对应 level 复核该段。"
+                    "看 evidence.vibrations 与 thermochemistry 的温压、零点能和热修正;"
                     "缺频率或未核实极小值不推自由能。G-E 已含零点能,不可再加。"
+                    "跨段先核原子映射、几何、电荷和自旋;优化及单点两段可用 single_point_geometry_review。"
+                    "只用频率段自己的 G-E,另配单点须有明确组合方案,不能混称同级结果。"
+                    + ("" if reference_query else
                     "按反应计量扣除整分子电子能,例如每吸附一个 H 扣 1/2 E(H2),不是孤立 H 原子能。"
                     "先查干净表面与吸附态结构和能量、同一电子方法及能量基准下的气相参照。"
-                    "不同方法的总能不能直接相减;另用气相热修正须说明近似并核对温度、压力和标准态。"
+                    "不同方法的总能不能直接相减;另用气相热修正须说明近似并核对温度、压力和标准态。")
                 ),
             )
             return handoff

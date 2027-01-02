@@ -11885,3 +11885,44 @@ def test_gas_reference_can_be_inspected_before_adsorption_models_exist(analysis)
     assert call(**route["summary_request"])["rows"][0]["reason"] == "reviewed_source_revision_mismatch"
     assert "analysis_handoff" not in ask("不要读取这份气相参考,怎么计算表面吸附能?")
     assert "analysis_handoff" not in ask("这份表面吸附能结果对吗?")
+
+
+def test_reference_energy_review_keeps_linked_frequency_and_correlated_sp_separate(analysis):
+    root, call = analysis
+    log = root / "reference-linked.log"
+    (opt, freq, point), _, _ = _outputs("gaussian", "synthetic-OH")
+    log.write_text(" Entering Gaussian System, Link 0=g16\n" + opt
+                   + " Link1:  Proceeding to internal job step number  2.\n" + freq
+                   + " Link1:  Proceeding to internal job step number  3.\n" + point.replace("-75.0", "-75.1"))
+
+    def ask(question):
+        return call(tool="chem_compute_research_orchestrate", research_question=question,
+                    available_resources={"log_path": log.name})
+
+    plan = ask("我的参照能量是哪个值?")
+    assert not plan["side_effects_executed"] and not plan["plan"]["steps"]
+    route = plan["analysis_handoff"]
+    assert route["inventory_only"] and route["reference_compatibility"] == "unverified"
+    assert "segment_review_request" in route["next_action"] and "组合方案" in route["next_action"]
+    result = call(**route["summary_request"])
+    replay = result["segment_review_request"]
+    segments = call(**replay)
+    a, b, c = segments["rows"]
+    assert [row["segment"] for row in (a, b, c)] == [0, 1, 2]
+    assert a["optimization_converged"] and "Freq" in b["route"] and "MP2" in c["route"]
+    assert b["energy_hartree"] == -75
+    assert b["evidence"]["thermochemistry"]["sum_electronic_thermal_gibbs_hartree"] == -74.99
+    assert c["evidence"]["thermochemistry"]["status"] == "unavailable"
+    assert c["energy_selection"]["kind"] == "scf_reference" and c["energy_hartree"] == -75.1
+    assert c["printed_electronic"]["correlated_total_hartree"] == {"MP2": -75.2}
+    first, _, last = replay["parameters"]["sources"]
+    audit = call(operation="output_summaries", parameters=dict(
+        sources=[first, last], single_point_geometry_review=True,
+    ))["single_point_geometry_review"]
+    assert audit.get("max_rmsd_angstrom", 1) < 1e-8 and not audit["ranking_performed"], audit
+    selected, = call(operation="output_summaries", parameters=dict(sources=[dict(last, level="MP2")]))["rows"]
+    assert selected["energy_selection"]["kind"] == "correlated_electronic"
+    assert selected["energy_hartree"] == -75.2 and not selected["scientifically_qualified"]
+    assert "analysis_handoff" not in ask("别读文件,我的参照能量是哪个值?")
+    log.write_text(log.read_text() + "\n")
+    assert all(row["reason"] == "reviewed_source_revision_mismatch" for row in call(**replay)["rows"])
