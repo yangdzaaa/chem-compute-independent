@@ -2757,6 +2757,10 @@ run1,cathode,HCOO-,final,600,9,3,-0.4,RHE,0,600
 
 逐段用 `inventory_umol` 核对 `net = final − initial + sampled − refilled`（均为 µmol 物质的量，非体积），并检查 `end_record` 对应的原始样品。每段净量和电荷读 `net_amounts_mol`、`signed_charge_c`，从全程起点至该段末的累积读 `cumulative_net_amounts_mol`、`cumulative_signed_charge_c`；末段累计须与全程同口径相符。分段 FE 用本段净量和电荷，不是累计 FE 的差。未测组分见 `missing_products`，不要填零。
 
+**哪段净生成最快，哪段 FE 最高？** 对同一产物分别从 `windows` 的 `window_mean_net_rates_mol_s` 和 `efficiency_fractions` 比较，报告各自的 `window_s`；零电荷时没有 FE，不能把仍能计算的库存变化归因于电流。净消耗保留负号，不当作生成；缺项和 `null` 不参加比较，有缺测只报告可核算段内的最高值。查看超额电荷等警告，不能用异常值推荐运行条件。
+
+仅在 `split_sample_s="all"` 时，取补液操作及体积完整但个别浓度空白，可查 `flow_table.missing_concentration_records` 和每段 `missing_products`。取样浓度缺失影响分界两侧，补液浓度缺失影响计入补液的时段；有完整起止库存的后续段仍可核算，但该物种累计量不从零重启。缺体积、非法数值或时间错位仍需先补正。
+
 **只算最后一段电解新生成了多少？** 同一实验分前段、后段、全程三个 `condition_id`，在液相表和电流表中按相同 ID、原始时间轴和实际窗口对应，保留同一 `charge_source`，逐段查而不用 `batch_replicates`。若分界时取样，前段按 `final_after_sample` 记取出量和余液。后段 `initial` 直接接余液（同一时间、体积、浓度），不再扣样；全程只把这次取样记一次为中途 `sample`。若终点未再取样，后段和全程用 `initial_sample_refill_final`。入口按 ID 独立核算，不自动核对跨段带入。
 
 例如 600 s 余液 9 mL × 2.2 mM，900 s 为 9 mL × 3.2 mM，中间无转移，后段净增 9 µmol。误填起始浓度为零会得到 28.8 µmol，单段体积仍闭合。用全程独立核对净量与电荷：若前段 20 µmol、−9 C，后段 600/700/900 s 的电流 −10/−30/−20 mA 积分得 −7 C，则全程应为 29 µmol、−16 C。二电子产物后段 FE 为 24.81%，全程为 34.98%；不用末点电流乘时长，也不平均各段 FE。

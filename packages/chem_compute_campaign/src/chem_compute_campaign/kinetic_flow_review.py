@@ -277,8 +277,13 @@ def _batch_candidates(request, digest, grouped, traces):
     )
 
 
+def _known_sum(values):
+    """An unmeasured stock or transfer is not a zero contribution."""
+    return None if None in values else math.fsum(values)
+
+
 def _liquid_amounts(rows, mode, split):
-    """Convert one fully recorded, well-mixed liquid window into ordinary batch rows."""
+    """Require a complete transfer schedule; only adjacent review can isolate blank assays."""
     fields = {"species", "event", "time_s", "volume_mL", "concentration_mM"}
     common = {k: v.strip() for k, v in rows[0][1].items() if k not in fields}
     start, end = float(common["collection_start_s"]), float(common["collection_end_s"])
@@ -290,11 +295,13 @@ def _liquid_amounts(rows, mode, split):
             raise ValueError(f"mixed_liquid_inventory_metadata:{i}")
         event, name = row["event"].strip(), row["species"].strip()
         try:
-            t, volume, concentration = (float(row[k]) for k in ("time_s", "volume_mL", "concentration_mM"))
+            t, volume = float(row["time_s"]), float(row["volume_mL"])
+            assay = row["concentration_mM"].strip()
+            concentration = None if split == "all" and not assay else float(assay)
         except ValueError as exc:
             raise ValueError(f"missing_or_invalid_liquid_measurement:{i}") from exc
-        amount = volume * concentration
-        if not all(map(math.isfinite, (t, volume, concentration, amount))) or volume <= 0 or concentration < 0:
+        if not math.isfinite(t) or not math.isfinite(volume) or volume <= 0 or (
+                concentration is not None and (concentration < 0 or not math.isfinite(volume * concentration))):
             raise ValueError(f"invalid_liquid_measurement:{i}")
         series.setdefault(name, []).append((t, event, volume, concentration, i))
 
@@ -307,12 +314,12 @@ def _liquid_amounts(rows, mode, split):
             raise ValueError("inconsistent_liquid_events_across_species")
         schedule = timeline
         volume = events[0][2]
-        terms = [-volume * events[0][3]]
+        terms = [None if events[0][3] is None else -volume * events[0][3]]
         cuts = []
         if mode == "final_after_sample":
             if events[-2][:2] != (end, "sample"):
                 raise ValueError("terminal_sample_required_before_residual_stock")
-            if events[-2][3] != events[-1][3]:
+            if None not in (events[-2][3], events[-1][3]) and events[-2][3] != events[-1][3]:
                 raise ValueError("terminal_sample_and_residual_concentration_mismatch")
         for previous, (t, event, transfer, concentration, i) in pairwise(events[:-1]):
             terminal = mode == "final_after_sample" and i == events[-2][-1]
@@ -321,35 +328,36 @@ def _liquid_amounts(rows, mode, split):
                 raise ValueError(f"invalid_or_duplicate_liquid_event:{i}")
             if split in ("all", t) and event == "sample" and start < t < end:
                 # Well-mixed inventory immediately BEFORE withdrawal, not the withdrawn amount.
-                cuts.append((len(terms), volume * concentration, i, t))
+                cuts.append((len(terms), None if concentration is None else volume * concentration, i, t))
             sign = 1 if event == "sample" else -1
             volume -= sign * transfer
             if volume <= 0 or not math.isfinite(volume):
                 raise ValueError(f"invalid_remaining_liquid_volume:{i}")
-            terms.append(sign * transfer * concentration)
+            terms.append(None if concentration is None else sign * transfer * concentration)
         if not math.isclose(volume, events[-1][2], rel_tol=1e-12):
             raise ValueError("unexplained_liquid_volume_change")
         try:
-            terms.append(events[-1][2] * events[-1][3])
-            net = math.fsum(terms)
+            terms.append(None if events[-1][3] is None else events[-1][2] * events[-1][3])
+            net = _known_sum(terms)
             if split is not None:
                 if not cuts:
                     raise ValueError("split_requires_recorded_interior_liquid_sample")
                 cuts.append((len(terms) - 1, terms[-1], events[-1][-1], end))
-                begin, initial = 1, -terms[0]
+                begin, initial = 1, None if terms[0] is None else -terms[0]
                 parts[name] = []
                 for index, stock, record, time in cuts:
-                    if not math.isfinite(stock):
+                    if stock is not None and not math.isfinite(stock):
                         raise ValueError("liquid_inventory_out_of_range")
                     transfers = terms[begin:index]
+                    sampled = _known_sum([terms[j] for j in range(begin, index) if events[j][1] == "sample"])
+                    refilled = _known_sum([terms[j] for j in range(begin, index) if events[j][1] == "refill"])
                     parts[name].append(dict(end_s=time, end_record=record, initial=initial, final=stock,
-                                            sampled=math.fsum(v for v in transfers if v > 0),
-                                            refilled=math.fsum(-v for v in transfers if v < 0),
-                                            net=math.fsum([-initial, *transfers, stock])))
+                                            sampled=sampled, refilled=None if refilled is None else abs(refilled),
+                                            net=None if initial is None else _known_sum([-initial, *transfers, stock])))
                     begin, initial = index, stock
         except OverflowError as exc:
             raise ValueError("liquid_inventory_out_of_range") from exc
-        result.append((events[0][-1], dict(common, species=name, net_amount=str(net), unit="umol")))
+        result.append((events[0][-1], dict(common, species=name, net_amount="" if net is None else str(net), unit="umol")))
     return result, parts
 
 
@@ -361,6 +369,7 @@ def _condition_rows(request, digest, key, rows, traces):
     from_sheet = request.flow_table.operation == "list_conditions" or isinstance(cfg, TableCharge)
     if request.flow_table.liquid_inventory:
         original_records = [i for i, _ in rows]
+        missing_assays = [i for i, row in rows if not row["concentration_mM"].strip()]
         rows, parts = _liquid_amounts(rows, request.flow_table.liquid_inventory, request.flow_table.split_sample_s)
         net_rows = [row for _, row in rows]
     if traces:
@@ -400,6 +409,8 @@ def _condition_rows(request, digest, key, rows, traces):
         records.append(i)
     source = dict(path=request.flow_table.path, sha256=digest, condition_id=key, records=records)
     if request.flow_table.liquid_inventory:
+        if missing_assays:
+            source["missing_concentration_records"] = missing_assays
         source.update(records=original_records, net_amount_rows=net_rows, liquid_inventory=request.flow_table.liquid_inventory,
                       amount_basis="final_minus_initial_plus_samples_minus_refills_recorded_liquid_only")
     if not batch:
@@ -576,11 +587,12 @@ def _sample_intervals(request, table, cfg, parts, integrate):
                   missing_products=[k for k in request.products if k not in parts],
                   scope="same_run_recorded_liquid_only_not_independent_replicates")
     a = cfg.collection_window_s[0]
-    windows, cumulative, signed = [], {}, 0.
+    windows, cumulative, signed = [], dict.fromkeys(request.products, 0.), 0.
     for i, segment in enumerate(next(iter(parts.values()))):
         b = segment["end_s"]
         charge, trace = integrate(a, b)
-        amounts = {k: parts[k][i]["net"] * MOL["umol"] for k in request.products if k in parts}
+        amounts = {k: parts[k][i]["net"] * MOL["umol"] for k in request.products
+                   if k in parts and parts[k][i]["net"] is not None}
         window = cfg.model_copy(update=dict(collection_window_s=[a, b], charge_window_s=[a, b],
                                             absolute_charge_c=charge["absolute_charge_c"], net_amounts_mol=amounts))
         review = _faradaic(request, {}, table, window)
@@ -594,7 +606,9 @@ def _sample_intervals(request, table, cfg, parts, integrate):
                    warnings=review.get("warnings", []), unavailable=review.get("reason"))
         if split == "all":
             signed += trace["signed_charge_c"]
-            cumulative = {k: cumulative.get(k, 0.) + value for k, value in amounts.items()}
+            # A later known stock can restart an interval, not the cumulative balance.
+            cumulative = {k: cumulative[k] + value for k, value in amounts.items() if k in cumulative}
+            row["missing_products"] = [k for k in request.products if k not in amounts]
             row.update(cumulative_signed_charge_c=signed, cumulative_net_amounts_mol=cumulative,
                        inventory_umol={k: rows[i] for k, rows in parts.items()})
         windows.append(row)

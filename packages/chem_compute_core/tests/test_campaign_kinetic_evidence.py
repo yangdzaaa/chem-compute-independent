@@ -1741,3 +1741,23 @@ def test_batch_net_amounts_one_trace_split_at_measured_sample(run):
     assert [v["refilled"] for v in stocks] == [0, 1, 0, 1]
     assert [v["net"] for v in stocks] == pytest.approx([11, 9, 16.2, 15])
     assert [v["initial"] for v in stocks[1:]] == [v["final"] for v in stocks[:-1]]
+
+    # A blank interior assay removes both adjacent inventories, not the later independent increment.
+    original = sheet.read_text()
+    sheet.write_text(original.replace("sample,600,1,2.2", "sample,600,1,"))
+    partial = run(data)
+    assert partial["flow_table"]["missing_concentration_records"] == [4]
+    assert partial["faradaic"]["reason"] == "no_measured_net_amounts"
+    windows = partial["flow_table"]["sample_intervals"]["windows"]
+    assert [w["signed_charge_c"] for w in windows] == [-3, -6, -4, -10]
+    for i in (1, 2):
+        assert "HCOO-" in windows[i]["missing_products"]
+        assert not windows[i]["efficiency_fractions"] and not windows[i]["window_mean_net_rates_mol_s"]
+    for i in (0, 3):
+        assert windows[i]["efficiency_fractions"] == rows[i]["efficiency_fractions"]
+    assert not windows[3]["cumulative_net_amounts_mol"]
+    sheet.write_text(original.replace("refill,800,1,1", "refill,800,1,"))
+    windows = run(data)["flow_table"]["sample_intervals"]["windows"]
+    assert windows[:3] == rows[:3] and windows[3]["inventory_umol"]["HCOO-"]["refilled"] is None
+    sheet.write_text(original.replace("sample,600,1,2.2", "sample,600,1,invalid"))
+    run(data, "missing_or_invalid_liquid_measurement")
