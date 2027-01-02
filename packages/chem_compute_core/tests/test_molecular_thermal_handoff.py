@@ -10988,6 +10988,7 @@ def test_research_irc_assignment_from_reviewed_reordered_minima(analysis):
         )
 
     logs = {r: root / ("pair-" + r + ".log") for r in ("product", "reactant", "forward", "reverse")}
+    logs["forward"], logs["reverse"] = logs["reverse"], logs["forward"]  # Misleading filenames.
     logs["forward"].write_text(path("forward", left))
     logs["reverse"].write_text(path("reverse", right))
     for role, h in (("reactant", left), ("product", right)):
@@ -10997,6 +10998,10 @@ def test_research_irc_assignment_from_reviewed_reordered_minima(analysis):
     resources = {"local_outputs": {role: p.name for role, p in logs.items()}}
     request = dict(tool="chem_compute_research_orchestrate", research_question="这个过渡态到底连的是哪两个产物?",
                    available_resources=resources)
+    preview = call(**request)
+    assert preview["planning_status"] == "ready" and not preview["plan"]["steps"], preview
+    assert "analysis_handoff" in preview
+    request["research_question"] = "IRC 两边都跑完了\uff0c真的是我这个反应吗\uff1f"
     preview = call(**request)
     assert preview["planning_status"] == "ready" and not preview["plan"]["steps"], preview
     route = preview["analysis_handoff"]
@@ -11018,6 +11023,10 @@ def test_research_irc_assignment_from_reviewed_reordered_minima(analysis):
     matched = call(**check)
     assert matched.get("assignment") == {"forward": "reactant", "reverse": "product"}, matched
     assert not matched["scientifically_qualified"]
+    logs["reverse"].write_text(path("forward", right))
+    wrong_direction = call(**check)
+    assert wrong_direction["blockers"] and not wrong_direction.get("assignment"), wrong_direction
+    logs["reverse"].write_text(path("reverse", right))
     product = p["sources"]["product"]
     product["atom_map"] = [5, 4, 3, 2, 0, 1]
     assert call(**check)["blockers"] == ["reverse_endpoint_not_unique"]

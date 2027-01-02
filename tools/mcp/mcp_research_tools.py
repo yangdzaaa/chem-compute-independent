@@ -333,7 +333,15 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                      and "transition_state_irc" in plan.research_task_kinds
                      and re.search(r"能垒|势垒|电子能差|双向|内禀反应坐标|\b(?:barriers?|irc)\b", question)
                      and not _new_quantum_run_requested(question))
-    irc = candidate_gap or ("transition_state_irc" in plan.research_task_kinds and re.search(
+    reaction_identity = (
+        isinstance(candidate_sources, dict)
+        and set(candidate_sources) in ({"forward", "reverse", "reactant", "product"}, {"irc", "reactant", "product"})
+        and "transition_state_irc" in plan.research_task_kinds
+        and re.search(r"两边|两支|两个方向|双向|正反向|\bboth (?:directions|branches)\b", question)
+        and re.search(r"(?:这[个条]?|预期的?|目标|同一[个条]?)反应(?!物)|\b(?:this|same|target|intended) reaction\b", question)
+        and not _new_quantum_run_requested(question)
+    )
+    irc = candidate_gap or reaction_identity or ("transition_state_irc" in plan.research_task_kinds and re.search(
         r"连[接的到着]|通向|端点|两端|终点|哪.+产物|\b(?:connects?|endpoints?|leads? to)\b", question,
     ))
     kind = ("transition_state_irc" if irc else "conformer_reuse" if reuse else "quantum_output_analysis" if stability or inventory else
