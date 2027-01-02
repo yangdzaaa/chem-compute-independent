@@ -581,6 +581,26 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     scan = next((k for k in ("scan_barrier", "scan_minimum", "scan_ts_candidate") if k in plan.research_task_kinds), None)
     reuse = "conformer_reuse" in plan.research_task_kinds
     candidate_sources = request.available_resources.get("local_outputs")
+    # V16: a molecular archive may be supplied alongside a periodic geometry
+    # or a selected frame. A filename suggests a reader, not a scientific role.
+    coordinate_formats = {}
+    if isinstance(candidate_sources, dict) and 2 <= len(candidate_sources) <= 100:
+        for label, name in candidate_sources.items():
+            if isinstance(name, str):
+                path = Path(name)
+                if path.name.upper() in {"POSCAR", "CONTCAR"} or path.suffix.lower() == ".vasp":
+                    coordinate_formats[label] = "vasp"
+                elif path.suffix.lower() in {".xyz", ".extxyz"}:
+                    coordinate_formats[label] = path.suffix[1:].lower()
+    mixed_archive = (
+        bool(coordinate_formats) and len(coordinate_formats) < len(candidate_sources)
+        and plan.research_task_kinds in (["ambiguous"], ["quantum_output_analysis"])
+        and "engine" not in request.available_resources
+        and re.search(r"只(?:使用|用|分析|盘点|看|检查|读).{0,8}(?:现有|已有|原有|旧)", question)
+        and re.search(r"证据|缺口|缺失|还缺", question)
+        and not re.search(r"禁止|不得|不读|别读|不用|不要|不看|排除|远程|集群", question)
+        and not _new_quantum_run_requested(question)
+    )
     # The objective is a comparison, but the first action on archived branch
     # evidence is inventory. Do not turn file labels into a reaction equation.
     branch_inventory = (
@@ -679,7 +699,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         and not _new_quantum_run_requested(question)
     )
     local_kinds = ["transition_state_irc"] if endpoint_context or activation or selectivity_path else plan.research_task_kinds
-    if branch_inventory or composite_review or (gas_reference and reference_query):
+    if mixed_archive or branch_inventory or composite_review or (gas_reference and reference_query):
         local_kinds = ["quantum_output_analysis"]
     reaction_identity = (
         endpoint_roles and "transition_state_irc" in plan.research_task_kinds
@@ -698,7 +718,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     irc = (selectivity_path or activation or saddle_review or candidate_gap or reaction_identity
            or ("transition_state_irc" in local_kinds and connection_query))
     transfer = "fixed_geometry_review" in plan.research_task_kinds
-    inventory = inventory or composite_review or branch_inventory
+    inventory = inventory or composite_review or branch_inventory or mixed_archive
     kind = (local_kinds[0] if gas_reference else
             "fixed_geometry_review" if transfer else "transition_state_irc" if irc else
             "conformer_reuse" if reuse else "quantum_output_analysis" if stability or inventory else
@@ -776,7 +796,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                      and (cross_medium or fingerprint or (len(sources) == 2 and _peak_identity_review(question)))
                      and any(isinstance(v, str) and v.lower().endswith(".csv") for v in sources.values()))
     modes = kind == "spectroscopy" and len(sources) == 2 and _bond_mode_inventory(question)
-    if batch and not (composite_review or irc or reuse or minima or sp_audit or thermal_ir or pair_ir or peak_identity
+    if batch and not (mixed_archive or composite_review or irc or reuse or minima or sp_audit or thermal_ir or pair_ir or peak_identity
                       or (modes and "另一份" in question)) and not re.search(
         r"分别|逐个|逐份|逐一|各自|这些|多份|一批|批量|所有|哪些文件|比较|对比|[两二三四五六七八九十0-9][份个]|"
         r"\b(?:each|these|both|compare|separately|logs|outputs|files)\b", question,
@@ -789,7 +809,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         "composite_execution_route_unavailable", "quantum_output_engine_required",
         "quantum_output_source_scope_conflict", "two_distinct_local_conformer_logs_required",
     }
-    if endpoint_context or selectivity_path or reference_query or composite_review:
+    if mixed_archive or endpoint_context or selectivity_path or reference_query or composite_review:
         resolved.update({"target_system_missing", "target_property_missing", "research_task_kind_unclear"})
     if batch:
         resolved.add("multiple_quantum_output_engines_required")
@@ -809,7 +829,9 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         requested, conflicts = "orca", []
     population = thermal_ir or (reuse and _conformer_population_review(question))
     guard = question.replace("已收敛", "") if population else question
-    if re.search(r"拉曼|raman|vasp|收敛|convergence|不看|不要读|不读取|"
+    if not mixed_archive and "vasp" in guard:
+        return None
+    if re.search(r"拉曼|raman|收敛|convergence|不看|不要读|不读取|"
                  r"(?:不要|禁止|不许|do not|don't|never)\s*(?:看|打开|分析|读取?|read|open|analy[sz]e)", guard):
         return None
     allowed = {"project_root", "workspace_root", "engine", "backend", "log_path", "local_outputs"}
@@ -991,7 +1013,29 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     routes: JsonDict = {}
     solvent_logs = []
     conditions: JsonDict = {}
+    named = set(re.findall(r"(?<![a-z0-9_])(gaussian|orca|vasp|md|gromacs)(?![a-z0-9_])", question))
     for label, path in sources.items():
+        if mixed_archive and label in coordinate_formats:
+            fmt = coordinate_formats[label]
+            if named and not named.intersection({"vasp"} if fmt == "vasp" else {"md", "gromacs"}):
+                routes[label] = {"reason": "outside_requested_engines"}
+                continue
+            try:
+                with files.open_binary(path) as stream:
+                    if stream.seek(0, 2) > 16 * 1024 * 1024:
+                        routes[label] = {"reason": "coordinate_preview_size_limit"}
+                        continue
+                    stream.seek(0)
+                    digest = hashlib.file_digest(stream, "sha256").hexdigest()
+            except (ValueError, OSError):
+                routes[label] = {"reason": "local_structure_unreadable"}
+                continue
+            routes[label] = {
+                "path": path, "expected_sha256": digest, "scope": "geometry_only_origin_unverified",
+                "structure_request": {"server": "structure", "tool": "structure_check_connectivity",
+                                      "arguments": {"structure_path": str(app.project_root / path), "input_format": fmt}},
+            }
+            continue
         hess = modes and isinstance(path, str) and path.lower().endswith(".hess")
         gas_text = (population or gas_stability) and len(sources) == 2 and isinstance(path, str) and path.lower().endswith(".txt")
         if not hess and not gas_text and (not isinstance(path, str) or not path.lower().endswith((".log", ".out"))):
@@ -1084,6 +1128,9 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                 raise
             routes[label] = {"reason": "local_log_unreadable" if inventory else "local_ir_log_unreadable"}
             continue
+        if mixed_archive and named and engine in {"gaussian", "orca"} and engine not in named:
+            routes[label] = {"reason": "outside_requested_engines"}
+            continue
         if engine not in {"gaussian", "orca"} or (requested and requested != engine):
             if not batch or stability or reuse or irc:
                 return None
@@ -1169,6 +1216,16 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                 "sources": recognized, "include_thermal_sources": True, "detail": "compact",
             }},
         }
+        if mixed_archive:
+            handoff["next_action"] = (
+                "只读 summary_request,逐文件核实段、方法基组、电子态、介质、几何与频率。"
+                "逐项查看 independent_sources;有 reason 的列为未核,不要略去。对结构单独调用 structure_request,"
+                "核对 identity_record.source_sha256 与 expected_sha256、原子映射、晶胞和周期性。"
+                "结构名不证明相别。VASP 几何不证明收敛或能量,需配套输入和 OUTCAR 等原始输出。"
+                "MD 选帧不能证明采样统计,需来源轨迹、拓扑、帧号和条件。跨相或不同模型不拼能量。"
+                "分列能回答的问题与证据缺口,不认定机理,不提交。"
+            )
+            return handoff
         if gas_reference or composite_review:
             handoff["summary_request"]["parameters"].pop("detail")
         if composite_review:

@@ -1390,3 +1390,51 @@ def test_minimum_and_vibrations_from_one_smiles(structured_modeling):
     assert other["search_template"]["arguments"]["smiles"] == "CN"
     assert "analysis_handoff" not in ask("SMILES: CCO,已有日志,如何比较 O-H 伸缩?")
     assert "analysis_handoff" not in ask("SMILES: CCO,想算材料拉伸时的伸缩率")
+
+
+def test_mixed_archives_only_handoff_keeps_structure_and_frame_separate(structured_modeling):
+    """One archived Gaussian log; ORCA and both coordinate files are synthetic."""
+    from pathlib import Path
+
+    root, invoke = structured_modeling
+    logs = dict(a="one.log", b="two.out", c="CONTCAR", d="frame.extxyz")
+    archive = Path(__file__).parent / "fixtures/reference_state_calibration/h2_thermo_41472.log"
+    (root / logs["a"]).write_bytes(archive.read_bytes())
+    (root / logs["b"]).write_text(
+        "! HF def2-SVP SP\nTotal Charge Charge .... 0\nMultiplicity Mult .... 2\n"
+        "CARTESIAN COORDINATES (ANGSTROEM)\n------------------\n O 0 0 0\n H 0.97 0 0\n\n"
+        " *** SCF CONVERGED AFTER 5 CYCLES ***\nFINAL SINGLE POINT ENERGY -75.0\n****ORCA TERMINATED NORMALLY****\n"
+    )
+    (root / logs["c"]).write_text("Al\n1\n5 0 0\n0 5 0\n0 0 5\nAl\n1\nDirect\n0 0 0\n")
+    (root / logs["d"]).write_text(
+        '3\nLattice="10 0 0 0 10 0 0 0 10" Properties=species:S:1:pos:R:3 pbc="T T T"\n'
+        "O 0 0 0\nH 0.95 0 0\nH -0.24 0.93 0\n"
+    )
+    before = {path: (root / path).read_bytes() for path in logs.values()}
+    question = "只用现有输出说明哪个问题能回答、哪份证据还缺,不启动新计算"
+
+    def route(goal, sources):
+        plan = invoke("compute", "chem_compute_research_orchestrate", research_question=goal,
+                      available_resources={"local_outputs": sources}, execute=True)
+        assert not plan["side_effects_executed"] and not plan["plan"]["steps"]
+        return plan.get("analysis_handoff", {})
+
+    handoff = route(question, logs)
+    assert handoff["inventory_only"] and not handoff["comparison_performed"]
+    rows = invoke(handoff["server"], handoff["tool"], **handoff["summary_request"], project_root=str(root))["rows"]
+    assert {r["path"]: r["engine"] for r in rows} == {"one.log": "gaussian", "two.out": "orca"}
+    for label, atoms in (("c", 1), ("d", 3)):
+        item = handoff["independent_sources"][label]
+        invocation = item["structure_request"]
+        result = invoke(invocation["server"], invocation["tool"], **invocation["arguments"])
+        assert result["side_effect_level"] == "P0_readonly" and not result["output_refs"]
+        assert result["periodic"] and result["atom_count"] == atoms
+        assert item["expected_sha256"] == result["identity_record"]["source_sha256"]
+    assert "收敛" in handoff["next_action"] and "采样" in handoff["next_action"]
+    documented = route("只使用现有 VASP、Gaussian 和 MD 输出,重建哪一条机理证据已经足够、哪一条仍缺失;本轮不提交新作业。", logs)
+    assert [s["engine"] for s in documented["summary_request"]["parameters"]["sources"]] == ["gaussian"]
+    assert "reason" in documented["independent_sources"]["b"]
+    blocked = route(question, dict(logs, d="../frame.extxyz"))
+    assert "structure_request" not in blocked["independent_sources"]["d"]
+    assert not route(question + ",不要读取日志", logs)
+    assert before == {path: (root / path).read_bytes() for path in logs.values()}
