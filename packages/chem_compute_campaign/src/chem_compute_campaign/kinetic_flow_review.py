@@ -61,6 +61,9 @@ class FlowTable(Input):
         default=None, description="Batch umol: replace net_amount,unit with event,time_s,volume_mL,concentration_mM. "
         "Use initial_sample_refill_final for pre-sampling final stock (transfers strictly inside the window). "
         "Only final_after_sample requires one sample at end time immediately before final residual stock.")
+    split_sample_s: float | None = Field(
+        default=None, description="One liquid inventory with current_trace: compare windows before and after an "
+        "interior sample time (s), recorded on both tables. Boundary sample and refill count in the later window.")
     current_trace: CurrentTrace | None = Field(
         default=None, description="With charge_from=flow_table, replaces the four charge columns, not collection times.")
     operation: Literal["list_conditions"] | None = Field(
@@ -166,7 +169,7 @@ def _trace_rows(trace, read, keys):
     return sheet["hash"], traces
 
 
-def _trace_charge(request, key, rows, traces):
+def _trace_charge(request, key, traces, start, end):
     digest, grouped = traces
     trace = request.flow_table.current_trace
     samples = grouped[key]
@@ -180,7 +183,6 @@ def _trace_charge(request, key, rows, traces):
     times = [float(r["time_s"]) for r in samples]
     if not all(map(math.isfinite, times)) or any(b <= a for a, b in pairwise(times)):
         raise ValueError("current_times_must_increase")
-    start, end = (float(rows[0][1][k]) for k in ("collection_start_s", "collection_end_s"))
     if start >= end or start not in times or end not in times:
         raise ValueError("recorded_current_window_endpoints_required")
     window = slice(times.index(start), times.index(end) + 1)
@@ -269,7 +271,7 @@ def _batch_candidates(request, digest, grouped, traces):
     )
 
 
-def _liquid_amounts(rows, mode):
+def _liquid_amounts(rows, mode, split):
     """Convert one fully recorded, well-mixed liquid window into ordinary batch rows."""
     fields = {"species", "event", "time_s", "volume_mL", "concentration_mM"}
     common = {k: v.strip() for k, v in rows[0][1].items() if k not in fields}
@@ -290,7 +292,7 @@ def _liquid_amounts(rows, mode):
             raise ValueError(f"invalid_liquid_measurement:{i}")
         series.setdefault(name, []).append((t, event, volume, concentration, i))
 
-    result, schedule = [], None
+    result, schedule, parts = [], None, {}
     for name, events in series.items():
         if events[0][:2] != (start, "initial") or events[-1][:2] != (end, "final"):
             raise ValueError("liquid_inventory_requires_initial_and_final_at_window_bounds")
@@ -299,7 +301,8 @@ def _liquid_amounts(rows, mode):
             raise ValueError("inconsistent_liquid_events_across_species")
         schedule = timeline
         volume = events[0][2]
-        terms = [-volume * events[0][3], events[-1][2] * events[-1][3]]
+        terms = [-volume * events[0][3]]
+        cut = None
         if mode == "final_after_sample":
             if events[-2][:2] != (end, "sample"):
                 raise ValueError("terminal_sample_required_before_residual_stock")
@@ -310,6 +313,9 @@ def _liquid_amounts(rows, mode):
             if (event not in {"sample", "refill"} or (not terminal and not start < t < end) or t < previous[0]
                     or (t == previous[0] and (previous[1], event) != ("sample", "refill"))):
                 raise ValueError(f"invalid_or_duplicate_liquid_event:{i}")
+            if t == split and event == "sample" and start < t < end:
+                # Well-mixed inventory immediately BEFORE withdrawal, not the withdrawn amount.
+                cut = len(terms), volume * concentration, i
             sign = 1 if event == "sample" else -1
             volume -= sign * transfer
             if volume <= 0 or not math.isfinite(volume):
@@ -318,11 +324,20 @@ def _liquid_amounts(rows, mode):
         if not math.isclose(volume, events[-1][2], rel_tol=1e-12):
             raise ValueError("unexplained_liquid_volume_change")
         try:
+            terms.append(events[-1][2] * events[-1][3])
             net = math.fsum(terms)
+            if split is not None:
+                if cut is None:
+                    raise ValueError("split_requires_recorded_interior_liquid_sample")
+                index, stock, record = cut
+                if not math.isfinite(stock):
+                    raise ValueError("liquid_inventory_out_of_range")
+                parts[name] = dict(sample_record=record, stock_before_sample_umol=stock,
+                                   early=math.fsum([*terms[:index], stock]), late=math.fsum([-stock, *terms[index:]]))
         except OverflowError as exc:
             raise ValueError("liquid_inventory_out_of_range") from exc
         result.append((events[0][-1], dict(common, species=name, net_amount=str(net), unit="umol")))
-    return result
+    return result, parts
 
 
 def _condition_rows(request, digest, key, rows, traces):
@@ -333,10 +348,11 @@ def _condition_rows(request, digest, key, rows, traces):
     from_sheet = request.flow_table.operation == "list_conditions" or isinstance(cfg, TableCharge)
     if request.flow_table.liquid_inventory:
         original_records = [i for i, _ in rows]
-        rows = _liquid_amounts(rows, request.flow_table.liquid_inventory)
+        rows, parts = _liquid_amounts(rows, request.flow_table.liquid_inventory, request.flow_table.split_sample_s)
         net_rows = [row for _, row in rows]
     if traces:
-        charge, meta = _trace_charge(request, key, rows, traces)
+        start, end = (float(rows[0][1][k]) for k in ("collection_start_s", "collection_end_s"))
+        charge, meta = _trace_charge(request, key, traces, start, end)
         rows = [(i, dict(row, **charge)) for i, row in rows]
     readings, amounts = set(), {}
     flows, records, conditions, seen = {}, [], set(), set()
@@ -409,6 +425,8 @@ def _condition_rows(request, digest, key, rows, traces):
         else:
             cfg = FaradaicReview(**cfg.model_dump(exclude={"charge_from"}), condition_id=key,
                                  **charge_data, net_amounts_mol=amounts or None)
+            if request.flow_table.split_sample_s is not None:
+                source["sample_intervals"] = _sample_intervals(request, source, cfg, parts, traces)
     return flows, source, cfg
 
 
@@ -537,6 +555,38 @@ def _faradaic(request, rows, table, cfg):
     )
 
 
+def _sample_intervals(request, table, cfg, parts, traces):
+    """Reuse the same CSV snapshots, clock, signed net inventory and per-window FE review."""
+    start, end = cfg.collection_window_s
+    split = request.flow_table.split_sample_s
+    result = dict(split_sample_s=split, inventory_umol=parts, boundary_basis="before_sample",
+                  missing_products=[k for k in request.products if k not in parts],
+                  scope="same_run_recorded_liquid_only_not_independent_replicates")
+    for label, a, b in (("early", start, split), ("late", split, end)):
+        charge, trace = _trace_charge(request, table["condition_id"], traces, a, b)
+        amounts = {k: parts[k][label] * MOL["umol"] for k in request.products if k in parts}
+        window = cfg.model_copy(update=dict(collection_window_s=[a, b], charge_window_s=[a, b],
+                                            absolute_charge_c=charge["absolute_charge_c"], net_amounts_mol=amounts))
+        review = _faradaic(request, {}, table, window)
+        rates = {k: n / (b - a) for k, n in amounts.items()}
+        if not all(map(math.isfinite, rates.values())):
+            raise ValueError("window_mean_net_rates_out_of_range")
+        result[label] = dict(window_s=[a, b], signed_charge_c=trace["signed_charge_c"],
+                             net_amounts_mol=amounts, window_mean_net_rates_mol_s=rates,
+                             charge_minus_signed_products_c=review.get("charge_minus_signed_products_c"),
+                             efficiency_fractions=review.get("efficiency_fractions", {}),
+                             warnings=review.get("warnings", []), unavailable=review.get("reason"))
+    delta = result["late_minus_early"] = {}
+    for metric in ("signed_charge_c", "charge_minus_signed_products_c"):
+        first, last = result["early"][metric], result["late"][metric]
+        delta[metric] = last - first if None not in (first, last) else None
+    for metric in ("net_amounts_mol", "window_mean_net_rates_mol_s", "efficiency_fractions"):
+        left, right = (result[label][metric] for label in ("early", "late"))
+        delta[metric] = {k: right[k] - left[k] if left.get(k) is not None and right.get(k) is not None else None
+                         for k in request.products}
+    return result
+
+
 def _replicates(request, selected):
     """Separate equal-run and charge-weighted estimates on the same measured subset."""
     runs, sources, conditions = {}, set(), set()
@@ -574,6 +624,10 @@ def review_flows(data, *, read=None):
     request = FlowReview.model_validate(data)
     batch = request.mode == "batch_net_amounts"
     listing = request.flow_table is not None and request.flow_table.operation == "list_conditions"
+    if request.flow_table and request.flow_table.split_sample_s is not None and (
+            not batch or listing or request.batch_replicates or not request.flow_table.liquid_inventory
+            or not request.flow_table.current_trace):
+        raise ValueError("split_requires_one_liquid_inventory_and_current_trace")
     if (request.flow_table and request.flow_table.current_trace and not listing
             and not isinstance(request.faradaic, TableCharge)):
         raise ValueError("current_trace_requires_charge_from_flow_table")

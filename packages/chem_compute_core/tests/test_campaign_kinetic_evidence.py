@@ -1687,3 +1687,35 @@ def test_batch_net_amounts_from_sampled_liquid_inventory(run):
     post = run(data)
     assert post["flow_table"]["liquid_inventory"] == "final_after_sample"
     assert post["faradaic"]["efficiency_fractions"] == result["faradaic"]["efficiency_fractions"]
+
+
+def test_batch_net_amounts_one_trace_split_at_measured_sample(run):
+    sheet, trace = run.project_root / "stock.csv", run.project_root / "trace.csv"
+    sheet.write_text("condition_id,boundary,species,event,time_s,volume_mL,concentration_mM,potential_v,"
+                     "potential_scale,collection_start_s,collection_end_s\n" + "".join(
+                         f"a,cell,HCOO-,{event},-0.4,RHE,0,1200\n" for event in (
+                             "initial,0,10,0.4", "sample,200,2,1.5", "refill,200,2,0.5",
+                             "sample,600,1,2.2", "final,1200,9,7.5")))
+    trace.write_text("condition_id,boundary,time_s,current,current_unit,charge_source\n" + "".join(
+        f"a,cell,{t},{i},mA,q\n" for t, i in [(0, -10), (200, -20), (600, -10), (800, -30), (1200, -20)]))
+    table = dict(path=sheet.name, condition_id="a", liquid_inventory="initial_sample_refill_final",
+                 split_sample_s=200, current_trace=dict(path=trace.name, polarity="negative", alignment_source="one clock"))
+    data = dict(model="flow_review", mode="batch_net_amounts", source="synthetic", boundary="cell", unit="umol",
+                products=["HCOO-", "CH3OH"], flow_table=table,
+                faradaic=dict(charge_from="flow_table", amount_basis="net_amounts_mol", amount_source="assay",
+                              electron_source="CO2 reduction", electron_equivalents={"HCOO-": 2, "CH3OH": 6}))
+    result = run(data)
+    split = result["flow_table"]["sample_intervals"]
+    assert split["early"]["signed_charge_c"] == -3 and split["late"]["signed_charge_c"] == -20
+    assert split["early"]["net_amounts_mol"]["HCOO-"] == pytest.approx(11e-6)
+    assert split["late"]["net_amounts_mol"]["HCOO-"] == pytest.approx(56.7e-6)
+    assert result["faradaic"]["net_amounts_mol"]["HCOO-"] == pytest.approx(67.7e-6)
+    delta = split["late_minus_early"]
+    assert delta["window_mean_net_rates_mol_s"]["HCOO-"] == pytest.approx(1.7e-9)
+    assert delta["efficiency_fractions"]["HCOO-"] == pytest.approx(-.160487269)
+    assert delta["efficiency_fractions"]["CH3OH"] is None and split["missing_products"] == ["CH3OH"]
+    table["split_sample_s"] = 800
+    run(data, "split_requires_recorded_interior_liquid_sample")
+    table["split_sample_s"] = 600
+    trace.write_text(trace.read_text().replace("600,-10", "601,-10"))
+    run(data, "recorded_current_window_endpoints_required")
