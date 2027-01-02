@@ -223,6 +223,17 @@ def replay(spec):
             check(dipoles is None, "list receipts in inventory instead of dipoles")
             audit = inventory(spec["plan_dipoles"], read, state, coords, masses, freq, modes["norm_mode"],
                               directions, inputs, log)
+            if audit.get("dipoles") and audit["missing_single_points"] == 0:
+                # Only the unique complete window has a receipt to replay. Keep its
+                # pins independent of other inventory entries and never promote a plan.
+                names = [log, matrix, source, audit["dipoles"]]
+                if "frequency_source" in spec:
+                    names.append(spec["frequency_source"]["path"])
+                audit["replay_request"] = dict(
+                    log=log, hessian=matrix, directions=source, model=model, dipoles=audit["dipoles"],
+                    sha256={name: spec["sha256"][name] for name in names},
+                    **{k: spec[k] for k in ("frequency_source", "fwhm") if k in spec},
+                )
             return dict(model=model, sha256=spec["sha256"], **audit)
         if planning:
             plan = plan_dipoles(spec["plan_dipoles"], state, coords, masses, freq, modes["norm_mode"],
@@ -257,17 +268,19 @@ def replay(spec):
         )
         lines.append(dict(mode_1based=i + 1, frequency=float(row["wavenumber_cm1"]), km_mol=values[0][1]))
     if selected or "fwhm" in spec:
-        width = float(array(spec.get("fwhm"), ()))
+        result = dict(
+            model=model, sha256=spec["sha256"], lines=lines, total_modes=len(freq),
+            scope="selected_mode_only" if selected else "all_harmonic_modes",
+            normalized=False, population_weighted=False, area_unit="km/mol",
+        )
+        if "fwhm" not in spec:
+            return result  # Integrated intensity does not require a plotting width.
+        width = float(array(spec["fwhm"], ()))
         check(width > 0, "positive common FWHM in cm^-1 required")
         # spectroscopy_broaden_ir takes Gaussian heights, not integrated areas.
         area = width * np.sqrt(np.pi / (4 * np.log(2)))
         peaks = [dict(frequency=r["frequency"], intensity=float(r["km_mol"] / area)) for r in lines]
-        return dict(
-            model=model, sha256=spec["sha256"], lines=lines, total_modes=len(freq),
-            scope="selected_mode_only" if selected else "all_harmonic_modes",
-            normalized=False, population_weighted=False, area_unit="km/mol",
-            broaden_arguments=dict(peaks=peaks, fwhm=width),
-        )
+        return dict(**result, broaden_arguments=dict(peaks=peaks, fwhm=width))
     top = max(line["km_mol"] for line in lines)
     peaks = [
         dict(frequency=line["frequency"], intensity=line["km_mol"] / (top or 1)) for line in lines

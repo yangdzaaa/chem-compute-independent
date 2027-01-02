@@ -289,6 +289,23 @@ def test_selected_dipole_receipt_preserves_area_without_promoting_to_full_ir(tmp
     complete = search(freq[1]-.1, freq[1]+.1)
     assert complete["dipoles"] == "d.json" and complete["missing_single_points"] == 0
     assert not complete["intensities_verified"] and not complete["executed"]
+    assert all("replay_request" not in item for item in (audit, mixed, selected, partial))
+    request = complete["replay_request"]
+    assert "plan_dipoles" not in request and request["dipoles"] == "d.json"
+    assert set(request["sha256"]) == {"d.json", "freq.log", "r.json", "h.npy", "q.npy"}
+    line = replay(request)
+    assert line["area_unit"] == "km/mol" and "broaden_arguments" not in line
+    assert line["lines"][0]["km_mol"] == pytest.approx(42.255)
+    assert replay(dict(request, fwhm=20))["lines"] == line["lines"]
+    # The plan checks coverage, not derivative stability. Recheck all pins on replay.
+    altered = json.loads(Path("d.json").read_text())
+    altered["values"][1]["plus_D"][1] *= 2
+    Path("d.json").write_text(json.dumps(altered))
+    with pytest.raises(ValueError, match="source digest"):
+        replay(request)
+    with pytest.raises(ValueError, match="step-sensitive"):
+        replay(dict(request, sha256={**request["sha256"], "d.json": hashlib.sha256(Path("d.json").read_bytes()).hexdigest()}))
+    Path("d.json").write_text(json.dumps(receipt))
     with pytest.raises(ValueError, match="one reviewed receipt"):
         replay(dict(plan, plan_dipoles=dict(options, inventory=["d.json", "d.json"])))
     with pytest.raises(ValueError, match="source digest"):

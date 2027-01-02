@@ -251,8 +251,8 @@ def _peak_receipt_handoff(raw, routes, conditions, label, infrared, window):
             "仅核对目标模式,不按全谱总数补算。"
             + ("保留并复核 window_cm1 (未指定容差时暂按整数波数 ±0.5 分箱,不是实验容差)。"
                "多候选先看位移。唯一候选时按 missing 中带符号的 Bohr 几何和原模型准备缺失偶极,不直接执行。"
-               if window else "")
-            + "缺项为零仍需去掉 plan_dipoles,用该行 dipoles 和 fwhm 复核强度,不凭峰序归属。"
+               if window else "先核实未缩放波数范围,补 plan_dipoles.window_cm1 再查目标峰。")
+            + "唯一且齐全时将 replay_request 原样交回同一脚本复核积分强度,需要展宽才加 fwhm。不凭峰序归属。"
         ),
     )
 
