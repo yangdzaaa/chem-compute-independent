@@ -566,6 +566,11 @@ def outcar_collector(
     from chem_compute_vasp.ionic_health import IonicHealth
 
     health = IonicHealth(health_options) if health_options is not None else None
+    pairs = None
+    if capture_initial_geometry and forces.mask:
+        from chem_compute_vasp.displacement_pairs import DisplacementPairs
+
+        pairs = DisplacementPairs()
     requested_iteration = (health_options or {}).get("_candidate_iteration")
     selected_geometry: JsonDict = {}
     poscar_species = parse_poscar_summary_text(structure_text) if structure_text and health else None
@@ -638,6 +643,10 @@ def outcar_collector(
                         forces.mask_warning = "outcar_poscar_species_mismatch"
             if "=" in line:
                 collect_ionic_settings(line, summary["ionic_settings"])
+                if pairs is not None and ("NFREE" in line or "IBRION" in line):
+                    pairs.configure(line)
+                    if pairs.enabled:
+                        forces.track_positions = True
             if grid_observer is not None:
                 grid_observer.consume(line)
             cycles.consume_line(line)
@@ -656,6 +665,8 @@ def outcar_collector(
             ionic_stop.consume_line(line, forces)
             if relaxation is not None:
                 relaxation.consume_line(line, forces)
+                if pairs is not None and forces.steps != pairs.frames and pairs.enabled:
+                    pairs.collect(forces, relaxation, cycles)
                 if health is not None:
                     record = _OUTCAR_TOTAL_ENERGY_RECORD.search(line)
                     cell = relaxation.cell
@@ -801,6 +812,8 @@ def outcar_collector(
             summary["first_force_block"] = forces.first
         summary["last_ionic_iteration"], summary["last_electronic_iteration"] = cycles.last_iteration or (None, None)
         summary.update(forces.result())
+        if pairs is not None and pairs.enabled:
+            summary["central_difference_review"] = pairs.review(forces, cycles.cycles)
         if health is not None:
             summary["trajectory_health"] = health.result(forces, structure.parent, structure)
             if health.capture_identity and relaxation is not None:

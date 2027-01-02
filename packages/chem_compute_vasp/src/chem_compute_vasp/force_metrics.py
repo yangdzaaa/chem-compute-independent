@@ -378,7 +378,8 @@ def observed_displacements(
     from chem_compute_vasp.calculation_analysis import frequency_frame_conflicts
 
     frame = frequency_frame_conflicts(summary, poscar)
-    ibrion = str((summary.get("ionic_settings") or {}).get("IBRION", requested_ibrion))
+    pairs = summary.get("central_difference_review")
+    ibrion = str((summary.get("ionic_settings") or {}).get("IBRION", "5" if pairs else requested_ibrion))
     if ibrion not in {"5", "6"} and requested_ibrion in {"5", "6"}:
         return {"status": "review", "blockers": ["frequency_executed_ibrion_mismatch", *frame]}
     if ibrion not in {"5", "6"} or not poscar.is_file():
@@ -391,6 +392,9 @@ def observed_displacements(
         )
     except (OSError, UnicodeError):
         return {"status": "review", "blockers": ["displacement_mask_unavailable"]}
+    if pairs:
+        review["central_difference_review"] = pairs
+        frame = [*frame, *pairs["blockers"]]
     if frame:
         review["blockers"].extend(frame)
         review["status"] = "review"

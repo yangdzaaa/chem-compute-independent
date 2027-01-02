@@ -908,6 +908,8 @@ For reaction labels, follow the [CHE reference and frequency checks](../chem-ele
 
 Use `vasp_parse_phonon` on a collected directory. Read `frequency_source` before comparing spectra. The top level uses THz and falls back to OUTCAR when no phonopy frequencies were found. The OUTCAR summary uses signed cm⁻¹. Imaginary counts remain visible if a thermal correction fails. Check the electronic iterations, termination and all expected modes. When present, the OUTCAR initial lattice and fractional positions must agree with the adjacent POSCAR; a final displaced force frame is not the Hessian reference. Missing initial coordinates do not establish parent identity. If the OUTCAR wavenumber and meV columns disagree, recover the original spectrum before using any thermal term; do not replace a negative real-mode energy with its magnitude. Set `transition_state=true` only for a candidate first-order saddle and review the mode direction separately.
 
+OUTCAR 明示 `IBRION=5`、`NFREE=2` 且有 POSCAR 时，看 `outcar_frequency_summary.displacement_review.central_difference_review`。按周期最小镜像和笛卡尔活动方向核对正负位移，查原子编号（从 1 起）、力表行号和各次 SCF。配对后看 `diagonal_ev_per_ang2`（−ΔF/Δx）及正负力均值相对未位移力的偏差；仅列前 24 对，核对 `pairs_omitted`。非对称可能来自非谐性或数值噪声，需结合步长与精度复核。未列检查不能视为已验证；仅对角响应不能证明完整 Hessian 或振动模式正确。
+
 只查看或导出振动模式时，无须填温度。给 `vasp_parse_phonon` 指定相对路径 `frequency_outcar` 和 `include_mode_csv=true`，或在上一步 `frequency_readback.arguments` 中补后一个字段。检查 `outcar_mode_table.source`、`outcar_sha256` 和 `execution_verified`，再用 `csv`。表取所选 OUTCAR，不取并存的 band.yaml；按原记录顺序保留序号、f/i、THz、cm⁻¹ 和 meV 数值。未打印列留空，`signed_cm1` 对虚频取负，缺波数时从 THz 换算。缺号不补，重复号不合并，最多 8192 行，检查 `truncated` 与 `mode_blockers`。
 
 可选 `soft_mode_threshold_thz` 仅标注不高于所选阈值的正频，不把虚频归零，也不剔除低频。核对 `thermal_status` 和逐行 `thermal_use`，未请求或失败时仍可导出记录，但不能拿表替代热修正。下例阈值只供演示：

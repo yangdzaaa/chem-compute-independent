@@ -327,6 +327,8 @@ def read_outcar_spectrum(
         raise ValueError("frequency_outcar_incomplete_changed_or_unconverged")
     if summary["frequency_mode_blockers"]:
         raise ValueError(summary["frequency_mode_blockers"][0])
+    if pair_issues := summary.get("central_difference_review", {}).get("blockers"):
+        raise ValueError(pair_issues[0])
     if conflicts := frequency_frame_conflicts(summary, poscar):
         raise ValueError(conflicts[0])
     return {"outcar": str(outcar), "outcar_sha256": digest, "modes": parsed["modes"],
