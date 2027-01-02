@@ -1201,6 +1201,40 @@ def test_flow_review_charge_and_amounts_from_same_potential_record(run):
     assert run(data)["faradaic"]["status"] == "unavailable"
 
 
+def test_flow_review_share_one_trace_with_gas_and_liquid_products(run):
+    gas, liquid, trace = (run.project_root / f"shared_{kind}.csv" for kind in ("gas", "liquid", "trace"))
+    trace.write_text("condition_id,boundary,time_s,current,current_unit,charge_source\n"
+                     "a,cell,0,-10,mA,q1\na,cell,200,-20,mA,q1\na,cell,600,-10,mA,q1\n")
+    window = "potential_v,potential_scale,collection_start_s,collection_end_s"
+    gas.write_text(f"condition_id,temperature_k,boundary,species,formula,inlet,outlet,unit,{window}\n"
+                   "a,300,cell,CO2,CO2,100,97,umol/min,-0.4,RHE,0,600\n"
+                   "a,300,cell,CO,CO,0.5,1.5,umol/min,-0.4,RHE,0,600\n")
+    liquid.write_text(f"condition_id,boundary,species,net_amount,unit,{window}\n"
+                      "a,cell,HCOO-,20,umol,-0.4,RHE,0,600\n")
+    current = dict(path=trace.name, polarity="negative", alignment_source="same cell and clock")
+    table = dict(condition_id="a", current_trace=current)
+    common = dict(model="flow_review", source="synthetic", boundary="cell")
+    cfg = dict(charge_from="flow_table", electron_source="CO2 reduction")
+    batch = run(dict(common, mode="batch_net_amounts", products=["HCOO-"], unit="umol",
+                     flow_table=dict(table, path=liquid.name), faradaic=dict(
+                         cfg, amount_basis="net_amounts_mol", amount_source="inventory", electron_equivalents={"HCOO-": 2})))
+    current["sha256"] = batch["flow_table"]["current_trace"]["sha256"]
+    data = dict(common, reactant="CO2", products=["CO"], unit="umol/min", flow_table=dict(table, path=gas.name),
+                faradaic=dict(cfg, amount_basis="window_mean_flow", amount_source="absolute mean, no gas buildup",
+                              electron_equivalents={"CO": 2}))
+    flow = run(data)
+    assert flow["flow_table"]["current_trace"] == batch["flow_table"]["current_trace"]
+    assert flow["faradaic"]["net_amounts_mol"]["CO"] == pytest.approx(10e-6)
+    charge = flow["faradaic"]["source"]["absolute_charge_c"]
+    assert charge == 9
+    fractions = [r["faradaic"]["signed_fraction_sum"] for r in (batch, flow)]
+    assert sum(fractions) == pytest.approx(2 * 30e-6 * physical_constants["Faraday constant"][0] / charge)
+    run(dict(data, faradaic=None), "current_trace_requires_charge_from_flow_table")
+    run(dict(data, unit="peak_area"), "unit")
+    gas.write_text(gas.read_text().replace("0,600", "1,600"))
+    run(data, "recorded_current_window_endpoints_required")
+
+
 def test_batch_net_amounts_without_flows_or_assumed_reactant(run):
     sheet = run.project_root / "batch.csv"
     sheet.write_text(

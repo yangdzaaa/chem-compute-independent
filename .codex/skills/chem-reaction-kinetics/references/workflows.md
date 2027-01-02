@@ -2680,6 +2680,10 @@ run1,cathode,600,-15,mA,q1
 
 同一批次总电流单位固定（A、mA、uA 或 µA），时间为同源秒数、严格递增，采集两端必须实测。按实际间隔做有符号梯形积分，正向用 `positive`，负向用 `negative`。只对声明方向一致的单向窗口使用电荷幅值；换向、缺端点或仅有电流密度时不要猜测。检查 `flow_table.current_trace` 的 `signed_charge_c`、`max_sample_gap_s` 和 `sha256`，再次查询时锁定两表摘要。采样间的变化及积分误差未知。
 
+**液相取样和气体进出口共用一条电流记录。** 同一电解分别调用 `flow_review`：液相用下文库存法；气相用 `mode:"flow"`，在进出口绝对摩尔流量表增加 `potential_v,potential_scale,collection_start_s,collection_end_s`，不再填四个电荷列。两次均用 `faradaic.charge_from="flow_table"`、相同的 `condition_id` 及 `flow_table.current_trace`，第二次锁定第一次返回的电流表 SHA256。气相用 `window_mean_flow` 或 `constant_flow`，须有校准、同窗且无气相积累的依据。质谱相对峰面积、末点读数不能代替平均绝对流量。
+
+核对同电极边界、时间原点、采集窗、电位及标度、电流表摘要、极性、`charge_source` 和积分电量一致，且两相产物无重复归属。对已测净生成项合并 `signed_charge_c`，总 FE = 合计产物电荷 / **一次**实测 |Q|，未归属 = |Q| − 合计产物电荷；分电流逐项读 `window_mean_current.partial_magnitude_a`。不要相加两次总电流或两个单相缺口。缺测、净消耗或相间重复捕集时先分列，不声称完整闭合；跨条件比较须使用相同产物范围。
+
 **多次取样、补液后怎样从浓度得到净量？** `batch_net_amounts` 默认读净量；已有下列格式的浓度记录时，可选用液相换算。按 [电催化 EC12](../../chem-electrocatalysis/references/decisions.md) 在同一液相边界、同一时间窗先核算：
 
 `净量 = 终浓度 × 终体积 − 初浓度 × 初体积 + Σ(取样浓度 × 取样体积) − Σ(补液浓度 × 补液体积)`。校正稀释后用 mM × mL 得 µmol。各次先取样再补液，默认终态按最后一次取样前的实测库存记，勿再加该次样品。

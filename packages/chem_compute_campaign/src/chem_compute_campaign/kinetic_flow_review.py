@@ -41,7 +41,7 @@ class OutletReconstruction(Input):
 
 
 class CurrentTrace(Input):
-    """Batch CSV: condition_id,boundary,time_s,current,current_unit,charge_source. Total current only."""
+    """Batch or flow CSV: condition_id,boundary,time_s,current,current_unit,charge_source. Total current only."""
 
     path: Name = Field(pattern=r"\.[cC][sS][vV]$")
     sha256: str | None = Field(default=None, pattern="^[a-f0-9]{64}$")
@@ -62,7 +62,7 @@ class FlowTable(Input):
         "Use initial_sample_refill_final for pre-sampling final stock (transfers strictly inside the window). "
         "Only final_after_sample requires one sample at end time immediately before final residual stock.")
     current_trace: CurrentTrace | None = Field(
-        default=None, description="Batch only: replaces the four charge columns, not collection times.")
+        default=None, description="With charge_from=flow_table, replaces the four charge columns, not collection times.")
     operation: Literal["list_conditions"] | None = Field(
         default=None, description="Batch only: omit condition_id, faradaic and batch_replicates to inspect candidates.")
     sha256: str | None = Field(default=None, pattern="^[a-f0-9]{64}$")
@@ -574,8 +574,9 @@ def review_flows(data, *, read=None):
     request = FlowReview.model_validate(data)
     batch = request.mode == "batch_net_amounts"
     listing = request.flow_table is not None and request.flow_table.operation == "list_conditions"
-    if not batch and request.flow_table and request.flow_table.current_trace:
-        raise ValueError("current_trace_requires_batch_net_amounts")
+    if (request.flow_table and request.flow_table.current_trace and not listing
+            and not isinstance(request.faradaic, TableCharge)):
+        raise ValueError("current_trace_requires_charge_from_flow_table")
     if listing:
         if len(set(request.products)) != len(request.products):
             raise ValueError("distinct_flow_reactant_and_products_required")
