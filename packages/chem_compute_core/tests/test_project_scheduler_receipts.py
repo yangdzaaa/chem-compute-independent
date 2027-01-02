@@ -1271,8 +1271,11 @@ def test_postgres_racing_reconciliation_preserves_first_verified_allocation(proj
             )}
         return tool("reconcile", scheduler)({**args, "execute": True})
 
+    # Both simulated allocations must be possible after this intent.
+    intent = latest_task(args)["recorded_at_ns"] // 10**9
+    stamps = [time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(intent + offset)) for offset in (0, 1)]
     with ThreadPoolExecutor(max_workers=2) as pool:
-        replies = list(pool.map(recover, ("2026-12-16T10:05:01", "2026-12-16T10:05:02")))
+        replies = list(pool.map(recover, stamps))
     assert sorted(reply["persistence_status"] for reply in replies) == ["failed", "saved"]
     saved = next(reply for reply in replies if reply["persistence_status"] == "saved")
     identity = latest_task(args)["scheduler_identity"]

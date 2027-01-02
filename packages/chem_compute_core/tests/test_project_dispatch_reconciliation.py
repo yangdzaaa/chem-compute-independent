@@ -261,3 +261,21 @@ def test_lost_intent_with_old_lock_does_not_hide_another_running_job(project):
     assert reconcile(dict(request, execute=True))["persistence_status"] == "saved"
     row = tool("tasks", None)(dict(request, view="results"))["task"]
     assert row["job_ids"] == ["222"] and row["next_action"] == "monitor"
+
+
+@pytest.mark.parametrize("stamp", ["2020-01-01T00:00:00", "Unknown", None])
+def test_finished_lock_alone_must_not_resolve_a_later_intent(project, stamp):
+    from chem_compute_ops.project_task_store import save_task_event
+
+    _, args, _ = project
+    save_task_event(args, action="submit_intent", result={"status": "started", "submission_uncertain": True})
+    before = latest_task(args)
+    path = args["remote_workdir"]
+    header = f"WORKDIR={path}\nACCOUNT_USER=fixture\nLOCK_JOB=111\nACCOUNT|111|COMPLETED|0:0|fixture|{path}|"
+    reconcile = tool("reconcile", lambda **_: dict(status="completed", stdout=header + (stamp or _stamp()) + "\n"))
+    result = reconcile(dict(args, execute=True))
+    if stamp is None:
+        assert result["scheduler_terminal_confirmed"] and latest_task(args)["job_ids"] == ["111"]
+    else:
+        assert result["submission_uncertain"] and not result["retry_permitted"]
+        assert result["next_action"] == "reconcile" and latest_task(args) == before

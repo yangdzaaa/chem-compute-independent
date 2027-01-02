@@ -1619,6 +1619,19 @@ class _ProjectTaskActions:
             job for job, row in accounting.items() if not queue_unavailable and job not in exit_conflicts
             and job not in active_jobs and confirmed_slurm_state(row) in SLURM_TERMINAL_STATES
         }
+        # A finished job can leave its lock behind for the next submission.
+        # Only the pre-dispatch intent is a lower bound, never a later poll.
+        # Keep the existing ten-minute allowance for scheduler clock skew.
+        if (not search_jobs and terminal_jobs and received_at is None and array_index is None
+                and record.get("action") == "submit_intent" and not binding):
+            stamp = accounting_times.get(indexed_jobs[0])
+            intent_ns = record.get("recorded_at_ns")
+            if (not stamp or not intent_ns
+                    or _store._result_instant_ns(stamp + "Z") < intent_ns - 600 * 10**9):
+                return {**self.blocked("scheduler_reconciliation_identity_unconfirmed"),
+                        "lock_job_id": indexed_jobs[0], "submission_uncertain": True,
+                        "next_action": "reconcile", "identity_evidence_required": ["submit_time"],
+                        "next_step": "目录锁对应的终态未能与本次提交时间核对。查本次提交回执, 不补收旧结果或重投。"}
         if not indexed_jobs and len(set(matches)) > 1:
             return {**self.blocked("scheduler_reconciliation_ambiguous_jobs"),
                     "matching_active_job_ids": matches, "submission_uncertain": True}
