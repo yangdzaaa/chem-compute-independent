@@ -675,6 +675,23 @@ def reaction_profile_energy_table(arguments: JsonDict) -> JsonDict:
             for group in values for value in group
         )):
             mixed.append(field)
+    # Native molecular.cycles conformers keep the refinement model on
+    # single_point, separate from the optimization/frequency route. A bare
+    # thermal result and a refined result are not the same energy scale.
+    refinements = [
+        [source.get("single_point") for source in group if "stationary_identity" in source
+         and ("single_point" in source or "electronic_shift_hartree" in source)]
+        for group in layers
+    ]
+    if any(refinements):
+        models = [point for group in refinements for point in group]
+        if not all(refinements) or not all(isinstance(point, dict) for point in models):
+            mixed.append("single_point_model")
+        else:
+            for key in ("method", "basis", "environment"):
+                values = [point.get(key) for point in models]
+                if not all(isinstance(v, str) and v.strip() and v == values[0] for v in values):
+                    mixed.append(f"single_point.{key}")
     if any(
         str(source.get(key, "hartree")).strip().lower() not in {"hartree", "eh", "ha"}
         for node in raw

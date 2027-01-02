@@ -441,6 +441,26 @@ def test_cp2k_optimization_endpoint_is_not_segment_stop_or_scf(invoke):
     assert invoke(TABLE, dict(nodes=[refined]))["table"][0]["energy_hartree"] == -10
 
 
+def test_relative_thermal_energies_require_matching_single_point_layers(invoke):
+    model = dict(method="MP2", basis="def2-TZVP", environment="gas")
+    raw = dict(status="used", stationary_identity="A", route="HF/def2-SVP Freq", g_hartree=-150.99)
+    refined = dict(raw, single_point=model, electronic_shift_hartree=-0.2,
+                   single_point_rmsd_angstrom=0.0, g_hartree=-151.19)
+
+    def table(a, b):
+        return invoke(TABLE, dict(nodes=[
+            dict(label=row["stationary_identity"], energy_kind="G", temperature_k=298.15,
+                 energy_hartree=row["g_hartree"], energy_source=row) for row in (a, b)
+        ]))
+
+    other = dict(refined, stationary_identity="B", g_hartree=-151.18, electronic_shift_hartree=-0.19)
+    assert table(refined, other)["table"][1]["relative_kj_mol"] == pytest.approx(26.2549962)
+    assert table(raw, other)["fields"] == ["single_point_model"]
+    for key, value in (("basis", "def2-SVP"), ("method", "HF"), ("environment", "water")):
+        result = table(refined, dict(other, single_point={**model, key: value}))
+        assert result["fields"] == [f"single_point.{key}"] and result["table"] == []
+
+
 def test_missing_branch_barrier_is_distinct_from_unverified_results_and_controls(invoke):
     doc = pathways()
     direct = dict(doc["hypotheses"][0], required_labels=["R", "P"])

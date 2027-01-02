@@ -128,6 +128,19 @@ missing states, references and barriers. Keep a subsequently evaluated DFT
 endpoint separate, with the seed only in `attempts`. Use matching methods
 and fidelity for relative energies; absent metadata cannot prove equivalence.
 
+For Gaussian or ORCA refinement use `visualization_molecular_analysis`:
+`output_summaries` with `include_thermal_sources=true`, then
+`reaction_free_energies` with the selected optimization, frequency and
+single-point records and explicit `single_point_model`. Check pinned hashes,
+atom mapping and `single_point_rmsd_angstrom`; matching formulas or titles
+alone do not bind a geometry. For a single-conformer G table carry the
+**used** conformer record as `energy_source`, its corrected `g_hartree` as
+`energy_hartree`, and the common thermal method, temperature and standard
+state on each node. Keep the refinement method, basis and environment in
+`single_point`. A blocked conformer may retain an uncorrected G: do not
+extract that number as a substitute. Use the original molecular reaction
+report for ensembles or to recheck changed source files.
+
 A native CP2K frame's `scf=converged` covers only its electronic calculation.
 Do not use a step-limited or intermediate geometry as a relaxed state, even
 if the segment later converged. Keep the numbered final frame, including
