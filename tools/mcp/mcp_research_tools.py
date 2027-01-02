@@ -515,7 +515,8 @@ def _isotope_stretch_preview(scope, sources, question):
     remainder = question[:site.start()] + question[site.end():]
     if re.search(r"[a-z0-9_]", re.sub(r"(?<![a-z0-9_])(?:pyscf|hessian)(?![a-z0-9_])", "", remainder)):
         return None
-    if not all(isinstance(p, str) and Path(p).name == p and p for p in sources.values()):
+    if not all(isinstance(p, str) and p and Path(p).as_posix() == p and not Path(p).is_absolute()
+               and ".." not in Path(p).parts and "\\" not in p for p in sources.values()):
         return None
     root = scope["project_root"]
     missing, pins = [], {}
@@ -528,7 +529,7 @@ def _isotope_stretch_preview(scope, sources, question):
             "仅核对指定原件。按 missing 补优化末帧记录 optimized、原始 hessian 和全精度 directions,不从峰表推算。"
             "候选键来自末帧几何推断。replay_template 只供复核,不表示已验证 Hessian 或振动模式。"
             "核实同一无约束极小值、模型和介质不变、原子顺序和零基换质量位点后,才可确认 unconstrained=true。"
-            "按 isotope_skill 的 isotope_stretch 复验原频率与方向,重投影平动转动并检查模式混合。"
+            "在项目根目录按 isotope_skill 的 isotope_stretch 复验原频率与方向,重投影平动转动并检查模式混合。"
             "只比较未缩放谐频,不沿用旧强度;改变方法或介质需另核 Hessian。"
         ),
     )

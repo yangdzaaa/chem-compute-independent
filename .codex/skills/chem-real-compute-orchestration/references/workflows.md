@@ -160,6 +160,8 @@ print("Total energy (Hartree):", energy)
 
 **O–H 换成 O–D 后会移多少？** 若有同一无约束极小值的 PySCF 末帧记录（含 `initial,final,masses,frequencies_cm1`）、原始 Hessian 和全精度方向，复用上述脚本的 `log,hessian,directions,model,sha256`，只加 `isotope_stretch`：`bond` 是核实过的两个零基原子索引，`atom_index` 是其中要换质量的核，`target_mass_u` 取有来源的同位素质量（u，例如用 RDKit 元素表核实氘质量），`unconstrained=true` 须有记录支持。不带偶极或缩放选项。原质量以存档为准；元素平均质量不是纯同位素质量。固定几何和电子 Hessian，重算质心与平动转动投影。按同一键伸缩投影和方向绝对重叠核对 `left,right`（模式号从 1 起）；`delta_frequency_cm1` 为新减旧，未缩放。不按频率顺序配对。非正频率、方向不符、混合或相邻模式过近时复核原始模式子空间；脚本的 1 cm⁻¹ 隔离检查不是仪器分辨率。只作谐频候选，不迁移原强度，不以位移证明实验归属。
 
+同位素回放的原件在项目子目录时，无须搬到根目录。在可导入已安装的 Chem Compute 与 PySCF 的受信环境中，以授权项目根为工作目录，不加载项目代码。沿用总控的 `replay_template`：`log,hessian,directions` 和 `sha256` 的键保留完整项目相对路径，不按同名文件替换。脚本经 `ProjectFileStore` 重读、核摘要；遇到链接、越界或原件变化就停止。仅在独立确认无约束后才设置 `unconstrained=true`。
+
 **两构象要完整谐振谱，还缺几次计算？** 对每个独立构象分别用同一脚本及上述 `log,hessian,directions,model,sha256`，给 `plan_dipoles={"inventory":["a.json","b.json"],"steps_bohr_sqrt_u":[0.001,0.002]}`，不另给 `dipoles`。列表是经核实的单模式偶极原始回执（没有则空列表），各文件摘要也填入 `sha256`；不是展宽曲线或峰表。同一模式多份回执先核实整合，禁止混用不同构象。两档步长只是示例。每行 `modes` 给出可交回单模式规划的 `mode`、已有 `dipoles` 文件名及仍缺正负步长。仅对有缺项的行按原步长调用上述单模式规划，无文件则省略 `dipoles`。核对 `missing_single_points`，它只计这套有限差分方案缺的固定几何偶极，不含重做优化或 Hessian。空缺为零不等于强度已通过复核；完整谱还需逐模式检查导数步长稳定性和覆盖，近简并方向需人工复核。不能从部分强峰推断全谱或混合比例。
 
 **两支独立补算的指纹峰，展宽后还能分开吗？** 按下文逐构象核对模式清单和已存偶极。核实同物种、同模型、同介质及不同构象后，可直接给 `spectroscopy_broaden_ir` 传 `project_root`、`computed_ir_files`（两份项目相对路径，原始单模式 JSON 或含 replay、xy 的存档）、统一 `fwhm` 和 `x_min,x_max,step`。不要另传 peaks。更换宽度时仅重建线形，不重算量化。检查 `spectra` 的来源、原波数、积分强度与 `sampled_area_km_mol`，网格裁切或过疏时先扩大窗口或减小步长。

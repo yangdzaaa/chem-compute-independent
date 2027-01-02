@@ -179,12 +179,33 @@ def isotope_stretch(request, geometry, h, state, masses, original, directions):
 
 
 def replay(spec):
+    # Keep the standalone basename-only contract except for pinned isotope
+    # inputs explicitly named under the current project. Never search by stem.
+    files = None
+    if "isotope_stretch" in spec:
+        paths = {key: spec[key] for key in ("log", "hessian", "directions") if key in spec}
+        if any(Path(name).name != name for name in paths.values()):
+            from chem_compute_ops.project_application import ProjectApplication
+            from chem_compute_ops.project_file_store import ProjectFileStore
+
+            check(all(name in spec["sha256"] and not Path(name).is_absolute()
+                      and ".." not in Path(name).parts and Path(name).as_posix() == name
+                      and Path(name).suffix.lower() == (".json" if key == "log" else ".npy")
+                      for key, name in paths.items()), "use pinned project-relative isotope inputs")
+            app = ProjectApplication(Path.cwd())
+            check(app.project_root == Path.cwd(), "run from the source project root")
+            files = ProjectFileStore(app.project_root, app.authority_context["evidence_root"],
+                                     durable_store=app.durable_store, protection_snapshot=app.protection_snapshot)
+
     def read(name):
         path = Path(name)
-        check(
-            name == path.name and not path.is_symlink() and path.is_file(), "use local data files"
-        )
-        data = path.read_bytes()
+        if files is not None and name in paths.values():
+            with files.open_binary(name) as stream:
+                data = stream.read(4_000_001)
+            check(len(data) <= 4_000_000, "isotope input exceeds project IR size limit")
+        else:
+            check(name == path.name and not path.is_symlink() and path.is_file(), "use local data files")
+            data = path.read_bytes()
         check(hashlib.sha256(data).hexdigest() == spec["sha256"][name], "source digest mismatch")
         return data
 

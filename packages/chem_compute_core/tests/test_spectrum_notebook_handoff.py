@@ -245,6 +245,32 @@ def test_selected_dipole_receipt_preserves_area_without_promoting_to_full_ir(tmp
     assert shifted["scope"] == "fixed_hessian_position_only" and "peaks" not in shifted
     assert shifted["original_masses_u"] == [16, 1, 1] and shifted["target_masses_u"] == [16, 2.014, 1]
     assert shifted["delta_frequency_cm1"] < 0 and not shifted["isotope_intensities_available"]
+    # Project-relative paths stay pinned even when another branch has the same basenames.
+    branch = Path("归档/分支 A")
+    branch.mkdir(parents=True)
+    nested = dict(sources, isotope_stretch=iso, sha256={})
+    for key in ("log", "hessian", "directions"):
+        name = sources[key]
+        (branch/name).write_bytes(Path(name).read_bytes())
+        nested[key] = (branch/name).as_posix()
+        nested["sha256"][nested[key]] = sources["sha256"][name]
+    with monkeypatch.context() as ctx:
+        ctx.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(tmp_path))
+        ctx.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path.parent / (tmp_path.name+"-evidence")))
+        assert replay(nested)["right"] == shifted["right"]
+        (branch/"q.npy").write_bytes(b"changed")
+        with pytest.raises(ValueError, match="source digest mismatch"):
+            replay(nested)
+        (branch/"q.npy").unlink()
+        (branch/"q.npy").symlink_to(tmp_path/"q.npy")
+        with pytest.raises(ValueError):
+            replay(nested)
+        branch.rename(branch.parent/"other")
+        branch.symlink_to(tmp_path, target_is_directory=True)
+        with pytest.raises(ValueError):
+            replay(nested)
+        with pytest.raises(ValueError, match="project-relative"):
+            replay(dict(nested, log="../r.json"))
     close = modes["freq_wavenumber"].copy()
     close[1] = close[0] + .5
     with pytest.raises(ValueError, match="near-degenerate"):
@@ -685,6 +711,17 @@ def test_isotope_question_hands_off_only_supplied_mode_sources(tmp_path):
         assert spec["isotope_stretch"] == dict(bond=[0, 1], atom_index=1, target_mass_u=pytest.approx(2.0141, abs=.0001),
                                                unconstrained=None)
         assert ask("假如只把羟基那个H换成D,之前的计算够不够?")["replay_template"] == spec
+        nested = {role: "目录 A/" + name for role, name in files.items()}
+        (root/"目录 A").mkdir()
+        for role, name in files.items():
+            (root/nested[role]).write_bytes((root/name).read_bytes())
+        bound = ask(mixed, nested)["replay_template"]
+        assert bound["directions"] == nested["directions"] and set(bound["sha256"]) == set(nested.values())
+        assert str(root) not in json.dumps(bound)
+        (root/nested["directions"]).unlink()
+        (root/nested["directions"]).symlink_to(root/"q.npy")
+        rejected = ask(mixed, nested)
+        assert "replay_template" not in rejected
         # q.npy is present, but not declared for this request.
         partial = ask(mixed, dict(optimized="r.json", hessian="h.npy"))
         assert partial["missing"] == ["directions"] and "replay_template" not in partial
