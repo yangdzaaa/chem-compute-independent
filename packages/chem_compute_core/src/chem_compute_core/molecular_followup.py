@@ -53,8 +53,25 @@ def solvent_on_gas_geometry(settings: Row) -> bool:
     return True
 
 
+def solvent_hf_point(settings: Row) -> bool:
+    """Same HF level, with only an explicit fixed-geometry medium change."""
+    low = settings.get("electronic_model")
+    point = settings.get("single_point_model")
+    return (settings.get("single_point_approximation") == "solvent_on_gas_geometry"
+            and settings.get("followup_kind") == "single_point"
+            and isinstance(low, dict) and isinstance(point, dict)
+            and low.get("method") in ("HF", "RHF", "UHF")
+            and all(point.get(key) == low.get(key) for key in ("method", "basis")))
+
+
+def point_level(engine: str, settings: Row) -> str:
+    if solvent_hf_point(settings):
+        return "SCF" if engine == "gaussian" else "FINAL"
+    return settings["single_point_model"]["method"]
+
+
 def followup_model(settings: Row, supported: Iterable[str]) -> Row | None:
-    """Require a reportable correlated method; different media need a separate SP request."""
+    """Require a correlated method except for the explicit same-HF solvent SP."""
     separate = solvent_on_gas_geometry(settings)
     if separate and (settings.get("followup_kind") != "single_point"
                      or not {"charge", "multiplicity", "optimization_source"} <= settings.keys()):
@@ -65,7 +82,7 @@ def followup_model(settings: Row, supported: Iterable[str]) -> Row | None:
     model: Row = settings["single_point_model"]
     if (
         not isinstance(model, dict)
-        or not isinstance(model.get("method"), str) or model["method"] not in supported
+        or not isinstance(model.get("method"), str) or (model["method"] not in supported and not solvent_hf_point(settings))
         or (not separate and (model.get("environment") != low["environment"]
                               or model.get("solvation_model") != low.get("solvation_model")))
         or not isinstance(model.get("basis"), str)
@@ -167,7 +184,7 @@ def child_sources(engine: str, title: str, inputs: Row, settings: Row) -> dict[s
     level = "SCF" if engine == "gaussian" else "FINAL"
     return {
         role: {"engine": engine, "candidate_id": title,
-               "level": level if role == "frequency" else settings["single_point_model"]["method"]}
+               "level": level if role == "frequency" else point_level(engine, settings)}
         for role in inputs
     }
 

@@ -625,7 +625,11 @@ def render_continuation(record: dict[str, Any], role: str, settings: dict[str, A
     if type(cores) is not int or not 1 <= cores <= 256 or not re.fullmatch(r"[1-9]\d*[KMGT]B", memory, re.I):
         raise ValueError("valid_gaussian_irc_resources_required")
     if role in {"optimization", "stationary_sp"}:
-        from chem_compute_core.molecular_followup import followup_model, optimized_candidate
+        from chem_compute_core.molecular_followup import (
+            followup_model,
+            optimized_candidate,
+            solvent_hf_point,
+        )
 
         high = followup_model(settings, {"MP2", "MP3", "MP4", "MP4(DQ)", "MP4(SDQ)", "MP4(SDTQ)", "CCSD", "CCSD(T)"})
         if role == "stationary_sp":
@@ -648,6 +652,8 @@ def render_continuation(record: dict[str, Any], role: str, settings: dict[str, A
         if high:
             target = f"{high['method']}/{high['basis']}" + chemistry[len(method_basis):]
             if "single_point_approximation" in settings:
+                if solvent_hf_point(settings):
+                    target += precision
                 target += f" SCRF=(CPCM,Solvent={high['environment']})"
             routes["single_point"] = f"#p {target} SP"
         return {

@@ -74,7 +74,11 @@ def render_continuation(record, role, settings, segment):
     if {name.casefold() for name in echoed_blocks} - {"pal", "maxcore", "irc"}:
         raise ValueError("orca_irc_seed_has_unhandled_input_blocks")
     if role in {"optimization", "stationary_sp"}:
-        from chem_compute_core.molecular_followup import followup_model, optimized_candidate
+        from chem_compute_core.molecular_followup import (
+            followup_model,
+            optimized_candidate,
+            solvent_hf_point,
+        )
 
         from .electronic_methods import CORRELATED_METHODS
 
@@ -97,7 +101,7 @@ def render_continuation(record, role, settings, segment):
             )}
         routes = {"frequency": f"{method_basis} Freq NoAutoStart"}
         if high:
-            base = independent_model if role == "optimization" else method_basis
+            base = independent_model if role == "optimization" and not solvent_hf_point(settings) else method_basis
             tail = base[len(f"{model['method']} {model['basis']}"):]
             if "single_point_approximation" in settings:
                 tail += f" CPCM({high['environment']})"

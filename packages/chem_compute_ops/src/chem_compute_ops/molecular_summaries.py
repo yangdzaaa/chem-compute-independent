@@ -1032,6 +1032,7 @@ def _review_children(
 ) -> dict[str, Any]:
     """Check returned fixed-geometry jobs independently of the echoed title."""
     import numpy as np
+    from chem_compute_core.molecular_followup import point_level
     from chem_compute_core.molecular_irc import (
         check_minimum_modes,
         check_model,
@@ -1053,7 +1054,7 @@ def _review_children(
         data, sha = service._source(ref["path"])
         sp = kind == "single_point"
         model = settings["single_point_model" if sp else "electronic_model"]
-        extra: dict[str, Any] = {"summary_level": model["method"]} if sp else {}
+        extra: dict[str, Any] = {"summary_level": point_level(engine, settings)} if sp else {}
         role = kind
         if kind == "frequency" and engine == "orca" and frequency_output:
             thermal = frequency_output.get("evidence", {}).get("thermochemistry", {})
@@ -1149,7 +1150,7 @@ def _review_children(
         point = read(ref, "single_point")
         selection = point["energy_selection"]
         if (selection["segment_index"] != ref["segment_index"]
-                or selection["level"] != settings["single_point_model"]["method"]
+                or selection["level"] != point_level(engine, settings)
                 or point["energy_hartree"] != output["energy_hartree"]):
             raise ValueError("single_point_energy_geometry_segment_mismatch")
         if point["state"] != state:
@@ -2147,14 +2148,18 @@ def _archived_frequency_review(service, rows, policy):
 def _child_workload(service, engine, policy, proposals, target_temperature_k):
     """Count only current, verified child outputs of the selected representatives."""
     from chem_compute_core.molecular_analysis import finite
-    from chem_compute_core.molecular_followup import child_sources, validated_followup
+    from chem_compute_core.molecular_followup import (
+        child_sources,
+        solvent_hf_point,
+        validated_followup,
+    )
 
     if (not isinstance(policy, dict) or set(policy) != {"sources", "max_rmsd_angstrom"}
             or not isinstance(policy["sources"], list) or not finite(policy["max_rmsd_angstrom"])
             or policy["max_rmsd_angstrom"] <= 0):
         raise ValueError("explicit_child_workload_policy_required")
     limit = policy["max_rmsd_angstrom"]
-    results, plans, seen = [], {}, set()
+    results, plans, seen = [], {}, {}
     for spec in policy["sources"]:
         if (not isinstance(spec, dict) or spec.get("engine") != engine
                 or not all(isinstance(spec.get(k), str) and spec[k]
@@ -2174,6 +2179,14 @@ def _child_workload(service, engine, policy, proposals, target_temperature_k):
             # SP is regenerated with the solvent setting; never retag a gas SP.
             gas_freq = ("single_point_approximation" in settings
                         and spec["level"] == ("SCF" if engine == "gaussian" else "FINAL"))
+            # Gas Freq and same-HF solvent SP share SCF/FINAL. Match the
+            # regenerated input digest rather than guessing from a filename.
+            if gas_freq and solvent_hf_point(settings):
+                if (title, False) not in plans:
+                    plans[title, False] = validated_followup(job, service._source, service.readers[engine][1])
+                point = plans[title, False][1]["single_point"]
+                gas_freq = (service.files.get(spec["input_path"], content=False)["hash"]
+                            != hashlib.sha256(point.encode()).hexdigest())
             if gas_freq:
                 settings = {k: v for k, v in settings.items()
                             if k not in {"single_point_model", "single_point_approximation", "followup_kind"}}
@@ -2240,9 +2253,13 @@ def _child_workload(service, engine, policy, proposals, target_temperature_k):
                 and entry["observed_input_sha256"] != entry["expected_input_sha256"]):
             continue
         key = entry["candidate_id"], entry["level"]
-        if key in seen:
+        # Allow equal energy labels only when distinct verified decks
+        # disambiguate the gas frequency and solvent single point.
+        roles = seen.setdefault(key, set())
+        role = entry.get("role") if "observed_input_sha256" in entry else None
+        if roles and (None in roles or role is None or role in roles):
             raise ValueError("ambiguous_followup_output")
-        seen.add(key)
+        roles.add(role)
     return results
 
 

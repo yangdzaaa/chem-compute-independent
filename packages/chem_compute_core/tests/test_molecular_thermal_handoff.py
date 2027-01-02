@@ -9202,6 +9202,18 @@ def test_review_optimization_workload_rechecks_decks_and_outputs_without_dispatc
     aqueous["environment"] = "Water"
     sp_path.write_text(sp_path.read_text().replace("0.97", "1.08"))
     assert audit()["reusable_child_counts"] == {"frequency": 1, "single_point": 0}
+    # Same-HF solvent SP and gas frequency print the same summary level.
+    hf = dict(aqueous, method="HF", basis="def2-SVP")
+    policy["single_point_model"] = hf
+    separate["parameters"]["single_point_model"] = hf
+    separate["output_stem"] += "-hf"
+    fixed, = call(**separate)["candidates"]
+    deck = fixed["artifacts"]["single_point"]["path"]
+    route_line = next(line for line in (root / deck).read_text().splitlines() if line.startswith(("#", "!")))
+    sp_path.write_text(route_line + "\n" + "".join(line for line in sp.splitlines(keepends=True)[1:] if "MP2" not in line))
+    children[1] = dict(fixed["review_sources"]["single_point"], input_path=deck, path=sp_path.name)
+    assert children[1]["level"] == children[0]["level"]
+    assert audit()["reusable_child_counts"] == {"frequency": 1, "single_point": 1}
     children[1] = old_sp
     sp_path.write_text(sp)
     policy["single_point_model"] = high
@@ -12662,3 +12674,106 @@ def test_pyscf_archived_gas_pair_printed_g_without_job_receipts(analysis):
     assert "printed_gibbs_preview" not in call(**fresh)
     (root / "one.txt").write_text("not a PySCF record")
     assert "analysis_handoff" not in inspect()
+
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_fixed_gas_conformer_pair_same_hf_solvent_point(analysis, engine):
+    root, call = analysis
+    opts = _example(engine, "optimized_inputs")["parameters"]
+    del opts["optimization_source"], opts["spin_tolerance"]
+    opts.update(
+        smiles="OO",
+        charge=0,
+        multiplicity=1,
+        followup_kind="single_point",
+        single_point_approximation="solvent_on_gas_geometry",
+    )
+    opts["single_point_model"] = dict(
+        opts["electronic_model"], environment="Water", solvation_model="CPCM"
+    )
+    files = []
+
+    def frame(h):
+        if engine == "gaussian":
+            return (
+                " Standard orientation:\n -----\n Center Atomic Atomic Coordinates (Angstroms)\n"
+                " Number Number Type X Y Z\n -----\n"
+                " 1 8 0 0.00 0.00 0.00\n 2 8 0 1.46 0.00 0.00\n"
+                f" 3 1 0 -0.30 0.90 0.00\n 4 1 0 {h}\n -----\n"
+            )
+        return f"CARTESIAN COORDINATES (ANGSTROEM)\n------------------\n O 0 0 0\n O 1.46 0 0\n H -0.30 0.90 0\n H {h}\n\n"
+
+    # Format-only HOOH fixtures; the two optimizations share a starting frame.
+    hydrogens = ["1.76 -0.90 0.00", "1.76 0.30 0.85"]
+
+    def sample(title, h, route=None):
+        (opt, _, sp), initial, _ = _outputs(engine, title)
+        if route:
+            text = route + "\n" + "".join(line for line in sp.splitlines(keepends=True)[1:] if "MP2" not in line)
+            geometry = frame(h)
+        else:
+            text = opt.replace(" Opt", " Opt SCF=Tight" if engine == "gaussian" else " Opt TightSCF")
+            geometry = frame("1.77 0.4 0.7") + frame(h)
+        return (text.replace(initial, geometry).replace("Multiplicity = 2", "Multiplicity = 1")
+                .replace("Multiplicity Mult .... 2", "Multiplicity Mult .... 1").replace("E(UHF)", "E(RHF)")
+                .replace("-75.0", "-151.1").replace("-75.2", "-151.2")
+                .replace("0.7540", "0.0000").replace("0.7500", "0.0000"))
+
+    for i, h in enumerate(hydrogens):
+        opt = sample("anonymous", h)
+        path = root / f"{engine}-{i}.log"
+        path.write_text(opt)
+        files.append(
+            dict(
+                path=path.name,
+                engine=engine,
+                level="SCF" if engine == "gaussian" else "FINAL",
+                include_evidence=True,
+            )
+        )
+
+    def ask():
+        return call(
+            operation="output_summaries",
+            output_stem=engine + "-aq",
+            parameters=dict(sources=files, optimization_review={engine: opts}),
+        )["rows"]
+
+    out = ask()
+    children = []
+    outputs = []
+    for i, row in enumerate(out):
+        parent = row["optimization"]
+        assert parent["status"] == "ready", parent
+        pin = parent["followup_request"]["parameters"]["optimization_source"]
+        assert (
+            pin["expected_sha256"]
+            == hashlib.sha256((root / files[i]["path"]).read_bytes()).hexdigest()
+        )
+        (child,) = call(**parent["followup_request"])["candidates"]
+        assert set(child["artifacts"]) == {"single_point"} and not child["solution_thermochemistry"]
+        deck = (root / child["artifacts"]["single_point"]["path"]).read_text()
+        route = next(line for line in deck.splitlines() if line.startswith(("!", "#")))
+        assert "HF" in route and "def2-SVP" in route and "SP" in route and "Opt" not in route
+        assert ("SCF=Tight" if engine == "gaussian" else "TightSCF") in route and "CPCM" in route
+        assert "Water" in route and "0 1\n" in deck and "1.770000" not in deck
+        assert child["atomnos"] == [8, 8, 1, 1] and child["atom_map"] == [0, 1, 2, 3]
+        assert ("0.850000" if i else "-0.900000") in deck
+        # Synthetic returned energies verify level, parent frame, graph and echo.
+        text = sample(child["candidate_id"], hydrogens[i], route)
+        path = root / f"{engine}-solvent-{i}.log"
+        path.write_text(text)
+        children.append(child)
+        outputs.append(dict(child["review_sources"]["single_point"], path=path.name))
+    assert len({c["candidate_id"] for c in children}) == 2
+    report = call(
+        operation="output_summaries",
+        parameters=dict(
+            sources=outputs[::-1],
+            include_thermal_sources=True,
+            followup_review=dict(candidates=children, max_rmsd_angstrom=0.001),
+        ),
+    )["followup_review"]
+    assert report.get("scope") == "electronic_energy_only_not_thermochemistry", report
+    opts["single_point_model"]["basis"] = "def2-TZVP"
+    assert all(r["optimization"]["status"] == "blocked" for r in ask())
