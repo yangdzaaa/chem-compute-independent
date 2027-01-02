@@ -203,9 +203,9 @@ def _pyscf_reported_conditions(raw: bytes, *, include_symmetry: bool = False, mo
     return result
 
 
-def _raw_ir_window(question):
+def _raw_ir_window(question, *, ir_receipt=False):
     """Offer a search bin for one raw wavenumber, never a shift or experimental match."""
-    if (not re.search(r"红外|\b(?:infrared|ir)\b", question)
+    if ((not ir_receipt and not re.search(r"红外|\b(?:infrared|ir)\b", question))
             or re.search(r"实验|实测|缩放|校正|同位素|拉曼|容差|误差|\b(?:measured|experimental|scaled|raman)\b", question)):
         return None
     text = re.sub(r"cm\s*(?:⁻¹|\^?[-\u2212]1)", "", question)
@@ -370,6 +370,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         _new_quantum_run_requested,
         _optimized_conformer_review,
         _peak_evidence_review,
+        _peak_redraw,
         _peak_shift_inventory,
         _population_ir_review,
         _smiles_conformer_ir,
@@ -548,6 +549,33 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
             or scope.get("backend", "local") != "local"
             or ("log_path" in scope) == ("local_outputs" in scope)):
         return None
+    if kind == "spectroscopy" and not batch and _peak_redraw(question):
+        label, path = next(iter(sources.items()))
+        if isinstance(path, str) and path.lower().endswith(".json") and requested is None:
+            from servers.spectroscopy import _ir_mode
+
+            try:
+                mode = _ir_mode(scope["project_root"], path, allow_area_only=True)
+            except (ValueError, KeyError, TypeError, OSError, OverflowError, RecursionError):
+                return None
+            window = _raw_ir_window(question, ir_receipt=True)
+            if not window or not window[0] <= mode["raw"] <= window[1]:
+                return None
+            width, center = mode["fwhm_cm1"], mode["raw"]
+            grid = dict(x_min=max(0., center-4*width), x_max=center+4*width, step=width/50) if width else {}
+            display = "沿用存档显示线宽。" if width else "只有积分强度,需明确显示用 fwhm 和局部网格,不能猜线宽。"
+            return dict(
+                independent_sources={label: mode}, comparison_performed=False,
+                broadening_template=dict(server="spectroscopy", tool="spectroscopy_broaden_ir", arguments=dict(
+                    computed_ir_files=[path], expected_sha256=mode["sha256"], overlay=True,
+                    **grid,
+                )),
+                next_action=(
+                    "核实回执摘要、分子、模型和模式。给 broadening_template 补 project_root。" + display
+                    + "仅重画一支未缩放理论线,不是全谱或实验。确认保存后把 overlay_document 交给 "
+                    "visualization_scientific_plot 的 save 和 export,使用新文件名。"
+                ),
+            )
     modes = kind == "spectroscopy" and len(sources) == 2 and _bond_mode_inventory(question)
     if modes and len({Path(v) for v in sources.values() if isinstance(v, str)}) != 2:
         return None

@@ -30,8 +30,9 @@ def tools() -> list[ToolSpec]:
             "spectroscopy_broaden_ir",
             "用相同线宽预览 OH 伸缩与指纹区的候选识别峰;缺强度时仅示峰位。 "
             "两个构象的指纹峰有强度时,可传 project_root + computed_ir_files + fwhm 按积分强度分别展宽。"
-            "Use two project-relative selected-mode receipts from ir_from_dipoles.py instead of peaks. "
-            "overlay=true returns the two unweighted selected lines as overlay_document for visualization_scientific_plot. "
+            "Use one or two project-relative selected-mode receipts from ir_from_dipoles.py instead of peaks. "
+            "One file may be pinned by expected_sha256. Supply fwhm if no display width was archived. "
+            "overlay=true returns the unweighted selected lines as overlay_document for visualization_scientific_plot. "
             "equal_amounts_preview=true adds an unweighted sum. For a conditional 布居加权 preview instead, "
             "supply equilibrium_scenario: original PySCF gas reaction_free_energies parameters, returned "
             "analysis_id, and mode_sources (two project-relative final result JSON files pinned by the sticks). "
@@ -48,7 +49,8 @@ def tools() -> list[ToolSpec]:
                     "peaks": {"type": "array", "items": {"type": "object"}},
                     "stretch_comparison": {"type": "object"},
                     "project_root": {"type": "string", "minLength": 1},
-                    "computed_ir_files": {"type": "array", "minItems": 2, "maxItems": 2, "uniqueItems": True,
+                    "expected_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+                    "computed_ir_files": {"type": "array", "minItems": 1, "maxItems": 2, "uniqueItems": True,
                                           "items": {"type": "string", "minLength": 1}},
                     "equilibrium_scenario": object_schema({
                         "analysis_id": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
@@ -238,27 +240,42 @@ def _ir_scenario(root, spec, modes):
 
 
 def _broaden_selected_modes(arguments):
-    """Replay two selected sticks on one grid. Never reuse a height at a new width."""
+    """Replay one or two selected sticks on one grid. Never reuse a height at a new width."""
     from itertools import pairwise
 
     def block(reason):
         return boundary({"blockers": [reason]}, status="BLOCK", side_effect_level="P0_readonly")
 
+    count = len(arguments.get("computed_ir_files", []))
+    if count == 1 and (arguments.get("equal_amounts_preview") or "equilibrium_scenario" in arguments):
+        return block("two_selected_modes_required_for_mixture")
     if ("peaks" in arguments or "stretch_comparison" in arguments
-            or len(arguments.get("computed_ir_files", [])) != 2 or "fwhm" not in arguments):
+            or (count != 1 and (count != 2 or "fwhm" not in arguments or "expected_sha256" in arguments))):
         return block("two_selected_mode_files_and_common_fwhm_required")
-    source = spectroscopy_compare_experiment({
-        key: arguments[key] for key in ("computed_ir_files", "project_root") if key in arguments
-    })
-    if source["status"] != "ok":
-        return source
-    modes = source["computed_positions"]
-    if modes[0]["model"] != modes[1]["model"]:
+    if count == 1:
+        try:
+            mode = _ir_mode(arguments.get("project_root"), arguments["computed_ir_files"][0], allow_area_only=True)
+        except (KeyError, TypeError, ValueError, OSError, OverflowError, RecursionError):
+            return block("unscaled_selected_mode_json_required")
+        modes = [dict(mode, scaled=mode["raw"])]
+    else:
+        source = spectroscopy_compare_experiment({
+            key: arguments[key] for key in ("computed_ir_files", "project_root") if key in arguments
+        })
+        if source["status"] != "ok":
+            return source
+        modes = source["computed_positions"]
+    if "expected_sha256" in arguments and modes[0]["sha256"] != arguments["expected_sha256"]:
+        return block("selected_ir_receipt_changed")
+    if count == 2 and modes[0]["model"] != modes[1]["model"]:
         return block("review_model_and_state_before_comparing_strengths")
-    width = float(arguments["fwhm"])
+    if modes[0]["fwhm_cm1"] is None and "fwhm" not in arguments:
+        return block("explicit_display_fwhm_required")
+    width = float(arguments.get("fwhm", modes[0]["fwhm_cm1"]))
     if not math.isfinite(width) or width <= 0:
         return block("invalid_spectrum_grid")
     grid = {key: arguments[key] for key in ("fwhm", "step", "x_min", "x_max") if key in arguments}
+    grid["fwhm"] = width
     warnings = ["selected_modes_only_not_full_spectra"]
     result = dict(spectra=[], fwhm_cm1=width, area_unit="km/mol", density_unit="km/mol per cm^-1",
                   frequency_scale=1, normalized=False, population_inferred=False, warnings=warnings)
@@ -335,9 +352,10 @@ def _selected_ir_plot(result):
                         spectrum_parameters=params, data_note="Selected mode only; no experiment or population weights."),
         ))
     high = max(s["peak_height"] for s in result["spectra"]) or 1
+    scope = "1 selected mode" if len(datasets) == 1 else "selected modes"
     plot = ScientificPlot(
         figure_id="ir-selected-theory", kind="spectrum", datasets=datasets,
-        title=f"Computed IR only · selected modes · unscaled · FWHM {result['fwhm_cm1']:g} cm⁻¹",
+        title=f"Computed IR only · {scope} · unscaled · FWHM {result['fwhm_cm1']:g} cm⁻¹",
         x_axis=dict(label="Wavenumber", unit="cm^-1", reverse=True),
         y_axis=dict(label="Unweighted density", unit=unit, bounds=[-.04*high, 1.35*high]),
         style=dict(frame="full", legend_position="upper left",
@@ -350,7 +368,7 @@ def _selected_ir_plot(result):
 
 
 def spectroscopy_broaden_ir(arguments: JsonDict) -> JsonDict:
-    if ("computed_ir_files" in arguments or "equilibrium_scenario" in arguments
+    if ("computed_ir_files" in arguments or "equilibrium_scenario" in arguments or "expected_sha256" in arguments
             or arguments.get("equal_amounts_preview") or arguments.get("overlay")):
         return _broaden_selected_modes(arguments)
     peaks = [dict(peak) for peak in arguments.get("peaks") or []]
@@ -513,7 +531,7 @@ def _ir_csv(root: str, path: str) -> tuple[list[float], JsonDict, list[tuple[flo
     ), points
 
 
-def _ir_mode(root: str, path: str) -> JsonDict:
+def _ir_mode(root: str, path: str, *, allow_area_only=False) -> JsonDict:
     """Read only the unscaled stick in a selected-mode Skill receipt, never a sampled maximum."""
     def unique(pairs):
         if len(dict(pairs)) != len(pairs):
@@ -524,27 +542,33 @@ def _ir_mode(root: str, path: str) -> JsonDict:
     doc = json.loads(raw, object_pairs_hook=unique)
     record = doc["replay"] if set(doc) == {"replay", "xy"} else doc
     # Strict archive shape: in particular do not silently ignore a scaling or units override.
-    if (set(record) != {"scope", "lines", "total_modes", "area_unit", "model", "sha256",
-                        "normalized", "population_weighted", "broaden_arguments"}
+    if (set(record) - {"broaden_arguments"} != {"scope", "lines", "total_modes", "area_unit", "model",
+                                              "sha256", "normalized", "population_weighted"}
             or record["scope"] != "selected_mode_only" or record["area_unit"] != "km/mol"
             or record["normalized"] is not False or record["population_weighted"] is not False):
         raise ValueError("raw selected mode required")
     line, = record["lines"]
-    curve = record["broaden_arguments"]
-    peak, = curve["peaks"]
     model, hashes = record["model"], record["sha256"]
     mode, count = line["mode_1based"], record["total_modes"]
-    freq, area, width = line["frequency"], line["km_mol"], curve["fwhm"]
-    if (set(line) != {"mode_1based", "frequency", "km_mol"} or set(curve) != {"peaks", "fwhm"}
-            or set(peak) != {"frequency", "intensity"} or peak["frequency"] != freq
+    freq, area = line["frequency"], line["km_mol"]
+    width = None
+    if "broaden_arguments" in record or not allow_area_only:
+        curve = record["broaden_arguments"]
+        peak, = curve["peaks"]
+        width = curve["fwhm"]
+        if (set(curve) != {"peaks", "fwhm"} or set(peak) != {"frequency", "intensity"}
+                or peak["frequency"] != freq or type(peak["frequency"]) not in (int, float)
+                or not all(type(a) in (int, float) and math.isfinite(a) for a in (area, width, peak["intensity"]))
+                or width <= 0 or not math.isclose(peak["intensity"] * width * math.sqrt(math.pi / (4 * math.log(2))), area)):
+            raise ValueError("inconsistent IR display width")
+    if (set(line) != {"mode_1based", "frequency", "km_mol"}
             or type(mode) is not int or type(count) is not int or not 1 <= mode <= count
-            or not all(type(a) in (int, float) and math.isfinite(a) for a in (freq, area, width, peak["intensity"]))
-            or freq <= 0 or area < 0 or width <= 0
-            or not math.isclose(peak["intensity"] * width * math.sqrt(math.pi / (4 * math.log(2))), area)
+            or not all(type(a) in (int, float) and math.isfinite(a) for a in (freq, area))
+            or freq <= 0 or area < 0
             or set(model) != {"method", "basis", "charge", "spin"}
             or not all(isinstance(model[k], str) and 0 < len(model[k]) <= 128 for k in ("method", "basis"))
             or any(type(model[k]) is not int for k in ("charge", "spin"))
-            or not isinstance(hashes, dict) or len(hashes) != 4
+            or not isinstance(hashes, dict) or len(hashes) not in (4, 5)
             or not all(re.fullmatch("[0-9a-f]{64}", value) for value in hashes.values())):
         raise ValueError("inconsistent IR receipt")
     return dict(path=path, sha256=hashlib.sha256(raw).hexdigest(), model=model, mode_1based=mode,

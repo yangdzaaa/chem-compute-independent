@@ -409,6 +409,35 @@ def test_experimental_ir_csv_retains_overlapping_candidates_and_raw_positions(tm
                 server="spectroscopy", tool="spectroscopy_broaden_ir", arguments={**args, **kw}),
                 next(ids))["result"]
 
+        def redraw(center):
+            return call_mcp_tool(proc, "chem_compute_research_orchestrate", dict(
+                project_root=str(root), research_question=f"{center}附近那一峰的科研图能否直接重画?",
+                available_resources=dict(local_outputs={"receipt": names[0]})), next(ids))
+
+        assert "analysis_handoff" not in redraw(123)
+        plan = redraw(121)
+        single = plan["analysis_handoff"]["broadening_template"]["arguments"]
+        assert "fwhm" not in single and not plan["side_effects_executed"]
+        panel = broaden(**single)["overlay_document"]
+        series, = panel["datasets"]
+        assert "1 selected mode" in panel["title"] and "Computed IR only" in panel["title"]
+        assert series["source"]["source_sha256"] == single["expected_sha256"]
+        params = series["source"]["spectrum_parameters"]
+        assert params["fwhm_cm1"] == params["archived_fwhm_cm1"] == 4
+        assert not params["experimental_data_included"] and not params["population_weighted"]
+        assert broaden(**single, equal_amounts_preview=True)["status"] == "BLOCK"
+        original = (root/names[0]).read_bytes()
+        line = json.loads(original)
+        del line["broaden_arguments"]
+        line["sha256"]["freq.log"] = "a" * 64
+        (root/names[0]).write_text(json.dumps(line))
+        assert broaden(**single)["blockers"] == ["selected_ir_receipt_changed"]
+        bare = redraw(121)["analysis_handoff"]["broadening_template"]["arguments"]
+        assert broaden(**bare)["blockers"] == ["explicit_display_fwhm_required"]
+        explicit = broaden(**bare, fwhm=5)
+        assert explicit["spectra"][0]["archived_fwhm_cm1"] is None
+        assert explicit["spectra"][0]["sampled_area_km_mol"] == pytest.approx(4)
+        (root/names[0]).write_bytes(original)
         base = broaden(fwhm=4)
         assert not base["normalized"] and not base["population_inferred"] and "equal_amounts_preview" not in base
         wide = broaden(fwhm=8, equal_amounts_preview=True, overlay=True)

@@ -584,7 +584,7 @@ def _classify_goal(user_goal_text: str) -> _GoalClassification:
         matches.append(("spectroscopy", "molecular_system", ("imaginary_mode_review",)))
     if not matches and _bond_mode_inventory(goal):
         matches.append(("spectroscopy", "molecular_system", ("stretch_identity",)))
-    if not matches and _peak_evidence_review(goal):
+    if not matches and (_peak_evidence_review(goal) or _peak_redraw(goal)):
         matches.append(("spectroscopy", "molecular_system", ("peak_evidence_inventory",)))
     if not matches and _peak_shift_inventory(goal):
         matches.append(("spectroscopy", "molecular_system", ("spectral_peak_shift",)))
@@ -753,6 +753,12 @@ def _bond_mode_inventory(goal: str) -> bool:
         and re.search(r"同一|相同|对应|配对|匹配|\b(?:same|match(?:ing)?|correspond\w*)\b", goal)
         and not _new_quantum_run_requested(goal)
     )
+
+
+def _peak_redraw(goal: str) -> bool:
+    return bool(re.search(r"\d\s*(?:cm\s*(?:⁻¹|\^?[-\u2212]1))?\s*附近", goal)
+                and "峰" in goal and re.search(r"重画|重绘", goal)
+                and not _new_quantum_run_requested(goal))
 
 
 def _peak_evidence_review(goal: str) -> bool:
