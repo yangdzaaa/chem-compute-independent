@@ -688,6 +688,7 @@ def tools() -> list[ToolSpec]:
             name="ml_train_rank_candidates",
             description=(
                 "候选排序: 按已有分数和预算生成选样建议。不运行模型或提交任务。 "
+                "按金属盲测只补训练域: 验证域和未见元素须按候选归属加入 round_budget.exclude_candidates。 "
                 "Revalidate a full project evaluation_request and rank caller-supplied candidate "
                 "scores using the established ML proposal contract. Return a replayable JSON "
                 "snapshot without training, inference, saving or queueing tasks. "
@@ -702,7 +703,7 @@ def tools() -> list[ToolSpec]:
                 "Match parent_id and parent_ref aliases including identity_refs to real budget parent IDs. "
                 "For imported exclusions pass both candidate_predictions and its exact benchmark_payload. "
                 "Optional request.round_budget limits cost and new parents, skips missing uncertainty, "
-                "excludes held-out groups and can rank by prediction target. Match objective.unit to target_spec.unit, "
+                "excludes held_out_parent_refs (not whole elements) and can rank by prediction target. Match objective.unit to target_spec.unit, "
                 "model_output_contract.target_unit, imported target_unit or each candidate_scores[].unit. "
                 "No implicit conversion. Resource and acquisition score units are separate. "
                 "Use a separate stability.evidence_ref, not the model, benchmark or ranking evidence. "

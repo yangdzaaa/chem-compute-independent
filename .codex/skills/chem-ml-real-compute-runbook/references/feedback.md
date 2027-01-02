@@ -8,6 +8,35 @@
 
 用 `ml_train_plan_collected_next_round` 复核回填。单标签的 `label_task_bindings` 沿用任务到摘要的映射，多标签传同一任务对应的摘要数组。程序重新比对原件、队列、划分和 CSV。多条件标签不能当作多个独立结构评价泛化能力。回填不触发训练或提交。
 
+## 按金属盲测时只补训练域
+
+仅当任务要求**整元素隔离且只补训练域**时这样做。普通按母体留出不排除同元素其他母体。
+`ml_train_rank_candidates` 的 `held_out_parent_refs` 只认母体；冻结表即使有 `group_columns`，也不会自动排除留出金属上的新母体。
+
+1. 先用 `ml_data_validate_snapshot` 重开本轮快照，核实摘要、`split_column` 和分组列。保留所有验证、校准、测试及预留行，即使标签为空。若按金属留出却缺少 element 分组、跨区共享元素或缺少拟合预览所需验证区，先核实方案，不拿测试集代替验证集。
+2. 从同一冻结 CSV 取身份和分区，不用能量、误差或排名。用 `candidate_ref` 对齐本轮完整成本清单与已核实的裸面元素，不能看 ID 前缀、靠行序、从吸附态化学式猜元素。先核清母体别名、重复项和其他分组关联。导入评分不要改原回执。
+3. 下面示例用标准列名 `split/element/parent_id`；`rows` 是读回的记录列表，`owners` 是候选 ID 到已确认单元素符号的映射（未知、合金或归属冲突的项不填），`budget` 是原 request.round_budget。用已有排除项的并集，不增加预算。
+
+```python
+def training_element_budget(rows, owners, budget):
+    from ase.data import atomic_numbers
+
+    if any(r.get("element") not in atomic_numbers or r["element"] == "X"
+           or not r.get("parent_id") or not r.get("split") for r in rows):
+        raise ValueError("先核实冻结表元素、母体与划分")
+    train = {r["element"] for r in rows if r["split"] == "train"}
+    held = [r for r in rows if r["split"] != "train"]
+    if not train or not held or train.intersection(r["element"] for r in held):
+        raise ValueError("划分不支持整元素盲测")
+    protected = set(budget.get("held_out_parent_refs", []))
+    protected.update(r["parent_id"] for r in held)
+    excluded = set(budget.get("exclude_candidates", []))
+    excluded.update(k for k in budget["candidates"] if owners.get(k) not in train)
+    return dict(budget, held_out_parent_refs=sorted(protected), exclude_candidates=sorted(excluded))
+```
+
+4. 把返回值放回 request.round_budget，调用 `ml_train_rank_candidates`。核对 `snapshot.bridge.ranked_candidate_refs` 的每一项归属，再看 `round_decision.skipped`、费用与停止原因。若 Ag 整体预留，另一母体的 Ag 也要排除；验证区 Cu、未见元素及未知项同样不进训练补标。保留对应表和排除原因，换池、换划分时重做，不将资格通过视为模型有效。
+
 ## 选择补算候选
 
 先对照候选池、预测和预算中的母体标识。`parent_id` 和 `parent_ref` 表示同一母体，也可出现在 `identity_refs` 中。声明必须彼此一致，并与 `round_budget.candidates` 中该行的 `parent_ref` 对应。旧分数未声明母体时沿用成本表。保留标识大小写，`Na` 可指钠。`?`、`unknown`、`NaN`、`null`、`none`、`n/a` 和 `<NA>` 都不能标识母体、目标单位、成本单位或停选证据。先在源数据中还原身份，再生成预测和成本清单，不能按候选编号猜测独立性。
