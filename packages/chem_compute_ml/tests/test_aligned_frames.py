@@ -826,6 +826,55 @@ def test_screen_static_returns_require_verified_geometry_and_settings(call, tmp_
     assert partial["audit"]["top_k_recall"] is None
     assert pin(path) == req["screen_request"]["expected_file_sha256"]
 
+    # Discover an aliased result via the registry, then pin the original
+    # collection event across a retry of the same task number.
+    from chem_compute_ops.project_task_store import save_task_event
+
+    monkeypatch.delenv("CHEM_COMPUTE_TASK_AUTHORITY_DSN", raising=False)
+    monkeypatch.delenv("CHEM_COMPUTE_PROJECT_ROOT", raising=False)
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path.parent / (tmp_path.name + "-events")))
+    task = dict(project_root=str(tmp_path), task_id="alias", engine="vasp", task_family="static",
+                backend="remote", remote_workdir="/synthetic/fixture", workdir=str(tmp_path))
+    src = tmp_path / paths["0"]
+    save_task_event(task, action="status", result=dict(
+        status="completed", scheduler_terminal_confirmed=True, job_id="221",
+        input_identity={"POSCAR": dict(sha256=pin(src), bytes=src.stat().st_size)},
+    ))
+    budget["unavailable"] = "project_tasks"
+    req.update(static_results=dict(evidence_kind="synthetic", result_refs={}), confirmed_valid_ids=[])
+    assert not review()["audit"]["validated"]
+
+    def collect(folder):
+        folder.mkdir()
+        path = folder / "vasprun.xml"
+        path.write_bytes((tmp_path / refs["0"]["path"]).read_bytes())
+        if folder.name == "retry":
+            path.write_text(path.read_text().replace('name="ENMAX">450', 'name="ENMAX">520'))
+        fact = dict(sha256=pin(path), bytes=path.stat().st_size)
+        return save_task_event(task, action="collect", result=dict(
+            task_id="alias", status="collected", scheduler_terminal_confirmed=True,
+            output_identity={"vasprun.xml": fact}, output_origin="collected",
+            vasp_collection=dict(remote_workdir=task["remote_workdir"], local_dir=str(folder),
+                                 transfer_summary=dict(scope="received_payload_this_call"),
+                                 collection_status="completed", expected=["vasprun.xml"],
+                                 artifacts=[dict(name="vasprun.xml", local_path=str(path), **fact)]),
+        ))
+
+    old = collect(tmp_path / "old")
+    match = review()["validation_follow_up"]["project_tasks"]["matches"]["0"][0]
+    assert match["result_ref"] == old
+    assert collect(tmp_path / "retry") != old
+    req.update(confirmed_valid_ids=["0"])
+    req["static_results"]["result_refs"] = {"0": old}
+    resolved = review()
+    assert resolved["audit"]["validated"] == 1
+    assert resolved["static_observations"]["observations"]["0"]["task_id"] == "alias"
+    (tmp_path / "old/vasprun.xml").write_text("changed")
+    assert review()["blocked"]["0"] == "project_static_size_mismatch"
+    req.update(confirmed_valid_ids=[a])
+    req["static_results"]["result_refs"] = {a: old}
+    assert review()["blocked"][a] == "project_static_poscar_mismatch"
+
 
 def test_recorded_stratified_draw_preserves_withdrawal_and_pins_membership(call):
     rows = [

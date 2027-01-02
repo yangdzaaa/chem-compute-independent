@@ -126,6 +126,19 @@ Set `evidence_kind` to `synthetic` or `replay`. Key samples by selected ID;
 each carries `task_id` equal to that candidate ID (declared mapping, not a
 scheduler identity), local XML `path` and file `source_sha256`.
 
+For registered VASP collections, instead start with
+`static_results={"evidence_kind":"replay","result_refs":{}}` (use `synthetic`
+for fixtures) and `validation_follow_up={"remaining_slots":0,"unavailable":"project_tasks"}`.
+From `validation_follow_up.project_tasks.matches`, copy a reviewed
+`result_ref` for each original draw ID into `result_refs` keyed by that ID.
+These are project-scoped **collection events**, not task names. If the latest
+event lacks a reference, use an explicitly retained collect event or
+reconcile the task; a completed job alone is not a label. Keep the same
+refs across sessions. A retry cannot substitute different bytes. Only
+terminal, complete static transfers with matching POSCAR and a verifiable
+local vasprun.xml are supported. Keep `unavailable="project_tasks"` when
+planning to avoid recharging completed tasks with no label.
+
 Inspect `static_observations.observations` first. Compare the actual method,
 electron count, potential titles and corrections with the intended reference;
 do not choose the first or majority method by default. Reissue with the reviewed

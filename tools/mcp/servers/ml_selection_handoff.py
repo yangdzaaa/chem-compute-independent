@@ -83,6 +83,11 @@ class StaticResults(BaseModel):
     samples: dict[str, StaticEnergy] = Field(min_length=1, max_length=32)
 
 
+class _ResolvedStaticResults(StaticResults):
+    # A pinned lookup can legitimately find no usable files.
+    samples: dict[str, StaticEnergy] = Field(max_length=32)
+
+
 class StreamSelection(_PreviewSettings):
     """Preview only the current stream page's pinned family selection."""
 
@@ -388,6 +393,7 @@ class ValidationFollowUp(BaseModel):
 def _validation_task_lookup(project: Path, rows: JsonDict) -> JsonDict:
     """Project records can prevent duplicate work, not supply labels or certify settings."""
     from chem_compute_ops.project_task_store import read_task_authority_page
+    from chem_compute_ops.task_record_storage import task_record_ref
 
     page = read_task_authority_page(dict(project_root=str(project), engine="vasp"), limit=999)
     if page["has_more"]:
@@ -402,6 +408,9 @@ def _validation_task_lookup(project: Path, rows: JsonDict) -> JsonDict:
         evidence = {k: task.get(k) for k in (
             "task_id", "event_id", "status", "lifecycle_stage", "submission_uncertain", "scheduler_terminal_confirmed"
         )}
+        if (task.get("action") == "collect" and task.get("event_id") and task.get("project_root_sha256")
+                and task.get("output_identity", {}).get("vasprun.xml")):
+            evidence["result_ref"] = task_record_ref(task)
         if not pin:
             unbound.append(evidence)
             continue
@@ -482,13 +491,60 @@ def _validation_follow_up(project: Path, screen: JsonDict, report: JsonDict, bud
     )
 
 
+class ProjectStaticResults(BaseModel):
+    """Use specific retained collection events, never 'latest' task references."""
+
+    model_config = SelectionSource.model_config
+    evidence_kind: Literal["replay", "synthetic"]
+    result_refs: dict[str, str] = Field(max_length=32)
+
+
+def _collected_static_xml(project: Path, ref: str, structure_sha256: str) -> StaticEnergy:
+    from chem_compute_ops.output_identity import verify_collection_file_claims
+    from chem_compute_ops.project_task_store import result_output_key, selected_result_events
+    from chem_compute_ops.task_record_storage import (
+        incomplete_collection_names,
+        matching_vasp_collection,
+    )
+
+    record, = selected_result_events(dict(project_root=str(project), result_refs=[ref]))
+    if not structure_sha256 or record.get("input_identity", {}).get("POSCAR", {}).get("sha256") != structure_sha256:
+        raise _SelectionIssue("project_static_poscar_mismatch")
+    collection = matching_vasp_collection(record)
+    name = "vasprun.xml"
+    fact = record.get("output_identity", {}).get(name)
+    if (record["context"].get("task_family") != "static" or record.get("action") != "collect"
+            or record.get("status") not in {"collected", "ok"} or record.get("submission_uncertain")
+            or not record.get("scheduler_terminal_confirmed") or record.get("blockers")
+            or not result_output_key(record) or incomplete_collection_names(record)
+            or collection.get("collection_status") != "completed" or not collection.get("local_dir")
+            or not isinstance(collection.get("local_dir"), str)
+            or name not in (collection.get("expected") or [])
+            or any(collection.get(k) for k in ("missing", "empty", "unverified", "blockers"))
+            or not fact or not fact.get("bytes")):
+        raise _SelectionIssue("project_static_collection_unverified")
+    rows = [a for a in collection.get("artifacts") or [] if isinstance(a, dict) and a.get("name") == name]
+    if len(rows) != 1:
+        raise _SelectionIssue("project_static_manifest_unverified")
+    local = project / collection["local_dir"]
+    verify_collection_file_claims(rows[0], project_root=project, local_dir=local,
+                                  remote_workdir=collection["remote_workdir"],
+                                  sha256=fact["sha256"], size=fact["bytes"])
+    path = local / name
+    _check_dataset_paths(project, {str(path)})
+    if path.stat().st_size != fact["bytes"]:
+        raise _SelectionIssue("project_static_size_mismatch")
+    # The ordinary static reader reopens and hashes the actual bytes before parsing.
+    return StaticEnergy(task_id=record["task_id"], path=str(path.relative_to(project)), source_sha256=fact["sha256"])
+
+
 class ScreenStaticResults(BaseModel):
     """Read back one pinned, initially unlabelled MLIP validation draw."""
 
     model_config = SelectionSource.model_config
     operation: Literal["screen_static_results_v1"]
     screen_request: SavedRegression
-    static_results: StaticResults
+    static_results: StaticResults | ProjectStaticResults
     expected_settings_hash: str | None = Field(default=None, pattern="^[a-f0-9]{64}$")
     confirmed_valid_ids: list[str] = Field(default_factory=list, max_length=32)
     validation_follow_up: ValidationFollowUp | None = None
@@ -521,23 +577,38 @@ def screen_static_results(project: Path, request: ScreenStaticResults) -> JsonDi
            for row in (screen, *rows.values())):
         raise ValueError("screen_requires_static_total_energy")
     calls = plan["static_preview_calls"]
-    refs = request.static_results.samples
+    results = request.static_results
+    retained = isinstance(results, ProjectStaticResults)
+    refs = results.result_refs if retained else results.samples
     confirmed = set(request.confirmed_valid_ids)
     if not confirmed <= refs.keys() or not refs.keys() <= calls.keys():
         raise ValueError("results_require_selected_screen_candidates")
-    items = {}
+    items, rejected, samples = {}, {}, {}
     for key, call in calls.items():
         args = call["arguments"]
+        task_id = key
+        if retained and key in refs:
+            try:
+                samples[key] = _collected_static_xml(project, refs[key], args["expected_structure_sha256"])
+            except _SelectionIssue as exc:
+                rejected[key] = str(exc)
+                continue
+            except (OSError, ValueError, AuthorizationTicketRootPolicyError):
+                rejected[key] = "project_static_event_or_manifest_unverified"
+                continue
+            task_id = samples[key].task_id
         items[key] = dict(
-            selection=dict(task_id=key, source_sha256=rows[key].get("source_sha256")),
+            selection=dict(task_id=task_id, source_sha256=rows[key].get("source_sha256")),
             structure_sha256=args["expected_structure_sha256"],
             canonical_call=dict(arguments=dict(structure_path=args["poscar_path"])),
         )
-    binding = dict(items=items, blocked={}, handoff_sha256=request.screen_request.expected_file_sha256)
+    binding = dict(items=items, blocked=rejected, handoff_sha256=request.screen_request.expected_file_sha256)
     options = _PreviewSettings(workdir=str(project), task_family="static",
                                periodic_boundary_flags=screen["static_preview"]["periodic_boundary_flags"],
                                kpoints=screen["static_preview"]["kpoints"])
-    parsed = stream_static_observations(project, binding, options, request.static_results)
+    if retained:
+        results = _ResolvedStaticResults(evidence_kind=results.evidence_kind, samples=samples)
+    parsed = stream_static_observations(project, binding, options, results)
     blocked = dict(parsed["blocked"])
     counts = Counter(row["xml_sha256"] for row in parsed["observations"].values())
     energies = {}
@@ -564,8 +635,9 @@ def screen_static_results(project: Path, request: ScreenStaticResults) -> JsonDi
         candidates=list(rows.values()), audit=audit, validity_rule=screen["validity_rule"],
         observed_top_k_outside_kept=sorted(key for key in observed if not rows[key]["kept"]),
         review_only=True, training_performed=False,
+        **({"result_refs": refs} if retained else {}),
         scope="Observed subset only, not full-pool recall. Caller confirms validity against the frozen rule. "
-              "Task IDs are declared candidate IDs; XML identity and geometry do not authenticate execution.",
+              "Only result_refs bind project events; XML identity and geometry do not authenticate execution.",
     )
     if request.validation_follow_up:
         result["validation_follow_up"] = _validation_follow_up(project, screen, result, request.validation_follow_up)
