@@ -2330,9 +2330,15 @@ def _project_vasp_action_tools(actions):
                     "states": {"type": "array", "items": {"type": "object", "properties": {
                         "qe_electronic": qe_schema,
                         "vasp_static": {"type": "object", "description": "Use task_id or source_dir with scientific_spec."},
+                        "expected_static_origins": {
+                            "type": "array", "items": {"type": "object"},
+                            "description": "只复核原图静态来源时, 从 datasets[].source.analysis_input_identity[state_id]"
+                            ".static_origins 复制整组, 逐个 VASP 档案态提供。按角色比对, 仍从指定目录/任务读取。"
+                            "不锁定校正、电位或绘图参数; 全部省略时按当前文件重新分析。",
+                        },
                         "vasp_adsorbate_harmonics": {"type": "object", "description": "Bound local frequency source instead of delta_frequency_ev."},
                         "adsorbate_indices_1based": {"description": "Ordered VASP indices for local adsorbate modes."},
-                    }},
+                    }, "dependentRequired": {"expected_static_origins": ["vasp_static"]}},
                         "description": "For a VASP archive row set vasp_static to {task_id} or {source_dir, scientific_spec}; omit static_sources and delta_static_ev. Supply signed delta_reference_ev with evidence OR omit it when all used references have thermal_correction. Use delta_frequency_ev with evidence OR vasp_adsorbate_harmonics (same location format) and adsorbate_indices_1based for the local vibrational Helmholtz term including ZPE, with the support frozen."},
                     "project_root": {"type": "string", "description": "Project containing the pinned sources."},
                     "vasp_sources": object_schema({

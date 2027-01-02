@@ -177,6 +177,22 @@ class SurfaceReview(BaseModel):
 
 
 
+def _origin_pins(value: object, references: Iterable[str]) -> dict[str, Record]:
+    """Match a whole archived state by role, never by order or a subset of its files."""
+    roles = {"adsorbed", "support", *("reference:" + name for name in references)}
+    pins: dict[str, Record] = {}
+    if not isinstance(value, list):
+        raise ValueError("expected_static_origins_required")
+    for entry in value:
+        role = entry.get("role") if isinstance(entry, dict) else None
+        if not isinstance(role, str) or role not in roles or role in pins:
+            raise ValueError("invalid_expected_static_origin_role")
+        pins[role] = entry
+    if roles - pins.keys():
+        raise ValueError("expected_static_origin_missing:" + ",".join(sorted(roles - pins.keys())))
+    return pins
+
+
 class StaticArchive:
     """One request, one project and energy convention. Never cache across requests."""
 
@@ -187,6 +203,7 @@ class StaticArchive:
         self.temperature = request["temperature_k"]
         self.che = "che_profile" in request
         self.coverage = "coverage_series" in request.get("che_profile", {})
+        self.pin_origins = any("expected_static_origins" in row for row in request["states"])
         self.target = None
         if "surface_review" in self.table:
             if not self.che or not request["che_profile"].get("pathways"):
@@ -304,9 +321,28 @@ class StaticArchive:
         if missing:
             raise ValueError("vasp_static_reference_missing:" + ",".join(sorted(missing)))
         row = dict(state)
-        adsorbed = dict(self._read(row.pop("vasp_static")), state_id=name, system_ref=system)
-        support = dict(self._read(self.table["supports"][system]), system_ref=system)
-        if self.target:
+        pins = _origin_pins(row.pop("expected_static_origins", None), refs) if self.pin_origins else {}
+
+        def read(role: str, source: Record) -> Record:
+            try:
+                point = self._read(source, gas=role.startswith("reference:"))
+            except (ValueError, OSError, KeyError) as exc:
+                if pins:
+                    raise ValueError(f"static_origin_unavailable:{role}:{exc}") from exc
+                raise
+            if pins:
+                # These are the fields emitted in the CHE plot's static_origins.
+                # Never use a path from a plot to locate or read a file.
+                expected = pins[role]
+                for field in ("origin", "source_dir", "artifact_sha256", "geometry_hash", "energy_ev",
+                              "energy_kind", "energy_unit", "method_version", "formula"):
+                    if field not in expected or not same_evidence_value(expected[field], point[field]):
+                        raise ValueError(f"static_origin_changed:{role}:{field}")
+            return point
+
+        adsorbed = dict(read("adsorbed", row.pop("vasp_static")), state_id=name, system_ref=system)
+        support = dict(read("support", self.table["supports"][system]), system_ref=system)
+        if self.target and not pins:
             self.pairs[name] = adsorbed, support
         if self.che:
             check_che_interfaces([adsorbed, support])
@@ -316,9 +352,11 @@ class StaticArchive:
             if not isinstance(location, dict):
                 raise ValueError("invalid_reference_source:" + key)
             source = {k: v for k, v in location.items() if k != "thermal_correction"}
-            references[key] = dict(self._read(source, gas=True), state_id=key)
+            references[key] = dict(read("reference:" + key, source), state_id=key)
             if "thermal_correction" in location:
                 references[key]["thermal_correction"] = location["thermal_correction"]
+        if self.target and pins:
+            self.pairs[name] = adsorbed, support
         # Use exact atom counts; a slab with the same reduced formula but a
         # different thickness cannot be subtracted as the same support.
         issue = "vasp_static_support_or_adsorbate_composition_mismatch"

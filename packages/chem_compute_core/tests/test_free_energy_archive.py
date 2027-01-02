@@ -472,3 +472,46 @@ def test_archived_che_surface_review_bound_static_preview(tmp_path):
         p.write_text("changed " + p.read_text())
         changed = call_mcp_tool(proc, "chem_compute_call_tool", call, 7)["result"]
         assert changed["status"] == "BLOCK" and not Path(args["workdir"]).exists()
+
+
+def test_archive_replay_checks_plot_origins_by_role_without_refreshing_changed_sources(tmp_path):
+    data = example(tmp_path)
+    data["vasp_sources"]["surface_review"] = {}
+    env = dict(CHEM_COMPUTE_PROJECT_ROOT=str(tmp_path), CHEM_COMPUTE_EVIDENCE_ROOT=str(tmp_path))
+    with start_mcp_server("compute", env_overrides=env) as proc:
+        initialize_mcp(proc)
+        old = call_mcp_tool(proc, FREE, data, 2)["che_profile"]
+        plotted = old["document"]["datasets"][1]["source"]["analysis_input_identity"]
+        replay = deepcopy(data)
+        for row in replay["states"]:
+            row["expected_static_origins"] = list(reversed(plotted[row["state_id"]]["static_origins"]))
+        checked = call_mcp_tool(proc, FREE, replay, 3)
+        assert checked["che_profile"]["figure_identity"] == old["figure_identity"]
+        for n, issue in enumerate(("missing", "duplicate", "state", "geometry", "origin"), 4):
+            invalid = deepcopy(replay)
+            state = invalid["states"][1]
+            pins = state["expected_static_origins"]
+            if issue == "missing":
+                pins.pop(0)
+            elif issue == "duplicate":
+                pins.append(pins[0])
+            elif issue == "state":
+                del state["expected_static_origins"]
+            elif issue == "geometry":
+                pins[-1]["geometry_hash"] = "a" * 64
+            else:
+                pins[-1]["origin"] = {"task_id": "other"}
+            result = call_mcp_tool(proc, FREE, invalid, n)
+            assert result["status"] == "partial" and list(result["unavailable_states"]) == ["H2*"]
+            assert "document" not in result["che_profile"]
+            assert result["surface_review"]["states"]["H2*"]["status"] == "not_assessed"
+
+        create(tmp_path, "H2", {"H": 2}, -11.0)
+        stale = call_mcp_tool(proc, FREE, replay, 9)
+        assert stale["status"] == "blocked" and "che_profile" not in stale
+        assert stale["unavailable_states"] == dict.fromkeys(
+            ["H*", "H2*"], "static_origin_changed:reference:H2:artifact_sha256"
+        )
+        fresh = call_mcp_tool(proc, FREE, data, 10)
+        assert fresh["che_profile"]["figure_identity"] != old["figure_identity"]
+        assert [r["delta_static_ev"] for r in fresh["rows"]] == pytest.approx([.3, .4])
