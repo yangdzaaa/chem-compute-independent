@@ -65,6 +65,55 @@ def test_fit_groups_verify_source_order_and_count_both_merges_and_splits(tmp_pat
             assert f"boolean_{flag}_required" in failed["problems"]
 
 
+def test_fit_split_replay_binds_both_stages_by_id_not_batch_position(tmp_path):
+    args, atoms = _args(tmp_path, "OCO")
+    args["structure_paths"] = [args.pop("structure_path")]
+    args["adsorption"]["symprec_A"] = 0.01
+    x = atoms.positions[3:]
+    args["fit_recheck"] = [
+        dict(candidate_id="west", rigid_A=x.tolist(), fitted_A=x.tolist()),
+        dict(
+            candidate_id="east",
+            rigid_A=(x + atoms.cell[0]).tolist(),
+            fitted_A=(x + 0.3).tolist(),
+            rigid_origin="original",
+            fitted_origin="reconstructed",
+        ),
+        dict(candidate_id="high", rigid_A=(x + 0.8).tolist(), fitted_A=(x + 0.8).tolist()),
+    ]
+    with _router(tmp_path) as run:
+        report = run(BATCH, args)["fit_recheck"]
+        assert report["retain_split_groups"] == [["west", "east"]]
+        west, east, high = report["candidate_bindings"]
+        assert west["rigid_origin"] == "unspecified"
+        assert east["rigid_origin"] == "original" and east["fitted_origin"] == "reconstructed"
+        changed = deepcopy(args)
+        changed["fit_recheck"][1]["fitted_A"][0][1] += 0.2
+        updated = run(BATCH, changed)["fit_recheck"]
+        assert report["fitted_groups"] == updated["fitted_groups"]
+        other = updated["candidate_bindings"][1]
+        assert east["rigid_binding_sha256"] == other["rigid_binding_sha256"]
+        assert east["fitted_binding_sha256"] != other["fitted_binding_sha256"]
+
+        for row, pin in zip(args["fit_recheck"], report["candidate_bindings"], strict=True):
+            row.update(pin)
+        args["fit_recheck"].reverse()
+        replay = run(BATCH, args)["fit_recheck"]
+        assert replay["candidate_bindings"] == [high, east, west]
+        assert replay["retain_split_groups"] == [["east", "west"]]
+        for key, value, stage in [
+            ("fitted_A", changed["fit_recheck"][1]["fitted_A"], "fitted"),
+            ("rigid_A", x.tolist(), "rigid"),  # symmetry-equivalent, different starting image
+            ("fitted_origin", "original", "fitted"),
+            ("rigid_binding_sha256", west["rigid_binding_sha256"], "rigid"),
+        ]:
+            bad = deepcopy(args)
+            bad["fit_recheck"][1][key] = value
+            failed = run(BATCH, bad)
+            assert failed["status"] == "invalid" and "fit_recheck" not in failed
+            assert failed["problems"] == [f"fit_candidate_mismatch:east:{stage}"]
+
+
 def test_adsorption_declared_bond_events_survive_an_unrelated_pair_gap(tmp_path):
     start = Atoms(
         "CuNOHHH",

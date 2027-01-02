@@ -40,6 +40,7 @@ from servers.structure_selective import (
     audit_selective_dynamics_policy,
     normalize_selective_dynamics_policy,
 )
+from servers.structure_source_artifacts import stable_json_hash
 
 
 def _substrate_permutation(initial, target, mapping, slab):
@@ -842,6 +843,36 @@ def _fit_template_binding(row: JsonDict, samples: list[JsonDict]) -> JsonDict:
     return {**binding, "checked_declaration_counts": counts}
 
 
+def _fit_candidate_bindings(binding: JsonDict, samples: list[JsonDict]) -> list[JsonDict]:
+    """Pin the exact supplied rows, not their symmetry class or an inferred archive."""
+    template = {k: v for k, v in binding.items() if k != "checked_declaration_counts"}
+    receipts = []
+    for sample in samples:
+        candidate = sample["candidate_id"]
+        receipt = {"candidate_id": candidate}
+        for stage in ("rigid", "fitted"):
+            origin_key = f"{stage}_origin"
+            origin = sample.get(origin_key, "unspecified")
+            if origin not in ("unspecified", "original", "reconstructed"):
+                raise ValueError(f"invalid_fit_origin:{origin_key}")
+            rows = [[float(x) for x in row] for row in sample[f"{stage}_A"]]
+            key = f"{stage}_binding_sha256"
+            digest = stable_json_hash(
+                {
+                    "template": template,
+                    "candidate_id": candidate,
+                    origin_key: origin,
+                    f"{stage}_A": rows,
+                }
+            )
+            if key in sample and sample[key] != digest:
+                raise ValueError(f"fit_candidate_mismatch:{candidate}:{stage}")
+            receipt[origin_key] = origin
+            receipt[key] = digest
+        receipts.append(receipt)
+    return receipts
+
+
 def structure_adsorption_batch_preflight(arguments: JsonDict) -> JsonDict:
     results = []
     extra = {}
@@ -899,12 +930,18 @@ def structure_adsorption_batch_preflight(arguments: JsonDict) -> JsonDict:
                         for row in coords
                     ):
                         raise ValueError("fit_coordinates_must_match_ordered_adsorbate_indices")
-            extra["fit_recheck"] = fit_recheck(
+            report = fit_recheck(
                 _checked_batch_frame(results[0])[0],
                 {**policy, "adsorbate_indices": results[0]["adsorbate_indices"]},
                 arguments["fit_recheck"],
             )
-            extra["fit_recheck"].update(binding)
+            if report["status"] == "ok":
+                report["candidate_bindings"] = _fit_candidate_bindings(binding, arguments["fit_recheck"])
+                report["binding_scope"] = (
+                    "Template, candidate ID and ordered Cartesian rows; origins are caller declarations, "
+                    "not verified archive provenance."
+                )
+            extra["fit_recheck"] = {**report, **binding}
         except (ValueError, KeyError, TypeError, OSError, IndexError, RuntimeError, OverflowError) as exc:
             extra["problems"] = [str(exc)]
     if "symprec_A" in policy and not extra.get("problems"):
