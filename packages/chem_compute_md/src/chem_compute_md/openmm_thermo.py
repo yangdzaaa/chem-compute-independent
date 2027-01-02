@@ -157,7 +157,13 @@ def _read_series(
                     "Pair path with the parent_output_dir used for this extension. Check the "
                     "original final checkpoint SHA-256 against extend_from.checkpoint_sha256.",
                 )
-            raise ValueError(f"OpenMM production record mismatch at {segment}")
+            raise OpenMMReceiptError(
+                "production_record_mismatch",
+                f"OpenMM production record mismatch for seed {seed} ending at step {end}: "
+                "identity, step bounds or parent checkpoint differs.",
+                "Restore the ordered production records from the same seed and equilibration. "
+                "Do not combine different runs with matching temperatures.",
+            )
         if appended and (
             protocol.record_current
             or (pin is not None and pin != record["files"]["state.chk"])
@@ -177,7 +183,12 @@ def _read_series(
         data = segment_file(f"{segment}/thermo.tsv").read_bytes()
         digest = hashlib.sha256(data).hexdigest()
         if record["files"]["thermo.tsv"] != digest:
-            raise ValueError(f"OpenMM thermo.tsv digest mismatch at {segment}")
+            raise OpenMMReceiptError(
+                "thermo_digest_mismatch",
+                f"OpenMM thermo.tsv digest mismatch for seed {seed} ending at step {end}.",
+                "Recover the original thermo.tsv paired with this segment's record.json. "
+                "A matching time grid or target temperature does not establish origin.",
+            )
         hashes.append(digest)
         header, *lines = data.decode("ascii").splitlines()
         steps = range(begin + protocol.output_stride, end + 1, protocol.output_stride)
@@ -359,7 +370,12 @@ def summarize(
                 "Recover complete thermo_inputs from md_engine_openmm_run with the original "
                 "extend_from request, execute=true and max_segments=0. Do not splice receipt fields.",
             )
-        raise ValueError("OpenMM production manifest or temperature conversion changed")
+        raise OpenMMReceiptError(
+            "production_manifest_mismatch",
+            "OpenMM production manifest, temperature conversion or mass changed.",
+            "Use the complete thermo_inputs from the same run unchanged. With the original "
+            "files, verify md_engine_openmm_run using execute=true and max_segments=0.",
+        )
     means = np.array([run["mean"] for run in series])
     result = dict(
         status="ok",

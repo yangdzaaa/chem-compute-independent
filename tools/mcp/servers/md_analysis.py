@@ -1582,7 +1582,8 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
         })
     except TrajectoryContinuityError as error:
         if not options.get("shell") and "extract_times_ps" not in options and not (
-            options.get("detail") == "msd" and error.code == "md_trajectory_overlap_conflict"
+            (options.get("detail") == "msd" and error.code == "md_trajectory_overlap_conflict")
+            or (options.get("detail") == "rdf" and error.code == "md_trajectory_binding_mismatch")
         ):
             raise
         ranges = {}

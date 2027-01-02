@@ -24,7 +24,7 @@ def test_thermo_receipt_stdio(tmp_path, monkeypatch):
         async with _router(tmp_path) as session:
             await session.call_tool("chem_compute_list_servers", {"compact": True})
 
-            async def request(params, *, engine=False, error=None):
+            async def request(params, *, engine=False, error=None, blocked=None):
                 reply = await session.call_tool(
                     "chem_compute_call_tool",
                     dict(
@@ -34,6 +34,11 @@ def test_thermo_receipt_stdio(tmp_path, monkeypatch):
                     ),
                 )
                 payload = reply.structuredContent
+                if blocked:
+                    assert payload["status"] == "blocked"
+                    assert payload["result"]["blockers"] == ["md_openmm_" + blocked]
+                    assert error in payload["result"]["reason"]
+                    return
                 if error:
                     assert payload["status"] == "error" and error in str(payload["error"]), str(
                         payload
@@ -114,7 +119,7 @@ def test_thermo_receipt_stdio(tmp_path, monkeypatch):
                 | dict(
                     column="density_kg_m3", openmm_production=production | dict(total_mass_da=36)
                 ),
-                error="manifest",
+                error="manifest", blocked="production_manifest_mismatch",
             )
             legacy = dict(production)
             legacy.pop("total_mass_da")
@@ -339,11 +344,14 @@ def test_thermo_receipt_stdio(tmp_path, monkeypatch):
             )
             source = receipt["openmm_production"]
             altered = source | dict(temperature=source["temperature"] | dict(degrees_of_freedom=12))
-            await request(receipt | dict(openmm_production=altered), error="manifest")
+            await request(
+                receipt | dict(openmm_production=altered),
+                error="manifest", blocked="production_manifest_mismatch",
+            )
             last = paths[-1]
             original = last.read_text()
             last.write_text(original.replace("50\t", "51\t", 1))
-            await request(receipt, error="digest mismatch")
+            await request(receipt, error="digest mismatch", blocked="thermo_digest_mismatch")
             record_path = last.with_name("record.json")
             baseline = record_path.read_text()
             record = json.loads(baseline)
@@ -352,7 +360,7 @@ def test_thermo_receipt_stdio(tmp_path, monkeypatch):
             await request(receipt, error="step 50")
             record["parent_checkpoint_sha256"] = "0" * 64
             record_path.write_text(json.dumps(record))
-            await request(receipt, error="production record mismatch")
+            await request(receipt, error="production record mismatch", blocked="production_record_mismatch")
             record_path.write_text(baseline)
             last.write_text(original)
             # The temperature report survives after raw production files go offline.
@@ -511,6 +519,23 @@ def test_archived_production_temperature_receipt_and_rdf_clock(tmp_path, monkeyp
         assert response["next_action"] and response["reason"] and not response["retry_permitted"]
         assert "mean" not in response and str(tmp_path) not in str(response)
 
+    # Matching temperature and steps cannot identify a thermal trace or its parent.
+    def original_block(code):
+        response = md_analysis.md_analysis_energy_table(dict(
+            path=str(parent), column="temperature_k", openmm_production=pin,
+        ))
+        assert response["status"] == "blocked" and not response["retry_permitted"]
+        assert response["blockers"] == ["md_openmm_" + code]
+        assert "mean" not in response and str(tmp_path) not in str(response)
+        assert response["reason"] and response["next_action"]
+
+    (folder / "thermo.tsv").write_bytes(trace.replace(b"75", b"79"))
+    original_block("thermo_digest_mismatch")
+    (folder / "thermo.tsv").write_bytes(trace)
+    (folder / "record.json").write_text(json.dumps(segment | dict(parent_checkpoint_sha256="7"*64)))
+    original_block("production_record_mismatch")
+    (folder / "record.json").write_text(json.dumps(segment))
+
     # A further extension must preserve the intermediate receipt, even for a tail-only query.
     latest = tmp_path / "second"
     final = latest / "seed-8/production-000000016"
@@ -548,6 +573,7 @@ def test_archived_production_temperature_receipt_and_rdf_clock(tmp_path, monkeyp
     # Altering only the original TRR pin must invalidate even a tail-only selection.
     files["trajectory.trr"] = "4"*64
     (folder / "record.json").write_text(json.dumps(segment))
+    original_block("production_manifest_mismatch")
     with pytest.raises(ValueError, match="manifest"):
         summarize(parent.joinpath, pin, "temperature_k")
     with pytest.raises(ValueError, match="extension"):

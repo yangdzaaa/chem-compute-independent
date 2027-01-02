@@ -839,6 +839,33 @@ def test_msd_incomplete_block_reports_retained_frames(tmp_path, monkeypatch):
     assert call(msd_block_max_lag_frames=4)["status"] == "error"
 
 
+def test_rdf_rejects_wrong_trajectory_binding_without_paths(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools" / "mcp"))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    from mcp_router_call import chem_compute_call_tool
+
+    _water(tmp_path, 0, ["other.trr"])
+    digest = "0" * 64
+    args = dict(
+        paths=[str(tmp_path / "other.trr")], topology=str(tmp_path / "water.gro"), seed=11,
+        detail="rdf", discard_ps=0, stride=1, step_interval=1, expected_last_step=158,
+        step_clock=dict(first_step=0, dt_ps=0.125, origin_ps=0, max_step_gap=1),
+        rdf_edges_nm=[0, 0.2, 0.4], rdf_sites=dict(reference=[0], neighbors=[1, 2]),
+        openmm_binding=dict(
+            ensemble_sha256=digest, trajectory_sha256=digest,
+            segments_sha256=[digest], last_step=158,
+        ),
+    )
+    reply = chem_compute_call_tool(dict(server="md-analysis", tool=TOOL, arguments=args))
+    assert reply["status"] == "blocked", str(reply)[:800]
+    result = reply["result"]
+    assert result["blockers"] == ["md_trajectory_binding_mismatch"]
+    assert "segment index 0" in result["reason"] and "per seed" in result["next_action"]
+    assert not result["retry_permitted"] and "rdf" not in result and str(tmp_path) not in str(result)
+
+
 def test_shell_scan_reports_discontinuities_without_paths(tmp_path, monkeypatch):
     from pathlib import Path
 
