@@ -2506,6 +2506,24 @@ For gas-phase unimolecular networks, query `microkinetics_molecular_schema` and 
 
 Before importing a Gaussian or ORCA result into a network, verify both IRC directions against separately optimized minima, with a consistent atom map and the declared reactant/product assignment. For a complete unimolecular result pass the returned `reaction_free_energies` document as `task.handoff.molecular` in `chem_compute_campaign_plan_followups` with the initial populations in `task.handoff.initial` and duration in `task.handoff.time_s`. For a Gaussian radical check both spin values against S(S+1). Review unresolved thermal or spin flags before using the affected term.
 
+**Reopening a molecular rate or barrier plot.** Historical values are not
+evidence that today's files match. For a native rate receipt inspect
+`source_review.current_files=not_checked`. Only after confirming the project
+and authorized paths, pass `source_review.sources` as `parameters.sources`
+to `visualization_molecular_analysis`, operation `output_summaries`, detail
+`compact`. For a saved molecular level plot use `visualization_scientific_plot`
+load, then each dataset's `source.output_identity` path and SHA-256 as
+`path` and `expected_sha256` with the recorded engine and level (including
+the refined single-point level). Check every row. A revision mismatch or
+missing source leaves the old result readable but not current. Recheck
+the affected stationary geometry, IRC and any companion trajectory or
+mode files using the original reaction request before reusing the result.
+Log pins alone do not validate the chemistry or cover all ancillary files.
+An older rate-only receipt with just `analysis_id` cannot identify these
+files: request the original molecular report or matching plot, never guess
+filenames.
+
+
 Use the following small open-shell case to check reference states with real Opt/Freq logs. The printed pressure is 1 atm even for PCM water. At 298.15 K, switching only `target` from `1atm` to `1M` adds RT ln(RT × 1000 mol m⁻³ / 101325 Pa) per species and subtracts 7.926 kJ/mol from ΔG for 2 OH → H₂O₂. Solvent effects require separate electronic-structure calculations at the same level. This minimal basis calculation checks units and identities. Without a saddle it supplies thermodynamics only. [Gaussian partition functions](https://gaussian.com/wp-content/uploads/dl/thermo.pdf)
 
 ```json mcp=visualization_molecular_analysis case=radical_reference

@@ -85,3 +85,23 @@ def test_router_receipt():
     assert plan(data, "microkinetics")["status"] == "ok"
     data["molecular"]["status"] = "partial"
     assert plan(data, "microkinetics")["status"] == "BLOCK"
+
+
+def test_rate_receipt_carries_log_pins_without_reopening_sources():
+    data = model()
+    report = data["molecular"]
+    original = plan(data, "microkinetics")["required_followups"][0]
+    report["reader"] = "synthetic"
+    for row in report["conformers"]:
+        row.update(path=row["species"] + ".out", observed_temperature_k=300, observed_pressure_atm=1)
+    records = report["conformers"][-1]["irc"]["records"]
+    records["reactant"]["path"] = "A.out"
+    records["product"]["path"] = "B.out"
+    records["forward"] = dict(path="forward.out", sha256="3"*64, segment=dict(segment_index=1))
+    records["reverse"] = dict(path="reverse.out", sha256="4"*64, segment=dict(segment_index=0))
+    result = plan(data, "microkinetics")["required_followups"][0]
+    review = result.pop("source_review")
+    assert result == original and review["current_files"] == "not_checked"
+    assert len(review["sources"]) == 5
+    assert dict(path="forward.out", engine="orca", expected_sha256="3"*64, level="FINAL",
+                segment_index=1) in review["sources"]

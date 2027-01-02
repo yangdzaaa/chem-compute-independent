@@ -573,6 +573,41 @@ class _Conformer(TypedDict):
     irc: NotRequired[_IRC]
 
 
+def _rate_source_review(report):
+    """Carry existing log pins for an optional project review. Never open a receipt path."""
+    engine = report.get("engine")
+    if not report.get("reader") or engine not in ("gaussian", "orca"):
+        return {}
+    level = "SCF" if engine == "gaussian" else "FINAL"
+    logs = {}
+    for row in report["conformers"]:
+        irc = row.get("irc")
+        records = irc.get("records") if isinstance(irc, dict) else None
+        for record in (row, *(records.values() if isinstance(records, dict) else ())):
+            if not isinstance(record, dict):
+                continue
+            for field, source in (("stationary", record), ("optimization", record.get("optimization")),
+                                  ("single_point", record.get("single_point"))):
+                if not isinstance(source, dict):
+                    continue
+                path, digest = source.get("path"), source.get("sha256")
+                if not isinstance(path, str) or not path or not isinstance(digest, str) or not re.fullmatch(
+                    r"[0-9a-f]{64}", digest
+                ):
+                    continue
+                segment = source.get("segment")
+                index = segment.get("segment_index") if isinstance(segment, dict) else source.get("segment_index")
+                model = source.get("method") if field == "single_point" else level
+                if type(index) is not int or index < 0 or not isinstance(model, str) or not model:
+                    continue
+                logs[path, digest, index, model] = dict(
+                    engine=engine, path=path, expected_sha256=digest, segment_index=index, level=model,
+                )
+    return dict(source_review=dict(
+        current_files="not_checked", scope="recorded_molecular_logs_only", sources=list(logs.values()),
+    ))
+
+
 def molecular_transient(data, *, validate_only=False):
     report = _receipt(data["molecular"])
     if report["schema_version"] == "molecular.cycles.v1":
@@ -953,5 +988,6 @@ def molecular_transient(data, *, validate_only=False):
         time_s=data["time_s"],
         fractions=dict(zip(idx, x.tolist(), strict=True)),
         residual_s_inv=float(max(abs(generator @ x))),
+        **_rate_source_review(report),
         **thermal,
     )
