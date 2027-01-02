@@ -385,10 +385,30 @@ def test_local_aimd_stdio_prepare_execute_and_import(tmp_path, engine, task):
                 target.write_bytes(original)
         else:
             assert "qe_expected_sha256" not in segment and "qe_upf_paths" not in segment
+        if engine == "qe" and task in ("single_point", "optimization"):
+            inventory = observed["qe_retention"]
+            assert inventory["integrity"] == "verified"
+            assert set(inventory["required"]) == {"started.json", "receipt.json", *observed["output_artifacts"]}
+            assert set(inventory["matched"]) == set(observed["output_artifacts"])
+            assert {"version.err", "version.log"} <= set(inventory["matched"])
+            # Do not drop an empty diagnostic attachment. Also detect same-size replacements.
+            (attempt / "version.err").rename(attempt / "removed")
+            version_log = attempt / "version.log"
+            version_log.write_bytes(b"x" * version_log.stat().st_size)
+        else:
+            assert "qe_retention" not in observed
         stdout = attempt / "stdout.log"
         stdout.write_text(stdout.read_text() + "\nchanged\n")
         stale = (await _engine(client, observe | {"attempt": 2}))["result"]
         assert stale["state"] == "evidence_changed" and "ingest_segment" not in stale
+        if engine == "qe" and task in ("single_point", "optimization"):
+            review = stale["qe_retention"]
+            assert review["integrity"] == review["attempt_state"] == "evidence_changed"
+            assert review["recorded_state"] == "finished"
+            assert review["missing"] == ["version.err"]
+            assert set(review["changed"]) == {"version.log", "stdout.log"}
+            assert "aimd.in" in review["matched"] and not review["unverified"]
+            assert "trajectory_ingest" not in stale
 
     async def run():
         settings = router_stdio_parameters(

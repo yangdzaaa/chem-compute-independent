@@ -399,7 +399,7 @@ def _qe_boundary_view(record):
     return dict(record, ingest_segment=segment, qe_boundary_review=review)
 
 
-def _state(path, expected=None, request_hash=None, *, verify_checkpoint=True):
+def _state(path, expected=None, request_hash=None, *, verify_checkpoint=True, retention=False):
     if not path.exists():
         return {"status": "blocked", "blockers": ["aimd_attempt_not_found"]}
     if not (path / "started.json").exists():
@@ -427,7 +427,25 @@ def _state(path, expected=None, request_hash=None, *, verify_checkpoint=True):
         if not isinstance(recorded, dict) or not started.items() <= recorded.items():
             raise ValueError("AIMD receipt disagrees with its start identity")
         recorded["receipt_sha256"] = _digest(raw)
-        if not _artifacts_unchanged(path, recorded):
+        # A returned inventory is a fresh observation, never a declaration read from disk.
+        recorded.pop("qe_retention", None)
+        report = None
+        artifacts = recorded.get("output_artifacts")
+        if (retention and recorded["engine"] == "qe" and recorded["task"] in ("single_point", "optimization")
+                and isinstance(artifacts, dict)
+                and all(name == NATIVE_XML or (name not in ("", "..") and name == Path(name).name)
+                        for name in artifacts)):
+            report = dict(
+                required=["started.json", "receipt.json", *sorted(artifacts)],
+                matched=[], missing=[], changed=[], unverified=sorted(artifacts),
+                recorded_state=recorded.get("state"),
+                scope="Read-only status inventory relative to the original attempt_path. Restore at that "
+                      "same path and project root. Keep all listed files, including empty logs. Only "
+                      "output_artifacts are checked against recorded hashes. Not a portable archive, "
+                      "checkpoint or convergence verdict.",
+            )
+        unchanged = _artifacts_unchanged(path, recorded, report=report)
+        if not unchanged:
             recorded.pop("ingest_segment", None)
             recorded.pop("inspect_request", None)
             point = (recorded.get("parsed_trajectory") or {}).get("qe_single_point")
@@ -460,6 +478,10 @@ def _state(path, expected=None, request_hash=None, *, verify_checkpoint=True):
                     _checkpoint_sections(_read(path / _CHECKPOINT, _LIMIT).decode("utf-8"))
             except (OSError, ValueError) as exc:
                 recorded.update(checkpoint=None, checkpoint_diagnostic=str(exc))
+        if report is not None:
+            recorded["qe_retention"] = report | dict(
+                integrity="verified" if unchanged else "evidence_changed", attempt_state=recorded["state"],
+            )
         return _qe_boundary_view(recorded)
     engine, log = started["engine"], path / _LOG
     progress = None
@@ -610,7 +632,7 @@ def _read_qe_restart(path, checkpoint, *, stage=True):
     return artifacts
 
 
-def _artifacts_unchanged(path, result):
+def _artifacts_unchanged(path, result, *, report=None):
     artifacts = result.get("output_artifacts")
     if not isinstance(artifacts, dict):
         return False
@@ -645,21 +667,33 @@ def _artifacts_unchanged(path, result):
             required.append(_CHECKPOINT)
         if not all(isinstance(name, str) and name in artifacts for name in required):
             return False
-    try:
-        for name, receipt in artifacts.items():
+    if report is not None:
+        # If receipt consistency failed above, no recorded artifact was rechecked.
+        report["unverified"].clear()
+    unchanged = True
+    for name, receipt in artifacts.items():
+        try:
             if name != Path(name).name and name != NATIVE_XML:
-                return False
+                raise ValueError("unexpected artifact path")
             artifact = _qe_path(path, name) if name == NATIVE_XML else path / name
             _regular(artifact)
-            if (
-                not isinstance(receipt, dict)
-                or artifact.stat().st_size != receipt.get("bytes")
-                or _receipt(artifact)[0] != receipt
-            ):
+            match = (
+                isinstance(receipt, dict)
+                and artifact.stat().st_size == receipt.get("bytes")
+                and _receipt(artifact)[0] == receipt
+            )
+            outcome = "matched" if match else "changed"
+        except FileNotFoundError:
+            outcome = "missing"
+        except (OSError, ValueError):
+            outcome = "unverified"
+        if outcome != "matched":
+            if report is None:
                 return False
-    except (OSError, ValueError):
-        return False
-    return True
+            unchanged = False
+        if report is not None:
+            report[outcome].append(name)
+    return unchanged
 
 
 def _process(executable, path, args, timeout, basename, limit):
@@ -1430,7 +1464,7 @@ def local_aimd_run(arguments, *, check_path, qe_source_mobility=None):
             return _stop(_attempt(project, request), request)
         if isinstance(request, Status):
             path = _attempt(project, request)
-            current = _state(path)
+            current = _state(path, retention=True)
             if (
                 current.get("state") == "finished" and current["engine"] == "qe"
                 and current["task"] == "single_point"
@@ -1453,7 +1487,7 @@ def local_aimd_run(arguments, *, check_path, qe_source_mobility=None):
                         except (ValueError, KeyError, OSError) as exc:
                             review["validation_diagnostic"] = str(exc)
                     if not _artifacts_unchanged(path, current):
-                        return _state(path)
+                        return _state(path, retention=True)
                     current["qe_force_review"] = review
                 except (OSError, ValueError, TrajectorySourceError) as exc:
                     current["qe_force_review"] = dict(status="unavailable", diagnostic=str(exc))

@@ -132,6 +132,10 @@ CP2K 恒温示例沿用下方 `local-aimd-prepare` 的 H₂，按本机版本填
 
 运行回执将进程退出码、全日志检查和科学资格分别记录。用 `attempt_path` 作分析项目根，把 `inspect_request` 交给 `md_analysis_aimd`。核对输出摘要后，将 `ingest_segment` 放入 `ingest.segments`，以新项目内缓存执行导入。用 `frame` 查力、应力、单位和 SCF 证据。PWscf 重启片段必须带 `qe_xml_path`，因为 stdout 的开头坐标可能仍是旧输入。XML 的 `step` 与 stdout 的能量、力和拉伸为正的规范化应力相互核查。只对已完成力评估的帧做选帧与标注。优化看 `inspection.log.optimization_termination`，并核对末态收敛判据。QE 定胞 `relax` 达步数上限时可能同时输出 `JOB DONE.` 和退出码 3。若失败回执中有 `step_limit` 与 `ingest_segment`，仍可按上述方式导入，按 `parsed_trajectory.last_native_step` 查看已评估几何、SCF、能量和力。末尾坐标或 XML 的 output 可能已是下一试探构型，不得直接与上一帧能量、力配对。CP2K BFGS 将优化步的 SCF 和应力与其原生能量行对齐。短 MD 可核验连续性和字段配对，平衡和采样充分性须单独判断。 [CP2K 2025.1 TRAJECTORY](https://manual.cp2k.org/cp2k-2025_1-branch/CP2K_INPUT/MOTION/PRINT/TRAJECTORY.html) · [QE Dynamics](https://github.com/QEF/q-e/blob/master/PW/src/dynamics_module.f90)
 
+归档已结束的 QE 单点或固定胞优化，先查 `md_engine_aimd_run` 的 `status`。按 `qe_retention.required` 相对 `attempt_path` 保留原文件和子目录：`started.json`、`receipt.json` 和全部 `output_artifacts`，包括空的 `version.log`、`version.err` 或 `stdout.err`。另存原项目根、证据根、运行 ID、尝试编号、回执摘要和准备请求；原位复验依赖相同绝对路径，清单本身不复制文件。只为重开此类状态，不需要未列出的波函数、密度和重复 UPF；用于独立核对试探步的 XML 即使未列也建议保留。不要套用到 MD 检查点或需要恢复波函数的计算。
+
+`integrity` 仅指本次文件核验，不能把 `recorded_state` 当作当前状态或优化已收敛。`matched` 仅列对上原摘要、路径与大小的产物；检查 `missing`、`changed`、`unverified`，不要用集合差判定完整性。缺件只恢复原件，不能补空文件或从别的计算借日志。仍可单独诊断留存的输入和输出，不等同于原回执验证。
+
 若 `status` 报告 `evidence_changed`，先对照 `output_artifacts` 的大小和摘要检查源文件及缺失记录。只有复核通过的回执可交给 `ingest` 和续算。启动记录与回执身份不一致时核对项目根、运行 ID 和尝试编号，保留原目录，不用相同标识覆盖。
 
 本机 CP2K 固定胞 NVT 支持 `csvr` 和 `nose_hoover`，省略 `thermostat_tau_fs` 时使用 100 fs。续算须保持目标温度、控温器及时间常数一致。对照检查点中的 [CSVR 能量及随机数流](https://manual.cp2k.org/cp2k-7_1-branch/CP2K_INPUT/MOTION/MD/THERMOSTAT/CSVR.html)或 [Nose–Hoover 链的坐标、速度、力和质量](https://manual.cp2k.org/cp2k-7_1-branch/CP2K_INPUT/MOTION/MD/THERMOSTAT/NOSE.html)。`RESTART_AVERAGES` 和 `RESTART_THERMOSTAT T` 不能单独证明状态完整。检查 `checkpoint_diagnostic`。已完成轨迹缺少检查点时仍可分析和选帧。恢复需原生状态和续算日志中的 `PARTICLE THERMOSTAT` 确认，未知格式保留为未验证。
