@@ -492,6 +492,126 @@ def _orca_sp_from_gaussian(stream, path, engine):
         ))
 
 
+def _isotope_stretch_preview(scope, sources, question):
+    """Pin named Skill inputs only. A geometry-derived site still needs review."""
+    import math
+
+    from servers.spectroscopy import _ir_bytes, _ir_mode
+
+    exchange = re.search(
+        r"(?<![a-z0-9_])([chonspf]|cl|br)\s*[-\u2010-\u2014\u2212]\s*h\s*(?:换[成为]?|改为|→|->)\s*"
+        r"\1\s*[-\u2010-\u2014\u2212]\s*d(?![a-z0-9_])", question,
+    )
+    hydroxyl = re.search(r"羟基[一-鿿 ]{0,4}?(?:h|氢)\s*(?:换[成为]?|改为|→|->)\s*(?:d|氘)", question)
+    if (not (exchange or hydroxyl) or not re.search(r"hessian|之前|已有|旧|复用", question)
+            or scope.keys() - {"project_root", "workspace_root", "backend", "engine", "local_outputs"}
+            or scope.get("backend", "local") != "local" or scope.get("engine", "pyscf") != "pyscf"
+            or not sources or sources.keys() - {"optimized", "hessian", "directions", "single"}
+            or re.search(r"溶剂|水中|水里|水相|溶液|介质|模型|基组|泛函|方法|约束|速率|势垒|"
+                         r"远程|集群|禁止|不许|不得|别读|勿读|不要读|不读|不看|不要看|不打开", question)):
+        return None
+    # Never discard a second model, isotope site or unknown identifier.
+    site = exchange or hydroxyl
+    remainder = question[:site.start()] + question[site.end():]
+    if re.search(r"[a-z0-9_]", re.sub(r"(?<![a-z0-9_])(?:pyscf|hessian)(?![a-z0-9_])", "", remainder)):
+        return None
+    if not all(isinstance(p, str) and Path(p).name == p and p for p in sources.values()):
+        return None
+    root = scope["project_root"]
+    missing, pins = [], {}
+    preview = dict(
+        isotope_skill="chem-real-compute-orchestration/scripts/ir_from_dipoles.py",
+        independent_sources=pins, missing=missing, executed=False, isotope_intensities_available=False,
+        requires_review=["same_model_and_medium", "unconstrained_minimum", "atom_mapping_and_mass",
+                         "replay_original_modes"],
+        next_action=(
+            "仅核对指定原件。按 missing 补优化末帧记录 optimized、原始 hessian 和全精度 directions,不从峰表推算。"
+            "候选键来自末帧几何推断。replay_template 只供复核,不表示已验证 Hessian 或振动模式。"
+            "核实同一无约束极小值、模型和介质不变、原子顺序和零基换质量位点后,才可确认 unconstrained=true。"
+            "按 isotope_skill 的 isotope_stretch 复验原频率与方向,重投影平动转动并检查模式混合。"
+            "只比较未缩放谐频,不沿用旧强度;改变方法或介质需另核 Hessian。"
+        ),
+    )
+    for role in ("optimized", "hessian", "directions"):
+        if role not in sources:
+            missing.append(role)
+            continue
+        try:
+            path = sources[role]
+            raw = _ir_bytes(root, path, "json" if role == "optimized" else "npy")
+            pins[role] = dict(path=path, expected_sha256=hashlib.sha256(raw).hexdigest())
+            if role == "optimized":
+                record = json.loads(raw.splitlines()[-1])
+            elif not raw.startswith(b"\x93NUMPY"):
+                missing.append(role + "_npy_required")
+        except (ValueError, OSError, IndexError, RecursionError):
+            missing.append(role + "_unreadable")
+    if missing:
+        return preview
+    hashes = {pin["path"]: pin["expected_sha256"] for pin in pins.values()}
+    if len(hashes) != len(pins):
+        missing.append("distinct_sources_required")
+        return preview
+    try:
+        from rdkit import Chem
+        from rdkit.Chem import rdDetermineBonds
+
+        state = record["final"]
+        model = dict(method=record["method"], basis=record["basis"], charge=state["charge"], spin=state["spin"])
+        atoms = state["atom"]
+        initial = record["initial"]
+        if (not 2 <= len(atoms) <= 256 or state["unit"] != "Angstrom" or record["converged"] is not True
+                or any(initial[k] != state[k] for k in ("unit", "charge", "spin"))
+                or [a[0] for a in initial["atom"]] != [a[0] for a in atoms]
+                or not all(type(m) in (float, int) and math.isfinite(m) and m > 0 for m in record["masses"])
+                or len(record["masses"]) != len(atoms) or not record["frequencies_cm1"]
+                or not all(isinstance(model[k], str) and 0 < len(model[k]) <= 128 for k in ("method", "basis"))
+                or any(type(model[k]) is not int for k in ("spin", "charge"))):
+            raise ValueError
+        if "single" in sources:
+            line = _ir_mode(root, sources["single"], allow_area_only=True)
+            pins["single"] = dict(path=line["path"], expected_sha256=line["sha256"])
+            if (line["model"] != model or not set(hashes.values()) <= set(line["input_digests"])
+                    or line["total_modes"] != len(record["frequencies_cm1"])
+                    or not math.isclose(line["raw"], record["frequencies_cm1"][line["mode_1based"]-1], abs_tol=1e-4)):
+                missing.append("matching_mode_receipt_required")
+                return preview
+        mol = Chem.RWMol()
+        conf = Chem.Conformer(len(atoms))
+        for symbol, xyz in atoms:
+            if (not isinstance(symbol, str) or not re.fullmatch("[A-Z][a-z]?", symbol) or len(xyz) != 3
+                    or not all(type(v) in (float, int) and math.isfinite(v) for v in xyz)):
+                raise ValueError
+            conf.SetAtomPosition(mol.AddAtom(Chem.Atom(symbol)), xyz)
+        mol.AddConformer(conf)
+        rdDetermineBonds.DetermineConnectivity(mol)
+        element = exchange[1].capitalize() if exchange else "O"
+        pairs = [[a.GetIdx(), b.GetIdx()] for a in mol.GetAtoms() if a.GetSymbol() == element
+                 for b in a.GetNeighbors() if b.GetSymbol() == "H"]
+        preview["candidate_bonds_zero_based"] = pairs
+        if len(pairs) != 1:
+            missing.append("unique_hydrogen_site_required")
+            return preview
+        index = pairs[0][1]
+        preview["source_mass_u"] = record["masses"][index]
+        if round(preview["source_mass_u"]) != 1:
+            missing.append("verify_protium_source_mass")
+            return preview
+        preview["mass_source"] = "RDKit GetMassForIsotope(1,2)"
+        preview["replay_template"] = dict(
+            log=sources["optimized"], hessian=sources["hessian"], directions=sources["directions"],
+            model=model, sha256=hashes, isotope_stretch=dict(
+                bond=pairs[0], atom_index=index, target_mass_u=Chem.GetPeriodicTable().GetMassForIsotope(1, 2),
+                unconstrained=None,
+            ),
+        )
+    except ImportError:
+        missing.append("rdkit_required_for_site_review")
+    except (ValueError, TypeError, KeyError, IndexError, RuntimeError, OSError, OverflowError):
+        missing.append("check_final_geometry_model_masses_and_mode_receipt")
+    return preview
+
+
 def _archived_media_review(scope, sources):
     """Resolve only explicit project files or direct children, never a recursive job search."""
     from chem_compute_ops.project_application import ProjectApplication
@@ -690,6 +810,16 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     scan = next((k for k in ("scan_barrier", "scan_minimum", "scan_ts_candidate") if k in plan.research_task_kinds), None)
     reuse = "conformer_reuse" in plan.research_task_kinds
     candidate_sources = request.available_resources.get("local_outputs")
+    if (isinstance(candidate_sources, dict) and not request.steps and not request.recipe_id
+            and not request.materials and not plan.steps and not plan.blockers
+            and plan.research_task_kinds in (["ambiguous"], ["spectroscopy"])
+            and set(plan.needs_information) <= {
+                "target_system_missing", "target_property_missing", "research_task_kind_unclear",
+                "materials_or_structure_source", "quantum_output_source_scope_conflict",
+            } and not _new_quantum_run_requested(question)):
+        isotope = _isotope_stretch_preview(request.available_resources, candidate_sources, question)
+        if isotope:
+            return isotope
     # V16: a molecular archive may be supplied alongside a periodic geometry
     # or a selected frame. A filename suggests a reader, not a scientific role.
     coordinate_formats = {}
@@ -2081,6 +2211,9 @@ def _orchestrate_captured_research(arguments: JsonDict) -> JsonDict:
                 and ("path_sources" in analysis_preview or "path_request" in analysis_preview)):
             plan = plan.model_copy(update={"research_task_kind": "transition_state_irc",
                                             "research_task_kinds": ["transition_state_irc"]})
+        if analysis_preview.get("isotope_skill"):
+            plan = plan.model_copy(update={"research_task_kind": "spectroscopy",
+                                           "research_task_kinds": ["spectroscopy"]})
         if analysis_preview.get("archived_energy_inventory"):
             plan = plan.model_copy(update={"research_task_kind": "quantum_output_analysis",
                                            "research_task_kinds": ["quantum_output_analysis"],

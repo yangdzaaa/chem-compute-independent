@@ -645,3 +645,52 @@ def test_experimental_ir_csv_retains_overlapping_candidates_and_raw_positions(tm
         for trace in ("nm,absorbance\n1,0\n2,1\n3,0", "wavenumber_cm1,absorbance\n1,0\n2,1\n1,0"):
             source.write_text(trace)
             assert compare()["status"] == "BLOCK"
+
+
+def test_isotope_question_hands_off_only_supplied_mode_sources(tmp_path):
+    import itertools
+
+    import numpy as np
+    from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
+
+    pytest.importorskip("rdkit")
+    # Synthetic hydroxide inventory. A plan does not certify the Hessian or run the Skill.
+    root = tmp_path / "project"
+    root.mkdir()
+    state = dict(atom=[["O", [0., 0., 0.]], ["H", [.97, 0., 0.]]], unit="Angstrom", charge=-1, spin=0)
+    record = dict(method="synthetic", basis="spring", converged=True, initial=state, final=state,
+                  masses=[16., 1.], frequencies_cm1=[3500.])
+    (root/"r.json").write_text(json.dumps(record))
+    np.save(root/"h.npy", np.zeros((2, 2, 3, 3)))
+    np.save(root/"q.npy", np.array([[[-.0625, 0., 0.], [1., 0., 0.]]]))
+    files = dict(optimized="r.json", hessian="h.npy", directions="q.npy")
+    mixed = "已有 PySCF Hessian,O-H 换成 O-D 后会移多少?"
+    ids = itertools.count(2)
+    with start_mcp_server("compute", env_overrides={
+        "CHEM_COMPUTE_PROJECT_ROOT": str(root), "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path/"evidence"),
+    }) as proc:
+        initialize_mcp(proc)
+
+        def ask(goal, outputs=files):
+            result = call_mcp_tool(proc, "chem_compute_research_orchestrate", dict(
+                project_root=str(root), research_question=goal, execute=True,
+                available_resources=dict(local_outputs=outputs)), next(ids))
+            assert not result["side_effects_executed"] and not result["plan"]["steps"]
+            return result.get("analysis_handoff", {})
+
+        handoff = ask(mixed)
+        spec = handoff["replay_template"]
+        assert spec["model"]["charge"] == -1 and not handoff["isotope_intensities_available"]
+        assert set(spec["sha256"]) == set(files.values())
+        assert spec["isotope_stretch"] == dict(bond=[0, 1], atom_index=1, target_mass_u=pytest.approx(2.0141, abs=.0001),
+                                               unconstrained=None)
+        assert ask("假如只把羟基那个H换成D,之前的计算够不够?")["replay_template"] == spec
+        # q.npy is present, but not declared for this request.
+        partial = ask(mixed, dict(optimized="r.json", hessian="h.npy"))
+        assert partial["missing"] == ["directions"] and "replay_template" not in partial
+        for extra in ("水溶液", "B3LYP", "unknown_parameter"):
+            assert not ask(mixed + extra)
+        state["atom"].append(["H", [0., .97, 0.]])
+        record.update(masses=[16., 1., 1.], frequencies_cm1=[121., 3530., 3610.])
+        (root/"r.json").write_text(json.dumps(record))
+        assert ask(mixed)["missing"] == ["unique_hydrogen_site_required"]
