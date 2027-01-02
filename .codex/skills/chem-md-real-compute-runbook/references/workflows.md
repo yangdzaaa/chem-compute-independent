@@ -336,6 +336,8 @@ OpenMM 8.6 的 [DCDReporter](https://github.com/openmm/openmm/blob/master/wrappe
 
 **水合层半径怎么选？** 先用 `md_analysis_interface` 的 `detail="rdf"`，以离子作 `rdf_sites.reference`、各水的氧作 `neighbors`，给 `rdf_edges_nm`，先不传截断和交换开关。读每条轨迹的 `rdf.first_minimum`。按帧等权、未经平滑的 g(r) 中，`peak_range_nm` 是首个内部局部峰所在分箱范围；`range_nm` 是随后第一次下降转上升的谷底分箱范围，平坦谷取整个区间，不插值。范围是分箱分辨率，不是置信区间。`no_interior_peak` 或 `no_post_peak_rise` 不能定位谷底；`empty_trough` 是空分箱，`binned_trough` 也仅表示观测到局部谷。看 `pair_count`、`coordination_at_edges`，改变分箱宽度并对不同时间段和独立副本复核，不把噪声或空隙自动当作第一层边界。
 
+若返回 `md_rdf_radius_exceeds_cell`，核对 `requested_radius_nm` 与 `checked_batch_max_radius_nm`（nm）。后者只限触发错误的已读批次；变盒或斜盒应取全部选帧最小垂直盒高的一半作为共同上限，不是第一壳半径。工具不自动裁剪分箱。
+
 若需检查敏感性，分别把 `range_nm` 的两个边界原值传给下述 `coordination_cutoff_nm`，保持原分箱、时钟、选区不变，改截断时勿沿用旧分析状态。核对 `requested_cutoff_nm` 与完整驻留数、删失及驻留界限。谷底不清楚仍可按另有依据的指定半径做条件分析，但不能声称已确定第一层寿命。参见[配位数的离散积分](decisions.md)。
 
 **相同配位数是否意味着邻居不变？** 对下例的单个参考离子，给 `rdf_sites` 增加 `"coordination_cutoff_nm":0.25, "neighbor_exchange":true`（半径须等于实际的正值 RDF 边界），`stride=1`，`sampling_tick_ps` 与 `max_interval_ps` 均填实际保存间隔，建议同时给 `step_interval`。直接沿用带 `gromacs_binding` 或 `openmm_binding` 的 `interface_inputs` 时，保留 `step_clock`、`step_interval`、`expected_last_step` 和全部来源信息，可同时省略这两个 ps 字段；工具按积分步长与保存步距计算，并核对文件、步号和时间。不要以帧间最大允许缺口代替保存步距。上述时钟适用于 XTC/TRR；LAMMPS dump 改用 `native` 的实际步距、单位和步号，不额外传采样间隔。每帧按稳定 ID 排序并核对，`first_turnover` 同时给零基拓扑序号、示例原始 ID 及前后积分步。按持久原子索引判断进出；若要追踪水，每个水只选一个 O，而不是三个原子。内边界严格小于，只有最终边界含等号。核对各副本 `rdf.neighbor_exchange` 或报告 `neighbor-exchange.csv`：`turnover_intervals` 是同时有进入和离开的观测间隔，`first_turnover` 给前后保留帧号、时间和示例原子。首末截断的驻留不计作完整事件；采样间隔内的反复进出不可分辨，不能以此认定连续交换机理或把驻留当独立样本。

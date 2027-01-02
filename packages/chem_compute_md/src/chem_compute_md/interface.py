@@ -60,15 +60,30 @@ def _unwrap(x, cell):
     return disp, unfolded
 
 
-def _bins(edges: Any, limit: float) -> _FloatArray:
+class RDFRadiusError(ValueError):
+    """A well-formed radial grid extends beyond the observed periodic cell limit."""
+
+    def __init__(self, requested: float, limit: float):
+        super().__init__(
+            f"RDF radius {requested} nm exceeds half the minimum periodic cell height "
+            f"({limit} nm) in the checked batch"
+        )
+        self.requested_nm = requested
+        self.limit_nm = limit
+
+
+def _bins(edges: Any, limit: float, *, bulk_rdf: bool = False) -> _FloatArray:
     e = np.asarray(edges, float)
     if (
         e.ndim != 1
         or len(e) < 2
         or not np.isfinite(e).all()
         or np.any(np.diff(e) <= 0)
-        or np.abs(e).max() > limit
     ):
+        raise ValueError("require increasing finite edges within half the shortest periodic length")
+    if np.abs(e).max() > limit:
+        if bulk_rdf and e[0] == 0 and 0 < limit < np.inf:
+            raise RDFRadiusError(float(e[-1]), float(limit))
         raise ValueError("require increasing finite edges within half the shortest periodic length")
     return e
 
@@ -645,7 +660,7 @@ def analyze_frames(
             times=t if tick else None,
         )
     if rdf_edges_nm is not None:
-        r = _bins(rdf_edges_nm, 0.5 / np.linalg.norm(np.linalg.inv(box), axis=1).max())
+        r = _bins(rdf_edges_nm, 0.5 / np.linalg.norm(np.linalg.inv(box), axis=1).max(), bulk_rdf=True)
         if r[0] != 0:
             raise ValueError("RDF must start at zero")
         from chem_compute_md.online import pair_counts

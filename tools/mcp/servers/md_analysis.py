@@ -1378,7 +1378,7 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
     readiness = md_analysis_readiness_gate(arguments)
     if readiness["blockers"]:
         return md_analysis_blocked_payload(readiness)
-    from chem_compute_md.interface import analyze_segments
+    from chem_compute_md.interface import RDFRadiusError, analyze_segments
     from chem_compute_md.online import IncompleteMSDBlockError, TrajectoryContinuityError
 
     # Resumable moments must not acquire different source declarations.
@@ -1546,6 +1546,22 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
             raise ValueError("topology_symbols conflict with snapshot_elements")
     try:
         result = analyze_segments(**options)
+    except RDFRadiusError as error:
+        return md_boundary_payload({
+            "status": "blocked",
+            "blockers": ["md_rdf_radius_exceeds_cell"],
+            "reason": str(error),
+            "requested_radius_nm": error.requested_nm,
+            "checked_batch_max_radius_nm": error.limit_nm,
+            "next_action": (
+                "Check rdf_edges_nm units. Use increasing edges from 0. The outer edge must be "
+                "at most half the minimum cell height across all selected frames. Later batches "
+                "may have a smaller limit. Keep any coordination cutoff on a positive edge; "
+                "no automatic clipping."
+            ),
+            "retry_permitted": False,
+            "scientific_qualification_passed": False,
+        })
     except IncompleteMSDBlockError as error:
         return md_boundary_payload({
             "status": "blocked",

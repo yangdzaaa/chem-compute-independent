@@ -535,7 +535,8 @@ def observe_rdf(
     times: NDArray[np.float64] | None = None,
 ) -> None:
     ref, neighbors, same = sites
-    r = bins(options["rdf_edges_nm"], 0.5 / np.linalg.norm(np.linalg.inv(cell), axis=1).max())
+    limit = 0.5 / np.linalg.norm(np.linalg.inv(cell), axis=1).max()
+    r = bins(options["rdf_edges_nm"], limit, bulk_rdf=True)
     if r[0] != 0:
         raise ValueError("RDF must start at zero")
     cutoff = options.get("rdf_sites", {}).get("coordination_cutoff_nm")

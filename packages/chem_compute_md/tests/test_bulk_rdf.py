@@ -102,6 +102,35 @@ def test_bulk_rdf_groups_and_cutoff(tmp_path):
         )
 
 
+def test_bulk_rdf_reports_only_confirmed_cell_limit(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools" / "mcp"))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    from mcp_router_call import chem_compute_call_tool
+
+    args = _fixture(tmp_path)
+
+    def call(edges):
+        return chem_compute_call_tool(dict(
+            server="md-analysis", tool=TOOL,
+            arguments=args | dict(rdf_edges_nm=edges, chunk_frames=1),
+        ))
+
+    # Orthogonal frames allow 1 nm; the skew third frame does not.
+    blocked = call([0, 0.99])
+    assert blocked["status"] == "blocked"
+    result = blocked["result"]
+    assert result["blockers"] == ["md_rdf_radius_exceeds_cell"]
+    assert result["requested_radius_nm"] == 0.99
+    assert result["checked_batch_max_radius_nm"] == pytest.approx(2 / np.hypot(2, 0.5))
+    assert not result["retry_permitted"] and "rdf" not in result
+    assert "batch" in result["reason"] and str(tmp_path) not in str(result)
+    assert call([0, 0.96])["status"] == "ok"
+    for malformed in ([0, 1.2, 1.1], [-0.01, 1.2]):
+        assert call(malformed)["status"] == "error"
+
+
 def test_bulk_rdf_stdio(tmp_path):
     args = _fixture(tmp_path)
     args.update(resume_encoding="gzip_base64", chunk_frames=2)
