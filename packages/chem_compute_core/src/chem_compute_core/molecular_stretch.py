@@ -51,8 +51,18 @@ def stretch_review(left_peaks, spec):
             raise ValueError("mixed_or_degenerate_stretch")
         pick = dict(index=k, frequency_cm1=float(freq[k]), projection=float(score[k]),
                     runner_up=float(runner), bond=[i, j])
+        # A small runner-up projection does not imply frequency isolation.
+        # Show the nearest *other* mode in this file, never use it to pair files.
+        if count > 1:
+            gaps = abs(freq - freq[k])
+            gaps[k] = np.inf
+            gap = float(gaps.min())
+            pick["nearest_gap_cm1"] = gap
+            pick["nearest_mode_indices"] = np.flatnonzero(np.isclose(gaps, gap, rtol=0, atol=1e-9)).tolist()
         return pick, ref, mass, q[k] / np.linalg.norm(q[k])
 
+    isolation = ("Inspect raw within-file gaps against numerical uncertainty. Near degeneracy, "
+                 "compare the mode subspace, not individual indices.")
     left, right = spec["left"], spec["right"]
     elements = left["elements"]
     if not isinstance(elements, list) or not isinstance(right["elements"], list):
@@ -68,7 +78,7 @@ def stretch_review(left_peaks, spec):
             picks.append(pick)
         if picks[0]["elements"] != picks[1]["elements"]:
             raise ValueError("ordered_bond_elements_must_correspond")
-        return dict(status="candidate", comparison_kind="local_bond", left=picks[0], right=picks[1],
+        return dict(status="candidate", isolation_review=isolation, comparison_kind="local_bond", left=picks[0], right=picks[1],
                     screening="Independent Cartesian bond derivatives in mass metric: projection >=0.85, runner-up <=0.5",
                     limitation="Verify both bonds, models and masses. Local character only; not identical modes, "
                                "a causal frequency shift or evidence of IR activity.")
@@ -99,7 +109,7 @@ def stretch_review(left_peaks, spec):
         raise ValueError("unknown_stretch_comparison_kind")
     if kind == "isotope" and not any(change["left_index"] in (i, j) for change in changes):
         raise ValueError("no_mass_change_on_mapped_bond")
-    return dict(status="candidate", comparison_kind=kind, left=picks[0], right=picks[1], mass_changes=changes,
+    return dict(status="candidate", isolation_review=isolation, comparison_kind=kind, left=picks[0], right=picks[1], mass_changes=changes,
                 absolute_cartesian_overlap=overlap,
                 delta_frequency_cm1=picks[1]["frequency_cm1"] - picks[0]["frequency_cm1"],
                 screening="isolated_stretch_v1: projection and overlap >=0.85, runner-up <=0.5",
@@ -214,6 +224,8 @@ def archived_stretch_review(left, right, options):
         for side, doc in (("left", left), ("right", right if right is not None else left)):
             if doc.get("engine") == "orca":
                 review[side]["index"] += 6  # Only ORCA preserves the six rigid columns.
+                if "nearest_mode_indices" in review[side]:
+                    review[side]["nearest_mode_indices"] = [i + 6 for i in review[side]["nearest_mode_indices"]]
     except (ValueError, KeyError, TypeError, IndexError, ArithmeticError) as exc:
         reason = f"missing_field:{exc.args[0]}" if isinstance(exc, KeyError) else str(exc)
         return dict(**binding, status="unassigned", reason=reason)

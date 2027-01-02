@@ -10759,6 +10759,7 @@ def test_gaussian_archived_stretch_uses_printed_isotope_masses_and_raw_modes(ana
     result = compare("hd", atom_map=[0, 1])
     review = result["stretch_review"]
     assert review["status"] == "candidate", review
+    assert "nearest_gap_cm1" not in review["left"]  # H2 has no other vibration.
     assert review["delta_frequency_cm1"] == pytest.approx(4750 - 5481.1263)
     assert review["mass_changes"] == [dict(left_index=1, right_index=1, element="H",
                                            left_u=1.00783, right_u=2.0141)]
@@ -10948,6 +10949,22 @@ def test_orca_hess_reweight_mapped_stretch_against_ase(analysis):
     assert pair["right"]["bond"] == [1, 2] and pair["right"]["frequency_cm1"] == 3100
     assert abs(pair["left"]["frequency_cm1"] - 3400) < abs(pair["left"]["frequency_cm1"] - 3100)
     assert not {"absolute_cartesian_overlap", "delta_frequency_cm1"} & pair.keys()
+    assert pair["left"]["nearest_mode_indices"] == [7]  # ORCA includes rigid columns.
+    assert pair["right"]["nearest_gap_cm1"] == 300
+    for label, replacement, reason in (
+        ("near", "3100.01", None), ("degenerate", "3100.00", "mixed_or_degenerate_stretch"),
+        ("imag", "-30.00", "positive_raw_frequencies_required"),
+    ):
+        (root / f"{label}.log").write_text(cl.replace("3400.00", replacement))
+        call(operation="import", engine="gaussian", source_path=f"{label}.log", output_path=f"{label}.json")
+        review = compare(path=f"{label}.json", comparison_kind="local_bond", right_bond=[1, 2])["stretch_review"]
+        if reason:
+            assert review["status"] == "unassigned" and review["reason"] == reason
+        else:
+            assert review["status"] == "candidate" and "subspace" in review["isolation_review"]
+            assert review["right"]["nearest_gap_cm1"] == pytest.approx(.01)
+            assert review["right"]["nearest_mode_indices"] == [2]
+            assert review["right"]["projection"] == pair["right"]["projection"]
     header = cl[cl.index("  Atom  AN"):cl.index(cl_rows)]
     (root / "novec.log").write_text(cl.replace(header + cl_rows, ""))
     call(operation="import", engine="gaussian", source_path="novec.log", output_path="novec.json")
