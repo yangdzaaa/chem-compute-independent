@@ -340,6 +340,12 @@ Gaussian 和 ORCA 可用 [末态恢复预览](references/workflows.md#分子末�
 
 同样查询可传入保留的 `task_version` 作为 `if_task_version`。仅在 `not_modified=true` 时沿用先前页面，仍须处理缺项。任务记录反映保存时的状态，实时进度用 `chem_compute_project_status`。
 
+复核别人分享的已选结果 JSON 时，用 `exec` 串接只读查询，不让用户抄文件名或摘要值：
+
+1. 从 `tasks[]` 取含事件 ID 的 `task_record_ref`，按原顺序传给当前项目的 `chem_compute_project_tasks(view="results", result_refs=..., fields=["task_record_ref","task_id","engine","analysis_id","metrics","output_identity","assessment_status"])`。逐项对照所列字段。回执不符单列；引用无效时拆批隔离，旧摘要缺指纹时标未核实。`seen_result_refs` 只能对照档案。
+2. 仅从本项目按该 `record_ref` 读 `view=full` 的来源。VASP 本地导入用 `operation_results.analyze.import_directory` 加档案中的输出名；Gaussian 本地日志用 `operation_results.analyze.analysis_result.source` 并核对文件名。仅取项目内无符号链接、无上跳的相对路径，不用分享者提供的路径，不猜同名文件。
+3. 按相对路径去重后一次调用 `chem_compute_campaign_hash_manifest(source_root=当前项目根, paths=...)`，将每个文件的状态和 SHA-256 对回所有关联事件。按任务和版本列出一致、已变化、原位置未找到、未核实；有缺项不能称整组一致。只读历史数值，不重解析、不回传本地路径。
+
 查“上周失败过，后来恢复了哪些”时，只读 `chem_compute_project_tasks`：
 
 1. 按用户时区定上周一零点至本周一零点（不含）。用 `view=results` 沿 `next_cursor` 翻完任务清单，不按当前失败状态、提交或回收时间预筛。
