@@ -372,6 +372,13 @@ def test_experimental_ir_csv_retains_overlapping_candidates_and_raw_positions(tm
         assert isotope["name"] == "spectroscopy_broaden_ir"
         assert all(term in isotope["description"] for term in ("isotope_stretch", "Hessian", "同一几何"))
 
+        mixed = "已有 PySCF Hessian\uff0cO-H 换成 O-D 后会移多少\uff1f"
+        assert discover(mixed)[0]["name"] == isotope["name"]
+        assert "同模型同介质" in discover("用 PySCF Hessian 看 O\u2013H → O\u2013D 峰移多少?")[0]["description"]
+        for extra in ("unknown_parameter", "B3LYP 水溶液"):
+            assert not discover(mixed.replace("后会", extra + "后会"))
+        assert not discover(mixed.replace("O-D", "C-D"))
+
         def compare(**overrides):
             args = dict(project_root=str(root), experimental_csv=source.name, tolerance=2)
             if "experimental_pair" in overrides:

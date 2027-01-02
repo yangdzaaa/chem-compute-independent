@@ -28,7 +28,7 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             "spectroscopy_broaden_ir",
-            "羟基 H 换成 D? 可复用 PySCF 极小值的 Hessian 和模式,先按 Skill ir_from_dipoles.py 的 isotope_stretch 核峰位,不沿用强度。"
+            "羟基 H 换成 D? 同模型同介质的 PySCF Hessian: Skill ir_from_dipoles.py isotope_stretch。 先核无约束极小值、质量与模式,只算峰移不沿用强度。"
             "用相同线宽预览 OH 伸缩与指纹区的候选识别峰;缺强度时仅示峰位。 "
             "两个构象的指纹峰有强度时,可传 project_root + computed_ir_files + fwhm 按积分强度分别展宽。"
             "Use one or two project-relative selected-mode receipts from ir_from_dipoles.py instead of peaks. "

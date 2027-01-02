@@ -1142,6 +1142,15 @@ def _question_text(terms: list[str]) -> str:
     # Chinese prose often pads an inline engine name with spaces. Keep keyword
     # lists as AND searches and every identifier mandatory.
     question = " ".join(terms)
+    # A paired X-H -> X-D substitution supplies isotope context between
+    # the two inline identifiers. Keep both and every additional parameter
+    # mandatory; this is a search hint, not approval to reuse the Hessian.
+    if change := re.search(
+        r"(?<![a-z0-9_])([chonspf]|cl|br)[-\u2010-\u2014\u2212]h *(?:换[成为]?|改为|→|->) *"
+        r"\1[-\u2010-\u2014\u2212]d(?![a-z0-9_])", question,
+    ):
+        question = question[:change.start()] + change[0].replace(" ", "") + question[change.end():]
+        question = re.sub(r"(?<![a-z0-9_])pyscf +hessian(?![a-z0-9_])", "pyscf同位素氘代hessian", question)
     # An explicitly labelled molecule is query data, not a required tool
     # name. Limit this to discovery; never rewrite the case-sensitive input.
     if "smiles" in question:
