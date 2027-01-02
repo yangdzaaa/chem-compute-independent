@@ -758,6 +758,10 @@ def tools() -> list[ToolSpec]:
                     "openmm_production": openmm_receipt | {
                         "properties": {
                             **openmm_receipt["properties"],
+                            "extension_history": {"type":"array","minItems":1,"maxItems":254,
+                                "items":object_schema({"output_dir":{"type":"string","minLength":1},"checkpoint_sha256":digest},
+                                    required=["output_dir","checkpoint_sha256"]),
+                                "description":"Ordered earlier extension directories and checkpoint pins. Copy thermo_inputs unchanged."},
                             "parent_output_dir": {"type":"string","minLength":1,"description":"For a verified single-seed extension only. The original run directory; path is the new segment directory."},
                         },
                         "description":"Use thermo_inputs unchanged. path is the run directory. Choose column temperature_k, potential_kj_mol, kinetic_kj_mol, pressure_bar, volume_nm3 or density_kg_m3 (requires total_mass_da)."
@@ -1860,8 +1864,13 @@ def md_analysis_energy_table(arguments: JsonDict) -> JsonDict:
             if "parent_output_dir" in receipt:
                 parent = _project_paths(receipt["parent_output_dir"])
             try:
-                if parent and (
-                    paths.root.is_relative_to(parent.root) or parent.root.is_relative_to(paths.root)
+                history = [_project_paths(link["output_dir"]) for link in receipt.get("extension_history", [])]
+                roots = [paths.root, *(h.root for h in history)]
+                if parent:
+                    roots.append(parent.root)
+                if any(
+                    a.is_relative_to(b) or b.is_relative_to(a)
+                    for i, a in enumerate(roots) for b in roots[:i]
                 ):
                     raise OpenMMReceiptError(
                         "extension_directory_overlap",
@@ -1872,6 +1881,7 @@ def md_analysis_energy_table(arguments: JsonDict) -> JsonDict:
                 result = summarize(
                     paths.file, receipt, column, arguments.get("production_start_ps", 0),
                     destination=destination, parent_file=parent.file if parent else None,
+                    history_files=tuple(h.file for h in history),
                 )
             except OpenMMReceiptError as error:
                 return md_boundary_payload({

@@ -69,6 +69,7 @@ def extension_parent(identity: JsonDict, initial: str, segments: list[JsonDict])
 
 def thermo_inputs(
     output: Path, runs: list[JsonDict], *, parent_output: Path | None = None,
+    history: list[JsonDict] | None = None,
 ) -> JsonDict:
     """One small receipt for one complete, unbiased simulation ensemble."""
     temperature = runs[0]["temperature"]
@@ -88,6 +89,7 @@ def thermo_inputs(
         openmm_production=dict(
             seeds=seeds,
             **({"parent_output_dir": str(parent_output)} if parent_output is not None else {}),
+            **({"extension_history": history} if history else {}),
             temperature=temperature,
             **({"total_mass_da": mass} if mass is not None else {}),
             manifest_sha256=production_digest(temperature, manifests, mass),
@@ -101,6 +103,7 @@ def _read_series(
     *,
     recorded_trr: list[str | None] | None = None,
     parent_file: Callable[[str], Path] | None = None,
+    history: tuple[tuple[Callable[[str], Path], str], ...] = (),
 ) -> tuple[str, OpenMMProtocol, list[list[float]], list[str], JsonDict]:
     from .openmm_run import OpenMMProtocol, _check_time
 
@@ -117,14 +120,29 @@ def _read_series(
         raise ValueError("unexpected OpenMM equilibration interval")
     parent = initial = warmup["files"]["state.chk"]
     segments, rows, hashes = [], [], []
-    extra = protocol.segment_steps if parent_file is not None else 0
+    extensions = (*history, (file, None)) if parent_file is not None else ()
+    extra = protocol.segment_steps * len(extensions)
+    if (protocol.production_steps + extra) // protocol.segment_steps > 256:
+        raise ValueError("OpenMM production exceeds 256 segments")
     for offset in range(0, protocol.production_steps + extra, protocol.segment_steps):
-        appended = offset == protocol.production_steps
-        segment_file = file if appended else original
+        appended = offset >= protocol.production_steps
+        segment_file, pin = (
+            extensions[(offset - protocol.production_steps) // protocol.segment_steps]
+            if appended else (original, None)
+        )
         begin = start + offset
         end = begin + protocol.segment_steps
         segment = f"{base}/production-{end:09}"
-        record = json.loads(segment_file(f"{segment}/record.json").read_bytes())
+        try:
+            record = json.loads(segment_file(f"{segment}/record.json").read_bytes())
+        except (OSError, ValueError) as exc:
+            if not appended:
+                raise
+            raise OpenMMReceiptError(
+                "extension_history_missing",
+                f"Cannot read the extension record ending at step {end}.",
+                "Recover the ordered extension_history and path from the verified thermo_inputs.",
+            ) from exc
         if (
             record["identity"] != identity
             or record["start_step"] != begin
@@ -142,6 +160,7 @@ def _read_series(
             raise ValueError(f"OpenMM production record mismatch at {segment}")
         if appended and (
             protocol.record_current
+            or (pin is not None and pin != record["files"]["state.chk"])
             or record.get("extension_parent") != extension_parent(identity, initial, segments)
             or record.get("context_restarted") is not True
         ):
@@ -190,6 +209,7 @@ def summarize(
     *,
     destination: Path | None = None,
     parent_file: Callable[[str], Path] | None = None,
+    history_files: tuple[Callable[[str], Path], ...] = (),
 ) -> JsonDict:
     import numpy as np
 
@@ -210,6 +230,17 @@ def summarize(
             "Use the original single-seed extension thermo_inputs unchanged. Analyze other "
             "seeds separately; the new segment is not an independent replica.",
         )
+    links = receipt.get("extension_history", [])
+    if len(links) != len(history_files) or (links and parent_file is None):
+        raise OpenMMReceiptError(
+            "extension_history_scope",
+            "The extension history requires the complete ordered chain and original run.",
+            "Use thermo_inputs unchanged from the verified final extension.",
+        )
+    history = tuple(
+        (reader, link["checkpoint_sha256"])
+        for reader, link in zip(history_files, links, strict=True)
+    )
     conversion = temperature["kelvin_per_kinetic_kj_mol"]
     if column == "temperature_k" and (not conversion or temperature["degrees_of_freedom"] <= 0):
         raise ValueError("kinetic temperature requires positive degrees of freedom")
@@ -224,7 +255,7 @@ def summarize(
     for seed in seeds:
         recorded_trr: list[str | None] = []
         manifest, protocol, rows, hashes, _ = _read_series(
-            file, seed, recorded_trr=recorded_trr, parent_file=parent_file,
+            file, seed, recorded_trr=recorded_trr, parent_file=parent_file, history=history,
         )
         if used.intersection(hashes):
             raise ValueError("OpenMM thermo segment reused between seeds")

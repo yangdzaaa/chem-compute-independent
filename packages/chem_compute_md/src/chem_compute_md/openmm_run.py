@@ -227,10 +227,10 @@ def _missing_warmup_hint(seed_dir, protocol):
             data = None
         if isinstance(data, dict) and isinstance(data.get("extension_parent"), dict):
             return (
-                "Found an unverified extension record, not an original run. Recursive extension "
-                "is unsupported. Reopen the original extend_from request (parent directory and "
+                "Found an unverified extension record, not an original run. A child alone "
+                "cannot establish the chain. Reopen the original extend_from request (parent directory and "
                 "parent checkpoint digest, child output_dir) with execute=true, max_segments=0. "
-                "Extending the original again would branch, not continue this child."
+                "Use next_extend_from for a new preview; omitting history branches instead."
             )
     return (
         "missing equilibration checkpoint. Restore the original seed archive including "
@@ -864,23 +864,31 @@ def _advance(
             raise ValueError("extension parent checkpoint digest mismatch")
         if set(seed_dir.glob("production-*")) != {Path(s["path"]).parent for s in segments}:
             raise ValueError("unexpected production directories after the original target")
-        target += protocol.segment_steps
-        branch = dict(extension_parent=extension_parent(
-            identity, warmup_record["files"]["state.chk"], segments,
-        ))
         destination = extension["output"]
-        seed_dir = destination / seed_dir.name
-        if extension["verify"]:
+        # Consume the complete ordered history before planning a single new segment.
+        # On verification, also consume the final directory (pinned by its record).
+        for link in [*extension["history"], None]:
+            target += protocol.segment_steps
+            branch = dict(extension_parent=extension_parent(
+                identity, warmup_record["files"]["state.chk"], segments,
+            ))
+            seed_dir = (destination if link is None else Path(link["output_dir"])) / seed_dir.name
+            if link is None and not extension["verify"]:
+                break
             latest = seed_dir / f"production-{target:09}"
             if seed_dir.is_symlink():
                 raise ValueError("symlink in extension seed directory")
+            if set(seed_dir.glob("production-*")) != {latest} or (seed_dir / "equilibrated").exists():
+                raise ValueError(f"expected exactly one extension segment ending at step {target}")
             record = _read_record(latest, identity, step, target)
             if (record.get("extension_parent") != branch["extension_parent"]
                     or record.get("parent_checkpoint_sha256") != parent
                     or record.get("context_restarted") is not True):
                 raise ValueError("extension checkpoint parent mismatch")
-            segments.append(_segment_output(latest, record))
             parent = record["files"]["state.chk"]
+            if link is not None and link["checkpoint_sha256"] != parent:
+                raise ValueError(f"extension history checkpoint digest mismatch at step {target}")
+            segments.append(_segment_output(latest, record))
             reused += 1
             step = target
     sim.loadCheckpoint(str(latest / "state.chk"))
@@ -1113,13 +1121,13 @@ def run_openmm(arguments):
                 "extend_from requires one unbiased seed, max_segments=1 (0 to verify an "
                 "extension), no advance_seeds, exports, current or msd_handoff"
             )
-        if protocol.production_steps // protocol.segment_steps >= 256:
-            raise ValueError("extension would exceed 256 bound trajectory segments")
         if not max_segments and arguments.get("execute") is not True:
             raise ValueError("preview a one-segment extension with max_segments=1")
         extension = arguments["extend_from"]
         if not isinstance(extension, dict):
             raise ValueError("extend_from requires original output_dir and checkpoint_sha256")
+        if protocol.production_steps // protocol.segment_steps + len(extension.get("history", [])) >= 256:
+            raise ValueError("extension would exceed 256 bound trajectory segments")
     msd_plan = None
     if "msd_handoff" in arguments:
         from chem_compute_md.openmm_msd import MolecularMSD
@@ -1185,7 +1193,21 @@ def run_openmm(arguments):
             raise ValueError("extension requires separate directories under the evidence root")
         if max_segments and destination.exists():
             raise ValueError("extension requires a new output_dir; use max_segments=0 to verify")
+        history = []
+        roots = [source, destination]
+        for link in extension.get("history", []):
+            path = Path(link["output_dir"])
+            if path.is_symlink() or not path.is_dir():
+                raise ValueError("extension history requires existing segment directories")
+            path = path.resolve(strict=True)
+            if not path.is_relative_to(root) or any(
+                path.is_relative_to(other) or other.is_relative_to(path) for other in roots
+            ):
+                raise ValueError("extension history requires disjoint directories under the evidence root")
+            roots.append(path)
+            history.append(dict(output_dir=str(path), checkpoint_sha256=link["checkpoint_sha256"]))
         extension = dict(
+            history=history,
             checkpoint_sha256=extension["checkpoint_sha256"],
             output=destination,
             verify=not max_segments,
@@ -1304,8 +1326,8 @@ def run_openmm(arguments):
         result["next_action"] = (
             "One extra segment verified. Use replicas[0].interface_inputs once for the "
             "combined trajectory, not independent replicas. Use thermo_inputs for all segments; "
-            "production_start_ps selects a later window. Recursive extension is unsupported; "
-            "another extension from the original would branch, not continue this child. "
+            "production_start_ps selects a later window. For another segment preview use "
+            "next_extend_from if present and a fresh output_dir; omitting history branches. "
             "Equilibration unassessed."
             if complete else "Inspect the extension failure and its reserved directory before retrying."
         )
@@ -1315,9 +1337,17 @@ def run_openmm(arguments):
         from chem_compute_md.openmm_thermo import thermo_inputs
 
         result["thermo_inputs"] = (
-            thermo_inputs(extension["output"], runs, parent_output=output)
+            thermo_inputs(extension["output"], runs, parent_output=output, history=extension["history"])
             if extension else thermo_inputs(output, runs)
         )
+        if extension and len(runs[0]["segments"]) < 256:
+            result["next_extend_from"] = dict(
+                output_dir=str(output), checkpoint_sha256=extension["checkpoint_sha256"],
+                history=[*extension["history"], dict(
+                    output_dir=str(extension["output"]),
+                    checkpoint_sha256=runs[0]["checkpoint_chain"]["last_checkpoint_sha256"],
+                )],
+            )
         if protocol.record_current:
             result["transport_inputs"] = dict(
                 project_root=str(output),

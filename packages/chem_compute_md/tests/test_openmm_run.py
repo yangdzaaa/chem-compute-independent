@@ -57,7 +57,7 @@ def test_openmm_extension_recovery_distinguishes_child_and_snapshots(tmp_path):
     )
     (segment / "record.json").write_text(json.dumps(record))
     hint = _missing_warmup_hint(tmp_path, protocol)
-    assert "unverified extension" in hint and "Recursive extension is unsupported" in hint
+    assert "unverified extension" in hint and "next_extend_from" in hint
     assert "execute=true, max_segments=0" in hint
     with pytest.raises(ValueError, match=r"production-000000032/state\.chk") as missing:
         _read_record(segment, {}, 24, 32)
@@ -232,6 +232,32 @@ def test_openmm_engine_stdio(tmp_path):
             assert handoff == extended["thermo_inputs"]
             assert handoff["path"] == str(child)
             assert handoff["openmm_production"]["parent_output_dir"] == str(run)
+            chain = checked["next_extend_from"]
+            assert chain == extended["next_extend_from"]
+            assert chain["history"] == [dict(
+                output_dir=str(child),
+                checkpoint_sha256=branch["checkpoint_chain"]["last_checkpoint_sha256"],
+            )]
+            again = extra | dict(
+                execute=False, output_dir=str(tmp_path / "two-more"), extend_from=chain,
+            )
+            planned = await engine(again)
+            assert planned["extension_parent"]["step"] == 32
+            assert planned["extension_parent"]["target_step"] == 40
+            assert not Path(again["output_dir"]).exists()
+            stale = chain["history"][0] | dict(checkpoint_sha256=pin)
+            for bad in ([stale], chain["history"] * 2):
+                invalid = again | dict(extend_from=chain | dict(history=bad))
+                assert (await engine(invalid))["status"] == "BLOCK"
+            continued = await engine(again | dict(execute=True))
+            recovered = await engine(again | dict(execute=True, max_segments=0))
+            assert not recovered["execution_performed"] and not recovered["files_written"]
+            assert continued["thermo_inputs"] == recovered["thermo_inputs"]
+            assert recovered["thermo_inputs"]["openmm_production"]["extension_history"] == chain["history"]
+            second = recovered["replicas"][0]
+            assert second["segments"][:-1] == branch["segments"]
+            assert second["last_step"] == 40 and second["new_segments"] == 0
+            assert second["segments"][-1]["parent_checkpoint_sha256"] == chain["history"][0]["checkpoint_sha256"]
             assert handoff["openmm_production"]["seeds"] == [11]
             segments = [[s["path"] for s in row["segments"]] for row in result["replicas"]]
             whole = await engine(

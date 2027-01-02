@@ -200,6 +200,15 @@ def tools() -> list[ToolSpec]:
                         },
                     }, required=["source_ref", "atoms"]),
                     "extend_from": object_schema({
+                        "history": {
+                            "type": "array", "minItems": 1, "maxItems": 254,
+                            "items": object_schema({
+                                "output_dir": {"type": "string", "minLength": 1},
+                                "checkpoint_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                            }, required=["output_dir", "checkpoint_sha256"]),
+                            "description": "All prior extension directories and final checkpoint "
+                            "pins in chronological order. Copy next_extend_from unchanged.",
+                        },
                         "output_dir": {"type": "string", "minLength": 1},
                         "checkpoint_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
                     }, required=["output_dir", "checkpoint_sha256"]) | {
@@ -208,7 +217,7 @@ def tools() -> list[ToolSpec]:
                             "checkpoint_chain.last_checkpoint_sha256, keep original protocol and "
                             "one unbiased seed, use a new output_dir. Preview verifies parent; "
                             "execute with max_segments=1 adds one segment, 0 verifies the branch. "
-                            "No recursive extension or snapshot restart. "
+                            "Use next_extend_from to continue a branch; no snapshot restart. "
                             "No exports, current, advance_seeds or msd_handoff. Combined "
                             "interface_inputs and thermo_inputs; not a separate replica."
                         )

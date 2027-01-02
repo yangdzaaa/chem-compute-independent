@@ -511,6 +511,31 @@ def test_archived_production_temperature_receipt_and_rdf_clock(tmp_path, monkeyp
         assert response["next_action"] and response["reason"] and not response["retry_permitted"]
         assert "mean" not in response and str(tmp_path) not in str(response)
 
+    # A further extension must preserve the intermediate receipt, even for a tail-only query.
+    latest = tmp_path / "second"
+    final = latest / "seed-8/production-000000016"
+    final.mkdir(parents=True)
+    trace2 = ("\t".join(FIELDS) + "\n14\t0.014\t-2\t100\t1\t2\n16\t0.016\t-3\t105\t1\t2\n").encode()
+    (final / "thermo.tsv").write_bytes(trace2)
+    second = dict(
+        identity=identity, start_step=12, end_step=16,
+        files={"thermo.tsv": hashlib.sha256(trace2).hexdigest(), "trajectory.trr": "8"*64, "state.chk": "9"*64},
+        extension_parent=extension_parent(identity, "1"*64, [segment, appended]),
+        context_restarted=True, parent_checkpoint_sha256="6"*64,
+    )
+    (final / "record.json").write_text(json.dumps(second))
+    link = dict(output_dir=str(child), checkpoint_sha256="6"*64)
+    request = thermo_inputs(
+        latest, [run | dict(segments=[segment, appended, second])],
+        parent_output=parent, history=[link],
+    )
+    response = md_analysis.md_analysis_energy_table(request)
+    assert response["replicas"][0]["row_count"] == 6 and response["replica_sem"] is None
+    response = md_analysis.md_analysis_energy_table(request | dict(production_start_ps=0.014))
+    assert response["replicas"][0]["step_range"] == [14, 16] and response["mean"] == 205
+    link["checkpoint_sha256"] = "0"*64
+    rejected = md_analysis.md_analysis_energy_table(request | dict(production_start_ps=0.014))
+    assert rejected["blockers"] == ["md_openmm_extension_lineage_mismatch"]
     check_block("seed_scope", seeds=[8, 10])
     check_block("directory_overlap", parent_output_dir=str(child))
     check_block("manifest_mismatch", manifest_sha256=pin["manifest_sha256"])
