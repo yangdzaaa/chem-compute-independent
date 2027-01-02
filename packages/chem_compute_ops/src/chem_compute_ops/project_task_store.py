@@ -1310,6 +1310,75 @@ def vasp_evidence_files(record: JsonDict, card: JsonDict) -> JsonDict:
     }
 
 
+def vasp_restart_review(record: JsonDict, card: JsonDict, children: JsonDict, mode: str) -> JsonDict:
+    """Offer read-only previews, never infer that a restart is safe from file presence."""
+    from chem_compute_ops.output_identity import collected_file_identity
+
+    context = record.get("context") or {}
+    attempt = record.get("last_observation_attempt") or {}
+    if (card["next_action"] in {"monitor", "reconcile"} or not record.get("job_ids")
+            or record.get("scheduler_terminal_confirmed") is not True or attempt.get("retained_previous")
+            or attempt.get("status") in {"unknown", "blocked", "error"}):
+        return {"status": "verify_allocation_first"}
+    if children["status"] != "none_recorded":
+        return {"status": "check_recoveries_first", "recovery_children": children}
+    if (context.get("backend") != "remote" or not context.get("remote_workdir")
+            or not context.get("remote_root") or context.get("task_family") not in {"relax", "adsorption", "cell_relax"}):
+        return {"status": "not_remote_relaxation"}
+
+    result = {
+        "next_call": {"tool": "chem_compute_project_recover", "arguments": {
+            "project_root": record["project_root"], "task_id": record["task_id"], "execution_mode": mode,
+            "new_task_id": "preview-" + record["event_id"][:24], "execute": False, "recovery_mode": "final_geometry",
+        }},
+        "status": "geometry_preview_only",
+        "remote_verified": False,
+    }
+    inputs = safe_file_identity(record.get("input_identity"))
+    outputs = safe_file_identity(record.get("output_identity"))
+    checkpoints = {"WAVECAR", "CHGCAR"} & outputs.keys()
+    missing = sorted({"POSCAR", "INCAR"} - inputs.keys() | ({"CONTCAR"} - outputs.keys()))
+    if missing:
+        result["unbound_files"] = missing
+    if not checkpoints:
+        result["checkpoint_evidence"] = "no_collected_checkpoint_digest"
+    if missing or not checkpoints:
+        return result
+    if (record.get("output_origin") != "collected" or not context.get("workdir")
+            or incomplete_collection_names(record)):
+        return dict(result, status="verify_collection_first")
+    if any(inputs[k]["sha256"] != outputs[k]["sha256"] for k in inputs.keys() & outputs.keys()):
+        return dict(result, status="conflicting_input_output_digests")
+
+    # The local planner reads the directory, not just the named checkpoint.
+    # Never give it an unrelated log or an unbound same-name checkpoint.
+    root = Path(record["project_root"])
+    folder = root / context["workdir"]
+    if not folder.is_relative_to(root) or folder == root or ".." in folder.parts:
+        return dict(result, status="recheck_local_directory")
+    pins = {**inputs, **outputs}
+    try:
+        assert_no_reparse_path(root, folder)
+        for item in folder.iterdir():
+            if item.name not in pins or (item.name in {"CHGCAR", "WAVECAR"} and item.name not in outputs):
+                return dict(result, status="unbound_directory_entries")
+        collected_file_identity({
+            "local_dir": str(folder),
+            "artifacts": [dict(pin, name=name, local_path=name) for name, pin in pins.items()],
+        }, project_root=root)
+    except (OSError, RuntimeError, ValueError):
+        return dict(result, status="recheck_local_directory")
+    return dict(
+        result, status="files_match_at_lookup",
+        checkpoint_preview={"server": "vasp", "tool": "vasp_restart_plan", "arguments": {
+            "backend": "local", "workdir": str(folder), "task_family": context["task_family"],
+        }},
+        expected_checkpoint_sha256={name: outputs[name]["sha256"] for name in sorted(checkpoints)},
+        scope="Check geometry source_review first. Compare checkpoint SHA256 again in the planner response. "
+              "Neither header checks nor a planned preview authorize a restart.",
+    )
+
+
 def _matches_retained_collection(record: JsonDict) -> bool:
     """Check collected output against its retained manifest, without file I/O."""
     from chem_compute_ops.retained_collection import matches_retained_manifest

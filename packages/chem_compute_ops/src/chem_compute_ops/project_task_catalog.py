@@ -57,6 +57,7 @@ def project_task_tools(executor: Any, *, facade: Any=None) -> Any:
             "chem_compute_project_tasks",
             "VASP 没收敛是否值得续算: recovery_children 核对重试来源。"
             "failure_diagnosis 查清待修的作业与不必重交项, 不按同名合并。"
+            "VASP 续算检查点和几何只读预览: restart_review。"
             "计算中断后补哪些文件用 vasp_evidence 分查结构、力、能量和电子检查点。昨天收回的结果查 result_window。"
             "PySCF 单点复用: view=results 配 pyscf_reuse 核对几何、方法、基组、电荷和自旋, 不重算或验收。"
             "PySCF 单点原件: 原始日志是否还在、原文件是否变动须另查。"
@@ -161,6 +162,10 @@ def project_task_tools(executor: Any, *, facade: Any=None) -> Any:
                                        "not live state. Check child analysis_status and assessment_status separately. "
                                        "Read recorded metrics by child task_id before an intentional fork; "
                                        "none_recorded is not permission to submit. "
+                                       "For current remote VASP relaxation results, restart_review offers an execute=false "
+                                       "final_geometry next_call. It can hash large local files for a checkpoint_preview "
+                                       "via chem_compute_call_tool. Check source_review, recovery_children and returned "
+                                       "checkpoint digests; these are not live checks or restart approval. "
                                        "For current VASP results request vasp_evidence or its structure, max_force, energy "
                                        "or electronic_checkpoints fields. Partial files are diagnostic leads, not validated restarts. Deduplicate "
                                        "check_source candidates; do not change the original retry or assessment scope. "

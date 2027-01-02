@@ -604,6 +604,7 @@ class _ProjectTaskActions:
         include_outputs = any(path.partition(".")[0] == "output_identity" for path in arguments.get("fields") or [])
         include_children = any(path.partition(".")[0] == "recovery_children" for path in arguments.get("fields") or [])
         include_outcar = any(path.partition(".")[0] == "local_outcar" for path in arguments.get("fields") or [])
+        include_restart = any(path.partition(".")[0] == "restart_review" for path in arguments.get("fields") or [])
         include_repair = any(path.partition(".")[0] == "collection_repair" for path in arguments.get("fields") or [])
         include_run = any(path.partition(".")[0] == "vasp_adsorption_run" for path in arguments.get("fields") or [])
         include_evidence = any(path.partition(".")[0] == "vasp_evidence" for path in arguments.get("fields") or [])
@@ -711,6 +712,10 @@ class _ProjectTaskActions:
                     review["submission_time_ns"] = stamp
             if include_outcar and view == "results" and not historical and row.get("engine") == "vasp":
                 row["local_outcar"] = _store.local_outcar_review(record, row)
+            if include_restart and view == "results" and not historical and row.get("engine") == "vasp":
+                mode = active_execution_mode() or configured_execution_mode()
+                children = row.get("recovery_children") or _store.recovery_children(arguments, record)
+                row["restart_review"] = _store.vasp_restart_review(record, row, children, mode.value)
             if include_repair and view == "results" and not historical and row.get("engine") == "vasp":
                 mode = active_execution_mode() or configured_execution_mode()
                 row["collection_repair"] = _store.collection_repair_preview(record, row, mode.value)

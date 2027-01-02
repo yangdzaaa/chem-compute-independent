@@ -2002,3 +2002,60 @@ def test_same_name_retries_found_from_project_question(retained_case):
     assert saved["phase"] == "electronic" and saved["first_observed_signal"] == 11
     assert current["next_action"] == "review" and not saved.get("root_cause_confirmed")
     assert evidence(rows["third"]) == original and not case.calls
+
+
+def test_failed_task_read_only_restart_handoff(retained_case, monkeypatch):
+    from _mcp_test_helpers import write_minimal_vasp_input_set
+    from chem_compute_ops.project_execution import file_identity
+
+    case = retained_case
+    monkeypatch.setattr(load_mcp_module("project_vasp"), "mutation", lambda *_a, **_kw: pytest.fail("remote write"))
+    tools = case.server.build_tools("compute")
+    folder = case.project / "03_计算" / "relax"
+    write_minimal_vasp_input_set(folder)
+    key = dict(case.arguments, task_id="relax", task_family="relax", workdir=str(folder),
+               local_dir=str(folder), remote_workdir="/validation/relax")
+    save = case.tasks.save_task_event
+    save(key, action="submit", result=dict(
+        status="submitted", job_id="506", input_identity={
+            k: file_identity(folder / k) for k in ("POSCAR", "INCAR", "POTCAR", "KPOINTS")
+        },
+    ))
+    save(key, action="status", result=dict(status="failed", job_ids=["506"], scheduler_terminal_confirmed=True))
+
+    def read():
+        response = case.server.invoke_mcp_tool("compute", "chem_compute_project_tasks", tools, dict(
+            project_root=str(case.project), task_id="relax", view="results", fields=["restart_review"],
+        ))
+        return response["payload"]["task"]["restart_review"]
+
+    bare = read()
+    assert bare["unbound_files"] == ["CONTCAR"] and "checkpoint_preview" not in bare
+    final = (folder / "POSCAR").read_text() + "\n"
+    (folder / "CONTCAR").write_text(final)
+    (folder / "CHGCAR").write_text(final + "\n1 1 1\n1.0\n")
+    (folder / "WAVECAR").write_bytes(b"short")
+    save(key, action="collect", result=dict(
+        status="collected", job_id="506", output_origin="collected",
+        output_identity={k: file_identity(folder / k) for k in ("CONTCAR", "CHGCAR", "WAVECAR")},
+    ))
+    parent = case.tasks.latest_task(key)
+    review = read()
+    call = review["next_call"]
+    assert not call["arguments"]["execute"]
+    plan = case.server.invoke_mcp_tool("compute", call["tool"], tools, call["arguments"])["payload"]
+    assert plan["source_review"]["status"] == "local_geometry_checked" and not Path(plan["workdir"]).exists()
+    restart = case.server.chem_compute_call_tool(review["checkpoint_preview"])["result"]
+    checks = restart["recovery_evidence"]["electronic_checkpoints"]
+    assert checks["CHGCAR"]["sha256"] == review["expected_checkpoint_sha256"]["CHGCAR"]
+    assert checks["WAVECAR"]["reason"] == "wavecar_truncated"
+    (folder / "CHGCAR").write_text("changed")
+    assert "checkpoint_preview" not in read()
+    assert case.tasks.latest_task(key) == parent and not case.calls
+    save(dict(key, task_id="retry"), action="recover_inputs", result=dict(
+        status="prepared", lineage=dict(parent_task_id="relax", parent_calculation_id=parent["calculation_id"],
+                                       recovery_mode="original"),
+    ))
+    linked = read()
+    assert linked["status"] == "check_recoveries_first"
+    assert "next_call" not in linked and "checkpoint_preview" not in linked
