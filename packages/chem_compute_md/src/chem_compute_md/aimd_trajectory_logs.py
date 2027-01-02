@@ -7,7 +7,11 @@ _SCALAR = r"([-+]?(?:\d+(?:\.\d*)?|\.\d+)(?:[EeDd][-+]?\d+)?)(?=\s|$)"
 _CP_STEP = re.compile(r"^\s*(?:MD\| Step number\s+|STEP NUMBER\s*=\s*)(\d+)\s*$")
 _CP_RUN_TYPE = re.compile(r"^\s*GLOBAL\|\s*Run type\s+(\w+)\s*$", re.I)
 _CP_OPT_STEP = re.compile(r"^\s*OPTIMIZATION STEP:\s*(\d+)\s*$")
-_CP_OPT_END = re.compile(r"^\s*\*+\s*GEOMETRY OPTIMIZATION (?:COMPLETED|NOT COMPLETED)\s*\*+\s*$")
+_CP2K_ENDED = re.compile(r"^(?:\*+\s+)*PROGRAM ENDED AT\s+\S")
+_CP_OPT_END = re.compile(
+    r"^\s*\*+\s*(?:GEOMETRY OPTIMIZATION (?:COMPLETED|NOT COMPLETED)|"
+    r"MAXIMUM NUMBER OF OPTIMIZATION STEPS REACHED)\s*\*+\s*$"
+)
 _CP_POT = re.compile(
     r"^\s*(?:MD(?:_INI)?\| Potential energy \[hartree\]\s+|"
     r"(?:INITIAL )?POTENTIAL ENERGY\s*\[hartree\]\s*=\s*)" + _SCALAR
@@ -78,6 +82,7 @@ def cp2k_log(path, initial_step, *, cursor=None, growing=False, audit=None):
     run_type = cursor.get("run_type") if cursor else None
     stress = {}
     reading_stress = False
+    endpoint = None
     optimization_step = None
     optimization_evaluations = 0
     single_point = {"ENERGY", "ENERGY_FORCE"}
@@ -86,6 +91,11 @@ def cp2k_log(path, initial_step, *, cursor=None, growing=False, audit=None):
             audit["cp2k_optimization_termination"] = cp2k_optimization_termination(
                 audit["cp2k_optimization_termination"], line
             )
+            if endpoint is not None:
+                if _CP2K_ENDED.match(line.strip()):
+                    endpoint["program_ended"] = True
+                if "[ABORT]" in line:
+                    endpoint["ambiguous"] = True
         if match := _CP_RUN_TYPE.match(line):
             if audit is not None and not growing and (
                 match[1].upper() == "GEO_OPT" or "cp2k_optimization_termination" in audit
@@ -97,13 +107,31 @@ def cp2k_log(path, initial_step, *, cursor=None, growing=False, audit=None):
             if run_type is not None and (run_type in single_point or new_type in single_point):
                 raise ValueError("CP2K log contains multiple runs; split single-point outputs")
             run_type = new_type
+            if run_type == "GEO_OPT" and audit is not None and not growing:
+                endpoint = audit["cp2k_optimization_endpoint"] = dict(
+                    last_numbered_step=None, program_ended=False, closed=False, ambiguous=False,
+                    post_optimization_evaluations=0, post_optimization_energy_hartree=None,
+                    post_optimization_scf=None,
+                )
         elif run_type == "GEO_OPT" and not growing and (
             (marker := _CP_OPT_STEP.match(line)) or _CP_OPT_END.match(line)
         ):
+            if endpoint is not None:
+                if marker:
+                    last = endpoint["last_numbered_step"]
+                    if endpoint["closed"] or (last is not None and int(marker[1]) <= last):
+                        endpoint["ambiguous"] = True
+                    endpoint["last_numbered_step"] = int(marker[1])
+                elif optimization_step is not None:
+                    endpoint["closed"] = optimization_evaluations == 1 and status is None
+                if endpoint["program_ended"]:
+                    endpoint["ambiguous"] = True
             if optimization_step is not None and optimization_evaluations == 1:
                 yield optimization_step, _cp2k_observation(
                     evaluation, forces, in_forces, stress, "ionic_steps"
                 )
+            # An SCF line without its own evaluation cannot certify the next step.
+            status = None
             optimization_step = int(marker[1]) if marker else None
             optimization_evaluations = 0
             evaluation, forces, in_forces = None, [], False
@@ -125,6 +153,15 @@ def cp2k_log(path, initial_step, *, cursor=None, growing=False, audit=None):
             evaluation = (_native_float(value[1]), status or "unknown")
             if optimization_step is not None:
                 optimization_evaluations += 1
+            elif endpoint is not None and endpoint["closed"]:
+                # CP2K can reevaluate the energy after the optimizer stops. This
+                # evaluation has no step number and must never replace a frame.
+                endpoint["post_optimization_evaluations"] += 1
+                single = endpoint["post_optimization_evaluations"] == 1
+                endpoint["post_optimization_energy_hartree"] = evaluation[0] if single else None
+                endpoint["post_optimization_scf"] = evaluation[1] if single else None
+                if endpoint["program_ended"]:
+                    endpoint["ambiguous"] = True
             status, forces, in_forces = None, [], False
             stress, reading_stress = {}, False
         elif _CP_STRESS_HEADER.match(line):

@@ -428,6 +428,19 @@ def read_aimd_frame(connection: sqlite3.Connection, step: int, *, review_forces=
         frame["source_optimization_boundary"] = boundary
     if stop := audit.get("companions", {}).get("cp2k_optimization_termination"):
         frame["source_optimization_termination"] = stop
+        if endpoint := audit["companions"].get("cp2k_optimization_endpoint"):
+            details = endpoint.copy()
+            closed = details.pop("closed")
+            ambiguous = details.pop("ambiguous")
+            number = details["last_numbered_step"]
+            role = "unverified"
+            if number is not None and not ambiguous and stop not in {"multiple_runs", "conflicting_markers"}:
+                if frame["native_step"] < number:
+                    role = "intermediate"
+                elif (frame["native_step"] == number and closed and details["program_ended"]
+                      and frame["scf"] == "converged" and stop in {"converged", "step_limit"}):
+                    role = stop + "_numbered_step"
+            frame["cp2k_optimization_frame"] = dict(role=role, **details)
     pwscf = audit.get("companions", {}).get("pwscf", {})
     if pwscf:
         frame["qe_upf_review"] = pwscf.get("qe_upf_review", {"check": "unbound"})

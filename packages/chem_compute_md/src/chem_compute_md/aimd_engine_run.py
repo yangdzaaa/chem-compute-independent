@@ -9,11 +9,10 @@ from .aimd_cp2k_input import thermostat_matches
 from .aimd_pwscf import _DYNAMICS, _START, _VERSION, KPointReview, record_smearing, smearing_review
 from .aimd_pwscf import input_evidence as qe_input
 from .aimd_trajectory import _fingerprint, _receipt
-from .aimd_trajectory_logs import _CP_RUN_TYPE, _CP_STEP, cp2k_optimization_termination
+from .aimd_trajectory_logs import _CP2K_ENDED, _CP_RUN_TYPE, _CP_STEP, cp2k_optimization_termination
 
 _LOG_WINDOW = 256 * 1024
 _CP2K_VERSION = re.compile(r"^\s*CP2K\|\s+version string:\s+CP2K version\s+(\S+)")
-_CP2K_ENDED = re.compile(r"^(?:\*+\s+)*PROGRAM ENDED AT\s+\S")
 _CP2K_THERMOSTAT = re.compile(
     r"^\s*THERMOSTAT\|\s+Type of thermostat\s+(.+?)\s*$", re.I
 )

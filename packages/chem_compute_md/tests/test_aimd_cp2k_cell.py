@@ -328,8 +328,7 @@ def test_geo_opt_restart_uses_last_geometry_and_checks_boundary(tmp_path):
                     fixed_cell_angstrom=(8*np.eye(3)).tolist(), task_ref=name, method_ref="cp",
                     trajectory_id="example", source_kind="synthetic", step_offset=offset)
 
-    first = segment("first", 0, 2, [0, 1], " *** MAXIMUM NUMBER OF OPTIMIZATION STEPS REACHED ***\n"
-                    " *** GEOMETRY OPTIMIZATION NOT COMPLETED ***\n")
+    first = segment("first", 0, 2, [0, 1], " *** MAXIMUM NUMBER OF OPTIMIZATION STEPS REACHED ***\n")
 
     async def run():
         async with _router(tmp_path) as client:
@@ -344,20 +343,50 @@ def test_geo_opt_restart_uses_last_geometry_and_checks_boundary(tmp_path):
                 old = await call("ingest", execute=True, segments=[first])
                 prior = await call("frame", step=old["last_step"])
                 assert prior["source_optimization_termination"] == "step_limit"
-                second = segment(name, 1, frozen, steps, " *** GEOMETRY OPTIMIZATION COMPLETED ***\n")
+                assert prior["cp2k_optimization_frame"]["role"] == "step_limit_numbered_step"
+                second = segment(name, 1, frozen, steps,
+                                 " *** GEOMETRY OPTIMIZATION COMPLETED ***\n"
+                                 " *** SCF run converged ***\n"
+                                 " ENERGY| Total FORCE_EVAL ( QS ) energy (a.u.): -2.9500000000001\n")
                 await call("ingest", execute=True, start_segment=1, segments=[second])
                 reopened = await call("inspect")
                 assert reopened["frame_count"] == 4 and reopened["last_step"] == 3
                 assert reopened["discontinuities"] == (name != "same")
-                assert (await call("frame", step=2))["gap_before"] == (name != "same")
+                middle = await call("frame", step=2)
+                assert middle["gap_before"] == (name != "same")
+                assert middle["source_optimization_termination"] == "converged"
+                assert middle["cp2k_optimization_frame"]["role"] == "intermediate"
                 end = await call("frame", step=reopened["last_step"])
                 assert end["thermo"]["potential_ev"] > prior["thermo"]["potential_ev"]
                 assert end["source_optimization_termination"] == "converged"
                 assert end["source_optimization_boundary"]["check"] == expected
+                assert end["cp2k_optimization_frame"] == dict(
+                    role="converged_numbered_step", last_numbered_step=2, program_ended=True,
+                    post_optimization_evaluations=1, post_optimization_energy_hartree=-2.9500000000001,
+                    post_optimization_scf="converged",
+                )
+                assert end["thermo"]["potential_ev"] == -2.95 * units.Hartree
                 assert end["source"]["task_ref"] == name and end["native_step"] == 2
                 chosen = await call("select", execute=True, destination=name+"-selected", options=dict(
                     static_geometry_format="cp2k", static_steps=[end["step"]]
                 ))
                 assert [row["step"] for row in chosen["frames"]] == [3]
+
+            for case in ("truncated", "unknown_scf", "unpaired_xyz"):
+                source = segment(case, 0, 2, [0, 1], " *** GEOMETRY OPTIMIZATION COMPLETED ***\n")
+                log = tmp_path / source["log_path"]
+                if case == "truncated":
+                    log.write_text(log.read_text().split(" PROGRAM ENDED")[0])
+                elif case == "unknown_scf":
+                    log.write_text(log.read_text().replace(" *** SCF run converged ***", ""))
+                else:
+                    pos = tmp_path / source["path"]
+                    pos.write_text(pos.read_text().split("3\ni=1")[0])
+                store = case + ".db"
+                data = _ok(await _call(client, tmp_path, "ingest", store_path=store,
+                                       execute=True, segments=[source]))
+                result = _ok(await _call(client, tmp_path, "frame", store_path=store, step=data["last_step"]))
+                evidence = result["cp2k_optimization_frame"]
+                assert evidence["role"] == ("intermediate" if case == "unpaired_xyz" else "unverified")
 
     asyncio.run(run())
