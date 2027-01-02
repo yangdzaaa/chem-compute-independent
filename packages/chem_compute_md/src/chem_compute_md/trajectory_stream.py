@@ -14,7 +14,12 @@ import numpy as np
 from numpy.typing import NDArray
 
 from chem_compute_md.layer_pairs import layer_populations
-from chem_compute_md.online import IncompleteMSDBlockError, grid_start, step_time
+from chem_compute_md.online import (
+    IncompleteMSDBlockError,
+    TrajectoryContinuityError,
+    grid_start,
+    step_time,
+)
 from chem_compute_md.trajectory_state import ANALYSIS_REFS, json_state_numbers
 
 CHECKPOINT_BYTES = 2 * 1024**2
@@ -82,6 +87,16 @@ def _read(stream, count, atoms, read_stats=None):
     return xyz, t.astype(float), s.astype(np.int64), box
 
 
+def _overlap_error(reason: str) -> TrajectoryContinuityError:
+    return TrajectoryContinuityError(
+        reason, "md_trajectory_overlap_conflict",
+        "Check for a truncated file or a reset clock. Only join verified continuations "
+        "with matching steps, times, coordinates and cells throughout the overlap. "
+        "For separate runs use each original clock and compare saved_profiles at common "
+        "physical lags; do not splice or assume independence.",
+    )
+
+
 def _overlap(md, prior, current, t, atoms, chunk, read=_read):
     # Re-read just the overlapping suffix. Avoid keeping all previous coordinates.
     matched = 0
@@ -105,7 +120,7 @@ def _overlap(md, prior, current, t, atoms, chunk, read=_read):
                 try:
                     b = read(current, size, atoms)
                 except (ValueError, OSError, EOFError, RuntimeError) as exc:
-                    raise ValueError("conflicting overlap or truncated restart") from exc
+                    raise _overlap_error("conflicting overlap or truncated restart") from exc
                 # Equal time and geometry do not license changing a recorded
                 # step, even when the save interval was not declared.
                 if any(not np.array_equal(x, y) for x, y in zip(a, b, strict=True)):
@@ -114,7 +129,7 @@ def _overlap(md, prior, current, t, atoms, chunk, read=_read):
                         j for j in range(size)
                         if any(not np.array_equal(x[j], y[j]) for x, y in zip(a, b, strict=True))
                     )
-                    raise ValueError(
+                    raise _overlap_error(
                         f"conflicting overlap: prior step {a[2][j]} at {a[1][j]:.9g} ps, "
                         f"restart step {b[2][j]} at {b[1][j]:.9g} ps; check coordinates and cell"
                     )

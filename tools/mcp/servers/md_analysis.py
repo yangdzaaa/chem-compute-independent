@@ -1577,7 +1577,9 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
             "scientific_qualification_passed": False,
         })
     except TrajectoryContinuityError as error:
-        if not options.get("shell"):
+        if not options.get("shell") and not (
+            options.get("detail") == "msd" and error.code == "md_trajectory_overlap_conflict"
+        ):
             raise
         ranges = {}
         action = error.next_action

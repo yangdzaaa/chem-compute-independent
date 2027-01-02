@@ -953,3 +953,33 @@ def test_water_neighbor_scan_replays_membership_not_rank(tmp_path):
     assert wide["rank_only_centers"] == 1 and wide["candidates"] == []
     with pytest.raises(ValueError, match="bound continuity"):
         analyze_segments(**(args | dict(paths=[str(path)]*2)), water_neighbor_scan=query)
+
+
+def test_msd_conflicting_overlap_reports_separate_run_recovery(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools" / "mcp"))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    from mcp_router_call import chem_compute_call_tool
+
+    _water(tmp_path, .125, ["a.trr", "b.trr"])
+    _water(tmp_path, .25, ["other.xtc"])
+
+    def run(*names):
+        args = dict(
+            paths=[str(tmp_path / n) for n in names], topology=str(tmp_path / "water.gro"),
+            detail="msd", molecules=[WATER], discard_ps=0, stride=1, block_frames=5,
+            msd_block_max_lag_frames=3,
+        )
+        return chem_compute_call_tool(dict(server="md-analysis", tool=TOOL, arguments=args))
+
+    assert run("a.trr", "b.trr")["result"]["duplicates_removed"] == 1
+    assert run("other.xtc")["status"] == "ok"
+    for paths in (("other.xtc", "a.trr"), ("a.trr", "other.xtc")):
+        reply = run(*paths)
+        assert reply["status"] == "blocked"
+        result = reply["result"]
+        assert result["blockers"] == ["md_trajectory_overlap_conflict"]
+        assert "saved_profiles" in result["next_action"]
+        assert not result["retry_permitted"] and "block_msd" not in result
+        assert str(tmp_path) not in str(result)

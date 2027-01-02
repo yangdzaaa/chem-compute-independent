@@ -493,6 +493,8 @@ OpenMM 8.6 的 [DCDReporter](https://github.com/openmm/openmm/blob/master/wrappe
 
 **跨引擎比较同一体系的位移。** 对 OpenMM TRR 和 GROMACS XTC 各自沿用原分析输入（如 OpenMM 的 `analysis_inputs`） 的拓扑、步时钟、存帧间隔和绑定，分别用同一分子图、质量及漂移约定做 `detail="msd"`。各条件独立保存；不要把续算或不同系综当独立副本。用带标签及摘要的 `saved_profiles` 和 `"msd_comparison":{"basis":"lab","component":"total","shared_lags_only":true}` 读回。先核对 `conditions[].runs[]` 的 `trajectory_source`、`validated_step_clock` 和 `msd_sampling`；检查弃帧、抽稀后的时间/步数及实际入块范围，旧档缺字段时回看原轨迹。再看 `profile_report.msd_common_lags` 的精确滞后交集与各条件 nm² 值。例如每 2 步 × 1 fs 和每 10 步 × 2 fs 存帧时，0.02 ps 滞后分别跨 10 帧和 1 帧，不能按行号对齐。这里不是比较绝对时间；不跨条件平均或插值，`fit_ps` 仍在各条件内部拟合。`matches_reference_selection` 只核对选区描述，不证明力场、温压控制或采样等价。
 
+若把两条轨迹当作续段拼在 `paths` 中收到 `md_trajectory_overlap_conflict`，先核文件是否完整、时钟是否重置，检查重叠帧的步号、时间、坐标和盒。不同任务应按各自时钟与选区分别分析再用 `saved_profiles` 比较；不要直接删去冲突帧、平移时间或假定两者独立。
+
 多条件启用 `shared_lags_only` 时，`msd.csv` 的 `shared_lag` 和 `comparison_status` 只描述各条件内部的副本；跨条件对读看 `shared_across_conditions` 和 `cross_condition_status`。若 `no_shared_lags`，保留各自的曲线，不按帧号比较斜率；若条件均值不可用，跨条件标记留空。核查原始 TOP、非键处理和初态来源：即使 TOP 相同，从另一引擎末帧重建并把截断静电换成 PME，也不能据此认定模型等价或采样独立。
 
 **能否把两组扩散结果当作独立对照？** 先看各条件 `shared_geometry`（相同采样几何摘要）和 `shared_source_with`（MSD 回执中有共同的已核对轨迹段或相同的首个完整采样块）。例如同一种子的 10 ps 进度和续算后的 20 ps 全程，整体摘要会改变，但共用前一段，不能作两次重复。共用文件未必选中相同帧；两列都空也不能证明独立，尤其是旧简档没有分段摘要、重分段或共用初始构型时。逐个核对种子、初始化、平衡和时窗。用同一物理滞后窗比较各副本斜率，再移动窗口复查斜率及双对数指数。三维总 MSD 的斜率（nm²/ps）乘 0.01 再除以 6 是 cm²/s 候选值；重叠时间原点不是独立重复。
