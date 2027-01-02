@@ -171,7 +171,24 @@ def resolve_single_point(
         if ref.sha256 and ref.sha256 != digest:
             raise ValueError("VASP source SHA-256 changed; review the geometry again")
         selection = {**ref.model_dump(), "sha256": digest}
-    geometry = Geometry(
+    geometry_type = Geometry
+    preview_only = False
+    if preview and method["engine"] == "qe":
+        local_limit = Geometry.model_json_schema()["properties"]["symbols"]["maxItems"]
+        preview_only = len(parsed["atom_symbols"]) > local_limit
+        if preview_only:
+            from chem_compute_md.aimd_local_input import Species, Vector
+
+            # Bound the quadratic minimum-image check (at most 32,640 pairs).
+            # Inherit all element, coordinate, cell and collision checks. This
+            # type is never used to create a local protocol or an input hash.
+            class QeCardGeometry(Geometry):
+                symbols: list[Species] = Field(min_length=1, max_length=256)
+                positions_angstrom: list[Vector] = Field(min_length=1, max_length=256)
+
+            geometry_type = QeCardGeometry
+
+    geometry = geometry_type(
         periodic_boundary_flags=ref.periodic_boundary_flags if not all(ref.periodic_boundary_flags) else None,
         symbols=parsed["atom_symbols"], cell_angstrom=parsed["lattice"],
         positions_angstrom=parsed["cartesian"],
@@ -220,14 +237,23 @@ def resolve_single_point(
         write(stream, atoms, format="xyz")
         text = stream.getvalue()
         required = ["CP2K basis and potential files with SHA-256, per-element kinds and cutoffs (Ry)"]
+    review = _prepare_review(method["engine"], geometry.symbols, sampling)
+    if preview_only:
+        review["local_size_blocker"] = {
+            "atom_count": len(geometry.symbols), "max_atoms": local_limit,
+            "scope": "full_prepare_and_run",
+        }
     return None, {
         "status": "ok", "state": "geometry_preview", "execution_performed": False,
         "geometry_source": receipt, "geometry_text": text,
         "format": "qe-cards" if method["engine"] == "qe" else "xyz",
         "next": (
+            "Review geometry and sampling only. This system exceeds the local atom limit even with UPFs. "
+            "Use a suitable larger-system workflow without dropping atoms."
+            if preview_only else
             "Repeat prepare with geometry_source.geometry, expected_version, method_ref and full method. "
             "Retain method.vasp_kpoints or any supplied method.kpoints and method.kpoints_strategy."
         ),
         "missing_method_inputs": required,
-        "prepare_review": _prepare_review(method["engine"], geometry.symbols, sampling),
+        "prepare_review": review,
     }

@@ -414,3 +414,40 @@ def test_regular_vasp_mesh_readback_to_qe_half_grid_offsets(tmp_path, monkeypatc
         assert reason in _call(args)["diagnostic"]
     method.update(vasp_kpoints=grid, kpoints_strategy="gamma")
     assert "not both" in _call(args)["diagnostic"]
+
+
+def test_qe_surface_cards_beyond_local_job_size_do_not_enable_full_prepare(tmp_path):
+    source = tmp_path / "POSCAR"
+    rows = [f"{i % 6} {i // 6} 4 " + ("F F F" if i < 18 else "T T T") for i in range(33)]
+    header = "surface\n1\n8 0 0\n1 8 0\n0 0 20\nCu O H N\n27 2 3 1\nSelective Dynamics\nCartesian\n"
+    source.write_text(header + "\n".join(rows) + "\n")
+    args = _request(tmp_path)
+    protocol = args["protocol"]
+    protocol.update(geometry=dict(vasp_path="POSCAR", periodic_boundary_flags=[True, True, False]),
+                    method=dict(engine="qe", kpoints=[3, 3, 1]))
+    preview = _call(args)
+    assert preview["state"] == "geometry_preview" and not preview["execution_performed"]
+    assert "input_sha256" not in preview and "input_text" not in preview
+    review = preview["prepare_review"]
+    assert review["local_size_blocker"] == dict(atom_count=33, max_atoms=32, scope="full_prepare_and_run")
+    assert review["qe_sampling"]["mesh"] == [3, 3, 1]
+    for kind in ("Cu", "O", "H", "N"):
+        assert f"method.kinds.{kind}.potential.sha256" in review["required_protocol_fields_to_supply"]
+    source_data = preview["geometry_source"]
+    mask = source_data["qe_source_mobility"]
+    assert not mask["applied_to_pwscf"] and mask["selective_free_direct"] == [[False]*3]*18 + [[True]*3]*15
+    cards = preview["geometry_text"].splitlines()
+    assert [r.split()[0] for r in cards[5:]] == ["Cu"]*27 + ["O"]*2 + ["H"]*3 + ["N"]
+    assert np.allclose(np.loadtxt(cards[5:], usecols=[1, 2, 3]), read(source, format="vasp").positions)
+
+    # A full-method request must still fail on size before opening any assets.
+    example = skill_example("chem-md-real-compute-runbook", TOOL, case="local-qe-nvt-prepare", reference="cases.md")
+    full = dict(protocol, geometry=source_data["geometry"], expected_version=example["protocol"]["expected_version"],
+                method_ref="size-check", method={**example["protocol"]["method"], **protocol["method"]})
+    assert "at most 32" in _call(dict(args, protocol=full))["diagnostic"]
+    protocol.update(geometry=dict(vasp_path="POSCAR", periodic_boundary_flags=[True]*3), method=dict(engine="cp2k"))
+    assert "at most 32" in _call(args)["diagnostic"]
+    protocol["method"] = dict(engine="qe")
+    rows[-1] = "8 0 4 T T T"
+    source.write_text(header + "\n".join(rows) + "\n")
+    assert "closer than 0.3" in _call(args)["diagnostic"]
