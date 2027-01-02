@@ -99,6 +99,32 @@ def plan_dipoles(request, state, coords, masses, freq, modes, directions, dipole
                                       q=q.tolist(), values=values, **bond))
 
 
+def inventory(request, read, state, coords, masses, freq, modes, directions, inputs, log):
+    """Audit one final geometry, counting signed samples rather than files."""
+    names = request["inventory"]
+    check(set(request) == {"inventory", "steps_bohr_sqrt_u"} and isinstance(names, list),
+          "give only the receipt inventory and two target steps")
+    receipts = {}
+    for name in names:
+        row = json.loads(read(name))
+        check(row["inputs"] == inputs, "unlinked dipoles")
+        i = row["mode_1based"]
+        check(type(i) is int and 1 <= i <= len(freq) and i not in receipts,
+              "one reviewed receipt per mode required")
+        receipts[i] = (name, row)
+    rows = []
+    for i, v in enumerate(freq, 1):
+        name, row = receipts.get(i, (None, None))
+        mode = dict(mode_1based=i, wavenumber_cm1=float(v), log_sha256=inputs[log])
+        plan = plan_dipoles(dict(mode=mode, steps_bohr_sqrt_u=request["steps_bohr_sqrt_u"]),
+                            state, coords, masses, freq, modes, directions, row, inputs, log)
+        missing = [task["signed_step_bohr_sqrt_u"] for task in plan["missing"]]
+        rows.append(dict(mode=mode, dipoles=name, missing_signed_steps_bohr_sqrt_u=missing))
+    return dict(executed=False, scope="fixed_geometry_dipole_inventory_only", intensities_verified=False,
+                steps_bohr_sqrt_u=request["steps_bohr_sqrt_u"], modes=rows,
+                missing_single_points=sum(len(r["missing_signed_steps_bohr_sqrt_u"]) for r in rows))
+
+
 def replay(spec):
     def read(name):
         path = Path(name)
@@ -157,6 +183,11 @@ def replay(spec):
         # A selected-mode receipt pins the directions file, not the Hessian.
         # Link both through the actual vector and the recomputed frequencies.
         directions = array(np.load(io.BytesIO(read(source)), allow_pickle=False), (len(freq), n, 3))
+        if planning and "inventory" in spec["plan_dipoles"]:
+            check(dipoles is None, "list receipts in inventory instead of dipoles")
+            audit = inventory(spec["plan_dipoles"], read, state, coords, masses, freq, modes["norm_mode"],
+                              directions, inputs, log)
+            return dict(model=model, sha256=spec["sha256"], **audit)
         if planning:
             plan = plan_dipoles(spec["plan_dipoles"], state, coords, masses, freq, modes["norm_mode"],
                                 directions, dipoles, inputs, log)

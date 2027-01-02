@@ -262,6 +262,18 @@ def test_selected_dipole_receipt_preserves_area_without_promoting_to_full_ir(tmp
     Path("partial.json").write_text(json.dumps(template))
     plan["sha256"]["partial.json"] = hashlib.sha256(Path("partial.json").read_bytes()).hexdigest()
     assert replay(dict(plan, dipoles="partial.json"))["missing"] == preview["missing"][:-1]
+    plan["sha256"]["d.json"] = hashlib.sha256(Path("d.json").read_bytes()).hexdigest()
+    options = dict(inventory=["d.json", "partial.json"], steps_bohr_sqrt_u=[.001, .002])
+    audit = replay(dict(plan, plan_dipoles=options))
+    assert audit["missing_single_points"] == 7 and not audit["executed"] and not audit["intensities_verified"]
+    assert [r["dipoles"] for r in audit["modes"]] == ["partial.json", "d.json", None]
+    assert [r["missing_signed_steps_bohr_sqrt_u"] for r in audit["modes"]] == [
+        [.001, -.001, .002], [], [.001, -.001, .002, -.002],
+    ]
+    with pytest.raises(ValueError, match="one reviewed receipt"):
+        replay(dict(plan, plan_dipoles=dict(options, inventory=["d.json", "d.json"])))
+    with pytest.raises(ValueError, match="source digest"):
+        replay(dict(plan, plan_dipoles=options, sha256={**plan["sha256"], "d.json": "0"*64}))
     plan["plan_dipoles"]["bond"] = [0, 2]
     with pytest.raises(ValueError, match="dipole mode mismatch"):
         replay(dict(plan, dipoles="partial.json"))
