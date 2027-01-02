@@ -7,7 +7,7 @@ import math
 from collections import Counter
 from collections.abc import Callable, Iterable
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any, Literal
 
 from chem_compute_core.energy_evidence import same_evidence_value
 from chem_compute_vasp.calculation_analysis import (
@@ -16,6 +16,7 @@ from chem_compute_vasp.calculation_analysis import (
     frequency_reference_blockers,
 )
 from chem_compute_vasp.force_metrics import poscar_mask_text
+from pydantic import BaseModel, ConfigDict, Field
 
 from .free_energy_checks import formula_counts, reference_ledger
 
@@ -86,6 +87,96 @@ def check_che_interfaces(points: Iterable[Record]) -> None:
     _check_surface_settings(points)
 
 
+class SurfaceReview(BaseModel):
+    """Optional common target for same-cell, neutral, collinear CHE static previews."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, allow_inf_nan=False)
+
+    periodic_boundary_flags: list[bool] = Field(default_factory=list, min_length=3, max_length=3)
+    kpoints: list[Annotated[int, Field(gt=0)]] = Field(default_factory=list, min_length=3, max_length=3)
+    shift: list[float] = Field(default_factory=list, min_length=3, max_length=3)
+    kpoints_strategy: Literal["gamma", "monkhorst-pack"] | None = None
+    incar_overrides: dict[str, str | float | int | bool] = Field(default_factory=dict)
+    neutral: bool | None = Field(default=None, description="Explicit neutral fresh SCF only; no NELECT transfer.")
+    state_magmom: dict[str, str] = Field(default_factory=dict, description="Per state_id, in that POSCAR order.")
+    support_magmom: dict[str, str] = Field(default_factory=dict, description="Per system_ref, in bare POSCAR order.")
+
+    def review(self, point: Record, poscar: Path, count: int, issues: list[str]) -> Record:
+        from chem_compute_vasp.calculation_analysis import outcar_method_setting_matches
+        from chem_compute_vasp.incar_annotations import normalize_incar_tags
+        from chem_compute_vasp.magnetic_seeds import magmom_blocker
+        from chem_compute_vasp.periodic_sampling import grid_problems
+
+        sources = {k: point["surface_settings"][k] | point["vasp_interface"][k] for k in ("INCAR", "OUTCAR")}
+        observed = sources["INCAR"] | sources["OUTCAR"]
+        target = normalize_incar_tags(self.incar_overrides)
+        compare = dict(target)
+        if self.kpoints:
+            compare["mesh"] = " ".join(map(str, self.kpoints))
+        differences = {key: dict(archive=observed[key], target=value) for key, value in compare.items()
+                       if key in observed and not outcar_method_setting_matches(key, str(value), observed[key])}
+        item = dict(source_dir=point["source_dir"], origin=point["origin"], input_sha256=point["input_hashes"],
+                    outcar_sha256=point["artifact_sha256"], poscar_sha256=point["geometry_hash"],
+                    settings=sources, differences=differences, unknown=sorted(compare.keys() - observed.keys()),
+                    system_ref=point["system_ref"], status="review_only")
+        if not compare:
+            return item
+        if "EFERMI_REF" in observed and not outcar_method_setting_matches("EFERMI_REF", observed["EFERMI_REF"], "0"):
+            issues.append("constant_potential_control_in_fixed_charge_che")
+        if "NELECT" in sources["INCAR"]:
+            issues.append("explicit_charge_review_required")
+        for key in ("LNONCOLLINEAR", "LSORBIT", "LDAU", "LHFCALC", "METAGGA", "IVDW", "LDIPOL"):
+            if key in observed and observed[key].strip(".").upper() not in {"F", "FALSE", "0", "--", "NONE"}:
+                issues.append("special_method_review:" + key)
+        required = {"ENCUT", "GGA", "ISPIN", "ISMEAR", "SIGMA", "LSOL"}
+        solvent = str(target.get("LSOL")).strip(".").upper()
+        if solvent in {"T", "TRUE"}:
+            required.add("EB_K")
+        elif solvent not in {"F", "FALSE"}:
+            issues.append("explicit_solvent_switch_required")
+        issues.extend(sorted(required - target.keys()))
+        allowed = required | {"ISOL", "LAMBDA_D_K", "TAU", "EDIFF", "PREC", "ISTART", "ICHARG"}
+        issues.extend("unsupported_target:" + k for k in sorted(target.keys() - allowed))
+        if self.neutral is not True:
+            issues.append("explicit_neutral_target_required")
+        if not (self.kpoints and self.shift and self.kpoints_strategy and sum(self.periodic_boundary_flags) == 2):
+            issues.append("explicit_surface_grid_required")
+        else:
+            issues.extend(grid_problems(self.periodic_boundary_flags, self.kpoints, self.shift))
+        seed = (self.state_magmom.get(point["state_id"]) if "state_id" in point else
+                self.support_magmom.get(point["system_ref"]))
+        spin = str(target.get("ISPIN"))
+        if spin not in {"1", "2"} or (spin == "1" and seed is not None):
+            issues.append("collinear_spin_required")
+        if differences and spin == "2":
+            if not seed:
+                issues.append("MAGMOM")
+            else:
+                target["MAGMOM"] = seed
+                if issue := magmom_blocker(target, count):
+                    issues.append(issue)
+        for tag, value in (("ISTART", 0), ("ICHARG", 2)):
+            if str(target.setdefault(tag, value)) != str(value):
+                issues.append("fresh_scf_required:" + tag)
+        if issues:
+            item["needs_review"] = issues
+            return item
+        if not differences:
+            if not item["unknown"]:
+                item["status"] = "reuse_candidate"
+            return item
+        item["status"] = "preview_candidate"
+        item["preview_arguments"] = dict(
+            task_family="static", write=False, defer_potcar=True, prefer_vaspkit=False,
+            workdir=str(poscar.parent / ("preview-" + point["geometry_hash"][:16])),
+            poscar_path=str(poscar), expected_structure_sha256=point["geometry_hash"],
+            periodic_boundary_flags=self.periodic_boundary_flags, kpoints_strategy=self.kpoints_strategy,
+            kpoints=self.kpoints, shift=self.shift, incar_overrides=target,
+        )
+        return item
+
+
+
 class StaticArchive:
     """One request, one project and energy convention. Never cache across requests."""
 
@@ -96,6 +187,13 @@ class StaticArchive:
         self.temperature = request["temperature_k"]
         self.che = "che_profile" in request
         self.coverage = "coverage_series" in request.get("che_profile", {})
+        self.target = None
+        if "surface_review" in self.table:
+            if not self.che or not request["che_profile"].get("pathways"):
+                raise ValueError("surface_review_requires_che_pathways")
+            self.target = SurfaceReview.model_validate(self.table["surface_review"])
+        self.pairs: dict[str, tuple[Record, Record]] = {}
+        self.poscars: dict[str, Path] = {}
         self.assess = assess
         self.cache: dict[str, Record] = {}
         self.structures: dict[str, str] = {}
@@ -104,8 +202,10 @@ class StaticArchive:
         """Keep only explicit surface controls; bind any second read to the assessed bytes."""
         from chem_compute_core.log_stream import scan_text_log
         from chem_compute_vasp.calculation_analysis import collect_outcar_method, incar_values
+        from chem_compute_vasp.execution_settings import OutcarSettings
         from chem_compute_vasp.periodic_sampling import OutcarGrid
 
+        log = OutcarSettings()
         grid = OutcarGrid()
         tags = ("LSOL", "ISOL", "EB_K", "LAMBDA_D_K", "TAU", "EFERMI_REF", "NELECT")
         incar = Path(result["input_dir"]) / "INCAR"
@@ -119,6 +219,8 @@ class StaticArchive:
         printed: dict[str, str] = {}
 
         def observe(block: str) -> None:
+            if self.target:
+                log.consume(block)
             lines = [line.split("!", 1)[0].split("#", 1)[0] for line in block.splitlines()]
             for line in lines:
                 grid.consume(line)
@@ -131,6 +233,10 @@ class StaticArchive:
         interface = {source: {k: values[k] for k in tags if k in values} for source, values in sources.items()}
         settings = {source: {k: values[k] for k in _SURFACE_TAGS if k in values}
                     for source, values in sources.items()}
+        if self.target:
+            for key, values in (("INCAR", declared), ("OUTCAR", log.parameters)):
+                fields = ("GGA", "ISMEAR", "SIGMA", "LDAU", "LHFCALC", "METAGGA", "IVDW", "LDIPOL")
+                settings[key].update({k: values[k] for k in fields if k in values})
         if grid.mesh:
             settings["OUTCAR"]["mesh"] = " ".join(map(str, grid.mesh))
         return interface, settings
@@ -153,6 +259,8 @@ class StaticArchive:
         text = self._poscar(result)
         geometry = result["endpoint_structure"]["sha256"]
         self.structures[geometry] = text
+        if self.target and not gas:
+            self.poscars[key] = Path(result["input_dir"]) / "POSCAR"
         atoms = _read_single_vasp(io.StringIO(text))
         point = dict(
             **method, energy_reference=self.table["energy_reference"], energy_kind="e_0_energy",
@@ -198,6 +306,8 @@ class StaticArchive:
         row = dict(state)
         adsorbed = dict(self._read(row.pop("vasp_static")), state_id=name, system_ref=system)
         support = dict(self._read(self.table["supports"][system]), system_ref=system)
+        if self.target:
+            self.pairs[name] = adsorbed, support
         if self.che:
             check_che_interfaces([adsorbed, support])
         references = {}
@@ -260,6 +370,48 @@ class StaticArchive:
             *(float(n) * references[key]["energy_ev"] for key, n in refs.items()),
         ])
         return row
+
+    def review_result(self, states: list[Record], unavailable: Record) -> Record:
+        if self.target is None:
+            return {}
+        report: Record = dict(
+            states={}, supports={}, target=self.target.model_dump(exclude_unset=True),
+            scope="Static POSCAR candidates only. Verify PAWs, charge, spin, grid offsets, constraints and corrections. "
+                  "Not relaxation, equivalence or authority to run. Re-read sources before preview.",
+            preview_tool="vasp_input_bundle_compile",
+        )
+        for state in states:
+            name = state["state_id"]
+            if name not in self.pairs:
+                report["states"][name] = dict(status="not_assessed", issue=unavailable.get(name))
+                continue
+            covered, support = self.pairs[name]
+            system = support["system_ref"]
+            issues = []
+            if not same_evidence_value(covered["cell_ang"], support["cell_ang"]):
+                issues.append("different_cell")
+            try:
+                counts = Counter(formula_counts(support["formula"], "support_formula"))
+                counts.update(formula_counts(state.get("net_formula"), "net_formula"))
+                if counts != formula_counts(covered["formula"], "covered_formula"):
+                    issues.append("composition_mismatch")
+            except ValueError as exc:
+                issues.append(str(exc))
+            for role, label, point, source in (
+                ("states", name, covered, state["vasp_static"]),
+                ("supports", system, support, self.table["supports"][system]),
+            ):
+                if label in report[role]:
+                    continue
+                poscar = self.poscars[json.dumps([source, False], sort_keys=True, allow_nan=False)]
+                count = len(_read_single_vasp(io.StringIO(self.structures[point["geometry_hash"]])))
+                blockers = list(issues)
+                if role == "states" and state.get("charge") != 0:
+                    blockers.append("neutral_state_unconfirmed")
+                report[role][label] = self.target.review(point, poscar, count, blockers)
+            if name in unavailable:
+                report["states"][name]["issue"] = unavailable[name]
+        return {"surface_review": report}
 
     def _poscar(self, result: Record) -> str:
         # Read exactly the POSCAR bound by the assessment, not a neighbouring

@@ -420,3 +420,55 @@ def test_archived_che_surface_settings_require_review_within_cell(tmp_path):
         unknown = call_mcp_tool(proc, FREE, data, 7)
         assert unknown["status"] == "ok"
         assert not unknown["rows"][1]["static_sources"]["adsorbed"]["surface_settings"]["OUTCAR"]
+
+
+def test_archived_che_surface_review_bound_static_preview(tmp_path):
+    data = example(tmp_path)
+    env = dict(CHEM_COMPUTE_PROJECT_ROOT=str(tmp_path), CHEM_COMPUTE_EVIDENCE_ROOT=str(tmp_path))
+    for label in ("clean", "one", "two"):
+        d = tmp_path / label
+        tags = "ENCUT=450\nISPIN=2\nISMEAR=0\nSIGMA=0.05\nGGA=PE\nLSOL=T\nEB_K="
+        tags += ("5.4" if label == "two" else "78.4") + "\n"
+        for filename in ("INCAR", "OUTCAR"):
+            f = d / filename
+            prefix = "generate k-points for: 3 3 1\n" if filename == "OUTCAR" else ""
+            f.write_text(prefix + tags + f.read_text())
+
+    with start_mcp_server("compute", env_overrides=env) as proc:
+        initialize_mcp(proc)
+        original = call_mcp_tool(proc, FREE, data, 2)
+        assert "surface_review" not in original
+        table = data["vasp_sources"]
+        table["surface_review"] = {}
+        read = call_mcp_tool(proc, FREE, data, 3)
+        assert read["unavailable_states"] == original["unavailable_states"]
+        state = read["surface_review"]["states"]["H2*"]
+        assert state["status"] == "review_only" and "preview_arguments" not in state
+        assert state["outcar_sha256"] == sha256((tmp_path / "two/OUTCAR").read_bytes()).hexdigest()
+        table["surface_review"] = dict(
+            periodic_boundary_flags=[True, True, False], shift=[0, 0, 0], kpoints_strategy="gamma", kpoints=[3, 3, 1],
+            incar_overrides=dict(GGA="PE", ENCUT=450, ISPIN=2, ISMEAR=0, SIGMA=.05, LSOL=".TRUE.", EB_K=78.4),
+        )
+        missing = call_mcp_tool(proc, FREE, data, 4)["surface_review"]["states"]["H2*"]
+        assert "preview_arguments" not in missing
+        assert {"MAGMOM", "explicit_neutral_target_required"} <= set(missing["needs_review"])
+        table["surface_review"].update(neutral=True, state_magmom={"H2*": "1 1 0 0"})
+        planned = call_mcp_tool(proc, FREE, data, 5)
+        assert planned["unavailable_states"] == original["unavailable_states"]
+        review = planned["surface_review"]
+        assert list(review["supports"]) == ["surface"]
+        assert review["supports"]["surface"]["status"] == review["states"]["H*"]["status"] == "reuse_candidate"
+        redo = review["states"]["H2*"]
+        assert redo["differences"] == {"EB_K": {"target": 78.4, "archive": "5.4"}}
+        args = redo["preview_arguments"]
+        assert args["expected_structure_sha256"] == redo["poscar_sha256"]
+        call = dict(server="vasp", tool="vasp_input_bundle_compile", execution_mode="assist", arguments=args)
+        preview = call_mcp_tool(proc, "chem_compute_call_tool", call, 6)["result"]
+        assert preview["status"] == "preview" and not preview["local_potcar_read"]
+        assert preview["structure_identity"]["planned_sha256"] == redo["poscar_sha256"]
+        assert "MAGMOM = 1 1 0 0" in preview["files"]["INCAR"]["content"]
+        assert not Path(args["workdir"]).exists()
+        p = tmp_path / "two/POSCAR"
+        p.write_text("changed " + p.read_text())
+        changed = call_mcp_tool(proc, "chem_compute_call_tool", call, 7)["result"]
+        assert changed["status"] == "BLOCK" and not Path(args["workdir"]).exists()

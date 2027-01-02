@@ -2083,13 +2083,15 @@ class _ProjectVaspActions:
             for name in impact["states"]:
                 unavailable.setdefault(name, impact["issue"])
                 checks.pop(name, None)
+        review = archive.review_result(arguments["states"], unavailable) if archive else {}
         if not checks or result is None:
-            return {"status": "blocked", "unavailable_states": unavailable,
+            return {"status": "blocked", "unavailable_states": unavailable, **review,
                     **({"reference_impacts": impacts} if impacts else {}),
                     "blockers": ["no_usable_free_energy_states"]}
         if impacts:
             result["reference_impacts"] = impacts
             rows = [row for row in rows if row["state_id"] in checks]
+        result.update(review)
         result["rows"] = rows
         result["state_checks"] = checks
         if unavailable:
@@ -2118,6 +2120,7 @@ def project_vasp_tools(executor, *, facade=None):
 
 
 def _project_vasp_action_tools(actions):
+    from chem_compute_campaign.free_energy_archive import SurfaceReview
     from chem_compute_campaign.free_energy_profile import CHEProfile, SiteComparison
     from chem_compute_md.aimd_qe_adsorption import QeElectronic
     from mcp_schemas import neb_restart_schema
@@ -2333,6 +2336,10 @@ def _project_vasp_action_tools(actions):
                         "description": "For a VASP archive row set vasp_static to {task_id} or {source_dir, scientific_spec}; omit static_sources and delta_static_ev. Supply signed delta_reference_ev with evidence OR omit it when all used references have thermal_correction. Use delta_frequency_ev with evidence OR vasp_adsorbate_harmonics (same location format) and adsorbate_indices_1based for the local vibrational Helmholtz term including ZPE, with the support frozen."},
                     "project_root": {"type": "string", "description": "Project containing the pinned sources."},
                     "vasp_sources": object_schema({
+                        "surface_review": {**SurfaceReview.model_json_schema(), "description":
+                            "CHE pathways: {} lists assessed static sources. For vasp_input_bundle_compile preview_arguments "
+                            "on conflicting rows supply neutral=true, explicit slab grid, INCAR ENCUT/GGA/ISMEAR/SIGMA/"
+                            "ISPIN/LSOL (EB_K if active), and separate state/support MAGMOM if spin polarized."},
                         "method_version": {"type": "string", "minLength": 1},
                         "energy_reference": {"type": "string", "minLength": 1},
                         "supports": {"type": "object", "description": "Map system_ref to a VASP static source."},
