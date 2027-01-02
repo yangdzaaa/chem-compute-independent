@@ -424,6 +424,8 @@ def read_aimd_frame(connection: sqlite3.Connection, step: int, *, review_forces=
             review, input_sha256=artifacts["input_path"]["sha256"],
             log_sha256=artifacts.get("log_path", {}).get("sha256"),
         )
+    if boundary := audit.get("companions", {}).get("cp2k_optimization_boundary"):
+        frame["source_optimization_boundary"] = boundary
     if stop := audit.get("companions", {}).get("cp2k_optimization_termination"):
         frame["source_optimization_termination"] = stop
     pwscf = audit.get("companions", {}).get("pwscf", {})
@@ -633,6 +635,26 @@ def _unit_conversion(segment, prior_audit):
     return {"unit_conversion": conversion}
 
 
+def _optimization_boundary(previous, current, overlap):
+    """Assess only the saved GEO_OPT boundary, never restoration of optimizer state."""
+    inputs = [side.get("cp2k_input", {}) for side in (previous, current)]
+    if not overlap:
+        return "missing_initial_overlap"
+    if any(item.get("run_type") != "GEO_OPT" for item in inputs):
+        return "unverified_input_pair"
+    if any(side.get("cp2k_optimization_termination") in (None, "multiple_runs", "conflicting_markers")
+           for side in (previous, current)):
+        return "unverified_log_pair"
+    if not any(item["sampling_declarations"]["constraint_sections"] for item in inputs):
+        return "overlap_only"
+    masks = [item.get("fixed_atoms_review", {}) for item in inputs]
+    if any(review.get("status") != "input_geometry_matched" for review in masks):
+        return "unverified_fixed_atoms"
+    if any(masks[0][key] != masks[1][key] for key in ("active_mask", "mask_basis")):
+        return "fixed_atoms_changed"
+    return "overlap_and_fixed_atoms_matched"
+
+
 def _append(connection, index: int, segment: Segment, *, prior_audit=None, meter=None) -> dict:
     previous = connection.execute(
         "SELECT step, time_fs, segment, structure FROM frames ORDER BY step DESC LIMIT 1"
@@ -670,7 +692,7 @@ def _append(connection, index: int, segment: Segment, *, prior_audit=None, meter
         raise TrajectorySourceError("periodicity_changed", "PBC flags changed", path=segment.path)
     companions = {}
     added, overlaps, gaps, rows, observed_last = 0, 0, 0, 0, None
-    last_overlap = None
+    last_overlap = first_new_step = None
     missing_boundary_overlap = False
     recovered = 0
     observed_modes = set()
@@ -779,6 +801,7 @@ def _append(connection, index: int, segment: Segment, *, prior_audit=None, meter
             continue
         gap = last_step is not None and step - last_step != segment.step_interval
         if added == 0:
+            first_new_step = step
             missing_boundary_overlap = last_overlap is not None and last_overlap != last_step
             gap |= missing_boundary_overlap or bool(
                 prior_spec and prior_spec["step_interval"] != segment.step_interval
@@ -841,6 +864,25 @@ def _append(connection, index: int, segment: Segment, *, prior_audit=None, meter
     cp2k = companions.get("cp2k_input", {})
     if "fixed_atoms_review" in cp2k and companions.get("cp2k_optimization_termination") == "multiple_runs":
         cp2k["fixed_atoms_review"] = dict(status="unverified", reason="multiple_runs")
+    if (previous and first_new_step is not None and last_segment != index
+            and not segment.fill_missing_steps and (
+                cp2k.get("run_type") == "GEO_OPT" or "cp2k_optimization_termination" in companions
+            )):
+        # A consecutive step number alone is not a checked restart. Wait for the
+        # complete segment, since a later displacement can invalidate a fixed layer.
+        anchor = previous["step"]
+        overlap = last_overlap == anchor == segment.step_offset
+        missing_boundary_overlap |= not overlap
+        check = _optimization_boundary(json.loads(prior["audit"])["companions"], companions, overlap)
+        companions["cp2k_optimization_boundary"] = dict(
+            check=check, previous_segment=last_segment, previous_step=anchor,
+            first_new_step=first_new_step, initial_overlap=overlap,
+            scope="Saved configurations only; not proof of a checkpoint restart or convergence.",
+        )
+        if check not in {"overlap_only", "overlap_and_fixed_atoms_matched"}:
+            gaps += connection.execute(
+                "UPDATE frames SET gap_before=1 WHERE step=? AND gap_before=0", (first_new_step,)
+            ).rowcount
     if segment.input_path and companions.get("pwscf", {}).get("input_calculation") == "scf":
         # Capture the actual paired input during ingestion; do not reconstruct
         # missing cutoffs from stdout rounding, method names or QE defaults.

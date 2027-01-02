@@ -284,3 +284,80 @@ def test_geo_opt_fixed_atoms_require_ordered_initial_geometry_and_literal_groups
             assert stale["status"] != "ok" and "cp2k_fixed_atoms" not in stale["result"]
 
     asyncio.run(run())
+
+
+def test_geo_opt_restart_uses_last_geometry_and_checks_boundary(tmp_path):
+    def segment(name, offset, frozen, steps, stop):
+        pos, deck, log = (tmp_path / f"{name}.{ext}" for ext in ("xyz", "inp", "out"))
+        deck.write_text(f"""&GLOBAL
+ RUN_TYPE GEO_OPT
+&END
+&FORCE_EVAL
+ &SUBSYS
+  &CELL
+   PERIODIC XYZ
+   A 8 0 0
+   B 0 8 0
+   C 0 0 8
+  &END
+  &COORD
+   H 0 0 0
+   O 1 0 0
+   H 1 1 {offset/10}
+  &END
+ &END
+&END
+&MOTION
+ &CONSTRAINT
+  &FIXED_ATOMS
+   LIST {frozen}
+   COMPONENTS_TO_FIX XYZ
+  &END
+ &END
+&END
+""")
+        xyz, stdout = "", " GLOBAL| Run type GEO_OPT\n"
+        for i in steps:
+            energy = (-2, -3, -2.9, -2.95)[offset+i]
+            xyz += f"3\ni={i}, E={energy}\nH 0 0 0\nO 1 0 0\nH 1 1 {(offset+i)/10}\n"
+            stdout += (f" OPTIMIZATION STEP: {i}\n *** SCF run converged ***\n"
+                       f" ENERGY| Total FORCE_EVAL ( QS ) energy [hartree] {energy}\n")
+        pos.write_text(xyz)
+        log.write_text(stdout + stop + " PROGRAM ENDED AT 00:00\n")
+        return dict(format="cp2k_xyz", path=pos.name, input_path=deck.name, log_path=log.name,
+                    fixed_cell_angstrom=(8*np.eye(3)).tolist(), task_ref=name, method_ref="cp",
+                    trajectory_id="example", source_kind="synthetic", step_offset=offset)
+
+    first = segment("first", 0, 2, [0, 1], " *** MAXIMUM NUMBER OF OPTIMIZATION STEPS REACHED ***\n"
+                    " *** GEOMETRY OPTIMIZATION NOT COMPLETED ***\n")
+
+    async def run():
+        async with _router(tmp_path) as client:
+            for name, frozen, steps, expected in [
+                ("same", 2, [0, 1, 2], "overlap_and_fixed_atoms_matched"),
+                ("changed", 1, [0, 1, 2], "fixed_atoms_changed"),
+                ("missing", 2, [1, 2], "missing_initial_overlap"),
+            ]:
+                async def call(op, store=name+".db", **args):
+                    return _ok(await _call(client, tmp_path, op, store_path=store, **args))
+
+                old = await call("ingest", execute=True, segments=[first])
+                prior = await call("frame", step=old["last_step"])
+                assert prior["source_optimization_termination"] == "step_limit"
+                second = segment(name, 1, frozen, steps, " *** GEOMETRY OPTIMIZATION COMPLETED ***\n")
+                await call("ingest", execute=True, start_segment=1, segments=[second])
+                reopened = await call("inspect")
+                assert reopened["frame_count"] == 4 and reopened["last_step"] == 3
+                assert reopened["discontinuities"] == (name != "same")
+                assert (await call("frame", step=2))["gap_before"] == (name != "same")
+                end = await call("frame", step=reopened["last_step"])
+                assert end["thermo"]["potential_ev"] > prior["thermo"]["potential_ev"]
+                assert end["source_optimization_termination"] == "converged"
+                assert end["source_optimization_boundary"]["check"] == expected
+                assert end["source"]["task_ref"] == name and end["native_step"] == 2
+                chosen = await call("select", execute=True, destination=name+"-selected", options=dict(
+                    static_geometry_format="cp2k", static_steps=[end["step"]]
+                ))
+                assert [row["step"] for row in chosen["frames"]] == [3]
+
+    asyncio.run(run())
