@@ -554,11 +554,21 @@ Normal termination alone leaves numerical convergence unknown.
 重开已登记的本地计算时，用 `chem_compute_project_tasks(task_id=...)` 查看摘要。
 若 `next_call` 指向 `md_engine_aimd_run` 的 `status`，只把 `next_call.arguments`
 交给 `chem_compute_call_tool`。比对返回的 `receipt_sha256` 和
-`next_call.compare_receipt_sha256`；摘要一致仍须确认产物未变且有 `trajectory_ingest`。
+`next_call.compare_receipt_sha256`；摘要一致仍须确认产物未变；正常完成的计算使用 `trajectory_ingest`。
 不符、缺失或 `evidence_changed` 时先核对原尝试，不改用其他尝试的同名文件。
 QE 单点从 `qe_force_review` 读能量和逐原子力，按 `qe_boundary_review` 核对分析周期轴。
 若旧库周期轴不符，经确认后用返回的 `trajectory_ingest.project_root` 和
 `segment` 导入新库，勿覆盖旧库或重新提交。
+
+优化达到步数上限时，`monitor.collection.status=partial_optimization` 表示有可检查的片段，
+不是收敛结果。若旧任务卡只提示重试，先用原任务 ID 重新监控本地档案。
+按上面的只读 `status` 核对回执、`inspection.log.optimization_termination=step_limit`
+和 `ingest_segment`。失败的尝试没有跨段 `trajectory_ingest`；只用该次
+`attempt_path` 作 `md_analysis_aimd` 的项目根。优先读取已核对来源的现有库；
+若需新导入，先获确认，再将原 `ingest_segment` 单独传入 `ingest.segments`。
+从库的 `last_step` 倒查 `frame`，核对原生步号、同帧坐标、能量和逐原子力；
+缺项就退到更早的完整帧并说明差异。勿用日志末尾未评估的试探坐标，
+勿把电子 SCF 收敛当成几何优化收敛。
 
 For an unindexed CP2K or PWscf attempt, supply a new project task ID and the exact
 native run ID. A verified start identity binds the task to the run. An absent

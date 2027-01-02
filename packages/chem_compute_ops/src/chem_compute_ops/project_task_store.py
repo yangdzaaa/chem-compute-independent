@@ -523,13 +523,14 @@ def _task_next_call(record: JsonDict, action: str, *, stop_after: str | None) ->
             "tool": "chem_compute_project_submit",
             "arguments": {**arguments, "engine": engine, "execute": False, "expected_input_identity": pin},
         }
-    if action in {"collect", "analyze"} and engine == "md" and context.get("aimd_run_id"):
+    if action in {"collect", "analyze", "review"} and engine == "md" and context.get("aimd_run_id"):
         # Reopen the native archive, not a new calculation or a guessed file list.
         # Status checks current files; compare its receipt to the saved observation.
         observation = record.get("last_observation") or {}
         collection = (observation.get("monitor") or {}).get("collection") or {}
         digest = observation.get("receipt_sha256")
-        if (collection.get("status") != "verified_local_outputs"
+        expected = "partial_optimization" if action == "review" else "verified_local_outputs"
+        if (collection.get("status") != expected
                 or (record.get("last_observation_attempt") or {}).get("retained_previous")
                 or not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest)):
             return None

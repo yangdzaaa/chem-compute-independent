@@ -499,6 +499,13 @@ class ProjectApplication:
             if observed.get("ingest_segment") and lifecycle in {"completed", "stopped"}:
                 collection = "verified_local_outputs"
                 next_action = "analyze" if collected else "collect"
+            elif (lifecycle == "failed" and observed.get("ingest_segment")
+                  and (progress or {}).get("optimization_converged") is False
+                  and self._latest_valid_step(progress)):
+                # A failed optimization can have evaluated frames, but is not
+                # eligible for normal collection or a converged geometry.
+                collection = "partial_optimization"
+                next_action = "review"
             elif lifecycle in {"uncertain", "unknown"}:
                 next_action = "monitor"
             elif lifecycle in {"output_unverified", "evidence_changed"}:
@@ -613,6 +620,9 @@ class ProjectApplication:
                     and state != "evidence_changed" else {})
         if observed.get("parsed_trajectory") and state != "evidence_changed":
             progress["parsed_trajectory"] = observed["parsed_trajectory"]
+        if (state == "failed" and observed.get("task") == "optimization"
+                and ((observed.get("inspection") or {}).get("log") or {}).get("optimization_termination") == "step_limit"):
+            progress["optimization_converged"] = False
         failure = observed.get("failure") or observed.get("diagnostic")
         result = {
             **observed,

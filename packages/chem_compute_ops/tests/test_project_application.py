@@ -687,6 +687,40 @@ def test_reopen_verified_native_snapshot_offers_only_bound_status(application):
     assert reopened.call("tasks", query)["task"].get("next_call") != card["next_call"]
 
 
+def test_reopen_step_limited_optimization_reviews_evaluated_frames_before_retry(application):
+    _, runtime, root, _ = application
+    app = ProjectApplication(root, engines=build_project_engines(runtime))
+    args = {"task_id": "surface", "engine": "md", "backend": "local", "aimd_run_id": "relax",
+            "execute": True}
+    snapshot = {"status": "failed", "state": "failed", "engine": "qe", "task": "optimization",
+                "input_sha256": "b" * 64, "receipt_sha256": "a" * 64, "exit_code": 3,
+                "inspection": {"log": {"optimization_termination": "step_limit"}},
+                "ingest_segment": {"path": "stdout.log"},
+                "parsed_trajectory": {"last_native_step": 0, "scf": {"converged": 1}, "force_frames": 1}}
+    with task_integrations_scope(TaskIntegrations(monitor_engine=lambda _: snapshot)):
+        observed = app.call("monitor", args)
+    monitor = observed["monitor"]
+    assert monitor["lifecycle"] == "failed"
+    assert monitor["latest_valid_step"]["value"] == 0
+    assert monitor["convergence"]["status"] == "not_converged"
+    assert monitor["collection"]["status"] == "partial_optimization"
+    reopened = ProjectApplication(root, engines=build_project_engines(runtime))
+    query = {"task_id": "surface"}
+    card = reopened.call("tasks", query)["task"]
+    assert card["stage"] == "failed" and card["next_action"] == "review"
+    assert card["next_call"]["arguments"]["arguments"] == {
+        "operation": "status", "project_root": str(root), "run_id": "relax", "attempt": 1,
+    }
+    assert card["next_call"]["compare_receipt_sha256"] == snapshot["receipt_sha256"]
+    snapshot.pop("ingest_segment")
+    snapshot.pop("inspection")
+    with task_integrations_scope(TaskIntegrations(monitor_engine=lambda _: snapshot)):
+        unknown = app.call("monitor", args)
+    assert unknown["monitor"]["convergence"]["status"] == "unknown"
+    assert unknown["next_action"] == "recover"
+    assert "next_call" not in reopened.call("tasks", query)["task"]
+
+
 def test_unindexed_aimd_snapshot_is_bound_once_and_rejects_cross_task_reuse(application):
     app, _runtime, root, _ = application
     snapshot = {"status": "partial", "state": "exit_unconfirmed", "engine": "cp2k", "input_sha256": "c" * 64,
