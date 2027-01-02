@@ -55,9 +55,19 @@ Use the database task reference returned by MCP for continuation and audit. Quer
 
 问“收过哪些”时，用 `chem_compute_project_tasks` 的 `view="results"`、`job_ids` 查历史回执。`review.collection.missing=[]` 不保证今天文件还在。同号多项按 `job_matches` 的站点、工作目录和任务号区分，不能默认选最新。
 
-问“只补缺件、保留改动”时，按确认的 `task_ids` 复查，把 `review.collection.inspect_fields` 原样作为 `fields`。有完整归档的任务须同时取 `["collection_repair","collection_repair.local_files"]`；仅父字段不比对内容，预览仍是原清单。中断未收齐时沿用该项自己的检查字段，不套用完整归档的规则。
+要判断上批优化能否接单点，先在已确认的项目用 `view="results"` 按批次标签或已知任务号核对范围；范围不明先确认，不默认取最新一批。`accepted`、`done` 都是历史记录，不说明当前文件齐全。只查状态时不要补收、推进或提交。
 
-核对 `collection_repair.local_files`。改名也会使原路径显示 `missing`，先确认有无移走的原件；`changed`、`size_changed` 保留本地修改，`unverified` 先查证。只用这次核对返回的 `collection_repair.preview` 预览缺件，保留作业和文件摘要。未返回预览就不要用旧请求替代。预览不查远端、也不传文件；恢复后再核对原清单，历史分析不代表当前副本。
+按各项的 `review.collection.inspect_fields` 分组，原样作为 `fields`，用已确认的 `task_ids` 复查。有完整归档的任务须同时取 `["collection_repair","collection_repair.local_files"]`；仅父字段不比对内容，预览仍是原清单。中断未收齐时沿用该项自己的检查字段，不套用完整归档的规则。
+
+例如，对照两项已收回的优化（换成实际任务号，沿用已确认的项目根）：
+
+```json mcp=chem_compute_project_tasks case=check_relaxation_copies
+{"view":"results","task_ids":["relax-a","relax-b"],"fields":["collection_repair","collection_repair.local_files"]}
+```
+
+`local_digests_match` 只表示已收文件匹配；需用原任务的 `chem_compute_project_vasp_assess` 只读核对末步和当前输入，才能列作下一阶段预览候选。无原清单不能确认未变。
+
+要只补缺件、保留改动，核对 `collection_repair.local_files`。改名也会使原路径显示 `missing`，先确认有无移走的原件；`changed`、`size_changed` 保留本地修改，`unverified` 先查证。只用这次核对返回的 `collection_repair.preview` 预览缺件，保留作业和文件摘要。未返回预览就不要用旧请求替代。预览不查远端、也不传文件；恢复后再核对原清单，历史分析不代表当前副本。
 
 **目录搬家时先核对副本，不要改补收目标。** 在同一项目用 `view="results", job_ids=["981"], fields=["task_record_ref","metrics","analysis_id"]` 查原作业（换成实际编号）。同号有歧义时按上文选定单项再取引用。读上次已记录的能量只看该次 `metrics` 和 `analysis_id`，不用重收或重解析。
 

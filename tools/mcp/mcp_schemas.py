@@ -428,7 +428,7 @@ _DISCOVERY_HINTS = {
         "作业排队原因: 等待原因汇总看 pending_reasons。"
     ),
     "chem_compute_project_tasks": (
-        "任务未收齐或还没收完 view=results: next_call/review。比吸附能 vasp_adsorption_run。PySCF 原件另核。缺件 vasp_evidence。"
+        "未收齐view=results:next_call。查替换 inspect_fields。缺件vasp_evidence。吸附能vasp_adsorption_run。PySCF 原件另核。"
     ),
     "chem_compute_project_collect": (
         "结果没收齐时接着收取或断点补收: 先查任务卡, 按 next_call 原范围继续。"
