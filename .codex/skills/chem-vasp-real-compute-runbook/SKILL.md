@@ -806,7 +806,7 @@ Task-family additions:
 
 ### 只有一个覆盖态：还缺哪些吸附能参照？
 
-用 `vasp_real_adsorption_qualify`，给 `task_id`、`reference_review_only=true` 和单个 `slab_adsorbate` 对象（`run_label="slab_adsorbate"`、`task_id`、`output_directory`），可附已有参照目录，不填占位路径。先查 `observations` 的 `parser_blockers`、`endpoint_frame`、`energy_summary`；覆盖态整胞能量不是吸附能，末帧对应也不证明吸附位点。仅按已知分区给 `substrate_indices_1based`，`remaining_atoms` 仅是余下行的计量。先在已有记录中找 `missing_for_absolute` 的角色；已给目录但缺能量看 `supplied_without_energy`。核对相同基底、约束与弛豫口径、方法、采样和能量定义，明确来源、系数和自旋后再考虑是否缺计算。例如单个吸附 O 相对孤立 O 或相对 ½ O₂ 是不同问题；后者不能把 ½ 四舍五入或当作一整个 O₂ 传给下述整数份数入口。
+用 `vasp_real_adsorption_qualify`，给 `task_id`、`reference_review_only=true` 和单个 `slab_adsorbate` 对象（`run_label="slab_adsorbate"`、`task_id`、`output_directory`），可附已有参照目录，不填占位路径。先查 `observations` 的 `parser_blockers`、`endpoint_frame`、`energy_summary`；覆盖态整胞能量不是吸附能，末帧对应也不证明吸附位点。仅按已知分区给 `substrate_indices_1based`，`remaining_atoms` 仅是余下行的计量。先在已有记录中找 `missing_for_absolute` 的角色；已给目录但缺能量看 `supplied_without_energy`。核对相同基底、约束与弛豫口径、方法、采样和能量定义，明确来源、系数和自旋后再考虑是否缺计算。例如单个吸附 O 相对孤立 O 或相对 ½ O₂ 是不同问题；后者应在确认氧库后显式指定半份 O₂，不得取整。
 
 有一批已回收目录时，在上述只读请求中同时给 `substrate_indices_1based` 和 `clean_search_root`（明确授权的本地归档根）。查看 `clean_search.rows`，只按同胞、起始基底位点与 Direct 自由度、XML 实测网格及偏移初筛；小位移可能需要人工核对，不能依同元素序号配对。`candidate` 不是已确认裸面；核对来源、方法与收敛后才可显式指定 `clean_slab`，不按最低总能选择。仅查深度 0–5 的任务目录，发现超过 500 个请缩小范围；最多检查前 24 个，见 `truncated`、`reason` 和逐项目 `unresolved`。缺项不证明档案不存在。
 
@@ -826,7 +826,9 @@ Replace every role's directory, task and execution references, and both hashes f
 
 一份覆盖晶胞若对应多份同一孤立参考，在顶层显式给出 `isolated_reference_units=N`，默认 1。先核对元素计量 `covered = clean + N × isolated`。报告的 `adsorption_energy_ev` 是整胞电子能差 `Ecovered - Eclean - N × Eisolated`，`adsorption_energy_ev_per_reference_unit` 再除以 N。仅当孤立参考恰为一个分子时，后一项才是每分子值；这不是相邻覆盖度的微分吸附能。能量取电子自由能 TOTEN 或 XML 的 e_fr_energy，不含振动及标准态修正。
 
-对 O* 和 OH* 等不同组成，若基底、方法、晶胞及约束参照一致，可共用同一裸面；两套三项分别提供各自的孤立参考。查看 `surface_comparison.reference_review.same_clean_task_and_artifacts`，同元素数或同能量不代表同一次裸面计算。单项 `report.reference_balance`、数组行和 CSV 的 `residual_atoms` 是每胞“覆盖 − 裸面 − N × 孤立”的有符号元素计数。OH* 错用 O 参考会剩 H:+1；O* 用 O₂ 时 `units_for_atom_balance="1/2"` 仅为配平提示，此入口只接受正整数份完整参考，不能取整或把 O₂ 自动改成 O。
+对 O* 和 OH* 等不同组成，若基底、方法、晶胞及约束参照一致，可共用同一裸面；两套三项分别提供各自的孤立参考。查看 `surface_comparison.reference_review.same_clean_task_and_artifacts`，同元素数或同能量不代表同一次裸面计算。单项 `report.reference_balance`、数组行和 CSV 的 `residual_atoms` 是每胞“覆盖 − 裸面 − N × 孤立”的有符号元素计数。OH* 错用 O 参考会剩 H:+1；O* 用 O₂ 时 `units_for_atom_balance="1/2"` 仅为配平提示，不能取整或把 O₂ 自动改成 O。
+
+单项三目录分析的顶层 `isolated_reference_units` 也可用正有理数文本（分子和分母各 1–6 位正整数），不接受浮点数 0.5；数组和覆盖度比较仍只接受正整数份数。单个 O* 对孤立 O 指定原子档案及 `N=1`，对 O₂ 则指定分子档案及 `"isolated_reference_units":"1/2"`，分别声明 `reference_state_ref` 并核对方法、自旋和原始证据。若三项能量合成示例为覆盖 −106、裸面 −100、孤立 O −4（或 O₂ −10）eV，按 `energy_basis.formula` 分别得 −2 和 −1 eV/覆盖胞。后者除以 ½ 得 −2 eV/完整 O₂，不能当作每个吸附 O 的值。差别来自氧库定义，不是位点改变。缺参照声明时只读已有总能，不替用户指定来源。
 
 同一裸面上 O* → OH* 每胞若多一个 H，先指定 H 的来源。若明确用 H₂，电子反应能为 E(OH*) − E(O*) − ½ E(H₂)；裸面抵消，只需另有同方法的 H₂ 参考。分别用孤立 OH 和 O 得出的两个吸附能之差还含 E(O) − E(OH)，并非这条加氢反应。勿把 TOTEN 当作含振动、温度、标准态或电位修正的反应自由能。不同参考的两项可分开读，先查 `surface_comparison.status` 而非顶层状态。
 

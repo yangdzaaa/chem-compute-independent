@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 from collections import Counter
 from fractions import Fraction
+from typing import Annotated
 
 from chem_compute_core.contracts import (
     AnalysisResult,
@@ -30,7 +31,10 @@ class VaspRealAdsorptionAnalysisRequest(BaseModel):
     clean_slab: VaspRealOutputPackage
     isolated_adsorbate: VaspRealOutputPackage
     slab_adsorbate: VaspRealOutputPackage
-    isolated_reference_units: int = Field(default=1, strict=True, ge=1, le=1_000_000)
+    isolated_reference_units: (
+        Annotated[int, Field(strict=True, ge=1, le=1_000_000)]
+        | Annotated[str, Field(strict=True, max_length=13, pattern=r"^[1-9][0-9]{0,5}/[1-9][0-9]{0,5}$")]
+    ) = 1
     reference_state_ref: str | None = Field(default=None, min_length=1)
     method_profile_ref: str | None = Field(default=None, min_length=1)
     structure_package_ref: str | None = Field(default=None, min_length=1)
@@ -172,7 +176,7 @@ def build_vasp_adsorption_energy_fixture_analysis(
     )
 
 
-def _reference_balance(compositions: dict[str, Counter[str]], units: int) -> dict[str, object]:
+def _reference_balance(compositions: dict[str, Counter[str]], units: int | str) -> dict[str, object]:
     """Explain the signed cell balance without choosing a chemical reservoir."""
     missing = {"clean_slab", "slab_adsorbate", "isolated_adsorbate"} - compositions.keys()
     if missing - {"isolated_adsorbate"}:
@@ -189,15 +193,16 @@ def _reference_balance(compositions: dict[str, Counter[str]], units: int) -> dic
         }
     gas = compositions["isolated_adsorbate"]
     residual = excess.copy()
-    residual.subtract({element: count * units for element, count in gas.items()})
+    coefficient = Fraction(units)
+    residual.subtract({element: count * coefficient for element, count in gas.items()})
     report: dict[str, object] = {
         "status": "mismatch" if any(residual.values()) else "balanced",
         "covered_minus_clean_atoms": added,
         "isolated_atoms_per_unit": dict(gas),
         "declared_units": units,
-        "residual_atoms": {k: v for k, v in residual.items() if v},
+        "residual_atoms": {k: int(v) if v.denominator == 1 else str(v) for k, v in residual.items() if v},
         "scope": "Atom counts per cell: covered minus clean minus declared units of isolated reference. "
-                 "Positive = excess on covered side. One isolated reference, positive integer units only.",
+                 "Positive = excess on covered side. One isolated reference, exact signed balance.",
     }
     if report["status"] == "mismatch":
         ratios = {Fraction(excess[k], n) for k, n in gas.items() if n}
@@ -209,7 +214,7 @@ def _reference_balance(compositions: dict[str, Counter[str]], units: int) -> dic
             report["next_check"] = (
                 "Check the declared isolated_reference_units; atom balance does not identify the molecule."
                 if ratio.denominator == 1 else
-                "Fractional coefficient: use a separately balanced reaction, not rounded isolated_reference_units."
+                "Confirm the reservoir first. Only a single three-run analysis accepts an explicit fraction; never round."
             )
         else:
             report["next_check"] = (
@@ -301,7 +306,8 @@ def analyze_vasp_real_adsorption_outputs(
             inputs_verified = False
             blockers.append(f"{name}:structure_hash_mismatch")
 
-    if request.reference_state_ref is None:
+    if not (request.reference_state_ref or "").strip():
+        inputs_verified = False
         blockers.append("reference_state_required")
     if request.method_profile_ref is None:
         blockers.append("method_profile_required")
@@ -316,6 +322,7 @@ def analyze_vasp_real_adsorption_outputs(
     if not request.kpoint_density_ok:
         blockers.append("kpoint_density_not_proven")
     units = request.isolated_reference_units
+    coefficient = Fraction(units)
     balance = _reference_balance(compositions, units)
     if balance["status"] == "unavailable":
         inputs_verified = False
@@ -339,7 +346,7 @@ def analyze_vasp_real_adsorption_outputs(
         adsorption_energy = (
             _require_energy(energies["slab_adsorbate"])
             - _require_energy(energies["clean_slab"])
-            - units * _require_energy(energies["isolated_adsorbate"])
+            - coefficient * _require_energy(energies["isolated_adsorbate"])
         )
         if not math.isfinite(adsorption_energy):
             adsorption_energy = None
@@ -383,7 +390,15 @@ def analyze_vasp_real_adsorption_outputs(
         "reference_balance": balance,
         "energy_convention": "electronic_free_energy_TOTEN_or_e_fr_energy",
         "adsorption_energy_ev": adsorption_energy,
-        "adsorption_energy_ev_per_reference_unit": adsorption_energy / units if adsorption_energy is not None else None,
+        "adsorption_energy_ev_per_reference_unit": (
+            adsorption_energy / coefficient if adsorption_energy is not None else None
+        ),
+        "energy_basis": {
+            "formula": f"E(slab_adsorbate) - E(clean_slab) - ({units}) * E(isolated_adsorbate)",
+            "adsorption_energy_ev": "eV per covered cell",
+            "adsorption_energy_ev_per_reference_unit": "eV per whole isolated reference cell, not per adsorbed atom",
+            "scope": "Declared reservoir and spin state require independent confirmation. No thermal corrections.",
+        },
         "force_values_ev_per_ang": force_values,
         "force_threshold_ev_per_ang": request.force_threshold_ev_per_ang,
         "structure_hashes": structure_hashes,

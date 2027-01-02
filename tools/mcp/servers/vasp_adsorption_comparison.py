@@ -503,7 +503,7 @@ def review_references(arguments: JsonDict) -> JsonDict:
                    "atom counts alone do not determine reference species. Reuse compatible records "
                    "before considering missing calculations.",
         scope="Raw per-cell observations, not a site assignment or reference validation. The three-run "
-              "route uses covered - clean - n isolated with positive integer n, electronic TOTEN or "
+              "route uses covered - clean - n isolated with positive integer or explicit rational n, TOTEN or "
               "e_fr_energy only. Do not mix sigma->0 or entropy-free values, round fractional coefficients "
               "or infer thermochemical free energies. Missing roles mean not supplied, not absent on disk.",
         publication_ready=False, can_promote_to_success=False, can_promote_to_claim_evidence=False,

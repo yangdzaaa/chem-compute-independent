@@ -2574,6 +2574,14 @@ def _surface_option(schema: JsonDict) -> JsonDict:
     pair = {**series, "minItems": 2, "maxItems": 2}
     return dict(schema, required=["task_id", "slab_adsorbate"], properties={
         **properties, "compare_surface": other,
+        "isolated_reference_units": {
+            "oneOf": [properties["isolated_reference_units"], {
+                "type": "string", "maxLength": 13, "pattern": "^[1-9][0-9]{0,5}/[1-9][0-9]{0,5}$",
+            }],
+            "description": "Units of the declared isolated cell per covered cell. A single three-run analysis "
+                           "also accepts explicit positive rational text (e.g. 1/2); never infer or round. "
+                           "Series counts remain positive integers.",
+        },
         "clean_search_root": {
             "type": "string", "minLength": 1,
             "description": "Only with reference_review_only and substrate_indices_1based. Read a local archive "
@@ -2602,7 +2610,10 @@ def _surface_option(schema: JsonDict) -> JsonDict:
         "substrate_indices_1based": {"type": "array", "items": {"type": "integer", "minimum": 1},
                                     "minItems": 1, "uniqueItems": True},
     }, allOf=[{"if": {"required": ["clean_search_root"]},
-               "then": {"required": ["reference_review_only", "substrate_indices_1based"]}}],
+               "then": {"required": ["reference_review_only", "substrate_indices_1based"]}},
+              {"if": {"required": ["isolated_reference_units"],
+                      "properties": {"isolated_reference_units": {"type": "string"}}},
+               "then": {"properties": {"slab_adsorbate": {"type": "object"}, "compare_surface": False}}}],
         oneOf=[
         {"required": schema["required"],
          "not": {"anyOf": [{"required": [key]} for key in (

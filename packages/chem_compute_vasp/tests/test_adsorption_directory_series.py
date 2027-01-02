@@ -992,3 +992,42 @@ def test_clean_search_is_a_bounded_basis_screen_not_an_energy_ranking(tmp_path):
         (d / "INCAR").touch()
     limited = _call(req)["clean_search"]
     assert limited["truncated"] and len(limited["rows"]) == limited["inspection_limit"] < limited["discovered"]
+
+
+def test_single_reference_fraction_balances_atoms_without_counting_half_a_site(tmp_path):
+    from jsonschema import ValidationError
+
+    args = _series(tmp_path)
+    one = args["slab_adsorbate"][0]
+    cell = {k: v for k, v in one.items() if k not in ("isolated_reference_units", "adsorbed_faces")}
+    # Synthetic Pt + O*, with a separately supplied whole O2 record.
+    gas = _write_run(tmp_path, "oxygen", -3, atoms=(1, 2))
+    isolated = dict(args["isolated_adsorbate"], output_directory=str(gas), expected_atom_count=2)
+    for role in (cell, isolated):
+        for name in ("POSCAR", "CONTCAR"):
+            path = Path(role["output_directory"]) / name
+            text = path.read_text().replace("Pt C\n1 1", "Pt O\n1 1").replace("C O\n1 1", "O\n2")
+            path.write_text(text)
+            role["expected_" + name.lower() + "_sha256"] = sha256(path.read_bytes()).hexdigest()
+    req = dict(args, slab_adsorbate=cell, isolated_adsorbate=isolated, reference_state_ref="synthetic.O2",
+               isolated_reference_units="1/2")
+    report = _call(req)["report"]
+    assert report["reference_balance"]["status"] == "balanced"
+    assert report["reference_balance"]["covered_minus_clean_atoms"] == {"O": 1}
+    assert report["adsorption_energy_ev"] == pytest.approx(-0.6)
+    assert report["adsorption_energy_ev_per_reference_unit"] == pytest.approx(-1.2)
+    assert "(1/2)" in report["energy_basis"]["formula"]
+    mismatch = _call(dict(req, isolated_reference_units="1/3"))["report"]
+    assert mismatch["reference_balance"]["residual_atoms"] == {"O": "1/3"}
+    assert mismatch["adsorption_energy_ev"] is None
+    unnamed = _call({k: v for k, v in req.items() if k != "reference_state_ref"})["report"]
+    assert unnamed["energy_terms_ev"] == report["energy_terms_ev"] and unnamed["adsorption_energy_ev"] is None
+    server = load_chem_mcp_server()
+    [spec] = server.chem_compute_list_tools(
+        {"server": "vasp", "tool": "vasp_real_adsorption_qualify", "detail": "input"}
+    )["tools"]
+    for invalid in ("1/0", "-1/2", "1.0/2", "1" * 100 + "/2", .5):
+        with pytest.raises(ValidationError):
+            validate(dict(req, isolated_reference_units=invalid), spec["inputSchema"])
+    with pytest.raises(ValidationError):
+        validate(dict(args, slab_adsorbate=[dict(one, isolated_reference_units="1/2")]), spec["inputSchema"])
