@@ -435,7 +435,9 @@ def _ase_label_properties(line):
     # ExtXYZ names the array "forces"; writers may use that literal prefix.
     # Check every supplied declaration, not just the first matching spelling.
     conventions["forces_unit"] = conventions["forces_units"] = conventions["force_unit"]
-    conventions.update(scf_status={"converged"}, electronic_converged={"true", "1"})
+    # scf is the native AIMD frame spelling. Do not confuse it with the
+    # source_scf of an earlier trajectory that supplied only the geometry.
+    conventions.update(scf={"converged"}, scf_status={"converged"}, electronic_converged={"true", "1"})
     for key, allowed in conventions.items():
         if key in info:
             value = str(info[key]).casefold().replace(" ", "").replace("å", "angstrom")

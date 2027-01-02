@@ -1043,7 +1043,10 @@ def screening(data):
     # Keep the sampling frame and cost denominator fixed. A failed reference
     # is missing evidence, not a scientifically invalid structure.
     invalid_labels = {
-        r["candidate_id"] for r in rows if r.get("valid") is not None and reference_exclusion(r)
+        r["candidate_id"] for r in rows
+        if r.get("valid") is not None and (
+            reference_exclusion(r) or _dft_convergence_issue(r, endpoint=r.get("endpoint") is True)
+        )
     }
     if invalid_labels:
         rows = [

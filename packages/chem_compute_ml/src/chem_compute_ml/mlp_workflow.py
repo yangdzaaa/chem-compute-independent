@@ -99,7 +99,7 @@ from chem_compute_ml.mlp_relaxation_seed import (
 
 VERSION = "chem.compute.ml.mlp-workflow.v1"
 OPERATION_REVISION = 14
-AIMD_IMPORT_REVISION = 18
+AIMD_IMPORT_REVISION = 19
 GENERATION_COMPARISON_REVISION = 3
 MAX_ARTIFACT_BYTES = 24_000_000
 MAX_CACHED_INSPECTION_BYTES = 1_048_576
@@ -1796,6 +1796,9 @@ def run_mlp_workflow(arguments, *, project: Path):
             request_data["ase_label_revision"] = 9
         if any(b"move_mask" in sources[ref].lower() for ref in ase_files):
             request_data["ase_label_revision"] = 10
+        if any(b"scf" in sources[ref] for ref in ase_files):
+            # Earlier receipts did not check a native scf declaration.
+            request_data["ase_label_revision"] = 11
         if isinstance(operation, EvaluateOperation) and operation.previous_evaluation:
             request_data["generation_comparison_revision"] = GENERATION_COMPARISON_REVISION
         if isinstance(operation, ScoreOperation):

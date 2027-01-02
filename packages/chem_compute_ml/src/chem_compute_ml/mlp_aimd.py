@@ -298,7 +298,10 @@ def import_aimd_labels(
         ):
             raise MlpError("aimd_frame_identity_mismatch", frame_id)
         if (
+            # Only the label calculation supplies training targets. A stopped
+            # source trajectory may still have a valid fresh single point.
             label["scf_status"] != "converged"
+            or label.get("scf", "converged") != "converged"
             or label.get("electronic_converged", True) is not True
             or label["method_ref"] != report["method_ref"]
             or label["energy_kind"] != report["energy_kind"]
