@@ -318,3 +318,42 @@ def test_fractional_allocation_requires_consistent_pre_attribution_evidence():
                    scheduler_receipt=dict(receipt, JobState="RUNNING", ElapsedRaw=None))
     costs = evaluate_efficiency([partial], dict(closed=True, focus_system_ids=["a"]))
     assert costs["focused_attempts"]["a"]["cost_bounds"]["dft_core_hours"] == [0.75, None]
+
+
+def test_intact_target_counts_only_the_matching_endpoint_not_the_dissociated_branch():
+    def endpoint(changed):
+        return dict(
+            original_species_status="changed" if changed else "declared_checks_passed",
+            retain_original_label=not changed,
+            original_species_metric_eligible=not changed,
+            project_original_species_metric_eligible=not changed,
+            endpoint_identity=dict(
+                classification="dissociation" if changed else "intact",
+                changes=["dissociation"] if changed else [], evidence_gaps=[],
+                geometry_blockers=["chemical_bond_changed:2:3"] if changed else [],
+                original_species_status="changed" if changed else "declared_checks_passed",
+                retain_original_label=not changed,
+            ),
+        )
+
+    # Both attempts delivered converged energies. The second broke the N-O bond.
+    intact = dict(TASK, intact_target=True, **endpoint(False))
+    other = dict(TASK, intact_target=True, task_id="split", system_id="second", result_id="other")
+
+    def check(**evidence):
+        return evaluate_efficiency([intact, {**other, **evidence}], {"closed": True})
+
+    for conflict in (endpoint(True), dict(endpoint(True), identity_retained=True),
+                     dict(endpoint(False), identity_retained=False),
+                     dict(identity_retained=True, scientific_assessment=endpoint(True))):
+        report = check(**conflict)
+        assert report["unique_valid"] == 1 and report["pending_outcomes"] == 0
+        assert report["dft_core_hours_per_valid"] == 2
+        assert report["P_first"]["final_rate"] == 0.5
+    for gap in ({}, dict(original_species_status="not_evaluated", identity_retained=True),
+                dict(endpoint(False), project_original_species_metric_eligible=False)):
+        report = check(**gap)
+        assert report["unique_valid"] == 1 and report["pending_outcomes"] == 1
+        assert report["P_first"]["final_rate"] is None
+    assert check(identity_retained=True)["unique_valid"] == 2
+    assert check(intact_target=False, **endpoint(True))["unique_valid"] == 2

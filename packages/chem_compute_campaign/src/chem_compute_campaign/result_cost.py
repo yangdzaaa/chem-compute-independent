@@ -13,6 +13,7 @@ from typing import TypedDict, TypeGuard
 
 from chem_compute_core.energy_evidence import (
     energy_evidence_issue,
+    energy_source_layers,
     same_evidence_value,
     species_metric_issue,
 )
@@ -512,9 +513,27 @@ def _decision(row: Mapping[str, object], *, default_state: str = "unknown") -> b
         return None
     if state in OPEN_STATES:
         return None
-    if row.get("identity_retained") is False and row.get("intact_target") is True:
-        return False
     accepted = row.get("accepted")
+    if row.get("intact_target") is True:
+        # A positive manual label cannot override a changed endpoint. Only
+        # inspect this observation, not sibling branches or historical attempts.
+        layers = energy_source_layers(row)
+        for source in layers:
+            endpoint = source.get("endpoint_identity")
+            for evidence in (source, endpoint):
+                if isinstance(evidence, Mapping) and (
+                    evidence.get("identity_retained") is False
+                    or evidence.get("retain_original_label") is False
+                    or evidence.get("original_species_status") == "changed"
+                    or evidence.get("dissociated") is True
+                    or evidence.get("classification") == "dissociation"
+                ):
+                    return False
+        if accepted is True and (
+            species_metric_issue(row)
+            or not any(s.get("identity_retained") is True or "endpoint_identity" in s for s in layers)
+        ):
+            return None
     return accepted if type(accepted) is bool else None
 
 
