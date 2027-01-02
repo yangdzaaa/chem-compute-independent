@@ -328,9 +328,14 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     stability = identity or (not minima and _vibration_stability_review(question))
     scan = next((k for k in ("scan_barrier", "scan_minimum", "scan_ts_candidate") if k in plan.research_task_kinds), None)
     reuse = "conformer_reuse" in plan.research_task_kinds
-    irc = "transition_state_irc" in plan.research_task_kinds and re.search(
+    candidate_sources = request.available_resources.get("local_outputs")
+    candidate_gap = (isinstance(candidate_sources, dict) and set(candidate_sources) == {"reactant", "product", "ts"}
+                     and "transition_state_irc" in plan.research_task_kinds
+                     and re.search(r"能垒|势垒|电子能差|\bbarriers?\b", question)
+                     and not _new_quantum_run_requested(question))
+    irc = candidate_gap or ("transition_state_irc" in plan.research_task_kinds and re.search(
         r"连[接的到着]|通向|端点|两端|终点|哪.+产物|\b(?:connects?|endpoints?|leads? to)\b", question,
-    )
+    ))
     kind = ("transition_state_irc" if irc else "conformer_reuse" if reuse else "quantum_output_analysis" if stability or inventory else
             scan or "spectroscopy")
     if (request.steps or request.recipe_id or request.materials or plan.steps or plan.blockers
@@ -342,7 +347,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     if not isinstance(sources, dict) or not 1 <= len(sources) <= 100:
         return None
     shared_irc = irc and (len(sources) == 1 or set(sources) == {"irc", "reactant", "product"})
-    if irc and not shared_irc and set(sources) != {"forward", "reverse", "reactant", "product"}:
+    if irc and not shared_irc and not candidate_gap and set(sources) != {"forward", "reverse", "reactant", "product"}:
         return None
     batch = len(sources) > 1
     if ((scan or imaginary) and batch) or (stability and len(sources) != 2):
@@ -645,6 +650,23 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     if irc:
         if len({r["engine"] for r in routes.values()}) != 1 or len({Path(p) for p in sources.values()}) != len(sources):
             return None
+        if candidate_gap:
+            return {
+                "server": "visualization", "tool": "visualization_molecular_analysis",
+                "independent_sources": routes, "comparison_performed": False,
+                "summary_request": {"operation": "output_summaries", "parameters": {
+                    "sources": list(routes.values()), "include_thermal_sources": True,
+                }},
+                "reaction_template": {"operation": "reaction_free_energies", "engine": routes["ts"]["engine"],
+                                      "parameters": {"reactions": [dict(label="candidate", reactants={"reactant": 1},
+                                                                         products={"product": 1}, ts="ts")]}},
+                "next_action": (
+                    "先调 summary_request,核实末态、唯一虚频及原子映射。用 thermal_source 固定各自来源,"
+                    "按原计算补 reaction_template 的 species、方法、基组、介质、温度和标准态。"
+                    "缺 IRC 时不填 irc,路径仍 blocked。仅看 candidate_electronic_differences 的候选 TS 减各极小值,"
+                    "不是活化自由能。核实虚频方向,查双向 IRC 和两端优化极小值后再确认连接性。"
+                ),
+            }
         if shared_irc:
             if next(iter(routes.values()))["engine"] != "gaussian":
                 return None

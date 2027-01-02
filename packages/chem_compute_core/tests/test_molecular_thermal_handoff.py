@@ -11292,3 +11292,56 @@ def test_research_formic_gas_and_ddcosmo_gaps_share_frames_and_sign(analysis):
     path.write_text(path.read_text().replace("basis = 6-31g*", "basis = sto-3g"))
     gas[a]["expected_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
     assert call(**args)["blockers"] == ["pyscf_printed_gas_rhf_model_required"]
+
+@pytest.mark.parametrize("engine", ["gaussian", "orca"])
+def test_candidate_electronic_differences_do_not_promote_a_missing_path(analysis, engine):
+    from packages.chem_compute_ops.tests.test_molecular_reactions import batch
+
+    root, call = analysis
+    params = batch(root, engine)["parameters"]
+    params.pop("reactions")
+    species = params["species"]
+    species["reactant"]["conformers"].pop()
+    del species["ts"]["conformers"][0]["irc"]
+    files = {role: role + ".out" for role in species}
+    for role, energy in {"reactant": "-112.50", "product": "-112.51", "ts": "-112.47"}.items():
+        path = root / files[role]
+        text = path.read_text().replace("-112.5\n", energy + "\n")
+        if engine == "orca":
+            text = text.replace("THE OPTIMIZATION", "*** SCF CONVERGED AFTER 6 CYCLES ***\nTHE OPTIMIZATION")
+            text = text.replace(f"FINAL SINGLE POINT ENERGY {energy}\n", "").replace(
+                "VIBRATIONAL FREQUENCIES", "FINAL ENERGY EVALUATION AT THE STATIONARY POINT\n"
+                f"FINAL SINGLE POINT ENERGY {energy}\nOPTIMIZATION RUN DONE\nVIBRATIONAL FREQUENCIES")
+            text = text.replace("def2-SVP\n", "def2-SVP OptTS Freq\n" if role == "ts" else "def2-SVP Opt Freq\n")
+        path.write_text(text)
+    plan = call(tool="chem_compute_research_orchestrate", research_question="两个极小值和一个候选过渡态,没做 IRC,能先看电子能垒吗?",
+                available_resources={"local_outputs": files}, execute=True)
+    handoff = plan["analysis_handoff"]
+    assert not plan["side_effects_executed"] and "双向" in handoff["next_action"]
+    request = handoff["reaction_template"]
+    request["parameters"].update(params)
+
+    def review():
+        report = call(**handoff["summary_request"])
+        assert all("thermal_source" in r for r in report["rows"]), [r.get("reason") for r in report["rows"]]
+        sources = {r["path"]: r["thermal_source"] for r in report["rows"]}
+        for role, name in files.items():
+            species[role]["conformers"][0].update(sources[name])
+        result = call(**request)
+        reaction, = result["reactions"]
+        assert result["status"] == reaction["status"] == "blocked"
+        assert "forward_barrier_kj_mol" not in reaction and "reverse_barrier_kj_mol" not in reaction
+        return reaction, result["conformers"][-1]
+
+    row, ts = review()
+    assert ts["reason"] == "ts_irc_missing" and "IRC" in ts["next_action"]
+    gap = row["candidate_electronic_differences"]
+    assert gap["imaginary_cm1"] == [-100] and not gap["connectivity_verified"]
+    assert gap["sources"]["ts"]["sha256"] == ts["sha256"]
+    # Differences of printed E, not the different 0.02/0.03 Ha Gibbs gaps.
+    assert gap["ts_minus_minimum_kj_mol"] == pytest.approx({"reactant": 78.76499, "product": 105.01999})
+    path = root / "ts.out"
+    original = path.read_text()
+    for bad in (original.replace("-100", "100"), original.replace("def2-SVP", "def2-TZVP")):
+        path.write_text(bad)
+        assert "candidate_electronic_differences" not in review()[0]

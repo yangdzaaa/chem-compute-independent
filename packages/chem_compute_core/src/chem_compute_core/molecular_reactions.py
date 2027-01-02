@@ -691,6 +691,35 @@ def _irc_sides(
     return bindings
 
 
+def _candidate_differences(row, left, right, ts, conformers):
+    """No IRC: expose only like-for-like stationary electronic readings, not a barrier."""
+    if list(left.values()) != [1] or list(right.values()) != [1]:
+        return
+    names = [next(iter(left)), next(iter(right)), ts]
+    members = [r for name in names for r in conformers if r["species"] == name]
+    if len(set(names)) != 3 or [r["species"] for r in members] != names:
+        return
+    a, b, saddle = members
+    if (saddle.get("reason") != "ts_irc_missing" or not all(r["status"] == "used" for r in (a, b))
+            or any(r["state"] != saddle["state"] or r["energy_scope"] != "molecular"
+                   or any(k in r for k in ("fragments", "single_point", "optimization")) for r in members)
+            or len({r["stationary_identity"] for r in members}) != 3):
+        return
+    # Only ignore job type, never dispersion, solvent or other model options.
+    routes = {" ".join(re.sub(r"(?i)(?<!\S)(?:opt(?:ts|=ts|=\(ts,calcfc\))?|freq)(?!\S)",
+                              "", r["route"]).casefold().split()) for r in members}
+    if len(routes) != 1:
+        return
+    row["candidate_electronic_differences"] = dict(
+        connectivity_verified=False, ts=ts, imaginary_cm1=saddle["imaginary_cm1"],
+        ts_minus_minimum_kj_mol={r["species"]: (saddle["electronic_hartree"] - r["electronic_hartree"]) * KJ
+                                 for r in (a, b)},
+        sources={r["species"]: dict(path=r["path"], sha256=r["sha256"], segment_index=r["segment_index"])
+                 for r in members},
+        limitation="Stationary electronic differences only; not activation free energies or a verified path.",
+    )
+
+
 def _reaction(row, reaction, species, ensembles, conformers):
     check_isotopes = any(
         "isotope_masses_amu" in species[name]
@@ -741,10 +770,12 @@ def _reaction(row, reaction, species, ensembles, conformers):
         ts = reaction["ts"]
         if (
             species[ts]["role"] != "ts"
-            or not ensembles[ts]["used"]
             or species[ts]["charge"] != charge
             or inventory(species[ts]) != atoms
         ):
+            raise ValueError("ts_unavailable_or_unbalanced")
+        if not ensembles[ts]["used"]:
+            _candidate_differences(row, left, right, ts, conformers)
             raise ValueError("ts_unavailable_or_unbalanced")
         row["irc_sides"] = _irc_sides(ts, left, right, conformers)
         names.add(ts)
@@ -1636,6 +1667,12 @@ def reaction_batch(engine, version, p, source, reader, *, resolve_task=None):
                     if "h_hartree" in row:
                         row["h_hartree"] += delta
                 if spec["role"] == "ts":
+                    if "irc" not in conf:
+                        row["next_action"] = (
+                            "Review the imaginary displacement, then check both IRC directions and match "
+                            "their optimized minima to the intended endpoints before claiming connectivity."
+                        )
+                        raise ValueError("ts_irc_missing")
                     path_parameters = {"spin_tolerance": p.get("spin_tolerance"), **conf["irc"]}
                     if expected_masses is not None:
                         if path_parameters.get("isotope_masses_amu", expected_masses) != expected_masses:
