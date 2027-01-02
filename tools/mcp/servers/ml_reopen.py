@@ -15,8 +15,10 @@ from chem_compute_ml.grouped_csv import (
     CsvReference,
     JoinedCsv,
     ProspectiveCandidate,
+    ProspectiveCsv,
     check_training_table,
     expand_pool,
+    prospective_csv_review,
     prospective_review,
 )
 from chem_compute_ml.grouped_parity import budget_guidance, grouped_parity
@@ -184,7 +186,7 @@ class GroupedParity(SavedRegression):
     expected_formula_sha256: str | None = Field(default=None, pattern="^[0-9a-f]{64}$")
     source_table: JoinedCsv | None = None
     review: ResidualReview | None = None
-    prospective_candidates: list[ProspectiveCandidate] | None = Field(default=None, min_length=1, max_length=128)
+    prospective_candidates: Annotated[list[ProspectiveCandidate], Field(min_length=1, max_length=128)] | ProspectiveCsv | None = None
     compare_to: SavedRegression | None = None
     feedback_round: bool = False
     feedback_evidence: SavedRegression | None = Field(
@@ -268,9 +270,11 @@ def parity_report(project: Path, request: JsonDict) -> JsonDict:
         review=options.review.model_dump() if options.review else None, layer=options.layer,
         formula=options.expected_formula_sha256 is not None, feedback=feedback,
     )
-    if options.prospective_candidates:
-        report["prospective_review"] = prospective_review(
-            GroupedRegression.model_validate(receipt["request"]), options.prospective_candidates,
+    if candidates := options.prospective_candidates:
+        batch = GroupedRegression.model_validate(receipt["request"])
+        report["prospective_review"] = (
+            prospective_csv_review(batch, candidates, read_table(project, candidates))
+            if isinstance(candidates, ProspectiveCsv) else prospective_review(batch, candidates)
         )
     return report
 

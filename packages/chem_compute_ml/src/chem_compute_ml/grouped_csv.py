@@ -44,6 +44,10 @@ class CsvReference(BaseModel):
     expected_file_sha256: str = Field(pattern="^[0-9a-f]{64}$")
 
 
+class ProspectiveCsv(CsvReference):
+    """At most 128 unlabelled identity rows with sample_id, element and optional group keys and selection_basis."""
+
+
 class ContrastCsv(CsvReference):
     """One column per branch; the common reference and method are declarations."""
 
@@ -257,6 +261,8 @@ def _parse(
         metadata = set(_DescriptorOrigin.model_fields)
     if isinstance(table, CandidateCsv):
         metadata = set(_PoolOrigin.model_fields)
+    if isinstance(table, ProspectiveCsv):
+        metadata = set(ProspectiveCandidate.model_fields)
     columns = [*features, *targets]
     names = [column.name for column in columns]
     units = {f"{column.name}_unit": column.unit for column in columns}
@@ -281,6 +287,8 @@ def _parse(
         ):
             raise ValueError("grouped_csv_ambiguous_header")
         required = {"sample_id", *units} if pool else _REQUIRED
+        if isinstance(table, ProspectiveCsv):
+            required = {"sample_id", "element"}
         # A pinned side table can declare group membership. Require every
         # training key after the exact, one-to-one sample join instead.
         if isinstance(table, GroupedCsv) and table.descriptor_tables:
@@ -305,9 +313,10 @@ def _parse(
                 column_error += f":required_for_{purpose}"
         elif extra := keys - metadata - QUALIFICATION_FIELDS - set(units) - set(names) - set(declared) - set(recipes):
             column_error = f"grouped_csv_undeclared_column:{min(extra)}"
+        limit = 128 if isinstance(table, ProspectiveCsv) else 4096
         for row in stream:
-            if len(samples) >= 4096:
-                raise ValueError("grouped_csv_exceeds_4096_rows")
+            if len(samples) >= limit:
+                raise ValueError(f"grouped_csv_exceeds_{limit}_rows")
             if len(row) != len(header):
                 raise ValueError(f"grouped_csv_width_mismatch:line_{stream.line_num}")
             record = dict(zip(header, row, strict=True))
@@ -820,6 +829,16 @@ def _family_records(
         if fingerprint := links.get(origin.sample_id):
             records[-1].update(structure_fingerprint=fingerprint, structure_partitions=sorted(partitions.get(fingerprint, set())))
     return records
+
+
+def prospective_csv_review(batch: GroupedRegression, table: ProspectiveCsv, content: bytes) -> JsonDict:
+    rows, _ = _parse([], table, content, [])
+    review = prospective_review(batch, [
+        ProspectiveCandidate.model_validate({k: v for k, v in row.items() if k != "values"}) for row in rows
+    ])
+    for number, record in enumerate(review["records"], 2):
+        record["csv_record_number"] = number
+    return dict(review, file_sha256=table.expected_file_sha256, source_verified=False)
 
 
 def prospective_review(batch: GroupedRegression, candidates: list[ProspectiveCandidate]) -> JsonDict:

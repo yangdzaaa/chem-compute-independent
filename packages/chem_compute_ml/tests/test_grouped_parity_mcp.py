@@ -475,3 +475,22 @@ def test_prospective_review_separates_holdout_siblings_from_directed_challenges(
     assert d["purpose"] == "directed_challenge_only" and not report["independent_validation"]
     with pytest.raises(ValueError, match="repeated_identity"):
         prospective_review(batch, [held.model_copy(update=dict(sample_id=batch.rows[0].sample_id))])
+
+
+def test_prospective_csv_preserves_literal_id_and_pins_unlabelled_rows() -> None:
+    from chem_compute_ml.grouped_csv import ProspectiveCsv, prospective_csv_review
+    from chem_compute_ml.grouped_regression import GroupedRegression
+
+    batch = GroupedRegression.model_validate(_transfer())
+    raw = b"element,parent_id,sample_id,selection_basis\nCu,test-11,001,\n"
+    table = ProspectiveCsv(csv_path="pool.csv", expected_file_sha256=sha256(raw).hexdigest())
+    review = prospective_csv_review(batch, table, raw)
+    record, = review["records"]
+    assert record["sample_id"] == "001" and record["csv_record_number"] == 2
+    assert record["selection_basis"] == "unknown" and record["linked_partitions"] == ["test"]
+    assert review["file_sha256"] == table.expected_file_sha256 and not review["source_verified"]
+    with pytest.raises(ValueError, match="digest_mismatch"):
+        prospective_csv_review(batch, table, raw + b" ")
+    labelled = raw.replace(b"selection_basis", b"label")
+    with pytest.raises(ValueError, match="undeclared_column:label"):
+        prospective_csv_review(batch, table.model_copy(update={"expected_file_sha256": sha256(labelled).hexdigest()}), labelled)

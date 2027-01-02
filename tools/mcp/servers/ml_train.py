@@ -455,6 +455,8 @@ def tools() -> list[ToolSpec]:
                 " plot=absolute_error with export_format=svg shows the worst ten. No error estimate for unlabelled metals."
                 " For one stored regression add prospective_candidates (sample_id, element, parent_id, material_id,"
                 " rotation_group, selection_basis=predeclared/error_directed/unknown) for prospective_review only."
+                " Instead of inline identities, prospective_candidates={csv_path,expected_file_sha256} accepts the same"
+                " fields in up to 128 unlabeled CSV rows; require sample_id and element, no scores or targets."
                 " 补算验证模型时, 同母体换位点、按误差定向补算都不是新金属盲测。"
                 " Check parent_diagnostics and original request indices. Optional review={limit,min_absolute_error,label_tolerance} "
                 "returns a short review CSV in review.export: threshold hits or declared repeat spread in target units. "
