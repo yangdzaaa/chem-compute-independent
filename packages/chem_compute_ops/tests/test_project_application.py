@@ -654,6 +654,39 @@ def test_one_shot_monitor_normalizes_local_cp2k_snapshot_and_recovery(applicatio
     assert "continuation" not in observed["recovery"]
 
 
+def test_reopen_verified_native_snapshot_offers_only_bound_status(application):
+    _, runtime, root, _ = application
+    app = ProjectApplication(root, engines=build_project_engines(runtime))
+    args = {"task_id": "surface", "engine": "md", "backend": "local", "aimd_run_id": "slab",
+            "aimd_attempt": 2, "execute": True}
+    snapshot = {"status": "ok", "state": "finished", "engine": "qe", "task": "single_point",
+                "input_sha256": "c" * 64, "receipt_sha256": "a" * 64, "ingest_segment": {"path": "stdout.log"}}
+    with task_integrations_scope(TaskIntegrations(monitor_engine=lambda _: snapshot)):
+        assert app.call("monitor", args)["next_action"] == "collect"
+    reopened = ProjectApplication(root, engines=build_project_engines(runtime))
+    query = {"task_id": "surface"}
+    card = reopened.call("tasks", query)["task"]
+    assert card["next_call"] == {
+        "tool": "chem_compute_call_tool", "compare_receipt_sha256": snapshot["receipt_sha256"],
+        "arguments": {"server": "md-engine", "tool": "md_engine_aimd_run",
+                      "arguments": {"operation": "status", "project_root": str(root),
+                                    "run_id": "slab", "attempt": 2}},
+    }
+    assert reopened.call("tasks", {**query, "view": "results", "fields": ["next_call"]})["task"][
+        "next_call"] == card["next_call"]
+    snapshot["output_artifacts"] = {"stdout.log": {"path": str(root / "stdout.log"), "bytes": 20, "sha256": "e" * 64}}
+    with task_integrations_scope(TaskIntegrations(monitor_engine=lambda _: snapshot)):
+        collected = reopened.call("collect", {**args, "artifact_names": ["stdout.log"]})
+        assert collected.get("collect_executed"), collected.get("blockers")
+    bound = reopened.call("tasks", query)["task"]
+    assert bound["next_action"] == "analyze" and bound["next_call"] == card["next_call"]
+    snapshot.update(status="partial", state="evidence_changed", blockers=["aimd_artifact_changed"])
+    snapshot.pop("ingest_segment")
+    with task_integrations_scope(TaskIntegrations(monitor_engine=lambda _: snapshot)):
+        assert app.call("monitor", args)["monitor"]["lifecycle"] == "evidence_changed"
+    assert reopened.call("tasks", query)["task"].get("next_call") != card["next_call"]
+
+
 def test_unindexed_aimd_snapshot_is_bound_once_and_rejects_cross_task_reuse(application):
     app, _runtime, root, _ = application
     snapshot = {"status": "partial", "state": "exit_unconfirmed", "engine": "cp2k", "input_sha256": "c" * 64,

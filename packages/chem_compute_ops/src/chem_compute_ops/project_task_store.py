@@ -523,6 +523,25 @@ def _task_next_call(record: JsonDict, action: str, *, stop_after: str | None) ->
             "tool": "chem_compute_project_submit",
             "arguments": {**arguments, "engine": engine, "execute": False, "expected_input_identity": pin},
         }
+    if action in {"collect", "analyze"} and engine == "md" and context.get("aimd_run_id"):
+        # Reopen the native archive, not a new calculation or a guessed file list.
+        # Status checks current files; compare its receipt to the saved observation.
+        observation = record.get("last_observation") or {}
+        collection = (observation.get("monitor") or {}).get("collection") or {}
+        digest = observation.get("receipt_sha256")
+        if (collection.get("status") != "verified_local_outputs"
+                or (record.get("last_observation_attempt") or {}).get("retained_previous")
+                or not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest)):
+            return None
+        return {
+            "tool": "chem_compute_call_tool",
+            "arguments": {
+                "server": "md-engine", "tool": "md_engine_aimd_run",
+                "arguments": {"operation": "status", "project_root": arguments["project_root"],
+                              "run_id": context["aimd_run_id"], "attempt": context.get("aimd_attempt", 1)},
+            },
+            "compare_receipt_sha256": digest,
+        }
     arguments["execute"] = True
     if action == "monitor" and (context.get("aimd_run_id") or context.get("openmm_seeds")):
         return {"tool": "chem_compute_project_monitor", "arguments": arguments}
@@ -1411,6 +1430,13 @@ def _recovery_card(record: JsonDict, analysis: JsonDict | None) -> JsonDict:
         last_attempt = record.get("last_observation_attempt") or {}
         next_action = ("monitor" if last_attempt.get("status") in {"blocked", "unknown", "error"}
                        else observation.get("next_action") or "monitor")
+        # Collection verifies the same native receipt but does not replace
+        # last_observation. Do not ask for the already bound files again.
+        collected = (record.get("operation_results") or {}).get("collect") or {}
+        if (next_action == "collect" and collected.get("collect_executed")
+                and collected.get("receipt_sha256") and collected["receipt_sha256"] == observation.get("receipt_sha256")
+                and record.get("output_identity") and record["output_identity"] == collected.get("output_identity")):
+            next_action = "analyze"
     if context.get("openmm_seeds") and next_action != "done":
         next_action = "monitor"
     preparation = record.get("preparation_plan") or {}

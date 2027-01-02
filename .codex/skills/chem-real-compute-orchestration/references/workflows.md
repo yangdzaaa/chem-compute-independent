@@ -549,6 +549,15 @@ If the card is absent, inspect the checkpoint diagnostic and the process state.
 QE thermostat state cannot be resumed here. A stopped segment is partial.
 Normal termination alone leaves numerical convergence unknown.
 
+重开已登记的本地计算时，用 `chem_compute_project_tasks(task_id=...)` 查看摘要。
+若 `next_call` 指向 `md_engine_aimd_run` 的 `status`，只把 `next_call.arguments`
+交给 `chem_compute_call_tool`。比对返回的 `receipt_sha256` 和
+`next_call.compare_receipt_sha256`；摘要一致仍须确认产物未变且有 `trajectory_ingest`。
+不符、缺失或 `evidence_changed` 时先核对原尝试，不改用其他尝试的同名文件。
+QE 单点从 `qe_force_review` 读能量和逐原子力，按 `qe_boundary_review` 核对分析周期轴。
+若旧库周期轴不符，经确认后用返回的 `trajectory_ingest.project_root` 和
+`segment` 导入新库，勿覆盖旧库或重新提交。
+
 For an unindexed CP2K or PWscf attempt, supply a new project task ID and the exact
 native run ID. A verified start identity binds the task to the run. An absent
 attempt creates no task, and a different task cannot claim a bound run.
