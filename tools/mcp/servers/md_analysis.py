@@ -683,7 +683,7 @@ def tools() -> list[ToolSpec]:
                         required=["triples", "min_angle_deg"],
                     ) | {
                         "anyOf": [{"required": ["max_da_nm"]}, {"required": ["max_ha_nm"]}],
-                        "description": "With detail=msd and shell.nearest_water use two extracts and no lags for water_shell_change per-water endpoint counts. Hydrogen-centered nearest D and A images for both the D-H-A angle and all inclusive cutoffs. Density detail reports complete-spell residence bounds from observed entry and exit intervals.",
+                        "description": "With detail=msd and shell.nearest_water use two extracts and no lags for water_shell_change per-water endpoint counts. With scan_changes=true, 2+ extracts (at most 4096 frame-triples) return water_shell_events.hydrogen_geometry: time, step, fixed-triple da_nm, angle_deg and present. Hydrogen-centered nearest D and A images for both the D-H-A angle and all inclusive cutoffs. Density detail reports complete-spell residence bounds from observed entry and exit intervals.",
                     },
                     **{
                         k: {"type": "string"}

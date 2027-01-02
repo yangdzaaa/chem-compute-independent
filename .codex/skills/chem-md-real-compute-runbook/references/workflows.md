@@ -471,6 +471,10 @@ OpenMM 8.6 的 [DCDReporter](https://github.com/openmm/openmm/blob/master/wrappe
 
 **回取变化前后的同一颗水。** 在 `observed` 回执中，从 `entered`、`left` 或 `retained` 选目标水。沿用原分子定义与轨迹绑定，用 `water_shell_change.turnover_frames` 原样传给 `extract_turnover` 替换 `extract`（不是含步号的 `frames`），以目标的 `oxygen_id` 为顶层 `fixed_molecule.center`。保留原 `shell` 并在上述 `fields` 加 `"fixed_molecule"`，即可在同一回执核对最近者、进出和固定水的两份完整坐标（nm），包括壳外端点。核对整组 `particle_ids` 与所选记录一致；帧引用只锁定来源与时刻，不指定分子。若只比较最近者换位，按两次最近水的粒子组从 `retained` 各取一次。给定半径是操作定义，不自证第一水合层边界。
 
+**固定水对是距离还是角度变了？** 在上述 `scan_changes=true` 请求中加顶层 `hbonds`，明确固定 D、H、A 的全局粒子号和几何判据，不传滞后参数。选至少两帧，每批请求帧数 × 三元组数 ≤ 4096。读 `water_shell_events.hydrogen_geometry`：`frames` 按 joined_frame 去重排序，携带原时间、步号、段和源帧；每个 `triples[]` 的 `da_nm`、`angle_deg` 和 `present` 与之逐点对应。即使壳外也追踪原三元组，D 与 A 各取离 H 最近的周期像，角顶点是 H，不再单独折回 D–A。
+
+用 `visualization_scientific_plot` 的 save、export 分别画距离（nm）和角度（°），共用 `frames[].time_ps` 为横轴并在点来源保留 step。对于以氧为中心的水，用 `changes[].oxygen.rank_changed` 为真的 `interval.after_ps` 在两图加 x 参考线，注明前后氧 ID 和上次观测时间；这是首次看到新排名，不是精确交换时刻。排名按中心到氧的最小镜像距离，与 H 取像的固定三元组判据不同；不要把壳成员、排名、角度跨阈值混为同一事件或据此报告寿命。
+
 **哪些水靠近时氢键数也变了？** 在上述双帧请求中直接加顶层 `hbonds`，沿用已有的 D–H–A 拓扑索引和距离、角度定义，不传滞后参数。仅测试显式提供的三元组，不推测其化学合理性。读 `water_shell_change.frames` 的时间及来源，`hydrogen_network.triples[].present` 按相同先后顺序给出周期最小镜像判定，`edges_per_frame` 合并同一无向 D–A 原子对。逐水对照 `delta_nm` 与 `hbond_edges`（前、后、后减前）；计入壳外伙伴，同一边可能关联两颗水，不能相加。未覆盖该氧返回 null，不是零。进出壳不代表断键或成键；端点不能说明中途过程或因果。全窗占据、相关与驻留另用 `detail=hydrogen` 和相同三元组、时钟。
 
 **只取最近一整个水做量化候选。** 用 `chem_compute_list_tools` 短词 `轨迹 离子 水分子 量化` 定位 `md_analysis_interface`。在上述分子 MSD 抽帧的 `shell` 内显式加 `"nearest_water":{}`；不加时仍只返回整壳。只从半径内已声明为连通整分子且元素恰为 H₂O 的组中选取，排除中心分子。按中心原子到水中**任一原子**的最小周期距离排序，并非固定按氧；精确等距选最小全局原子编号较小的分子。中心分子也完整保留。没有水返回 `no_water_in_radius`，不自动扩大半径。

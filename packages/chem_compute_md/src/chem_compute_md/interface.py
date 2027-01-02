@@ -1640,7 +1640,11 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         crop = options.pop("shell", None) if msd_only or exit_cluster else None
         shell_bonds = options.pop("hbonds", None) if msd_only else None
         if shell_bonds is not None:
-            if len(turnover or requested_times or options.get("extract") or []) != 2:
+            count = len(turnover or requested_times or options.get("extract") or [])
+            if (water_request or {}).get("scan_changes"):
+                if count < 2 or count * len(shell_bonds["triples"]) > 4096:
+                    raise ValueError("shell hbonds scan requires at least two extracts and at most 4096 frame-triples")
+            elif count != 2:
                 raise ValueError("MSD shell hbonds requires two extracted frames")
             if "dynamics_max_lag_frames" in shell_bonds:
                 raise ValueError("use detail=hydrogen for dynamics, not two shell observations")
@@ -1847,11 +1851,15 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
                     snapshots = result["indexed_snapshots"]
                     pair = water_candidates(snapshots, water_request, source_hashes, top.n_atoms)
                     if water_request.get("scan_changes"):
-                        from .solvent_shell import water_shell_events
+                        from .solvent_shell import shell_hydrogen_geometry, water_shell_events
 
-                        result["water_shell_events"] = water_shell_events(
+                        events = result["water_shell_events"] = water_shell_events(
                             snapshots, pair, source_hashes, result.get(binding_key), _vectors
                         )
+                        if shell_bonds is not None and events["status"] == "observed":
+                            events["hydrogen_geometry"] = shell_hydrogen_geometry(
+                                snapshots, shell_bonds, symbols, _vectors, source_hashes
+                            )
                     if len(snapshots) == 2:
                         result["water_shell_change"] = water_shell_change(
                             snapshots, pair, source_hashes, result.get(binding_key), _vectors

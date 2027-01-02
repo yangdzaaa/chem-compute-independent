@@ -770,6 +770,25 @@ def test_shell_bonds_match_indexed_endpoints_not_water_rank(tmp_path):
     with pytest.raises(ValueError, match="detail=hydrogen"):
         analyze_segments(**args, hbonds=spec | dict(dynamics_max_lag_frames=2))
 
+    # The scan keeps the same H-centered D-A image even before O3 enters the shell.
+    args["extract"] = [3, 1, 2, 1]
+    with pytest.raises(ValueError, match="two extracted"):
+        analyze_segments(**args, hbonds=spec)
+    args["shell"]["nearest_water"].update(scan_changes=True)
+    scan = analyze_segments(**args, hbonds=spec, resume_state=prior["resume_state"])
+    trace = scan["water_shell_events"]["hydrogen_geometry"]
+    assert [f["step"] for f in trace["frames"]] == [2, 3, 4]
+    assert [f["time_ps"] for f in trace["frames"]] == [.25, .375, .5]
+    assert trace["frames"][:2] == change["frames"]
+    assert trace["topology_sha256"] == change["topology_sha256"]
+    first, second = trace["triples"]
+    assert first["triple"] == [0, 1, 3] and first["present"] == [False, True, True]
+    assert first["da_nm"] == pytest.approx([.56, .28, .28], abs=1e-6)
+    assert first["angle_deg"] == pytest.approx([180] * 3)
+    assert second["present"] == [False] * 3
+    with pytest.raises(ValueError, match="4096"):
+        analyze_segments(**(args | dict(extract=[1] * 2049)), hbonds=spec)
+
 
 def test_fixed_molecule_from_extract_is_not_a_nearest_water_request(tmp_path):
     _water(tmp_path, 0, ["water.trr"], center=True)

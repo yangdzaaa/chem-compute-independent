@@ -74,6 +74,8 @@ def bond_present(
     triple: Sequence[int],
     spec: dict[str, Any],
     vectors: Callable[..., Any],
+    *,
+    measurements: dict[str, Any] | None = None,
 ) -> NDArray[np.bool_]:
     donor, hydrogen, acceptor = triple
     dh = vectors(x[:, donor] - x[:, hydrogen], box)
@@ -84,11 +86,14 @@ def bond_present(
         raise ValueError("zero bond length")
     cosine = np.clip((dh * ah).sum(axis=1) / scale, -1, 1)
     present: NDArray[np.bool_] = cosine <= np.cos(np.deg2rad(spec["min_angle_deg"]))
-    if "max_da_nm" in spec:
+    if "max_da_nm" in spec or measurements is not None:
         # The angle has already selected D and A relative to H. Wrapping
         # D-A again could pass the cutoff using a *different* acceptor.
         distance = np.linalg.norm(dh - ah, axis=1)
-        present &= distance <= spec["max_da_nm"]
+        if measurements is not None:
+            measurements.update(da_nm=distance.tolist(), angle_deg=np.degrees(np.arccos(cosine)).tolist())
+        if "max_da_nm" in spec:
+            present &= distance <= spec["max_da_nm"]
     if "max_ha_nm" in spec:
         present &= ha_radius <= spec["max_ha_nm"]
     if "max_dh_nm" in spec:

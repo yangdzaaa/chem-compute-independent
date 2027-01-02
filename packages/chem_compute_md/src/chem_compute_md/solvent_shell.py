@@ -539,6 +539,13 @@ def _frozen_monomers(dimer, states):
     )
 
 
+def _shell_frame_ref(frame, sources):
+    return dict(
+        **{k: frame[k] for k in ("seed", "source_segment", "source_frame", "joined_frame", "step", "time_ps")},
+        segment_sha256=sources[1 + frame["source_segment"]],
+    )
+
+
 def water_shell_change(frames, pair, sources, binding, vectors):
     """Compare two shell memberships from a single extraction, not nearest-site rankings."""
     order = sorted(range(2), key=lambda i: frames[i]["time_ps"])
@@ -546,13 +553,7 @@ def water_shell_change(frames, pair, sources, binding, vectors):
     center = a["shell"]["center"]
     change = dict(
         center=center, radius_nm=a["shell"]["radius_nm"], topology_sha256=sources[0],
-        frames=[
-            dict(
-                **{k: f[k] for k in ("seed", "source_segment", "source_frame", "joined_frame", "step", "time_ps")},
-                segment_sha256=sources[1 + f["source_segment"]],
-            )
-            for f in (a, b)
-        ],
+        frames=[_shell_frame_ref(f, sources) for f in (a, b)],
     )
     if len(pair) != 2:
         return dict(change, status="needs_symbols")
@@ -679,32 +680,53 @@ def water_shell_events(frames, groups, sources, binding, vectors):
     return result
 
 
-def annotate_shell_bonds(change, frames, spec, symbols, vectors):
-    """Evaluate declared triples on the same raw endpoints as the shell comparison."""
-    from chem_compute_md.hbond_dynamics import (
-        bond_present,
-        geometry,
-        network_counts,
-        validate_bonds,
-    )
+def _shell_triples(ordered, spec, symbols, vectors, *, measure):
+    from chem_compute_md.hbond_dynamics import bond_present, validate_bonds
 
     validate_bonds(spec)
-    ordered = sorted(frames, key=lambda f: f["time_ps"])
     xyz = np.asarray([f["xyz_nm"] for f in ordered])
     cells = np.asarray([f["cell_nm"] for f in ordered])
     owners = {
         i: k for k, group in enumerate(ordered[0]["whole_molecules"]) for i in group["particle_ids"]
     }
-    contacts = {}
-    triples = []
     for triple in spec["triples"]:
         if len(set(triple)) != 3 or any(i not in owners for i in triple):
             raise ValueError("shell hbonds requires distinct physical D-H-A topology indices")
         donor, h, acceptor = triple
         if owners[donor] != owners[h] or symbols[h] != "H" or "H" in (symbols[donor], symbols[acceptor]):
             raise ValueError("shell hbonds requires H in the donor molecule and non-H donor/acceptor")
-        present = bond_present(xyz, cells, triple, spec, vectors)
-        triples.append(dict(triple=triple, present=present.tolist()))
+        row = dict(triple=triple)
+        present = bond_present(xyz, cells, triple, spec, vectors, measurements=row if measure else None)
+        row["present"] = present.tolist()
+        yield row, present
+
+
+def shell_hydrogen_geometry(frames, spec, symbols, vectors, sources):
+    """Use exactly the distinct observations compared by water_shell_events."""
+    from chem_compute_md.hbond_dynamics import geometry
+
+    unique = {f["joined_frame"]: f for f in frames}
+    ordered = [unique[k] for k in sorted(unique)]
+    return dict(
+        geometry=geometry(spec),
+        topology_sha256=sources[0],
+        frames=[_shell_frame_ref(f, sources) for f in ordered],
+        triples=[row for row, _ in _shell_triples(ordered, spec, symbols, vectors, measure=True)],
+        scope="Fixed D-H-A indices even outside the shell. D-A (nm) and D-H-A (degrees) use "
+              "the same H-centered images; nearest-water ranking is separate. Saved observations only.",
+    )
+
+
+def annotate_shell_bonds(change, frames, spec, symbols, vectors):
+    """Evaluate declared triples on the same raw endpoints as the shell comparison."""
+    from chem_compute_md.hbond_dynamics import geometry, network_counts
+
+    ordered = sorted(frames, key=lambda f: f["time_ps"])
+    contacts = {}
+    triples = []
+    for row, present in _shell_triples(ordered, spec, symbols, vectors, measure=False):
+        triples.append(row)
+        donor, _, acceptor = row["triple"]
         edge = tuple(sorted((donor, acceptor)))
         contacts[edge] = contacts.get(edge, False) | present
 
