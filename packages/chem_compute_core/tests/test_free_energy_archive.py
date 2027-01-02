@@ -381,3 +381,42 @@ def test_archived_che_surface_interface_not_inferred_from_profile_name(tmp_path)
         outcar.write_text("EFERMI_REF = -4.45\n" + outcar.read_text())
         output_only = call_mcp_tool(process, FREE, data, 8)
         assert output_only["unavailable_states"]["H2*"] == "constant_potential_control_in_fixed_charge_che"
+
+
+def test_archived_che_surface_settings_require_review_within_cell(tmp_path):
+    data = example(tmp_path)
+    env = dict(CHEM_COMPUTE_PROJECT_ROOT=str(tmp_path), CHEM_COMPUTE_EVIDENCE_ROOT=str(tmp_path))
+    original = {name: (tmp_path / name / "OUTCAR").read_text() for name in ("clean", "one", "two", "H2")}
+
+    def output(name, mesh="3 3 1", spin=2, encut="450.0", count=3):
+        header = f" generate k-points for: {mesh}\n NKPTS = {count}\n ISPIN = {spin}\n ENCUT = {encut}\n"
+        (tmp_path / name / "OUTCAR").write_text(header + original[name])
+
+    output("clean")
+    output("one", count=5)
+    output("two", encut="450")
+    output("H2", mesh="1 1 1", spin=1, count=1)
+    with start_mcp_server("compute", env_overrides=env) as proc:
+        initialize_mcp(proc)
+        good = call_mcp_tool(proc, FREE, data, 2)
+        assert good["status"] == "ok"
+        point = good["rows"][1]["static_sources"]["adsorbed"]
+        assert point["surface_settings"]["OUTCAR"]["mesh"] == "3 3 1"
+        for n, (kwargs, tag) in enumerate((
+            (dict(mesh="5 5 1"), "mesh"), (dict(spin=1), "ISPIN"), (dict(encut="400"), "ENCUT"),
+        ), 3):
+            output("two", **kwargs)
+            result = call_mcp_tool(proc, FREE, data, n)
+            assert result["unavailable_states"] == {"H2*": "che_surface_settings_review_required:" + tag}
+            step = result["che_profile"]["series"][0]["pathways"][0]["steps"][0]
+            assert step["status"] == "unresolved" and "delta_g_ev" not in step
+
+        (tmp_path / "clean" / "OUTCAR").write_text(original["clean"])
+        split = call_mcp_tool(proc, FREE, data, 6)
+        assert len(split["rows"]) == 2
+        step = split["che_profile"]["series"][0]["pathways"][0]["steps"][0]
+        assert step["blockers"] == ["che_surface_settings_review_required:ENCUT"]
+        (tmp_path / "two" / "OUTCAR").write_text(" NKPTS = 1\n" + original["two"])
+        unknown = call_mcp_tool(proc, FREE, data, 7)
+        assert unknown["status"] == "ok"
+        assert not unknown["rows"][1]["static_sources"]["adsorbed"]["surface_settings"]["OUTCAR"]

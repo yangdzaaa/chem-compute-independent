@@ -22,10 +22,45 @@ from .free_energy_checks import formula_counts, reference_ledger
 Record = dict[str, Any]
 
 
+_SURFACE_TAGS = ("ENCUT", "ISPIN", "LSORBIT", "LNONCOLLINEAR")
+
+
+def _check_surface_settings(points: list[Record]) -> None:
+    """Flag direct reuse, not whether a converged alternative could be justified."""
+    from chem_compute_vasp.calculation_analysis import outcar_method_setting_matches
+
+    groups: dict[str, dict[str, str]] = {}
+    for point in points:
+        review = point.get("surface_settings")
+        if not review:
+            continue
+        if not isinstance(review, dict):
+            raise ValueError("invalid_che_surface_settings")
+        # Only the same support in the same cell under one declared protocol.
+        identity = [point.get(k) for k in ("system_ref", "method_profile", "method_version", "cell_ang")]
+        if not all(identity):
+            continue
+        seen = groups.setdefault(json.dumps(identity), {})
+        effective = {}
+        for source in ("INCAR", "OUTCAR"):
+            values = review.get(source, {})
+            if not isinstance(values, dict) or not all(isinstance(v, str) for v in values.values()):
+                raise ValueError("invalid_che_surface_settings")
+            effective.update(values)
+        # ISPIN is not a collinear spin selector in noncollinear runs.
+        if any(effective.get(k, "").strip(".").upper() in {"T", "TRUE"} for k in ("LSORBIT", "LNONCOLLINEAR")):
+            effective.pop("ISPIN", None)
+        for tag in (*_SURFACE_TAGS, "mesh"):
+            value = effective.get(tag)
+            if value and not outcar_method_setting_matches(tag, seen.setdefault(tag, value), value):
+                raise ValueError("che_surface_settings_review_required:" + tag)
+
+
 def check_che_interfaces(points: Iterable[Record]) -> None:
     """Compare explicit slab declarations only, never gas or composition-dependent NELECT."""
     from chem_compute_vasp.calculation_analysis import outcar_method_setting_matches
 
+    points = list(points)
     observed = {}
     for point in points:
         interface = point.get("vasp_interface", {})
@@ -48,6 +83,8 @@ def check_che_interfaces(points: Iterable[Record]) -> None:
                     if not outcar_method_setting_matches(tag, observed.setdefault(tag, value), value):
                         raise ValueError("che_surface_solvent_mismatch:" + tag)
 
+    _check_surface_settings(points)
+
 
 class StaticArchive:
     """One request, one project and energy convention. Never cache across requests."""
@@ -63,11 +100,13 @@ class StaticArchive:
         self.cache: dict[str, Record] = {}
         self.structures: dict[str, str] = {}
 
-    def _interface(self, result: Record) -> Record:
+    def _interface(self, result: Record) -> tuple[Record, Record]:
         """Keep only explicit surface controls; bind any second read to the assessed bytes."""
         from chem_compute_core.log_stream import scan_text_log
         from chem_compute_vasp.calculation_analysis import collect_outcar_method, incar_values
+        from chem_compute_vasp.periodic_sampling import OutcarGrid
 
+        grid = OutcarGrid()
         tags = ("LSOL", "ISOL", "EB_K", "LAMBDA_D_K", "TAU", "EFERMI_REF", "NELECT")
         incar = Path(result["input_dir"]) / "INCAR"
         outcar = Path(result["source_dir"]) / "OUTCAR"
@@ -80,17 +119,24 @@ class StaticArchive:
         printed: dict[str, str] = {}
 
         def observe(block: str) -> None:
-            lines = (line.split("!", 1)[0].split("#", 1)[0] for line in block.splitlines() if "=" in line)
+            lines = [line.split("!", 1)[0].split("#", 1)[0] for line in block.splitlines()]
+            for line in lines:
+                grid.consume(line)
             collect_outcar_method(lines, printed)
 
         scan = scan_text_log(outcar, observe)
         if not scan["source_unchanged"] or scan["source_sha256"] != result["summary"]["source_sha256"]:
             raise ValueError("vasp_static_outcar_changed")
-        return {source: {k: values[k] for k in tags if k in values}
-                for source, values in (("INCAR", declared), ("OUTCAR", printed))}
+        sources = {"INCAR": declared, "OUTCAR": printed}
+        interface = {source: {k: values[k] for k in tags if k in values} for source, values in sources.items()}
+        settings = {source: {k: values[k] for k in _SURFACE_TAGS if k in values}
+                    for source, values in sources.items()}
+        if grid.mesh:
+            settings["OUTCAR"]["mesh"] = " ".join(map(str, grid.mesh))
+        return interface, settings
 
-    def _read(self, location: Record) -> Record:
-        key = json.dumps(location, sort_keys=True, allow_nan=False)
+    def _read(self, location: Record, *, gas: bool = False) -> Record:
+        key = json.dumps([location, gas], sort_keys=True, allow_nan=False)
         if key in self.cache:
             return self.cache[key]
         method = dict(method_profile=self.profile, method_version=self.table["method_version"])
@@ -120,8 +166,10 @@ class StaticArchive:
             method_profile_source=result["method_profile_source"], warnings=result["warnings"],
         )
         if self.che:
-            point["vasp_interface"] = self._interface(result)
-        if self.coverage:
+            point["vasp_interface"], settings = self._interface(result)
+            if not gas:
+                point["surface_settings"] = settings
+        if self.coverage or (self.che and not gas):
             point["cell_ang"] = atoms.cell.array.tolist()
         # Keep declared source metadata attached for the existing cross-role
         # checks. The table's common reference must not mask a conflicting one.
@@ -158,7 +206,7 @@ class StaticArchive:
             if not isinstance(location, dict):
                 raise ValueError("invalid_reference_source:" + key)
             source = {k: v for k, v in location.items() if k != "thermal_correction"}
-            references[key] = dict(self._read(source), state_id=key)
+            references[key] = dict(self._read(source, gas=True), state_id=key)
             if "thermal_correction" in location:
                 references[key]["thermal_correction"] = location["thermal_correction"]
         # Use exact atom counts; a slab with the same reduced formula but a
