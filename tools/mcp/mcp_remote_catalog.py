@@ -836,9 +836,24 @@ def remote_transfer_tools(_handlers: dict[str, Any]) -> list[ToolSpec]:
     specs = [
         ToolSpec(
             name="remote_transfer_profile",
-            description="Return available local transfer commands and the default remote target.",
-            input_schema=object_schema({}),
-            handler=lambda _arguments: _handlers['remote_transfer_profile'](),
+            description="Return local transfer tools, or summarize concurrent collection calls from "
+                        "transfer_summary receipts without connecting. 并发回收累计耗时、区间并集及依赖关键路径。",
+            input_schema=object_schema({
+                "transfer_summaries": {
+                    "type": "object", "minProperties": 1, "maxProperties": 512,
+                    "additionalProperties": {"type": "object"},
+                    "description": "Each distinct call label maps to one transfer_summary from a file plan "
+                                   "or vasp_collection. Include only calls required for this delivery.",
+                },
+                "dependencies": {
+                    "type": "object", "maxProperties": 512,
+                    "additionalProperties": {"type": "array", "items": {"type": "string"},
+                                             "uniqueItems": True, "maxItems": 512},
+                    "description": "Every label maps to its required predecessors (empty list for none). "
+                                   "Omit if unknown. Critical path excludes gaps and parsing.",
+                },
+            }),
+            handler=_handlers['remote_transfer_profile'],
         ),
         ToolSpec(
             name="remote_transfer_get",

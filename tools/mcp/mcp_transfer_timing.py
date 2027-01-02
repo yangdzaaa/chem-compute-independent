@@ -7,7 +7,8 @@ calls; omit dependencies if unknown. Include only calls needed for the delivery.
 """
 
 from graphlib import CycleError, TopologicalSorter
-from math import fsum, isfinite
+from math import fsum
+from sys import float_info
 from uuid import uuid4
 
 # Monotonic timestamps from other sessions need not have a comparable origin.
@@ -51,7 +52,7 @@ def transfer_timeline(summaries, *, dependencies=None):
         start, end = span.get("start_s"), span.get("end_s")
         if (
             not all(
-                type(t) in (float, int) and isfinite(t)
+                type(t) in (float, int) and -float_info.max <= t <= float_info.max
                 for t in (start, end, summary.get("elapsed_seconds"))
             )
             or end < start
@@ -76,7 +77,7 @@ def transfer_timeline(summaries, *, dependencies=None):
     if not isinstance(dependencies, dict) or dependencies.keys() != rows.keys():
         return dict(result, unavailable="collection_dependencies_incomplete")
     if any(
-        not isinstance(parents, list) or not set(parents) <= rows.keys()
+        not isinstance(parents, list) or any(not isinstance(p, str) or p not in rows for p in parents)
         for parents in dependencies.values()
     ):
         raise ValueError("invalid_collection_dependencies")

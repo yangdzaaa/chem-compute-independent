@@ -10,6 +10,7 @@ from threading import Barrier
 
 import pytest
 from _mcp_router_helpers import load_mcp_module
+from _mcp_test_helpers import call_mcp_tool, initialize_mcp, start_mcp_server
 
 
 @pytest.mark.skipif(os.name != "posix", reason="Uses local Bash for the generated read guard")
@@ -76,12 +77,36 @@ def test_concurrent_plans_and_partial_retry(tmp_path, monkeypatch):
     archive = tmp_path / "collection.json"
     archive.write_text(json.dumps(calls))
     calls = json.loads(archive.read_text())
-    unknown = timing.transfer_timeline(calls)
-    assert unknown["cumulative_s"] > unknown["busy_union_s"]
-    assert unknown["critical_path_s"] is None
-    assert unknown["unavailable"] == "collection_dependencies_incomplete"
     deps = {"other": [], "first": [], "retry": ["first", "other"]}  # pool.map barrier
-    known = timing.transfer_timeline(calls, dependencies=deps)
+    process = start_mcp_server("compute", env_overrides={"HOME": str(tmp_path)})
+
+    def profile(index, **arguments):
+        request = dict(server="remote-transfer", tool="remote_transfer_profile", arguments=arguments)
+        response = call_mcp_tool(process, "chem_compute_call_tool", request, index)
+        (tmp_path / f"timing-{index}.json").write_text(json.dumps(response))
+        result = response["result"]
+        assert result["transfer_performed"] is False
+        return result
+
+    try:
+        initialize_mcp(process)
+        unknown = profile(2, transfer_summaries=calls)["timeline"]
+        assert unknown["cumulative_s"] > unknown["busy_union_s"]
+        assert unknown["critical_path_s"] is None
+        assert unknown["unavailable"] == "collection_dependencies_incomplete"
+        known = profile(3, transfer_summaries=calls, dependencies=deps)["timeline"]
+        assert known["cumulative_s"] == unknown["cumulative_s"]
+        assert known["busy_union_s"] == unknown["busy_union_s"]
+        mixed = json.loads(archive.read_text())
+        mixed["retry"]["collection_interval"]["clock_id"] = "other_session"
+        unaligned = profile(4, transfer_summaries=mixed, dependencies=deps)["timeline"]
+        assert unaligned["unavailable"] == "incomparable_collection_clocks"
+        assert unaligned["busy_union_s"] is None and unaligned["critical_path_s"] is None
+        conflict = profile(5, transfer_summaries=calls, dependencies={**deps, "other": ["first"]})
+        assert conflict["status"] == "blocked" and conflict["blockers"] == ["collection_dependency_overlaps"]
+    finally:
+        process.kill()
+        process.wait()
     assert known["critical_path_s"] == pytest.approx(
         max(calls[k]["elapsed_seconds"] for k in ("other", "first"))
         + calls["retry"]["elapsed_seconds"]

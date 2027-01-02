@@ -149,7 +149,18 @@ def remote_cluster_profile(arguments: JsonDict | None = None) -> JsonDict:
     }
 
 
-def remote_transfer_profile() -> JsonDict:
+def remote_transfer_profile(arguments: JsonDict | None = None) -> JsonDict:
+    if arguments and ("transfer_summaries" in arguments or "dependencies" in arguments):
+        from mcp_transfer_timing import transfer_timeline
+
+        try:
+            timeline = transfer_timeline(
+                arguments.get("transfer_summaries"), dependencies=arguments.get("dependencies")
+            )
+        except ValueError as exc:
+            return {"status": "blocked", "blockers": [str(exc)], "transfer_performed": False}
+        return {"status": "ok", "timeline": timeline, "transfer_performed": False,
+                "source": "caller_supplied_collection_receipts"}
     registry = local_tool_registry()
     transfer_tools = {
         tool_id: entry

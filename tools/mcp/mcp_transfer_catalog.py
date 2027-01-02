@@ -64,7 +64,7 @@ def remote_transfer_tools() -> list[ToolSpec]:
             "uniqueItems": True,
             "items": {"type": "string", "minLength": 1, "maxLength": 512},
             "description": "Verified regular files by relative name. remote_path and local_path are directories. Files resume independently under a shared deadline. "
-            "Keep transfer_summary per call. Use mcp_transfer_timing.transfer_timeline locally for "
+            "Keep transfer_summary per call. Use remote_transfer_profile with transfer_summaries for "
             "overlap and explicit dependencies; never align different collection_interval.clock_id values.",
         }
         properties["report"] = {
