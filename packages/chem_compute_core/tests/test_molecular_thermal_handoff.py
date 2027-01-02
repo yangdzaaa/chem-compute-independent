@@ -11379,3 +11379,45 @@ def test_candidate_electronic_differences_do_not_promote_a_missing_path(analysis
         path.write_text(bad)
         assert "candidate_electronic_differences" not in review()[0]
     assert call(**prep)["blockers"] == ["irc_preparation_source_revision_mismatch"]
+
+
+def test_research_single_gas_geometry_to_water_sp_is_a_pinned_preview(analysis):
+    from pathlib import Path
+
+    from chem_compute_campaign.pyscf_ensemble import _ddcosmo_log
+
+    root, call = analysis
+    trans, cis = _formic_rrho_inputs(root)["species"]["formic"]["conformers"]
+
+    def inspect(log, **options):
+        plan = call(tool="chem_compute_research_orchestrate", execute=True,
+                    research_question="拿一份气相计算的分子结构和振动信息,改成水溶液做单点,哪些东西应该复用,哪些不能?",
+                    available_resources=dict(log_path=log, **options))
+        assert not plan["side_effects_executed"] and not plan["plan"]["steps"]
+        assert "热修正不是水相结果" in plan["next_action"]
+        return plan["analysis_handoff"]["single_point_preview"]
+
+    first = inspect(trans["path"])
+    assert first["pyscf_fragment"] == trans["pyscf_fragment"] and first["atom_map"] == list(range(5))
+    assert first["mode_count"] == 9 and first["thermal_correction_reused"] is False
+    assert "run_template" not in first
+    params = first["parameters_template"]
+    assert params["expected_sha256"] == trans["expected_sha256"] and params["exit_code"] is None
+    assert params["electronic_model"]["epsilon"] is None
+    params["exit_code"] = trans["exit_code"]
+    assert "run_template" not in inspect(trans["path"], parameters=params)
+    params["electronic_model"]["epsilon"] = 78.4
+    assert "run_template" not in inspect(trans["path"], parameters=params)
+    params["electronic_model"]["solvation_model"] = "ddCOSMO"
+    result = inspect(trans["path"], parameters=params)
+    fragment, model = map(json.loads, result["run_template"]["arguments"]["args"])
+    assert fragment == trans["pyscf_fragment"]
+    assert model == dict(method="RHF", basis="6-31g*", solvation_model="ddCOSMO", epsilon=78.4)
+    # Cross-check against the independently archived solvent SCF, without executing any submitted code.
+    old = (Path(__file__).parent / "fixtures/pyscf/trans-ddcosmo.txt").read_text()
+    assert _ddcosmo_log(old, fragment, model)["energy_hartree"] == pytest.approx(-188.769286617769, abs=1e-10)
+    assert "run_template" not in inspect(cis["path"], parameters=params)
+    params["electronic_model"]["basis"] = "def2-svp"
+    assert "run_template" not in inspect(trans["path"], parameters=params)
+    (root / "solvent.log").write_text(old)
+    assert "parameters_template" not in inspect("solvent.log")

@@ -410,7 +410,14 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     allowed = {"project_root", "workspace_root", "engine", "backend", "log_path", "local_outputs"}
     if population and (not batch or "parameters" in scope):
         return None
-    log_review = population or distinguish_ir or (reuse and _water_order_review(question) and len(sources) == 2)
+    gas_to_water = (reuse and not batch and "source_path" not in scope
+                    and re.search(r"单点|\bsingle[- ]point\b", question)
+                    and re.search(r"气相|\bgas[- ]phase\b", question)
+                    and re.search(r"水溶液|水相|水中|水里|\b(?:water|aqueous)\b", question)
+                    and not _new_quantum_run_requested(question))
+    if gas_to_water:
+        allowed.add("parameters")
+    log_review = population or distinguish_ir or gas_to_water or (reuse and _water_order_review(question) and len(sources) == 2)
     if log_review and len({Path(v) for v in sources.values() if isinstance(v, str)}) != len(sources):
         return None
     if workload or (reuse and (not log_review or "source_path" in scope)):
@@ -509,14 +516,14 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                         if re.search(rb"(?m)^method = ddCOSMORHF\r?$", header):
                             solvent_logs.append(label)
                         stream.seek(0)
-                        if population or distinguish_ir or (media_review and len(sources) <= 3):
+                        if gas_to_water or population or distinguish_ir or (media_review and len(sources) <= 3):
                             raw = stream.read(16 * 1024 * 1024 + 1)
                             if len(raw) <= 16 * 1024 * 1024:
                                 digest = hashlib.sha256(raw).hexdigest()
                                 conditions[label] = _pyscf_reported_conditions(
                                     raw, include_symmetry=thermal_ir, modes=distinguish_ir,
                                 )
-                            elif population:
+                            elif gas_to_water or population:
                                 return None
                             else:
                                 stream.seek(0)
@@ -525,6 +532,27 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                         else:
                             digest = hashlib.file_digest(stream, "sha256").hexdigest()
                         routes[label] = dict(engine="pyscf", path=path, expected_sha256=digest)
+                        if gas_to_water:
+                            try:
+                                from chem_compute_campaign.pyscf_ensemble import (
+                                    gas_structure_preview,
+                                )
+                            except ImportError:
+                                preview = {"reason": "pyscf_analysis_dependencies_missing"}
+                            else:
+                                preview = gas_structure_preview(raw, conditions[label], scope.get("parameters"))
+                            return dict(
+                                independent_sources=routes, reported_conditions=conditions,
+                                single_point_preview=preview, comparison_performed=False,
+                                next_action=(
+                                    "核对原任务气相条件、正常退出、末帧与零基 atom_map。按原顺序固定气相几何,"
+                                    "只复用结构、电荷、自旋和经确认的方法基组。气相电子能、频率与热修正不是水相结果;"
+                                    "水相自由能另需对应优化、频率和统一温度与标准态。"
+                                    "若有 parameters_template,核实目标模型后填 solvation_model (现支持 ddCOSMO)、水介电常数及原退出码,"
+                                    "作为 parameters 连同原日志重查。若有 run_template,仅预览单点电子能任务,"
+                                    "先排查已有回执或在途任务,核实模型、环境和新工作目录,另获授权后才执行。"
+                                ),
+                            )
                         continue
         except (ValueError, OSError):
             if stability or reuse or irc:
@@ -539,6 +567,8 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
             prefix = "" if inventory else "ir_"
             routes[label] = {"reason": prefix + ("engine_conflict" if engine else "engine_unidentified")}
             continue
+        if gas_to_water:
+            return None
         if imaginary:
             source = dict(engine=engine, path=path, include_evidence=True,
                           level="SCF" if engine == "gaussian" else "FINAL")

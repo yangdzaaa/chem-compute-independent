@@ -310,9 +310,12 @@ def _ddcosmo_log(text, fragment, model):
                 energy_hartree=parsed["source_value"], printed_input_check="matched")
 
 
+_DDCOSMO_BASES = ("sto-3g", "6-31g*", "def2-svp")
+
+
 def _ddcosmo_model(model):
     if (set(model) != {"method", "basis", "solvation_model", "epsilon"}
-            or model["method"] != "RHF" or model["basis"] not in ("sto-3g", "6-31g*", "def2-svp")
+            or model["method"] != "RHF" or model["basis"] not in _DDCOSMO_BASES
             or model["solvation_model"] != "ddCOSMO" or type(model["epsilon"]) not in (float, int)
             or not 1 < model["epsilon"] <= 200):
         raise ValueError("explicit_pyscf_rhf_ddcosmo_model_required")
@@ -372,10 +375,63 @@ def _propose_ddcosmo_sources(preview, outputs, read):
     return result
 
 
-def solvent_pair(preview, policy, read):
-    """Review only two selected closed-shell fixed geometries, never gas thermal corrections."""
+def _ddcosmo_template(fragment, model):
     import json
 
+    return dict(server="local-runtime", tool="local_run_python_env", arguments=dict(
+        code=_DDCOSMO_SP, args=[json.dumps(fragment), json.dumps(model)], expected_outputs=["ddcosmo.log"],
+    ))
+
+
+def gas_structure_preview(raw, conditions, params):
+    """A single printed RHF geometry, not an inferred ensemble or a solvent free energy."""
+    try:
+        text = raw.decode().replace("\r\n", "\n")
+        if (conditions.get("method") != "RHF" or conditions.get("spin") != 0
+                or conditions.get("charge") is None or not conditions.get("basis")):
+            return dict(reason="single_closed_shell_rhf_record_required")
+        rows = re.findall(r"^\[INPUT\][ \t]*[0-9]+[ \t]+(.+)$", text, re.M)
+        atoms = []
+        for row in rows:
+            fields = row.split()
+            if len(fields) < 5 or fields[0] not in atomic_numbers or fields[0] == "X":
+                return dict(reason="pyscf_atomic_coordinates_required")
+            atoms.append([fields[0], list(map(float, fields[1:4]))])
+        modes = printed_mode_inventory(raw)
+        fragment = dict(atom=atoms, unit="Angstrom", charge=conditions["charge"], spin=0)
+        model = dict(method="RHF", basis=conditions["basis"])
+        point = _gas_point(text, fragment, model)
+        _thermal(text, [a[0] for a in atoms], point["energy_hartree"])
+        if min(modes) <= 0 or not all(math.isfinite(v) for _, xyz in atoms for v in xyz):
+            return dict(reason="review_gas_geometry_and_modes")
+    except (ValueError, OverflowError, StopIteration):
+        return dict(reason="review_original_gas_rhf_geometry_gradient_and_frequency_record")
+    pin = dict(expected_sha256=hashlib.sha256(raw).hexdigest(), fragment_sha256=fragment_hash(fragment),
+               environment="gas")
+    result = dict(pyscf_fragment=fragment, atom_map=list(range(len(atoms))), mode_count=len(modes),
+                  target="aqueous_fixed_geometry_electronic_energy", thermal_correction_reused=False)
+    if model["basis"] not in _DDCOSMO_BASES:
+        return dict(**result, reason="original_basis_not_supported_for_ddcosmo_preview")
+    if params is None:
+        return dict(**result, parameters_template=dict(
+            **pin, exit_code=None, electronic_model=dict(**model, solvation_model=None, epsilon=None),
+        ))
+    if (not isinstance(params, dict) or set(params) != {*pin, "exit_code", "electronic_model"}
+            or any(params[k] != v for k, v in pin.items())
+            or type(params["exit_code"]) is not int or params["exit_code"] != 0):
+        return dict(**result, reason="pyscf_pinned_successful_final_geometry_required")
+    target = params["electronic_model"]
+    if not isinstance(target, dict) or target.get("basis") != model["basis"]:
+        return dict(**result, reason="same_rhf_basis_required")
+    try:
+        target = _ddcosmo_model(target)
+    except ValueError as exc:
+        return dict(**result, reason=str(exc))
+    return dict(**result, electronic_model=target, run_template=_ddcosmo_template(fragment, target))
+
+
+def solvent_pair(preview, policy, read):
+    """Review only two selected closed-shell fixed geometries, never gas thermal corrections."""
     if isinstance(policy, dict) and set(policy) == {"unassigned_outputs"}:
         return _propose_ddcosmo_sources(preview, policy["unassigned_outputs"], read)
     selection, model = policy["selection"], policy["electronic_model"]
@@ -403,9 +459,7 @@ def solvent_pair(preview, policy, read):
         key = row["candidate_id"]
         result = dict(frame_index=row["frame_index"], candidate_id=key, fragment_sha256=fragment_hash(fragment))
         if key not in receipts:
-            result["run_template"] = dict(server="local-runtime", tool="local_run_python_env", arguments=dict(
-                code=_DDCOSMO_SP, args=[json.dumps(fragment), json.dumps(model)], expected_outputs=["ddcosmo.log"],
-            ))
+            result["run_template"] = _ddcosmo_template(fragment, model)
         else:
             result.update(_point_observation(read, receipts[key], fragment, model))
             if gas:

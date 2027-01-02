@@ -587,7 +587,9 @@ def _classify_goal(user_goal_text: str) -> _GoalClassification:
     if not matches and _peak_shift_inventory(goal):
         matches.append(("spectroscopy", "molecular_system", ("spectral_peak_shift",)))
     water_sp_reuse = (
-        re.search(r"构象|\bconformers?\b", goal)
+        (re.search(r"构象|\bconformers?\b", goal)
+         or (re.search(r"气相|\bgas[- ]phase\b", goal)
+             and re.search(r"分子结构|振动|频率|\b(?:geometry|vibrations?|frequencies)\b", goal)))
         and re.search(r"水溶液|水相|水中|水里|\b(?:water|aqueous)\b", goal)
         and re.search(r"单点|\bsingle[- ]point\b", goal)
         and re.search(r"复用|沿用|缺少?|还差|只差|\b(?:reuse|missing|remaining)\b", goal)
