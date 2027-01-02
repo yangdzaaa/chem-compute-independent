@@ -29,6 +29,9 @@ def tools() -> list[ToolSpec]:
         ToolSpec(
             "spectroscopy_broaden_ir",
             "用相同线宽预览 OH 伸缩与指纹区的候选识别峰;缺强度时仅示峰位。 "
+            "两个构象的指纹峰有强度时,可传 project_root + computed_ir_files + fwhm 按积分强度分别展宽。"
+            "Use two project-relative selected-mode receipts from ir_from_dipoles.py instead of peaks. "
+            "Only equal_amounts_preview=true adds a hypothetical two-line sum, not a population estimate. "
             "Generate Gaussian-broadened IR data on x_min + i*step through x_max inclusive "
             "when aligned. Peak intensities are heights, not integrated areas. "
             "Omitting intensity uses height 1 for a position preview, not predicted IR strength. "
@@ -41,6 +44,10 @@ def tools() -> list[ToolSpec]:
                 {
                     "peaks": {"type": "array", "items": {"type": "object"}},
                     "stretch_comparison": {"type": "object"},
+                    "project_root": {"type": "string", "minLength": 1},
+                    "computed_ir_files": {"type": "array", "minItems": 2, "maxItems": 2, "uniqueItems": True,
+                                          "items": {"type": "string", "minLength": 1}},
+                    "equal_amounts_preview": {"type": "boolean", "default": False},
                     "fwhm": {"type": "number"},
                     "x_min": {"type": "number"},
                     "x_max": {"type": "number"},
@@ -163,7 +170,64 @@ def spectroscopy_parse_gaussian_freq(arguments: JsonDict) -> JsonDict:
     )
 
 
+def _broaden_selected_modes(arguments):
+    """Replay two selected sticks on one grid. Never reuse a height at a new width."""
+    from itertools import pairwise
+
+    def block(reason):
+        return boundary({"blockers": [reason]}, status="BLOCK", side_effect_level="P0_readonly")
+
+    if ("peaks" in arguments or "stretch_comparison" in arguments
+            or len(arguments.get("computed_ir_files", [])) != 2 or "fwhm" not in arguments):
+        return block("two_selected_mode_files_and_common_fwhm_required")
+    source = spectroscopy_compare_experiment({
+        key: arguments[key] for key in ("computed_ir_files", "project_root") if key in arguments
+    })
+    if source["status"] != "ok":
+        return source
+    modes = source["computed_positions"]
+    if modes[0]["model"] != modes[1]["model"]:
+        return block("review_model_and_state_before_comparing_strengths")
+    width = float(arguments["fwhm"])
+    if not math.isfinite(width) or width <= 0:
+        return block("invalid_spectrum_grid")
+    grid = {key: arguments[key] for key in ("fwhm", "step", "x_min", "x_max") if key in arguments}
+    warnings = ["selected_modes_only_not_full_spectra"]
+    result = dict(spectra=[], fwhm_cm1=width, area_unit="km/mol", density_unit="km/mol per cm^-1",
+                  frequency_scale=1, normalized=False, population_inferred=False, warnings=warnings)
+    adequate_grid = True
+    for mode in modes:
+        height = mode["km_mol"] / width / math.sqrt(math.pi/(4*math.log(2)))
+        curve = spectroscopy_broaden_ir(dict(grid, peaks=[dict(frequency=mode["raw"], intensity=height)]))
+        if curve["status"] != "ok":
+            return curve
+        xy = curve["xy"]
+        area = sum((b[0]-a[0])*(a[1]+b[1])/2 for a, b in pairwise(xy))
+        if not math.isfinite(area):
+            return block("invalid_spectrum_grid")
+        if (curve["warnings"] or not math.isclose(area, mode["km_mol"], rel_tol=1e-3)
+                or arguments.get("step", 2) > width/5):
+            adequate_grid = False
+        result["spectra"].append(dict(mode, archived_fwhm_cm1=mode["fwhm_cm1"], fwhm_cm1=width,
+                                      peak_height=height, sampled_area_km_mol=area, xy=xy))
+    if not adequate_grid:
+        warnings.append("check_window_and_sampling_before_counting_maxima")
+    elif arguments.get("equal_amounts_preview"):
+        a, b = result["spectra"]
+        xy = [[x, u+v] for (x, u), (_, v) in zip(a["xy"], b["xy"], strict=True)]
+        if not all(math.isfinite(y) for _, y in xy):
+            return block("invalid_spectrum_peak")
+        maxima = [xy[i][0] for i in range(1, len(xy)-1) if xy[i-1][1] < xy[i][1] > xy[i+1][1]]
+        result["equal_amounts_preview"] = dict(
+            xy=xy, strict_maxima_cm1=maxima,
+            limitation="One unit of each selected line only; sampled maxima do not establish detectability.")
+        warnings.append("hypothetical_equal_amounts_not_populations")
+    return boundary(result, status="ok", side_effect_level="P0_readonly")
+
+
 def spectroscopy_broaden_ir(arguments: JsonDict) -> JsonDict:
+    if "computed_ir_files" in arguments or arguments.get("equal_amounts_preview"):
+        return _broaden_selected_modes(arguments)
     peaks = [dict(peak) for peak in arguments.get("peaks") or []]
     fwhm = float(arguments.get("fwhm", 20.0))
     sigma = fwhm / 2.35482

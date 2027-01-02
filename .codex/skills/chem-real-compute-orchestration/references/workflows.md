@@ -136,6 +136,10 @@ prepare an explicit revision. Do not substitute a sibling POSCAR.
 
 **只有 SMILES，想追溯一支键伸缩峰。** 先按原子序、键连接、构象、方法、电荷/自旋和环境查找已存优化末帧与模式，不能仅凭 SMILES 认领。没有记录才从 `structure_conformer_search` 生成候选并按上文验证极小值。重开项目后若已有下述单模式格式的 `log,hessian,directions`，沿用这三份摘要和 `model`，在同一脚本参数中添加 `plan_dipoles` 对象。其 `bond` 是核实过的末帧原子下标对（零基，可取同源 `stretch_review.left.bond`），`steps_bohr_sqrt_u` 是两档不同正步长（如 [0.001,0.002]，须复核数值稳定性）。键不唯一先明确目标，不猜模式号。已有完整或部分选定模式偶极时，同时传 `dipoles` 和对应摘要；仅收录已核验同级同态收敛的三分量，缺失方向填 null。
 
+**两支独立补算的指纹峰，展宽后还能分开吗？** 按下文逐构象核对模式清单和已存偶极。核实同物种、同模型、同介质及不同构象后，可直接给 `spectroscopy_broaden_ir` 传 `project_root`、`computed_ir_files`（两份项目相对路径，原始单模式 JSON 或含 replay、xy 的存档）、统一 `fwhm` 和 `x_min,x_max,step`。不要另传 peaks。更换宽度时仅重建线形，不重算量化。检查 `spectra` 的来源、原波数、积分强度与 `sampled_area_km_mol`，网格裁切或过疏时先扩大窗口或减小步长。
+
+高斯核面积为 1，乘各自积分强度后曲线面积不再是 1；谱线未逐条归一。增大线宽会降低峰高，不改变积分强度。仅做等量假设对照时显式传 `equal_amounts_preview=true`，计算两支线各一份的和并查 `strict_maxima_cm1`。比较不同合理线宽和更细网格；即使两中心间隔大于半高全宽，强峰尾部仍可能掩盖弱峰。这不是全谱、实测可见性或构象丰度。
+
 **指纹区的混合振动。** 先在同法、同态、同缩放下检查候选与两个构象全部邻峰的间距，包括窗口外近邻；统一 FWHM 下半高区间不交仅代表位置上较孤立，不能保证有强度或能分辨。无实算强度不根据等高预览选最强峰。
 
 只想核实某支已检查过方向的振动是否有强度时，可把 `plan_dipoles.bond` 替换为 `plan_dipoles.mode` 对象，保留两档步长。给出同一 `log` 文件的 `log_sha256`（含优化末帧）、`mode_1based`（去平移转动后原始振动序列从 1 起）及 `wavenumber_cm1`（同一行完整未缩放值）。逐构象独立选择，不凭编号跨文件配对。脚本核对来源、原频率和所存方向，近简并先复核；`bond_assigned=false` 不声称是孤立键伸缩。

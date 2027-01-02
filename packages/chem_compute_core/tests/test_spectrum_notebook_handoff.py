@@ -354,6 +354,25 @@ def test_experimental_ir_csv_retains_overlapping_candidates_and_raw_positions(tm
             assert dataset["source"]["spectrum_parameters"]["raw"] == position["raw"]
             assert dataset["points"][80]["x"] == position["scaled"]
             assert dataset["points"][90]["y"] == pytest.approx(.5)
+        def broaden(**kw):
+            args = dict(project_root=str(root), computed_ir_files=names, x_min=85, x_max=155, step=.25)
+            return call_mcp_tool(proc, "chem_compute_call_tool", dict(
+                server="spectroscopy", tool="spectroscopy_broaden_ir", arguments={**args, **kw}),
+                next(ids))["result"]
+
+        base = broaden(fwhm=4)
+        assert not base["normalized"] and not base["population_inferred"] and "equal_amounts_preview" not in base
+        wide = broaden(fwhm=8, equal_amounts_preview=True)
+        assert wide["equal_amounts_preview"]["strict_maxima_cm1"] == [122]
+        for before, after in zip(base["spectra"], wide["spectra"], strict=True):
+            assert after["sampled_area_km_mol"] == pytest.approx(before["km_mol"])
+            assert after["peak_height"] == pytest.approx(before["peak_height"]/2)
+            assert after["archived_fwhm_cm1"] == 4 and after["fwhm_cm1"] == 8
+            assert after["raw"] == after["scaled"] == before["raw"]
+        assert broaden(fwhm=8, peaks=[])["status"] == "BLOCK"
+        clipped = broaden(fwhm=8, x_max=121, equal_amounts_preview=True)
+        assert "equal_amounts_preview" not in clipped
+        assert "check_window_and_sampling_before_counting_maxima" in clipped["warnings"]
         # Same grid in opposite orders. Only the sampled maximum changes.
         assert "experimental_pair" in discover("两张红外测量表和两支计算峰,峰位移动还有其他解释吗?")[0]["description"]
         a, b = root/"a.csv", root/"b.csv"
