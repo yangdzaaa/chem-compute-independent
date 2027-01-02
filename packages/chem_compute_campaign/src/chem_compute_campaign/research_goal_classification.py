@@ -674,6 +674,15 @@ def _classify_goal(user_goal_text: str) -> _GoalClassification:
             else (kind, system_class, properties)
             for kind, system_class, properties in matches
         ]
+    if (all(item[0] == "single_point_energy" for item in matches)
+            and re.search(r"(?<![a-z0-9_])orca(?![a-z0-9_])", goal)
+            and re.search(r"(?:同一|相同|固定|原)(?:个|的)?(?:构型|几何|结构|构象)", goal)
+            and re.search(r"(?:算|做|准备|生成|预览|跑).{0,18}单点|单点计算", goal)
+            and (not matches or re.search(r"(?:不|不要|别|勿|无需|禁止)(?:再|重新|重做|做)?优化", goal))
+            and not re.search(r"先优化|优化后再|优化再|拉曼|频率|vasp|pyscf|"
+                              r"(?:别|不要|禁止|无需|不必|不用|不)\s*(?:在|用)?\s*orca|"
+                              r"(?:别|不要|禁止|无需|不必|不用|不)(?:再|重新)?(?:做|算|计算).{0,10}单点", goal)):
+        matches = [("fixed_geometry_review", "molecular_system", ("fixed_geometry_single_point",))]
     output_engines, output_analyses = _quantum_output_request(goal)
     existing_quantum_output = bool(
         output_engines is not None and not _new_quantum_run_requested(goal)

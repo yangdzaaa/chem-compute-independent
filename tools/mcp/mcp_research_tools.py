@@ -357,6 +357,58 @@ def _conformer_order_preview(scope: JsonDict) -> JsonDict | None:
     }
 
 
+def _orca_sp_from_gaussian(stream, path, engine):
+    """Review only: match the native optimized endpoint to the frame import will expose."""
+    stream.seek(0)
+    raw = stream.read(16 * 1024 * 1024 + 1)
+    if engine != "gaussian" and not (
+        engine is None and b"Standard orientation:" in raw and b"SCF Done:" in raw
+    ):
+        return None
+    if len(raw) > 16 * 1024 * 1024:
+        return None
+    source = dict(engine="gaussian", path=path, sha256=hashlib.sha256(raw).hexdigest())
+    result = dict(server="visualization", tool="visualization_molecular_analysis",
+                  independent_sources={"optimization": source}, target_engine="orca",
+                  followup_kind="single_point", execution_performed=False)
+    try:
+        from chem_compute_gaussian.scientific_reader import read_scientific, segment_boundaries
+    except ImportError:
+        return dict(result, reason="gaussian_reader_unavailable",
+                    next_action="在具备 Gaussian 输出解析依赖的环境回读旧日志,无需重算优化。")
+    try:
+        if len(segment_boundaries(raw.decode("utf-8", errors="replace"))[0]) != 1:
+            return dict(result, reason="select_gaussian_optimization_segment",
+                        next_action="多段日志先核实目标优化作业的段号和终止情况,不可默认使用最后一段。")
+        record = read_scientific(path, raw, irc_role="optimization")
+        data = read_scientific(path, raw)["data"]
+        numbers, final = record["frames"][-1]
+        if (data["atomnos"] != numbers or data["atomcoords"][-1] != final or not numbers
+                or record.get("energy_scope", "molecular") != "molecular"):
+            raise ValueError("verify_printed_optimization_endpoint")
+    except (ValueError, IndexError, KeyError, TypeError, AttributeError, OverflowError) as exc:
+        reason = str(exc)
+        return dict(result, reason=reason if re.fullmatch("[a-z0-9_]+", reason) else "verify_gaussian_optimization",
+                    summary_request=dict(operation="output_summaries", parameters=dict(
+                        sources=[dict(engine="gaussian", path=path, level="SCF", include_evidence=True)])),
+                    next_action="先用 summary_request 诊断终止、优化收敛、段号和几何。不能认定末帧已优化或准备新单点。")
+    source.update(segment_index=0, frame_index=len(data["atomcoords"])-1, atomnos=numbers,
+                  unit="angstrom", charge=record["state"][0], multiplicity=record["state"][1])
+    return dict(result,
+        import_request=dict(operation="import", engine="gaussian", source_path=path),
+        export_template=dict(operation="export_data", format="xyz", parameters=dict(
+            frame_index=source["frame_index"], optimization_candidate=dict(
+                charge=source["charge"], multiplicity=source["multiplicity"]))),
+        next_action=(
+            "先用 import_request 回读,核对 source.sha256 和段号。沿用末帧原子顺序、Å、电荷及多重度。"
+            "独立核实分子图、映射与容差,将 smiles、rmsd_angstrom 和必要的 atom_map 填入 optimization_candidate。"
+            "经允许后用 export_template 加 document 和新 .extxyz 输出路径,确认 matches_printed_final 与 "
+            "matches_imported_frame 均为真。给 candidate_preview_template 补 engine=orca,先 review_only。"
+            "另核目标方法、基组、介质和资源,用已核 selection 只准备 SP NoAutoStart,不沿用轨道或重做优化。"
+            "核查新输入用 chem_compute_project_prepare(execute=false)。未执行 ORCA,旧优化能不是新单点结果。"
+        ))
+
+
 def _local_molecular_preview(request: AutonomousResearchRequest, plan: AutonomousResearchPlan) -> JsonDict | None:
     """Resolve existing molecular logs, never an executable project step."""
     from chem_compute_campaign.research_goal_classification import (
@@ -415,7 +467,9 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     irc = candidate_gap or reaction_identity or ("transition_state_irc" in plan.research_task_kinds and re.search(
         r"连[接的到着]|通向|端点|两端|终点|哪.+产物|\b(?:connects?|endpoints?|leads? to)\b", question,
     ))
-    kind = ("transition_state_irc" if irc else "conformer_reuse" if reuse else "quantum_output_analysis" if stability or inventory else
+    transfer = "fixed_geometry_review" in plan.research_task_kinds
+    kind = ("fixed_geometry_review" if transfer else "transition_state_irc" if irc else
+            "conformer_reuse" if reuse else "quantum_output_analysis" if stability or inventory else
             scan or "spectroscopy")
     if (request.steps or request.recipe_id or request.materials or plan.steps or plan.blockers
             or kind not in plan.research_task_kinds
@@ -424,6 +478,9 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     scope = request.available_resources
     sources = scope.get("local_outputs", {"log": scope.get("log_path")})
     if not isinstance(sources, dict) or not 1 <= len(sources) <= 100:
+        return None
+    if transfer and (len(sources) != 1 or "engine" in scope
+                     or re.search(r"(?:别|勿|不|不要|禁止)\s*(?:读|打开|分析|使用)", question)):
         return None
     shared_irc = irc and (len(sources) == 1 or set(sources) == {"irc", "reactant", "product"})
     if irc and not shared_irc and not candidate_gap and set(sources) != {"forward", "reverse", "reactant", "product"}:
@@ -610,7 +667,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     if modes and len({Path(v) for v in sources.values() if isinstance(v, str)}) != 2:
         return None
     unspecified_shift = False
-    if not any((inventory, imaginary, irc, reuse, stability, scan)) and not re.search(
+    if not any((transfer, inventory, imaginary, irc, reuse, stability, scan)) and not re.search(
         r"红外|(?<![a-z0-9_])(?:infrared|ir)(?![a-z0-9_])", question,
     ):
         if not peak_check and (not batch or not (modes or _peak_shift_inventory(question))):
@@ -642,6 +699,8 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         try:
             with files.open_binary(path) as stream:
                 engine = _quantum_stream_engine(stream)
+                if transfer:
+                    return _orca_sp_from_gaussian(stream, path, engine)
                 if hess:
                     # Identify the container only; the native importer validates the mode table.
                     stream.seek(0)
@@ -709,7 +768,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                             )
                         continue
         except (ValueError, OSError):
-            if stability or reuse or irc:
+            if transfer or stability or reuse or irc:
                 return None
             if not batch:
                 raise
@@ -1317,7 +1376,8 @@ def _orchestrate_captured_research(arguments: JsonDict) -> JsonDict:
         else:
             engine = analysis_preview["import_request"]["engine"]
             identity = engine
-        review = ("conformer-screening" if "candidate_preview" in analysis_preview else
+        review = ("fixed-geometry" if "fixed_geometry_review" in plan.research_task_kinds else
+                  "conformer-screening" if "candidate_preview" in analysis_preview else
                   "conformer-reuse" if "conformer_reuse" in plan.research_task_kinds else
                   "irc-endpoints" if "path_sources" in analysis_preview or "path_request" in analysis_preview else
                   "imaginary-mode" if analysis_preview.get("summary_request", {}).get("parameters", {}).get("imaginary_review") else

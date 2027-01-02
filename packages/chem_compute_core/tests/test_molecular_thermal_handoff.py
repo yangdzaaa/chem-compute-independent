@@ -11558,3 +11558,41 @@ def test_research_single_gas_geometry_to_water_sp_is_a_pinned_preview(analysis):
     assert "run_template" not in inspect(trans["path"], parameters=params)
     (root / "solvent.log").write_text(old)
     assert "parameters_template" not in inspect("solvent.log")
+
+
+def test_gaussian_endpoint_to_independent_orca_single_point_preview(analysis):
+    root, call = analysis
+    (opt, _, _), frame, end = _outputs("gaussian", "anonymous")
+    log = root / "prior.log"
+    log.write_text(opt.replace(frame, frame.replace("0.97", "1.12") + " SCF Done: E(UHF) = -74.9\n" + frame))
+
+    def ask(question="在 ORCA 里算同一构型的单点,别重做优化"):
+        return call(tool="chem_compute_research_orchestrate", research_question=question,
+                    available_resources=dict(log_path=log.name))
+
+    plan = ask()
+    assert not plan["side_effects_executed"] and plan["execution_skipped_reason"] == "analysis_handoff"
+    handoff = plan["analysis_handoff"]
+    assert handoff["target_engine"] == "orca" and not handoff["execution_performed"]
+    doc = call(**handoff["import_request"])["document"]
+    source = handoff["independent_sources"]["optimization"]
+    assert source["sha256"] == doc["source"]["sha256"] and source["frame_index"] == 1
+    assert source["atomnos"] == [8, 1] and source["unit"] == "angstrom"
+    export = handoff["export_template"]
+    export["parameters"]["optimization_candidate"].update(smiles="[OH]", rmsd_angstrom=.001)
+    record = call(**export, document=doc, output_path="prior-final.extxyz")
+    origin, = record["frame_origins"]
+    assert origin["matches_printed_final"] and origin["matches_imported_frame"]
+    preview = dict(record["candidate_preview_template"], engine=handoff["target_engine"])
+    assert preview["parameters"]["charge"] == 0 and preview["parameters"]["multiplicity"] == 2
+    assert call(**preview)["selection"]["frame_indices"] == [0]
+    assert "analysis_handoff" not in ask("在 ORCA 里重新优化这个构型")
+    assert "analysis_handoff" not in ask("不要在 ORCA 里算同一构型的单点")
+    log.write_text(opt.replace("Optimization completed.\nStationary point found.", "Optimization stopped."))
+    failed = ask()["analysis_handoff"]
+    assert "export_template" not in failed and failed["reason"]
+    assert call(**failed["summary_request"])["rows"][0]["status"] == "blocked"
+    log.write_text(opt.removesuffix(end))
+    assert "export_template" not in ask()["analysis_handoff"]
+    log.write_text(opt + "--Link1--\n" + opt)
+    assert ask()["analysis_handoff"]["reason"] == "select_gaussian_optimization_segment"
