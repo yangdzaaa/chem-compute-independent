@@ -104,6 +104,12 @@ def test_project_parity_from_pinned_mcp_receipt(tmp_path: Path) -> None:
         mismatch = ml(dict(query, linear_feature="noise"))["receipt"]
         support = mismatch["transfer"]
         assert support["element_rows"] == dict(seen=0, unseen=24, unknown=0)
+        held, = support["unseen_by_element"]
+        assert held["element"] == "Cu"
+        assert held["model"] == report["overall"]["model"]
+        assert held["model_minus_median_group_mae"] == pytest.approx(
+            held["model"]["group_mae"] - report["overall"]["training_median"]["group_mae"]
+        )
         assert support["overlapping_parent_rows"] == 0
         assert (support["outside_selected_rows"], support["outside_linear_rows"]) == (1, 24)
         inside, outside = support["strata"]
@@ -242,6 +248,8 @@ def test_two_saved_models_adhere_to_one_cohort_and_plot(tmp_path: Path) -> None:
         solo.pop("compare_to")
         for options, name in [({}, "Training median"), ({"linear_feature": "noise"}, "Linear")]:
             baseline = ml(dict(solo, **options))["receipt"]
+            assert "Unseen elements" in baseline["export"]["content"]
+            assert "element: unseen Cu" in baseline["export"]["content"]
             assert name + " |error| · energy (eV)" in baseline["export"]["content"]
         changed = ml(dict(alternate, target=dict(batch["target"], unit="meV")))["receipt"]
         assert "parity_incompatible_target" in ml(dict(query, compare_to=_save(path, changed)))["message"]

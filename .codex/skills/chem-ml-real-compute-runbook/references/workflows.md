@@ -640,6 +640,8 @@ E0、仅符合含 PV 能量的值不能替代。核查摘要关联的任务身�
 即使母体无交叉，seen 仍表示这一折见过同一元素，unknown 也不能证明未见。比较 macro_mae 和
 macro_baseline_mae（训练折中位数），勿用行数代替金属数或把折外误差冒充独立测试。
 
+重开时加 `plot=absolute_error,export_format=svg`，看 `transfer.unseen_by_element`（只含各折训练没见过且有实测标签的行）。图下按组等权 MAE 从高到低列前十，`model_minus_median_group_mae` 非负表示该元素不支持按本模型扩算；负值也不是泛化保证。先按 worst_groups 和 CSV 核对基底、单位和参照，不按留出误差挑训练点。真正没有标签的金属误差未知。
+
 **Fragment:** 单金属留一元素：按真实来源填写 element、material_id、parent_id、rotation_group、source_sha256；合金和同金属换面不适用。仅内部交叉验证，不证明泛化能力。
 ```json mcp=ml_train_evaluate_predictions case=unseen-metal
 {

@@ -849,9 +849,22 @@ def grouped_parity(
         _check_metrics(comparison[0].get(metric_key), overall["comparison"])
     # Each point enters exactly one bin, using only that point's training fold.
     bins: dict[tuple[str, bool, bool | None], list[int]] = defaultdict(list)
+    unseen: dict[str, list[int]] = defaultdict(list)
     for index, row in enumerate(points):
+        if row["training_element_status"] == "unseen":
+            unseen[row["element"]].append(index)
         bins[row["training_element_status"], bool(outside[index]), row.get("outside_linear_range")].append(index)
+    by_element = []
+    for element, indices in unseen.items():
+        stats = scores(indices)
+        delta = stats["model"]["group_mae"] - stats["training_median"]["group_mae"]
+        by_element.append(dict(
+            element=element, model_minus_median_group_mae=delta, **stats,
+            outside_selected_rows=int(outside[indices].sum()),
+            overlapping_parent_rows=sum(points[i]["parent_in_training"] for i in indices),
+        ))
     transfer = dict(
+        unseen_by_element=sorted(by_element, key=lambda e: (-e["model"]["group_mae"], e["element"])),
         element_rows={name: sum(r["training_element_status"] == name for r in points)
                       for name in ("seen", "unseen", "unknown")},
         overlapping_parent_rows=sum(r["parent_in_training"] for r in points),
@@ -862,7 +875,9 @@ def grouped_parity(
                  outside_linear_range=line_out, **scores(indices))
             for (element, model_out, line_out), indices in sorted(bins.items())
         ],
-        scope="Relative to each fit. Parent IDs, element occurrence and marginal ranges are distinct "
+        scope="Only evaluated rows unseen by their fit enter unseen_by_element, worst group MAE first. "
+              "Nonnegative model minus median does not support model-led expansion. Negative is not validation "
+              "or an estimate for unmeasured metals. Parent IDs, element occurrence and marginal ranges are distinct "
               "checks, not joint support. Groups can span strata; weights normalize within each stratum.",
     )
     parents = _parent_errors(points, table_sha, receipt.get("table_audit", {}))
@@ -1156,7 +1171,7 @@ def _point_origin(row: JsonDict, unit: str) -> str:
     origin = (
         f' · reference: {row["label"]:.12g} {unit} · parent: {escape(row["parent_id"])}'
         f' · request index: {row["request_index"]} · parent overlap: {row["parent_in_training"]}'
-        f' · element: {row["training_element_status"]}'
+        f' · element: {row["training_element_status"]} {escape(row["element"] or "")}'
     )
     if row["training_groups"] == 1:
         origin += " · trained on one group only"
@@ -1225,6 +1240,10 @@ def _svg(points: list[JsonDict], report: JsonDict, error_plot: bool) -> str:
     actual = report["overall"]
     model, baseline = actual["model"], actual["training_median"]
     height = 808 if "intervals" in report else 780
+    unseen = report.get("transfer", {}).get("unseen_by_element", [])
+    caption_y = height + 15
+    if error_plot and unseen:
+        height += 30 + 20 * min(10, len(unseen))
     status = "one training group in some folds · descriptive only" if report.get("single_training_group_folds") else actual["status"]
     svg = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="720" height="{height}" viewBox="0 0 720 {height}" '
@@ -1298,6 +1317,19 @@ def _svg(points: list[JsonDict], report: JsonDict, error_plot: bool) -> str:
         if comparison:
             note += " · B: " + caption(comparison["intervals"])
         svg.append(f'<text x="360" y="792" font-size="12" text-anchor="middle">{note}</text>')
+    if error_plot and unseen:
+        svg.append(
+            f'<text x="50" y="{caption_y}">Unseen elements · largest group MAE first '
+            f'({min(10, len(unseen))}/{len(unseen)}) · A vs training median ({escape(target["unit"])})</text>'
+        )
+        for k, entry in enumerate(unseen[:10], 1):
+            stats = entry["model"]
+            svg.append(
+                f'<text x="50" y="{caption_y + 20*k}" font-size="13">'
+                f'{escape(entry["element"])} · {stats["groups"]} groups / {stats["rows"]} rows · '
+                f'{stats["group_mae"]:.5g} vs {entry["training_median"]["group_mae"]:.5g} · '
+                f'Δ {entry["model_minus_median_group_mae"]:+.5g}</text>'
+            )
     unit = escape(target["unit"])
     for row in points:
         x = 140 + 500 * ((row[axes[0]] - lo) / span)

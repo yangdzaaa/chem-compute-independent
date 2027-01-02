@@ -451,6 +451,8 @@ def tools() -> list[ToolSpec]:
                 " Optional linear_feature fits one prespecified training-only linear reference per fold, "
                 "using the training mean on constant features. The stored estimator is never refitted."
                 " Read transfer for distinct parent overlap, element occurrence, and ranges of model and linear inputs."
+                " transfer.unseen_by_element ranks measured unseen elements by group MAE vs each train median;"
+                " plot=absolute_error with export_format=svg shows the worst ten. No error estimate for unlabelled metals."
                 " Check parent_diagnostics and original request indices. Optional review={limit,min_absolute_error,label_tolerance} "
                 "returns a short review CSV in review.export: threshold hits or declared repeat spread in target units. "
                 "Review only; no label decisions or score changes. Optional source_table "
