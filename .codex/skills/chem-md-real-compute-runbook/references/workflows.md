@@ -286,6 +286,8 @@ OpenMM 8.6 的 [DCDReporter](https://github.com/openmm/openmm/blob/master/wrappe
 }
 ```
 
+**取同一对水的氢键变化前后帧。** 在同一条已核时间轴上，用 `residence_events.index` 选 `hbonds.triples` 中的零基序号（不是轨迹段号或原子号）。读 `residence_event_page.events`：左删失表示起点已占据，右删失的末帧不是退出；仅对已结束的占据段，`observed_end_ps` 是首次观测到不满足判据的时刻。取它和上一实际保存帧，核对源段、时间、步号，不跨缺口推定变化时刻。按下文双帧水壳流程传相同几何判据，固定中心和 `shell.nearest_water.fixed_oxygen_id`，核对 `hydrogen_network.triples[].present` 和两份候选的整水粒子号。跨过距离或角度阈值不等于更换受体；比较单点要固定电子态、方法与基组，孤立二聚体不含其余溶剂环境。
+
 按保存帧统计 `hydrogen_network.mean_edges`；按相邻帧之间的真实时间、左端保持统计 `hydrogen_network.elapsed` 和 `hydrogen_residence[].time_occupancy`。续接和分页保留 `resume_state`，可改变事件页和共有随访时长，不要把首帧已有或末帧未退出的事件当作完整驻留。多副本只有实际滞后格一致时才在 `hydrogen_dynamics` 汇总逐点相关；不同采样格保留各自曲线。是否统计了完整氢键网络以及不同副本是否独立须另行确认。
 
 **DCD、LAMMPS 和 AIMD/MLMD。** 也可在上例删除 `sampling_tick_ps`、`max_interval_ps`，更换输入为 `paths=["clock.dcd"]` 与 `native={"engine":"openmm","dt":0.0125,"first_step":0,"step_interval":20,"check_header":true}`，保留匹配的拓扑。此例 20 步 × 0.0125 ps，滞后每格 0.25 ps。LAMMPS real 的 `dt` 是 fs，metal 是 ps；三元组按排序后的拓扑零基索引填写，输出同步给出对应的 `lammps_ids`。XDATCAR 或带标签的 MLMD extxyz 用 `aimd` 代替 `native`，按 `frame_interval_fs` 声明保存帧间隔。不把未标记的时钟视为实测。以上均按声明的等距保存帧计算，`stride=1`，截取前最多 500 万原子位置，截取后至少两帧，三元组数 × 帧数 × 最大滞后格数（未要求时为 1）不超过一亿。不支持续算回执，重复比较改用存档。

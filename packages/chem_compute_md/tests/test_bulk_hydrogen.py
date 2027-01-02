@@ -79,6 +79,14 @@ def test_bulk_hydrogen_stdio(tmp_path):
                 assert data["status"] == "ok", str(data)[:700]
                 return data["result"]
 
+            # The final segment index (1) is not the requested D-H-A index (0).
+            clocked = await call(
+                step_clock=dict(first_step=0, dt_ps=0.25, origin_ps=0, max_step_gap=2),
+                chunk_frames=1,
+            )
+            assert clocked["residence_event_page"]["selection"] == args["residence_events"]
+            assert clocked["residence_event_page"]["events"][0]["observed_end_ps"] == TIME[2]
+
             prefix = await call(
                 paths=args["paths"][:1], chunk_frames=1, resume_encoding="gzip_base64"
             )

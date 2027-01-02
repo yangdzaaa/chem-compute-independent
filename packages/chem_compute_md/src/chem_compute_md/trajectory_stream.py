@@ -1052,18 +1052,18 @@ def density(
     if event_page is not None and (event_page["offset"] < 0 or not 1 <= event_page["limit"] <= 128):
         raise ValueError("residence_event_page requires offset >= 0 and limit 1-128")
     if event_selection is not None:
-        kind, index = (event_selection[key] for key in ("kind", "index"))
+        kind, event_index = (event_selection[key] for key in ("kind", "index"))
         available = {
             "joint": len(options["edges_nm"]) - 1 if joint_residence else 0,
             "hydrogen": len(hbonds["triples"]) if hbonds else 0,
             "shell": len(options["_shell_groups"]) if shell else 0,
             "species": len(species),
         }
-        if not 0 <= index < available.get(kind, 0):
+        if not 0 <= event_index < available.get(kind, 0):
             raise ValueError("residence_events index is outside the enabled observable")
         site_index = event_selection.get("site_index")
         if kind == "species":
-            if site_index is None or not 0 <= site_index < len(species[index]["sites"]):
+            if site_index is None or not 0 <= site_index < len(species[event_index]["sites"]):
                 raise ValueError("species residence_events requires a valid site_index")
         elif site_index is not None:
             raise ValueError("site_index is only valid for species residence_events")
@@ -1382,7 +1382,7 @@ def density(
             raise ValueError("layer residence state differs from density prefix")
     joint_spell_state = deepcopy(state.get("joint_residence", {}))
     if event_selection and kind == "joint":
-        joint_spell_state["record_index"] = index
+        joint_spell_state["record_index"] = event_index
     charge_state = dict(state.get("charge", {}))
     solvent_state = deepcopy(state.get("solvent", {}))
     if charge_spec is not None:
@@ -1912,10 +1912,10 @@ def density(
 
         traces = {"joint": joint_spell_state, "shell": solvent_state.get("shell")}
         if kind == "hydrogen":
-            key = ",".join(map(str, hbonds["triples"][index]))
+            key = ",".join(map(str, hbonds["triples"][event_index]))
             traces[kind] = solvent_state["hydrogen"][key]
         elif kind == "species":
-            traces[kind] = solvent_state["species"][species[index]["name"]]
+            traces[kind] = solvent_state["species"][species[event_index]["name"]]
         result["residence_event_page"] = read_event_page(
             traces[kind], event_selection, **event_page
         )
