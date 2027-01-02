@@ -1297,3 +1297,68 @@ def test_step_limited_cp2k_geometry_can_receive_a_new_qe_label(tmp_path):
             assert failed["source_scf"] == "unknown" and failed["candidate_scf"] == "failed"
 
     asyncio.run(run())
+
+
+def test_qe_binding_after_reimport_checks_the_selected_cp2k_restart_prefix(tmp_path):
+    import json
+
+    bohr = create_units("2006").Bohr
+
+    def segment(name, offset, stop):
+        xyz = ""
+        log = " GLOBAL| Run type GEO_OPT\n"
+        for i in range(2):
+            energy = (-2, -3, -2.9)[i+offset]
+            xyz += f"2\ni={i}, E={energy}\nO 0 0 0\nH {(1+i+offset)*bohr} 0 0\n"
+            log += (f" OPTIMIZATION STEP: {i}\n *** SCF run converged ***\n"
+                    f" ENERGY| Total FORCE_EVAL ( QS ) energy [hartree] {energy}\n")
+        (tmp_path / (name+".xyz")).write_text(xyz)
+        (tmp_path / (name+".out")).write_text(log + f" *** {stop} ***\n PROGRAM ENDED AT 00:00\n")
+        return dict(format="cp2k_xyz", path=name+".xyz", log_path=name+".out",
+                    fixed_cell_angstrom=(np.eye(3)*10*bohr).tolist(), source_kind="synthetic",
+                    trajectory_id="test", task_ref=name, method_ref="cp", step_offset=offset)
+
+    async def run():
+        async with _router(tmp_path) as client:
+            async def call(op, store, **args):
+                return await _call(client, tmp_path, op, store_path=store+".db", **args)
+
+            report = _ok(await call("ingest", "original", execute=True, segments=[
+                segment("first", 0, "MAXIMUM NUMBER OF OPTIMIZATION STEPS REACHED"),
+                segment("second", 1, "GEOMETRY OPTIMIZATION COMPLETED"),
+            ]))
+            selected = _ok(await call("select", "original", execute=True, destination="qe",
+                                      options=dict(static_steps=[report["last_step"]], static_geometry_format="qe")))
+            manifest = json.loads((tmp_path / selected["manifest_path"]).read_text())
+            [frame] = manifest["frames"]
+            assert frame["step"] == 2 and frame["source"]["native_step"] == 1
+            cards = (tmp_path / "qe" / frame["static_geometry"]["filename"]).read_text()
+            (tmp_path / "qe.in").write_text(
+                _INPUT.replace("MODE", "scf").split("CELL_PARAMETERS")[0]+cards+"K_POINTS gamma\n"
+            )
+            (tmp_path / "qe.out").write_text(_HEADER + _RESULTS + "\n JOB DONE.\n")
+            _ok(await call("ingest", "qe", execute=True, segments=[dict(
+                format="qe_pw_output", path="qe.out", input_path="qe.in", task_ref="qe-label",
+                method_ref="qe", source_kind="synthetic",
+            )]))
+            args = dict(selection_manifest_path=selected["manifest_path"],
+                        selection_manifest_sha256=selected["manifest_sha256"], method_ref="qe",
+                        energy_kind="potential_ev", labels=[dict(frame_id=frame["frame_id"],
+                        label_store_path="qe.db", label_step=0, source_to_label_atom_index=[0, 1])])
+            sources = [item["source"] for item in manifest["source_segments"]]
+            _ok(await call("ingest", "restored", execute=True, segments=sources))
+            [label] = _ok(await call("bind", "restored", **args))["accepted"]
+            assert label["frame_id"] == frame["frame_id"] and label["label_scf"] == "converged"
+            # Same paths, same geometries and step numbers, different archived bytes.
+            for name in ("first", "second"):
+                path = tmp_path / (name+".xyz")
+                original = path.read_text()
+                path.write_text(original.replace("O 0", "O  0"))
+                _ok(await call("ingest", name, execute=True, segments=sources))
+                blocked = await call("bind", name, **args)
+                assert blocked["status"] == "blocked"
+                expected = "CP2K optimization source segment 0" if name == "first" else "frame_does_not_match_store"
+                assert expected in blocked["result"]["message"]
+                path.write_text(original)
+
+    asyncio.run(run())

@@ -567,10 +567,36 @@ def _bind(paths, store, request, destination):
                 )
             return frame
 
+        checked_prefix = 0
         for item in manifest["frames"]:
             expected = identity(item["step"])
             if any(item.get(key) != value for key, value in expected.items()):
                 raise ValueError("selection_manifest_frame_does_not_match_store")
+            # frame_id pins the selected segment only. A GEO_OPT restart
+            # annotation also depends on earlier segments, but not later appends.
+            index = expected["source"]["segment"]
+            boundary = segments[index]["companions"].get("cp2k_optimization_boundary")
+            if boundary is None and "source_optimization_boundary" not in item:
+                continue
+            archived = manifest.get("source_segments")
+            if not isinstance(archived, list) or len(archived) <= index:
+                raise ValueError("selection lacks CP2K restart sources; verify the originals and reselect")
+            while checked_prefix < index:
+                old, new = archived[checked_prefix], segments[checked_prefix]
+                keys = ("task_ref", "method_ref", "trajectory_id", "step_offset", "cp2k_position_unit")
+                if (
+                    not isinstance(old, dict) or not isinstance(old.get("source"), dict)
+                    or old.get("artifacts") != new["artifacts"]
+                    or any(old["source"].get(key) != new["source"].get(key) for key in keys)
+                ):
+                    raise ValueError(
+                        f"CP2K optimization source segment {checked_prefix} differs from the selection; "
+                        "verify the original inputs, XYZ and logs or reselect the intended geometry"
+                    )
+                checked_prefix += 1
+            if ("source_optimization_boundary" in item and
+                    item["source_optimization_boundary"] != (boundary or {"check": "unverified"})):
+                raise ValueError("CP2K restart evidence changed; inspect the boundary and reselect")
         manifest["source_segments"] = segments
         if manifest.get("trajectory_id") != segments[0]["source"].get("trajectory_id"):
             raise ValueError("selection_manifest_mother_trajectory_does_not_match_store")
