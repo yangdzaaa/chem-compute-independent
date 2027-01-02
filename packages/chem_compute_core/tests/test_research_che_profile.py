@@ -315,6 +315,14 @@ def test_potential_step_clarifies_before_using_archived_che_profile(tmp_path):
         review["che_profile"].pop("conditions")
         assert "conditions" in call(27, review, goal)["clarification_requests"][0]["question"]
         assert not call(28, data, goal + "并计算速率").get("completed_steps")
+        for i, goal in enumerate(("究竟哪条反应更快?", "两条路径,哪一条速率更快?"), 29):
+            response = call(i, data, goal)
+            assert response["plan"]["normalized_question"] == "CHE path barrier evidence gaps, not rates"
+            profile = response["completed_steps"][0]["result"]["che_profile"]
+            assert not profile["kinetics_evaluated"] and profile["barrier_review"] == evidence
+            assert "Not determined" in evidence["rate_comparison"]
+        assert not call(31, levels, goal).get("completed_steps")
+        assert not call(32, data, "提交计算,哪条反应更快?").get("completed_steps")
         assert evidence["new_calculations_required"] is None
         assert not evidence["activation_barriers_supplied"]
         assert [s["next_check"] for s in evidence["steps"]] == ["carrier_transfer_model"] * 3

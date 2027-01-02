@@ -256,9 +256,25 @@ def _che_step_gap_goal(text: str) -> bool:
     )
 
 
+def _che_route_speed_review(request: AutonomousResearchRequest) -> bool:
+    """Only a bare comparison bound to multiple supplied CHE routes, never a rate calculation."""
+    scope = request.available_resources
+    energy = scope.get("free_energy")
+    profile = energy.get("che_profile") if isinstance(energy, dict) else None
+    paths = profile.get("pathways") if isinstance(profile, dict) else None
+    return (isinstance(paths, list) and len(paths) >= 2 and "kinetic_task" not in scope
+            and bool(re.fullmatch(
+                r"(?:这?两条(?:反应)?(?:路径|分支|反应)[,\uff0c]?)?(?:究竟|到底)?"
+                r"哪一?条(?:反应)?(?:路径|分支)?(?:的)?(?:反应)?(?:速率)?(?:更|最|比较)快[\uff1f?。]?",
+                re.sub(r"\s+", "", request.research_question),
+            )))
+
+
 def _che_step_missing(request: AutonomousResearchRequest) -> list[str]:
     """Clarify a requested reaction, never infer a step from the order of plotted states."""
-    if not any(check(request.research_question) for check in (_che_step_goal, _che_path_goal, _che_step_gap_goal)):
+    if not _che_route_speed_review(request) and not any(
+        check(request.research_question) for check in (_che_step_goal, _che_path_goal, _che_step_gap_goal)
+    ):
         return []
 
     def mapping(value: Any) -> dict[str, Any]:

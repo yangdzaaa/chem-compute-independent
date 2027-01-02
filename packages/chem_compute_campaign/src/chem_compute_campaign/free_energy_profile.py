@@ -656,6 +656,9 @@ def _barrier_review(paths: dict[str, list[dict[str, Any]]], states: dict[str, di
             ))
     return dict(
         scope="CHE endpoints only; no external transition records searched",
+        rate_comparison="Not determined. Neither net reaction free energy nor the largest uphill step "
+        "identifies a rate or a unique transition state to compute first. Check each competing step "
+        "for matched activation free energies and prefactors or rate constants under the same conditions.",
         activation_barriers_supplied=False, atom_mapping_verified=False, new_calculations_required=None,
         steps=reviews,
         guidance=dict(
