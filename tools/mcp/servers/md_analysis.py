@@ -7,6 +7,7 @@ import math
 import re
 import tempfile
 from collections.abc import Iterable
+from contextlib import suppress
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -1514,11 +1515,28 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
     except TrajectoryContinuityError as error:
         if not options.get("shell"):
             raise
+        ranges = {}
+        action = error.next_action
+        if (
+            error.code == "md_trajectory_step_discontinuity" and options.get("detail") == "msd"
+            and not report and not checkpoint
+        ):
+            from chem_compute_md.trajectory_stream import shell_segment_ranges
+
+            # Diagnostic replay must not hide the original clock failure.
+            with suppress(OSError, EOFError, ValueError, RuntimeError):
+                ranges = shell_segment_ranges(options)
+            if ranges:
+                action = (
+                    "Check cadence. See segment_ranges: use paths[source_segment] alone with "
+                    "shell_scan_overrides if present. Do not bridge the gap or remove bindings."
+                )
         return md_boundary_payload({
+            **ranges,
             "status": "blocked",
             "blockers": [error.code],
             "reason": str(error),
-            "next_action": error.next_action,
+            "next_action": action,
             "retry_permitted": False,
             "scientific_qualification_passed": False,
         })

@@ -753,3 +753,33 @@ def test_shell_scan_reports_discontinuities_without_paths(tmp_path, monkeypatch)
     )
     assert splice["blockers"] == ["md_trajectory_binding_mismatch"]
     assert "segment index 0" in splice["reason"] and "per seed" in splice["next_action"]
+
+    # Keep the absolute clock and reapply discard and stride per file, even
+    # when the second file no longer has room for the original MSD block.
+    md = pytest.importorskip("mdtraj")
+    with md.open(args["paths"][0]) as source:
+        xyz, times, steps, cells = source.read()[:4]
+    paths = [str(tmp_path / f"part{i}.xtc") for i in range(2)]
+    for path, sl in zip(paths, (slice(10), slice(12, 19)), strict=True):
+        with md.open(path, "w") as writer:
+            writer.write(xyz[sl], time=times[sl], step=steps[sl], box=cells[sl])
+    scan = dict(paths=paths, step_interval=1, discard_ps=0.125, stride=2, expected_last_step=18)
+    scan["shell"] = dict(center=0, radius_nm=0.3, nearest_water=dict(scan_changes=True))
+    ranges = blocked(**scan)["segment_ranges"]
+    assert [row["saved_frames"] for row in ranges] == [10, 7]
+    assert [row["selected_frames"] for row in ranges] == [5, 4]
+    assert [row["selected_time_ps"] for row in ranges] == [[0.125, 1.125], [1.5, 2.25]]
+    for row in ranges:
+        patch = row["shell_scan_overrides"]
+        local = args | scan | patch | dict(paths=[paths[row["source_segment"]]])
+        run = analyze_segments(**local)
+        assert run["frames"] == row["selected_frames"]
+        assert run["water_shell_events"]["status"] == "observed"
+    # A readable clock does not authorize stripping a mismatched manifest.
+    binding = dict(
+        ensemble_sha256=digest, trajectory_sha256=digest,
+        segments_sha256=[ranges[0]["segment_sha256"], digest], last_step=18,
+    )
+    pinned = blocked(**scan, openmm_binding=binding)["segment_ranges"]
+    assert [row["matches_segment_hash"] for row in pinned] == [True, False]
+    assert all("shell_scan_overrides" not in row for row in pinned)

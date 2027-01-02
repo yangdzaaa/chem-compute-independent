@@ -440,6 +440,8 @@ OpenMM 8.6 的 [DCDReporter](https://github.com/openmm/openmm/blob/master/wrappe
 
 **跨段抽帧被阻断时。** 先读 `status=blocked` 的 `blockers`、`reason` 和 `next_action`，不是零事件，不原样重试。`md_trajectory_step_discontinuity`：对照相邻步号、保存间隔与原时钟，找回缺帧或按连续段的实际起止步分别分析，不能把缺口当连续驻留。`md_trajectory_binding_mismatch`：按原清单核对片段顺序（索引从 0 起）、拓扑和种子；不删绑定强拼。独立轨迹分别处理，或用 `replicas` 与 `isolate_failures=true`，`partial` 时只读已通过的副本，检查 `failed_replicas`，不做全组统计。
 
+**分段回读。** 有固定 `step_clock`、`step_interval` 的小型 XTC/TRR 归档（2–32 文件、含拓扑合计不超过 32 MiB，非增量单副本）遇步号间断时，查看结构化回执的 `segment_ranges`。仅 `clock_checked` 给单文件保存步数范围、`saved_frames` 和按原 `discard_ps` 后各自重新起算 stride 的 `selected_frames`、`selected_time_ps`；不等于跨段帧号。核对拓扑和轨迹摘要。有 `shell_scan_overrides` 时，可用原参数副本，令 `paths=[原 paths[row.source_segment]]`，合入该行覆盖项，以 `fields=["frames","water_shell_events"]` 单独回读。此为首批局部帧（最多 64 帧）的新壳层诊断，可能缩短块长与最大滞后，不能当原 MSD 拟合或全段无事件。原清单有绑定时只列时钟与 `matches_segment_hash`（仅核对该位置的文件摘要），需另找匹配的分段绑定，不丢弃整组身份。
+
 **比较两帧水合壳。** 以 `extract_turnover` 或整数 `extract` 取两帧，给 `shell.nearest_water` 和可靠元素表（无需电荷、自旋）。同一副本的 `water_shell_change` 按时间排序，用整颗水的粒子 ID 区分 `entered`、`left`、`retained`，不按最近水排名或几何置换重配。成员以任一原子入半径为准；`oxygen_id` 对应的中心–O 最小镜像距离是另一观测量，含壳外端点，`before_nm`、`after_nm`、`delta_nm`（后减前）均为 nm。固定拓扑顺序是前提；不同来源片段未经同一轨迹绑定时返回 `unverified_continuity`，不按号认作同一水。两端在壳内不意味着一直未离开，也不代表氢键未变。
 
 **回取变化前后的同一颗水。** 在 `observed` 回执中，从 `entered`、`left` 或 `retained` 选目标水。沿用原分子定义与轨迹绑定，用 `water_shell_change.turnover_frames` 原样传给 `extract_turnover` 替换 `extract`（不是含步号的 `frames`），以目标的 `oxygen_id` 为顶层 `fixed_molecule.center`。保留原 `shell` 并在上述 `fields` 加 `"fixed_molecule"`，即可在同一回执核对最近者、进出和固定水的两份完整坐标（nm），包括壳外端点。核对整组 `particle_ids` 与所选记录一致；帧引用只锁定来源与时刻，不指定分子。若只比较最近者换位，按两次最近水的粒子组从 `retained` 各取一次。给定半径是操作定义，不自证第一水合层边界。

@@ -2072,3 +2072,86 @@ def density(
             options,
         )
     return result
+
+
+def shell_segment_ranges(options):
+    """Inspect small archived files independently after a failed join, never across it."""
+    import mdtraj as md
+
+    from .joint_blocks import hash_block_sources, observe_block_sources
+
+    paths = options["paths"]
+    clock = options.get("step_clock")
+    interval = options.get("step_interval")
+    if (
+        not clock or not interval or not 2 <= len(paths) <= 32
+        or options.get("replicas") or options.get("growing") or options.get("resume_state")
+        or options.get("extract_turnover") or options.get("max_interval_ps")
+    ):
+        return {}
+    # Bound extra diagnostic I/O after an error. Never replace the original
+    # blocker if the topology or some other input has become unavailable.
+    sources = observe_block_sources(options["topology"], paths)
+    if sum(stamp[2] for _, stamp in sources) > 32 * 1024**2:
+        return {}
+    atoms = md.load_topology(str(options["topology"])).n_atoms
+    local_clock = {k: v for k, v in clock.items() if k != "first_step"}
+    threshold = xdr_discard_step(options["discard_ps"], clock)
+    stride = options["stride"]
+    binding = options.get("openmm_binding") or options.get("gromacs_binding")
+    rows = []
+    for index, path in enumerate(paths):
+        row = dict(source_segment=index, status="unverified")
+        rows.append(row)
+        first = last = None
+        count = 0
+        try:
+            for _, _, steps, cells in blocks(
+                [path], atoms, 1024, interval, None, [], step_clock=local_clock
+            ):
+                if np.any(np.linalg.det(cells) <= 0):
+                    raise ValueError("invalid cell")
+                if first is None:
+                    first = int(steps[0])
+                last = int(steps[-1])
+                count += len(steps)
+        except (OSError, EOFError, ValueError, RuntimeError):
+            continue
+        if first is None or last is None:
+            continue
+        start = max(0, (threshold - first + interval - 1) // interval)
+        selected = range(start, count, stride)
+        row.update(
+            status="clock_checked", first_step=first, last_step=last,
+            saved_frames=count, selected_frames=len(selected),
+            time_ps=[step_time(first, clock), step_time(last, clock)],
+        )
+        if not selected:
+            continue
+        row["selected_time_ps"] = [
+            step_time(first + selected[i] * interval, clock) for i in (0, -1)
+        ]
+        # A full-manifest pin cannot authorize a subset. A shell-only scan
+        # proposal uses local frame numbers, not the failed joined extraction.
+        page = min(len(selected), 64, 50000 // atoms)
+        if binding or page < 2 or not options.get("extract"):
+            continue
+        width = min(options["block_frames"], len(selected))
+        row["shell_scan_overrides"] = dict(
+            step_clock=dict(local_clock, first_step=first), expected_last_step=last,
+            extract=list(range(page)), block_frames=width,
+            msd_block_max_lag_frames=min(options["msd_block_max_lag_frames"], width - 1),
+        )
+    topology, *segments = hash_block_sources(sources)
+    for row, segment in zip(rows, segments, strict=True):
+        row["segment_sha256"] = segment["sha256"]
+        if binding:
+            pins = binding["segments_sha256"]
+            index = row["source_segment"]
+            row["matches_segment_hash"] = index < len(pins) and pins[index] == segment["sha256"]
+    return dict(
+        segment_ranges=rows, topology_sha256=topology["sha256"],
+        range_scope="Separate files only. Stride restarts after discard in each file. No joined "
+        "events or independent replicas. Check original hashes; bound files need matching per-file "
+        "bindings. Optional overrides scan a first local page only, not the original MSD fit.",
+    )
