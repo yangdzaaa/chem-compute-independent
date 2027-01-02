@@ -1483,3 +1483,62 @@ def test_missing_static_preview_rechecks_group_and_keeps_clean_charge_and_moment
     xml.write_text(xml.read_text().replace("400", "410"))
     assert _call(args, link["tool"])["blockers"] == ["clean_static_source_or_gap_changed"]
     assert not dest.exists()
+
+
+def test_configuration_pair_checks_executed_static_settings(tmp_path):
+    import shutil
+
+    from .test_static_output_parse import FINAL_CYCLE, IONIC_MARKER, _static_texts
+
+    args = _series(tmp_path)
+    one = args["slab_adsorbate"][0]
+    first = Path(one["output_directory"])
+    second = shutil.copytree(first, tmp_path / "second")
+    other = dict(one, task_id="other", execution_evidence_ref="exec.other", output_directory=str(second))
+    args.update(configuration_only=True, slab_adsorbate=[one, other], substrate_indices_1based=[1])
+    del args["clean_slab"], args["isolated_adsorbate"]
+    tags = """ TITEL = PAW_PBE Pt 07Jan2000
+ TITEL = PAW_PBE C 07Jan2000
+ NSW = 0
+ IBRION = -1
+ ISPIN = 2
+ NELECT = 14
+ ISMEAR = 0; SIGMA = 0.05
+ generate k-points for: 3 1 1
+ NKPTS = 2
+"""
+    for folder in (first, second):
+        out = folder / "OUTCAR"
+        out.write_text(out.read_text().replace(IONIC_MARKER, "").replace(
+            " TOTAL-FORCE", tags + FINAL_CYCLE + " TOTAL-FORCE"
+        ))
+        xml = folder / "vasprun.xml"
+        xml.write_text(_static_texts()[1].split("<calculation>")[0] + "<calculation>" +
+                       xml.read_text().split("<calculation>")[1])
+    original = out.read_text()
+    for old, new, tag in (
+        ("3 1 1", "5 1 1", "k_mesh"),
+        ("Pt 07", "Pt_pv 07", "PAW_TITEL"),
+        ("ISPIN = 2", "ISPIN = 1", "ISPIN"),
+        ("NELECT = 14", "NELECT = 13", "NELECT"),
+        ("ISMEAR = 0", "ISMEAR = -1", "ISMEAR"),
+        ("SIGMA = 0.05", "SIGMA = 0.20", "SIGMA"),
+    ):
+        out.write_text(original.replace(old, new))
+        result = _call(args)
+        pair = result["configuration_comparison"]
+        assert f"adsorption_method_mismatch:{tag}" in pair["blockers"]
+        assert "delta_ev_per_cell" not in pair
+        assert [row["energy_ev"] for row in result["rows"]] == [-12.1, -12.1]
+
+    out.write_text(original.replace("NKPTS = 2", "NKPTS = 3").replace("TITEL =", "absent ="))
+    pair = _call(args)["configuration_comparison"]
+    assert pair["delta_ev_per_cell"] == 0
+    review = pair["method_review"]
+    assert not review["potential_file_identity_verified"] and not review["final_electronic_state_verified"]
+    evidence = review["runs"]["covered_2"]["configuration_evidence"]
+    assert evidence["paw_label_status"] == "not_verified"
+    assert evidence["kpoints"]["outcar_nkpts"] == 3
+    assert evidence["kpoints"]["observed_mesh"] == [3, 1, 1]
+    xml.write_text(xml.read_text().replace("<parameters>", '<parameters><i name="SIGMA">0.20</i>'))
+    assert "covered_2:conflicting_energy_setting:SIGMA" in _call(args)["configuration_comparison"]["blockers"]

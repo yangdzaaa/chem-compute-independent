@@ -674,7 +674,7 @@ def _covered_settings(row: JsonDict, root: Path, issues: list[str], key: str) ->
 
 def compare_configurations(arguments: JsonDict) -> JsonDict:
     """Pair covered cells directly. Neither a missing nor an unused reference is zero."""
-    from chem_compute_vasp.adsorption_method import adsorption_method_review
+    from chem_compute_vasp.adsorption_method import configuration_method_review
 
     from servers.structure_poscar import _parse_poscar_bytes
 
@@ -689,13 +689,15 @@ def compare_configurations(arguments: JsonDict) -> JsonDict:
     runs = {}
     rows = []
     frames = {}
+    evidence = {}
     for i, item in enumerate(items, 1):
         key = f"covered_{i}"
         root = Path(item["output_directory"]).expanduser()
         poscar = root / "POSCAR"
         payload = {"POSCAR": poscar.read_bytes()} if poscar.is_file() else {}
+        evidence[key] = {}
         run = runs[key] = parse_vasp_real_output_directory(
-            VaspRealOutputDirectoryRequest.model_validate(item), contents=payload, check_endpoint=True,
+            VaspRealOutputDirectoryRequest.model_validate(item), contents=payload, check_endpoint=True, pair_out=evidence[key],
         )
         data = run.parsed_result.data
         row = _source(run)
@@ -751,7 +753,7 @@ def compare_configurations(arguments: JsonDict) -> JsonDict:
             issues.append(f"changed_{field}")
     if a.get("initial_site", {}).get("component_sources") != b.get("initial_site", {}).get("component_sources"):
         issues.append("changed_builder_sources")
-    method = adsorption_method_review(runs)
+    method = configuration_method_review(runs, evidence)
     issues.extend(method["blockers"])
     summary = (_endpoint_summary(rows, frames, arguments["endpoint_check"], configuration_only=True)
                if "endpoint_check" in arguments else {})

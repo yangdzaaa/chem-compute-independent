@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from collections import Counter, defaultdict
 from hashlib import sha256
 from itertools import combinations
@@ -18,7 +19,7 @@ METHOD_FIELDS = {
 }
 
 
-def energy_settings(text: str, method: XmlSettings, xml: JsonDict) -> JsonDict:
+def energy_settings(text: str, method: XmlSettings, xml: JsonDict, *, pair_out: JsonDict | None = None) -> JsonDict:
     """Use executed parameters only, never current INCAR/KPOINTS or PAW ENMAX."""
     from chem_compute_vasp.execution_settings import OutcarSettings, within_print_resolution
     from chem_compute_vasp.periodic_sampling import OutcarGrid
@@ -61,6 +62,38 @@ def energy_settings(text: str, method: XmlSettings, xml: JsonDict) -> JsonDict:
                    for s, n in zip(shift, mesh, strict=True)]
     if mesh and sampling.mesh and mesh != sampling.mesh:
         issues.append("k_mesh")
+    if pair_out is not None:
+        from chem_compute_vasp.calculation_analysis import outcar_method_setting_matches
+
+        # Use this parser's exact bytes. Never read today's INCAR, KPOINTS or
+        # POTCAR as evidence of the settings that produced the two energies.
+        headers = list(re.finditer(r"^[ \t]*vasp\.\d", text, re.M))
+        bound = len(headers) == 1
+        expected = {"mesh": mesh, "shift": shift, "centering": "Gamma" if center == "gamma" else "Monkhorst"} if offsets else None
+        check = sampling.compare(expected, None) if bound else {"status": "unverified_run_header"}
+        pair_out.update(kpoints=check, parameters={}, conflicts=[])
+        if check["status"] == "mismatch":
+            pair_out["conflicts"].append("k_mesh" if check.get("mesh_conflict") else "k_shift")
+        if bound:
+            pair_out["outcar_titles"] = re.findall(
+                r"^[ \t]*TITEL[ \t]*=[ \t]*([^\n]{1,200})$", text[headers[0].end():], re.M,
+            )
+        for tag in ("ISMEAR", "SIGMA", "ISPIN", "NELECT", "NUPDOWN", "LSORBIT", "LNONCOLLINEAR"):
+            records = {}
+            for source, values, previous in (
+                ("vasprun.xml", method.values["parameters"], method.prior["parameters"]),
+                ("OUTCAR", log.parameters if bound else {}, log.prior_parameters),
+            ):
+                if tag not in values or values[tag].upper() in {"", "--", "?", "UNKNOWN", "N/A"}:
+                    continue
+                records[source] = values[tag]
+                first = next(iter(records.values()))
+                if any(not outcar_method_setting_matches(tag, first, value)
+                       and not within_print_resolution(tag, first, value, source)
+                       for value in (values[tag], *previous.get(tag, []))):
+                    pair_out["conflicts"].append(tag)
+            if records:
+                pair_out["parameters"][tag] = records
     return dict(
         cutoff_ev=None if "ENCUT" in issues else cutoff,
         cutoff_sources=sources, xml_grid=grid, outcar_mesh=sampling.mesh,
@@ -218,6 +251,59 @@ def adsorption_method_review(runs: JsonDict, *, covered_group: bool = False) -> 
                       "Match sampling between slabs, not to an isolated molecule. Do not repeat relaxation by default.",
         "runs": details, "conflicts": conflicts, "blockers": list(dict.fromkeys(blockers)),
     }
+
+
+def configuration_method_review(runs: JsonDict, evidence: JsonDict) -> JsonDict:
+    """Same-composition covered pair only: unlike gas/slab comparisons NELECT must agree."""
+    from chem_compute_vasp.calculation_analysis import outcar_method_setting_matches
+
+    review = adsorption_method_review(runs, covered_group=True)
+    labels = {}
+    for role, item in evidence.items():
+        observation = review["runs"][role]
+        species = observation["species_order"]
+        for source in ("outcar_titles", "xml_titles"):
+            # Only compare complete, ordered PAW title records. They are not file hashes.
+            titles = [" ".join(v.split()) for v in item.pop(source, [])]
+            if not titles or len(titles) != len(species):
+                continue
+            matches = [re.fullmatch(r"PAW\w* ([A-Z][a-z]?)(?:_[\w.-]+)? \d{1,2}[A-Za-z]{3}\d{4}", t)
+                       for t in titles]
+            if not all(matches):
+                continue
+            item[source] = titles
+            if any(re.fullmatch("[A-Z][a-z]?", element) and match[1] != element
+                   for match, element in zip(matches, species, strict=True)):
+                item["conflicts"].append("PAW_species")
+            if labels.setdefault(role, titles) != titles:
+                item["conflicts"].append("PAW_TITEL")
+        item["paw_label_status"] = "reported" if role in labels else "not_verified"
+        if any(tag.startswith("PAW_") for tag in item["conflicts"]):
+            item["paw_label_status"] = "conflict"
+        item["conflicts"] = sorted(set(item["conflicts"]))
+        observation["configuration_evidence"] = item
+        for tag in item["conflicts"]:
+            issue = f"{role}:conflicting_energy_setting:{tag}"
+            if issue not in review["blockers"]:
+                review["blockers"].append(issue)
+    left, right = evidence
+    a, b = (evidence[role]["parameters"] for role in (left, right))
+    for tag in sorted((a.keys() & b.keys()) | {"PAW_TITEL"}):
+        if tag == "PAW_TITEL":
+            if len(labels) != 2 or labels[left] == labels[right]:
+                continue
+            values = [labels[left], labels[right]]
+        else:
+            values = [next(iter(row[tag].values())) for row in (a, b)]
+            if outcar_method_setting_matches(tag, *values):
+                continue
+        review["conflicts"].append(dict(roles=[left, right], tag=tag, values=values))
+        review["blockers"].append(f"adsorption_method_mismatch:{tag}")
+    review.update(potential_file_identity_verified=False, final_electronic_state_verified=False)
+    review["scope"] += (" For this pair only: compare printed spin controls, electron count, smearing "
+                        "and ordered PAW titles where available. Missing evidence is unknown. "
+                        "NKPTS is not the full mesh; equal labels or ISPIN do not verify files or final states.")
+    return review
 
 
 def constraint_summary(text: str, mask: tuple, structure: JsonDict) -> JsonDict:

@@ -342,6 +342,7 @@ def parse_vasp_real_output_directory(
     contents: Mapping[str, bytes] | None = None,
     method_out: XmlSettings | None = None,
     check_endpoint: bool = False,
+    pair_out: dict[str, Any] | None = None,
 ) -> VaspRealOutputPackage:
     """Parse one collected VASP directory without starting or modifying a run.
 
@@ -445,13 +446,13 @@ def parse_vasp_real_output_directory(
     vasprun = _parse_vasprun_text(
         payloads.get("vasprun.xml", b"").decode("utf-8", errors="replace"),
         mode_parameters=xml_modes,
-        method_out=method, adsorption=adsorption,
+        method_out=method, adsorption=adsorption, pair_out=pair_out,
     )
     if adsorption and method is not None:
         from chem_compute_vasp.adsorption_method import energy_settings, observation
 
         vasprun.update(observation(method))
-        outcar["adsorption_energy_settings"] = energy_settings(outcar_text, method, vasprun)
+        outcar["adsorption_energy_settings"] = energy_settings(outcar_text, method, vasprun, pair_out=pair_out)
     _bind_static_observations(outcar_text, outcar, xml_modes)
     contcar = _parse_contcar_text(payloads.get("CONTCAR", b"").decode("utf-8", errors="replace"))
     outcar_blockers = _parser_blockers(outcar=outcar, vasprun=vasprun, contcar=contcar)
@@ -870,6 +871,7 @@ def _active_outcar_force(forces: ForceMetrics, constraints: ForceMetrics) -> flo
 def _parse_vasprun_text(
     text: str, *, mode_parameters: dict[str, list[str]] | None = None, method_out: XmlSettings | None = None,
     adsorption: bool = False,
+    pair_out: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     energy_fields = {
         "e_fr_energy": "free_energy_ev",
@@ -966,6 +968,10 @@ def _parse_vasprun_text(
             }
             tables = root.findall("./atominfo/array[@name='atomtypes']")
             fields = [(field.text or "").strip().lower() for field in tables[0].findall("field")]
+            if pair_out is not None and len(tables) == 1 and fields.count("pseudopotential") == 1:
+                column = fields.index("pseudopotential")
+                if all(len(row) > column for row in rows):
+                    pair_out["xml_titles"] = [(row[column].text or "").strip() for row in rows]
             if (len(tables) == 1 and fields[:2] == ["atomspertype", "element"]
                     and fields.count("valence") == 1):
                 column = fields.index("valence")
