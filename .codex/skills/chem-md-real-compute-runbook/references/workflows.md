@@ -1384,6 +1384,8 @@ OpenMM 新版 `bias_window.openmm_source` 将有序轨迹摘要、温度、原�
 
 **恢复不等于延长。** 核对每颗种子的 `last_step` 与目标 `nvt_steps+npt_steps+production_steps`。若完整且 `new_segments=0`，即使返回 ok 也没有新增采样。`max_segments` 是本次每颗启用种子的预算，不能突破原目标；`production_steps` 属于检查点身份，不能原地改长。若核验仅有连续前缀且父链已验证，确认不是归档遗失、已获执行授权后，沿原输入和输出目录用 `max_segments=1` 补下一段。核对新增段的 `parent_checkpoint_sha256`、保存步和 `checkpoint_chain.barostat`，不能保证逐位延续。同一检查点的分支不是独立重复。做室温配位前仍要用同窗实测温度复核，不将阶段完成当作采样充分。
 
+**已到目标后只加一段。** 用 `md_engine_openmm_run` 原请求的坐标、拓扑、完整协议和单颗种子，先在原目录 `execute=true,max_segments=0` 核实完成及 `verified_parents`。新请求加 `extend_from`，其 `output_dir` 是原目录，`checkpoint_sha256` 取该种子的 `checkpoint_chain.last_checkpoint_sha256`。顶层 `output_dir` 换成证据根下与原目录互不包含、尚不存在的目录。仅支持无偏、无电流记录，省略 `advance_seeds`、导出和 `msd_handoff`。先 `execute=false,max_segments=1` 加载核验父检查点，对照 `extension_parent` 的原末步、首个新保存步和目标步；获准后仅改 `execute=true`，按原 `segment_steps` 增加一段。新目录仅存新增段，保留父档；同参数改 `max_segments=0` 回读两处，不再次积分。用 `replicas[0].interface_inputs` 一次分析整条轨迹，不另拼父段或当成独立重复。新增段温压见末段 `thermo_path`，不提供跨目录的 `thermo_inputs`。本入口不递归延长分支。
+
 不同重复组必须使用互不重叠的种子。续算分叉、重新分段或改变输出频率会得到不同文件，仍不能把同一种子的两条轨迹算作独立重复。新版回执若跨组复用 `openmm_source.seed`，可先用 `overlap_only=true` 检查窗口重叠，估计副本误差前须改用独立重跑的完整组。早期回执可能只有来源摘要而没有种子，需按原始 `record.json` 核对。种子不同也不能保证已平衡或样本无相关。
 
 #### 可解析的距离分布对照

@@ -168,7 +168,7 @@ def tools() -> list[ToolSpec]:
                 "feed md_analysis_bias. Keep bias_window.openmm_source with the ordered "
                 "segments, seed and restraint. Use distinct seeds for independent replicas. "
                 "Keep each replica's interface_inputs.openmm_binding for md_analysis_interface. "
-                "Complete unbiased runs with verified parents also return thermo_inputs for md_analysis_energy_table. "
+                "Complete original unbiased runs with verified parents also return thermo_inputs for md_analysis_energy_table. "
                 "Export final structures and bind explicit atomic numbers with export_final_frame."
             ),
             input_schema=object_schema(
@@ -199,6 +199,19 @@ def tools() -> list[ToolSpec]:
                             }, required=["index", "name", "charge_e"]),
                         },
                     }, required=["source_ref", "atoms"]),
+                    "extend_from": object_schema({
+                        "output_dir": {"type": "string", "minLength": 1},
+                        "checkpoint_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                    }, required=["output_dir", "checkpoint_sha256"]) | {
+                        "description": (
+                            "延长已完成的 OpenMM 生产一段。Pin original output_dir and "
+                            "checkpoint_chain.last_checkpoint_sha256, keep original protocol and "
+                            "one unbiased seed, use a new output_dir. Preview verifies parent; "
+                            "execute with max_segments=1 adds one segment, 0 verifies the branch. "
+                            "No exports, current, advance_seeds or msd_handoff. Combined "
+                            "interface_inputs only; not a separate replica."
+                        )
+                    },
                     "advance_seeds": {
                         "type": "array", "minItems": 1, "maxItems": 8, "uniqueItems": True,
                         "items": {"type": "integer", "minimum": 1},

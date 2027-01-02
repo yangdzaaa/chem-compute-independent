@@ -740,6 +740,7 @@ def _advance(
     umbrella,
     activity,
     charges,
+    extension=None,
 ):
     import openmm as mm
     from openmm import unit
@@ -771,6 +772,8 @@ def _advance(
         identity["distance_umbrella"] = umbrella.model_dump()
     warmup_step = protocol.nvt_steps + protocol.npt_steps
     restarted = warmup.exists()
+    if extension and not restarted:
+        raise ValueError("extension requires an existing equilibration checkpoint")
     if restarted:
         warmup_record = _read_record(warmup, identity, None, warmup_step)
     elif max_segments == 0:
@@ -817,8 +820,44 @@ def _advance(
         reused += 1
     if max_segments == 0 and not segments:
         raise ValueError("no committed production segment; verification never propagates")
-    sim.loadCheckpoint(str(latest / "state.chk"))
     step = warmup_step + reused * protocol.segment_steps
+    target = warmup_step + protocol.production_steps
+    branch = {}
+    if extension:
+        from .openmm_thermo import _manifest
+
+        if missing or unchecked:
+            raise ValueError("extension requires complete production with verified checkpoint parents")
+        if parent != extension["checkpoint_sha256"]:
+            raise ValueError("extension parent checkpoint digest mismatch")
+        if set(seed_dir.glob("production-*")) != {Path(s["path"]).parent for s in segments}:
+            raise ValueError("unexpected production directories after the original target")
+        target += protocol.segment_steps
+        branch = dict(extension_parent=dict(
+            seed=seed,
+            step=step,
+            checkpoint_sha256=parent,
+            manifest_sha256=_manifest(identity, warmup_record["files"]["state.chk"], segments),
+            target_step=target,
+            first_new_step=step + protocol.output_stride,
+            independent_replica=False,
+        ))
+        destination = extension["output"]
+        seed_dir = destination / seed_dir.name
+        if extension["verify"]:
+            latest = seed_dir / f"production-{target:09}"
+            if seed_dir.is_symlink():
+                raise ValueError("symlink in extension seed directory")
+            record = _read_record(latest, identity, step, target)
+            if (record.get("extension_parent") != branch["extension_parent"]
+                    or record.get("parent_checkpoint_sha256") != parent
+                    or record.get("context_restarted") is not True):
+                raise ValueError("extension checkpoint parent mismatch")
+            segments.append(_segment_output(latest, record))
+            parent = record["files"]["state.chk"]
+            reused += 1
+            step = target
+    sim.loadCheckpoint(str(latest / "state.chk"))
     if sim.currentStep != step:
         raise ValueError("OpenMM checkpoint contains an unexpected step")
     _check_time(sim.context.getTime().value_in_unit(unit.picosecond), step, protocol.dt_ps)
@@ -829,7 +868,12 @@ def _advance(
             "NPT", {}
         ).get("cell_nm"):
             raise ValueError("OpenMM NVT checkpoint does not match the NPT endpoint cell")
-    while step < warmup_step + protocol.production_steps and created < max_segments:
+    if extension and max_segments:
+        # Only reserve a fresh destination after loading the pinned parent and checking its clock.
+        destination.mkdir()
+        activity["files_written"] = True
+        seed_dir.mkdir()
+    while step < target and created < max_segments:
         activity["execution_performed"] = True
         stop = step + protocol.segment_steps
         segment = seed_dir / f"production-{stop:09}"
@@ -842,6 +886,7 @@ def _advance(
                 end_step=stop,
                 parent_checkpoint_sha256=parent,
                 context_restarted=restarted and created == 0,
+                **branch,
             ),
             lambda parent, end=stop: _write_segment(
                 parent, sim, protocol, barostat, end, fixed_cell, charges
@@ -866,7 +911,8 @@ def _advance(
             bitwise_continuation_verified=False,
             barostat=_barostat_schedule(segments, protocol),
         ),
-        complete=step == warmup_step + protocol.production_steps,
+        complete=step == target,
+        **branch,
         segments=segments,
         interface_inputs=dict(
             paths=[row["path"] for row in segments],
@@ -951,9 +997,10 @@ def _production_action(runs, target, segment_steps):
         )
     if not any(row["new_segments"] for row in runs):
         return (
-            f"Already at original target step {target}; no new production. Analyze existing "
-            "frames. max_segments cannot extend the run. Preserve checkpoints; do not edit "
-            "production_steps in place. Completion is not equilibration."
+            f"Already at original target step {target}; no new production. "
+            "max_segments cannot extend the run. Do not edit "
+            "production_steps in place. For one unbiased seed preview extend_from in a fresh "
+            "directory. Completion is not equilibration."
         )
     return (
         f"Reached original target step {target}. Check measured temperature and sampling "
@@ -997,7 +1044,9 @@ def run_openmm(arguments):
         str(topology),
         cutoff_nm=protocol.cutoff_nm,
         prepare_run=True,
-        legacy_gro_verification=arguments.get("execute") is True and max_segments == 0,
+        legacy_gro_verification=(
+            arguments.get("execute") is True and max_segments == 0 and "extend_from" not in arguments
+        ),
         charge_audit=arguments.get("charge_audit"),
     )
     if topology_info["particles"] * protocol.segment_steps // protocol.output_stride > 2_000_000:
@@ -1030,6 +1079,21 @@ def run_openmm(arguments):
         umbrellas = _distance_grid(grid, seeds)
     elif "distance_umbrella" in arguments:
         umbrellas = [DistanceUmbrella.model_validate(arguments["distance_umbrella"])]
+    extension = None
+    if "extend_from" in arguments:
+        if (len(seeds) != 1 or selected is not None or max_segments > 1 or umbrellas
+                or export or export_gro or protocol.record_current or "msd_handoff" in arguments):
+            raise ValueError(
+                "extend_from requires one unbiased seed, max_segments=1 (0 to verify an "
+                "extension), no advance_seeds, exports, current or msd_handoff"
+            )
+        if protocol.production_steps // protocol.segment_steps >= 256:
+            raise ValueError("extension would exceed 256 bound trajectory segments")
+        if not max_segments and arguments.get("execute") is not True:
+            raise ValueError("preview a one-segment extension with max_segments=1")
+        extension = arguments["extend_from"]
+        if not isinstance(extension, dict):
+            raise ValueError("extend_from requires original output_dir and checkpoint_sha256")
     msd_plan = None
     if "msd_handoff" in arguments:
         from chem_compute_md.openmm_msd import MolecularMSD
@@ -1057,7 +1121,8 @@ def run_openmm(arguments):
         "New runs generate seeded thermal velocities after minimization; input velocities "
         "are not used. Resumes load the original OpenMM checkpoint."
     )
-    if arguments.get("execute") is not True:
+    preview = arguments.get("execute") is not True
+    if preview and extension is None:
         return dict(
             status="planned",
             source_mode="preview",
@@ -1082,9 +1147,27 @@ def run_openmm(arguments):
         raise ValueError("set CHEM_COMPUTE_EVIDENCE_ROOT for local execution")
     root = Path(configured_root).resolve(strict=True)
     output = Path(arguments["output_dir"]).resolve()
+    if extension is not None:
+        source = Path(extension["output_dir"]).resolve(strict=True)
+        destination = Path(arguments["output_dir"])
+        if destination.is_symlink():
+            raise ValueError("extension output_dir cannot be a symlink")
+        destination = destination.resolve()
+        if (not source.is_relative_to(root) or not destination.is_relative_to(root)
+                or source.is_relative_to(destination) or destination.is_relative_to(source)
+                or not destination.parent.is_dir()):
+            raise ValueError("extension requires separate directories under the evidence root")
+        if max_segments and destination.exists():
+            raise ValueError("extension requires a new output_dir; use max_segments=0 to verify")
+        extension = dict(
+            checkpoint_sha256=extension["checkpoint_sha256"],
+            output=destination,
+            verify=not max_segments,
+        )
+        output = source
     if not output.is_relative_to(root) or output == root:
         raise ValueError("output_dir must be an isolated child of CHEM_COMPUTE_EVIDENCE_ROOT")
-    if max_segments:
+    if max_segments and not extension:
         output.mkdir(exist_ok=True)
     elif not output.is_dir():
         raise ValueError("missing output directory; verification never creates it")
@@ -1099,7 +1182,7 @@ def run_openmm(arguments):
         try:
             if seed_dir.is_symlink():
                 raise ValueError(f"symlink in output path for seed {seed}")
-            if budget:
+            if budget and not extension:
                 seed_dir.mkdir(exist_ok=True)
             elif not seed_dir.is_dir():
                 raise ValueError(f"missing checkpoint directory for seed {seed}")
@@ -1124,22 +1207,35 @@ def run_openmm(arguments):
                     topology_info,
                     protocol,
                     seed,
-                    budget,
+                    0 if preview else budget,
                     numbers,
                     export,
                     export_gro,
                     umbrella,
                     activity,
                     charges,
+                    extension,
                 )
             )
         except (ValueError, OSError, RuntimeError, OpenMMException) as exc:
+            if extension and not activity["files_written"]:
+                raise ValueError(f"cannot verify extension: {exc}") from exc
             runs.append(dict(seed=seed, complete=False, error=str(exc)))
         finally:
             if fd is not None:
                 os.close(fd)
         if selected is not None:
             runs[-1]["verification_only"] = not budget
+    if preview:
+        return dict(
+            status="planned", source_mode="preview", execution_completed=False,
+            **activity, scientific_qualification_passed=False,
+            qualification_boundary="Verified parent checkpoint; no production propagated",
+            extension_parent=runs[0]["extension_parent"], protocol=protocol.model_dump(),
+            topology=topology_info, seeds=seeds,
+            next_action="Review the pinned checkpoint and new output_dir. Execute only to add "
+            "one segment to this same seed, not an independent replica.",
+        )
     complete = all(
         row["complete"]
         and (not export or row["final_frame"]["status"] == "verified")
@@ -1174,7 +1270,15 @@ def run_openmm(arguments):
             result["legacy_gro_input"] = topology_info["legacy_gro_input"]
     if grid is not None and complete:
         result["analysis_inputs"] = _analysis_inputs(grid, runs)
-    if complete and not umbrellas and all(
+    if extension:
+        result["initial_velocities"] = "Checkpoint continuation; no velocity initialization."
+        result["next_action"] = (
+            "One extra segment verified. Use replicas[0].interface_inputs once for the "
+            "combined trajectory, not independent replicas. Check new thermo_path separately; "
+            "no combined thermo_inputs. Equilibration unassessed."
+            if complete else "Inspect the extension failure and its reserved directory before retrying."
+        )
+    if complete and not umbrellas and not extension and all(
         row["checkpoint_chain"]["status"] == "verified_parents" for row in runs
     ):
         from chem_compute_md.openmm_thermo import thermo_inputs

@@ -178,6 +178,34 @@ def test_openmm_engine_stdio(tmp_path):
                 assert row["interface_inputs"]["expected_last_step"] == 24
                 assert row["interface_inputs"]["step_clock"]["first_step"] == 10
                 assert row["checkpoint_chain"]["status"] == "verified_parents"
+            # Extend only a completed seed. No re-equilibration, parent copies or overwritten files.
+            child = tmp_path / "one-more"
+            parent = result["replicas"][0]
+            pin = parent["checkpoint_chain"]["last_checkpoint_sha256"]
+            extra = dict(
+                arguments, execute=False, seeds=[11], export_final_frame=False,
+                output_dir=str(child), extend_from=dict(output_dir=str(run), checkpoint_sha256=pin),
+            )
+            wrong = extra | dict(extend_from=extra["extend_from"] | dict(checkpoint_sha256="0"*64))
+            assert (await engine(wrong | dict(execute=True)))["status"] == "BLOCK"
+            plan = await engine(extra)
+            assert plan["status"] == "planned" and not child.exists()
+            assert plan["extension_parent"]["first_new_step"] == 26
+            assert plan["extension_parent"]["target_step"] == 32
+            assert plan["extension_parent"]["independent_replica"] is False
+            extra["execute"] = True
+            extended = await engine(extra)
+            branch = extended["replicas"][0]
+            assert branch["extension_parent"] == plan["extension_parent"]
+            assert branch["segments"][:-1] == parent["segments"]
+            assert branch["segments"][-1]["parent_checkpoint_sha256"] == pin
+            assert branch["last_step"] == 32 and branch["new_segments"] == 1
+            assert not (child / "seed-11" / "equilibrated").exists()
+            assert (await engine(extra))["status"] == "BLOCK"
+            checked = await engine(extra | dict(max_segments=0))
+            assert not checked["execution_performed"] and not checked["files_written"]
+            assert checked["replicas"][0]["interface_inputs"] == branch["interface_inputs"]
+            assert "thermo_inputs" not in checked
             segments = [[s["path"] for s in row["segments"]] for row in result["replicas"]]
             whole = await engine(
                 dict(
