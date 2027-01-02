@@ -64,6 +64,19 @@ from chem_compute_campaign.workflow_recipe_registry import (
 )
 
 
+def _batch_fe_clarification(text: str) -> str | None:
+    """Ask about a measured time series, never infer a correction or dispatch a calculation."""
+    if not ("电流" in text and re.search(r"效率|(?<![A-Za-z])FE(?![A-Za-z])", text)
+            and re.search(r"累计|累积|取样|采样|样品|浓度", text)
+            and re.search(r"产量|产物|净量|生成量|浓度|取样量|样品体积", text)
+            and re.search(r"分段|各段|哪段|时段|窗口|哪一段|每段|区间", text)):
+        return None
+    if (not re.search(r"(?:累计|累积)(?:净)?(?:生成量|产量|产物|量)", text)
+            or re.search(r"浓度|体积|取样量|样品量|(?:未|没|没有|不曾)(?:做过|做|经|经过)?(?:校正|扣|修正|纠正)", text)):
+        return "batch_amount_basis_required"
+    return "cumulative_fe_tables_required"
+
+
 def build_autonomous_research_plan(
     request: AutonomousResearchRequest,
     *,
@@ -119,7 +132,7 @@ def build_autonomous_research_plan(
                 "target_properties": ["barrier_review" if gap else "free_energy_diagram"], "ambiguity_flags": [],
                 "blocks_taskgraph_compilation": False, "clarification_required": False,
             })
-    window = None
+    window = batch_question = None
     if (automatic and question.target_system.get("research_task_kind") == "ambiguous"
             and question.ambiguity_flags == [
                 "target_system_missing", "target_property_missing", "research_task_kind_unclear",
@@ -131,6 +144,11 @@ def build_autonomous_research_plan(
                 "normalized_question": "Compare recorded net amounts per area, endpoint rates and pair shares",
                 "target_properties": ["net_amount_per_area", "end_net_rate_per_area", "pair_distribution"],
                 "ambiguity_flags": [], "blocks_taskgraph_compilation": False, "clarification_required": False,
+            })
+        elif batch_question := _batch_fe_clarification(request.research_question):
+            question = question.model_copy(update={
+                "normalized_question": "Clarify observed electrolysis products and interval charge",
+                "ambiguity_flags": [batch_question],
             })
     observations = _extract_characterization_observations(request.characterization)
     candidate_methods = _candidate_methods_for_question(
@@ -248,7 +266,7 @@ def build_autonomous_research_plan(
     needs_materials = not (
         quantum_output_analysis or operation or sweep or trajectory_analysis or research_task_kind == "ml_dft_screening"
     )
-    if not resolved_materials and needs_materials and (
+    if not resolved_materials and needs_materials and not batch_question and (
         engine != "orca" or "orca_input_path_required" not in preconditions
     ):
         needs_information.append("materials_or_structure_source")
@@ -731,6 +749,23 @@ def _clarification_requests_for_information(
             question = "请提供要研究的材料或结构文件路径\uff0c并说明每个路径对应的材料。"
             answer_type = "path"
             required_for = route_stage_ids or ["route-selection"]
+        elif reason_code == "cumulative_fe_tables_required":
+            from .kinetic_flow_review import CumulativeNet
+
+            question = (
+                "先确认取样修正口径。请提供同批次同一电极的数值表, 不从图片猜读。"
+                "入口 chem_compute_campaign_plan_followups: task_family=microkinetics, schema=flow_review, "
+                "参见 $defs.CumulativeNet。\n" + CumulativeNet.model_json_schema()["description"]
+            )
+            answer_type = "mapping"
+            required_for = ["flow_review"]
+        elif reason_code == "batch_amount_basis_required":
+            question = (
+                "先核实产物记录是浓度、单次取样量还是分段净量。不能直接当作已校正的累计净生成量。"
+                "库存法需初末浓度和体积、取样及补液时间、体积和浓度。另请提供同窗总电流和产物电子数依据。"
+            )
+            answer_type = "text"
+            required_for = ["flow_review"]
         elif reason_code == "conformer_execution_scope_required":
             question = (
                 "请核实远端运行环境并提供 backend=remote、target、remote_root 和按各结构路径"

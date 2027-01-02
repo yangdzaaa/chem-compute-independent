@@ -1531,6 +1531,8 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
                 " flow_table.current_trace (CurrentTrace CSV, A/mA/uA) replaces charge_start_s, charge_end_s,"
                 " absolute_charge_c and charge_source. Keep collection endpoints. List IDs first with"
                 " flow_table.operation=list_conditions; then select condition_id and faradaic.charge_from=flow_table."
+                " 已校正取样损失的累计净产量不走 list_conditions: 查 $defs.CumulativeNet 两表模板, "
+                "指定 condition_id, 同传 flow_table.cumulative_net、current_trace 和 split_sample_s='all'。"
                 " 单批取补液记录: 选定一批后在 flow_table 同传 liquid_inventory、current_trace 与"
                 " split_sample_s='all'。按 sample_intervals.windows 比较 window_mean_net_rates_mol_s。"
                 " 同次实验已分段时保留共同 charge_source, 逐个 condition_id 核算净增量与电荷积分。勿相减累计 FE。"

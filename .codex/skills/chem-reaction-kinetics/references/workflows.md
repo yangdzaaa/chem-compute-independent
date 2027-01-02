@@ -2758,7 +2758,34 @@ run1,cathode,HCOO-,20,umol,-0.4,RHE,0,600
 
 把批次示例的 `products` 换为 `["HCOO-"]`、`electron_equivalents` 换为 `{"HCOO-":2}`，在 `electron_source` 声明 CO₂ 还原为甲酸根，在 `amount_source` 保留浓度、体积和取补液记录。梯形积分得 −10 C，对应净量 FE 约 38.59%。这三行是核算对照，不是三次独立电解。必要体积或浓度缺失时留空，不假定恒容或补液不含产物；跨膜、逸散或副反应未核实时，不能据液相净量推断总生成量。
 
-**已有校正后的累计净生成量，怎样还原每段 FE？** 仍用单批 `batch_net_amounts`、`current_trace` 和 `faradaic.charge_from="flow_table"`。只有原记录明确扣除初始及补入产物、此前取走量已计一次时，才在 `flow_table` 设置 `"split_sample_s":"all"` 和 `"cumulative_net":{"basis":"sampling_corrected_net_generation","correction_source":"实际的取样修正依据"}`，不同时传 `liquid_inventory`。不要把浓度、单次取样量或累计 FE 填入此列。
+### 电解取样损失已校正：电流曲线和累计产量怎样比较各段法拉第效率 FE？
+
+**Fragment:** 用 `chem_compute_campaign_plan_followups` 的 `task={"task_family":"microkinetics","schema":"flow_review"}` 查 `$defs.CumulativeNet` 的两张 CSV 表头。若只有曲线截图，先索要带单位、同一时钟的原始电流点。下例只演示合成数据，替换项目路径、产物、电子计量和来源，任务门须来自已验收记录。
+
+```json mcp=chem_compute_campaign_plan_followups case=batch-cumulative-current
+{"task":{"task_family":"microkinetics","task_id":"corrected","gate_status":"PASS",
+ "handoff":{"model":"flow_review","mode":"batch_net_amounts","unit":"umol","source":"synthetic recovery",
+ "products":["CO"],"boundary":"cell","flow_table":{"path":"corrected.csv","condition_id":"one","split_sample_s":"all",
+ "cumulative_net":{"basis":"sampling_corrected_net_generation","correction_source":"synthetic: initial and additions excluded, withdrawals counted once"},
+ "current_trace":{"path":"current.csv","polarity":"negative","alignment_source":"same synthetic cell and clock"}},
+ "faradaic":{"charge_from":"flow_table","amount_source":"synthetic corrected series","amount_basis":"net_amounts_mol",
+ "electron_equivalents":{"CO":2},"electron_source":"CO2 reduction to CO"}}}}
+```
+
+`current.csv`：
+
+```csv
+condition_id,boundary,time_s,current,current_unit,charge_source
+one,cell,0,-100,mA,decay-synthetic
+one,cell,50,-90,mA,decay-synthetic
+one,cell,120,-60,mA,decay-synthetic
+one,cell,180,-45,mA,decay-synthetic
+one,cell,300,-30,mA,decay-synthetic
+one,cell,400,-15,mA,decay-synthetic
+one,cell,600,-5,mA,decay-synthetic
+```
+
+`corrected.csv`：仍用单批 `batch_net_amounts`、`current_trace` 和 `faradaic.charge_from="flow_table"`。只有原记录明确扣除初始及补入产物、此前取走量已计一次时，才在 `flow_table` 设置 `"split_sample_s":"all"` 和 `"cumulative_net":{"basis":"sampling_corrected_net_generation","correction_source":"实际的取样修正依据"}`，不同时传 `liquid_inventory`。不要把浓度、单次取样量或累计 FE 填入此列。
 
 ```csv
 condition_id,boundary,species,time_s,cumulative_net_amount,unit,potential_v,potential_scale,collection_start_s,collection_end_s
@@ -2768,9 +2795,11 @@ one,cell,CO,300,44,umol,-0.5,RHE,0,600
 one,cell,CO,600,55,umol,-0.5,RHE,0,600
 ```
 
-每行重复同一全程起止秒数，同一物种按时间严格递增，起点须有明确的累计零基准。多物种共用时点，缺测留空；每个时点都须有同钟电流。上例逐窗增量为 20、24、11 µmol。查 `flow_table.sample_intervals.windows[].cumulative_readings` 的原行号与首尾值；用 `sum_of_intervals_mol`、`amount_residual_mol` 和 `signed_charge_residual_c` 复核分段和减全程值。缺读数时相邻差留空，该产物不报加和或残差，不能把缺项当作闭合。全程 FE 用末次累计净量与全程电荷单独算，不平均各段 FE。没有取样校正依据时先核实记录，或用下述库存表。
+每行重复同一全程起止秒数，同一物种按时间严格递增，起点须有明确的累计零基准。多物种共用时点，缺测留空；每个时点都须有同钟电流。上例逐窗增量为 20、24、11 µmol，分段 FE 分别为 38.59%、60.54%、49.95%，不是相邻累计 FE 的差。查 `flow_table.sample_intervals.windows[].cumulative_readings` 的原行号与首尾值；用 `sum_of_intervals_mol`、`amount_residual_mol` 和 `signed_charge_residual_c` 复核分段和减全程值。缺读数时相邻差留空，该产物不报加和或残差，不能把缺项当作闭合。全程 FE 用末次累计净量与全程电荷单独算，不平均各段 FE。没有取样校正依据时先核实记录，或用下述库存表。
 
-**直接读取取样、补液记录。** 第三行不必先生成净量文件。把上例 `flow_table.path` 指向以下项目 CSV，加 `"liquid_inventory":"initial_sample_refill_final"`，保留 `current_trace`、顶层 `unit:"umol"` 及甲酸根核算依据。若已有手填电荷而非电流表，则各行照常附上四个电荷列，不传 `current_trace`。
+### 直接读取取样、补液记录：浓度和体积换算净量
+
+前述甲酸根对照的第三行不必先生成净量文件。把甲酸根示例的 `flow_table.path` 指向以下项目 CSV，加 `"liquid_inventory":"initial_sample_refill_final"`，保留 `current_trace`、顶层 `unit:"umol"` 及甲酸根核算依据。若已有手填电荷而非电流表，则各行照常附上四个电荷列，不传 `current_trace`。
 
 ```csv
 condition_id,boundary,species,event,time_s,volume_mL,concentration_mM,potential_v,potential_scale,collection_start_s,collection_end_s

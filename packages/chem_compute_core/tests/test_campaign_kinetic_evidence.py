@@ -1858,6 +1858,25 @@ def test_batch_net_amounts_from_sampled_liquid_inventory(run):
     assert post["faradaic"]["efficiency_fractions"] == result["faradaic"]["efficiency_fractions"]
 
 
+def test_batch_net_amounts_read_only_clarification_uses_schema(run):
+    schema = run.call(TOOL, task=dict(task_family="microkinetics", schema="flow_review"))["schema"]
+    template = schema["$defs"]["CumulativeNet"]["description"]
+    for goal, reason in (
+        ("我只有一张电流曲线和几次已经扣掉取样损失的累计产量,哪段效率高?", "cumulative_fe_tables_required"),
+        ("已校正累计净量和电流记录,怎样分段核对 FE?", "cumulative_fe_tables_required"),
+        ("电流曲线和几次样品体积、产物浓度,哪段效率高?", "batch_amount_basis_required"),
+        ("电流记录和未校正的累计产量,哪段效率最高?", "batch_amount_basis_required"),
+    ):
+        response = run.call("chem_compute_research_orchestrate", project_root=str(run.project_root),
+                            research_question=goal, available_resources={"project_root": str(run.project_root)},
+                            execute=False)
+        assert not response["plan"]["steps"] and response["plan"]["needs_information"] == [reason]
+        question = response["clarification_requests"][0]["question"]
+        assert (template in question) == (reason == "cumulative_fe_tables_required")
+    assert "time_s,cumulative_net_amount,unit" in template
+    assert "time_s,current,current_unit,charge_source" in template
+
+
 def test_batch_net_amounts_differences_only_corrected_cumulative_records(run):
     sheet, trace = run.project_root / "cumulative.csv", run.project_root / "decay.csv"
     body = ("condition_id,boundary,species,time_s,cumulative_net_amount,unit,potential_v,potential_scale,"

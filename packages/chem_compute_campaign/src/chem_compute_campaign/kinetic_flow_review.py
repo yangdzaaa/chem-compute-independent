@@ -50,8 +50,16 @@ class CurrentTrace(Input):
 
 
 class CumulativeNet(Input):
-    """Batch only, split_sample_s=all and current_trace. Replace net_amount with time_s,cumulative_net_amount.
-    Repeat one full collection window and unit. Supply zero at the start; blank later values mean missing."""
+    """两张 CSV 表头 (batch_net_amounts, split_sample_s=all):
+
+    condition_id,boundary,species,time_s,cumulative_net_amount,unit,potential_v,potential_scale,collection_start_s,collection_end_s
+    condition_id,boundary,time_s,current,current_unit,charge_source
+
+    第一表每行重复同一全程起止秒数。累计净生成量从明确的零基准起算: 扣除初始及补入量,
+    先前取走量只计一次。不是浓度、每次取样量或累计 FE。缺测留空。
+    第二表为同电极同一时钟的带符号总电流 (A/mA/uA), 含所有取样时刻及首尾, 不用电流密度或截图估读。
+    请给出修正依据、时钟对齐依据、电流方向、产物电子数及来源。
+    """
 
     basis: Literal["sampling_corrected_net_generation"]
     correction_source: Name = Field(description="Evidence that initial and added product are excluded and prior "
