@@ -492,6 +492,34 @@ def _orca_sp_from_gaussian(stream, path, engine):
         ))
 
 
+def _ir_input_role(raw, role, mode):
+    """The mode receipt binds an unordered set of digests, not the roles of its files."""
+    import io
+    import math
+
+    try:
+        if role == "optimized":
+            record = json.loads(raw.splitlines()[-1])
+            return (isinstance(record, dict) and isinstance(record.get("initial"), dict)
+                    and isinstance(record.get("final"), dict)
+                    and isinstance(record.get("frequencies_cm1"), list)
+                    and len(record["frequencies_cm1"]) == mode["total_modes"])
+        # Inspect only the bounded header; do not load an array or unpickle data.
+        from numpy.lib import format as npy
+
+        stream = io.BytesIO(raw)
+        reader = {(1, 0): npy.read_array_header_1_0, (2, 0): npy.read_array_header_2_0}
+        shape, _, dtype = reader[npy.read_magic(stream)](stream)
+        if (dtype.kind not in "fiu" or stream.tell() + dtype.itemsize * math.prod(shape) != len(raw)
+                or any(n <= 0 for n in shape)):
+            return False
+        if role == "directions":
+            return len(shape) == 3 and shape[0] == mode["total_modes"] and shape[2] == 3
+        return len(shape) == 4 and shape[0] == shape[1] and shape[2:] == (3, 3)
+    except (ValueError, KeyError, IndexError, TypeError, OSError, RecursionError, EOFError, OverflowError):
+        return False
+
+
 def _ir_coverage_preview(scope, sources, question):
     """Inspect one selected line, not a population or a job-completion receipt."""
     from servers.spectroscopy import _ir_bytes, _ir_mode
@@ -540,6 +568,8 @@ def _ir_coverage_preview(scope, sources, question):
         pins[role] = dict(path=sources[role], sha256=digest)
         if digest not in mode["input_digests"]:
             missing.append(role + "_digest_mismatch")
+        elif not _ir_input_role(raw, role, mode):
+            missing.append(role + "_role_mismatch")
     if len({item["sha256"] for item in pins.values()}) != len(pins):
         missing.append("distinct_sources_required")
     return dict(

@@ -737,6 +737,26 @@ def test_isotope_question_hands_off_only_supplied_mode_sources(tmp_path):
             assert not result["side_effects_executed"] and not result["plan"]["steps"]
             return result.get("analysis_handoff", {})
 
+        # All hashes are genuine, but the two NPY inputs or the JSON logs
+        # can still be assigned to the wrong roles.
+        import hashlib
+
+        (root/"dipole.json").write_text('{"values":[]}')
+        hashes = {k: hashlib.sha256((root/k).read_bytes()).hexdigest()
+                  for k in [*files.values(), "dipole.json"]}
+        (root/"one.json").write_text(json.dumps(dict(
+            scope="selected_mode_only", area_unit="km/mol", total_modes=1, normalized=False,
+            population_weighted=False, sha256=hashes,
+            model=dict(method="synthetic", basis="spring", charge=-1, spin=0),
+            lines=[dict(mode_1based=1, frequency=3500., km_mol=1.)])))
+        goal = "三个候选都算完了吗,这个红外谱能代表整体吗?"
+        named = dict(files, single="one.json")
+        assert ask(goal, named)["missing"] == ["source"]
+        wrong = ask(goal, dict(named, directions="h.npy", hessian="q.npy"))
+        assert wrong["missing"] == ["source", "directions_role_mismatch", "hessian_role_mismatch"]
+        assert ask(goal, dict(named, optimized="dipole.json"))["missing"] == [
+            "source", "optimized_role_mismatch"]
+
         handoff = ask(mixed)
         spec = handoff["replay_template"]
         assert spec["model"]["charge"] == -1 and not handoff["isotope_intensities_available"]
