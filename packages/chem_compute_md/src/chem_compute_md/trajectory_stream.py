@@ -17,6 +17,7 @@ from chem_compute_md.layer_pairs import layer_populations
 from chem_compute_md.online import (
     IncompleteMSDBlockError,
     TrajectoryContinuityError,
+    endpoint_mismatch,
     grid_start,
     step_time,
 )
@@ -281,7 +282,9 @@ def blocks(
             if read_stats is not None:
                 yield None
     if expected_last_step is not None and last_step != expected_last_step:
-        raise ValueError("trajectory final step differs from requested step")
+        raise endpoint_mismatch(
+            "trajectory final step differs from requested step", last_step, expected_last_step
+        )
 
 
 def _rolling(

@@ -932,3 +932,26 @@ def test_declared_nonbonded_comparison_is_not_tpr_equivalence():
     assert match["dispersion_energy"] == "same_switch_only"
     assert compare(new, rf.replace("rf=51", "rf=0"))["epsilon-rf"] == "different"
     assert compare({}, pme)["electrostatics"] == "unknown"
+
+
+def test_msd_plan_preserves_explicit_top_elements_only(tmp_path):
+    pytest.importorskip("openmm")
+    md = pytest.importorskip("mdtraj")
+    from chem_compute_md.openmm_run import run_openmm
+    from chem_compute_md.trajectory_sites import xdr_elements
+
+    args = _inputs(tmp_path)
+    args.update(execute=False, msd_handoff=dict(
+        molecule_type="WATBOX", block_frames=4, msd_block_max_lag_frames=3,
+    ))
+    symbols = run_openmm(args)["msd_plan"]["topology_symbols"]
+    assert symbols == ["O", "H", "H"] * 2
+    digest = hashlib.sha256(bytes([8, 1, 1] * 2)).hexdigest()
+    top = md.load_topology(args["coordinate"])
+    assert xdr_elements(top, symbols, None, digest) == (symbols, "verified_openmm")
+    with pytest.raises(ValueError, match="conflict with OpenMM"):
+        xdr_elements(top, symbols[::-1], None, digest)
+    path = Path(args["topology"])
+    # The parser can still recognize H1/H2, but its guess isn't a TOP declaration.
+    path.write_text(path.read_text().replace("HW 1 1 0.0", "HW 1 0.0"))
+    assert "topology_symbols" not in run_openmm(args)["msd_plan"]

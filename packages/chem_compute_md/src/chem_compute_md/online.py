@@ -206,6 +206,15 @@ class TrajectoryContinuityError(ValueError):
         self.next_action = next_action
 
 
+def endpoint_mismatch(reason: str, observed: int, expected: int) -> TrajectoryContinuityError:
+    return TrajectoryContinuityError(
+        f"{reason}; observed {observed}, expected {expected}",
+        "md_trajectory_endpoint_mismatch",
+        "Check the original first_step and expected_last_step against the ordered trajectory "
+        "segments. Restore missing segments from that run; do not reset the clock or splice seeds.",
+    )
+
+
 def _step_discontinuity(reason: str) -> TrajectoryContinuityError:
     return TrajectoryContinuityError(
         reason, "md_trajectory_step_discontinuity",
@@ -278,8 +287,8 @@ def check_step_clock(
     """Check actual XDR step labels even when the save cadence changes."""
     steps = np.asarray(steps, dtype=np.int64)
     if previous_step is None and "first_step" in clock and steps[0] != clock["first_step"]:
-        raise ValueError(
-            f"XDR first integrator step differs from requested step {clock['first_step']}"
+        raise endpoint_mismatch(
+            "XDR first integrator step differs from requested step", int(steps[0]), clock["first_step"]
         )
     observed = steps if previous_step is None else np.r_[previous_step, steps]
     spacing = np.diff(observed)

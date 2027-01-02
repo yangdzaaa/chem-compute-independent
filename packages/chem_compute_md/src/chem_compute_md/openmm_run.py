@@ -1346,6 +1346,13 @@ def run_openmm(arguments):
         msd_plan = MolecularMSD.model_validate(arguments["msd_handoff"]).prepare(
             prepared, topology_info, protocol
         )
+        # GRO labels can be ambiguous even when the TOP declares every element.
+        # Bound the ordered hint to the single-frame extraction limit; the
+        # analysis reader still verifies its digest before trusting any labels.
+        if numbers is not None and len(numbers) <= 50_000:
+            msd_plan["topology_symbols"] = [
+                atom.element.symbol for atom in prepared[1].topology.atoms()
+            ]
     if umbrellas:
         if protocol.production_ensemble != "npt":
             raise ValueError("distance umbrellas require NPT production")

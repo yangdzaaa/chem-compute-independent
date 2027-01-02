@@ -865,6 +865,13 @@ def test_shell_scan_reports_discontinuities_without_paths(tmp_path, monkeypatch)
         assert str(tmp_path) not in str(result) and "source.trr" not in str(result)
         return result
 
+    for mismatch, numbers in (
+        (dict(step_clock=args["step_clock"] | dict(first_step=1)), "observed 0, expected 1"),
+        (dict(expected_last_step=159), "observed 158, expected 159"),
+    ):
+        endpoint = blocked(**mismatch)
+        assert endpoint["blockers"] == ["md_trajectory_endpoint_mismatch"]
+        assert numbers in endpoint["reason"] and "Restore missing segments" in endpoint["next_action"]
     gap = blocked(step_interval=2)
     assert gap["blockers"] == ["md_trajectory_step_discontinuity"]
     assert "steps 0 -> 1" in gap["reason"] and "cadence" in gap["next_action"]

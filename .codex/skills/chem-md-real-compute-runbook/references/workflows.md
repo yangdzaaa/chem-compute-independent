@@ -1341,7 +1341,7 @@ OpenMM 本地双种子调用共用解析后的输入，每个种子独立构造�
 
 对无偏 GRO/TOP 运行，保留原 `md_engine_openmm_run` 的输入、协议和种子，在请求中加入 `"msd_handoff":{"molecule_type":"SOL","block_frames":4,"msd_block_max_lag_frames":3,"fit_ps":[0.002,0.006]}`，名称必须是 TOP 中真实的 `[ moleculetype ]`，不是 GRO 残基名。这里假设每 0.002 ps 存帧，极短窗只用于检查交接。这里的 `fit_ps` 仅请求均值斜率和对数指数诊断，不直接给出扩散系数；省略即不拟合。每块的分子数乘帧数不超过 16384。仅支持正质量、由实际键或约束连通的完整分子。
 
-1. `execute=false` 检查 `msd_plan.molecule_blocks`：全局起始索引、重复数、分子内零基键和实际粒子质量（Da）。四点水的 `virtual_sites_local` 为零基虚拟位点，保留其原始序号但不计入质心质量。不要按元素名猜质量。
+1. `execute=false` 检查 `msd_plan.molecule_blocks`：全局起始索引、重复数、分子内零基键和实际粒子质量（Da）。四点水的 `virtual_sites_local` 为零基虚拟位点，保留其原始序号但不计入质心质量。不要按元素名猜质量。对不超过单帧抽取上限（50,000 粒子）且 TOP 全部显式声明原子序数的体系，保留交接中的 `topology_symbols`。抽帧时按全局顺序核对 OpenMM 原子序数摘要，不能靠 GRO 的 AR、NA 等名称推断元素。缺项时不猜，也不能从摘要反推。
 2. 只核验已有段时改为 `execute=true, max_segments=0`，禁用末帧导出且不传 `advance_seeds`。核验并读取检查点，不重新最小化、积分或追加段。新运行也可一开始就传 `msd_handoff`，全部副本齐备后才返回 `analysis_inputs`。
 3. 把 `analysis_inputs` 原样交给 `md_analysis_interface`，不要把分块模板逐副本展开。核对各副本 `openmm_binding.status`（核验轨迹和时钟，不认证手工改过的选组），检查 `msd_comparison` 的分子数、误差、滞后支持和有无扩散区间。此处使用全部生产帧，不认定已平衡；可按上文加只写新目录的 `profile_report`。
 
