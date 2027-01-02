@@ -1524,6 +1524,8 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                    "parameters.stretch_comparison.path。按两侧 data.atomnos 与几何核实左侧零基 bond 和从左到右的"
                    "完整 atom_map,填入 stretch_comparison。键或原子对应不唯一不猜。仅 stretch_review 为 "
                    "candidate 时查看两侧 index、投影、重叠、mass_changes 与右减左未缩放波数差,不按峰序配对。"
+                   "不同分子仅筛查同类局部伸缩时改用 comparison_kind=local_bond,不填 atom_map,"
+                   "分别核实零基 bond 与 right_bond (元素顺序一致)。只比较各自投影和原始波数,不认定同一模式。"
                    if ready else "先查 reason;需 Gaussian 频率日志或含原子、频率和模式的 ORCA .hess,不能用 .out 替代。")
                 + "缺方向或质量、模式混合时分列报告。核实电荷、自旋、模型及介质,不把波数差直接归因。"
             ),

@@ -13,44 +13,31 @@ def stretch_review(left_peaks, spec):
             raise ValueError("invalid_mode_data")
         return a.astype(float)
 
-    left, right = spec["left"], spec["right"]
-    elements, mapping = left["elements"], spec["atom_map"]
-    if not isinstance(elements, list) or not isinstance(right["elements"], list):
-        raise ValueError("element_lists_required")
-    n = len(elements)
-    if (not 2 <= n <= 256 or len(right["elements"]) != n
-            or any(type(i) is not int for i in mapping) or sorted(mapping) != list(range(n))
-            or any(not atomic_numbers.get(s) or right["elements"][mapping[i]] != s
-                   for i, s in enumerate(elements))):
-        raise ValueError("element_preserving_left_to_right_permutation_required")
-    i, j = spec["bond"]
-    if i == j or any(type(k) is not int or not 0 <= k < n for k in (i, j)):
-        raise ValueError("two_distinct_left_atom_indices_required")
-    xyz = array(left["positions_angstrom"], (n, 3))
-    ref = xyz - xyz.mean(axis=0)
-    axis = xyz[j] - xyz[i]
-    length = np.linalg.norm(axis)
-    if length < 1e-6:
-        raise ValueError("undefined_bond_direction")
-    axis /= length
-    count = 3 * n - (5 if np.linalg.matrix_rank(ref, tol=1e-6) == 1 else 6)
-    modes, picks, masses = [], [], []
-    for data, peaks, order in ((left, left_peaks, list(range(n))), (right, right["peaks"], mapping)):
+    def isolate(data, peaks, bond):
+        elements = data["elements"]
+        n = len(elements)
+        if not 2 <= n <= 256 or any(not atomic_numbers.get(s) for s in elements):
+            raise ValueError("invalid_mode_elements")
+        i, j = bond
+        if i == j or any(type(k) is not int or not 0 <= k < n for k in (i, j)):
+            raise ValueError("two_distinct_atom_indices_required")
+        xyz = array(data["positions_angstrom"], (n, 3))
+        ref = xyz - xyz.mean(axis=0)
+        axis = xyz[j] - xyz[i]
+        length = np.linalg.norm(axis)
+        if length < 1e-6:
+            raise ValueError("undefined_bond_direction")
+        axis /= length
+        count = 3 * n - (5 if np.linalg.matrix_rank(ref, tol=1e-6) == 1 else 6)
         if len(peaks) != count:
             raise ValueError("complete_vibrational_mode_set_required")
-        pos = array(data["positions_angstrom"], (n, 3))[order]
-        pos -= pos.mean(axis=0)
-        rotation = rotation_matrix_from_points(pos.T, ref.T).T
-        if np.linalg.norm(pos @ rotation - ref, axis=1).max() > 1e-3:
-            raise ValueError("mapped_geometry_mismatch")
-        mass = array(data["masses_u"], (n,))[order]
+        mass = array(data["masses_u"], (n,))
         if not (mass > 0).all():
             raise ValueError("positive_masses_required")
-        masses.append(mass)
         freq = array([p["frequency"] for p in peaks], (count,))
         if min(freq) <= 0:
             raise ValueError("positive_raw_frequencies_required")
-        q = array([p["displacement"] for p in peaks], (count, n, 3))[:, order] @ rotation
+        q = array([p["displacement"] for p in peaks], (count, n, 3))
         # PySCF harmonic_analysis norm_mode is Cartesian (includes M**-1/2).
         # Normalize in the mass metric before projecting onto the bond derivative.
         norms = np.sqrt(np.einsum("mai,a,mai->m", q, mass, q))
@@ -62,9 +49,45 @@ def stretch_review(left_peaks, spec):
         if (not np.isfinite(score).all() or score[k] < .85 or runner > .5
                 or (abs(freq - freq[k]) < 1e-3).sum() != 1):
             raise ValueError("mixed_or_degenerate_stretch")
-        modes.append(q[k].ravel() / np.linalg.norm(q[k]))
-        picks.append(dict(index=k, frequency_cm1=float(freq[k]), projection=float(score[k]),
-                          runner_up=float(runner), bond=[order[i], order[j]]))
+        pick = dict(index=k, frequency_cm1=float(freq[k]), projection=float(score[k]),
+                    runner_up=float(runner), bond=[i, j])
+        return pick, ref, mass, q[k] / np.linalg.norm(q[k])
+
+    left, right = spec["left"], spec["right"]
+    elements = left["elements"]
+    if not isinstance(elements, list) or not isinstance(right["elements"], list):
+        raise ValueError("element_lists_required")
+    if spec.get("comparison_kind") == "local_bond":
+        if spec.get("atom_map") is not None:
+            raise ValueError("use_two_local_bonds_not_whole_molecule_map")
+        picks = []
+        for data, peaks, key in ((left, left_peaks, "bond"), (right, right["peaks"], "right_bond")):
+            pick, _, mass, _ = isolate(data, peaks, spec[key])
+            pick.update(elements=[data["elements"][i] for i in pick["bond"]],
+                        masses_u=mass[pick["bond"]].tolist())
+            picks.append(pick)
+        if picks[0]["elements"] != picks[1]["elements"]:
+            raise ValueError("ordered_bond_elements_must_correspond")
+        return dict(status="candidate", comparison_kind="local_bond", left=picks[0], right=picks[1],
+                    screening="Independent Cartesian bond derivatives in mass metric: projection >=0.85, runner-up <=0.5",
+                    limitation="Verify both bonds, models and masses. Local character only; not identical modes, "
+                               "a causal frequency shift or evidence of IR activity.")
+
+    mapping = spec["atom_map"]
+    n = len(elements)
+    if (not 2 <= n <= 256 or len(right["elements"]) != n
+            or any(type(i) is not int for i in mapping) or sorted(mapping) != list(range(n))
+            or any(not atomic_numbers.get(s) or right["elements"][mapping[i]] != s
+                   for i, s in enumerate(elements))):
+        raise ValueError("element_preserving_left_to_right_permutation_required")
+    i, j = spec["bond"]
+    first, ref, ma, qa = isolate(left, left_peaks, [i, j])
+    second, pos, mb, qb = isolate(right, right["peaks"], [mapping[i], mapping[j]])
+    rotation = rotation_matrix_from_points(pos[mapping].T, ref.T).T
+    if np.linalg.norm(pos[mapping] @ rotation - ref, axis=1).max() > 1e-3:
+        raise ValueError("mapped_geometry_mismatch")
+    picks, masses = [first, second], [ma, mb[mapping]]
+    modes = [qa.ravel(), (qb[mapping] @ rotation).ravel()]
     overlap = float(abs(modes[0] @ modes[1]))
     if not .85 <= overlap <= 1.000001:
         raise ValueError("insufficient_cartesian_mode_overlap")
@@ -184,8 +207,10 @@ def archived_stretch_review(left, right, options):
         kind = options.get("comparison_kind", "isotope")
         if right is None and kind != "isotope":
             raise ValueError("mode_comparison_requires_two_documents")
-        review = stretch_review(a["peaks"], dict(left=a, right=b, bond=options["bond"],
-                                                 atom_map=binding["atom_map"], comparison_kind=kind))
+        spec = dict(left=a, right=b, bond=options["bond"], atom_map=binding["atom_map"], comparison_kind=kind)
+        if kind == "local_bond":
+            spec["right_bond"] = options["right_bond"]
+        review = stretch_review(a["peaks"], spec)
         for side, doc in (("left", left), ("right", right if right is not None else left)):
             if doc.get("engine") == "orca":
                 review[side]["index"] += 6  # Only ORCA preserves the six rigid columns.

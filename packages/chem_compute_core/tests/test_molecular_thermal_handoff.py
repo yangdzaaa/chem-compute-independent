@@ -10920,6 +10920,40 @@ def test_orca_hess_reweight_mapped_stretch_against_ase(analysis):
     assert call(**template, path="weighted.json")["stretch_review"]["status"] == "unassigned"
     assert compare(path="pair-b.json", atom_map=[0, 1, 2])["stretch_review"]["status"] == "unassigned"
 
+    # Different molecule: same synthetic springs with Cl replacing F and
+    # Cl,O,H order. The closer 3400 line is NOT the local O-H stretch.
+    cl_modes = reference.with_new_masses([16, 1, 35]).get_modes()[[-3, -1, -2]].transpose(1, 0, 2)
+    cl_rows = "".join(
+        f"     {i}   {z}     " + "  ".join(f"{v:.6f}" for v in row.ravel()) + "\n"
+        for i, (z, row) in enumerate(zip([17, 8, 1], cl_modes[[2, 0, 1]], strict=True), 1)
+    )
+    cl = (root / "other.log").read_text().replace(displacements, cl_rows).replace(
+        " 1 8 0 0 0 0\n 2 1 0 1 0 0\n 3 9 0 0 1.4 0", " 1 17 0 0 1.4 0\n 2 8 0 0 0 0\n 3 1 0 1 0 0").replace(
+        "1 has atomic number  8 and mass   16.00000", "1 has atomic number 17 and mass   35.00000").replace(
+        "2 has atomic number  1 and mass   1.00000", "2 has atomic number  8 and mass   16.00000").replace(
+        "3 has atomic number  9 and mass   19.00000", "3 has atomic number  1 and mass   1.00000")
+    (root / "cl.log").write_text(cl)
+    route = call(tool="chem_compute_research_orchestrate", research_question="这两份输出里的 O-H 伸缩峰是同一类振动吗?",
+                 available_resources={"local_outputs": dict(a="oh.hess", b="cl.log")})["analysis_handoff"]
+    assert "local_bond" in route["next_action"]
+    call(**route["independent_sources"]["b"]["import_request"], output_path="cl.json")
+    assert compare(path="cl.json", comparison_kind="mode", atom_map=[1, 2, 0])["stretch_review"]["status"] == "unassigned"
+    local = dict(path="cl.json", comparison_kind="local_bond")
+    assert compare(**local)["stretch_review"]["status"] == "unassigned"
+    assert compare(**local, right_bond=[2, 1])["stretch_review"]["status"] == "unassigned"
+    pair = compare(**local, right_bond=[1, 2])["stretch_review"]
+    assert pair["status"] == "candidate", pair
+    assert pair["left"]["index"] == 8 and pair["right"]["index"] == 1
+    assert pair["left"]["projection"] > .95 and pair["right"]["projection"] > .95
+    assert pair["right"]["bond"] == [1, 2] and pair["right"]["frequency_cm1"] == 3100
+    assert abs(pair["left"]["frequency_cm1"] - 3400) < abs(pair["left"]["frequency_cm1"] - 3100)
+    assert not {"absolute_cartesian_overlap", "delta_frequency_cm1"} & pair.keys()
+    header = cl[cl.index("  Atom  AN"):cl.index(cl_rows)]
+    (root / "novec.log").write_text(cl.replace(header + cl_rows, ""))
+    call(operation="import", engine="gaussian", source_path="novec.log", output_path="novec.json")
+    missing = compare(path="novec.json", comparison_kind="local_bond", right_bond=[1, 2])
+    assert missing.get("stretch_review", {}).get("status") == "unassigned", str(missing)[:350]
+
     (root / "empty.hess").write_text("$atoms\n0\n$end\n")
     partial = call(tool="chem_compute_research_orchestrate", research_question="这两份输出里的伸缩峰能对应吗?",
                    available_resources={"local_outputs": dict(a="empty.hess", b="other.log")})["analysis_handoff"]
