@@ -1206,6 +1206,8 @@ OpenMM 本地双种子调用共用解析后的输入，每个种子独立构造�
 
 用下方 `ideal_distance` 的第一个窗核对调压时钟。取种子 714，设 `nvt_steps=50`、`npt_steps=100`、`barostat_interval=100`、`production_steps=400`、`segment_steps=50`、`output_stride=5`。在四个独立目录内分别一次跑 8 段、每次 1 段、先 3 后 5 段、先 4 后 4 段。预期调压尝试次数依次为 4、0、3、4。本机逐段检查 `thermo.tsv`，第三组只在第 250、400、500 步观察到体积变化。其他体系可能拒绝调压提议，不能从体积未变反推没有尝试。
 
+**刚性水最小化为什么仍报力过大？** `md_engine_openmm_run` 仍按原始最大原子力（kJ/mol/nm）与 `max_force_kj_mol_nm` 比较。拒绝时可读 `replicas[].minimization_diagnostic`：`max_relative_constraint_error` 是所有约束的最大相对长度误差。满足积分器的 `constraint_tolerance` 时，另列 `tangent_max_force_kj_mol_nm`。它逐分子用距离约束雅可比的行空间扣除法向分量，取允许方向的最大原子力（笛卡尔正交投影，非质量加权动力学力）。若仍大，先查接触和迭代是否充分；若仅原始力大，可能主要来自约束方向，不能据此直接放宽阈值、声明收敛或续跑。此诊断限最多 256 个同质量序列、同约束长度的三点正质量残基，各有完整三角形距离约束；混合约束、退化几何或大体系可无此项，缺项不等于零。
+
 以下两种子参数用于微型氩夹具。先用 `execute=false` 检查 `topology.topology_sources`，其中包含 OpenMM 实际展开的各级 include 及其 SHA-256。使用隔离目录的绝对路径后执行，并重复调用续跑。若报告某个种子正在运行，待该进程结束后再续算同一副本。若 include 的参数变化影响了系统指纹，恢复原文件后可继续原检查点。确认使用修订参数时，应在独立输出目录起算。注释变化会更新来源哈希，受力参数相同仍可继续。
 
 多组分界面需保留每个种子的 `interface_inputs.openmm_binding`。见[续算、位点跟踪及裸态与吸附态配对示例](interface-pairs.md)。`site_tracking.representative_pair` 用显式分子图和原子身份从抽取帧中选择一个实际构型。

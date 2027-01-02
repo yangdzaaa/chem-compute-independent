@@ -1673,3 +1673,65 @@ def test_packed_water_mixed_salt_checkpoint(tmp_path, monkeypatch):
                             assert repaired[field] == rebuilt[field]
 
     asyncio.run(invoke())
+
+
+def test_rigid_triplet_diagnostic_is_not_a_relaxed_force_gate():
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    mm = pytest.importorskip("openmm")
+    from chem_compute_md.openmm_run import (
+        _equilibrate,
+        _MinimizationRejected,
+        _rigid_triplet_diagnostic,
+    )
+    from openmm import app, unit
+
+    topology = app.Topology()
+    chain = topology.addChain()
+    system = mm.System()
+    for i in (0, 3):
+        residue = topology.addResidue("HOH", chain)
+        for element in (app.element.oxygen, app.element.hydrogen, app.element.hydrogen):
+            topology.addAtom(element.symbol, element, residue)
+            system.addParticle(element.mass)
+        system.addConstraint(i, i + 1, 0.1)
+        system.addConstraint(i, i + 2, 0.1)
+        system.addConstraint(i + 1, i + 2, np.sqrt(0.02))
+    xyz = np.array([[0.0, 0, 0], [0.1, 0, 0], [0, 0.1, 0]] * 2)
+    xyz[3:] += 1
+    state = SimpleNamespace(getPositions=lambda asNumpy: xyz * unit.nanometer)
+    sim = SimpleNamespace(
+        system=system,
+        topology=topology,
+        context=SimpleNamespace(
+            getState=lambda **kwargs: state,
+            reinitialize=lambda: None,
+            setPositions=lambda positions: None,
+        ),
+        minimizeEnergy=lambda **kwargs: None,
+        integrator=SimpleNamespace(getConstraintTolerance=lambda: 1.0e-5),
+    )
+    # Opposite forces along a constrained edge, plus a uniform translation.
+    forces = np.zeros_like(xyz)
+    forces[:2, 0] = [100, -100]
+    state.getForces = lambda asNumpy: forces * (unit.kilojoule_per_mole / unit.nanometer)
+    barostat = SimpleNamespace(setFrequency=lambda value: None)
+    protocol = SimpleNamespace(max_force_kj_mol_nm=10, em_iterations=30)
+    for residual in (2, 20):
+        forces[3:, 2] = residual
+        with pytest.raises(_MinimizationRejected, match="maximum atom force 100") as rejected:
+            _equilibrate(sim, barostat, xyz, protocol, 1)
+        diag = rejected.value.diagnostic
+        assert diag["constraints_within_tolerance"]
+        assert diag["raw_max_force_kj_mol_nm"] == 100
+        assert diag["tangent_max_force_kj_mol_nm"] == pytest.approx(residual)
+    xyz[1, 0] = 0.11
+    diag = _rigid_triplet_diagnostic(sim, forces, 10)
+    assert not diag["constraints_within_tolerance"]
+    assert "tangent_max_force_kj_mol_nm" not in diag
+    xyz[2] = [-0.1, 0, 0]
+    assert _rigid_triplet_diagnostic(sim, forces, 10) is None
+    system.setConstraintParameters(5, 2, 5, 0.1)
+    assert _rigid_triplet_diagnostic(sim, forces, 10) is None

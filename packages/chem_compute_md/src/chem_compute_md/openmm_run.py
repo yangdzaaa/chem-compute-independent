@@ -324,9 +324,81 @@ def _cell_nm(sim: Any) -> list[list[float]]:
     ]
 
 
-def _equilibrate(sim, barostat, positions, protocol, seed):
+class _MinimizationRejected(ValueError):
+    def __init__(self, message: str, diagnostic: JsonDict):
+        super().__init__(message)
+        self.diagnostic = diagnostic
+
+
+def _rigid_triplet_diagnostic(sim, forces, limit):
+    """Diagnostic only: unweighted Cartesian projection, one 9 x 3 solve per triangle."""
     import numpy as np
     from openmm import unit
+
+    system = sim.system
+    n = system.getNumParticles()
+    # Small homogeneous boxes only. Reject mixed sites, partial constraints and
+    # inter-residue links before requesting any coordinates from the Context.
+    if not 0 < n <= 768 or n % 3 or system.getNumConstraints() != n:
+        return None
+    groups = [tuple(a.index for a in r.atoms()) for r in sim.topology.residues()]
+    if groups != [(i, i + 1, i + 2) for i in range(0, n, 3)]:
+        return None
+    edges = [{} for _ in groups]
+    for index in range(n):
+        i, j, distance = system.getConstraintParameters(index)
+        if i == j or i // 3 != j // 3:
+            return None
+        edges[i // 3][tuple(sorted((i % 3, j % 3)))] = distance.value_in_unit(unit.nanometer)
+    if len(edges[0]) != 3 or any(row != edges[0] for row in edges):
+        return None
+    masses = [system.getParticleMass(i).value_in_unit(unit.dalton) for i in range(n)]
+    if masses != masses[:3] * len(groups) or not all(math.isfinite(m) and m > 0 for m in masses):
+        return None
+    tolerance = sim.integrator.getConstraintTolerance()
+    if not math.isfinite(tolerance) or tolerance <= 0:
+        return None
+    state = sim.context.getState(positions=True)
+    xyz = state.getPositions(asNumpy=True).value_in_unit(unit.nanometer)
+    residual = peak = 0.0
+    for start in range(0, n, 3):
+        jacobian = np.zeros((3, 3, 3))
+        for k, ((i, j), length) in enumerate(edges[0].items()):
+            # OpenMM constraints use direct displacements, not minimum images.
+            delta = xyz[start + i] - xyz[start + j]
+            r = np.linalg.norm(delta)
+            if not (0 < r < math.inf and 0 < length < math.inf):
+                return None
+            residual = max(residual, abs(float(r) / length - 1))
+            jacobian[k, i] = delta / r
+            jacobian[k, j] = -jacobian[k, i]
+        matrix = jacobian.reshape(3, 9).T
+        f = forces[start : start + 3].reshape(9)
+        multipliers, _, rank, singular = np.linalg.lstsq(matrix, f, rcond=None)
+        if rank != 3 or singular[-1] <= math.sqrt(np.finfo(float).eps) * singular[0]:
+            return None
+        tangent = (f - matrix @ multipliers).reshape(3, 3)
+        value = float(np.linalg.norm(tangent, axis=1).max())
+        if not math.isfinite(value):
+            return None
+        peak = max(peak, value)
+    result = dict(
+        scope="Identical three-site constrained triangles only; Cartesian tangent projection, "
+        "not mass-weighted dynamics or a convergence test. Raw atom force still rejects this run.",
+        raw_max_force_kj_mol_nm=float(np.linalg.norm(forces, axis=1).max()),
+        requested_max_force_kj_mol_nm=limit,
+        constraint_tolerance=tolerance,
+        max_relative_constraint_error=residual,
+        constraints_within_tolerance=residual <= tolerance,
+    )
+    if residual <= tolerance:
+        result["tangent_max_force_kj_mol_nm"] = peak
+    return result
+
+
+def _equilibrate(sim, barostat, positions, protocol, seed):
+    import numpy as np
+    from openmm import OpenMMException, unit
 
     barostat.setFrequency(0)
     sim.context.reinitialize()
@@ -338,9 +410,18 @@ def _equilibrate(sim, barostat, positions, protocol, seed):
         np.linalg.norm(forces.value_in_unit(unit.kilojoule_per_mole / unit.nanometer), axis=1).max()
     )
     if not math.isfinite(force_limit) or force_limit > protocol.max_force_kj_mol_nm:
-        raise ValueError(
-            f"minimization maximum atom force {force_limit:g} exceeds requested tolerance"
-        )
+        message = f"minimization maximum atom force {force_limit:g} exceeds requested tolerance"
+        if math.isfinite(force_limit):
+            try:
+                diagnostic = _rigid_triplet_diagnostic(
+                    sim, forces.value_in_unit(unit.kilojoule_per_mole / unit.nanometer),
+                    protocol.max_force_kj_mol_nm,
+                )
+            except (ValueError, RuntimeError, ArithmeticError, np.linalg.LinAlgError, OpenMMException):
+                diagnostic = None
+            if diagnostic:
+                raise _MinimizationRejected(message, diagnostic)
+        raise ValueError(message)
     sim.context.setVelocitiesToTemperature(protocol.temperature_k, seed)
     conversion = _temperature_conversion(sim.system)["kelvin_per_kinetic_kj_mol"]
 
@@ -1381,6 +1462,8 @@ def run_openmm(arguments):
             if extension and not activity["files_written"]:
                 raise ValueError(f"cannot verify extension: {exc}") from exc
             runs.append(dict(seed=seed, complete=False, error=str(exc)))
+            if isinstance(exc, _MinimizationRejected):
+                runs[-1]["minimization_diagnostic"] = exc.diagnostic
         finally:
             if fd is not None:
                 os.close(fd)
