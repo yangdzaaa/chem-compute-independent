@@ -1568,6 +1568,10 @@ def _calibration(rows, frames, plan):
     repeated = unkeyed = 0
     for row, result, (unit, parent) in zip(rows, frames, units, strict=True):
         parent_metals[parent].add(unit.metal)
+        # Controls retain their family links above, but cannot prove training
+        # support, claim a model's observation key or contribute to its errors.
+        if result.get("prediction_scope", "ml_weight") != "ml_weight":
+            continue
         # A holdout list (or a non-held-out row) is not a training manifest.
         # Count only explicit train rows of this weight with aligned reference evidence.
         aligned = (
@@ -1719,8 +1723,32 @@ def _calibration(rows, frames, plan):
     }
 
 
+def _prediction_scope(row):
+    """The historical 'ml' slot also accepts a method control, not necessarily learned weights."""
+    ml = row.get("ml")
+    if not isinstance(ml, dict):
+        return "unidentified"
+    from chem_compute_ml.mlip_model_selection import MODEL_DEFAULTS, _normalize_model
+
+    # All explicit method claims must support ML attribution. A copied weight
+    # reference or engine=ml cannot override an unrelated or unknown method.
+    declarations = [source[field] for source in (row, ml)
+                    for field in ("engine_family", "engine", "method_kind", "method") if field in source]
+    for value in declarations:
+        if not is_identifier(value):
+            return "unidentified"
+        if value.casefold() not in ("ml", "mlip") and _normalize_model(value) not in MODEL_DEFAULTS:
+            return "method_control"
+    if ml.get("weights_sha256") is not None:
+        sha = ml["weights_sha256"]
+        return "ml_weight" if isinstance(sha, str) and re.fullmatch("[0-9a-fA-F]{64}", sha) else "unidentified"
+    if "weight_ref" in ml:
+        return "ml_weight" if is_identifier(ml["weight_ref"]) else "unidentified"
+    return "unidentified" if declarations else "anonymous"
+
+
 def _endpoint_accuracy(
-    rows: list[dict[str, object]], frames: list[dict[str, object]], metric: str,
+    rows: list[dict[str, object]], frames: list[dict[str, object]], metric: str, scope: str,
 ) -> tuple[dict[str, object], dict[str, int]]:
     """Average distinct models per DFT observation, then weight observations equally."""
     truth: dict[str, object] = {}
@@ -1737,13 +1765,18 @@ def _endpoint_accuracy(
         if not isinstance(dft, dict) or not isinstance(ml, dict):
             raise ValueError("invalid_comparison_frame")
         observation = _observation_key(dft)
+        # A conflicting DFT label for the same observation is a source issue
+        # across methods. Only the prediction votes are method-specific.
+        if observation is not None:
+            label = dft[metric.removesuffix("_correct")]
+            if truth.setdefault(observation, label) != label:
+                conflicts.add(observation)
+        if frame.get("prediction_scope") != scope:
+            continue
         if observation is None:
             unkeyed += 1
             unkeyed_correct += answer
             continue
-        label = dft[metric.removesuffix("_correct")]
-        if truth.setdefault(observation, label) != label:
-            conflicts.add(observation)
         digest = ml.get("weights_sha256")
         # A version label or installation alias does not change the same weights.
         weights = (
@@ -1824,19 +1857,37 @@ def validate_predictions(data):
     # The candidate alone is ambiguous when multiple models share a DFT frame.
     for row, frame in zip(data.get("frames", []), frames, strict=True):
         if isinstance(row, dict):
+            frame["prediction_scope"] = _prediction_scope(row)
             for source, key in ((row, "model_version"), (row.get("ml"), "weight_ref"),
                                 (row.get("dft"), "observation_id")):
                 if isinstance(source, dict) and is_identifier(source.get(key)):
                     frame[key] = source[key]
-    accuracy = {}
-    observations = {}
-    for key in ("site_correct", "dissociated_correct"):
-        accuracy[key], observations[key] = _endpoint_accuracy(data.get("frames", []), frames, key)
+            if isinstance(row.get("ml"), dict):
+                for key in ("engine_family", "engine", "method_kind", "method"):
+                    value = row["ml"].get(key, row.get(key))
+                    if is_identifier(value):
+                        frame[key] = value
+    # Keep old, wholly anonymous comparisons readable without letting their
+    # denominator depend on how many identified methods accompany them.
+    scores = {}
+    counts = {}
+    for scope in ("ml_weight", "anonymous"):
+        scores[scope], counts[scope] = {}, {}
+        for key in ("site_correct", "dissociated_correct"):
+            scores[scope][key], counts[scope][key] = _endpoint_accuracy(data.get("frames", []), frames, key, scope)
+    primary = "ml_weight" if any(f.get("prediction_scope") == "ml_weight" for f in frames) else "anonymous"
     return {
         "version": "mlip.dft.v1",
         "frames": frames,
-        "independent_endpoints": accuracy,
-        "endpoint_observations": observations,
+        "independent_endpoints": scores[primary],
+        "endpoint_observations": counts[primary],
+        "method_scope": {
+            "independent_endpoints": primary,
+            "endpoints_by_scope": scores,
+            "scope": "Only ml_weight votes use declared weights. Anonymous comparisons are not model evidence. "
+                     "Method controls and unidentified predictions retain frame diagnostics only. "
+                     "An ML engine declaration alone does not identify weights or prove training.",
+        },
         "calibration": _calibration(data.get("frames", []), frames, data.get("calibration")),
         "force_unit": "eV/angstrom",
         "screens": [screening(s) for s in data.get("screens", [])],

@@ -2657,3 +2657,65 @@ def test_matrix_separates_model_limits_from_missing_spin_and_counts_qualified_vo
     assert review["frames"][4]["site_correct"] is None
     assert review["independent_endpoints"]["site_correct"] == dict(n=2, accuracy=.5)
     assert review["endpoint_observations"]["site_correct"]["repeated"] == 1
+
+
+def test_matrix_does_not_turn_method_controls_into_weight_votes(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "chem_compute_core/tests"))
+    from _mcp_router_helpers import load_mcp_module
+
+    matrix = load_mcp_module("mcp_campaign_tools").chem_compute_campaign_evidence_matrix
+
+    def evaluate(*rows, **options):
+        result = matrix(dict(validation=dict(frames=list(rows), **options)))
+        assert result["status"] == "ok", result
+        return result["validation"]
+
+    model = batch()["aligned_frames"][0]
+    model.update(endpoint=True, stable_substrate=[0])
+    model["ml"].update(site="bridge", weights_sha256="a" * 64, optimizer_converged=True)
+    model["dft"].update(independent_label=True, site="top")
+    anonymous = deepcopy(model)
+    anonymous["ml"].pop("weight_ref")
+    anonymous["ml"].pop("weights_sha256")
+    anonymous["ml"]["site"] = "top"
+    # A method control copied a model's identity, even its digest.
+    control = deepcopy(model)
+    control["ml"].update(engine_family="other", engine="xtb", method="GFN2-xTB", site="top")
+    unknown = deepcopy(model)
+    unknown["ml"].update(engine_family="unknown", site="top")
+    legacy = evaluate(anonymous)
+    assert legacy["independent_endpoints"]["site_correct"] == dict(n=1, accuracy=1.)
+    assert legacy["method_scope"]["independent_endpoints"] == "anonymous"
+    assert evaluate(control)["independent_endpoints"]["site_correct"]["n"] == 0
+    weighted = evaluate(model)
+    assert weighted["independent_endpoints"]["site_correct"] == dict(n=1, accuracy=0.)
+    mixed = evaluate(anonymous, control, unknown, model)
+    assert mixed["independent_endpoints"] == weighted["independent_endpoints"]
+    assert mixed["method_scope"]["endpoints_by_scope"]["anonymous"] == legacy["independent_endpoints"]
+    assert mixed["method_scope"]["independent_endpoints"] == "ml_weight"
+    assert mixed["frames"][1]["site_correct"] and mixed["frames"][1]["rmsd_angstrom"]
+    assert mixed["frames"][1]["prediction_scope"] == "method_control"
+    assert mixed["frames"][1]["method"] == "GFN2-xTB"
+    for field, value in (("method", "GFN2-xTB"), ("method_kind", "tight_binding")):
+        unresolved = deepcopy(model)
+        unresolved["ml"].update(engine="ml", site="top", **{field: value})
+        contrast = evaluate(unresolved, model)
+        assert contrast["independent_endpoints"] == weighted["independent_endpoints"]
+        assert contrast["frames"][0][field] == value and contrast["frames"][0]["site_correct"]
+    legacy_weight = deepcopy(model)
+    del legacy_weight["ml"]["weights_sha256"]
+    legacy_weight["ml"]["method"] = "MACE"
+    assert evaluate(legacy_weight)["method_scope"]["independent_endpoints"] == "ml_weight"
+    control["dft"]["site"] = "bridge"
+    conflict = matrix(dict(validation=dict(frames=[control, model])))
+    assert conflict["status"] == "partial"
+    assert conflict["validation"]["independent_endpoints"]["site_correct"]["n"] == 0
+    control["dft"]["site"] = "top"
+
+    for row in (model, anonymous, control, unknown):
+        row.update(endpoint=False, model_version="v1", force_spread=.2)
+    control["ml"]["forces_ev_per_angstrom"][2][2] = 7
+    plan = dict(edges=[.1], holdout_metals=["Cu"], group="all")
+    mixed = evaluate(control, model, anonymous, unknown, calibration=plan)
+    assert mixed["calibration"] == evaluate(model, calibration=plan)["calibration"]
+    assert mixed["frames"][0]["groups"]["all"]["component_rmse"] > 1
