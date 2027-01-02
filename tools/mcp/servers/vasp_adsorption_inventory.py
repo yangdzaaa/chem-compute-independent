@@ -64,9 +64,10 @@ def _usable(row):
 
 
 def _method(records, covered, clean, gas):
-    method = adsorption_method_review({key: records[i][0] for key, i in
-                                       zip(("slab_adsorbate", "clean_slab", "isolated_adsorbate"),
-                                           (covered, clean, gas), strict=True)})
+    runs = {"slab_adsorbate": records[covered][0], "clean_slab": records[clean][0]}
+    if gas is not None:
+        runs["isolated_adsorbate"] = records[gas][0]
+    method = adsorption_method_review(runs)
     missing = []
     for role, run in method["runs"].items():
         keys = ["cutoff_ev"] if role == "isolated_adsorbate" else ["cutoff_ev", "mesh", "offsets"]
@@ -85,28 +86,34 @@ def _screen(rows, records, a, b, extra):
         reasons.append("shared_species_need_explicit_partition")
     initial, final = records[b][1:3]
     start = records[a][1]
-    if not any(_same_cell(start["lattice"], ref["lattice"]) and _sites(start, slab) == _sites(ref, slab)
-               for ref in (initial, final)):
+    case["substrate_matches"] = [
+        name for name, ref in (("POSCAR", initial), ("CONTCAR", final))
+        if _same_cell(start["lattice"], ref["lattice"]) and _sites(start, slab) == _sites(ref, slab)
+    ]
+    if not case["substrate_matches"]:
         reasons.append("ordered_substrate_sites_or_masks_unresolved")
     if not _usable(rows[a]) or not _usable(rows[b]):
         reasons.append("covered_or_relaxed_frame_unverified")
+    if reasons:
+        return case
+    gas = None
     if not case["isolated_candidates"]:
         reasons.append("isolated_missing")
     elif len(case["isolated_candidates"]) > 1:
         reasons.append("multiple_isolated_candidates")
-    if reasons:
-        return case
-    gas = case["isolated_candidates"][0]
-    if not _usable(rows[gas]):
+    elif not _usable(rows[case["isolated_candidates"][0]]):
         reasons.append("isolated_frame_unverified")
-        return case
+    else:
+        gas = case["isolated_candidates"][0]
+    # A missing molecule does not prevent an independent check of the two slabs.
+    slab_issues = []
     source = case["relaxation_energy_review"] = _method(records, a, b, gas)
     matching = []
     for i in records:
         if rows[i]["composition"] != slab:
             continue
         if rows[i]["geometry_evidence"] == "unverified":
-            reasons.append("unknown_clean_record_mode")
+            slab_issues.append("unknown_clean_record_mode")
         if rows[i]["geometry_evidence"] != "static":
             continue
         method = _method(records, a, i, gas)
@@ -117,14 +124,17 @@ def _screen(rows, records, a, b, extra):
         if link["status"] == "matched" and not method["blockers"] and not method["unknown"] and _usable(rows[i]):
             matching.append(i)
         elif link["status"] == "unverified" or (link["status"] == "matched" and method["unknown"]):
-            reasons.append("static_evidence_incomplete")
+            slab_issues.append("static_evidence_incomplete")
     if matching and not source["blockers"]:
-        reasons.append("check_relaxed_vs_static_energy_protocol")
+        slab_issues.append("check_relaxed_vs_static_energy_protocol")
     if len(matching) > 1:
-        reasons.append("multiple_static_candidates")
-    if reasons:
+        slab_issues.append("multiple_static_candidates")
+    if slab_issues:
+        reasons.extend(slab_issues)
         return case
-    roles = dict(slab_adsorbate=a, isolated_adsorbate=gas)
+    roles = dict(slab_adsorbate=a)
+    if gas is not None:
+        roles["isolated_adsorbate"] = gas
     if matching:
         roles.update(clean_slab=matching[0], clean_relaxation=b)
         case["status"] = "static_candidate"
@@ -133,12 +143,12 @@ def _screen(rows, records, a, b, extra):
         if not source["blockers"] and not source["unknown"]:
             case["status"] = "relaxed_candidate"
         elif (source["blockers"] == ["adsorption_method_mismatch:ENCUT"] and not source["unknown"]
-              and rows[a]["settings"]["cutoff_ev"] == rows[gas]["settings"]["cutoff_ev"]):
+              and gas is not None and rows[a]["settings"]["cutoff_ev"] == rows[gas]["settings"]["cutoff_ev"]):
             case["status"] = "check_one_clean_static"
             case["target_if_confirmed"] = {k: rows[a]["settings"][k] for k in ("cutoff_ev", "mesh", "offsets")}
-        else:
+        elif gas is not None:
             reasons.append("review_method_or_sampling")
-    case["review_arguments"] = dict(
+    case["partial_review_arguments" if gas is None else "review_arguments"] = dict(
         task_id=f"archive-{a}-{b}", reference_review_only=True,
         **{role: dict(rows[i]["review_input"], run_label="clean_slab" if role == "clean_relaxation" else role)
            for role, i in roles.items()},
@@ -170,12 +180,20 @@ def review_archive(arguments):
                 truncated = True
                 break
             cases.append(_screen(rows, records, a, b, rows[a]["composition"] - rows[b]["composition"]))
-    counts = Counter(c["covered"] for c in cases)
+    # Same-cell subsets alone are not competing ordered substrate matches. Keep
+    # nonmatches visible, without suppressing an independent candidate's review.
+    counts = Counter(c["covered"] for c in cases if c["substrate_matches"])
     for case in cases:
-        if counts[case["covered"]] > 1:
+        if case["substrate_matches"] and counts[case["covered"]] > 1:
             case["reasons"].append("multiple_relaxed_parents")
+            case.pop("partial_review_arguments", None)
         if truncated or len(paths) != len(records):
             case["reasons"].append("inventory_incomplete")
+            if (case["status"] in ("static_candidate", "relaxed_candidate") and "review_arguments" in case
+                    and counts[case["covered"]] == 1):
+                case["partial_review_arguments"] = {
+                    k: v for k, v in case["review_arguments"].items() if k != "isolated_adsorbate"
+                }
         if case["reasons"]:
             case["status"] = "needs_review"
             case.pop("target_if_confirmed", None)
@@ -190,7 +208,8 @@ def review_archive(arguments):
               "and one separate isolated cell by excess composition only. Check ordered initial sites and masks; "
               "no atom remapping. No match does not mean absent. No assignment, energy subtraction or submission.",
         next_check="Confirm roles, isolated species, stoichiometry, spin, potentials, common method and receipts "
-                   "before reusing review_arguments. Only if confirmed and no other archive matches, "
+                   "before reusing review_arguments. partial_review_arguments checks the slabs only, "
+                   "not uniqueness or reference validity. Only if confirmed and no other archive matches, "
                    "check_one_clean_static suggests one static from the relaxed clean CONTCAR at covered settings. "
                    "If no unique hypothesis, supply explicit directories and substrate_indices_1based.",
     )

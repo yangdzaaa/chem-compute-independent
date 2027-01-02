@@ -810,6 +810,8 @@ Task-family additions:
 
 只有一个已授权本地归档根、还不知道哪个目录是哪种结构时，用 `vasp_real_adsorption_qualify`，只传 `task_id`、`reference_review_only=true`、`clean_search_root`。看 `records` 和 `hypotheses` 的编号，核对同胞、基底起始位点与自由度、组成差和独立参照。适用于与基底元素不重叠、组成差恰为一个独立参照胞的假设；不能据此确认气相、吸附物身份或执行授权。每目录最多 64 MB，总计 192 MB，最多 24 条记录和 24 对假设。截断、缺档、重复匹配、同元素或换序看 `reasons`，不要按能量择低。没有唯一假设时先向用户核实角色和原子映射。
 
+按每个 `covered` 分开看 `substrate_matches`：给出和覆盖态起始基底相符的裸面 POSCAR 或 CONTCAR；同胞但位点、顺序或约束不符的行不是第二个已匹配母体。若存在多个匹配母体，不自动选择。气相缺失、多个候选或归档不全时，`partial_review_arguments` 仅供原入口核实两板及已有的静态几何来源，不选分子、不据此建议补算；不要把一组的参照套给另一组。
+
 在同一入口复核 `review_arguments`。仅当参照、方法、势、磁态和来源均确认，`static_candidate` 或 `relaxed_candidate` 才可考虑复用；`check_one_clean_static` 是条件建议，查过其他归档仍缺静态时才考虑用裸面弛豫 CONTCAR 和 `target_if_confirmed` 补裸面单点。不要把廉价弛豫能拿来相减。初筛不计算吸附能、不提交。
 
 有一批已回收目录时，在上述只读请求中同时给 `substrate_indices_1based` 和 `clean_search_root`（明确授权的本地归档根）。查看 `clean_search.rows`，只按同胞、起始基底位点与 Direct 自由度、XML 实测网格及偏移初筛；小位移可能需要人工核对，不能依同元素序号配对。`candidate` 不是已确认裸面；核对来源、方法与收敛后才可显式指定 `clean_slab`，不按最低总能选择。仅查深度 0–5 的任务目录，发现超过 500 个请缩小范围；最多检查前 24 个，见 `truncated`、`reason` 和逐项目 `unresolved`。缺项不证明档案不存在。

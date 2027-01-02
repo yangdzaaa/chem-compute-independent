@@ -1211,16 +1211,23 @@ def test_clean_relaxation_transfer_is_explicit_and_separate_from_energy_review(t
     assert _call(args)["clean_geometry_transfer"]["status"] == "unverified"
 
 
-def test_anonymous_archive_screens_clean_static_without_energy_ranking(tmp_path):
+@pytest.mark.parametrize("multi", [False, True])
+def test_anonymous_archive_screens_clean_static_without_energy_ranking(tmp_path, multi):
     from .test_static_output_parse import FINAL_CYCLE, IONIC_MARKER
 
-    def record(name, atoms, cutoff, *, static=False, value=-10):
+    def record(name, atoms, cutoff, *, static=False, value=-10, shifted=False):
         folder = _write_run(tmp_path, name, value, atoms=atoms)
         gas = atoms == (1, 2)
         if gas:
             for filename in ("POSCAR", "CONTCAR"):
                 file = folder / filename
                 file.write_text(file.read_text().replace("3.000000", "14.000000"))
+        if shifted:
+            for filename in ("POSCAR", "CONTCAR"):
+                path = folder / filename
+                path.write_text(path.read_text().replace(
+                    "0.000000 0.000000 0.000000 T", "0.250000 0.000000 0.000000 T"
+                ))
         _sync_force_positions(folder)
         out = folder / "OUTCAR"
         cycle = " NSW = 0\n IBRION = -1\n" + FINAL_CYCLE if static else ""
@@ -1257,6 +1264,27 @@ def test_anonymous_archive_screens_clean_static_without_energy_ranking(tmp_path)
     selected = _call(item["review_arguments"])
     assert selected["clean_geometry_transfer"]["status"] == "matched"
     assert selected["adsorption_energy_ev"] is None
+    if multi:
+        # v8 has a different substrate and no isolated O. Neither its clean
+        # parent nor the absent gas record should invalidate the CO review.
+        record("v8", (0, 2), 400, shifted=True)
+        record("v6", (0,), 270, shifted=True)
+        mixed = _call(dict(task_id="mixed", clean_search_root=str(tmp_path), reference_review_only=True))
+        linked = [case for case in mixed["hypotheses"] if case["substrate_matches"]]
+        assert len(linked) == 2
+        co, oxygen = linked
+        assert co["status"] == "static_candidate" and co["review_arguments"]["clean_slab"] == (
+            item["review_arguments"]["clean_slab"]
+        )
+        assert oxygen["reasons"] == ["isolated_missing"]
+        assert "review_arguments" not in oxygen and "target_if_confirmed" not in oxygen
+        partial = oxygen["partial_review_arguments"]
+        assert "isolated_adsorbate" not in partial
+        assert Path(partial["clean_slab"]["output_directory"]).name == "v6"
+        verified = _call(partial)
+        assert verified["missing_for_absolute"] == ["isolated_adsorbate"]
+        assert verified["adsorption_energy_ev"] is None
+        return
     file = record("v1", (0,), 400, static=True, value=-100) / "OUTCAR"
     ambiguous = screen()
     assert ambiguous["reasons"] == ["multiple_static_candidates"] and "review_arguments" not in ambiguous
