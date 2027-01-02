@@ -473,6 +473,50 @@ def gas_structure_preview(raw, conditions, params, *, read):
     ))
 
 
+def gas_pair_preview(source_path, params, review, read):
+    """Rebuild two XYZ frames in memory from pinned final RHF frequency records."""
+    from chem_compute_core.molecular_candidates import reviewed_candidates
+
+    pins = params.pop("gas_frame_sources")
+    if (not isinstance(pins, list) or len(pins) != 2 or not isinstance(review, dict)
+            or params.get("review_only") is not True or params.get("multiplicity") != 1
+            or params.keys() - {"review_only", "smiles", "charge", "multiplicity", "rmsd_angstrom",
+                                "symmetry_aware", "atom_maps"}):
+        raise ValueError("pinned_pyscf_gas_pair_review_required")
+    bound = review.get("unassigned_outputs")
+    if bound is None and isinstance(review.get("gas_sources"), dict):
+        bound = [dict(path=p["path"], expected_sha256=p["expected_sha256"]) for p in review["gas_sources"].values()]
+    if not isinstance(bound, list):
+        raise ValueError("pinned_pyscf_gas_pair_review_required")
+    lines = []
+    for pin in pins:
+        if (not isinstance(pin, dict) or set(pin) != {"path", "expected_sha256"}
+                or not isinstance(pin["path"], str) or not pin["path"].lower().endswith((".log", ".out"))
+                or pin not in bound):
+            raise ValueError("pinned_pyscf_gas_pair_review_required")
+        raw, digest = read(pin["path"])
+        if digest != pin["expected_sha256"]:
+            raise ValueError("pyscf_single_point_revision_mismatch")
+        basis = re.findall(rb"^basis = ([^\r\n]+)\r?$", raw, re.M)
+        info = dict(method="RHF", charge=params["charge"], spin=0,
+                    basis=basis[0].decode() if len(basis) == 1 else None)
+        record = gas_frequency_record(raw, info)
+        if "reason" in record:
+            raise ValueError(record["reason"])
+        atoms = record["fragment"]["atom"]
+        lines.extend([str(len(atoms)), digest])
+        lines.extend(" ".join([symbol, *map(str, xyz)]) for symbol, xyz in atoms)
+    if pins[0]["path"] != source_path or pins[0]["expected_sha256"] == pins[1]["expected_sha256"]:
+        raise ValueError("independent_pyscf_gas_pair_required")
+    raw = ("\n".join(lines) + "\n").encode()
+    digest = hashlib.sha256(raw).hexdigest()
+    rows, metadata = reviewed_candidates(raw, digest, params, pyscf_starts=True)
+    if metadata["selection"]["frame_indices"] != [0, 1]:
+        raise ValueError("two_distinct_gas_representatives_required")
+    return dict(status="ok", result=dict(**metadata, status="complete", engine="pyscf", candidates=rows,
+                                         gas_frame_sources=pins, derived_xyz_sha256=digest, scientifically_qualified=False))
+
+
 def solvent_pair(preview, policy, read):
     """Review only two selected closed-shell fixed geometries, never gas thermal corrections."""
     if isinstance(policy, dict) and set(policy) == {"unassigned_outputs"}:

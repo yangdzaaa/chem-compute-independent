@@ -11747,3 +11747,49 @@ def test_sp_geometry_review_reverse_engine_roles(analysis):
     assert review["status"] == "measured", review
     assert review["max_rmsd_angstrom"] < 1e-8
     assert review["single_point"]["engine"] == "gaussian" and review["optimization"]["engine"] == "orca"
+
+
+def test_archived_media_directories_recover_gas_frames_without_xyz(analysis):
+    from pathlib import Path
+
+    root, call = analysis
+    fixtures = Path(__file__).parent / "fixtures" / "pyscf"
+    dirs = dict(a="phase-a", b="phase-b")
+    for folder, names in zip(dirs.values(), [("trans", "cis"), ("cis-ddcosmo", "trans-ddcosmo")], strict=True):
+        (root / folder).mkdir()
+        for i, name in enumerate(names):
+            (root / folder / f"{i}.log").write_bytes((fixtures / f"{name}.txt").read_bytes())
+
+    def ask(outputs):
+        result = call(tool="chem_compute_research_orchestrate", execute=True,
+                      research_question="我之前算的那两份水中的结果,和气相相比顺序变了吗?",
+                      available_resources=dict(local_outputs=outputs))
+        assert not result["side_effects_executed"]
+        return result.get("analysis_handoff", {})
+
+    route = ask(dirs)
+    assert route["reported_conditions"]["log2"]["printed_epsilon"] == "78.4"
+    assert not route["comparison_performed"] and not route["population_inferred"]
+    template = route["geometry_template"]
+    settings = template["parameters"]
+    settings.update(smiles="C(O)=O", rmsd_angstrom=.1, symmetry_aware=True)
+    preview = call(**template)
+    assert preview["review_only"] and preview["selection"]["frame_indices"] == [0, 1]
+    policy = preview["single_point_review"]["review_template"]
+    settings["single_point_review"] = policy
+    assert call(**template)["blockers"] == ["pyscf_actual_exit_code_required"]
+    for group in ("sources", "gas_sources"):
+        for pin in policy[group].values():
+            pin["exit_code"] = 0
+    report = call(**template)["single_point_review"]
+    assert report["gas_second_minus_first_kj_mol"] == pytest.approx(25.648858)
+    assert report["second_minus_first_kj_mol"] == pytest.approx(9.811042)
+    assert not report["thermal_corrections_applied"] and not report["population_inferred"]
+    x, y = policy["sources"]
+    policy["sources"][x], policy["sources"][y] = policy["sources"][y], policy["sources"][x]
+    assert call(**template)["blockers"] == ["pyscf_input_geometry_mismatch"]
+    first = root / "phase-a/0.log"
+    first.write_bytes(first.read_bytes() + b"\n")
+    assert call(**template)["blockers"] == ["pyscf_single_point_revision_mismatch"]
+    (root / "phase-a/extra.log").write_bytes(first.read_bytes())
+    assert not ask(dirs) and not ask(dict(a="../phase-a", b="phase-b"))

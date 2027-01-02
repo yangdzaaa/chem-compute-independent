@@ -159,7 +159,7 @@ def _gas_workload_handoff(scope: JsonDict, engine: str | None, *, inventory: boo
 
 
 def _read_solvent_receipt(files, path):
-    if not path.lower().endswith((".log", ".out")):
+    if not isinstance(path, str) or not path.lower().endswith((".log", ".out")):
         raise ValueError("local_solvent_log_required")
     try:
         with files.open_binary(path) as stream:
@@ -420,6 +420,74 @@ def _orca_sp_from_gaussian(stream, path, engine):
         ))
 
 
+def _archived_media_review(scope, sources):
+    """Resolve only explicit project files or direct children, never a recursive job search."""
+    from chem_compute_ops.project_application import ProjectApplication
+    from chem_compute_ops.project_file_store import ProjectFileStore
+
+    if (scope.keys() - {"project_root", "workspace_root", "backend", "local_outputs", "engine"}
+            or scope.get("backend", "local") != "local" or scope.get("engine", "pyscf") != "pyscf"
+            or not 1 <= len(sources) <= 4):
+        return None
+    app = ProjectApplication(scope["project_root"])
+    files = ProjectFileStore(app.project_root, app.authority_context["evidence_root"],
+                             durable_store=app.durable_store, protection_snapshot=app.protection_snapshot)
+    paths = []
+    try:
+        for path in sources.values():
+            if not isinstance(path, str) or not Path(path).parts or Path(path).is_absolute() or ".." in Path(path).parts:
+                return None
+            if path.lower().endswith((".log", ".out")):
+                paths.append(path)
+            else:
+                children = [item["path"] for item in files.list(path)
+                            if item["type"] == "file" and item["path"].lower().endswith((".log", ".out"))]
+                if not children:
+                    return None
+                paths.extend(sorted(children))
+        if len(paths) != 4 or len(set(map(Path, paths))) != 4:
+            return None
+        pins, frames, conditions = {}, [], {}
+        for i, path in enumerate(paths):
+            raw, digest = _read_solvent_receipt(files, path)
+            info = _pyscf_reported_conditions(raw)
+            if info.get("method") not in ("RHF", "ddCOSMORHF"):
+                return None
+            if info["method"] == "ddCOSMORHF":
+                eps = re.findall(rb"^eps = ([0-9.]+)\r?$", raw, re.M)
+                info["printed_epsilon"] = eps[0].decode() if len(eps) == 1 else None
+            key = f"log{i}"
+            pins[key] = dict(path=path, expected_sha256=digest)
+            conditions[key] = info
+            if info["method"] == "RHF":
+                frames.append(pins[key])
+    except (ValueError, OSError):
+        return None
+    if len(frames) != 2:
+        return None
+    result = dict(independent_sources=pins, reported_conditions=conditions, comparison_performed=False,
+                  fixed_geometry_inventory=True,
+                  population_inferred=False, next_action="先核对四份输出的电荷、自旋和基组,不能混用不同条件。")
+    charges = {info["charge"] for info in conditions.values()}
+    if (len(charges) != 1
+            or len({info["basis"] for info in conditions.values()}) != 1
+            or any(info["spin"] != 0 or info["charge"] is None or not info["basis"] for info in conditions.values())):
+        return result
+    result["geometry_template"] = dict(
+        operation="conformer_inputs", engine="pyscf", source_path=frames[0]["path"],
+        parameters=dict(review_only=True, gas_frame_sources=frames, charge=charges.pop(), multiplicity=1,
+                        single_point_review=dict(unassigned_outputs=list(pins.values()))),
+    )
+    result["next_action"] = (
+        "仅识别两份 RHF 与两份 ddCOSMORHF 打印条件,尚未核实同一物种、几何与水介电常数。"
+        "在 geometry_template 补独立 smiles、rmsd_angstrom 和必要的 atom_maps。"
+        "按 gas_frame_sources 顺序读两帧,用 single_point_review 按打印几何匹配,不按文件顺序认领。"
+        "核实运行回执后在 review_template 各来源补实际 exit_code,替换 single_point_review 复读 gas_comparison。"
+        "比较同方向的第二帧减第一帧固定几何电子能差,不沿用气相热修正,不是水中自由能或布居。"
+    )
+    return result
+
+
 def _local_molecular_preview(request: AutonomousResearchRequest, plan: AutonomousResearchPlan) -> JsonDict | None:
     """Resolve existing molecular logs, never an executable project step."""
     from chem_compute_campaign.research_goal_classification import (
@@ -467,6 +535,24 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     scan = next((k for k in ("scan_barrier", "scan_minimum", "scan_ts_candidate") if k in plan.research_task_kinds), None)
     reuse = "conformer_reuse" in plan.research_task_kinds
     candidate_sources = request.available_resources.get("local_outputs")
+    if (isinstance(candidate_sources, dict) and not request.steps and not request.recipe_id
+            and not request.materials and not plan.steps and not plan.blockers
+            and plan.research_task_kinds in (["ambiguous"], ["conformer_reuse"])
+            and set(plan.needs_information) <= {
+                "target_system_missing", "target_property_missing", "research_task_kind_unclear",
+                "materials_or_structure_source", "quantum_output_source_scope_conflict",
+                "execution_route_unavailable:conformer_reuse", "two_distinct_local_conformer_logs_required",
+            }
+            and re.search(r"气相|\bgas[- ]phase\b", question)
+            and re.search(r"水中|水相|水里|水溶液|\b(?:water|aqueous)\b", question)
+            and re.search(r"顺序|排序|次序|\b(?:order|ranking)\b", question)
+            and not re.search(r"自由能|布居|比例|频率|峰位|红外|拉曼|gibbs|population|free energy|文件顺序|"
+                              r"gaussian|orca|vasp|轨迹|动力学|远程|集群|禁止访问|不得|不许|"
+                              r"(?:不|别|禁止|do not|never)\s*(?:要)?(?:看|打开|分析|读取?|read|open|analy[sz]e)", question)
+            and not _new_quantum_run_requested(question)):
+        archived = _archived_media_review(request.available_resources, candidate_sources)
+        if archived:
+            return archived
     candidate_gap = (isinstance(candidate_sources, dict) and set(candidate_sources) == {"reactant", "product", "ts"}
                      and "transition_state_irc" in plan.research_task_kinds
                      and re.search(r"能垒|势垒|电子能差|双向|内禀反应坐标|\b(?:barriers?|irc)\b", question)
@@ -1450,6 +1536,9 @@ def _orchestrate_captured_research(arguments: JsonDict) -> JsonDict:
         else:
             engine = analysis_preview["import_request"]["engine"]
             identity = engine
+        if analysis_preview.get("fixed_geometry_inventory") and plan.research_task_kinds == ["ambiguous"]:
+            plan = plan.model_copy(update={"research_task_kind": "conformer_reuse",
+                                            "research_task_kinds": ["conformer_reuse"]})
         review = ("fixed-geometry" if "fixed_geometry_review" in plan.research_task_kinds else
                   "conformer-screening" if "candidate_preview" in analysis_preview else
                   "conformer-reuse" if "conformer_reuse" in plan.research_task_kinds else

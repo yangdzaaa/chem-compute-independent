@@ -61,7 +61,7 @@ def tools() -> list[ToolSpec]:
                 "Electronic comparison only, not solution thermochemistry. "
                 "PySCF: conformer_inputs with review_only=true returns representative pyscf_start data "
                 "(not optimized geometries); optional single_point_review with selection and electronic_model "
-                "(method=RHF, basis=sto-3g/6-31g*/def2-svp, solvation_model=ddCOSMO, epsilon) returns "
+                "(method=RHF, basis=sto-3g/3-21g/6-31g*/def2-svp, solvation_model=ddCOSMO, epsilon) returns "
                 "local-runtime templates for two representatives; supply sources keyed by candidate_id "
                 "(path, expected_sha256, exit_code) for fixed-geometry electronic energies only. "
                 "reaction_free_energies with ensemble_only=true, gas RHF, native gradient, "
@@ -173,10 +173,20 @@ def visualization_molecular_analysis(arguments: JsonDict) -> JsonDict:
                 service = ProjectAnalysisService(files)
                 params = dict(arguments["parameters"])
                 review = params.pop("single_point_review", None)
-                response = service.conformer_inputs(dict(arguments, parameters=params), {})
+                read = service._source
+                if "gas_frame_sources" in params:
+                    from functools import partial
+
+                    from chem_compute_campaign.pyscf_ensemble import gas_pair_preview
+                    from mcp_research_tools import _read_solvent_receipt
+
+                    read = partial(_read_solvent_receipt, files)
+                    response = gas_pair_preview(arguments["source_path"], params, review, read)
+                else:
+                    response = service.conformer_inputs(dict(arguments, parameters=params), {})
                 if review is not None and response["status"] == "ok" and response["result"]["status"] != "blocked":
                     result = response["result"]
-                    result["single_point_review"] = solvent_pair(result, review, service._source)
+                    result["single_point_review"] = solvent_pair(result, review, read)
                 return response
             if arguments["operation"] != "reaction_free_energies":
                 raise ValueError("pyscf_gas_rhf_rrho_ensemble_only")
