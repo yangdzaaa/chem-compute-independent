@@ -14,13 +14,13 @@ def require(ok, reason):
         raise ValueError(reason)
 
 
-def receipt(path):
+def receipt(path, kind="batch_net_amounts"):
     data = json.loads(Path(path).read_text(encoding="utf-8"))
     data = data.get("response", data)
     if "required_followups" in data:
         require(data["status"] == "ok", "need successful flow_review receipt")
         data, = data["required_followups"]
-    require(data["type"] == "batch_net_amounts", "need batch liquid results")
+    require(data["type"] == kind, f"need {kind} results")
     return data
 
 
@@ -85,8 +85,7 @@ def check(liquid, current, early, late, whole):
                 scope="recorded_liquid_and_saved_charges_only_not_independent_replicates")
 
 
-def current_record(path):
-    result = receipt(path)
+def current_record(result):
     table, fe = result["flow_table"], result["faradaic"]
     require(fe["status"] in ("review", "evaluated") and "window_mean_current" in fe,
             "need measured window currents")
@@ -100,6 +99,8 @@ def current_record(path):
             math.isclose(mean["total_magnitude_a"] * (end - start), src["absolute_charge_c"]),
             "inconsistent total charge")
     measured = fe["net_amounts_mol"]
+    listed = result["products"] if result["type"] == "batch_net_amounts" else result["listed_molar_share"]["species"]
+    require(set(measured) <= set(listed) == set(src["electron_equivalents"]), "unmatched listed products")
     require(set(mean["partial_magnitude_a"]) == {k for k, n in measured.items() if n >= 0},
             "partial currents must match measured net production")
     return dict(condition_id=table["condition_id"], boundary=result["boundary"], window_s=[start, end],
@@ -107,13 +108,68 @@ def current_record(path):
                 polarity=trace["polarity"], charge_source=src["charge_source"],
                 table_sha256=table["sha256"], trace_sha256=trace["sha256"],
                 electron_equivalents=src["electron_equivalents"], warnings=fe["warnings"],
-                missing_products=sorted(set(result["products"]) - measured.keys()),
+                missing_products=sorted(set(listed) - measured.keys()),
                 net_consumed_products=fe["net_consumed_products"],
                 charge_gap_c=fe["charge_minus_signed_products_c"], current=mean)
 
 
+def combine_phases(liquid, gas):
+    """One electrode, one current integral, disjoint net products in two archived observations."""
+    batch, flow = receipt(liquid), receipt(gas, "flow_review")
+    left, right = current_record(batch), current_record(flow)
+    for key in ("condition_id", "boundary", "window_s", "potential_v", "potential_scale", "polarity",
+                "charge_source", "trace_sha256"):
+        require(left[key] == right[key], f"unmatched {key}")
+    trace = batch["flow_table"]["current_trace"]
+    require(trace == flow["flow_table"]["current_trace"] and trace["formula"] == "trapezoid"
+            and trace["current_unit"] in {"A", "mA", "uA", "µA", "μA"} and len(left["trace_sha256"]) == 64,
+            "need the same integrated total-current record")
+    q = abs(trace["signed_charge_c"])
+    require(trace["polarity"] == ("negative" if trace["signed_charge_c"] < 0 else "positive"),
+            "inconsistent polarity")
+    duration = left["current"]["duration_s"]
+    digits = str.maketrans("₀₁₂₃₄₅₆₇₈₉", "0123456789")
+    labels = [k.translate(digits) for rec in (left, right) for k in rec["electron_equivalents"]]
+    require(len(set(labels)) == len(labels), "overlapping products: resolve phase attribution first")
+    products = {}
+    for phase, result, rec in (("liquid", batch, left), ("gas", flow, right)):
+        fe = result["faradaic"]
+        src = fe["source"]
+        basis = src["amount_basis"]
+        unit = result["unit"].split("/")
+        require(unit[0] in {"mol", "kmol", "mmol", "umol", "µmol", "μmol", "nmol"} and (
+            (phase == "liquid" and len(unit) == 1 and basis == "net_amounts_mol") or
+            (phase == "gas" and len(unit) == 2 and unit[1] in {"s", "min", "h"}
+             and basis in {"constant_flow", "window_mean_flow"} and result["listed_molar_share"]["unit"] == result["unit"])
+        ), f"invalid {phase} net-amount basis or unit")
+        require(src["amount_source"] and src["electron_source"], "missing assay or electron-count evidence")
+        require(set(fe["net_amounts_mol"]) == set(fe["signed_charge_c"]) and
+                set(rec["missing_products"]) == set(fe.get("missing_products", [])), "inconsistent measured products")
+        for name, z in rec["electron_equivalents"].items():
+            if name in rec["missing_products"]:
+                products[name] = dict(phase=phase, status="unmeasured")
+                continue
+            n, charge = fe["net_amounts_mol"][name], fe["signed_charge_c"][name]
+            require(type(z) is int and z > 0 and math.isclose(charge, z * n * fe["faraday_c_per_mol"]),
+                    "inconsistent product charge")
+            products[name] = dict(phase=phase, status="net_consumption" if n < 0 else "measured",
+                                  net_mol=n, electrons=z, signed_charge_c=charge,
+                                  efficiency_fraction=charge/q if n >= 0 else None,
+                                  partial_magnitude_a=charge/duration if n >= 0 else None)
+    formed = math.fsum(p["signed_charge_c"] for p in products.values() if p["status"] == "measured")
+    complete = all(p["status"] == "measured" for p in products.values())
+    return dict(condition_id=left["condition_id"], boundary=left["boundary"], window_s=left["window_s"],
+                potential_v=left["potential_v"], potential_scale=left["potential_scale"],
+                charge_source=left["charge_source"], current_trace=trace, absolute_charge_c=q,
+                tables_sha256=[left["table_sha256"], right["table_sha256"]], products=products,
+                total_listed_efficiency_fraction=formed/q if complete else None,
+                measured_formation_fraction=formed/q, charge_minus_measured_formation_c=q-formed,
+                mean_total_magnitude_a=q/duration, mean_gap_a=(q-formed)/duration,
+                scope="measured_net_formation_only_no_renormalization_or_assignment_of_gap")
+
+
 def compare_currents(first, second):
-    left, right = current_record(first), current_record(second)
+    left, right = current_record(receipt(first)), current_record(receipt(second))
     for key in ("boundary", "window_s", "potential_scale", "polarity", "electron_equivalents"):
         require(left[key] == right[key], f"unmatched {key}")
     require(left["condition_id"] != right["condition_id"] and left["charge_source"] != right["charge_source"],
@@ -145,10 +201,13 @@ if __name__ == "__main__":
     try:
         if len(sys.argv) == 4 and sys.argv[1] == "--currents":
             output = compare_currents(*sys.argv[2:])
+        elif len(sys.argv) == 4 and sys.argv[1] == "--phases":
+            output = combine_phases(*sys.argv[2:])
         elif len(sys.argv) == 6:
             output = check(*sys.argv[1:])
         else:
-            sys.exit("Expected liquid.csv current.csv early.json late.json whole.json OR --currents first.json second.json")
+            sys.exit("Expected liquid.csv current.csv early.json late.json whole.json OR --currents first.json second.json"
+                     " OR --phases liquid.json gas.json")
         print(json.dumps(output, ensure_ascii=False, allow_nan=False, indent=2))
     except (ValueError, TypeError, KeyError, IndexError, AttributeError, OSError, csv.Error, OverflowError) as exc:
         sys.exit(f"Cannot compare archived windows: {exc}")

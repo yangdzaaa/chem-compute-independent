@@ -2,13 +2,14 @@
 
 import json
 import math
+import runpy
 from copy import deepcopy
 from hashlib import sha256
 from pathlib import Path
 
 import numpy as np
 import pytest
-from _mcp_test_helpers import call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
+from _mcp_test_helpers import ROOT, call_mcp_tool, initialize_mcp, skill_example, start_mcp_server
 from scipy.constants import Avogadro, Boltzmann, Planck, elementary_charge, physical_constants
 from scipy.integrate import solve_ivp
 from scipy.linalg import expm
@@ -1229,6 +1230,23 @@ def test_flow_review_share_one_trace_with_gas_and_liquid_products(run):
     assert charge == 9
     fractions = [r["faradaic"]["signed_fraction_sum"] for r in (batch, flow)]
     assert sum(fractions) == pytest.approx(2 * 30e-6 * physical_constants["Faraday constant"][0] / charge)
+    script = ROOT / ".codex/skills/chem-reaction-kinetics/scripts/check_batch_windows.py"
+    combine = runpy.run_path(str(script))["combine_phases"]
+    left, right = run.project_root / "liquid.json", run.project_root / "gas.json"
+    left.write_text(json.dumps(batch))
+    right.write_text(json.dumps(flow))
+    merged = combine(left, right)
+    assert merged["absolute_charge_c"] == 9
+    assert merged["total_listed_efficiency_fraction"] == pytest.approx(sum(fractions))
+    assert merged["charge_minus_measured_formation_c"] == pytest.approx(9 * (1 - sum(fractions)))
+    left.write_text(json.dumps(batch).replace("HCOO-", "CO"))
+    with pytest.raises(ValueError, match="overlapping products"):
+        combine(left, right)
+    left.write_text(json.dumps(batch))
+    flow["flow_table"]["current_trace"]["sha256"] = "0" * 64
+    right.write_text(json.dumps(flow))
+    with pytest.raises(ValueError, match="trace_sha256"):
+        combine(left, right)
     run(dict(data, faradaic=None), "current_trace_requires_charge_from_flow_table")
     run(dict(data, unit="peak_area"), "unit")
     gas.write_text(gas.read_text().replace("0,600", "1,600"))

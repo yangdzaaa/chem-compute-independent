@@ -2684,6 +2684,12 @@ run1,cathode,600,-15,mA,q1
 
 核对同电极边界、时间原点、采集窗、电位及标度、电流表摘要、极性、`charge_source` 和积分电量一致，且两相产物无重复归属。对已测净生成项合并 `signed_charge_c`，总 FE = 合计产物电荷 / **一次**实测 |Q|，未归属 = |Q| − 合计产物电荷；分电流逐项读 `window_mean_current.partial_magnitude_a`。不要相加两次总电流或两个单相缺口。缺测、净消耗或相间重复捕集时先分列，不声称完整闭合；跨条件比较须使用相同产物范围。
 
+**两相回执只计一次电荷。** 在本 Skill 目录按液相、气相顺序执行（逐条件一对，接受完整返回、含 `response` 的归档或 `required_followups[0]`）：
+```sh
+python3 -B scripts/check_batch_windows.py --phases liquid.json gas.json
+```
+仅使用上面同次电流曲线形成的两份回执，不重新积分。读 `products` 的逐相净量、电子数、FE 分数和平均分电流幅值（A）。`total_listed_efficiency_fraction` 仅指所列产物，遇缺测或净消耗为 `null`；`measured_formation_fraction` 只小计实测净生成项。相应 `charge_minus_measured_formation_c` 为一次实测电荷减去该小计对应电荷，负数表示超额，不归一。条件、窗、参比、电流来源或摘要不符及重复物种均不合并。先核实两表名称指代、转移与捕集边界，脚本不能识别所有同物异名、验证校准或排除跨相重复计量。
+
 **多次取样、补液后怎样从浓度得到净量？** `batch_net_amounts` 默认读净量；已有下列格式的浓度记录时，可选用液相换算。按 [电催化 EC12](../../chem-electrocatalysis/references/decisions.md) 在同一液相边界、同一时间窗先核算：
 
 `净量 = 终浓度 × 终体积 − 初浓度 × 初体积 + Σ(取样浓度 × 取样体积) − Σ(补液浓度 × 补液体积)`。校正稀释后用 mM × mL 得 µmol。各次先取样再补液，默认终态按最后一次取样前的实测库存记，勿再加该次样品。
