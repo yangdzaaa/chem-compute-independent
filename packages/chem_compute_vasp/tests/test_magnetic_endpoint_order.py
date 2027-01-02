@@ -18,11 +18,14 @@ def _table(a: float, b: float) -> str:
     )
 
 
-def _static(path: Path, seed: str, moments: tuple[float, float], energy: str = "-10.500") -> Path:
+def _static(
+    path: Path, seed: str, moments: tuple[float, float], energy: str = "-10.500", *, identity: bool = True,
+) -> Path:
     path.mkdir()
     (path / "POSCAR").write_text(_STRUCTURE)
     (path / "CONTCAR").write_text(_STRUCTURE)
-    (path / "POTCAR").write_text("synthetic identity")
+    if identity:
+        (path / "POTCAR").write_text("synthetic identity")
     (path / "KPOINTS").write_text("mesh\n0\nGamma\n1 1 1\n0 0 0\n")
     (path / "INCAR").write_text(f"NSW=0\nISTART=0\nICHARG=2\nISPIN=2\nMAGMOM={seed}\n")
     (path / "OUTCAR").write_text(
@@ -288,3 +291,42 @@ def test_xml_cutoff_aliases_allow_numeric_equivalence_but_not_conflicts(pair: li
         result = compare_spin_seeds(pair, [1], .002)
         assert result["status"] == "not_evaluated"
         assert result["runs"][1]["reason"] == "spin_output_method_conflict:ENCUT"
+
+
+@pytest.mark.parametrize(("moments", "relation", "sign_change", "changed"), [
+    ((-.4, .4), "opposite_printed_projections", "global_reversal", []),
+    ((-.5, .4), "different_printed_projections", "global_reversal", [1]),
+    ((.4, .4), "different_printed_projections", "reordered", []),
+    ((.4, -.4), "identical_printed_projections", "retained", []),
+    ((0, 0), "different_printed_projections", "collapsed", [1, 2]),
+])
+def test_printed_endpoints_are_not_seed_transitions_or_energy_ranks(
+    tmp_path, moments, relation, sign_change, changed,
+):
+    a = _static(tmp_path / "a", "2 1", (.4, -.4), identity=False)
+    b = _static(tmp_path / "b", "2 -1", moments, identity=False)
+    result = compare_spin_seeds([a, b], [2], 0)
+    assert result["status"] == "not_evaluated"
+    assert result["blockers"] == ["input_identity_incomplete"]
+    assert all(row["delta_energy_ev"] is None for row in result["runs"])
+    review = result["runs"][1]["projection_vs_first"]
+    assert review["relation"] == relation
+    assert review["sign_change"] == sign_change
+    assert review["changed_magnitudes_1based"] == changed
+
+
+def test_zero_and_unbound_endpoints_do_not_imply_reversal(tmp_path):
+    a = _static(tmp_path / "a", "2 1", (0, 0), identity=False)
+    b = _static(tmp_path / "b", "2 -1", (0, 0), identity=False)
+
+    def read():
+        return compare_spin_seeds([a, b], [1], 0)["runs"][1]["projection_vs_first"]
+
+    assert read()["relation"] == "both_zero_at_print_precision"
+    poscar = b / "POSCAR"
+    poscar.write_text(_STRUCTURE.replace("cell", "other"))
+    assert read()["reason"] == "different_poscar_identity"
+    poscar.write_text(_STRUCTURE)
+    output = a / "OUTCAR"
+    output.write_text(output.read_text().replace(_table(0, 0), ""))
+    assert read()["relation"] == "unknown" and read()["source"] == "first"

@@ -199,7 +199,9 @@ Use the database task reference returned by MCP for continuation and audit. Quer
 
 项目绑定模式用于明确从原子电荷启动的共线静态对照（`ISTART=0`、`ICHARG=2`）。要求输出能核对规则网格、磁矩初猜和方法参数。续读既有波函数或电荷密度时还需另核初态来源。只在 `status=compared` 时比较各解相对最低值的 `delta_energy_ev`。按 `sites_in_run_order` 对照初猜与末态逐原子投影，近简并或投影相近均不能证明波函数稳定或唯一。遇到 `not_evaluated` 先核对最新任务版本与目录，必要时重收同一作业的配套输出。若网格、几何、势或其余参数不同，分组复查，不能将差别归因于初猜。
 
-分开读 `runs[].scf_status`、`seed_evidence`、`state_change`、`final_projected_mu_b` 和 `fragment_moment_mu_b`。`collapsed` 指非零初猜对应的局域投影在打印精度内全部为零，`reordered` 表示局域符号关系或磁中心变化，`global_reversal` 为整体反转。只有 INCAR 时保留未知。`printed_projection_group` 只比较完整打印投影，`near_degenerate` 按相对最低 σ→0 能量及用户给出的 eV/胞容差保留各解，包含边界。全胞积分为零仍可有局域磁矩。
+分开读 `runs[].scf_status`、`seed_evidence`、`state_change`（每次初猜到本次末态）、`final_projected_mu_b` 和 `fragment_moment_mu_b`。`collapsed` 指非零初猜对应的局域投影在打印精度内全部为零，`reordered` 表示局域符号关系或磁中心变化，`global_reversal` 为整体反转。只有 INCAR 时保留未知。`printed_projection_group` 只比较完整打印投影，`near_degenerate` 按相对最低 σ→0 能量及用户给出的 eV/胞容差保留各解，包含边界。全胞积分为零仍可有局域磁矩。
+
+比较**末态之间**的局域投影时，从第二份起看 `runs[].projection_vs_first`。参照为第一个目录的末态，按同一 POSCAR 和已核元素顺序比较全部原子，不只看片段。`opposite_printed_projections` 指非全零且逐项精确反号；若仅符号全反而大小有变，看 `sign_change` 和 `changed_magnitudes_1based`。全零不算反转，缺表、未核收敛或原子对应不明看 `unknown` 原因。即使缺势文件仍可核对打印值，但不据此排名、认定投影方法一致或断言磁态相同。
 
 For static SOC comparisons, provide a common parent and subdirectories with the same structure, k mesh, potentials and method. Only SAXIS may vary. Inspect `retry_labels` and each row's blocker. Recover a single complete, stable OUTCAR per direction and correct any method mismatch before repeating. The relative TOTEN values in meV/cell describe the requested axes. Confirm final moment directions independently before interpreting magnetic anisotropy.
 

@@ -178,6 +178,34 @@ def _projected_order(seed: Sequence[float], moments: Sequence[float]) -> dict[st
     }
 
 
+def _projection_vs_first(first: dict[str, Any], row: dict[str, Any]) -> dict[str, Any]:
+    """Compare printed endpoint vectors, independently of MAGMOM and energy ranking."""
+    for name, run in (("first", first), ("current", row)):
+        if "reason" in run:
+            return {"relation": "unknown", "source": name, "reason": run["reason"]}
+        if run["species_check"] != "matched":
+            return {"relation": "unknown", "source": name, "reason": "unverified_species_order"}
+    if first["input_sha256"]["POSCAR"] != row["input_sha256"]["POSCAR"]:
+        return {"relation": "unknown", "reason": "different_poscar_identity"}
+    before, after = first["final_projected_mu_b"], row["final_projected_mu_b"]
+    changes = _projected_order(before, after)
+    magnitudes = [
+        i for i, (a, b) in enumerate(zip(before, after, strict=True), 1) if abs(a) != abs(b)
+    ]
+    if not any(before) and not any(after):
+        relation = "both_zero_at_print_precision"
+    elif before == after:
+        relation = "identical_printed_projections"
+    elif not magnitudes and changes["state_change"] == "global_reversal":
+        relation = "opposite_printed_projections"
+    else:
+        relation = "different_printed_projections"
+    return {
+        "relation": relation, "sign_change": changes.pop("state_change"),
+        "changed_magnitudes_1based": magnitudes, **changes,
+    }
+
+
 def _static_spin_output(
     directory: Path,
 ) -> tuple[dict[str, Any], OutcarSettings, Callable[[dict[str, Any]], dict[str, Any]]]:
@@ -435,6 +463,8 @@ def _compare_spin_seeds(
             )
             if row["seed_evidence"] != "incar_only":
                 row.update(_projected_order(row["seed_mu_b"], row["final_projected_mu_b"]))
+    for row in rows[1:]:
+        row["projection_vs_first"] = _projection_vs_first(rows[0], row)
     differences: dict[str, list[object]] = {}
     for key in sorted(set().union(*effective)):
         observed_values = [record.get(key) for record in effective]
@@ -474,6 +504,9 @@ def _compare_spin_seeds(
         "indices_1based": list(indices),
         "order_basis": "MAGMOM vs all final site projections in POSCAR order at printed precision; "
                        "a zero cell integral does not imply zero local spin",
+        "projection_vs_first_basis": "All final printed collinear site projections vs the first run's "
+                                     "final table, not its seed. Numerical relations only, not proof of "
+                                     "matching projection settings, magnetic states or wavefunctions.",
         "energy_basis": "sigma->0 eV per cell relative to the lowest printed energy; inclusive user tolerance",
         "ground_state": "not_evaluated",
         "wavefunction_stability": "not_evaluated",
