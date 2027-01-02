@@ -9436,9 +9436,21 @@ def test_gas_ir_temperature_reuse_checks_the_original_symmetry_and_new_weights(a
 def test_conditional_ir_reopens_population_and_matches_reversed_sticks(analysis):
     root, call = analysis
     params = _formic_rrho_inputs(root)
-    population = call(operation="reaction_free_energies", engine="pyscf", parameters=params)
-    sources, sticks = [], []
     members = params["species"]["formic"]["conformers"]
+    plan = call(tool="chem_compute_research_orchestrate",
+                research_question="甲酸在气相的两个构象,室温下主要看得到哪些红外峰?",
+                available_resources=dict(local_outputs={"a": members[1]["path"], "b": members[0]["path"]}))
+    assert not plan["side_effects_executed"]
+    route = plan["analysis_handoff"]
+    assert not route["intensities_verified"] and not route["population_inferred"]
+    assert "正负位移偶极" in route["next_action"] and "不是强度" in route["next_action"]
+    request = route["gas_template"]
+    request["parameters"].update(params)  # 298.15 K and hypothetical unit degeneracies.
+    population = call(**request)
+    for k, row in zip(("b", "a"), population["conformers"], strict=True):
+        assert route["member_templates"][k]["expected_sha256"] == row["sha256"]
+        assert route["reported_conditions"][k]["raw_cm1"] == row["frequencies_cm1"]
+    sources, sticks = [], []
     # Real thermal excerpts, synthetic mode receipts for the file join only.
     for i, (member, entry) in enumerate(zip(members, population["conformers"], strict=True)):
         path = root / f"mode-{i}.json"
@@ -9457,11 +9469,13 @@ def test_conditional_ir_reopens_population_and_matches_reversed_sticks(analysis)
             broaden_arguments=dict(fwhm=4, peaks=[dict(frequency=freq[0], intensity=height)]),
         )))
         sticks.append(stick.name)
-    scenario = dict(parameters=params, analysis_id=population["analysis_id"], mode_sources=sources)
+    broadening = route["broadening_template"]
+    scenario = broadening["arguments"]["equilibrium_scenario"]
+    scenario.update(parameters=params, analysis_id=population["analysis_id"], mode_sources=sources)
 
     def preview(**extra):
-        return call(tool="spectroscopy_broaden_ir", project_root=str(root), computed_ir_files=sticks[::-1],
-                    equilibrium_scenario=scenario, x_min=100, x_max=900, fwhm=20, **extra)["result"]
+        return call(tool=broadening["tool"], project_root=str(root), computed_ir_files=sticks[::-1],
+                    **broadening["arguments"], x_min=100, x_max=900, fwhm=20, **extra)["result"]
 
     result = preview()
     assert not result["population_inferred"] and "equal_amounts_preview" not in result

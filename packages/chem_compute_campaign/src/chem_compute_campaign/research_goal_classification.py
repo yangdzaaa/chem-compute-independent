@@ -786,12 +786,12 @@ def _population_ir_review(goal: str) -> bool:
 def _gas_population_water_gaps(goal: str) -> bool:
     """Gas-phase abundance first, then evidence still missing in solution."""
     return bool(
-        re.search(r"频率|热化学|\\b(?:frequenc(?:y|ies)|thermochemistry)\\b", goal)
+        re.search(r"频率|热化学|\b(?:frequenc(?:y|ies)|thermochemistry)\b", goal)
         and re.search(r"气相(?:的)?(?:构象)?(?:平衡)?(?:含量|占比|比例|丰度|布居)|"
-                      r"\\bgas[- ]phase (?:conformer )?(?:populations?|abundance)\\b", goal)
+                      r"\bgas[- ]phase (?:conformer )?(?:populations?|abundance)\b", goal)
         and re.search(r"(?:水中|水里|水相|水溶液).{0,10}(?:还差|缺|还需|补)|"
-                      r"\\b(?:missing|need(?:ed)?) .{0,20}\\b(?:water|aqueous)\\b", goal)
-        and not re.search(r"动力学|轨迹|\\b(?:trajectory|md)\\b", goal)
+                      r"\b(?:missing|need(?:ed)?) .{0,20}\b(?:water|aqueous)\b", goal)
+        and not re.search(r"动力学|轨迹|\b(?:trajectory|md)\b", goal)
         and not _new_quantum_run_requested(goal)
     )
 

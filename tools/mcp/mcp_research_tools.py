@@ -374,14 +374,22 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     batch = len(sources) > 1
     if ((scan or imaginary) and batch) or (stability and len(sources) != 2):
         return None
+    ambient_bands = (
+        re.search(r"[两二2](?:个|种)构象|\btwo conformers?\b", question)
+        and re.search(r"室温|常温|\b(?:room|ambient) temperature\b", question)
+        and re.search(r"看得?到|可见|观察|明显|\b(?:visible|observ\w*|prominent)\b", question)
+        and re.search(r"峰|谱带|\b(?:peaks?|bands?)\b", question)
+    )
     # A change of temperature can require new thermal weights, not new lines.
     # Inventory both supplied files, without assuming they represent conformers.
     thermal_ir = bool(
         kind == "spectroscopy" and len(sources) == 2 and not imaginary
         and re.search(r"气相|\bgas[- ]phase\b", question)
         and re.search(r"红外|\b(?:ir|infrared)\b", question)
-        and re.search(r"旧结果|已有|复用|沿用|\b(?:reuse|existing|previous)\b", question)
-        and re.search(r"换温|温度|\d\s*(?:k(?:elvin)?|开尔文)(?![a-z])", question)
+        and (ambient_bands or (
+            re.search(r"旧结果|已有|复用|沿用|\b(?:reuse|existing|previous)\b", question)
+            and re.search(r"换温|温度|\d\s*(?:k(?:elvin)?|开尔文)(?![a-z])", question)
+        ))
         and not re.search(r"溶剂|水相|水里|水中|溶液|同位素|\b(?:water|aqueous|solvent|solution|isotope)\b", question)
         and not _new_quantum_run_requested(question)
     )
@@ -536,7 +544,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                             if len(raw) <= 16 * 1024 * 1024:
                                 digest = hashlib.sha256(raw).hexdigest()
                                 conditions[label] = _pyscf_reported_conditions(
-                                    raw, include_symmetry=thermal_ir, modes=distinguish_ir,
+                                    raw, include_symmetry=thermal_ir, modes=distinguish_ir or thermal_ir,
                                 )
                             elif gas_to_water or population:
                                 return None
@@ -893,10 +901,14 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                 )
                 fields = ("charge", "spin", "temperature_k", "pressure_pa", "method", "basis")
                 if thermal_ir:
+                    handoff.update(intensities_verified=False, population_inferred=False)
                     guidance = (
-                        "仅作固定谐振线模型预测时可沿用峰位和积分强度;缺强度先找偶极导数。"
+                        "室温不是唯一温度。raw_cm1 仅是未缩放谐频,不是强度;不能按频率或丰度判断可见峰。"
+                        "先找各自原始模式与有来源的积分强度(km/mol),按终态几何、模型、模式摘要和模式号核对。"
+                        "缺强度先查偶极导数;有原 Hessian 和方向时仅补目标模式缺的正负位移偶极。"
+                        "若有匹配的两份单模式峰表,用 computed_ir_files 和共同展宽 fwhm。"
                         "仅同物种不同极小值且假设热平衡时计算布居。逐份核对终态、质量和转动对称数,后者不是构象简并度。"
-                        "同为 1 atm 时以原表温度回验 H、G,再用目标 temperature_k 重算 RRHO 热项,不重算 Hessian。"
+                        "仅换温且同为 1 atm 时回验原表 H、G,再用目标 temperature_k 重算 RRHO 热项,不重算 Hessian。"
                         "将新 parameters、analysis_id 与 mode_sources 交给 spectroscopy_broaden_ir 的 equilibrium_scenario,"
                         "不要沿用旧权重或重复加权。两支谱线不是完整热谱,不预测热带或非谐位移。"
                     )
@@ -915,6 +927,11 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                 "operation": "reaction_free_energies", "engine": "pyscf",
                 "parameters": {"ensemble_only": True},
             }
+            if thermal_ir:
+                handoff["broadening_template"] = {
+                    "server": "spectroscopy", "tool": "spectroscopy_broaden_ir",
+                    "arguments": {"equilibrium_scenario": {}},
+                }
             if thermal_ir and all(c["pressure_pa"] == 101325 for c in conditions.values()):
                 handoff["temperature_change_options"] = {"recompute_rrho_at_temperature": True}
             handoff["next_action"] = (
