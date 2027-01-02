@@ -2758,6 +2758,18 @@ run1,cathode,HCOO-,20,umol,-0.4,RHE,0,600
 
 把批次示例的 `products` 换为 `["HCOO-"]`、`electron_equivalents` 换为 `{"HCOO-":2}`，在 `electron_source` 声明 CO₂ 还原为甲酸根，在 `amount_source` 保留浓度、体积和取补液记录。梯形积分得 −10 C，对应净量 FE 约 38.59%。这三行是核算对照，不是三次独立电解。必要体积或浓度缺失时留空，不假定恒容或补液不含产物；跨膜、逸散或副反应未核实时，不能据液相净量推断总生成量。
 
+**已有校正后的累计净生成量，怎样还原每段 FE？** 仍用单批 `batch_net_amounts`、`current_trace` 和 `faradaic.charge_from="flow_table"`。只有原记录明确扣除初始及补入产物、此前取走量已计一次时，才在 `flow_table` 设置 `"split_sample_s":"all"` 和 `"cumulative_net":{"basis":"sampling_corrected_net_generation","correction_source":"实际的取样修正依据"}`，不同时传 `liquid_inventory`。不要把浓度、单次取样量或累计 FE 填入此列。
+
+```csv
+condition_id,boundary,species,time_s,cumulative_net_amount,unit,potential_v,potential_scale,collection_start_s,collection_end_s
+one,cell,CO,0,0,umol,-0.5,RHE,0,600
+one,cell,CO,120,20,umol,-0.5,RHE,0,600
+one,cell,CO,300,44,umol,-0.5,RHE,0,600
+one,cell,CO,600,55,umol,-0.5,RHE,0,600
+```
+
+每行重复同一全程起止秒数，同一物种按时间严格递增，起点须有明确的累计零基准。多物种共用时点，缺测留空；每个时点都须有同钟电流。上例逐窗增量为 20、24、11 µmol。查 `flow_table.sample_intervals.windows[].cumulative_readings` 的原行号与首尾值；用 `sum_of_intervals_mol`、`amount_residual_mol` 和 `signed_charge_residual_c` 复核分段和减全程值。缺读数时相邻差留空，该产物不报加和或残差，不能把缺项当作闭合。全程 FE 用末次累计净量与全程电荷单独算，不平均各段 FE。没有取样校正依据时先核实记录，或用下述库存表。
+
 **直接读取取样、补液记录。** 第三行不必先生成净量文件。把上例 `flow_table.path` 指向以下项目 CSV，加 `"liquid_inventory":"initial_sample_refill_final"`，保留 `current_trace`、顶层 `unit:"umol"` 及甲酸根核算依据。若已有手填电荷而非电流表，则各行照常附上四个电荷列，不传 `current_trace`。
 
 ```csv

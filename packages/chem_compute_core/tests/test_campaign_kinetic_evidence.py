@@ -1858,6 +1858,51 @@ def test_batch_net_amounts_from_sampled_liquid_inventory(run):
     assert post["faradaic"]["efficiency_fractions"] == result["faradaic"]["efficiency_fractions"]
 
 
+def test_batch_net_amounts_differences_only_corrected_cumulative_records(run):
+    sheet, trace = run.project_root / "cumulative.csv", run.project_root / "decay.csv"
+    body = ("condition_id,boundary,species,time_s,cumulative_net_amount,unit,potential_v,potential_scale,"
+            "collection_start_s,collection_end_s\n" + "".join(
+                f"one,cell,CO,{t},{v},mmol,-0.5,RHE,0,600\n"
+                for t, v in [(0, 0), (120, .020), (300, .044), (600, .055)]))
+    sheet.write_text(body)
+    trace.write_text("condition_id,boundary,time_s,current,current_unit,charge_source\n" + "".join(
+        f"one,cell,{t},{i},mA,q\n" for t, i in [(0, -100), (120, -60), (300, -30), (600, -5)]))
+    table = dict(path=sheet.name, condition_id="one", split_sample_s="all",
+                 current_trace=dict(path=trace.name, polarity="negative", alignment_source="one clock"),
+                 cumulative_net=dict(basis="sampling_corrected_net_generation",
+                                     correction_source="synthetic initial subtracted and withdrawals included once"))
+    data = dict(model="flow_review", mode="batch_net_amounts", source="synthetic", boundary="cell", unit="mmol",
+                products=["CO", "H2"], flow_table=table,
+                faradaic=dict(charge_from="flow_table", amount_basis="net_amounts_mol", amount_source="assay",
+                              electron_source="reduction", electron_equivalents={"CO": 2, "H2": 2}))
+    full = run(data)
+    split = full["flow_table"]["sample_intervals"]
+    assert split["sum_of_intervals_mol"] == pytest.approx({"CO": 55e-6})
+    assert split["amount_residual_mol"]["CO"] == pytest.approx(0)
+    assert split["signed_charge_residual_c"] == pytest.approx(0)
+    rows = split["windows"]
+    assert [r["net_amounts_mol"]["CO"] for r in rows] == pytest.approx([20e-6, 24e-6, 11e-6])
+    assert [r["signed_charge_c"] for r in rows] == pytest.approx([-9.6, -8.1, -5.25])
+    assert all(r["missing_products"] == ["H2"] for r in rows)
+    sheet.write_text(body.replace(",0.02,", ",,"))
+    split = run(data)["flow_table"]["sample_intervals"]
+    assert not split["sum_of_intervals_mol"] and not split["amount_residual_mol"]
+    first, second, third = split["windows"]
+    assert not first["efficiency_fractions"] and not second["efficiency_fractions"]
+    assert third["net_amounts_mol"]["CO"] == pytest.approx(11e-6)
+    sheet.write_text(body.replace(",0.055,", ",0.035,"))
+    assert run(data)["flow_table"]["sample_intervals"]["windows"][2]["efficiency_fractions"]["CO"] is None
+    for old, new, issue in (("cumulative_net_amount", "concentration_mM", "expected_flow_table_headers"),
+                            (",120,", ",121,", "recorded_current_window_endpoints_required"),
+                            (",0,0,", ",0,2,", "cumulative_net_requires_zero"),
+                            (",0.02,mmol", ",0.02,umol", "mixed_cumulative_amount_metadata")):
+        sheet.write_text(body.replace(old, new))
+        run(data, issue)
+    sheet.write_text(body)
+    del table["cumulative_net"]["correction_source"]
+    run(data, "correction_source")
+
+
 def test_batch_net_amounts_one_trace_split_at_measured_sample(run):
     sheet, trace = run.project_root / "stock.csv", run.project_root / "trace.csv"
     sheet.write_text("condition_id,boundary,species,event,time_s,volume_mL,concentration_mM,potential_v,"

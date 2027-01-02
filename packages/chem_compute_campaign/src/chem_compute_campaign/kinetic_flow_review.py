@@ -49,6 +49,15 @@ class CurrentTrace(Input):
     alignment_source: Name = Field(description="Evidence for common electrode, direction and time origin.")
 
 
+class CumulativeNet(Input):
+    """Batch only, split_sample_s=all and current_trace. Replace net_amount with time_s,cumulative_net_amount.
+    Repeat one full collection window and unit. Supply zero at the start; blank later values mean missing."""
+
+    basis: Literal["sampling_corrected_net_generation"]
+    correction_source: Name = Field(description="Evidence that initial and added product are excluded and prior "
+                                   "withdrawals already counted once. Not concentration or aliquot amount.")
+
+
 class FlowTable(Input):
     """One condition in project CSV: condition_id,temperature_k,boundary,species,formula,inlet,outlet,unit
     and optional internal_standard (species name repeated across the condition). With outlet_reconstruction use
@@ -57,6 +66,7 @@ class FlowTable(Input):
 
     path: Name = Field(pattern=r"\.[cC][sS][vV]$")
     condition_id: Name | None = Field(default=None, description="Required unless listing batch candidates.")
+    cumulative_net: CumulativeNet | None = None
     liquid_inventory: Literal["initial_sample_refill_final", "final_after_sample"] | None = Field(
         default=None, description="Batch umol: replace net_amount,unit with event,time_s,volume_mL,concentration_mM. "
         "Use initial_sample_refill_final for pre-sampling final stock (transfers strictly inside the window). "
@@ -228,6 +238,8 @@ def _from_table(request, read):
         required = {"condition_id", "boundary", "species", "event", "time_s", "volume_mL", "concentration_mM"}
     elif batch:
         required = {"condition_id", "boundary", "species", "net_amount", "unit"}
+        if table.cumulative_net:
+            required = (required - {"net_amount"}) | {"time_s", "cumulative_net_amount"}
     elif recon:
         required = (required - {"outlet"}) | {"outlet_mole_fraction", "internal_standard"}
     elif "internal_standard" in headers:
@@ -364,6 +376,43 @@ def _liquid_amounts(rows, mode, split):
     return result, parts
 
 
+def _cumulative_amounts(rows):
+    """Difference corrected cumulative net production, never stock or withdrawn samples."""
+    fields = {"species", "time_s", "cumulative_net_amount"}
+    common = {k: v.strip() for k, v in rows[0][1].items() if k not in fields}
+    start, end = float(common["collection_start_s"]), float(common["collection_end_s"])
+    series = {}
+    for i, row in rows:
+        if any(row[k].strip() != value for k, value in common.items()):
+            raise ValueError(f"mixed_cumulative_amount_metadata:{i}")
+        time = float(row["time_s"])
+        raw = row["cumulative_net_amount"].strip()
+        value = float(raw) if raw else None
+        if not math.isfinite(time) or (value is not None and not math.isfinite(value)):
+            raise ValueError(f"invalid_cumulative_amount_record:{i}")
+        series.setdefault(row["species"].strip(), []).append((time, value, i))
+
+    result, schedule, parts = [], None, {}
+    for name, points in series.items():
+        times = [t for t, _, _ in points]
+        if (len(times) < 2 or times[0] != start or times[-1] != end or points[0][1] != 0
+                or any(b <= a for a, b in pairwise(times))):
+            raise ValueError("cumulative_net_requires_zero_at_start_increasing_times_and_final_record")
+        if schedule is not None and schedule != times:
+            raise ValueError("cumulative_net_requires_common_times_use_blank_for_missing")
+        schedule = times
+        parts[name] = []
+        for (_, initial, first), (time, final, last) in pairwise(points):
+            net = None if initial is None or final is None else final - initial
+            if net is not None and not math.isfinite(net):
+                raise ValueError("cumulative_net_difference_out_of_range")
+            parts[name].append(dict(start_record=first, end_record=last, end_s=time,
+                                    initial=initial, final=final, net=net))
+        total = points[-1][1]
+        result.append((points[-1][2], dict(common, species=name, net_amount="" if total is None else str(total))))
+    return result, parts
+
+
 def _condition_rows(request, digest, key, rows, traces):
     if not rows:
         raise ValueError(f"missing_flow_condition:{key}")
@@ -375,6 +424,9 @@ def _condition_rows(request, digest, key, rows, traces):
         missing_assays = [i for i, row in rows if not row["concentration_mM"].strip()]
         rows, parts = _liquid_amounts(rows, request.flow_table.liquid_inventory, request.flow_table.split_sample_s)
         net_rows = [row for _, row in rows]
+    elif request.flow_table.cumulative_net:
+        original_records = [i for i, _ in rows]
+        rows, parts = _cumulative_amounts(rows)
     if traces:
         start, end = (float(rows[0][1][k]) for k in ("collection_start_s", "collection_end_s"))
         integrate = _trace_integrator(request, key, traces)
@@ -411,6 +463,8 @@ def _condition_rows(request, digest, key, rows, traces):
                 amounts[name] = float(row["net_amount_mol"])
         records.append(i)
     source = dict(path=request.flow_table.path, sha256=digest, condition_id=key, records=records)
+    if request.flow_table.cumulative_net:
+        source.update(records=original_records, cumulative_net=request.flow_table.cumulative_net.model_dump())
     if request.flow_table.liquid_inventory:
         if missing_assays:
             source["missing_concentration_records"] = missing_assays
@@ -590,11 +644,14 @@ def _sample_intervals(request, table, cfg, parts, integrate):
                   missing_products=[k for k in request.products if k not in parts],
                   scope="same_run_recorded_liquid_only_not_independent_replicates")
     a = cfg.collection_window_s[0]
+    corrected = request.flow_table.cumulative_net
+    if corrected:
+        result.update(boundary_basis=corrected.basis, scope="same_run_not_independent_replicates", unit=request.unit)
     windows, cumulative, signed = [], dict.fromkeys(request.products, 0.), 0.
     for i, segment in enumerate(next(iter(parts.values()))):
         b = segment["end_s"]
         charge, trace = integrate(a, b)
-        amounts = {k: parts[k][i]["net"] * MOL["umol"] for k in request.products
+        amounts = {k: parts[k][i]["net"] * MOL[request.unit] for k in request.products
                    if k in parts and parts[k][i]["net"] is not None}
         window = cfg.model_copy(update=dict(collection_window_s=[a, b], charge_window_s=[a, b],
                                             absolute_charge_c=charge["absolute_charge_c"], net_amounts_mol=amounts))
@@ -612,11 +669,22 @@ def _sample_intervals(request, table, cfg, parts, integrate):
             # A later known stock can restart an interval, not the cumulative balance.
             cumulative = {k: cumulative[k] + value for k, value in amounts.items() if k in cumulative}
             row["missing_products"] = [k for k in request.products if k not in amounts]
-            row.update(cumulative_signed_charge_c=signed, cumulative_net_amounts_mol=cumulative,
-                       inventory_umol={k: rows[i] for k, rows in parts.items()})
+            readings = {k: rows[i] for k, rows in parts.items()}
+            row.update(cumulative_signed_charge_c=signed, cumulative_net_amounts_mol=cumulative)
+            if corrected:
+                # A later cumulative observation can be known even if adjacent differences are not.
+                row.update(cumulative_readings=readings, cumulative_net_amounts_mol={
+                    k: readings[k]["final"] * MOL[request.unit] for k in request.products
+                    if k in readings and readings[k]["final"] is not None})
+            else:
+                row["inventory_umol"] = readings
         windows.append(row)
         a = b
     if split == "all":
+        if corrected:
+            result.update(sum_of_intervals_mol=cumulative,
+                          signed_charge_residual_c=signed - table["current_trace"]["signed_charge_c"],
+                          amount_residual_mol={k: v - cfg.net_amounts_mol[k] for k, v in cumulative.items()})
         return dict(result, windows=windows)
     result["early"], result["late"] = windows
     result["inventory_umol"] = {
@@ -730,7 +798,11 @@ def review_flows(data, *, read=None):
     plot_species = request.flow_table.sample_plot_species if request.flow_table else None
     if plot_species and (request.flow_table.split_sample_s != "all" or plot_species not in request.products):
         raise ValueError("sample_plot_requires_listed_product_and_all_intervals")
-    if request.flow_table and request.flow_table.split_sample_s is not None and (
+    if request.flow_table and request.flow_table.cumulative_net:
+        if (not batch or listing or request.batch_replicates or request.flow_table.liquid_inventory
+                or plot_species or request.flow_table.split_sample_s != "all" or not request.flow_table.current_trace):
+            raise ValueError("cumulative_net_requires_one_batch_current_trace_and_all_intervals")
+    elif request.flow_table and request.flow_table.split_sample_s is not None and (
             not batch or listing or request.batch_replicates or not request.flow_table.liquid_inventory
             or not request.flow_table.current_trace):
         raise ValueError("split_requires_one_liquid_inventory_and_current_trace")
