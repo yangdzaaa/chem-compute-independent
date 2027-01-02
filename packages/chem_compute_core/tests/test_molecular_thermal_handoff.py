@@ -10954,6 +10954,22 @@ def test_orca_hess_reweight_mapped_stretch_against_ase(analysis):
     missing = compare(path="novec.json", comparison_kind="local_bond", right_bond=[1, 2])
     assert missing.get("stretch_review", {}).get("status") == "unassigned", str(missing)[:350]
 
+    # An existing same-stem .hess above belongs to a different synthetic
+    # system. Neither its name nor a 3100 line shared with cl.log is a binding.
+    (root / "oh.out").write_text(_outputs("orca", "radical")[0][1].replace("3500.00", "3100.00"))
+    plan = call(tool="chem_compute_research_orchestrate",
+                research_question="我只有 ORCA .out,没有 .hess,能对上另一份 Gaussian 里同类键的振动吗?",
+                available_resources={"local_outputs": dict(a="oh.out", b="cl.log")})
+    route = plan["analysis_handoff"]
+    assert not plan["side_effects_executed"] and not route["comparison_performed"] and "mode_template" not in route
+    output = route["independent_sources"]["a"]
+    assert output["mode_review_blocker"] == "same_run_orca_hess_required"
+    assert output["import_request"]["source_path"] == "oh.out"
+    assert "同名或近频不证明同源" in route["next_action"]
+    data = call(**output["import_request"])["document"]["data"]
+    assert data["printed_vibrations"]["modes"][-1]["frequency_cm1"] == 3100 and not data.get("vibdisps")
+    assert call(**route["independent_sources"]["b"]["import_request"])["document"]["data"]["vibdisps"]
+
     (root / "empty.hess").write_text("$atoms\n0\n$end\n")
     partial = call(tool="chem_compute_research_orchestrate", research_question="这两份输出里的伸缩峰能对应吗?",
                    available_resources={"local_outputs": dict(a="empty.hess", b="other.log")})["analysis_handoff"]

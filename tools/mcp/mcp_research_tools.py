@@ -738,7 +738,9 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     peak_identity = (kind == "spectroscopy"
                      and (cross_medium or fingerprint or (len(sources) == 2 and _peak_identity_review(question)))
                      and any(isinstance(v, str) and v.lower().endswith(".csv") for v in sources.values()))
-    if batch and not (composite_review or irc or reuse or minima or sp_audit or thermal_ir or pair_ir or peak_identity) and not re.search(
+    modes = kind == "spectroscopy" and len(sources) == 2 and _bond_mode_inventory(question)
+    if batch and not (composite_review or irc or reuse or minima or sp_audit or thermal_ir or pair_ir or peak_identity
+                      or (modes and "另一份" in question)) and not re.search(
         r"分别|逐个|逐份|逐一|各自|这些|多份|一批|批量|所有|哪些文件|比较|对比|[两二三四五六七八九十0-9][份个]|"
         r"\b(?:each|these|both|compare|separately|logs|outputs|files)\b", question,
     ):
@@ -900,7 +902,6 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                     "visualization_scientific_plot 的 save 和 export,使用新文件名。"
                 ),
             )
-    modes = kind == "spectroscopy" and len(sources) == 2 and _bond_mode_inventory(question)
     if modes and len({Path(v) for v in sources.values() if isinstance(v, str)}) != 2:
         return None
     unspecified_shift = False
@@ -1510,8 +1511,11 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     if not any("import_request" in route for route in routes.values()):
         return None
     if modes:
-        ready = all("import_request" in r and (r["import_request"]["engine"] == "gaussian"
-                    or r["import_request"]["source_path"].lower().endswith(".hess")) for r in routes.values())
+        for route in routes.values():
+            source = route.get("import_request", {})
+            if source.get("engine") == "orca" and not source["source_path"].lower().endswith(".hess"):
+                route["mode_review_blocker"] = "same_run_orca_hess_required"
+        ready = all("import_request" in r and "mode_review_blocker" not in r for r in routes.values())
         return {
             "server": "visualization", "tool": "visualization_molecular_analysis",
             "independent_sources": routes, "comparison_performed": False,
@@ -1526,7 +1530,10 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                    "candidate 时查看两侧 index、投影、重叠、mass_changes 与右减左未缩放波数差,不按峰序配对。"
                    "不同分子仅筛查同类局部伸缩时改用 comparison_kind=local_bond,不填 atom_map,"
                    "分别核实零基 bond 与 right_bond (元素顺序一致)。只比较各自投影和原始波数,不认定同一模式。"
-                   if ready else "先查 reason;需 Gaussian 频率日志或含原子、频率和模式的 ORCA .hess,不能用 .out 替代。")
+                   if ready else "先查 reason 或 mode_review_blocker。ORCA .out 可查 printed_vibrations,但不能仅凭峰位配对。"
+                   "先从同一频率任务归档找含 $atoms、$vibrational_frequencies 和 $normal_modes 的 .hess,"
+                   "核实运行来源、原子顺序、质量、几何与完整频率表,同名或近频不证明同源。"
+                   "Gaussian 侧查 vibration_masses_u 与 vibdisps。缺证据或近简并时不作唯一归属。")
                 + "缺方向或质量、模式混合时分列报告。核实电荷、自旋、模型及介质,不把波数差直接归因。"
             ),
         }

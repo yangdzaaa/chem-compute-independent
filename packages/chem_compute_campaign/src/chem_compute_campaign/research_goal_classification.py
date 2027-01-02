@@ -786,9 +786,9 @@ def _explicit_bond_stretch(goal: str) -> bool:
 def _bond_mode_inventory(goal: str) -> bool:
     """An explicit bond and a peak correspondence question, not a request to compute."""
     return bool(
-        re.search(r"伸缩|(?<![a-z])(?:[chonspf]|cl|br)\s*[-\u2010-\u2014\u2212]\s*(?:[chonspf]|cl|br)(?![a-z])|\bstretch(?:ing)?\b", goal)
+        re.search(r"伸缩|同类键|(?<![a-z])(?:[chonspf]|cl|br)\s*[-\u2010-\u2014\u2212]\s*(?:[chonspf]|cl|br)(?![a-z])|\bstretch(?:ing)?\b", goal)
         and re.search(r"峰|振动|模式|\b(?:peaks?|modes?|bands?)\b", goal)
-        and re.search(r"同一|相同|对应|配对|匹配|\b(?:same|match(?:ing)?|correspond\w*)\b", goal)
+        and re.search(r"同一|相同|对应|对上|配对|匹配|\b(?:same|match(?:ing)?|correspond\w*)\b", goal)
         and not _new_quantum_run_requested(goal)
     )
 
