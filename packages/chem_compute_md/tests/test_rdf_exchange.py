@@ -396,3 +396,62 @@ def test_last_observed_exit_pins_shared_prefix_to_selected_branch(exchange, tmp_
         reply = export("wrong", **bad)
         assert "md_last_exit_mismatch" in reply["result"]["blockers"]
         assert not (tmp_path / "wrong").exists()
+
+
+def test_last_exit_reopens_whole_fixed_water_cluster(tmp_path):
+    md = pytest.importorskip("mdtraj")
+    gro = tmp_path / "water.gro"
+    names = ["O", "H1", "H2"] * 3
+    gro.write_text("three waters\n9\n" + "".join(
+        f"{1+i//3:5d}HOH  {name:>5}{i+1:5d}   0.000   0.000   0.000\n"
+        for i, name in enumerate(names)
+    ) + "2 2 2\n")
+    # The first O-H wraps. The second water leaves the O-O sphere but
+    # stays in the larger, independently selected finite-cluster window.
+    offsets = np.array([[0, 0, 0], [.09572, 0, 0], [-.024, .09266, 0]])
+    xyz = np.array([
+        np.concatenate([offsets + np.array([x, 1, 1]) for x in (1.93, 1.93 + r, 1.)])
+        for r in (.29, .28, .33, .34)
+    ])
+    paths = [str(tmp_path / name) for name in ("first.trr", "second.trr")]
+    for path, ids in zip(paths, (np.arange(2), np.arange(1, 4)), strict=True):
+        with md.open(path, "w") as f:
+            f.write(xyz[ids] % 2, time=ids * .125, step=ids, box=np.tile(np.eye(3)*2, (len(ids), 1, 1)))
+    args = dict(
+        paths=paths, topology=str(gro), topology_symbols=["O", "H", "H"]*3,
+        discard_ps=0, stride=1, detail="rdf", sampling_tick_ps=.125, max_interval_ps=.125,
+        rdf_edges_nm=[0, .3, .5],
+        rdf_sites=dict(reference=[0], neighbors=[3, 6], coordination_cutoff_nm=.3, neighbor_exchange=True),
+    )
+    prior = analyze_segments(**args)
+    refs = prior["rdf"]["last_exit_frames"]
+    ids = prior["rdf"]["neighbor_exchange"]["last_exit"]["leaving_atoms"]
+    assert ids == [3]
+    water = dict(oxygen_ids=ids, charge=0, spin=0, equilibrated_after_ps=0)
+    block = dict(start_index=0, count=3, masses_da=[16, 1, 1], bonds=[[0, 1], [0, 2]])
+
+    def reopen(radius, selection=water):
+        return analyze_segments(
+            **args, resume_state=prior["resume_state"], extract_turnover=refs,
+            molecule_blocks=[block], shell=dict(center=0, radius_nm=radius, water_cluster=selection),
+        )
+
+    result = reopen(.36)
+    assert result["new_frames"] == 0 and "block_msd" not in result
+    assert result["rdf"]["last_exit_cluster"]["both_handoffs"]
+    assert result["rdf"]["last_exit_frames"] == refs
+    for i, snap in enumerate(result["indexed_snapshots"], 1):
+        assert len(snap["xyz_nm"]) == 9 and snap["source_segment"] == i - 1
+        handoff = snap["shell"]["water_cluster"]["handoff"]
+        assert handoff["pbc"] == [False]*3 and handoff["length_unit"] == "nm"
+        frame, = handoff["frames"]
+        assert frame["step"] == i and frame["particle_ids"] == list(range(6))
+        np.testing.assert_allclose(frame["positions"], xyz[i, :6], atol=1e-6)
+    partial = reopen(.3)
+    assert partial["rdf"]["last_exit_cluster"]["status"] == "incomplete_selection"
+    after = partial["indexed_snapshots"][1]["shell"]["water_cluster"]
+    assert after["unmatched"] == [3] and "handoff" not in after
+    missing = reopen(.36, dict(oxygen_ids=ids))
+    assert not missing["rdf"]["last_exit_cluster"]["both_handoffs"]
+    with pytest.raises(ValueError, match="fixed water"):
+        reopen(.36, dict(nearest_oxygen_count=1))

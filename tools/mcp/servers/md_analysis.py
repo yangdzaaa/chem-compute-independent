@@ -409,7 +409,7 @@ def tools() -> list[ToolSpec]:
                             "spin": {"type":"integer","minimum":0,"description":"Total isolated cluster 2S."},
                             "equilibrated_after_ps": {"type":"number"},
                         }) | {"oneOf":[{"required":["oxygen_ids"]},{"required":["nearest_oxygen_count"]}],
-                              "description":"固定多颗整水量化簇或按氧距离取最近几颗水。Molecular MSD extracts only. Use verified OpenMM elements or topology_symbols. Return center plus exactly these whole waters in the shell's periodic images; no partial selection. Explicit cluster state and window enable an isolated md_interface handoff preview."},
+                              "description":"固定多颗整水量化簇或按氧距离取最近几颗水。Molecular MSD extracts or both RDF last_exit_frames with extract_turnover, a complete molecular partition and fixed oxygen_ids. Use verified OpenMM elements or topology_symbols. Return center plus exactly these whole waters in the shell's periodic images; no partial selection. Explicit cluster state and window enable an isolated md_interface handoff preview."},
                         "nearest_water": object_schema({
                             "scan_changes": {"type":"boolean","description":"List water_shell_events.changes over distinct extracted observations: compare nearest-atom and center-to-oxygen ranking and membership, independent of fixed_oxygen_id. Copy one turnover_frames pair to extract_turnover."},
                             "fixed_oxygen_id": atom_index | {

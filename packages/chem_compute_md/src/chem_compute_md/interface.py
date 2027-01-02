@@ -862,9 +862,16 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
     standalone = msd_only or rdf_only or hbond_only or align_only
     water_request = (options.get("shell") or {}).get("nearest_water")
     cluster_request = (options.get("shell") or {}).get("water_cluster")
+    exchange = rdf_only and options.get("rdf_sites", {}).get("neighbor_exchange")
+    exit_cluster = bool(exchange and options.get("extract_turnover") and cluster_request is not None)
     if cluster_request is not None:
-        if not msd_only or ("oxygen_ids" in cluster_request) == ("nearest_oxygen_count" in cluster_request):
-            raise ValueError("water_cluster requires molecular MSD and either oxygen_ids or nearest_oxygen_count")
+        if exit_cluster:
+            if "oxygen_ids" not in cluster_request or "nearest_oxygen_count" in cluster_request:
+                raise ValueError("RDF exit cluster requires fixed water oxygen_ids, not a nearest ranking")
+            if ("molecules" in options) == ("molecule_blocks" in options):
+                raise ValueError("RDF exit cluster requires one complete molecular partition")
+        elif not msd_only or ("oxygen_ids" in cluster_request) == ("nearest_oxygen_count" in cluster_request):
+            raise ValueError("water_cluster requires molecular MSD or fixed oxygen_ids with RDF last_exit_frames")
         if "radius_nm" not in options["shell"] and (
             "nearest_oxygen_count" not in cluster_request or water_request is not None
         ):
@@ -913,7 +920,6 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         if len(paths) > 1 and not (options.get("gromacs_binding") or options.get("openmm_binding")):
             raise ValueError("slab_exchange requires bound continuity or one segment at a time")
     turnover = options.get("extract_turnover")
-    exchange = rdf_only and options.get("rdf_sites", {}).get("neighbor_exchange")
     if "extract_turnover" in options and (
         not turnover or not (msd_only or exchange) or native_bulk or replicas or "extract" in options
     ):
@@ -975,6 +981,8 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
                 raise ValueError("hydrogen detail requires hbonds and a saved time grid")
         else:
             allowed.update({"rdf_sites", "rdf_edges_nm", "extract_turnover"})
+            if exit_cluster:
+                allowed.update({"shell", "molecules", "molecule_blocks", "molecule_blocks_sha256"})
             if not native_bulk:
                 allowed.update({"sampling_tick_ps", "max_interval_ps"})
             if not options.get("rdf_sites") or not options.get("rdf_edges_nm"):
@@ -1036,11 +1044,12 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
                 "msd detail requires msd_block_max_lag_frames and one of mobile_atoms, "
                 "molecules or molecule_blocks, not both atom and molecular selections"
             )
-        if "molecule_blocks" in options:
-            if "molecule_blocks_sha256" not in options and any(
-                "virtual_sites_local" in b for b in options["molecule_blocks"]
-            ):
-                raise ValueError("virtual_sites_local requires a bound OpenMM molecule_blocks handoff")
+    if (msd_only or exit_cluster) and "molecule_blocks" in options:
+        if "molecule_blocks_sha256" not in options and any(
+            "virtual_sites_local" in b for b in options["molecule_blocks"]
+        ):
+            raise ValueError("virtual_sites_local requires a bound OpenMM molecule_blocks handoff")
+        if msd_only:
             count = sum(b["count"] for b in options["molecule_blocks"])
             if count * options["block_frames"] > 16384:
                 raise ValueError("block MSD accepts at most 16384 mass centers per block")
@@ -1116,7 +1125,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
 
     template_digest = options.pop("molecule_blocks_sha256", None)
     if template_digest is not None:
-        if not options.get("molecule_blocks") or not (align_only or msd_only):
+        if not options.get("molecule_blocks") or not (align_only or msd_only or exit_cluster):
             raise ValueError("molecule_blocks_sha256 requires a molecular OpenMM handoff")
         if not options.get("openmm_binding") or any(
             not g.get("openmm_binding") for g in replicas or []
@@ -1628,7 +1637,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         if state and all(str(k).isdecimal() and isinstance(v, dict) for k, v in state.items()):
             raise ValueError("single trajectory requires the resume_state for its own seed")
         options.update(_vectors=_vectors, _bins=_bins, _unwrap=_unwrap)
-        crop = options.pop("shell", None) if msd_only else None
+        crop = options.pop("shell", None) if msd_only or exit_cluster else None
         shell_bonds = options.pop("hbonds", None) if msd_only else None
         if shell_bonds is not None:
             if len(turnover or requested_times or options.get("extract") or []) != 2:
@@ -1639,7 +1648,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             (options.get("extract") is None and not turnover and not requested_times)
             or not (options.get("molecules") or options.get("molecule_blocks"))
         ):
-            raise ValueError("MSD shell requires extract and complete molecular groups")
+            raise ValueError("MSD or RDF exit shell requires extract and complete molecular groups")
         bonded_pairs = None
         if detail == "density" and options.get("orientation") and options.get("molecules"):
             from .orientation_profile import BondedPairs
@@ -1656,7 +1665,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         from chem_compute_md.trajectory_stream import density
 
         centers = None
-        if msd_only and ("molecules" in options or "molecule_blocks" in options):
+        if (msd_only or exit_cluster) and ("molecules" in options or "molecule_blocks" in options):
             from chem_compute_md.msd_sites import MolecularCenters, expand_blocks
 
             mobile_groups = options.get("molecules") or expand_blocks(
@@ -1692,6 +1701,11 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             from chem_compute_md.trajectory_sites import resolve_groups
 
             resolve_groups(options, top, symbols)
+        # The molecular partition is for imaging just the two checked endpoints.
+        # Do not change the pinned atom RDF or compute an unrelated COM time series.
+        stream_options = options
+        if exit_cluster:
+            stream_options = {k: v for k, v in options.items() if k not in ("molecules", "molecule_blocks")}
         result = density(
             paths,
             topology,
@@ -1700,11 +1714,11 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             stride,
             seed,
             state,
-            options,
+            stream_options,
             _projection,
             openmm_ensemble=binding["ensemble_sha256"] if binding is not None and not is_gromacs else None,
             msd_only=msd_only,
-            centers=centers,
+            centers=None if exit_cluster else centers,
             requested_times=requested_times,
             scan_selected=slab is not None or scan is not None,
             rdf_only=rdf_only,
@@ -1748,7 +1762,8 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
                 [source_hashes[i + 1] for i in range(len(paths))],
                 radial["reference"], radial["neighbors"],
                 float(population["cutoff_nm"]), population["inclusive"],
-                result["observed_time_range_ps"], result["frames"],
+                # Checkpoints may encode an integral time (including zero) as int.
+                [float(t) for t in result["observed_time_range_ps"]], result["frames"],
             ]
             pin = hashlib.sha256(json.dumps(context, separators=(",", ":")).encode()).hexdigest()
             for ref in last_exit:
@@ -1776,7 +1791,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
                 for b in options.get("molecule_blocks", [])
             )
             if centers is None or len(centers.indices) + virtual != top.n_atoms:
-                raise ValueError("MSD shell requires a complete molecular partition")
+                raise ValueError("MSD or RDF exit shell requires a complete molecular partition")
         if scan is not None:
             from .solvent_shell import scan_water_neighbors
 
@@ -1814,6 +1829,18 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
                     water_candidates(
                         result["indexed_snapshots"], cluster_request, source_hashes, top.n_atoms
                     )
+                    if exit_cluster:
+                        pair = [f["shell"]["water_cluster"] for f in result["indexed_snapshots"]]
+                        ids = [item.get("particle_ids") for item in pair]
+                        status = "same_particles" if ids[0] == ids[1] else "particle_mismatch"
+                        if None in ids:
+                            status = "incomplete_selection"
+                        radial["last_exit_cluster"] = dict(
+                            status=status, frame_status=[item["status"] for item in pair],
+                            both_handoffs=status == "same_particles" and all("handoff" in item for item in pair),
+                            center=crop["center"], oxygen_ids=cluster_request["oxygen_ids"],
+                            extraction_radius_nm=crop["radius_nm"],
+                        )
                 if water_request is not None:
                     from .solvent_shell import water_candidates, water_shell_change
 
