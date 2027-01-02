@@ -315,7 +315,7 @@ def _gap_row(pair, read_attempt, read_deck):
     return row
 
 
-def refinement_protocol(record, raw, preview, series_identity):
+def refinement_protocol(record, raw, upf_paths, series_identity, mesh, targets):
     """Recover only a round-trippable local single point. Never infer the user's UPF paths."""
     from ase.io.espresso import get_atomic_species
 
@@ -326,18 +326,18 @@ def refinement_protocol(record, raw, preview, series_identity):
     source = _configuration(record, raw)
     if record.get("qe_source_mobility"):
         raise ValueError("reuse_original_vasp_geometry_to_preserve_source_map")
-    if set(preview.upf_paths) != set(source["potential_sha256"]):
+    if set(upf_paths) != set(source["potential_sha256"]):
         raise ValueError("provide_exact_upf_paths_for_sealed_species")
     cards = get_atomic_species(raw.decode().splitlines(), len(source["composition"]))
     kinds = {
-        symbol: dict(mass_amu=mass, potential=dict(path=preview.upf_paths[name],
+        symbol: dict(mass_amu=mass, potential=dict(path=upf_paths[name],
                                                  sha256=source["potential_sha256"][name]))
         for symbol, mass, name in cards
     }
     flags = point["periodic_boundary_flags"]
     cutoffs = source["input_cutoffs_ry"]
 
-    def build(mesh):
+    def build(mesh, cutoffs):
         if grid := sampling.get("vasp_kpoints"):
             settings = dict(vasp_kpoints=dict(grid, mesh=mesh))
         else:
@@ -352,10 +352,10 @@ def refinement_protocol(record, raw, preview, series_identity):
                         density_cutoff_ry=cutoffs["ecutrho"], **settings),
         )
 
-    old = build(sampling["mesh"])
+    old = build(sampling["mesh"], cutoffs)
     if render(old)[0].encode() != raw or series_identity(old, mesh_series=True) != point["series_sha256"]:
         raise ValueError("original_protocol_required_for_exact_replay")
-    refined = build(preview.mesh)
+    refined = build(mesh, targets or cutoffs)
     if refined.method.sampling(flags)["offsets"] != sampling["offsets"]:
         raise ValueError("refinement_would_change_grid_offsets")
     return refined

@@ -303,10 +303,14 @@ def test_gap_preview_reuses_sealed_pair_and_checks_both_before_offering_prepare(
             )),
         )
 
-    def preview(mesh):
+    def preview(mesh=None, **kwargs):
+        if mesh is not None:
+            kwargs["mesh"] = mesh
         scan = QeGapScan(pairs=[pins], tolerance_mev_per_cell=1,
-                         preview=dict(mesh=mesh, upf_paths={"He.upf": pseudo.name}))
-        report = dict(rows=[dict(mesh=[2, 1, 2])], mesh_followup={})
+                         preview=dict(upf_paths={"He.upf": pseudo.name}, **kwargs))
+        row = dict(mesh=[2, 1, 2], offsets=[1, 0, 1], input_cutoffs_ry=dict(ecutwfc=40, ecutrho=200),
+                   gap_mev_per_cell=-.5)
+        report = dict(rows=[row], mesh_followup={})
         return _gap_preview(tmp_path, scan, report, lambda pin: records[pin.run_id], lambda _: None)
 
     result = preview([4, 1, 2])
@@ -318,6 +322,20 @@ def test_gap_preview_reuses_sealed_pair_and_checks_both_before_offering_prepare(
         prepared = local_aimd_run(args, check_path=lambda _: None)
         assert prepared["input_sha256"] == result[role]["input_sha256"]
         assert "4 1 2  1 0 1" in prepared["input_text"]
+    for wfc, rho, contrast in [(45, 200, "ecutwfc_only"), (40, 240, "ecutrho_only"), (48, 240, "joint")]:
+        pair = preview(cutoff_ry=wfc, density_cutoff_ry=rho)
+        assert pair["contrast"] == contrast and pair["sensitivity"] == "not_evaluated"
+        assert pair["baseline_gap_mev_per_cell"] == -.5 and not pair["execution_performed"]
+        for role in pins:
+            deck = (tmp_path / role / "aimd.in").read_text()
+            assert pair[role]["input_text"] == deck.replace("40.0", str(float(wfc))).replace("200.0", str(float(rho)))
+            assert "2 1 2  1 0 1" in pair[role]["input_text"]
+    with pytest.raises(ValueError):
+        preview([4, 1, 2], cutoff_ry=45, density_cutoff_ry=200)
+    with pytest.raises(ValueError):
+        preview(cutoff_ry=45)
+    assert preview(cutoff_ry=40, density_cutoff_ry=200)["reason"] == "unchanged_cutoffs"
+    assert "four times" in preview(cutoff_ry=55, density_cutoff_ry=200)["reason"]
     assert "vacuum_axis_b" in preview([4, 2, 2])["reason"]
     assert preview([3, 1, 2])["reason"] == "refinement_would_change_grid_offsets"
     assert preview([4, 1, 1])["reason"] == "not_strict_mesh_refinement"

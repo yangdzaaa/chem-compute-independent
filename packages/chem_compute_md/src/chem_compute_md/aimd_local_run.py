@@ -125,17 +125,26 @@ class QeGapPair(Parameters):
     reference: Continuation
 
 
-class QeMeshPreview(Parameters):
-    mesh: Mesh
+class QePairPreview(Parameters):
     upf_paths: dict[str, PathText] = Field(
         max_length=16, description="Map every staged name (e.g. B.upf) to a project UPF matching the sealed hash.",
     )
 
 
+class QeMeshPreview(QePairPreview):
+    mesh: Mesh
+
+
+class QeCutoffPreview(QePairPreview):
+    cutoff_ry: float = Field(strict=True, gt=0, description="Target ecutwfc (Ry), explicit even if unchanged.")
+    density_cutoff_ry: float = Field(strict=True, gt=0, description="Target ecutrho (Ry), explicit even if unchanged.")
+
+
 class QeGapScan(Parameters):
-    preview: QeMeshPreview | None = Field(
-        default=None, description="Read-only paired prepare preview from the final verified row. "
-        "Supply one denser common mesh with unchanged offsets and project UPF paths. No execution.",
+    preview: QeMeshPreview | QeCutoffPreview | None = Field(
+        default=None, description="Read-only paired prepare preview from the final verified row. Provide project "
+        "UPF paths and either one denser common mesh with unchanged offsets or both cutoff values on the "
+        "original mesh. No execution.",
     )
     pairs: list[QeGapPair] = Field(
         min_length=1, max_length=32,
@@ -1306,10 +1315,31 @@ def _gap_preview(project, scan, report, read_attempt, check_path):
     unavailable = dict(status="unavailable", execution_performed=False)
     if "mesh_followup" not in report:
         return unavailable | dict(reason="review_gap_scan_evidence_first")
-    mesh, base = scan.preview.mesh, report["rows"][-1]["mesh"]
-    if mesh == base or any(n < old for n, old in zip(mesh, base, strict=True)):
-        return unavailable | dict(reason="not_strict_mesh_refinement")
-    results = {}
+    row = report["rows"][-1]
+    base = row["mesh"]
+    targets = None
+    if isinstance(scan.preview, QeCutoffPreview):
+        mesh = base
+        targets = dict(ecutwfc=scan.preview.cutoff_ry, ecutrho=scan.preview.density_cutoff_ry)
+        initial = row["input_cutoffs_ry"]
+        if targets.keys() != initial.keys():
+            return unavailable | dict(reason="original_cutoffs_unverified")
+        changed = [key for key in targets if targets[key] != initial[key]]
+        if not changed:
+            return unavailable | dict(reason="unchanged_cutoffs")
+        results = dict(
+            baseline_cutoffs_ry=initial, target_cutoffs_ry=targets, changed_cutoffs=changed,
+            offsets=row["offsets"], baseline_gap_mev_per_cell=row["gap_mev_per_cell"],
+            sensitivity="not_evaluated", baseline_row_1based=len(report["rows"]),
+            contrast="joint" if len(changed) == 2 else changed[0] + "_only",
+            comparison="Subtract the baseline gap from the new current-minus-reference gap in meV/cell. "
+                       "Changing both cutoffs tests their combined effect, not either cutoff independently.",
+        )
+    else:
+        mesh = scan.preview.mesh
+        if mesh == base or any(n < old for n, old in zip(mesh, base, strict=True)):
+            return unavailable | dict(reason="not_strict_mesh_refinement")
+        results = {}
     for role in ("current", "reference"):
         pin = getattr(scan.pairs[-1], role)
         try:
@@ -1317,7 +1347,7 @@ def _gap_preview(project, scan, report, read_attempt, check_path):
             if record.get("receipt_sha256") != pin.receipt_sha256 or record.get("state") != "finished":
                 raise ValueError("source_attempt_changed")
             raw = _read(Path(record["attempt_path"]) / _DECK, _LIMIT)
-            protocol = refinement_protocol(record, raw, scan.preview, _physics_identity)
+            protocol = refinement_protocol(record, raw, scan.preview.upf_paths, _physics_identity, mesh, targets)
             prepare = Prepare(project_root=str(project), operation="prepare", protocol=protocol)
             deck, _, digest, _ = _plan(project, prepare, check_path)
         except ValidationError as exc:
@@ -1330,8 +1360,9 @@ def _gap_preview(project, scan, report, read_attempt, check_path):
         )
     return dict(
         status="prepared", execution_performed=False, mesh=mesh, upf_binding="matched_both_attempts",
-        scope="One requested mesh, not a convergence prediction. Recheck each prepare_arguments with prepare "
-              "and compare input_sha256. No executable or calculation verified by this preview.",
+        scope=("One requested cutoff pair" if targets else "One requested mesh")
+              + ", not a convergence prediction. Recheck each prepare_arguments with prepare "
+                "and compare input_sha256. No executable or calculation verified by this preview.",
         **results,
     )
 
@@ -1394,7 +1425,8 @@ def local_aimd_run(arguments, *, check_path, qe_source_mobility=None):
                     scan, request, read_attempt, lambda record: _read(Path(record["attempt_path"]) / _DECK, _LIMIT)
                 )
                 if scan.preview:
-                    current["qe_gap_scan"]["mesh_preview"] = _gap_preview(
+                    key = "cutoff_preview" if isinstance(scan.preview, QeCutoffPreview) else "mesh_preview"
+                    current["qe_gap_scan"][key] = _gap_preview(
                         project, scan, current["qe_gap_scan"], read_attempt, check_path
                     )
             if reference := request.compare_qe_to:
