@@ -688,3 +688,27 @@ macro_baseline_mae（训练折中位数），勿用行数代替金属数或把�
 ```
 
 两例都检查 `receipt.folds` 的 `held_out`、训练和测试组数、MAE 与训练中位数基线，再比较类别等权的 `macro_mae` 和 `macro_baseline_mae`。结果仅描述这些声明分组的内部交叉验证，既不验证原始结构，也不能代替独立盲测。
+
+## 单原子吸附近邻表
+
+已有 `vasp_modeling_adsorbate_candidates` 的成功 result，想先检查特征能否区分候选？先查 MCP；
+没有坐标转表入口时，在允许本地脚本的项目环境（安装项目 ML、VASP 包及 ASE）运行
+[site_features.py](../scripts/site_features.py)。从项目根目录示例：
+
+```bash
+python .codex/skills/chem-ml-real-compute-runbook/scripts/site_features.py poses.json sites.csv
+```
+
+输入是原始 result 对象而非请求或调用外壳（1–128 项）；只新建 CSV，不覆盖。标准输出 JSON 是
+`ml-data/ml_data_freeze_dataset` 的 request；指定 CSV 所属 project_root，将返回 snapshot 原样交
+`ml_data_validate_snapshot` 重开。脚本核验结构与候选序列摘要；按 sample_id、structure_sha256、零基锚点、
+parent 和 source_refs 中的文件摘要回查。位点名只作为声明的初态类别，不进特征。所有记录同属 preview，
+无能量、无训练或独立测试；冻结只固定数据，不核准位点。
+
+- 仅限单元素平坦基底、ab 周期、沿正 c 法向一侧、显式声明一个 adsorbate 原子和一个位点；其余必须为 substrate。
+  需要至少三层，层内起伏 ≤0.01 Å、层间隔 ≥0.5 Å；从锚点至最底层法向距离须小于法向胞高的一半。
+  先核实真空、无跨层混叠、完整表层与足够大的面内超胞；不用于多原子、台阶、重构或混合层表面。
+- L1–L3 按表面向内排列。每个显式基底原子取一个最小镜像，列为该层最近距离、并列最近原子数
+  （容差 1e-5 Å）与最小面内投影距离。并列数不是无限晶格配位数。
+  理想 Cu(111) 三重空位第一层可能完全相同；检查次层及第三层是否有原子正对锚点。
+  无法确认晶面、堆垛或终态时不据此赋位、判键或推断稳定性。

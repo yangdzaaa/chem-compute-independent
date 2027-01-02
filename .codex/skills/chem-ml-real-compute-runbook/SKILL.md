@@ -7,6 +7,8 @@ description: Use for Chem Compute MCP model selection, MLIP inference, preoptimi
 
 已有模型，只需预测新样本？先看[两行预测和重开模型](references/workflows.md#只预测两行)，无需重传模型或计算局部解释。
 
+只给原子坐标，想看 fcc/hcp 等吸附位点能否区分？用[单原子吸附近邻表](references/workflows.md#单原子吸附近邻表)预审，不需要能量标签。
+
 ## 科学判断与证据
 
 预优化后按[交接检查](references/preoptimization-handoff.md)保留初态、末态、模型权重和原子映射。比较时按母结构分组，区分训练、选模和独立测试。发生解离时保留不同物种身份，不能据模型一致性推断 DFT 准确性。
