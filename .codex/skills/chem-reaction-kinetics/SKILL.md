@@ -9,7 +9,7 @@ description: Design and execute reaction-kinetics models through Chem Compute, d
 
 只比较吸附自由能或限制电位时转[电催化](../chem-electrocatalysis/SKILL.md)。需要从势垒、速率或实验时间序列推断动力学时，先核对文末的守恒、参照和统计条件，再从[工作流](references/workflows.md)按以下标题选读，不必通读。
 
-- 封闭网络中产物何时开始净消耗、某段累计增减多少（`--window-s`）：用[已存瞬态记录](references/workflows.md#closed-flux)查变号区间并导出散点图，不插值。
+- 单步净生成转负但总量仍增加？先核边界。封闭单池用 `closed_flux.py --window-s` 分清物种总通量和覆盖度差；固定进料表面改查 `cantera-history-window`。封闭网络中产物何时开始净消耗：用[已存瞬态记录](references/workflows.md#closed-flux)查变号区间并导出散点图，不插值。
 - 已有分段图，要确认是否仍代表当前数据：查[两表与图档复核](references/workflows.md#verify-sample-plot)，用 `--plot` 从图档还原带摘要的原核算请求。
 - FE 降低但净生成速率不变，或电位、面积改变后需比较分电流和电流密度：查[工作流](references/workflows.md#batch-current)。已有两份批次回执或两组气液回执用 `--currents`，不必重做积分。
 - 液相取样、补液后的浓度与电流记录转法拉第效率：查[工作流](references/workflows.md#flow-basis)的 `liquid_inventory`，无需转录净量。

@@ -3295,7 +3295,9 @@ The closed transient warning applies to `closed_single_site_transient`.
 
 <a id="closed-flux"></a>
 
-### 产物什么时候开始净消耗？从已存封闭网络画图
+### 单步净生成转负但累计量增加？封闭网络产物何时开始净消耗：单步净通量、物种总通量与覆盖度差
+
+先确认目标物种、时间窗及边界。单步变号可能被其他生成步抵消；即使物种总通量已转负，前段累积也可能更多。若所谓“总量”指同一时刻的物种库存仍在增加，封闭模型中应核对所有支路的合计和符号，而非用有限时间窗差值代替瞬时导数。若指固定进料的 Cantera 表面，改查 `cantera-history-window` 的界面面积累计量；出口产率另需同窗进出口物料与基准。
 
 在项目 Python 环境中，从仓库根目录读取获准的旧 JSON。可用下节请求返回的成功结果（或其外层 `response`），也可直接给单条 `closed_single_site_transient`。必须有 `history`；只有末点不能定位变号。末尾参数为目标物种 ID，不是 TS 名。
 
@@ -3308,6 +3310,12 @@ python -B .codex/skills/chem-reaction-kinetics/scripts/closed_flux.py run.json B
 问“这段时间累计多了多少 B，单步变号后总体也减少吗？”时，在命令末尾追加 `--window-s 0.3 0.4`（替换成 `history` 中确实存在的两个秒数）。读 `inventory_window.net_change_per_site`：封闭单池的末减初覆盖度，即每位点的净增加量，不是总生成、出口量或瞬时速率。对照 `start/end` 的 `coverage`、所有相关步按目标方向的 `terms[].contribution` 和合计 `net_per_site_s`。一条支路反转不代表物种总通量反转；即使窗末已净消耗，整窗仍可净积累。不要以稀疏点的梯形积分替代库存差，也不能由总差反推各步累计贡献。缺端点时改选实际记录的窗口并说明，不补零。
 
 把输出 `document` 原样交给 `chem_compute_call_tool`（`server="visualization", tool="visualization_scientific_plot"`），以授权 `project_root`、新 `path="net.plot.json"`、`operation="save"` 保存；同路径 `load` 核对，`export` 加 `formats=["svg","png"]` 出图。图轴默认放大首次观测到的转消耗区间，去掉两轴 `bounds` 可看全程。图稿保留全部样点；按 `source.point_sources` 的零基 `history_index`、`terms[].rate_index` 反查原件，复用前核 `source_sha256`。不适用于气相体积源项或固定储库的界面通量。
+
+**Recorded:** 封闭单池产物何时开始净消耗？先运行 `python -B .codex/skills/chem-reaction-kinetics/scripts/closed_flux.py run.json B --window-s 0.3 0.4`，替换为实际回执、目标物种和两个已记录秒数。用 `inventory_window.start/end.terms[].contribution`、`net_per_site_s`、`net_change_per_site` 区分单步、物种合计和累计增减，不是产率。固定进料界面改查 `cantera-history-window`。以下仅重开已保存的散点图；首次先按上文保存输出 `document`，替换项目目录和图稿路径。
+
+```json mcp=visualization_scientific_plot case=closed-flux-window
+{"server":"visualization","tool":"visualization_scientific_plot","arguments":{"project_root":"/path/to/project","operation":"load","path":"net.plot.json"}}
+```
 
 ### Fast closed reactions from a free-energy receipt
 

@@ -1512,8 +1512,12 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
         ToolSpec(
             name="chem_compute_campaign_plan_followups",
             description=(
-                "进出口转化率与碳收率、恒电位电解法拉第效率 (FE): microkinetics schema=flow_review。"
-                "均相气体初态: 先核机理与总压, handoff.cantera_schema=gas。反应分流: handoff.cantera_compare.conditions 对照物种稳定化与降低基元步势垒对产物分支与选择性的影响。"
+                "转化率、碳收率、法拉第效率(FE): schema=flow_review。气相机理与总压: handoff.cantera_schema=gas。"
+                "分流: handoff.cantera_compare.conditions。封闭网络: Skill closed_flux.py --window-s。 "
+                "单步净生成转负或净通量变负, 对照物种总通量与时窗覆盖度差。仅封闭单池历史用 chem-reaction-kinetics/scripts/closed_flux.py, "
+                "固定进料表面用 cantera_history_window。"
+                "进出口转化率与碳收率、恒电位电解法拉第效率用 microkinetics。"
+                "反应分流: 对照物种稳定化与降低基元步势垒对产物分支与选择性的影响。"
                 "区分物种自由能和过渡态能量。查格式用 handoff.cantera_schema=compare。见 chem-reaction-kinetics 的 cantera-compare-conditions。"
                 "均相气体的反应生成与消耗: 确认进料摩尔分数和温度, handoff.cantera_gas 仅算初态瞬时通量。"
                 "Cantera 温扫: 固定进料下对照升温前后的净生成与消耗速率、反应通量、前因子扰动的敏感性。"
