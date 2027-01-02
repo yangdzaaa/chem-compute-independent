@@ -432,7 +432,7 @@ OpenMM 8.6 的 [DCDReporter](https://github.com/openmm/openmm/blob/master/wrappe
 - 最近水没换，但 `left` 非空：有别的水离壳。即使中心到该水氧的距离略缩短，最近的氢也可能退到半径外。只有退出不能说有另一颗补入。排名和成员也可能同时变化，分开报告。
 - `no_water_in_radius` 表示半径内没有候选，不扩大半径补齐；缺元素或跨段身份未验证时不能据缺失字段判断换水。
 
-**自动挑前后帧。** 不知道何时变化时，在 `shell.nearest_water` 加 `"scan_changes":true`，一次 `extract` 取窗口中连续多帧（分批时相邻批重叠一帧），用 `fields=["water_shell_events"]`。核对 `status` 和 `skipped`。按 joined_frame 排序去重，仅比较相邻选中观测；抽稀间隙未知。读 `changes[]`：
+**自动挑前后帧。** 不知道何时变化时，在 `shell.nearest_water` 加 `"scan_changes":true`，一次 `extract` 取窗口中连续多帧（分批时相邻批重叠一帧），用 `fields=["water_shell_events"]`。核对 `status` 和 `skipped`。按 joined_frame 排序去重，仅比较相邻选中观测；抽稀间隙未知。看 `sampling` 的最短、最长比较间隔（ps）、`endpoints_only` 区间数和 `unselected_frames` 帧数；即使未检出净变化，也要查看 `first_endpoints_only`。每个变化与双帧 `water_shell_change` 的 `interval.resolution` 区分相邻保存帧与仅比较端点。跳过的未绑定片段不计，保存帧之间的动态始终未知。读 `changes[]`：
 
 - `any_atom` 和 `oxygen` 分别用中心到最近原子、中心到水氧的最小镜像距离，同一半径下各自决定入层和排名。只有中心为氧时后者才是 O–O。两者均按完整水身份比较，独立于固定分片选择。
 - 找出层用 `left`，入层用 `entered`（均为氧 ID）；只找排名变化用 `rank_changed=true` 且这两个列表均为空。比较 `nearest_before/after`，任一端空壳不算换排名。两种变化可同时发生。

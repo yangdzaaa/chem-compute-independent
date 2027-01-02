@@ -421,6 +421,14 @@ def water_shell_change(frames, pair, sources, binding, vectors):
                     scope="Matching atom numbers alone cannot establish identity across trajectories.")
     if binding:
         change["trajectory_sha256"] = binding["trajectory_sha256"]
+    # joined_frame precedes discard/stride and follows restart deduplication.
+    # Indices in the selected list cannot reveal a missed excursion.
+    omitted = b["joined_frame"] - a["joined_frame"] - 1
+    change["interval"] = dict(
+        before_ps=a["time_ps"], after_ps=b["time_ps"], elapsed_ps=b["time_ps"] - a["time_ps"],
+        unselected_frames=omitted,
+        resolution="endpoints_only" if omitted else "adjacent_saved_frames",
+    )
     before, after = (pair[i] for i in order)
     waters = before | after
     keys = sorted(waters)
@@ -487,6 +495,12 @@ def water_shell_events(frames, groups, sources, binding, vectors):
     result["observations"] = len(ordered)
     if len(ordered) < 2:
         return dict(result, status="insufficient_distinct_frames")
+    sampling = result["sampling"] = dict(
+        adjacent_saved_frames=0, endpoints_only=0, unselected_frames=0,
+        scope="Compared intervals only. Equal endpoints do not imply uninterrupted residence; "
+              "even adjacent saved frames cannot resolve faster events.",
+    )
+    durations = []
     for i, j in pairwise(ordered):
         change = water_shell_change(
             [frames[i], frames[j]], [groups[i], groups[j]], sources, binding, vectors
@@ -495,6 +509,12 @@ def water_shell_events(frames, groups, sources, binding, vectors):
             result["status"] = "incomplete"
             result["skipped"].append(dict(frames=change["frames"], reason=change["status"]))
             continue
+        interval = change["interval"]
+        durations.append(interval["elapsed_ps"])
+        sampling[interval["resolution"]] += 1
+        sampling["unselected_frames"] += interval["unselected_frames"]
+        if interval["unselected_frames"]:
+            sampling.setdefault("first_endpoints_only", interval)
         rows = change["entered"] + change["left"] + change["retained"]
         atoms, oxygens = [], []
         for index, key in ((i, "before_nm"), (j, "after_nm")):
@@ -509,7 +529,11 @@ def water_shell_events(frames, groups, sources, binding, vectors):
             })
         metrics = dict(any_atom=_rank_change(*atoms), oxygen=_rank_change(*oxygens))
         if any(v["entered"] or v["left"] or v["rank_changed"] for v in metrics.values()):
-            result["changes"].append(dict(turnover_frames=change["turnover_frames"], **metrics))
+            result["changes"].append(dict(
+                turnover_frames=change["turnover_frames"], interval=interval, **metrics,
+            ))
+    if durations:
+        sampling.update(min_interval_ps=min(durations), max_interval_ps=max(durations))
     return result
 
 

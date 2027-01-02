@@ -563,6 +563,8 @@ def test_water_change_requires_common_source_for_particle_identity():
     events = water_shell_events(frames, pair, sources, None, _vectors)
     assert events["status"] == "incomplete" and not events["changes"]
     assert events["skipped"][0]["reason"] == "unverified_continuity"
+    assert events["sampling"]["adjacent_saved_frames"] == 0
+    assert "max_interval_ps" not in events["sampling"]
     binding = dict(trajectory_sha256="d" * 64, status="verified")
     linked = water_shell_change(frames, pair, sources, binding, _vectors)
     assert linked["retained"][0]["before_nm"] == pytest.approx(0.2)
@@ -603,6 +605,24 @@ def test_scan_separates_oxygen_rank_from_nearest_site_membership():
     assert one["any_atom"]["nearest_after"]["particle_ids"] == [1, 2, 3]
     assert two["any_atom"]["rank_changed"] and not two["any_atom"]["left"]
     assert two["oxygen"]["left"] == [1] and not two["oxygen"]["rank_changed"]
+    assert result["sampling"]["adjacent_saved_frames"] == 2
+    assert two["interval"]["resolution"] == "adjacent_saved_frames"
+    # Changing only the extraction can hide a departure and return.
+    last = frame(3, 1.77, 1.87)
+    sparse = [last, a, b]
+    groups = water_candidates(sparse, dict(scan_changes=True), sources, 7)
+    review = water_shell_events(sparse, groups, sources, None, _vectors)
+    assert len(review["changes"]) == 1  # rank change only
+    sampling = review["sampling"]
+    assert sampling["adjacent_saved_frames"] == sampling["endpoints_only"] == 1
+    assert sampling["first_endpoints_only"]["before_ps"] == .02
+    assert sampling["first_endpoints_only"]["after_ps"] == .06
+    assert sampling["unselected_frames"] == 1
+    assert sampling["max_interval_ps"] == pytest.approx(.04)
+    coarse = water_shell_events(
+        [a, c], water_candidates([a, c], dict(scan_changes=True), sources, 7), sources, None, _vectors
+    )
+    assert coarse["changes"][0]["interval"]["resolution"] == "endpoints_only"
 
 
 def test_shell_bonds_match_indexed_endpoints_not_water_rank(tmp_path):
