@@ -74,6 +74,67 @@ def _same_prediction(first, other):
     )
 
 
+def _screen_review(screen: JsonDict) -> JsonDict:
+    """Prepare calls only; the compiler checks the selected files against frozen POSCAR bytes."""
+    from chem_compute_ml.dft_validation import screening
+
+    result = screening(screen)
+    if "static_preview" not in screen:
+        return result
+
+    from pathlib import Path
+
+    from chem_compute_ml.aligned_validation import digest
+    from chem_compute_ml.mlp_relaxation_seed import SeedPreview
+
+    if not result["design_pinned"] or "missing_planned_validation_ids" not in result:
+        raise ValueError("static_preview_requires_pinned_unpaged_draw")
+    options = screen["static_preview"]
+    if not isinstance(options, dict) or set(options) != {
+        "project_root", "poscar_paths", "periodic_boundary_flags", "kpoints",
+    }:
+        raise ValueError("invalid_screen_static_preview")
+    root = Path(options["project_root"])
+    paths = options["poscar_paths"]
+    if not root.is_absolute() or ".." in root.parts or not isinstance(paths, dict):
+        raise ValueError("invalid_screen_preview_paths")
+    preview = SeedPreview.model_validate(dict(
+        task_family="static", periodic_boundary_flags=options["periodic_boundary_flags"], kpoints=options["kpoints"],
+    ))
+    preview.check_axes()
+    settings = dict(**preview.model_dump(mode="json"), write=False, defer_potcar=True, prefer_vaspkit=False)
+    if digest(settings) != screen["dft_settings_hash"]:
+        raise ValueError("screen_static_preview_settings_mismatch")
+    pending = result["missing_planned_validation_ids"]
+    if len(pending) > 32:
+        raise ValueError("screen_static_preview_exceeds_32_structures")
+    rows = {row["candidate_id"]: row for row in screen["candidates"]}
+    calls = {}
+    for key in pending:
+        row = rows[key]
+        sha = row.get("structure_sha256")
+        if not isinstance(sha, str) or not re.fullmatch("[a-f0-9]{64}", sha):
+            raise ValueError(f"screen_static_preview_missing_structure_sha256:{key}")
+        name = paths.get(key)
+        if not isinstance(name, str) or not name.strip():
+            raise ValueError(f"screen_static_preview_missing_poscar:{key}")
+        relative = Path(name)
+        if relative.is_absolute() or ".." in relative.parts or relative.name.upper().startswith("POTCAR"):
+            raise ValueError(f"invalid_screen_poscar_path:{key}")
+        stem = root / "selection-preview" / result["design_sha256"] / sha
+        calls[key] = dict(
+            server="vasp", tool="vasp_input_bundle_compile",
+            arguments=dict(**settings, project_root=str(root), workdir=str(stem),
+                           poscar_path=str(root / relative), expected_structure_sha256=sha),
+        )
+    result["static_preview_calls"] = calls
+    result["static_preview_scope"] = (
+        "Unexecuted calls. The compiler must verify each POSCAR digest. "
+        "Missing validation is not a job status or permission to submit."
+    )
+    return result
+
+
 def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:
     from chem_compute_ml.dft_validation import (
         STATE_FIELDS,
@@ -125,9 +186,7 @@ def mlip_compare_model_agreement(arguments: JsonDict) -> JsonDict:
             arguments = dict(arguments, aligned_frames=normalized, result_rows=mapped, dft_rows=refs)
             audits["aligned"] = aligned
         if "screens" in arguments:
-            from chem_compute_ml.dft_validation import screening
-
-            audits["screens"] = [screening(s) for s in arguments["screens"]]
+            audits["screens"] = [_screen_review(s) for s in arguments["screens"]]
         if "calibration" in arguments:
             from chem_compute_ml.split_calibration import calibrate
 

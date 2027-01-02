@@ -90,13 +90,32 @@ For each candidate, bind the score evidence in `source_sha256` and the exact
 ordered POSCAR bytes in `structure_sha256`. Preserve weights, head, ordered
 geometry, constraints, PBC and DFT recipe separately. Pin `design_sha256` as
 `expected_design_sha256` on replay; older designs not binding supplied structure
-hashes need review against the original pool before re-pinning. Join
-`missing_planned_validation_ids` to those files by ID, excluding in-flight
-jobs. Check geometry and mask against the scored frame. Pass its file hash as
-`expected_structure_sha256` to `vasp_input_bundle_compile` with explicit PBC,
-reviewed settings, `task_family="static"`, `write=false`, `defer_potcar=true`.
-Check source and planned hashes; a preview is not a DFT result. Report
-unvalidated IDs and recall bounds, not full-pool recall from the subset.
+hashes need review against the original pool before re-pinning.
+
+For a seeded, unpaged draw, `mlip_compare_model_agreement` can prepare
+`vasp_input_bundle_compile` calls directly. Before freezing, the simple static
+preview route requires `dft_settings_hash` to identify exactly this recipe
+(example axes only; do not replace an existing method hash to force a match):
+
+```python
+import hashlib, json
+axes = dict(periodic_boundary_flags=[True, True, False], kpoints=[3, 3, 1])
+recipe = dict(**axes, task_family="static", write=False, defer_potcar=True, prefer_vaspkit=False)
+dft_settings_hash = hashlib.sha256(json.dumps(recipe, sort_keys=True).encode()).hexdigest()
+```
+
+Replay the original screen with `expected_design_sha256` and add
+`static_preview=dict(**axes, project_root=absolute_root, poscar_paths=paths)`.
+Use the original candidate ID → relative POSCAR path map; no need to extract
+the draw manually. Read `screens[0].static_preview_calls` (up to 32 pending
+IDs). Confirm no in-flight or quarantined jobs, check geometry and mask against
+the scored frame, and pass each reviewed call unchanged in assist mode.
+The ML tool does not open files. The compiler checks `expected_structure_sha256`
+against the actual POSCAR. Stop on a mismatch; never update the pin from the
+substituted file. Check source and planned hashes and review INCAR and POTCAR
+requirements separately. This recipe does not pin a full electronic method.
+A preview is not a DFT result. Report unvalidated IDs and recall bounds, not
+full-pool recall from the subset.
 
 For held-out force calibration, keep all parent, material, sample, rotation
 and source identifiers through splitting. Declare the held-out metals before

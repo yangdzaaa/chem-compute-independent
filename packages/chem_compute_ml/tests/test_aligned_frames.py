@@ -675,6 +675,39 @@ def test_screen_freezes_non_alias_structures_before_reference_returns(call):
     assert call(request)["blockers"] == ["screening_design_drift"]
 
 
+def test_screen_pending_static_calls_use_frozen_ids_and_settings(call, tmp_path):
+    rows = [
+        dict(candidate_id=str(i), kept=i == 0, valid=None, structure_sha256=digest(i))
+        for i in range(5)
+    ]
+    axes = dict(periodic_boundary_flags=[True, True, False], kpoints=[3, 3, 1])
+    settings = dict(**axes, task_family="static", write=False, defer_potcar=True, prefer_vaspkit=False)
+    screen = dict(
+        composition="CuN", model_version="m1", dft_settings_hash=digest(settings),
+        validity_rule="intact", k=1, degeneracy_ev=0, sampling="stratified_srswor",
+        draw=dict(seed=7, rejected_per_stratum=2), candidates=rows,
+    )
+    request = dict(result_rows=[], screens=[screen])
+    frozen = call(request)["screens"][0]
+    paths = {str(i): f"{i}.vasp" for i in range(5)}
+    screen["static_preview"] = dict(project_root=str(tmp_path), poscar_paths=paths, **axes)
+    assert call(request)["blockers"] == ["static_preview_requires_pinned_unpaged_draw"]
+    screen["expected_design_sha256"] = frozen["design_sha256"]
+    rows[0].update(valid=True, dft_ev=-1.0)
+    rows.reverse()
+    calls = call(request)["screens"][0]["static_preview_calls"]
+    assert set(calls) == set(frozen["missing_planned_validation_ids"]) - {"0"}
+    for key, preview in calls.items():
+        args = preview["arguments"]
+        assert preview["tool"] == "vasp_input_bundle_compile"
+        assert args["poscar_path"] == str(tmp_path / paths[key])
+        assert args["expected_structure_sha256"] == digest(int(key))
+        assert all(args[k] == v for k, v in settings.items())
+    assert not list(tmp_path.iterdir())
+    axes["kpoints"][0] += 1
+    assert call(request)["blockers"] == ["screen_static_preview_settings_mismatch"]
+
+
 def test_recorded_stratified_draw_preserves_withdrawal_and_pins_membership(call):
     rows = [
         dict(candidate_id=str(i), kept=i == 0, sampled=i < 3,
