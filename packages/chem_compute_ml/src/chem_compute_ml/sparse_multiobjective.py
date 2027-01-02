@@ -1400,28 +1400,45 @@ def _compare_contrasts(panel: JsonDict, base: JsonDict, completion: JsonDict | N
             **{title: {k: result[name][k] for k in ("count", "macro_mae", "opposite", "unresolved") if k in result[name]}
                for title, result in (("baseline", a), ("extended", b))},
         )
-    # Never use the OOF/test outcomes above to pick a prospective measurement.
+    _contrast_alternatives(comparison, panel, completion, baseline=a)
+    return comparison
+
+
+def _contrast_alternatives(
+    comparison: JsonDict, panel: JsonDict, completion: JsonDict | None, *, baseline: JsonDict | None = None,
+) -> None:
+    b = panel["energy_contrast"]
+    after = panel["table_audit"]
+    models = (("baseline", baseline, "prediction"), ("extended", b, "prediction")) if baseline is not None else (
+        ("forest", b, "prediction"), ("ridge", b, "ridge_prediction"),
+    )
+    # Never use OOF/test outcomes to pick a prospective measurement.
     # Each alternative uses the same *original* balance, not a second budget.
     alternatives = {}
     for gap in after["missing_branches"]:
         if gap["split"] != "train" or len(gap["missing_layers"]) != 2:
             continue
         sid = gap["sample_id"]
-        forecasts = [result.get("unlabelled_predictions", {}).get(sid, {}) for result in (a, b)]
-        if not all("prediction" in forecast for forecast in forecasts):
-            continue
         item = dict(gap)
-        for title, forecast in zip(("baseline", "extended"), forecasts, strict=True):
+        for title, result, field in models:
+            forecast = result.get("unlabelled_predictions", {}).get(sid, {})
+            if field not in forecast:
+                break
             if (forecast["split"] != "train" or forecast["material_id"] != gap["material_id"]
                     or forecast["reaction_context"] != gap["reaction_context"]):
                 raise ValueError("contrast_comparison_candidate_mismatch:" + sid)
             branches = forecast["branches"]
+            value = forecast[field]
+            if value != _contrast_delta(branches[result["left"]][field], branches[result["right"]][field]):
+                raise ValueError("contrast_comparison_branch_mismatch:" + sid)
             item[title] = dict(
-                prediction=forecast["prediction"], direction=forecast["predicted_direction"],
+                prediction=value, direction=_direction(value, result["degeneracy_ev"]),
                 outside_features=sorted({f for branch in branches.values() for f in branch["outside_features"]}),
                 training_element_status={k: r["training_element_status"] for k, r in branches.items()},
             )
-        signs = {r["predicted_direction"] for r in forecasts}
+        if not all(title in item for title, _, _ in models):
+            continue
+        signs = {item[title]["direction"] for title, _, _ in models}
         if "unresolved" in signs:
             item["direction_check"] = "both_unresolved" if len(signs) == 1 else "one_unresolved"
         else:
@@ -1444,7 +1461,53 @@ def _compare_contrasts(panel: JsonDict, base: JsonDict, completion: JsonDict | N
             "targeted check; agreement is not validation. Affordable alone means instead of the coverage "
             "plan, never additional spending. No ranking, reservation or new independent groups."
         )
-    return comparison
+
+
+def _direction_review(panel: JsonDict, plan: JsonDict) -> JsonDict:
+    """Use saved paired test residuals as a descriptive scale, never an acquisition score."""
+    contrast = panel["energy_contrast"]
+    threshold = contrast["degeneracy_ev"]
+    review: JsonDict = dict(
+        left=contrast["left"], right=contrast["right"], degeneracy_ev=threshold,
+        scope="Margin = absolute predicted difference minus degeneracy tolerance (eV). "
+              "Nonpositive means unresolved. A positive margin within test group MAE is sensitive "
+              "on that descriptive error scale. Larger margins are not guarantees. "
+              "Held-out rows never enter the coverage plan or select a model.",
+    )
+    _contrast_alternatives(review, panel, plan)
+    measured = [r for r in contrast["rows"].values() if r["split"] == "test" and "prediction" in r]
+    if any(r["sample_id"] not in panel["test_subjects"] or r["group"] != panel["groups"][r["sample_id"]]
+           for r in measured) or len(measured) != contrast["test"]["count"]:
+        raise ValueError("contrast_test_membership_mismatch")
+    test = [{r["sample_id"]: r for r in panel["layers"][k].get("test_predictions", [])}
+            for k in (contrast["left"], contrast["right"])]
+    for row in measured:
+        sid = row["sample_id"]
+        if any(sid not in layer for layer in test) or any(
+            _contrast_delta(test[0][sid][k], test[1][sid][k]) != row[k]
+            for k in ("prediction", "ridge_prediction", "label")
+        ):
+            raise ValueError("contrast_test_branch_mismatch:" + sid)
+    review["test_rows"] = len(measured)
+    review["test_groups"] = len({r["group"] for r in measured})
+    for model, field, metric in (("forest", "prediction", "macro_mae"), ("ridge", "ridge_prediction", "macro_ridge_mae")):
+        errors = defaultdict(list)
+        for row in measured:
+            errors[row["group"]].append(abs(row[field] - row["label"]))
+        scale = fmean(fmean(values) for values in errors.values()) if errors else None
+        if scale is not None and not isclose(scale, contrast["test"][metric], rel_tol=1e-12, abs_tol=1e-14):
+            raise ValueError("contrast_test_error_mismatch")
+        review[model + "_test_group_mae_ev"] = scale
+        review[model + "_test_unresolved"] = sorted(r["sample_id"] for r in measured if abs(r[field]) <= threshold)
+        review[model + "_test_opposite"] = sorted(
+            r["sample_id"] for r in measured if abs(r[field]) > threshold and abs(r["label"]) > threshold
+            and (r[field] > 0) != (r["label"] > 0)
+        )
+        for item in review.get("unlabelled", {}).values():
+            branch = item[model]
+            margin = _contrast_delta(abs(branch["prediction"]), threshold)
+            branch.update(margin_ev=margin, within_error_scale=None if scale is None else margin <= scale)
+    return review
 
 
 def _contrast_delta(first: float, second: float) -> float:
@@ -1657,6 +1720,8 @@ def review_sparse_panel(
         if "adsorption_sources" in plan:
             retained["adsorption_sources"] = plan["adsorption_sources"]
     completion = _contrast_completion(panel, completion_budget) if completion_budget else None
+    if completion is not None and compare_to is None and panel.get("energy_contrast", {}).get("rows") is not None:
+        completion["direction_review"] = _direction_review(panel, completion)
     adsorption = None
     comparison = None
     if compare_to is not None:

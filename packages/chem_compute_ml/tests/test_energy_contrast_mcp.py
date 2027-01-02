@@ -479,6 +479,14 @@ def test_paired_csv_keeps_ids_missing_and_common_holdout(
     # Same prospective and measured subjects, reversed order, one new synthetic descriptor.
     saved.write_text(json.dumps(fresh))
     previous = dict(receipt_path=str(saved), expected_file_sha256=hashlib.sha256(saved.read_bytes()).hexdigest())
+    single = ml(dict(operation=query["operation"], previous_panel=previous, review_only=True,
+                     contrast_completion_budget=budget))["receipt"]["contrast_completion"]
+    evidence = single["direction_review"]
+    assert list(evidence["unlabelled"]) == ["Au"] and not single["selected"]
+    proposal = evidence["unlabelled"]["Au"]
+    assert not proposal["affordable_alone"] and proposal["cost"] == 2
+    assert proposal["ridge"]["margin_ev"] == pytest.approx(abs(estimate["ridge_prediction"]) - .01)
+    assert evidence["ridge_test_group_mae_ev"] == pytest.approx(contrast["test"]["macro_ridge_mae"])
     rows.reverse()
     for i, record in enumerate(rows):
         record.update(d=-i / 10, d_unit="eV")
