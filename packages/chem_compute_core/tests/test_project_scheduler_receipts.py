@@ -1917,6 +1917,8 @@ def test_submit_receipt_survives_final_database_failure(project, monkeypatch, pr
 
 def _adopt_twice(args, rows):
     # Replay scheduler and checksum observations. No remote or production writes.
+    from chem_compute_ops.sqlite_durable_state_store import SqliteDurableStateStore
+
     remaining = iter(rows)
     calls = []
 
@@ -1933,14 +1935,35 @@ def _adopt_twice(args, rows):
 
     batch = tool("batch", executor)
     request = {**args, "tasks": rows, "execute": True, "submission_mode": "adopt"}
-    for expected in ("adopted", "already_adopted"):
+
+    def replay(expected):
         offset = 0
+        events = []
         while offset is not None:
             result = batch({**request, "offset": offset})
-            assert result["status"] in {"completed", "partial"}, result
-            for item in result["tasks"]:
-                assert item["status"] == expected, item
+            page = result["tasks"]
+            end = offset + len(page)
+            assert offset < end <= len(rows)
+            assert result["status"] == ("completed" if end == len(rows) else "partial")
+            for item, row in zip(page, rows[offset:end], strict=True):
+                assert item["status"] == expected
+                receipt = item["adoption"]
+                assert item["task_id"] == row["task_id"] and receipt["job_id"] == row["job_id"]
+                if expected == "adopted":
+                    events.append(receipt["task_record_ref"].rsplit("/", 1)[-1])
+                else:
+                    assert receipt["reused"] and not receipt["side_effects_executed"]
+                    events.append(receipt["event_id"])
             offset = result["progress"]["next_offset"]
+            assert offset == (end if end < len(rows) else None)
+        assert len(events) == len(rows)
+        return events
+
+    first = replay("adopted")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(SqliteDurableStateStore, "compare_and_set",
+                      lambda *a, **kw: pytest.fail("second adoption wrote to task authority"))
+        assert replay("already_adopted") == first
     assert calls == [row["job_id"] for row in rows]
     assert batch({**request, "submission_mode": "independent"})["status"] == "blocked"
     rows[0]["input_hashes"]["INCAR"] = "f" * 64
@@ -2278,7 +2301,8 @@ def test_adoption_reconciles_prepared_task_with_partial_input_identity(project):
 
 
 @pytest.mark.skipif(not os.getenv("CHEM_JOBSUB_EVENTS"), reason="optional native jobsub receipts")
-def test_historical_jobsub_receipts(project):
+def test_historical_jobsub_receipts(project, monkeypatch):
+    monkeypatch.delenv("CHEM_COMPUTE_TASK_AUTHORITY_DSN", raising=False)
     _, args, _ = project
     # A receipt-only replay must not open licensed potential files. Keep the
     # original byte-for-byte comparison for full, authorized archive replays.
@@ -2325,9 +2349,10 @@ def test_historical_jobsub_receipts(project):
 
 
 @pytest.mark.skipif(not os.getenv("CHEM_RECEIPT_REPLAY"), reason="optional historical receipt files")
-def test_historical_receipts(project):
+def test_historical_receipts(project, monkeypatch):
     from chem_compute_ops.project_layout import bind_project_paths
 
+    monkeypatch.delenv("CHEM_COMPUTE_TASK_AUTHORITY_DSN", raising=False)
     _, args, _ = project
     base = Path(os.environ["CHEM_RECEIPT_REPLAY"])
     inputs = Path(os.environ["CHEM_RECEIPT_INPUTS"])
