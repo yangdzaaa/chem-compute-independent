@@ -462,6 +462,11 @@ def parse_vasp_real_output_directory(
             outcar, forces, outcar_text, poscar_text, contcar,
             payloads.get("CONTCAR", b"").decode("utf-8", errors="replace"), vasprun,
         )
+        if frame["status"] == "matched":
+            # Geometry alone cannot bind a preceding energy to the final force table.
+            alignment = _endpoint_energy(outcar, vasprun, outcar_blockers)
+            frame["energy_alignment"] = alignment
+            blockers.extend(b for b in alignment["blockers"] if b not in blockers)
         # An explicit conflict invalidates attribution even without a site
         # manifest. Missing evidence alone is not a new energy-only gate.
         if frame["status"] == "conflict" or (check_endpoint and frame["status"] == "missing"):
@@ -768,11 +773,33 @@ def _parse_outcar_text(text: str, *, forces: ForceMetrics | None = None) -> dict
         "nelm_reached": detect_nelm_reached(text),
         "version_line": version[0].strip() if version else None,
         "total_energy_ev": total_energy,
+        "force_table_after_toten": bool(
+            footer and re.search("TOTAL-FORCE", text[footer.end():], re.I)
+        ),
         "ionic_energy_records": counts,
         **energies,
         "energy_value_error": energy_error,
         **({"run_header_count": run_header_count} if run_header_count > 1 else {}),
         **forces.result(),
+    }
+
+
+def _endpoint_energy(outcar: dict[str, Any], xml: dict[str, Any], blockers: list[str]) -> dict[str, Any]:
+    """Keep explicit ionic indices separate from counts of available tables."""
+    iteration = outcar["force_history"][-1].get("ionic_iteration")
+    calculations = xml.get("calculation_count")
+    problems = [b for b in blockers if "energy" in b or "vasprun" in b]
+    if outcar["force_table_after_toten"]:
+        problems.append("outcar_toten_precedes_terminal_force_table")
+    if iteration and calculations and iteration != calculations:
+        problems.append("relaxation_vasprun_ionic_step_mismatch")
+    return {
+        "status": "unresolved" if problems else "consistent_index" if iteration else "unindexed",
+        "outcar_ionic_iteration": iteration, "xml_calculation_count": calculations,
+        "outcar_toten_ev": outcar["total_energy_ev"], "xml_e_fr_energy_ev": xml.get("free_energy_ev"),
+        "blockers": problems,
+        "scope": "CONTCAR matches the terminal OUTCAR force table. Compare the following TOTEN and XML "
+                 "free energy. A force-table ordinal is not an ionic step ID or proof of common origin.",
     }
 
 

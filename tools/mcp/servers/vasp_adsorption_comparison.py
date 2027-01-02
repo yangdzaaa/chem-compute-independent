@@ -193,6 +193,31 @@ def _label_review(row: JsonDict) -> bool:
             or initial not in {"top", "bridge"} or final.get("assessment") != f"{initial}_like")
 
 
+def _group_energy_review(rows: list[JsonDict], group: list[int]) -> JsonDict:
+    """Locate differing observations without treating a duplicate as a lower-energy site."""
+    records = []
+    for i in group:
+        row = rows[i - 1]
+        frame = row["endpoint_frame"]
+        records.append(dict(
+            index=i, task_id=row["task_id"], energy_ev=row["energy_ev"], energy_source=row["energy_source"],
+            force_table_1based=frame["force_table_1based"], energy_alignment=frame["energy_alignment"],
+            blockers=row["blockers"], site_series_blockers=row.get("site_series_blockers", []),
+        ))
+    values = [r["energy_ev"] for r in records if r["energy_ev"] is not None]
+    issues = [r["index"] for r in records if r["energy_alignment"]["blockers"]]
+    result = dict(
+        indices=group, records=records, unresolved_energy_indices=issues,
+        scope="Raw electronic free energies in eV per covered cell, not adsorption energies, uncertainty "
+              "or a site ranking. No agreement threshold or preferred record.",
+        next_check="Check terminal step, hashes and convergence first. Compare Hamiltonian, potentials, sampling, "
+                   "smearing, spin state and constraints before interpreting differences. Do not select by energy.",
+    )
+    if not issues and len(values) == len(group) and math.isfinite(span := max(values) - min(values)):
+        result["raw_range_ev_per_cell"] = span
+    return result
+
+
 def _geometry_groups(rows: list[JsonDict], frames: dict[int, JsonDict], tolerance: float) -> JsonDict:
     """Compare checked end structures, not initial site names, contacts or energy tolerances."""
     from servers.structure_adsorption_checks import _batch_equivalence
@@ -229,6 +254,7 @@ def _geometry_groups(rows: list[JsonDict], frames: dict[int, JsonDict], toleranc
     return dict(
         **policy, groups=sorted(groups), skipped=sorted(skipped, key=lambda e: e["index"]),
         slab_alignments=alignments,
+        energy_reviews=[_group_energy_review(rows, g) for g in sorted(groups) if len(g) > 1],
         status="not_evaluated" if not groups else "partial" if skipped else "ok",
         scope="One-based rows. Candidate matches to a representative within compatible cell, mask, "
               "source and atom-order partitions. Subtract only a common rigid displacement of all ordered "

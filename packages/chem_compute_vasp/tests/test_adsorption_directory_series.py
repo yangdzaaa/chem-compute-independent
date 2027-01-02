@@ -439,6 +439,25 @@ def test_builder_to_initial_site_ticks_and_reopened_energy_plot(tmp_path, monkey
     geometry = matched["endpoint_summary"]["geometry_equivalence"]
     assert geometry["groups"] == [[1, 2]]
     assert geometry["skipped"] == [{"index": 3, "reason": "unverified"}]
+    [audit] = geometry["energy_reviews"]
+    assert audit["indices"] == [1, 2] and audit["raw_range_ev_per_cell"] == pytest.approx(.2)
+    assert [r["task_id"] for r in audit["records"]] == ["one", "two"]
+    assert all(r["energy_alignment"]["status"] == "unindexed" for r in audit["records"])
+    # Same geometries and numeric energies do not establish a common ionic step.
+    header, block = complete.split("TOTAL-FORCE", 1)
+    for text, reason in (
+        (complete.replace(" reached required accuracy", " TOTAL-FORCE" + block.split(" free")[0]
+                          + " reached required accuracy"), "outcar_toten_precedes_terminal_force_table"),
+        (header + "Iteration 2( 1)\n TOTAL-FORCE" + block, "relaxation_vasprun_ionic_step_mismatch"),
+    ):
+        force_path.write_text(text)
+        replay = _call(args)
+        [audit] = replay["endpoint_summary"]["geometry_equivalence"]["energy_reviews"]
+        assert audit["indices"] == [1, 2] and audit["unresolved_energy_indices"] == [1]
+        assert audit["records"][0]["energy_alignment"]["blockers"] == [reason]
+        assert "raw_range_ev_per_cell" not in audit and "adsorption_energy_ev" not in replay["rows"][0]
+        assert replay["rows"][0]["energy_ev"] == -11.7
+    force_path.write_text(complete)
     assert [r["energy_ev"] for r in matched["rows"]] == [r["energy_ev"] for r in result["rows"]]
     assert matched["rows"][1]["final_site"]["geometry_group_indices"] == [1, 2]
     relative = _call(config)

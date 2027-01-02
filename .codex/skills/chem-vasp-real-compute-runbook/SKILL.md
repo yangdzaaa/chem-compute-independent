@@ -858,6 +858,8 @@ The small example uses atom counts 1, 2 and 3 to exercise composition closure. R
 
 要查不同起点是否落到重合末态，在 `endpoint_check` 里显式给 `symprec_A`（Å，按几何精度选）。查看 `endpoint_summary.geometry_equivalence.groups` 的原始行号和 `skipped`。只对已绑定、连通性检查通过且仍有接触的末态，在同份数、面数及相容结构来源和原子次序下匹配完整 CONTCAR；考虑周期平移、保持表面法向的正旋转及约束，不做镜像或吸附物原子换号。若同序基底的所有行扣除面内周期后仅差同一刚性位移，在比对副本上整体扣除该位移；见 `slab_alignments` 的行号、基底原点参照行及所减向量（Å）。仅对几何，不保证外场等条件下能量相同。CSV 的 `final_site.geometry_group_indices` 及图中点来源保留同组记录。接触类型相同或能量相等不代表重合；同组不同能量先查磁态、计算条件和收敛，不平均。孤立组不保证独立位点，组大小也不是物理简并度。
 
+组内能量不同时查 `endpoint_summary.geometry_equivalence.energy_reviews`。按 `indices` 与 `records[].task_id` 定位，`raw_range_ev_per_cell` 是覆盖态电子自由能（TOTEN / e_fr_energy）的原始极差，不是误差估计或位点强弱。先查 `unresolved_energy_indices` 与 `endpoint_frame.energy_alignment`：`matched` 仅指 CONTCAR 对应力表；未见显式离子步号时标 `unindexed`，不能拿力表序号替代。终态力表后没有对应 TOTEN、显式离子步与 XML 步数冲突或能量不一致时，先核对同一次计算的完整原档，再核收敛、磁态、赝势、采样、展宽和约束；不擅定容差、取低值或平均。
+
 已在项目中导入的目录可用 `chem_compute_project_tasks` 的 `view="results"`、`fields=["vasp_adsorption_run"]` 获取逐项 `run`。先检查 `scientific_warnings` 中是否有 `relaxation_final_force_geometry_mismatch`；`files_match_at_lookup` 只核对文件是否变动，不核对文件间的几何一致性。保留 `expected_output_sha256` 中的 OUTCAR、vasprun.xml 摘要和结构摘要，按实际情况填写 `run_label`、原子数与独立执行依据。查询后输出若变动，旧回执不再给吸附能差，仍可检查当前各项原始能量。要分析新版本，重新导入或按新来源独立指定目录；不要把新读数归到旧回执。
 
 旧目录没有建模清单时，不用补造。数组模式请求 `endpoint_check` 时，`endpoint_summary.raw_energy_indices` 对应可查整胞原始能量的行（`energy_ev`、`energy_source`、`output_sha256`），不一定有吸附能差。单对象的 PASS 也不代表已核位点。无可靠映射但能明确末态原子分组时，用 `structure_adsorption_preflight` 读 CONTCAR，显式给 `adsorbate_indices`、`slab_indices` 和 `adsorption.ranges`；只能报告末态接触，不能判断是否从原位迁移。
