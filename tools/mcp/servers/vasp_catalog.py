@@ -2618,7 +2618,8 @@ def _surface_option(schema: JsonDict) -> JsonDict:
         "clean_search_root": {
             "type": "string", "minLength": 1,
             "description": "With reference_review_only alone, inspect a local archive for possible covered, isolated, "
-                           "relaxed and static records. With slab_adsorbate and substrate_indices_1based, screen a "
+                           "relaxed and static records. For endpoint geometry only, supply endpoint_check and "
+                           "periodic_boundary_flags together (a/b surface). With slab_adsorbate and substrate_indices_1based, screen a "
                            "root for clean-slab candidates by cell, initial sites, constraints and actual XML grid. "
                            "Depth 5; inspect first 24 run folders; never assign references automatically.",
         },
@@ -2662,7 +2663,9 @@ def _surface_option(schema: JsonDict) -> JsonDict:
          "properties": {key: False for key in sorted(properties.keys() | {
              "configuration_only", "compare_surface", "clean_relaxation", "substrate_indices_1based", "endpoint_check",
              "plot_basis",
-         }) if key != "task_id"}},
+         }) if key not in ("task_id", "endpoint_check", "periodic_boundary_flags")},
+         "oneOf": [{"required": ["endpoint_check", "periodic_boundary_flags"]},
+                   {"properties": {"endpoint_check": False, "periodic_boundary_flags": False}}]},
         {"required": ["reference_review_only", "slab_adsorbate"],
          "properties": {"slab_adsorbate": {"type": "object"}, "compare_surface": False,
                         "configuration_only": False, "endpoint_check": False, "plot_basis": False}},

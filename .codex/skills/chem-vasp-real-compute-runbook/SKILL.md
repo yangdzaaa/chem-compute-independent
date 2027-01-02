@@ -810,6 +810,8 @@ Task-family additions:
 
 只有一个已授权本地归档根、还不知道哪个目录是哪种结构时，用 `vasp_real_adsorption_qualify`，只传 `task_id`、`reference_review_only=true`、`clean_search_root`。看 `records` 和 `hypotheses` 的编号，核对同胞、基底起始位点与自由度、组成差和独立参照。适用于与基底元素不重叠、组成差恰为一个独立参照胞的假设；不能据此确认气相、吸附物身份或执行授权。每目录最多 64 MB，总计 192 MB，最多 24 条记录和 24 对假设。截断、缺档、重复匹配、同元素或换序看 `reasons`，不要按能量择低。没有唯一假设时先向用户核实角色和原子映射。
 
+只查多条弛豫是否落在相同末态，不必补气相。上述目录预审若有唯一匹配的裸面弛豫档，查看 `records[].endpoint_candidate`：`substrate_indices_1based` 只代表覆盖态 POSCAR 中与该裸面同序、同坐标和约束的候选基底行；`relaxed_clean` 指向裸面记录，`matched_clean_files` 标明比对文件。只有确认 a/b 周期、初末原子次序和接触判据后，再以相同根目录加 `periodic_boundary_flags=[true,true,false]` 与下文 `endpoint_check`（含 `symprec_A`）重读。看 `endpoint_summary.geometry_equivalence.groups` 中从 1 编号的记录和每条候选的 `final_site`，对照初末接触与事件。无原始建模证据时不能从目录名补位点标签。仅提供几何候选，不是能量对照；候选未列出也不代表独立位点。
+
 若 `check_one_clean_static` 确认只缺裸面单点，复用该行 `static_preview.arguments` 调 `vasp_input_bundle_compile`。补预览目的 `workdir`，用项目已声明的 `periodic_boundary_flags`。工具重查原根与三份来源，取裸面 CONTCAR（保留约束）、覆盖态的实际 ENCUT、网格、中心和原始 shift。查 `clean_static_review`：`observed_settings`、`origins` 和版本来自哪一份输出，`unresolved` 尚缺什么。先按已确认协议提供 `incar_overrides`、`vasp_version`，不能凭覆盖态猜裸面总电子数、磁矩序列或从网格猜真空轴。确认中性且不指定 NELECT 才可显式设 `clean_static_source.neutral=true`；复用裸面 NELECT 须确认相同 PAW 价电子定义。MAGMOM 是起始种子，非最终磁矩。仅常规共线静态草稿，不替代特殊方法复核。保持 `write=false`、`defer_potcar=true`；不复制势或波函数，不提交。
 
 看 `clean_static_review.archive_charge_review`：每个旧胞的净电荷（单位 e）按 XML 的原子计数乘赝势价电子数再减实际 NELECT；不是化学氧化态，也不能由相同价电子数断定势相同。仅在已确认固定电荷和一个独立参照胞的条件下解读 `residual_e_if_fixed_charge`（覆盖态减裸面再减参照）；缺证为 null。若不闭合，先确认电子库和目标裸面电荷，不强行改中性。若同元素赝势价电子数不符，先确认目标势，不能照抄旧 NELECT。显式选值只用于新草稿，不改变旧记录。核对 `slab_setting_differences` 中两板与草稿的自旋和展宽差异；沿用覆盖态展宽不表示旧弛豫协议相同。

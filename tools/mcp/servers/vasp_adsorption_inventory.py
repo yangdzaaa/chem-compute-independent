@@ -6,16 +6,18 @@ from hashlib import sha256
 from pathlib import Path
 
 from chem_compute_vasp.adsorption_method import adsorption_method_review
+from chem_compute_vasp.electronic_descriptors import file_stamp, unchanged
 from chem_compute_vasp.execution_settings import OutcarSettings, XmlSettings
 from chem_compute_vasp.parse import VaspRealOutputDirectoryRequest, parse_vasp_real_output_directory
 
 from servers.structure_poscar import _parse_poscar_bytes
-from servers.vasp_adsorption_comparison import _clean_transfer, _source
+from servers.vasp_adsorption_comparison import _clean_transfer, _endpoint, _geometry_groups, _source
 from servers.vasp_campaign_paths import resolve_campaign_task_dirs
 
 
-def _sites(pos, elements):
-    return [(s, tuple(round(x % 1, 7) % 1 for x in pos["fractional"][i]),
+def _sites(pos, elements, *, ab_only=False):
+    return [(s, tuple(round(x, 7) if ab_only and j == 2 else round(x % 1, 7) % 1
+                      for j, x in enumerate(pos["fractional"][i])),
              tuple(pos["selective_flags"][i]) if pos["selective_dynamics"] else (True,) * 3)
             for i, s in enumerate(pos["atom_symbols"]) if s in elements]
 
@@ -24,14 +26,16 @@ def _same_cell(a, b):
     return all(abs(x - y) <= 2e-5 for u, v in zip(a, b, strict=True) for x, y in zip(u, v, strict=True))
 
 
-def _inspect(path, row, budget, capture):
+def _inspect(path, row, budget, capture, stamps):
     files = {}
     remaining = 64_000_000
     for name in ("POSCAR", "CONTCAR", "OUTCAR", "vasprun.xml"):
         file = path / name
         if file.is_symlink() or not file.is_file():
             raise ValueError(f"{name}_unavailable")
-        size = file.stat().st_size
+        stamp = file_stamp(file)
+        stamps.append((file, stamp))
+        size = stamp[2]
         if not 0 < size <= remaining or (name in ("POSCAR", "CONTCAR") and size > 8_000_000):
             raise ValueError(f"{name}_empty_or_oversize")
         if size > budget["remaining"]:
@@ -166,18 +170,69 @@ def _screen(rows, records, a, b, extra):
     return case
 
 
+def _archive_endpoints(arguments, rows, records, cases, stamps):
+    """Only carry an unambiguous ordered input partition into geometry review."""
+    check = arguments.get("endpoint_check")
+    frames, partitions, candidates = {}, {}, {}
+    for case in cases:
+        a, b = case["covered"], case["relaxed_clean"]
+        if (set(case["reasons"]) - {"isolated_missing", "multiple_isolated_candidates", "isolated_frame_unverified"}
+                or rows[a]["geometry_evidence"] != "ionic_converged"):
+            continue
+        slab = rows[b]["composition"]
+        start = records[a][1]
+        # The inventory also admits bulk-equivalent images. Do not wrap c
+        # when carrying the match into the a/b surface contact check.
+        matches = [name for name, ref in zip(("POSCAR", "CONTCAR"), records[b][1:3], strict=True)
+                   if name in case["substrate_matches"]
+                   and _sites(start, slab, ab_only=True) == _sites(ref, slab, ab_only=True)]
+        if not matches:
+            continue
+        indices = [i for i, symbol in enumerate(start["atom_symbols"], 1) if symbol in slab]
+        candidate = dict(substrate_indices_1based=indices, relaxed_clean=b, matched_clean_files=matches,
+                         covered_poscar_sha256=rows[a]["poscar_sha256"],
+                         covered_contcar_sha256=rows[a]["contcar_sha256"])
+        candidates[a] = candidate
+        if check:
+            partitions[a] = b, tuple(sorted(case["excess"].items()))
+            candidate["final_site"] = _endpoint(
+                dict(rows[a], substrate_indices_1based=indices), rows[a]["review_input"], check,
+                arguments["periodic_boundary_flags"], frames, partition_source="ordered_archive_substrate_match",
+            )
+    summary = dict(
+        candidate_indices=sorted(candidates),
+        scope="One-based records. Conditional a/b surface partitions by ordered initial sites, masks and "
+              "disjoint elements. Not a builder label, proof of atom order, degeneracy or energetic ranking. "
+              "Confirm same_order, periodic axes and contact ranges before checking endpoints.",
+    )
+    if check and "symprec_A" in check:
+        # Keep original inventory indices, including gaps for non-covered runs.
+        mapped = [dict(row, **candidates.get(i, {})) for i, row in rows.items()]
+        summary["geometry_equivalence"] = _geometry_groups(
+            mapped, frames, check["symprec_A"], archive_partitions=partitions,
+        )
+    try:
+        unchanged(stamps)
+    except (ValueError, OSError):
+        return dict(candidate_indices=[], reason="archive_changed_during_review")
+    for i, candidate in candidates.items():
+        rows[i]["endpoint_candidate"] = candidate
+    return summary
+
+
 def review_archive(arguments, *, preview_source=None):
     root = Path(arguments["clean_search_root"]).expanduser()
     if not arguments["clean_search_root"].strip() or root.is_symlink() or not root.is_dir():
         raise ValueError("invalid_search_root")
     paths = resolve_campaign_task_dirs({"project_root": str(root)})
     rows, records, cases = {}, {}, []
+    stamps = []
     budget = {"remaining": 192_000_000}
     truncated = len(paths) > 24
     for i, path in enumerate(paths[:24], 1):
         row = rows[i] = dict(index=i, output_directory=str(path))
         try:
-            records[i] = _inspect(path, row, budget, preview_source is not None)
+            records[i] = _inspect(path, row, budget, preview_source is not None, stamps)
         except (ValueError, OSError, IndexError, KeyError, RuntimeError, ArithmeticError) as exc:
             row["unavailable"] = str(exc)
     for a in records:
@@ -220,10 +275,12 @@ def review_archive(arguments, *, preview_source=None):
             if preview_source is not None and digest == preview_source["group_sha256"]:
                 preview_source.update(pins=pins, covered=records[case["covered"]], clean=records[case["relaxed_clean"]],
                                       isolated=records[case["isolated_candidates"][0]])
+    endpoints = _archive_endpoints(arguments, rows, records, cases, stamps)
     return dict(
         status="review", task_id=arguments["task_id"], tool="vasp_real_adsorption_qualify",
         reference_review_only=True, discovered=len(paths), truncated=truncated, records=list(rows.values()),
         unresolved=[] if cases else ["no_same_cell_relaxed_subset_check_roles_and_frames"],
+        endpoint_summary=endpoints,
         hypotheses=cases, adsorption_energy_ev=None, publication_ready=False, can_promote_to_success=False,
         can_promote_to_claim_evidence=False,
         scope="Depth 5, first 24 directories and 24 pairs, 64 MB/run, 192 MB total. Same-cell relaxed substrate "

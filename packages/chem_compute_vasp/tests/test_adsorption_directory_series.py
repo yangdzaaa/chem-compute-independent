@@ -504,6 +504,36 @@ def test_builder_to_initial_site_ticks_and_reopened_energy_plot(tmp_path, monkey
     ]
     assert not wrong["endpoint_summary"]["geometry_equivalence"]["groups"]
     assert wrong["endpoint_summary"]["raw_energy_indices"] == [1, 2]
+    # No manifests, gas, names or user-supplied partitions. Ordered initial
+    # substrate matches suggest the masks, not the identity of a final site.
+    anonymous = project / "anonymous"
+    for n, folder in enumerate(("one", "bare-run", "two")):
+        target = anonymous / str(n)
+        target.mkdir(parents=True)
+        for name in ("POSCAR", "CONTCAR", "OUTCAR", "vasprun.xml"):
+            (target / name).write_bytes((project / folder / name).read_bytes())
+    inventory = dict(task_id="archives", reference_review_only=True, clean_search_root=str(anonymous))
+    seen = _call(inventory)
+    assert seen["endpoint_summary"]["candidate_indices"] == [1, 3]
+    assert "final_site" not in seen["records"][0]["endpoint_candidate"]
+    assert all(h["reasons"] == ["isolated_missing"] for h in seen["hypotheses"])
+    assert all("substrate_indices_1based" not in h["partial_review_arguments"] for h in seen["hypotheses"])
+    inventory.update(periodic_boundary_flags=[True, True, False], endpoint_check=args["endpoint_check"])
+    endpoints = _call(inventory)
+    geometry = endpoints["endpoint_summary"]["geometry_equivalence"]
+    assert geometry["groups"] == [[1, 3]] and "energy_reviews" not in geometry
+    assert endpoints["adsorption_energy_ev"] is None
+    candidate = endpoints["records"][0]["endpoint_candidate"]
+    assert candidate["substrate_indices_1based"] == [1, 2] and candidate["relaxed_clean"] == 2
+    assert candidate["final_site"]["mapping_source"] == "ordered_archive_substrate_match"
+    assert "site_migration" in candidate["final_site"]["endpoint_identity"]["events"]
+    assert candidate["final_site"]["geometry_group_indices"] == [1, 3]
+    # Replacing the initial file invalidates the ordered parent match.
+    path = anonymous / "0" / "POSCAR"
+    lines = path.read_text().splitlines()
+    lines[-3], lines[-2] = lines[-2], lines[-3]
+    path.write_text("\n".join(lines) + "\n")
+    assert "endpoint_candidate" not in _call(inventory)["records"][0]
     for key, changed in (("candidate_manifest_path", "missing.json"), ("expected_poscar_sha256", "0"*64)):
         broken = _call(dict(legacy, slab_adsorbate=[dict(legacy_items[0], **{key: changed}), legacy_items[1]]))
         assert broken["rows"][0]["final_site"]["assessment"] == "unverified"

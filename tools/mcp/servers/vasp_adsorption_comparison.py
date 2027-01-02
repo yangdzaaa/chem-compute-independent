@@ -111,6 +111,7 @@ def _initial_site(row: JsonDict, item: JsonDict, *, components: bool = False) ->
 
 def _endpoint(
     row: JsonDict, item: JsonDict, check: JsonDict, flags: list[bool], frames: dict[int, JsonDict],
+    *, partition_source: str = "declared_substrate_rows",
 ) -> JsonDict:
     """Reuse the mapped geometry review. Never inherit a site from the initial task label."""
     from chem_compute_vasp.electronic_descriptors import digest_at, file_stamp
@@ -183,7 +184,7 @@ def _endpoint(
             frames[row["index"]] = review
         contact = dict(
             assessment=assessment, endpoint_identity=identity, index_base=0,
-            mapping_source="declared_substrate_rows" if declared else "builder_manifest",
+            mapping_source=partition_source if declared else "builder_manifest",
             contacts=contacts, initial_contacts=comparison.get("initial", {}).get("contacts"),
             initial_contact_metrics=comparison.get("initial", {}).get("contact_metrics"),
             denticity=detail["denticity"], contact_metrics=detail["contact_metrics"],
@@ -233,7 +234,9 @@ def _group_energy_review(rows: list[JsonDict], group: list[int]) -> JsonDict:
     return result
 
 
-def _geometry_groups(rows: list[JsonDict], frames: dict[int, JsonDict], tolerance: float) -> JsonDict:
+def _geometry_groups(
+    rows: list[JsonDict], frames: dict[int, JsonDict], tolerance: float, *, archive_partitions: dict | None = None,
+) -> JsonDict:
     """Compare checked end structures, not initial site names, contacts or energy tolerances."""
     from servers.structure_adsorption_checks import _batch_equivalence
 
@@ -244,10 +247,14 @@ def _geometry_groups(rows: list[JsonDict], frames: dict[int, JsonDict], toleranc
     alignments = []
     for row in rows:
         index = row["index"]
+        if archive_partitions is not None and index not in archive_partitions:
+            continue
         if index not in frames:
             skipped.append(dict(index=index, reason=row.get("final_site", {}).get("assessment", "unverified")))
             continue
-        partitions[row["isolated_reference_units"], row["adsorbed_faces"]].append(index)
+        key = (archive_partitions[index] if archive_partitions is not None
+               else (row["isolated_reference_units"], row["adsorbed_faces"]))
+        partitions[key].append(index)
     for indices in partitions.values():
         # Use a stable representative order even if the original request is reversed.
         indices.sort(key=lambda i: frames[i]["source_poscar_sha256"])
@@ -269,13 +276,15 @@ def _geometry_groups(rows: list[JsonDict], frames: dict[int, JsonDict], toleranc
     return dict(
         **policy, groups=sorted(groups), skipped=sorted(skipped, key=lambda e: e["index"]),
         slab_alignments=alignments,
-        energy_reviews=[_group_energy_review(rows, g) for g in sorted(groups) if len(g) > 1],
+        **({"energy_reviews": [_group_energy_review(rows, g) for g in sorted(groups) if len(g) > 1]}
+           if archive_partitions is None else {}),
         status="not_evaluated" if not groups else "partial" if skipped else "ok",
         scope="One-based rows. Candidate matches to a representative within compatible cell, mask, "
               "source and atom-order partitions. Subtract only a common rigid displacement of all ordered "
               "slab rows modulo a,b on scratch geometries. origin_index identifies a slab origin, not a site. "
-              "Not an independent-site count or physical degeneracy. "
-              "Review energy discrepancies within groups; no task removed or energy averaged.",
+              "Not an independent-site count or physical degeneracy. " + (
+              "Review energy discrepancies within groups; no task removed or energy averaged."
+              if archive_partitions is None else "Geometry only within a common relaxed parent and excess composition."),
     )
 
 
