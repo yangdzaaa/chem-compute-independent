@@ -86,6 +86,23 @@ Use the database task reference returned by MCP for continuation and audit. Quer
 
 核对 `analysis_id`、`output_identity` 和已有摘要，只解释同次分析。对 `chem.compute.vasp.output.v2`，读 `operation_results.analyze.analysis_result`：`energy_ev` 优先取 `outcar_summary.total_energy_ev`（TOTEN）；明确没有 TOTEN 时才核对 `oszicar_summary.last_free_energy`（F）。必须有对应文件的记录，且读数与非空的 `energy_ev` 一致；缺值不回填。两者均为电子自由能（eV/胞），不是 E0、σ→0 或去熵能；不能用与 σ→0 的差直接报熵贡献。只有旧标量、来源冲突或末步未对齐时，保留数值并标明未核实，找回原摘要匹配的输出再复核。同口径仍须核对组成、结构对应、方法、展宽、采样及收敛后才能比较。
 
+### 旧数与本地原件只读核对
+
+- **只查记录，不读计算文件**：用上例的 `record_ref` 方式读 `task` 后即停，不请求 `collection_repair`，不读取原件重新计算摘要或解析。只报该版本的历史值和已记录的来源，当前副本未核实。
+- **允许读原件，不改项目**：不要调用 `chem_compute_project_analyze`，即使 `execute=false`，成功解析也可能刷新工作台投影。仅核对已确认的项目相对路径，不能凭文件名或相同数值认定来源。例如旧值来自 OSZICAR F 时，OUTCAR 一致不能代替下列核对：
+
+```json mcp=chem_compute_campaign_hash_manifest case=check_saved_free_energy
+{"source_root":"/path/to/project","paths":["fallback/OSZICAR"]}
+```
+
+先看 `files[].status`。`missing` 只表示原路径未找到，可能没有 `relative_path`。仅在 `ok` 时核对 `relative_path`，再将 `size`、`sha256` 与旧 `output_identity.OSZICAR` 的 `bytes`、`sha256` 对照。缺件、变动或无法核实时保留旧数并说明原因，停止复现，不换用其他文件。
+
+```json mcp=vasp_parse_oszicar case=check_saved_free_energy
+{"server":"vasp","tool":"vasp_parse_oszicar","arguments":{"path":"/path/to/project/fallback/OSZICAR"}}
+```
+
+匹配后用同一路径完整解析，比较 `last_free_energy` 与原值；若来源是 OUTCAR TOTEN，则只核相应 OUTCAR，用 `vasp_parse_outcar_summary.total_energy_ev`。解析后复查文件摘要，发生变化就不确认。数值吻合只说明旧读数可复现，不证明收敛。
+
 ## Core Rule
 
 ### Select the structure before reviewing settings

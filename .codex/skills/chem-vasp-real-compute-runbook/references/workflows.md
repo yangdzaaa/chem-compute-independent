@@ -4,7 +4,7 @@
 
 ## 增量巡检与活动力
 
-重新打开已回收任务时，若原输入快照不可用，`chem_compute_project_analyze` 可在原项目的同一任务目录核对 POSCAR、KPOINTS 和 INCAR。仅将字节数与 SHA-256 都匹配的输入放入本次解析快照，记录在 `analysis_input_identity`。这不会改写原始文件或补发任务。约束无法核实时保留总受力，不能据此判定活动力已收敛。
+重新打开已回收任务时，若原输入快照不可用，`chem_compute_project_analyze` 可在原项目的同一任务目录核对 POSCAR、KPOINTS 和 INCAR。仅将字节数与 SHA-256 都匹配的输入放入本次解析快照，记录在 `analysis_input_identity`。这不会改写原始文件或补发任务，但可能刷新工作台投影；要求项目只读时改用[旧数与本地原件只读核对](../SKILL.md#旧数与本地原件只读核对)。约束无法核实时保留总受力，不能据此判定活动力已收敛。
 
 吸附优化先看项目摘要 `diagnostic_summary.force_ionic_iteration`，同一张 OUTCAR 力表的 `max_force_atom_1based` 是原始最大力原子，`active_max_force_atom_1based` 是按 POSCAR 可动方向投影后的最大力原子，序号均从 1 开始。固定层的大力不直接判定优化失败。若出现 `vasp_force_constraints_unverified`，先核对同次输入和固定分量是否移动；详情 `outcar_summary.poscar_projected_max_force_ev_per_ang` 仅为按冲突掩码试算的值。即使 XML 与 OUTCAR 的末帧匹配，也不证明这组约束实际生效。
 
