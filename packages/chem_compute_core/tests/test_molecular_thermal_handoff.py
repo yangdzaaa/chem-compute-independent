@@ -11318,6 +11318,9 @@ def test_candidate_electronic_differences_do_not_promote_a_missing_path(analysis
                 available_resources={"local_outputs": files}, execute=True)
     handoff = plan["analysis_handoff"]
     assert not plan["side_effects_executed"] and "双向" in handoff["next_action"]
+    preview = call(tool="chem_compute_research_orchestrate", available_resources={"local_outputs": files},
+                   research_question="有反应物、产物和候选过渡态的三份输出,怎样准备双向 IRC 验证?", execute=True)
+    assert not preview["side_effects_executed"] and preview["analysis_handoff"] == handoff
     request = handoff["reaction_template"]
     request["parameters"].update(params)
 
@@ -11340,8 +11343,30 @@ def test_candidate_electronic_differences_do_not_promote_a_missing_path(analysis
     assert gap["sources"]["ts"]["sha256"] == ts["sha256"]
     # Differences of printed E, not the different 0.02/0.03 Ha Gibbs gaps.
     assert gap["ts_minus_minimum_kj_mol"] == pytest.approx({"reactant": 78.76499, "product": 105.01999})
+    prep = gap["irc_prepare_template"]
+    stem = prep["output_stem"] = "verify-" + engine
+    options = prep["parameters"]["prepare"]
+    assert options["expected_sha256"] == ts["sha256"]
+    assert options["irc"] == dict(atomnos=[6, 8, 1], charge=0, multiplicity=2)
+    resources = dict(nprocshared=1, memory="1GB") if engine == "gaussian" else dict(nprocs=1, maxcore_mb=250)
+    options.update(max_steps=30, min_imaginary_cm1=50, **resources)
+    suffix = ".chk" if engine == "gaussian" else ".gbw"
+    old = root / (stem + "-forward" + suffix)
+    old.write_bytes(b"previous wavefunction")
+    partial = call(**prep)
+    assert partial["status"] == "partial" and partial["held_directions"]["forward"]["path"] == old.name
+    job, = partial["jobs"]
+    assert job["direction"] == "reverse" and not list(root.glob(stem + "-forward.*[fp]"))
+    deck = (root / job["input"]["path"]).read_text()
+    assert "1.400000" in deck and "def2-SVP" in deck
+    if engine == "gaussian":
+        assert f"%chk={stem}-reverse.chk" in deck and "CalcFC,Reverse" in deck
+    assert old.read_bytes() == b"previous wavefunction"
+    prep["output_stem"] += "-new"
+    assert [j["direction"] for j in call(**prep)["jobs"]] == ["forward", "reverse"]
     path = root / "ts.out"
     original = path.read_text()
     for bad in (original.replace("-100", "100"), original.replace("def2-SVP", "def2-TZVP")):
         path.write_text(bad)
         assert "candidate_electronic_differences" not in review()[0]
+    assert call(**prep)["blockers"] == ["irc_preparation_source_revision_mismatch"]

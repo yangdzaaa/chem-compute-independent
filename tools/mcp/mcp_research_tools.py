@@ -331,7 +331,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     candidate_sources = request.available_resources.get("local_outputs")
     candidate_gap = (isinstance(candidate_sources, dict) and set(candidate_sources) == {"reactant", "product", "ts"}
                      and "transition_state_irc" in plan.research_task_kinds
-                     and re.search(r"能垒|势垒|电子能差|\bbarriers?\b", question)
+                     and re.search(r"能垒|势垒|电子能差|双向|内禀反应坐标|\b(?:barriers?|irc)\b", question)
                      and not _new_quantum_run_requested(question))
     irc = candidate_gap or ("transition_state_irc" in plan.research_task_kinds and re.search(
         r"连[接的到着]|通向|端点|两端|终点|哪.+产物|\b(?:connects?|endpoints?|leads? to)\b", question,
@@ -665,6 +665,9 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                     "按原计算补 reaction_template 的 species、方法、基组、介质、温度和标准态。"
                     "缺 IRC 时不填 irc,路径仍 blocked。仅看 candidate_electronic_differences 的候选 TS 减各极小值,"
                     "不是活化自由能。核实虚频方向,查双向 IRC 和两端优化极小值后再确认连接性。"
+                    "先查两个方向的已有任务与日志。确认需写输入后用 irc_prepare_template,补新 output_stem、"
+                    "min_imaginary_cm1、max_steps 与引擎资源,directions 只留缺失方向。不要按方向猜端点。"
+                    "该路线用原 TS 末帧新建输入,不读取或续用旧检查点;不要在旧作业目录覆盖同名文件。"
                 ),
             }
         if shared_irc:

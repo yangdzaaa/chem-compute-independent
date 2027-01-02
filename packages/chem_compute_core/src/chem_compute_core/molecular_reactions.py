@@ -1766,6 +1766,22 @@ def reaction_batch(engine, version, p, source, reader, *, resolve_task=None):
                 )
         except ERRORS as exc:
             row["reason"] = str(exc)
+        if candidate := row.get("candidate_electronic_differences"):
+            name = candidate["ts"]
+            parent = candidate["sources"][name]
+            state = species[name]
+            if engine in ("gaussian", "orca") and "isotope_masses_amu" not in state:
+                candidate["irc_prepare_template"] = dict(
+                    operation="irc_endpoints", engine=engine, source_path=parent["path"],
+                    segment_index=parent["segment_index"], parameters=dict(prepare=dict(
+                        phase="paths", directions=["forward", "reverse"], expected_sha256=parent["sha256"],
+                        electronic_model={k: p[k] for k in ("method", "basis", "environment", "solvation_model") if k in p},
+                        irc={k: state[k] for k in ("atomnos", "charge", "multiplicity")},
+                        **({"spin_tolerance": p["spin_tolerance"]} if "spin_tolerance" in p else {}),
+                        **({"min_imaginary_cm1": p["ts_min_abs_imaginary_cm1"]} if "ts_min_abs_imaginary_cm1" in p else {}),
+                        **({"parent_atom_map": state["conformers"][0]["atom_map"]} if "atom_map" in state["conformers"][0] else {}),
+                    )),
+                )
         if row["status"] == "blocked":
             row["declared_reaction"] = deepcopy(reaction)
         reactions.append(row)

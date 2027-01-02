@@ -132,10 +132,31 @@ def prepare_irc_jobs(service, request):
         order = settings.get("parent_atom_map", list(range(len(printed))))
         mapped_frames(record, order, expected["atomnos"], role)
         source["canonical_to_printed"] = order
+    held = {}
+    if phase == "paths":
+        from chem_compute_ops.project_file_store import ProjectFileError
+
+        for direction, name in names.items():
+            row = {"status": "blocked", "task_id": name}
+            if _existing_attempt(service, engine, name, record["inputs"][direction], row, standalone_deck=True):
+                held[direction] = row
+                continue
+            # Local files need not belong to a tracked task. Never claim or
+            # schedule over a checkpoint, wavefunction or existing output.
+            for suffix in (".log", ".out", ".chk" if engine == "gaussian" else ".gbw"):
+                try:
+                    with service.files.open_binary(name + suffix):
+                        held[direction] = dict(row, reason="review_existing_irc_artifact", path=name + suffix)
+                        break
+                except ProjectFileError as exc:
+                    if exc.status_code != 404:
+                        raise
     jobs = [_write_job(service, engine, name, direction, phase, record["inputs"][direction])
-            for direction, name in names.items()]
+            for direction, name in names.items() if direction not in held]
+    status = "inputs_ready" if not held else "partial" if jobs else "blocked"
     return {"status": "ok", "result": {
-        "status": "inputs_ready", "engine": engine, "phase": phase, "source": source,
+        "status": status, "engine": engine, "phase": phase, "source": source,
+        **({"held_directions": held} if held else {}),
         "input_origin_marker": title, "jobs": jobs, "scientifically_qualified": False,
     }}
 
@@ -1056,12 +1077,19 @@ def _input_name(engine: str, name: str) -> str:
     return name + {"gaussian": ".gjf", "orca": ".inp"}[engine]
 
 
-def _existing_attempt(service: Any, engine: str, name: str, text: str, row: dict[str, Any]) -> bool:
+def _existing_attempt(
+    service: Any, engine: str, name: str, text: str, row: dict[str, Any], *, standalone_deck: bool = False,
+) -> bool:
     record = service.read_task(name) if service.read_task else None
     if not record:
         return False
     digest = sha256(text.encode()).hexdigest()
     identity = record.get("input_identity") or {}
+    # A locally imported output can share a label without being a run of
+    # this deck. It does not authorize reuse; still check actual output paths.
+    if (standalone_deck and record.get("output_origin") == "local_import" and not identity
+            and not any(record.get(k) for k in ("local_run_id", "job_ids", "submission_uncertain"))):
+        return False
     if (
         (record.get("context") or {}).get("engine") != engine
         or identity.get(_input_name(engine, name), {}).get("sha256") != digest
