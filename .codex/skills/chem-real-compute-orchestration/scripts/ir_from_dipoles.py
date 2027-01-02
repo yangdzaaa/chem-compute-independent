@@ -143,6 +143,41 @@ def inventory(request, read, state, coords, masses, freq, modes, directions, inp
                 missing_single_points=sum(len(r["missing_signed_steps_bohr_sqrt_u"]) for r in rows))
 
 
+def isotope_stretch(request, geometry, h, state, masses, original, directions):
+    """Same Cartesian Hessian; independently remove rigid motions at each mass."""
+    check(set(request) == {"bond", "atom_index", "target_mass_u", "unconstrained"}
+          and request["unconstrained"] is True, "unconstrained single-site isotope request required")
+    index = request["atom_index"]
+    mass = float(array(request["target_mass_u"], ()))
+    check(type(index) is int and 0 <= index < len(masses) and index in request["bond"]
+          and mass > 0 and abs(mass - masses[index]) > 1e-5, "change one mass on the selected bond")
+    target = masses.copy()
+    target[index] = mass
+    changed = harmonic_analysis(geometry, h, mass=target, exclude_trans=True, exclude_rot=True,
+                                imaginary_freq=False)
+    picks, vectors = [], []
+    for data, weights in ((original, masses), (changed, target)):
+        freq, modes = data["freq_wavenumber"], data["norm_mode"]
+        check(len(freq) == len(directions) and np.isfinite(freq).all() and np.all(freq > 0),
+              "check isotope rigid modes or nonpositive frequencies")
+        k, _, score = select_mode(request, geometry.atom_coords(), weights, freq, modes, None)
+        if data is original:
+            check(min(np.linalg.norm(directions[k] - modes[k]), np.linalg.norm(directions[k] + modes[k])) < 1e-6,
+                  "archived direction mismatch")
+        # Conservative numerical isolation screen, not experimental resolution.
+        gaps = np.delete(abs(freq - freq[k]), k)
+        check(not len(gaps) or min(gaps) > 1., "near-degenerate stretch: review mode subspace")
+        picks.append(dict(mode_1based=k + 1, frequency_cm1=float(freq[k]), **score))
+        vectors.append(modes[k].ravel() / np.linalg.norm(modes[k]))
+    overlap = float(abs(vectors[0] @ vectors[1]))
+    check(overlap >= .85, "insufficient_cartesian_mode_overlap")
+    return dict(status="candidate", scope="fixed_hessian_position_only", frequency_scale=1,
+                isotope_intensities_available=False, bond=request["bond"], atom_index=index,
+                element=state["atom"][index][0], original_masses_u=masses.tolist(), target_masses_u=target.tolist(),
+                left=picks[0], right=picks[1], absolute_cartesian_overlap=overlap,
+                delta_frequency_cm1=picks[1]["frequency_cm1"] - picks[0]["frequency_cm1"])
+
+
 def replay(spec):
     def read(name):
         path = Path(name)
@@ -163,12 +198,17 @@ def replay(spec):
     log, matrix = spec["log"], spec["hessian"]
     record = json.loads(read(log).splitlines()[-1])
     planning = "plan_dipoles" in spec
-    dipoles = None if planning and "dipoles" not in spec else json.loads(read(spec["dipoles"]))
+    isotope = "isotope_stretch" in spec
+    if isotope:
+        check("directions" in spec and not spec.keys() - {"log", "hessian", "directions", "model", "sha256",
+                                                          "frequency_source", "isotope_stretch"},
+              "isotope review requires directions and excludes dipole or scaling options")
+    dipoles = None if isotope or (planning and "dipoles" not in spec) else json.loads(read(spec["dipoles"]))
     selected = "directions" in spec
     source = spec["directions"] if selected else matrix
     inputs = {p: spec["sha256"][p] for p in (log, source)}
     check(not planning or selected, "directions required for dipole plan")
-    if not planning or "dipoles" in spec:
+    if not isotope and (not planning or "dipoles" in spec):
         check(dipoles["inputs"] == inputs, "unlinked dipoles")
     state = record["final"] if selected else record
     model = dict(method=record["method"], basis=record["basis"], charge=state["charge"], spin=state["spin"])
@@ -217,6 +257,9 @@ def replay(spec):
         # A selected-mode receipt pins the directions file, not the Hessian.
         # Link both through the actual vector and the recomputed frequencies.
         directions = array(np.load(io.BytesIO(read(source)), allow_pickle=False), (len(freq), n, 3))
+        if isotope:
+            result = isotope_stretch(spec["isotope_stretch"], Geometry(), h, state, masses, modes, directions)
+            return dict(model=model, sha256=spec["sha256"], **result)
         if planning and "window_cm1" in spec["plan_dipoles"]:
             check("inventory" in spec["plan_dipoles"], "review receipt inventory before counting a window")
         if planning and "inventory" in spec["plan_dipoles"]:

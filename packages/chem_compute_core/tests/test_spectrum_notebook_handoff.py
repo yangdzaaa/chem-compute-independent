@@ -199,7 +199,8 @@ def test_selected_dipole_receipt_preserves_area_without_promoting_to_full_ir(tmp
     from pyscf.hessian.thermo import harmonic_analysis
 
     skill = Path(__file__).resolve().parents[3] / ".codex/skills/chem-real-compute-orchestration"
-    replay = runpy.run_path(str(skill / "scripts/ir_from_dipoles.py"))["replay"]
+    script = runpy.run_path(str(skill / "scripts/ir_from_dipoles.py"))
+    replay = script["replay"]
     broaden = load_mcp_module("servers.spectroscopy").spectroscopy_broaden_ir
     monkeypatch.chdir(tmp_path)
     # Synthetic positive Hessian, three projected vibrations and only one dipole record.
@@ -237,6 +238,23 @@ def test_selected_dipole_receipt_preserves_area_without_promoting_to_full_ir(tmp
     plan = dict(log="r.json", hessian="h.npy", directions="q.npy", model=model,
                 sha256={**pins, "h.npy": hashlib.sha256(Path("h.npy").read_bytes()).hexdigest()},
                 plan_dipoles=dict(bond=[0, 1], steps_bohr_sqrt_u=[.001, .002]))
+    # Reusing the Hessian changes only one nuclear mass; no dipole or empirical factor.
+    iso = dict(bond=[0, 1], atom_index=1, target_mass_u=2.014, unconstrained=True)
+    sources = {key: val for key, val in plan.items() if key != "plan_dipoles"}
+    shifted = replay(dict(sources, isotope_stretch=iso))
+    assert shifted["scope"] == "fixed_hessian_position_only" and "peaks" not in shifted
+    assert shifted["original_masses_u"] == [16, 1, 1] and shifted["target_masses_u"] == [16, 2.014, 1]
+    assert shifted["delta_frequency_cm1"] < 0 and not shifted["isotope_intensities_available"]
+    close = modes["freq_wavenumber"].copy()
+    close[1] = close[0] + .5
+    with pytest.raises(ValueError, match="near-degenerate"):
+        script["isotope_stretch"](iso, mol, h, state, np.array([16., 1., 1.]),
+                                  dict(modes, freq_wavenumber=close), modes["norm_mode"])
+    for change in (dict(atom_index=2), dict(target_mass_u=1.), dict(unconstrained=False)):
+        with pytest.raises(ValueError):
+            replay(dict(sources, isotope_stretch={**iso, **change}))
+    with pytest.raises(ValueError, match="excludes dipole or scaling"):
+        replay(dict(plan, isotope_stretch=iso))
     preview = replay(plan)
     assert not preview["executed"] and len(preview["missing"]) == 4
     template = preview["receipt_template"]
