@@ -2229,3 +2229,81 @@ def test_repair_digest_review_is_explicit_and_task_scoped(retained_case, monkeyp
     assert row["metrics"]["energy_ev"] == -12.3456 and row["collection_repair"]["warnings"]
     assert row["next_action"] == "review" and "next_call" not in row and not row["source_rechecked"]
     assert case.tasks.latest_task(keys[0]) == analyzed and not case.calls
+
+
+def test_moved_collection_review_is_read_only_and_event_bound(retained_case, monkeypatch):
+    from chem_compute_ops import output_identity, project_task_store
+
+    case = retained_case
+    tools = case.server.build_tools("compute")
+
+    def query(**kw):
+        return case.server.invoke_mcp_tool(
+            "compute", "chem_compute_project_tasks", tools,
+            dict(project_root=str(case.project), view="results", **kw),
+        )["payload"]
+
+    fields = ["collection_repair", "collection_repair.local_files"]
+    candidate = dict(collection_copy_dir="organized/run", fields=fields)
+    key = case.arguments
+    prior, = query(job_ids=["123"], fields=["task_record_ref"])["tasks"]
+    old = prior["task_record_ref"]
+    assert "candidate" not in query(record_ref=old, **candidate)["task"]["collection_repair"]
+    case.tasks.save_task_event(key, action="status", result=dict(
+        status="completed", job_ids=["123"], scheduler_terminal_confirmed=True,
+    ))
+    assert case.server.chem_compute_project_collect(key)["status"] == "collected"
+    row, = query(job_ids=["123"], fields=["task_record_ref"])["tasks"]
+    ref = row["task_record_ref"]
+    case.tasks.save_task_event(dict(key, task_id="other"), action="submit", result=dict(status="submitted", job_id="123"))
+    before = case.tasks.latest_task(key)
+    case.calls.clear()
+    assert query(job_ids=["123"])["ambiguous_job_ids"] == ["123"]
+    assert query(job_ids=["123"], **candidate)["status"] == "blocked"
+    assert query(record_ref=old, **candidate)["status"] == "blocked"
+    assert query(record_ref=ref, collection_copy_dir="organized/run", fields=fields[:1])["status"] == "blocked"
+
+    moved = case.project / "organized/run"
+    moved.parent.mkdir()
+    case.file.parent.rename(moved)
+    path = moved / "OUTCAR"
+    saved = path.read_bytes()
+    hashed = []
+    original = output_identity.collected_file_identity
+
+    def observe(collection, **kwargs):
+        hashed.append(collection["local_dir"])
+        return original(collection, **kwargs)
+
+    monkeypatch.setattr(output_identity, "collected_file_identity", observe)
+
+    def review(directory="organized/run"):
+        return query(record_ref=ref, collection_copy_dir=directory, fields=fields)["task"]["collection_repair"]
+
+    (case.project / "alias").symlink_to(moved, target_is_directory=True)
+    for directory in ("../run", "/run", str(moved), "alias", "organized/../organized/run"):
+        assert review(directory)["candidate"]["status"] == "directory_unverified"
+    assert not hashed
+    repair = review()
+    assert repair["local_files"] == {"OUTCAR": "missing"}
+    assert repair["preview"]["arguments"]["local_dir"] == key["local_dir"]
+    assert repair["candidate"]["status"] == "matches_manifest" and "preview" not in repair["candidate"]
+    assert hashed == ["organized/run"]
+    path.write_bytes(saved.replace(b"12.3456", b"15.3456"))
+    assert review()["candidate"]["files"] == {"OUTCAR": "changed"}
+    path.rename(moved / "saved")
+    assert review()["candidate"]["files"] == {"OUTCAR": "missing"}
+    path.symlink_to(moved / "saved")
+    assert review()["candidate"]["files"] == {"OUTCAR": "unverified"}
+    assert hashed == ["organized/run"] * 2
+
+    path.unlink()
+    path.write_bytes(saved)
+    case.file.parent.mkdir()
+    case.file.write_bytes(saved)
+    monkeypatch.setattr(project_task_store, "_COLLECTION_REVIEW_BYTES", len(saved))
+    repair = review()
+    assert repair["local_files"] == {"OUTCAR": "matches_digest"} and "preview" not in repair
+    assert repair["candidate"]["files"] == {"OUTCAR": "unverified"}
+    assert hashed == ["organized/run", "organized/run", key["local_dir"]]
+    assert case.tasks.latest_task(key) == before and not case.calls

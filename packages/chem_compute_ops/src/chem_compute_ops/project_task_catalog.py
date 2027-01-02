@@ -79,6 +79,14 @@ def project_task_tools(executor: Any, *, facade: Any=None) -> Any:
                     "task_id": {"type": "string", "minLength": 1},
                     "record_ref": {"type": "string"},
                     "view": {"type": "string", "enum": ["summary", "results", "full", "history", "compact", "annotate", "export", "layout", "organize"]},
+                    "collection_copy_dir": {
+                        "type": "string", "minLength": 1, "maxLength": 1024,
+                        "description": "Read-only VASP copy check: pass a known project-relative directory (no links), "
+                                       "view=results, the current task_record_ref as record_ref, and fields "
+                                       "collection_repair and collection_repair.local_files. Original files take "
+                                       "priority in the shared 128 MB budget. See collection_repair.candidate "
+                                       "for copy hashes versus the recorded manifest. No rebinding or transfer.",
+                    },
                     "clean_static_lookup": {
                         **object_schema({
                             "parent_task_id": {"type": "string", "minLength": 1},

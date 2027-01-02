@@ -59,6 +59,13 @@ Use the database task reference returned by MCP for continuation and audit. Quer
 
 核对 `collection_repair.local_files`。改名也会使原路径显示 `missing`，先确认有无移走的原件；`changed`、`size_changed` 保留本地修改，`unverified` 先查证。只用这次核对返回的 `collection_repair.preview` 预览缺件，保留作业和文件摘要。未返回预览就不要用旧请求替代。预览不查远端、也不传文件；恢复后再核对原清单，历史分析不代表当前副本。
 
+**目录搬家时先核对副本，不要改补收目标。** 在同一项目用 `view="results", job_ids=["981"], fields=["task_record_ref","metrics","analysis_id"]` 查原作业（换成实际编号）。同号有歧义时按上文选定单项再取引用。读上次已记录的能量只看该次 `metrics` 和 `analysis_id`，不用重收或重解析。
+
+若已知新目录，再调用同一工具，保留 `project_root`，传 `view="results"`、`record_ref`（上一步该行完整 `task_record_ref`）、`collection_copy_dir="organized/run"`（替换成项目内无链接的相对目录）和 `fields=["collection_repair","collection_repair.local_files"]`，不再传 `job_ids`。旧事件已过期时重查作业。原目录先核，两处合计最多核 128 MB。
+
+- 看 `task.collection_repair.candidate.files`。只有 `matches_manifest` 表示候选目录逐项符合这份清单，不代表独立运行、科学验收或重新挂接。未返回候选、目录不可核或文件未核实均不能视为匹配。
+- `local_files` 和 `preview` 仍只针对原目录。只想查旧值或已有匹配副本时不传输；不要把新目录传给收集或分析动作来尝试挂接。
+
 ## Core Rule
 
 ### Select the structure before reviewing settings

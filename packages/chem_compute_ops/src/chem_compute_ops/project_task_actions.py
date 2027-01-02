@@ -518,6 +518,15 @@ class _ProjectTaskActions:
 
     def listing(self, arguments: dict[str, Any]) -> Any:
         view = arguments.get("view", "summary")
+        copy_dir = arguments.get("collection_copy_dir")
+        if copy_dir is not None:
+            if (view != "results" or arguments.get("execute") or not arguments.get("record_ref")
+                    or arguments.get("engine", "vasp") != "vasp"
+                    or not {"collection_repair", "collection_repair.local_files"} <= set(arguments.get("fields") or [])
+                    or any(k in arguments for k in ("task_ids", "job_ids", "result_refs", "result_window",
+                                                    "clean_static_lookup", "pyscf_reuse", "review_filter"))):
+                return self.blocked("collection_copy_requires_single_result_ref_and_explicit_file_review")
+            arguments = dict(arguments, engine="vasp")
         lookup = arguments.get("clean_static_lookup")
         conflicting_labels = []
         if lookup is not None:
@@ -724,7 +733,8 @@ class _ProjectTaskActions:
             if include_repair and view == "results" and not historical and row.get("engine") == "vasp":
                 mode = active_execution_mode() or configured_execution_mode()
                 repair = row["collection_repair"] = _store.collection_repair_preview(
-                    record, row, mode.value, compare_files="collection_repair.local_files" in arguments["fields"],
+                    record, row, mode.value, copy_dir=copy_dir,
+                    compare_files="collection_repair.local_files" in arguments["fields"],
                 )
                 if row["next_action"] in {"analyze", "review"} and (
                     repair.get("local_metadata_gaps") or repair["status"] == "local_review_required"
@@ -800,7 +810,8 @@ class _ProjectTaskActions:
                 result["selection"].update(submission_window=window, unverified_submission_time_task_ids=missing_times)
         scope = {k: arguments[k] for k in (
             "review_filter", "job_ids", "target", "result_window", "result_refs", "seen_result_refs",
-            "project_root", "task_id", "task_ids", "record_ref", "engine", "cursor", "limit", "fields", "pyscf_reuse"
+            "project_root", "task_id", "task_ids", "record_ref", "engine", "cursor", "limit", "fields", "pyscf_reuse",
+            "collection_copy_dir",
         ) if k in arguments}
         version = hashlib.sha256(json.dumps(
             [scope, view, revisions, result], ensure_ascii=False, sort_keys=True, separators=(",", ":")
@@ -979,6 +990,8 @@ class _ProjectTaskActions:
                 return self.blocked("task_record_task_id_mismatch")
             arguments = {**arguments, "task_id": task_id}
             record, historical = _store._read_task_revision(arguments, Path(project), event_id)
+            if "collection_copy_dir" in arguments and (not event_id or historical):
+                return self.blocked("collection_copy_requires_current_event_ref")
         elif arguments.get("task_id"):
             record = latest_task(arguments)
         if arguments.get("task_id"):

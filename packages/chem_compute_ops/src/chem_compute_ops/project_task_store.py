@@ -1598,12 +1598,16 @@ def _retained_local_gaps(root: Path, artifacts: list[JsonDict]) -> dict[str, str
     return gaps
 
 
-def _retained_local_files(root: Path, manifest: JsonDict, gaps: dict[str, str]) -> dict[str, str]:
+_COLLECTION_REVIEW_BYTES = 128_000_000
+
+
+def _retained_local_files(
+    root: Path, manifest: JsonDict, gaps: dict[str, str], remaining: int,
+) -> tuple[dict[str, str], int]:
     """Opt-in per-file comparison, not a new collection or an atomic parser snapshot."""
     from chem_compute_ops.output_identity import collected_file_identity
 
     checks = dict(gaps)
-    remaining = 128_000_000
     for item in manifest["artifacts"]:
         name = item["name"]
         if name in checks:
@@ -1624,11 +1628,32 @@ def _retained_local_files(root: Path, manifest: JsonDict, gaps: dict[str, str]) 
             pass
         else:
             checks[name] = "matches_digest"
-    return checks
+    return checks, remaining
+
+
+def _collection_copy_check(root: Path, manifest: JsonDict, directory: str, remaining: int) -> JsonDict:
+    """Check another location against the same pins without changing the collector's destination."""
+    from chem_compute_ops.retained_collection import _relative_path
+
+    try:
+        if not isinstance(directory, str) or ":" in directory or not _relative_path(root, directory).is_dir():
+            return {"status": "directory_unverified"}
+    except (OSError, RuntimeError, ValueError):
+        return {"status": "directory_unverified"}
+    artifacts = [dict(item, relative_path=f"{directory}/{item['name']}") for item in manifest["artifacts"]]
+    checks, _ = _retained_local_files(
+        root, {"directory_relative": directory, "artifacts": artifacts},
+        _retained_local_gaps(root, artifacts), remaining,
+    )
+    return {
+        "directory_relative": directory, "files": checks,
+        "status": "matches_manifest" if set(checks.values()) == {"matches_digest"} else "review_required",
+        "next_step": "只对照原清单, 未重新绑定。补收预览仅指原目录。已有匹配副本时先核对用途, 不重复下载。",
+    }
 
 
 def collection_repair_preview(
-    record: JsonDict, card: JsonDict, mode: str, *, compare_files: bool = False,
+    record: JsonDict, card: JsonDict, mode: str, *, compare_files: bool = False, copy_dir: str | None = None,
 ) -> JsonDict:
     """Reopen the retained scope, never infer filenames or check the remote here."""
     if card["next_action"] in {"monitor", "reconcile"}:
@@ -1674,7 +1699,10 @@ def collection_repair_preview(
                      "同名内容不同先保留本地修改。预览不检查远端, 来源换版应停下核对。",
     }
     if compare_files:
-        result["local_files"] = checks = _retained_local_files(Path(root), manifest, gaps)
+        checks, remaining = _retained_local_files(Path(root), manifest, gaps, _COLLECTION_REVIEW_BYTES)
+        result["local_files"] = checks
+        if copy_dir is not None:
+            result["candidate"] = _collection_copy_check(Path(root), manifest, copy_dir, remaining)
         # Keep the original local_check scope, but never ask the collector to
         # touch a present or unverified file when repairing a checked copy.
         missing = [name for name in manifest["expected"] if checks[name] == "missing"]
