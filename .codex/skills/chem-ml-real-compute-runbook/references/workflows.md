@@ -642,7 +642,7 @@ macro_baseline_mae（训练折中位数），勿用行数代替金属数或把�
 
 重开时加 `plot=absolute_error,export_format=svg`，看 `transfer.unseen_by_element`（只含各折训练没见过且有实测标签的行）。图下按组等权 MAE 从高到低列前十，`model_minus_median_group_mae` 非负表示该元素不支持按本模型扩算；负值也不是泛化保证。先按 worst_groups 和 CSV 核对基底、单位和参照，不按留出误差挑训练点。真正没有标签的金属误差未知。
 
-想知道补哪些才能验证：在上述单份 `grouped_parity_v1` 上加 `prospective_candidates`，逐条给 sample_id、element、material_id、parent_id、rotation_group 和 selection_basis；不传标签或预测值。按旧误差定向选的填 `error_directed`，有看结果前冻结的依据才填 `predeclared`，否则 `unknown`。查 `prospective_review.records` 的 linked_partitions（母体关联）、element_partitions（元素曾出现在哪些划分）和 candidate_family（同族位点非独立）。同母体只能查位点；定向新增母体只能作挑战，不能回称盲测。跨元素验证需另保留未曝光元素及其全部母体，不拿这些点训练或调参。此处只查声明的身份，不证明几何、留出时序或标签可比。
+想知道补哪些才能验证：在上述单份 `grouped_parity_v1` 上加 `prospective_candidates`，逐条给 sample_id、element、material_id、parent_id、rotation_group 和 selection_basis；不传标签或预测值。按旧误差定向选的填 `error_directed`，有看结果前冻结的依据才填 `predeclared`，否则 `unknown`。查 `prospective_review.records` 的 linked_partitions（母体关联）、element_partitions（元素曾出现在哪些划分）和 candidate_family（同族位点非独立）。同母体只能查位点；定向新增母体只能作挑战，不能回称盲测。换金属只看 review_new_element_reservation，换位点诊断可核对 linked_family_diagnostic_only 是否确属目标母体、是否真是不同位点。按 candidate_family 计独立组（含经历史行相连的别名），族名不是推荐构型；算多个位点仍按实际计算次数计费。跨元素验证需另保留未曝光元素及其全部母体，不拿这些点训练或调参。此处只查声明的身份，不证明几何、留出时序或标签可比。
 
 已有无标签 CSV 可直接传 `"prospective_candidates":{"csv_path":"项目内 CSV 绝对路径","expected_file_sha256":"原文件摘要"}`，不必逐行转写。最多 128 行，列名同上，必需 sample_id、element，可附 task_id、source_sha256、structure_sha256。缺母体等分组信息不能确认独立；不要混入标签、预测分数或描述符。按返回的 file_sha256 和 csv_record_number（表头为 1）核对原行，文件固定不证明物理身份。
 

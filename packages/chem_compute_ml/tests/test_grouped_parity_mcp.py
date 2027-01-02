@@ -470,6 +470,12 @@ def test_prospective_review_separates_holdout_siblings_from_directed_challenges(
     a, sibling, b, c, d = report["records"]
     assert a["parent_scope"] == "held_out_parent" and sibling["linked_partitions"] == ["test"]
     assert sibling["purpose"] == "linked_family_diagnostic_only"
+    # No shared candidate fields: only the archived test row links these two aliases.
+    other = held.model_copy(update=dict(sample_id="z", material_id="test-11", parent_id="p2", rotation_group="r2"))
+    for pool in ([held, other], [other, held]):
+        linked = prospective_review(batch, pool)["records"]
+        assert {r["candidate_family"] for r in linked} == {"a"}
+        assert all(r["linked_partitions"] == ["test"] for r in linked)
     assert a["element_partitions"] == ["calibration", "test"]
     assert b["candidate_family"] == c["candidate_family"] and b["purpose"] == "review_new_element_reservation"
     assert d["purpose"] == "directed_challenge_only" and not report["independent_validation"]

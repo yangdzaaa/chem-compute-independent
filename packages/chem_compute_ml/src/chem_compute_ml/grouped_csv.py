@@ -824,6 +824,9 @@ def _family_records(
             training_family_overlap=True if "train" in hits else
             False if known_rotations and parent and origin.material_id and origin.rotation_group else None,
         ))
+        if isinstance(origin, ProspectiveCandidate):
+            # Different candidates may be connected only through a labelled row.
+            records[-1]["_review_component"] = group
         if replay and origin.sample_id in replay:
             records[-1]["replayed_descriptor_samples"] = sorted(replay[origin.sample_id])
         if fingerprint := links.get(origin.sample_id):
@@ -851,7 +854,7 @@ def prospective_review(batch: GroupedRegression, candidates: list[ProspectiveCan
         partitions[row.element].add(row.split or "train")
     states = training_element_states(partitions)
     complete = all(is_identifier(getattr(r, k)) for r in batch.rows for k in GROUP_KEYS)
-    groups = components(candidates)
+    groups = [record.pop("_review_component") for record in records]
     members: dict[int, list[ProspectiveCandidate]] = defaultdict(list)
     for group, candidate in zip(groups, candidates, strict=True):
         members[group].append(candidate)
@@ -883,7 +886,8 @@ def prospective_review(batch: GroupedRegression, candidates: list[ProspectiveCan
     return dict(
         records=records, independent_validation=False,
         scope="Identity review only against all archived labelled partitions (OOF rows belong to train). "
-              "Count connected candidate families, not sites. Predeclaration and IDs are not verified. "
+              "Count candidate families including links through archived rows, not sites. A family key is not "
+              "a recommended pose. Predeclaration and IDs are not verified. "
               "Freeze genuinely untouched groups before selection; never recycle a targeted challenge as a blind test. "
               "Check geometry, target, method and reference separately. No prediction, split change or selection.",
     )
