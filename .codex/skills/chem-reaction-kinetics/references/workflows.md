@@ -2566,7 +2566,7 @@ Discover `schema=external_kinetics_replay` and apply this fragment to the matchi
 
 `{"cantera_gas":{"mechanism":"gri30.yaml","gas_mole_fractions":{"CH4":0.1,"O2":0.2,"N2":0.7},"temperatures_k":[1500,2000],"pressure_pa":101325,"target_species":"CH3"}}`
 
-这是各独立初态的瞬时体积源项（kmol m⁻³ s⁻¹）。检查 `within_thermo_range`。按反应式书写方向，净贡献 = 目标净计量数 ×（正向进度速率 − 逆向进度速率）；负数为净消耗。相同计量的旁观部分抵消。各温度的 `contributions` 按净贡献绝对值列至多十条，反应索引从零开始；总值含未展示反应，用 `native_net` 核对。不能据此推断出口收率、稳态或控速步骤。
+这是各独立初态的瞬时体积源项（kmol m⁻³ s⁻¹）。检查 `within_thermo_range`。按反应式书写方向，净贡献 = 目标净计量数 ×（正向进度速率 − 逆向进度速率）；负数为净消耗。相同计量的旁观部分抵消。各温度的 `contributions` 保留净贡献绝对值前十及所有温度的主要生成和消耗步。用零基 `reaction_index` 跨温度对照，不按行号匹配。`leaders.production/consumption` 指单向生成/消耗最大项，`net_source/net_sink` 指正逆抵消后的最大净源/汇；空值表示无该方向的贡献或净值未超过 `roundoff_allowance`。净值明确跨零表示该步贡献反向，未列出不等于零。总值含未展示反应，用 `native_net` 核对。不能据此推断出口收率、稳态或控速步骤。
 
 For a native Cantera surface calculation, discover the domain schema with a gated microkinetics handoff of `{"cantera_schema":"surface"}`, then pass `cantera_surface` as below. The built-in mechanism and phase names are allowlisted. The fixed gas state uses K, Pa and mole fractions summing to one. Interface production rates for both phases are in kmol m⁻² s⁻¹, and the coverage derivative is in s⁻¹. Read the requested transient times in `history`. With `steady_state=true`, the endpoint rates and coverage refer to the subsequent steady solve. The selectivity uses molar net gas production through the interface, for the named products only. A missing Cantera installation or an unknown bare mechanism name blocks the request. Correct the input or retry in a runtime with Cantera available. [Cantera 3.1 kinetics API](https://cantera.org/3.1/python/kinetics.html)
 

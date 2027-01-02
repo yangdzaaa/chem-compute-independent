@@ -284,6 +284,27 @@ class CanteraGasInput(Input):
     target_species: Name
 
 
+def _retain_gas_leaders(rows):
+    # A net top-ten can hide every sink, or a large reversible exchange.
+    # Keep the same leading reaction indices visible at the other temperatures.
+    indices = set()
+    for row in rows:
+        parts = row["contributions"]
+        leaders = row["leaders"] = {}
+        for name, key, sign in (("production", "production", 1), ("consumption", "consumption", 1),
+                                ("net_source", "net", 1), ("net_sink", "net", -1)):
+            best = max(parts, key=lambda part: sign * part[key], default=None)
+            floor = row["roundoff_allowance"] if key == "net" else 0
+            leaders[name] = None
+            if best and sign * best[key] > floor:
+                leaders[name] = best["reaction_index"]
+                indices.add(best["reaction_index"])
+    for row in rows:
+        parts = row["contributions"]
+        row["contributions"] = parts[:10] + [p for p in parts[10:] if p["reaction_index"] in indices]
+        row["omitted_count"] = len(parts) - len(row["contributions"])
+
+
 def gas_flux(data):
     cfg = CanteraGasInput.model_validate(data)
     if abs(math.fsum(cfg.gas_mole_fractions.values()) - 1.0) > 1e-10:
@@ -310,8 +331,6 @@ def gas_flux(data):
             # Large forward/reverse exchange need not imply a large net contribution.
             parts = balance["contributions"]
             parts.sort(key=lambda row: abs(row["net"]), reverse=True)
-            balance["omitted_count"] = max(0, len(parts) - 10)
-            del parts[10:]
             for part in parts:
                 i = part["reaction_index"]
                 part.update(forward_rop=float(f[i]), reverse_rop=float(r[i]),
@@ -320,7 +339,8 @@ def gas_flux(data):
                              within_thermo_range=gas.min_temp <= t <= gas.max_temp, **balance))
     except ct.CanteraError as exc:
         raise ValueError("cantera_gas_state_failed") from exc
+    _retain_gas_leaders(rows)
     return dict(type="cantera_gas_instantaneous", basis="independent_feed_TPX_not_steady_yield_or_rate_control",
-                units="kmol_m^-3_s^-1", contributions_order="top_10_absolute_net_zero_based_totals_over_all_steps",
+                units="kmol_m^-3_s^-1", contributions_order="top_10_absolute_net_plus_cross_temperature_leaders_zero_based_totals_over_all_steps",
                 cantera_version=ct.__version__, mechanism_sha256=sha256(raw).hexdigest(),
                 phase=gas.name, conditions=rows, **cfg.model_dump())

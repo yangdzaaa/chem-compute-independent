@@ -2447,3 +2447,33 @@ def test_bundled_gas_feed_direction_and_net_contributors(run):
         assert top["net"] == pytest.approx(top["target_net_stoich"] * (top["forward_rop"] - top["reverse_rop"]))
     sink = run({"cantera_gas": dict(cfg, target_species="CH4")})
     assert all(row["net"] < 0 for row in sink["conditions"])
+
+
+def test_gas_retains_hidden_sink_and_reversed_source_across_temperatures(run):
+    ct = pytest.importorskip("cantera")
+    gas = ct.Solution(str(Path(ct.__file__).parent / "data" / "gri30.yaml"))
+    for target, fraction in (("H", 1e-11), ("HO2", 1e-4)):
+        feed = dict(H2=.05, CO=.05, CO2=.05, H2O=.1, CH4=.05, O2=.2, H2O2=.005, CH2O=.001)
+        feed[target] = fraction
+        feed["N2"] = 1 - sum(feed.values())
+        cfg = dict(mechanism="gri30.yaml", temperatures_k=[1000, 2000], target_species=target,
+                   pressure_pa=101325., gas_mole_fractions=feed)
+        low, high = run({"cantera_gas": cfg})["conditions"]
+        k = gas.species_index(target)
+        nu = (gas.product_stoich_coeffs - gas.reactant_stoich_coeffs)[k]
+        for row in (low, high):
+            gas.TPX = row["temperature_k"], cfg["pressure_pa"], feed
+            net = nu * gas.net_rates_of_progress
+            f, r = nu * gas.forward_rates_of_progress, -nu * gas.reverse_rates_of_progress
+            assert row["leaders"] == dict(net_sink=np.argmin(net), net_source=np.argmax(net),
+                                          production=np.argmax(np.maximum(f, r)),
+                                          consumption=np.argmax(np.maximum(-f, -r)))
+            visible = {p["reaction_index"]: p["net"] for p in row["contributions"]}
+            assert set(low["leaders"].values()) | set(high["leaders"].values()) <= visible.keys()
+            assert len(visible) + row["omitted_count"] == np.count_nonzero(nu)
+            assert visible == pytest.approx({i: net[i] for i in visible})
+        if target == "H":
+            assert all(p["net"] > 0 for p in high["contributions"][:10])
+            assert high["leaders"]["net_sink"] == 52
+        else:
+            assert low["leaders"]["net_sink"] == high["leaders"]["net_source"] == 115
