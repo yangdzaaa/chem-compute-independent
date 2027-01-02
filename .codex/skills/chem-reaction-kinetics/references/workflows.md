@@ -55,7 +55,14 @@ increase gives 26.255 kJ/mol. Resolve blocked rows before exporting to a fresh p
 
 Give barriers, solvation and controls distinct evidence labels. Reusing one label
 across those roles gives `REVIEW` and `ambiguous_evidence_roles`. A barrier
-with explicit saddle mode evidence needs exactly one imaginary mode. Check
+with explicit saddle mode evidence needs exactly one imaginary mode. A
+reviewed barrier estimate need not derive from a TS log. When using a TS log,
+keep the selected `parsed.optimization_completed` and
+`parsed.imaginary_frequency_count` plus the corresponding `irc` result from
+`irc_endpoints`. Check `barrier_issues` for incomplete optimization and
+unmatched endpoints. One imaginary frequency alone cannot verify that the two
+IRC directions reach the intended minima. Review the atom mapping, endpoint
+structures and original log before deciding whether to recalculate. Check
 `invalid_barrier_modes`, `identity_issues` and `unverified_evidence` before using
 the inventory. To test shared reference withdrawal, repeat `path-evidence` with
 the completed C node and a second hypothesis named alternative using the same

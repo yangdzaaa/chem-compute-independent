@@ -96,7 +96,9 @@ def tools() -> list[ToolSpec]:
                             "description": "Name states and references for each pathway. Use distinct evidence "
                             "labels for barriers, solvation and experimental controls. Each requires "
                             "verified=true and a nonblank evidence_ref. A label can serve the same role "
-                            "in several hypotheses.",
+                            "in several hypotheses. For a TS log include completed optimization, a "
+                            "single imaginary frequency and the matched bidirectional irc receipt. "
+                            "Inspect barrier_issues before requesting new evidence.",
                             "required": ["name", "required_labels"],
                             "properties": {
                                 "name": {"type": "string", "minLength": 1},
@@ -672,6 +674,49 @@ def reaction_profile_energy_table(arguments: JsonDict) -> JsonDict:
     )
 
 
+def _barrier_issues(node: JsonDict) -> list[str]:
+    """A reviewed estimate need not be a TS log. Check supplied saddle evidence together."""
+    from chem_compute_campaign.free_energy_checks import reaction_source_layers
+
+    layers = reaction_source_layers(node)
+    modes = [layer[key] for layer in layers for key in ("imaginary_modes", "imaginary_frequency_count")
+             if key in layer]
+    optimization = [layer[key] for layer in layers for key in ("optimization_completed", "optimization_converged")
+                    if key in layer]
+    paths = [layer["irc"] for layer in layers if "irc" in layer]
+    issues = []
+    if any(type(n) is not int or n != 1 for n in modes) or any(
+        layer.get("invalid_frequency_count") for layer in layers
+    ):
+        issues.append("invalid_barrier_modes")
+    saddle_record = bool(paths or (modes and optimization)) or any(
+        "imaginary_frequency_count" in layer or "optimization_completed" in layer for layer in layers
+    )
+    if saddle_record and not modes:
+        issues.append("missing_barrier_modes")
+    if (saddle_record and not optimization) or any(done is not True for done in optimization):
+        issues.append("optimization_completion_unverified")
+    if saddle_record and not paths:
+        issues.append("irc_not_supplied")
+    for path in paths:
+        if not isinstance(path, dict):
+            issues.append("irc_not_matched")
+            continue
+        blockers = path.get("blockers", [])
+        if path.get("status") != "matched" or not isinstance(blockers, list) or blockers:
+            issues.append("irc_not_matched")
+            if isinstance(blockers, list):
+                issues.extend(reason for reason in blockers if isinstance(reason, str) and reason)
+            continue
+        assignment = path.get("assignment")
+        if assignment not in (
+            {"forward": "reactant", "reverse": "product"},
+            {"forward": "product", "reverse": "reactant"},
+        ) or any(path.get(key, assignment) != assignment for key in ("expected_assignment", "observed_assignment")):
+            issues.append("irc_endpoint_assignment_unverified")
+    return list(dict.fromkeys(issues))
+
+
 def reaction_profile_missing_nodes(arguments: JsonDict) -> JsonDict:
     from chem_compute_campaign.free_energy_checks import reaction_source_layers
 
@@ -746,14 +791,9 @@ def reaction_profile_missing_nodes(arguments: JsonDict) -> JsonDict:
             for label in hypothesis.get(field) or []:
                 roles.setdefault(label, set()).add(field)
     ambiguous = {label: sorted(fields) for label, fields in roles.items() if len(fields) > 1}
-    # Existing barrier estimates need not have modes. A claimed saddle with
-    # explicit mode evidence must not silently pass as a minimum or vice versa.
-    invalid_saddles = {
-        label for label, fields in roles.items()
-        if "barriers" in fields and label in by_label and any(
-            "imaginary_modes" in layer and (type(layer["imaginary_modes"]) is not int or layer["imaginary_modes"] != 1)
-            for layer in reaction_source_layers(by_label[label])
-        )
+    barrier_issues = {
+        label: issues for label, fields in roles.items()
+        if "barriers" in fields and label in by_label and (issues := _barrier_issues(by_label[label]))
     }
     for hypothesis in arguments.get("hypotheses", []):
         name = hypothesis["name"]
@@ -773,7 +813,7 @@ def reaction_profile_missing_nodes(arguments: JsonDict) -> JsonDict:
         for field in ("barriers", "solvation", "controls"):
             expected = list(dict.fromkeys(hypothesis.get(field) or []))
             absent = [label for label in expected if label not in verified or label in ambiguous
-                      or (field == "barriers" and label in invalid_saddles)]
+                      or (field == "barriers" and label in barrier_issues)]
             review[field] = {
                 "status": "not_specified"
                 if not expected
@@ -865,7 +905,10 @@ def reaction_profile_missing_nodes(arguments: JsonDict) -> JsonDict:
             ],
             "unverified_evidence": evidence_gaps,
             "ambiguous_evidence_roles": ambiguous,
-            "invalid_barrier_modes": sorted(invalid_saddles),
+            "barrier_issues": barrier_issues,
+            "invalid_barrier_modes": sorted(
+                label for label, issues in barrier_issues.items() if "invalid_barrier_modes" in issues
+            ),
             "excluded_nodes": sorted(unusable),
             "identity_issues": {
                 label: reason for label in sorted(unusable)

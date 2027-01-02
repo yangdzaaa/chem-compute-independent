@@ -404,3 +404,46 @@ def test_missing_branch_barrier_is_distinct_from_unverified_results_and_controls
     assert not final["distinct_barrier_priority"] and not final["distinct_node_priority"]
     assert final["unverified_evidence"] == {"S": ["path", "relay"], "C": ["path", "relay"]}
     assert final["status"] == "REVIEW" and final["mechanism"] == "not_evaluated"
+
+
+def test_one_imaginary_mode_does_not_verify_optimization_or_irc(invoke):
+    from chem_compute_gaussian.toolkit import parse_gaussian_text
+
+    doc = pathways()
+    doc["hypotheses"].append(dict(doc["hypotheses"][0], name="other", barriers=["estimate"]))
+    doc["nodes"].append(dict(label="estimate", verified=True, evidence_ref="reviewed estimate"))
+    ts = next(r for r in doc["nodes"] if r["label"] == "TS")
+    assignment = dict(forward="product", reverse="reactant")
+    matched = dict(status="matched", assignment=assignment, blockers=[])
+
+    def log(completed):
+        text = ("#p HF/STO-3G Opt=(TS,CalcFC) Freq\n-----\n Charge = 0 Multiplicity = 1\n"
+                " SCF Done: E(RHF) = -10.01 A.U.\n"
+                + (" Optimization completed.\n Stationary point found.\n" if completed else "")
+                + " Frequencies -- -512.2 109.0 222.1\n Normal termination of Gaussian 16\n")
+        parsed = parse_gaussian_text(text)
+        assert parsed["imaginary_frequency_count"] == 1 and parsed["optimization_completed"] is completed
+        return parsed
+
+    ts.update(imaginary_modes=1, parsed=log(True), irc=matched)
+    assert invoke(MISSING, doc)["status"] == "PASS"
+    for update, reason in (
+        (dict(parsed=log(False)), "optimization_completion_unverified"),
+        (dict(parsed=dict(log(True), imaginary_frequency_count=2)), "invalid_barrier_modes"),
+        (dict(irc=dict(status="blocked", observed_assignment=assignment,
+                       blockers=["irc_endpoint_assignment_mismatch"])), "irc_endpoint_assignment_mismatch"),
+        (dict(irc=dict(matched, assignment=dict(forward="product", reverse="product"))),
+         "irc_endpoint_assignment_unverified"),
+        (dict(irc=None), "irc_not_matched"),
+        (dict(source={"selected_frame": {"optimization_completed": False}}), "optimization_completion_unverified"),
+    ):
+        request = deepcopy(doc)
+        next(r for r in request["nodes"] if r["label"] == "TS").update(update)
+        result = invoke(MISSING, request)
+        assert result["status"] == "REVIEW" and reason in result["barrier_issues"]["TS"]
+        assert result["unverified_evidence"] == {"TS": ["path"]}
+        review = result["hypotheses"][0]["review"]["barriers"]
+        assert review["supplied_for_review"] == ["TS"] and not review["not_supplied"]
+        assert not result["distinct_barrier_priority"]
+    del ts["irc"]
+    assert invoke(MISSING, doc)["barrier_issues"] == {"TS": ["irc_not_supplied"]}
