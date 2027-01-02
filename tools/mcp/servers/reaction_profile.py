@@ -765,8 +765,11 @@ def _barrier_issues(node: JsonDict) -> list[str]:
     paths = [layer["irc"] for layer in layers if "irc" in layer]
     issues = []
     for layer in layers:
-        if layer.get("reason") == "explicit_single_point_source_required":
-            issues.append("explicit_single_point_source_required")
+        refinement_issue = layer.get("reason") in (
+            "explicit_single_point_source_required", "single_point_geometry_mismatch",
+        )
+        if refinement_issue:
+            issues.append(layer["reason"])
         if "imaginary_modes" not in layer:
             continue
         if not (isinstance(layer["imaginary_modes"], list) and layer.get("stationary_identity")
@@ -785,7 +788,7 @@ def _barrier_issues(node: JsonDict) -> list[str]:
             modes.append(1)
         if layer.get("status") == "used":
             optimization.append(True)
-        elif layer.get("reason") != "explicit_single_point_source_required":
+        elif not refinement_issue:
             issues.append("molecular_stationary_record_unverified")
     if any(type(n) is not int or n != 1 for n in modes) or any(
         layer.get("invalid_frequency_count") for layer in layers

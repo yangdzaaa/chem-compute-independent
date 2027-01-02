@@ -801,6 +801,33 @@ def test_molecular_pair_and_film_birth_death_use_their_own_directions(run):
     assert reference["expected_reservoir_count"] == pytest.approx(0.25)
 
 
+def test_same_irc_and_stationary_identity_cannot_accelerate_a_channel_twice(run):
+    from test_campaign_molecular_kinetics import model
+
+    data = model()
+    report = data["molecular"]
+    saddle = report["conformers"][-1]
+    saddle["stationary_identity"] = "a" * 64
+    records = saddle["irc"]["records"]
+    for index, name in enumerate(("forward", "reverse"), 4):
+        records[name] = dict(sha256=str(index) * 64, segment=dict(segment_index=0))
+    original = run(data)
+    second = deepcopy(saddle)
+    second.update(species="TS-B", sha256="b" * 64)
+    report["conformers"].append(second)
+    report["ensembles"]["TS-B"] = deepcopy(report["ensembles"]["TS"])
+    report["reactions"].append(dict(report["reactions"][0], ts="TS-B"))
+    run(data, "duplicate_stationary_irc_channel:TS:TS-B")
+    other = second["irc"]["records"]
+    other["forward"], other["reverse"] = other["reverse"], other["forward"]
+    run(data, "duplicate_stationary_irc_channel:TS:TS-B")
+    second["stationary_identity"] = "c" * 64
+    other["forward"]["sha256"] = "d" * 64
+    other["reverse"]["sha256"] = "e" * 64
+    distinct = run(data)
+    assert len(distinct["rates"]) == 2 and distinct["rates"][0] == original["rates"][0]
+
+
 def test_molecular_consumer_checks_signed_modes_and_segment_identity(run):
     from test_campaign_molecular_kinetics import model
 

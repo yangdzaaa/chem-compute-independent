@@ -519,6 +519,10 @@ def test_stationary_mode_records_locate_only_missing_refinement(invoke):
                                               gate_status="PASS", handoff=handoff)))
         assert reply["status"] == "BLOCK" and not reply["required_followups"]
         assert reply["caveats"][0].endswith(":explicit_single_point_source_required:TS-B[0]")
+    b["reason"] = "single_point_geometry_mismatch"
+    wrong = invoke(MISSING, dict(nodes=nodes, hypotheses=paths))
+    assert wrong["barrier_issues"] == {"TS-B": ["single_point_geometry_mismatch"]}
+    assert wrong["unverified_evidence"] == inventory["unverified_evidence"]
     del a["status"]
     assert "molecular_stationary_record_unverified" in invoke(
         MISSING, dict(nodes=nodes, hypotheses=paths))["barrier_issues"]["TS-A"]

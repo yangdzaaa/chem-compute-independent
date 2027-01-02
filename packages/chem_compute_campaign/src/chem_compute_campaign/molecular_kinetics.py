@@ -812,6 +812,7 @@ def molecular_transient(data, *, validate_only=False):
     generator = np.zeros((len(idx), len(idx)))
     rates = []
     saddles = set()
+    saddle_origins = {}
     for r in report["reactions"]:
         _check_source(r)
         if (
@@ -867,6 +868,21 @@ def molecular_transient(data, *, validate_only=False):
                 endpoints[side] = matched
             if check_isotopes:
                 _check_isotope_path(row["irc"], row, endpoints, sources)
+            # A different SP correction or label is not an independent path.
+            # Require an exact positive match, never infer duplication from
+            # shared endpoints, an empirical formula or equal energies.
+            identity = row.get("stationary_identity")
+            records = row["irc"]["records"]
+            if identity and "forward" in records and "reverse" in records:
+                origins = [
+                    (records[key].get("sha256"), records[key].get("segment", {}).get("segment_index"))
+                    for key in ("forward", "reverse", "reactant", "product")
+                ]
+                if all(digest and type(index) is int for digest, index in origins):
+                    key = (identity, tuple(sorted(origins[:2])), tuple(sorted(origins[2:])))
+                    previous = saddle_origins.setdefault(key, ts)
+                    if previous != ts:
+                        raise ValueError(f"duplicate_stationary_irc_channel:{previous}:{ts}")
         fwd, rev = [(energies[ts] - energies[n]) * EH / elementary_charge for n in (a, b)]
         for field, value in (
             ("forward_barrier", fwd),
