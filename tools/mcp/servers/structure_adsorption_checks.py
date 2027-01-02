@@ -159,6 +159,15 @@ def _endpoint_reference(arguments: JsonDict, atom_count: int) -> JsonDict:
     if not isinstance(paths, dict) or set(reference) - {"paths_by_structure", "same_order", "target_indices"}:
         raise ValueError("invalid_endpoint_reference_map")
     path = paths.get(arguments["structure_path"])
+    if isinstance(path, dict):
+        from chem_compute_ml.candidate_eligibility import is_identifier
+
+        if set(reference) != {"paths_by_structure"} or set(path) - {"path", "candidate_id", "target_indices"}:
+            raise ValueError("conflicting_endpoint_reference_map")
+        if not is_identifier(path.get("candidate_id")):
+            raise ValueError("endpoint_reference_requires_candidate_id")
+        reference = path
+        path = reference.get("path")
     if not isinstance(path, str) or not path.strip():
         raise ValueError("endpoint_reference_path_missing")
     if reference.get("same_order") is True and "target_indices" not in reference:
@@ -928,11 +937,30 @@ def structure_adsorption_batch_preflight(arguments: JsonDict) -> JsonDict:
             "count": 0,
             "results": [],
         }
-    for raw_path in arguments["structure_paths"]:
+    # Count IDs only for the requested paths, including repeated path entries.
+    reference = arguments.get("reference")
+    refs = reference.get("paths_by_structure") if isinstance(reference, dict) else None
+    bindings = [
+        refs.get(str(path)) if isinstance(refs, dict) else None
+        for path in arguments["structure_paths"]
+    ]
+    counts = Counter(
+        row["candidate_id"] for row in bindings
+        if isinstance(row, dict) and isinstance(row.get("candidate_id"), str)
+    )
+    for raw_path, binding in zip(arguments["structure_paths"], bindings, strict=True):
         item_args = dict(arguments)
         item_args["structure_path"] = str(raw_path)
         item_args.pop("structure_paths", None)
-        results.append(structure_adsorption_preflight(item_args))
+        row = structure_adsorption_preflight(item_args)
+        if isinstance(binding, dict) and isinstance(binding.get("candidate_id"), str):
+            key = binding["candidate_id"]
+            row["candidate_id"] = key
+            if counts[key] > 1:
+                row["status"] = "invalid"
+                row["problems"].append("duplicate_endpoint_candidate_id")
+                row.pop("initial_frame", None)
+        results.append(row)
     policy = arguments.get("adsorption", {})
     for key in ("symprec_A", "slab_symprec_A"):
         if key not in policy:

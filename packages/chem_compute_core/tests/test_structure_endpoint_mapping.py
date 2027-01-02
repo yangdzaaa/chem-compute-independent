@@ -291,6 +291,40 @@ def test_same_bidentate_endpoint_different_initial_contacts(tmp_path):
         for extra in ({"path": refs[paths[0]]}, {"target_indices": indices}):
             conflict = run(key, dict(args, reference={**args["reference"], **extra}))
             assert len(conflict["invalid_paths"]) == 2
+        # Same final geometry, two distinct origins. Reorder equal elements on
+        # just one row and ensure batch bindings match both individual calls.
+        swapped = str(tmp_path / "CONTCAR.reordered")
+        order = [1, 0, 2, 3, 6, 5, 4]
+        write(swapped, target[order], format="vasp", direct=True)
+        bindings = {
+            swapped: dict(candidate_id="rotated", path=refs[paths[1]], target_indices=order),
+            paths[0]: dict(candidate_id="retained", path=refs[paths[0]], target_indices=indices),
+        }
+        request = dict(
+            args, structure_paths=[paths[0], swapped], reference=dict(paths_by_structure=bindings),
+            initial_frame_pbc=[True, True, False],
+        )
+        mapped = run(key, request)["results"]
+        for item, path in zip(mapped, request["structure_paths"], strict=True):
+            ref = bindings[path]
+            solo = run("structure_adsorption_preflight", dict(
+                structure_path=path, adsorption=args["adsorption"], initial_frame_pbc=request["initial_frame_pbc"],
+                candidate_manifest_path=args["candidate_manifest_path"],
+                reference=dict(path=ref["path"], target_indices=ref["target_indices"]),
+            ))
+            assert item == dict(solo, candidate_id=ref["candidate_id"])
+            assert item["initial_frame"]["initial_atom_map"] == ref["target_indices"]
+        assert mapped[0]["initial_frame"]["initial_hash"] != mapped[1]["initial_frame"]["initial_hash"]
+        assert run(key, dict(request, structure_paths=[swapped, paths[0]]))["results"] == mapped[::-1]
+        bindings[swapped]["candidate_id"] = "retained"
+        for row in run(key, request)["results"]:
+            assert "duplicate_endpoint_candidate_id" in row["problems"]
+            assert row["status"] == "invalid" and "initial_frame" not in row
+        del bindings[swapped]["candidate_id"]
+        remaining, missing_id = run(key, request)["results"]
+        assert remaining == mapped[0]
+        assert "endpoint_reference_requires_candidate_id" in str(missing_id["problems"])
+        assert "initial_frame" not in missing_id
         first = refs.pop(paths[0])
         missing = run(key, args)
         assert missing["invalid_paths"] == [paths[0]]

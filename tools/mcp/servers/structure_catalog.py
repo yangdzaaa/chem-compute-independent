@@ -556,11 +556,29 @@ def geometry_tools(_handlers) -> list[ToolSpec]:
                             "Alternatively with candidate_manifest_path and adsorption, paths_by_structure "
                             "maps each exact structure_paths string to its initial POSCAR path. Specify "
                             "same_order=true only for unchanged row order, or a shared target_indices. "
+                            "For different orders, use {path, target_indices, candidate_id} per "
+                            "exact structure path instead of shared order. IDs must be unique, "
+                            "non-placeholder strings. Use each result's candidate_id with its initial_frame. "
                             "No fallback to shared path. Check each result's reference_path, endpoint_identity "
                             "and adsorption.fragment_contacts; geometry grouping cannot transfer labels."
                         ),
                         "properties": {
-                            "paths_by_structure": {"type": "object", "additionalProperties": {"type": "string"}},
+                            "paths_by_structure": {
+                                "type": "object",
+                                "additionalProperties": {
+                                    "oneOf": [
+                                        {"type": "string"},
+                                        {
+                                            "type": "object",
+                                            "properties": {
+                                                "path": {"type": "string"},
+                                                "target_indices": {"type": "array", "items": {"type": "integer"}},
+                                                "candidate_id": {"type": "string"},
+                                            },
+                                        },
+                                    ],
+                                },
+                            },
                             "same_order": {"type": "boolean"},
                         },
                     },
