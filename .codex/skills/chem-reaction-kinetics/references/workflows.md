@@ -2629,6 +2629,15 @@ Keep the parent prediction when handing off `temperature_comparison`: its `prove
 
 读 `faradaic.efficiency_fractions`（小数）：各项为 zFΔn/|Q|，按实际进料计总电子数，不按末步计。本例合计 60%，不是将已列产物电子当量归一成 100%。`charge_minus_signed_products_c` 是有符号差额；漏测、超额和净消耗查 `warnings`、`signed_fractions`，不截断、不把缺口分给某产物。负净量不报正 FE；不匹配或零电荷时保留原流量核算。
 
+<a id="batch-current"></a>
+### 换电位或电极面积后，比较 CO 和 H2 等产物的分电流与电流密度变化
+
+已有两份含电流曲线核算的回执，直接用下文 `--currents`。只有产物净量表和 A 或 mA 电流表时，先查批次输入，再按下文两表格式逐条件读回，并分别保存完整结果。
+
+```json mcp=chem_compute_campaign_plan_followups case=batch-current-schema
+{"task":{"task_family":"microkinetics","schema":"flow_review"}}
+```
+
 **恒电位批次电解：仅有净产物量和同次总电荷。** 不填反应物、入口/出口流量或稳态，按批次 ID 选取一个电极、同一电流方向的记录。以下合成示例中 CO 初始已有 3 µmol，终量 23 µmol，表中只填净增 20；若初量、补加或取样损失未知，不能拿终量代替净量。空白或缺行表示缺测，不是 0。每次批次电量按 C 只计一次。
 
 ```csv

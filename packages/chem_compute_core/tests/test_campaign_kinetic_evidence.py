@@ -1467,7 +1467,12 @@ def test_batch_net_amounts_discovery_and_two_table_schema(run):
         assert "法拉第效率" in card["description"] and "schema=flow_review" in card["description"]
     other = run.call("chem_compute_list_tools", query="怎么根据电流曲线测电池容量?")
     assert TOOL not in {hit["name"] for hit in other["tools"]}
-    schema = run.call(TOOL, task=dict(task_family="microkinetics", schema="flow_review"))["schema"]["$defs"]
+    comparison = run.call("chem_compute_list_tools", query="电极面积变大后 CO 和 H2 分电流怎么比较?")
+    assert comparison["tools"][0]["name"] == TOOL
+    detail = run.call("chem_compute_list_tools", server="compute", tool=TOOL, detail="full")["tools"][0]
+    assert "scripts/check_batch_windows.py --currents" in detail["description"]
+    schema = run.call(TOOL, **skill_example("chem-reaction-kinetics", TOOL, case="batch-current-schema"))["schema"]["$defs"]
+    assert "ElectrodeArea" in schema
     assert "net_amount,unit" in schema["TableCharge"]["description"]
     assert "time_s,current,current_unit" in schema["CurrentTrace"]["description"]
 
