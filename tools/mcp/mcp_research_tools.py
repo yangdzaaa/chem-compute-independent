@@ -1237,6 +1237,10 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                 "summary_request": {"operation": "output_summaries", "parameters": {
                     "sources": list(routes.values()), "include_thermal_sources": True, "imaginary_review": True,
                 }},
+                **({"candidate_template": {
+                    "operation": "reaction_free_energies", "engine": "gaussian",
+                    "parameters": {"reactions": [dict(label="candidate", candidate_only=True)]},
+                }} if next(iter(routes.values()))["engine"] == "gaussian" else {}),
                 "next_action": (
                     "先调 summary_request 按 thermal_source 固定各段。核实两个独立反应物及计量,不要把另一构象或"
                     "预反应复合物算作第二个反应物。核实原子、同位素和电荷守恒、自旋面、同法同介质及优化收敛。"
@@ -1244,6 +1248,9 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                     "仅当 A+B 各一份独立分子且条件一致时,候选差为 G(TS)-G(A)-G(B),分子数变化为 -1;"
                     "理想气体从 1 atm 换到 1 M 时净减 RT ln(c°RT/p°),不重复校正,不代表溶剂化。"
                     "核实完整频率、极小值无虚频、候选恰一支目标虚频,查 imaginary_review 的位移方向。"
+                    "有 candidate_template 时明确方法、基组、介质、temperature_k、reference 和 target。"
+                    "用 thermal_source 补 species (各单一驻点、明确单位权重),在 reactions[0] 填 reactants 计量与 ts 物种名。"
+                    "仅看 candidate_gibbs_difference;路径仍 blocked。"
                     "补查双向 IRC、两端优化极小值及与目标反应物和产物的对应;缺连接性不报已验证活化自由能。"
                 ),
             }

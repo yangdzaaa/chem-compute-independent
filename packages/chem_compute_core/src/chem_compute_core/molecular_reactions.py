@@ -691,6 +691,44 @@ def _irc_sides(
     return bindings
 
 
+def _same_stationary_route(members):
+    # Only ignore job type, never dispersion, solvent or other model options.
+    routes = {" ".join(re.sub(r"(?i)(?<!\S)(?:opt(?:ts|=ts|=\(ts,calcfc\))?|freq)(?!\S)",
+                              "", r["route"]).casefold().split()) for r in members}
+    return len(routes) == 1
+
+
+def _candidate_gibbs(left, ts, conformers):
+    """A + B -> candidate only. No product, IRC, path degeneracies or ensemble weights."""
+    names = [*left, ts]
+    members = [r for name in names for r in conformers if r["species"] == name]
+    if (sum(left.values()) != 2 or ts in left or [r["species"] for r in members] != names
+            or any(r["status"] != "used" for r in members[:-1])
+            or members[-1].get("reason") != "ts_irc_missing"):
+        raise ValueError("two_reactant_molecules_and_one_unlinked_saddle_required")
+    saddle = members[-1]
+    if (not _same_stationary_route(members)
+            or len({r["stationary_identity"] for r in members}) != len(names)
+            or any(r["energy_scope"] != "molecular" or r["degeneracy"] != 1 or r["qh_shift_hartree"]
+                   or any(k in r for k in ("fragments", "single_point", "optimization", "integrated_rotor",
+                                             "external_rotor", "quasi_rrho_printed")) for r in members)):
+        raise ValueError("independent_same_model_unit_weight_stationary_records_required")
+    # In units of twice the spin, a combined spin must be accessible by coupling A and B.
+    u, v = [r["state"][1] - 1 for r in members[:-1] for _ in range(left[r["species"]])]
+    if saddle["state"][1] - 1 not in range(abs(u - v), u + v + 1, 2):
+        raise ValueError("incompatible_reactant_and_candidate_spins")
+    terms = [dict(species=r["species"], coefficient=1 if r is saddle else -left[r["species"]],
+                  printed_g_hartree=r["printed_g_hartree"], path=r["path"], sha256=r["sha256"],
+                  segment_index=r["segment_index"]) for r in members]
+    raw = math.fsum(t["coefficient"] * t["printed_g_hartree"] for t in terms)
+    shift = -saddle["standard_shift_hartree"]  # one candidate minus two separated molecules
+    return dict(terms=terms, ts=ts, molecule_count_change=-1, imaginary_cm1=saddle["imaginary_cm1"],
+                printed_difference_hartree=raw, included_standard_shift_kj_mol=shift * KJ,
+                candidate_minus_reactants_kj_mol=(raw + shift) * KJ,
+                connectivity_verified=False, mode_direction_verified=False,
+                limitation="Conditional stationary Gibbs difference only; not a verified activation barrier.")
+
+
 def _candidate_differences(row, left, right, ts, conformers):
     """No IRC: expose only like-for-like stationary electronic readings, not a barrier."""
     if list(left.values()) != [1] or list(right.values()) != [1]:
@@ -705,10 +743,7 @@ def _candidate_differences(row, left, right, ts, conformers):
                    or any(k in r for k in ("fragments", "single_point", "optimization")) for r in members)
             or len({r["stationary_identity"] for r in members}) != 3):
         return
-    # Only ignore job type, never dispersion, solvent or other model options.
-    routes = {" ".join(re.sub(r"(?i)(?<!\S)(?:opt(?:ts|=ts|=\(ts,calcfc\))?|freq)(?!\S)",
-                              "", r["route"]).casefold().split()) for r in members}
-    if len(routes) != 1:
+    if not _same_stationary_route(members):
         return
     row["candidate_electronic_differences"] = dict(
         connectivity_verified=False, ts=ts, imaginary_cm1=saddle["imaginary_cm1"],
@@ -721,10 +756,11 @@ def _candidate_differences(row, left, right, ts, conformers):
 
 
 def _reaction(row, reaction, species, ensembles, conformers):
+    candidate = reaction.get("candidate_only") is True
     check_isotopes = any(
         "isotope_masses_amu" in species[name]
         for name in set(reaction["reactants"])
-        | set(reaction["products"])
+        | set(reaction.get("products", {}))
         | ({reaction["ts"]} if "ts" in reaction else set())
     )
 
@@ -751,8 +787,17 @@ def _reaction(row, reaction, species, ensembles, conformers):
             energy.append(count * ensembles[name]["g_hartree"])
         return atoms, charge, math.fsum(energy)
 
-    left, right = reaction["reactants"], reaction["products"]
+    left = reaction["reactants"]
     atoms, charge, a = side(left)
+    if candidate:
+        ts = reaction["ts"]
+        if (species[ts]["role"] != "ts" or species[ts]["charge"] != charge
+                or inventory(species[ts]) != atoms):
+            raise ValueError("ts_unavailable_or_unbalanced")
+        row["candidate_gibbs_difference"] = _candidate_gibbs(left, ts, conformers)
+        row["reason"] = "ts_irc_missing"
+        return
+    right = reaction["products"]
     atoms2, charge2, b = side(right)
     if atoms != atoms2 or charge != charge2:
         raise ValueError("reaction_not_balanced")
@@ -1755,13 +1800,22 @@ def reaction_batch(engine, version, p, source, reader, *, resolve_task=None):
     for reaction in p.get("reactions", []):
         row = {"label": reaction["label"], "status": "blocked"}
         try:
-            row["balance"] = _molecular_terms(reaction, species, ensembles)
+            if reaction.get("candidate_only") is True:
+                if (set(reaction) != {"label", "reactants", "ts", "candidate_only"} or engine != "gaussian"
+                        or not isinstance(reaction["reactants"], dict) or not isinstance(reaction["ts"], str)):
+                    raise ValueError("gaussian_candidate_requires_only_reactants_and_ts")
+            else:
+                row["balance"] = _molecular_terms(reaction, species, ensembles)
             if "exchange" in reaction:
                 _exchange(row, reaction, p, ensembles, conformers)
             else:
                 _reaction(row, reaction, species, ensembles, conformers)
+            if "candidate_gibbs_difference" in row:
+                row["candidate_gibbs_difference"].update(
+                    temperature_k=temperature, reference=p["reference"], target=p["target"],
+                )
             # A rejected equation retains its inputs, not evaluated signed contributions.
-            for term in row["balance"]["terms"]:
+            for term in row.get("balance", {}).get("terms", []):
                 coefficient = term["signed_coefficient"]
                 if "g_hartree" in term:
                     term.update(signed_g_hartree=coefficient * term["g_hartree"],

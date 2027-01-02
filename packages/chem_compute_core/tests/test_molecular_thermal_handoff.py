@@ -12279,6 +12279,42 @@ def test_two_reactants_activation_inventory_without_product_or_path(analysis):
     saddle, first, second = [t["sum_electronic_thermal_gibbs_hartree"] for t in tables]
     assert saddle - first - second == pytest.approx(.04)
     assert -standard_shift_hartree(298.15, "1atm", "1M") * KJ == pytest.approx(-7.9259, abs=.001)
+    request = review["candidate_template"]
+    params = request["parameters"]
+    params.update(method="HF", basis="def2-SVP", environment="gas", temperature_k=298.15,
+                  reference="1atm", target="1M", species={})
+    reaction, = params["reactions"]
+    reaction.update(reactants={"OH": 1, "H2": 1}, ts="candidate")
+
+    def replay():
+        names = {"a.log": "candidate", "b.log": "H2", "c.log": "OH"}
+        for row in rows:
+            geo = row["evidence"]["geometry"]
+            name = names[row["path"]]
+            params["species"][name] = dict(
+                role="ts" if name == "candidate" else "minimum", atomnos=geo["atomnos"],
+                charge=geo["state"][0], multiplicity=geo["state"][1],
+                conformers=[dict(**row["thermal_source"], degeneracy=1)])
+        result = call(**request)
+        entry, = result["reactions"]
+        assert result["status"] == entry["status"] == "blocked"
+        assert not {"delta_g_kj_mol", "forward_barrier_kj_mol", "reverse_barrier_kj_mol"} & entry.keys()
+        return entry
+
+    checked = replay()
+    assert checked["reason"] == "ts_irc_missing", checked
+    difference = checked["candidate_gibbs_difference"]
+    assert not difference["connectivity_verified"] and not difference["mode_direction_verified"]
+    assert difference["molecule_count_change"] == -1
+    assert difference["temperature_k"] == 298.15 and difference["reference"] == "1atm" and difference["target"] == "1M"
+    assert difference["candidate_minus_reactants_kj_mol"] == pytest.approx(.04 * KJ - 7.92587)
+    assert {r["sha256"] for r in rows} == {t["sha256"] for t in difference["terms"]}
+    params["target"] = "1atm"
+    assert replay()["candidate_gibbs_difference"]["candidate_minus_reactants_kj_mol"] == pytest.approx(.04 * KJ)
+    reaction["reactants"] = {"H2": 2}
+    assert "candidate_gibbs_difference" not in replay()
+    reaction["reactants"] = {"H2": 1, "OH": 1}
     (root / "b.log").write_text(log(h2, 1, "4400", -1.11, -1.10).replace("298.15", "320.00"))
     rows = call(**review["summary_request"])["rows"]
     assert [r["evidence"]["thermochemistry"]["temperature_kelvin"] for r in rows] == [298.15, 320, 298.15]
+    assert "candidate_gibbs_difference" not in replay()
