@@ -1659,6 +1659,8 @@ Before recovery, use `inspect_engine_run` to audit a literal CP2K input or expli
 }
 ```
 
+只剩 QE 输入和 stdout 时，先查 `log.version`、`log.path` 和 `log.whole_file_sha256`，缺 UPF 仍可查看版本。若另存有同次运行的 `data-file-schema.xml`，在上述请求指定 `qe_xml_path` 和 `log_mode="full"`。只读 `qe_version_review` 区分 stdout 的 PWSCF 头与 XML 的 `general_info/creator`，不把 `xml_format` 当作引擎版本。计算类型、终止时间与已评估能量序列相符才对照两个版本。单源、截断、无法对应或超出核对上限时不判一致；显式冲突请核对原文件。即使版本相符，也不能替代缺失的 `version.log`、`version.err` 或证明原可执行文件身份。
+
 If inspection reports missing copies, reconcile their literal names and add the matching files. On version or output identity conflicts, recover the matching output and rerun inspection. For QE restart preserve the original compatible `.save` contents and check the restart requirements and parallel layout of that QE version. Recover each finished stdout separately and use supported `step_offset` and `time_offset_fs` to join verified trajectory segments. For CP2K recover the matching restart file, position and companion outputs. Ingest the supported formats to check SCF and geometry before selecting frames or binding labels.
 
 For `engine_log_middle_not_inspected`, rerun the same request on stable stdout with `log_mode="full"`. This streams the file and returns `whole_file_sha256` and the scanned byte count. A fatal marker anywhere in the scanned lines blocks inspection even if a termination marker follows it. For repeated headers, split stdout by run before reinspection. For conflicting QE pseudopotential filenames, recover the stdout and artifact copies from the same execution and verify the label list. Incomplete trailing lines contribute to the digest and provide no termination evidence.

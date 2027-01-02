@@ -136,3 +136,45 @@ def test_cp2k_restart_dependency_and_version_are_explicit(tmp_path):
             ]
 
     asyncio.run(run())
+
+
+def test_qe_version_requires_corresponding_run_not_just_equal_creator(tmp_path):
+    project = tmp_path.resolve()
+    (project / "aimd.in").write_text(_INPUT.replace("'MODE'", "'relax'"))
+    (project / "stdout.log").write_text(
+        "     Program PWSCF v.6.7MaX\n"
+        "!    total energy              =     -2.00000000 Ry\n"
+        "!    total energy              =     -2.10000000 Ry\n"
+        "   This run was terminated on:   9:58: 5   2Jan2027\n   JOB DONE.\n"
+    )
+    creator = '<creator NAME="PWSCF" VERSION="6.7MaX"/>'
+    xml = f"""<q:espresso xmlns:q="urn:qes" Units="Hartree atomic units">
+    <general_info><xml_format NAME="QEXSD" VERSION="20.04.20"/>{creator}
+    <created DATE=" 2Jan2027" TIME=" 9:58: 5"/></general_info>
+    <input><control_variables><calculation>relax</calculation></control_variables></input>
+    <step><total_energy><etot>-1</etot></total_energy></step>
+    <step><total_energy><etot>-1.05</etot></total_energy></step>
+    <status>0</status></q:espresso>"""
+
+    async def run():
+        async with _router(project) as client:
+            for data, check, version in (
+                (xml, "matched", "6.7MaX"),
+                (xml.replace("6.7MaX", "7.4.1"), "conflict", "7.4.1"),
+                (xml.replace("2Jan", "3Jan"), "unverified", "6.7MaX"),
+                (xml.replace("-1.05", "-1.01"), "unverified", "6.7MaX"),
+                (xml.replace(creator, ""), "unverified", None),
+                (xml[:150], "unverified", None),
+            ):
+                (project / "data.xml").write_text(data)
+                payload = await _call(client, project, "inspect_engine_run", engine="qe", input_path="aimd.in",
+                                      output_path="stdout.log", qe_xml_path="data.xml")
+                row = payload["result"]
+                review = row["qe_version_review"]
+                assert review["check"] == check and review.get("xml_version") == version
+                assert review["xml_sha256"] == hashlib.sha256(data.encode()).hexdigest()
+                assert row["log"]["version"] == "6.7MaX" and not row["files_written"]
+                assert "declared_input_artifacts_missing" in row["blockers"]
+                assert ("qe_xml_version_conflict" in row["blockers"]) == (check == "conflict")
+
+    asyncio.run(run())

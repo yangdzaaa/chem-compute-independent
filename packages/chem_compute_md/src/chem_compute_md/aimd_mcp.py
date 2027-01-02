@@ -70,6 +70,10 @@ class EngineRunInspection(BaseModel):
     model_config = Request.model_config
 
     operation: Literal["inspect_engine_run"]
+    qe_xml_path: PathText | None = Field(
+        default=None, description="Optional project-local QE data-file-schema.xml for creator version "
+                                  "inspection. Use full stdout for a paired check; no checkpoint restoration.",
+    )
     engine: Literal["cp2k", "qe"]
     input_path: PathText
     output_path: PathText | None = None
@@ -1024,6 +1028,7 @@ def _execute(operation, paths, store):
             {name: paths.file(path) for name, path in operation.artifacts.items()},
             operation.expected_version,
             log_mode=operation.log_mode,
+            qe_xml_path=paths.file(operation.qe_xml_path) if operation.qe_xml_path is not None else None,
         )
 
     if isinstance(operation, RingPolymer):

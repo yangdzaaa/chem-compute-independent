@@ -2,7 +2,7 @@
 
 import hashlib
 import re
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 
 from .aimd_cp2k_input import input_evidence as cp2k_input
 from .aimd_cp2k_input import thermostat_matches
@@ -154,7 +154,70 @@ def _log(engine, path, log_mode, *, review=None):
     )
 
 
-def inspect_engine_run(engine, input_path, output_path, dependencies, expected_version, *, log_mode="excerpt"):
+def _qe_xml_version(path, calculation, log):
+    """Crosscheck native headers only on a corroborated run, not by filename or version."""
+    from .aimd_pwscf import MAX_PW_IMAGES, MAX_PW_OUTPUT_BYTES
+    from .aimd_qe_checkpoint import MAX_XML_BYTES, parse_qe_xml
+
+    result = dict(
+        check="unverified", xml_path=str(path), xml_source="general_info/creator[@NAME='PWSCF']/@VERSION",
+        stdout_source="Program PWSCF v. header", stdout_version=log["version"] if log else None,
+        scope="Native version observations only. Not executable identity, receipt integrity or convergence.",
+    )
+    stamp = _fingerprint(path)
+    with path.open("rb") as handle:
+        raw = handle.read(MAX_XML_BYTES + 1)
+    if _fingerprint(path) != stamp or len(raw) != stamp[2] or len(raw) > MAX_XML_BYTES:
+        return result | dict(reason="xml_changed_or_over_limit")
+    result["xml_sha256"] = hashlib.sha256(raw).hexdigest()
+    try:
+        # QEXSD 20.04.20 uses status even for relax; never treat it as a process exit code.
+        root, _ = parse_qe_xml(raw, single_point=True)
+    except ValueError:
+        return result | dict(reason="incomplete_or_unsupported_xml")
+    creators = root.findall("general_info/creator")
+    if (len(creators) != 1 or creators[0].get("NAME") != "PWSCF"
+            or not re.fullmatch(r"[a-zA-Z0-9_.+-]{1,64}", creators[0].get("VERSION", "").strip())):
+        return result | dict(reason="no_unique_pwscf_creator")
+    result["xml_version"] = creators[0].get("VERSION").strip()
+    if not log:
+        return result | dict(reason="xml_only")
+    if (log["state"] != "termination_seen" or not log["version"] or log["excerpt_only"]
+            or log["file_bytes"] > MAX_PW_OUTPUT_BYTES):
+        return result | dict(reason="requires_one_complete_bounded_stdout")
+    if root.findtext("input/control_variables/calculation", "").strip() != calculation:
+        return result | dict(reason="calculation_not_matched")
+    # Re-use the stdout digest. Only the bounded, opt-in comparison needs a second pass.
+    with Path(log["path"]).open("rb") as handle:
+        data = handle.read(MAX_PW_OUTPUT_BYTES + 1)
+    if hashlib.sha256(data).hexdigest() != log["whole_file_sha256"]:
+        raise ValueError("engine stdout changed during XML inspection")
+    text = data.decode("utf-8")
+    endings = re.findall(r"(?m)^ *This run was terminated on: *(.+)$", text)
+    created = root.findall("general_info/created")
+    if len(endings) != 1 or len(created) != 1 or "".join(endings[0].split()) != "".join(
+        (created[0].get("TIME", "") + created[0].get("DATE", "")).split()
+    ):
+        return result | dict(reason="termination_stamp_not_matched")
+    # PWscf prints eight decimals in Ry. For relax, XML output may be the next
+    # trial geometry, so compare the evaluated steps, not the final output block.
+    printed = re.findall(r"(?m)^ *! +total energy += +([-+0-9.]+) +Ry *\r?$", text)
+    frames = root.findall("output" if calculation == "scf" else "step")
+    try:
+        matched = (0 < len(printed) == len(frames) <= MAX_PW_IMAGES and
+                   root.get("Units") == "Hartree atomic units" and all(
+                       abs(float(value) - 2 * float(frame.findtext("total_energy/etot", ""))) <= 5.1e-9
+                       for value, frame in zip(printed, frames, strict=True)))
+    except ValueError:
+        matched = False
+    if not matched:
+        return result | dict(reason="energy_trace_not_matched")
+    return result | dict(check="matched" if log["version"] == result["xml_version"] else "conflict",
+                         pairing="calculation_termination_stamp_and_energy_trace", evaluated_steps=len(frames))
+
+
+def inspect_engine_run(engine, input_path, output_path, dependencies, expected_version, *,
+                       log_mode="excerpt", qe_xml_path=None):
     input_receipt, input_stamp, _ = _receipt(input_path)
     if engine == "cp2k":
         metadata = cp2k_input(input_path)
@@ -232,6 +295,14 @@ def inspect_engine_run(engine, input_path, output_path, dependencies, expected_v
             and len(log["reported_pseudopotential_filenames"]) != len(metadata["pseudopotentials"])
         ):
             blockers.append("qe_output_pseudopotential_evidence_incomplete")
+    extra = {}
+    if qe_xml_path is not None:
+        if engine != "qe":
+            raise ValueError("qe_xml_path is only for QE inspection")
+        versions = _qe_xml_version(qe_xml_path, metadata["calculation"], log)
+        extra["qe_version_review"] = versions
+        if versions["check"] != "matched":
+            blockers.append("qe_xml_version_" + versions["check"])
     if _fingerprint(input_path) != input_stamp or any(
         _fingerprint(path) != records[str(path)][1] for path in dependencies.values()
     ):
@@ -251,6 +322,7 @@ def inspect_engine_run(engine, input_path, output_path, dependencies, expected_v
             else "digests_of_explicit_local_copies_native_log_names_only"
         ),
         evidence_scope="input_and_log_inspection_without_execution",
+        **extra,
     )
 
 
