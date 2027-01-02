@@ -344,3 +344,42 @@ def test_step_question_does_not_assume_an_electrode_or_a_hydrogen_source():
     assert step.needs_information == ["che_profile_required"]
     assert "氢库" in step.clarification_requests[0].question
     assert not step.steps
+
+
+def test_archived_h_adsorption_is_one_che_analysis(tmp_path):
+    from test_clean_support_profile import clean_path
+
+    inputs = clean_path(tmp_path)
+    inputs.pop("project_root")
+    inputs["states"].pop()
+    del inputs["reference_stoichiometry"]["H2*"]
+    profile = inputs["che_profile"]
+    del profile["counts"]["H2*"]
+    profile["pathways"].pop()
+    profile["pathways"][0]["steps"].pop()
+    goal = "我有清洁金属面、吸氢面和 H₂ 的旧输出,想按位点比较不同电位下的氢吸附自由能"
+    env = dict(CHEM_COMPUTE_PROJECT_ROOT=str(tmp_path), CHEM_COMPUTE_EVIDENCE_ROOT=str(tmp_path / "ev"))
+    with start_mcp_server("compute", env_overrides=env) as proc:
+        initialize_mcp(proc)
+
+        def call(i, query, data, execute=False):
+            return call_mcp_tool(proc, "chem_compute_research_orchestrate", dict(
+                project_root=str(tmp_path), research_question=query, execute=execute,
+                available_resources={"free_energy": data},
+            ), i)
+
+        result = call(2, goal, inputs, True)
+        assert result["status"] == "completed" and not result["side_effects_executed"]
+        assert [s["tool_name"] for s in result["plan"]["steps"]] == ["chem_compute_project_free_energy"]
+        energy = result["completed_steps"][0]["result"]
+        assert energy["rows"][0]["delta_static_ev"] == pytest.approx(-.2)
+        che = energy["che_profile"]
+        assert che["series"][0]["pathways"][0]["net_delta_g_ev"] == pytest.approx(.06)
+        assert not che["kinetics_evaluated"]
+        missing = deepcopy(inputs)
+        del missing["states"][0]["delta_frequency_ev"]
+        response = call(3, "已有吸氢面旧档,比较各位点不同电位下的吸附自由能", missing, True)
+        assert "delta_frequency_ev" in response["clarification_requests"][0]["question"]
+        assert not response.get("completed_steps")
+        for i, suffix in enumerate(("并新建模型", "还要重算", "并提交任务", "并比较动力学速率"), 4):
+            assert call(i, goal + suffix, inputs)["plan"]["research_task_kind"] != "che_free_energy"

@@ -28,6 +28,7 @@ from chem_compute_campaign.autonomous_models import (
 from chem_compute_campaign.autonomous_tool_steps import (
     _EXECUTABLE_TASK_FAMILIES,
     _PROJECT_OPERATIONS,
+    _archived_h_adsorption,
     _cantera_window_step,
     _che_path_goal,
     _che_route_speed_review,
@@ -128,7 +129,12 @@ def build_autonomous_research_plan(
             _barrier_gap_goal(request.research_question) or _che_step_gap_goal(request.research_question)
             or _che_route_speed_review(request)
         )
-        if gap or ((generic or reaction_only) and _che_path_goal(request.research_question)):
+        archived_h = (
+            question.target_system.get("research_task_kind") == "surface_adsorption"
+            and set(question.target_system.get("requested_task_kinds") or []) <= {"surface_adsorption", "thermochemistry"}
+            and _archived_h_adsorption(request)
+        )
+        if gap or archived_h or ((generic or reaction_only) and _che_path_goal(request.research_question)):
             question = question.model_copy(update={
                 "target_system": {"research_task_kind": "che_free_energy", "system_class": "electrochemistry"},
                 "normalized_question": ("CHE path barrier evidence gaps, not rates" if gap else

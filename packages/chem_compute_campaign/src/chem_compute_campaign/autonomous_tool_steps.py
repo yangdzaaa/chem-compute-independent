@@ -270,9 +270,30 @@ def _che_route_speed_review(request: AutonomousResearchRequest) -> bool:
             )))
 
 
+def _archived_h_adsorption(request: AutonomousResearchRequest) -> bool:
+    """Bind an existing hydrogen adsorption table, not a new surface calculation."""
+    data = request.available_resources.get("free_energy")
+    if not isinstance(data, dict) or not isinstance(data.get("che_profile"), dict):
+        return False
+    states = data.get("states")
+    if not isinstance(states, list) or not any(
+        isinstance(s, dict) and s.get("net_formula") == "H" and s.get("vasp_static") for s in states
+    ):
+        return False
+    goal = request.research_question.casefold()
+    return bool(
+        re.search(r"已有|现有|旧(?:档|输出|数据|结果)|归档|保存的", goal)
+        and re.search(r"吸氢|氢吸附|吸附氢|δg[_ ]?h", goal)
+        and re.search(r"电位(?!能)|(?<![a-z])(?:rhe|she)(?![a-z])", goal)
+        and re.search(r"自由能|δg[_ ]?h", goal)
+        and not re.search(r"建模|搭建|构建|建一?个|搭模型|生成|新建|优化|弛豫|[重补再]算|重新|再计算|计算频率|跑|提交|运行|"
+                          r"恒电位|静电位|势垒|过渡态|速率|动力学|更快|选择性|(?:不要|不用|不使用|不采用)\s*che", goal)
+    )
+
+
 def _che_step_missing(request: AutonomousResearchRequest) -> list[str]:
     """Clarify a requested reaction, never infer a step from the order of plotted states."""
-    if not _che_route_speed_review(request) and not any(
+    if not (_che_route_speed_review(request) or _archived_h_adsorption(request)) and not any(
         check(request.research_question) for check in (_che_step_goal, _che_path_goal, _che_step_gap_goal)
     ):
         return []
