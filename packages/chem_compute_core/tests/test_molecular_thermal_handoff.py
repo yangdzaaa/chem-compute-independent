@@ -12087,3 +12087,53 @@ def test_research_composite_review_requires_explicit_single_point_and_model(anal
     assert review()["reason"] == "single_point_source_revision_mismatch"
     member["single_point"] = inspect()[point.name, 0]["thermal_source"]
     assert review()["reason"] == "single_point_geometry_mismatch"
+
+
+def test_single_media_folder_reviews_printed_gaps_without_inventing_exit_codes(analysis):
+    from pathlib import Path
+
+    root, call = analysis
+    folder = root / "archived"
+    folder.mkdir()
+    fixtures = Path(__file__).parent / "fixtures/pyscf"
+    # Neither lexicographic pairing nor reading the names gives the gas/solution correspondence.
+    for i, key in enumerate(("cis-ddcosmo", "trans", "cis", "trans-ddcosmo")):
+        (folder / f"{i}.txt").write_bytes((fixtures / f"{key}.txt").read_bytes())
+    (folder / "notes.txt").write_text("unrelated text\n")
+    (folder / "older").mkdir()
+    (folder / "older/extra.txt").write_bytes((folder / "0.txt").read_bytes())
+
+    def ask():
+        result = call(tool="chem_compute_research_orchestrate", research_question="水里会改变两个构象的稳定顺序吗?",
+                      available_resources=dict(local_outputs={"folder": folder.name}))
+        assert not result["side_effects_executed"] and not result["plan"]["steps"]
+        return result.get("analysis_handoff", {})
+
+    handoff = ask()
+    assert not handoff["population_inferred"] and "优化与频率" in handoff["next_action"]
+    assert {p["path"] for p in handoff["independent_sources"].values()} == {f"archived/{i}.txt" for i in range(4)}
+    args = handoff["geometry_template"]
+    args["parameters"].update(smiles="C(O)=O", rmsd_angstrom=.1, symmetry_aware=True)
+    proposal = call(**args)["single_point_review"]
+    assert proposal["status"] == "review_source_candidates" and "gas_comparison" not in proposal
+    printed = proposal["printed_gap_preview"]
+    assert not printed["exit_codes_verified"] and not printed["scientifically_qualified"]
+    assert not printed["thermal_corrections_applied"] and not printed["population_inferred"]
+    assert printed["electronic_model"]["epsilon"] == 78.4
+    assert printed["gas_second_minus_first_kj_mol"] == pytest.approx(25.648858)
+    assert printed["solvent_second_minus_first_kj_mol"] == pytest.approx(9.811042)
+    assert printed["solvent_minus_gas_gap_kj_mol"] == pytest.approx(-15.837815)
+    pairs = [(r["gas_point"]["path"], r["path"]) for r in printed["observations"]]
+    assert pairs == [("archived/1.txt", "archived/3.txt"), ("archived/2.txt", "archived/0.txt")]
+    args["parameters"]["single_point_review"] = proposal["review_template"]
+    assert call(**args)["blockers"] == ["pyscf_actual_exit_code_required"]
+
+    # One different dielectric is not a second point on a common solvent model.
+    source = folder / "0.txt"
+    source.write_text(source.read_text().replace("eps = 78.4", "eps = 40.0"))
+    args = ask()["geometry_template"]
+    args["parameters"].update(smiles="C(O)=O", rmsd_angstrom=.1, symmetry_aware=True)
+    mismatch = call(**args)["single_point_review"]
+    assert mismatch["status"] == "unresolved" and "printed_gap_preview" not in mismatch
+    (folder / "extra.txt").write_bytes(source.read_bytes())
+    assert not ask()

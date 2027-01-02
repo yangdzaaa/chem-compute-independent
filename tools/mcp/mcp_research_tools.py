@@ -159,10 +159,14 @@ def _gas_workload_handoff(scope: JsonDict, engine: str | None, *, inventory: boo
 
 
 def _read_solvent_receipt(files, path):
-    if not isinstance(path, str) or not path.lower().endswith((".log", ".out")):
+    if not isinstance(path, str) or not path.lower().endswith((".log", ".out", ".txt")):
         raise ValueError("local_solvent_log_required")
     try:
         with files.open_binary(path) as stream:
+            if path.lower().endswith(".txt"):
+                if not re.match(rb"PySCF version [\w.+-]+\r?\n", stream.read(128)):
+                    raise ValueError("pyscf_text_log_required")
+                stream.seek(0)
             raw = stream.read(16 * 1024 * 1024 + 1)
     except (ValueError, OSError) as exc:
         raise ValueError("local_solvent_log_unreadable") from exc
@@ -437,14 +441,19 @@ def _archived_media_review(scope, sources):
         for path in sources.values():
             if not isinstance(path, str) or not Path(path).parts or Path(path).is_absolute() or ".." in Path(path).parts:
                 return None
-            if path.lower().endswith((".log", ".out")):
+            if path.lower().endswith((".log", ".out", ".txt")):
                 paths.append(path)
             else:
                 children = [item["path"] for item in files.list(path)
-                            if item["type"] == "file" and item["path"].lower().endswith((".log", ".out"))]
-                if not children:
+                            if item["type"] == "file" and item["path"].lower().endswith((".log", ".out", ".txt"))]
+                if not children or len(children) > 32:
                     return None
-                paths.extend(sorted(children))
+                for child in sorted(children):
+                    if child.lower().endswith(".txt"):
+                        with files.open_binary(child) as stream:
+                            if not re.match(rb"PySCF version [\w.+-]+\r?\n", stream.read(128)):
+                                continue
+                    paths.append(child)
         if len(paths) != 4 or len(set(map(Path, paths))) != 4:
             return None
         pins, frames, conditions = {}, [], {}
@@ -482,8 +491,10 @@ def _archived_media_review(scope, sources):
         "仅识别两份 RHF 与两份 ddCOSMORHF 打印条件,尚未核实同一物种、几何与水介电常数。"
         "在 geometry_template 补独立 smiles、rmsd_angstrom 和必要的 atom_maps。"
         "按 gas_frame_sources 顺序读两帧,用 single_point_review 按打印几何匹配,不按文件顺序认领。"
+        "printed_gap_preview 仅为打印值,未验证运行成功。先核实输入来源与水介电常数。"
         "核实运行回执后在 review_template 各来源补实际 exit_code,替换 single_point_review 复读 gas_comparison。"
         "比较同方向的第二帧减第一帧固定几何电子能差,不沿用气相热修正,不是水中自由能或布居。"
+        "求溶液平衡比例先查同一水模型下各构象优化与频率,只补缺项,核实极小值、去重、简并度、同温与标准态。"
     )
     return result
 
@@ -581,7 +592,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                 "materials_or_structure_source", "quantum_output_source_scope_conflict",
                 "execution_route_unavailable:conformer_reuse", "two_distinct_local_conformer_logs_required",
             }
-            and re.search(r"气相|\bgas[- ]phase\b", question)
+            and (_water_order_review(question) or re.search(r"气相|\bgas[- ]phase\b", question))
             and re.search(r"水中|水相|水里|水溶液|\b(?:water|aqueous)\b", question)
             and re.search(r"顺序|排序|次序|\b(?:order|ranking)\b", question)
             and not re.search(r"自由能|布居|比例|频率|峰位|红外|拉曼|gibbs|population|free energy|文件顺序|"

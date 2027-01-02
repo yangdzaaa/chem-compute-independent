@@ -331,6 +331,7 @@ def _propose_ddcosmo_sources(preview, outputs, read):
     if any(not r.get("pyscf_start") or r["pyscf_start"]["spin"] != 0 for r in rows):
         raise ValueError("closed_shell_pyscf_start_required")
     matches, sources, gases = [], {}, {}
+    printed = {}
     for pin in outputs:
         if not isinstance(pin, dict) or set(pin) != {"path", "expected_sha256"}:
             raise ValueError("pinned_pyscf_log_required")
@@ -355,6 +356,7 @@ def _propose_ddcosmo_sources(preview, outputs, read):
                 raise
             candidates.append(dict(frame_index=row["frame_index"], candidate_id=row["candidate_id"],
                                    version=parsed["version"]))
+            printed[digest] = parsed
         matches.append(dict(**pin, printed_model=model, candidates=candidates))
         if len(candidates) == 1:
             (gases if gas else sources)[candidates[0]["candidate_id"]] = pin
@@ -368,6 +370,23 @@ def _propose_ddcosmo_sources(preview, outputs, read):
         template = dict(selection=selection, electronic_model=solvents[0], sources=sources)
         if gases:
             template["gas_sources"] = gases
+        if "gas_frame_sources" in preview and len(printed) == len(outputs) == 4:
+            # These are readings from four uniquely matched logs, not verified job receipts.
+            observations = []
+            for row in rows:
+                key = row["candidate_id"]
+                gas, solvent = gases[key], sources[key]
+                observations.append(dict(frame_index=row["frame_index"], candidate_id=key,
+                                         **solvent, **printed[solvent["expected_sha256"]],
+                                         gas_point={**gas, **printed[gas["expected_sha256"]]}))
+            a, b = observations
+            if a["gas_point"]["scf_conv_tol"] == b["gas_point"]["scf_conv_tol"]:
+                result["printed_gap_preview"] = dict(
+                    **_gas_comparison(selection["frame_indices"], _gap(a["gas_point"], b["gas_point"]), _gap(a, b)),
+                    observations=observations, electronic_model=solvents[0], exit_codes_verified=False,
+                    quantity="printed_fixed_geometry_electronic_energy_only", thermal_corrections_applied=False,
+                    scientifically_qualified=False,
+                )
         result.update(status="review_source_candidates", review_template=template,
                       next_action="verify_origin_model_and_add_actual_exit_code_to_each_source_before_replay")
     else:
@@ -491,7 +510,7 @@ def gas_pair_preview(source_path, params, review, read):
     lines = []
     for pin in pins:
         if (not isinstance(pin, dict) or set(pin) != {"path", "expected_sha256"}
-                or not isinstance(pin["path"], str) or not pin["path"].lower().endswith((".log", ".out"))
+                or not isinstance(pin["path"], str) or not pin["path"].lower().endswith((".log", ".out", ".txt"))
                 or pin not in bound):
             raise ValueError("pinned_pyscf_gas_pair_review_required")
         raw, digest = read(pin["path"])
@@ -515,6 +534,19 @@ def gas_pair_preview(source_path, params, review, read):
         raise ValueError("two_distinct_gas_representatives_required")
     return dict(status="ok", result=dict(**metadata, status="complete", engine="pyscf", candidates=rows,
                                          gas_frame_sources=pins, derived_xyz_sha256=digest, scientifically_qualified=False))
+
+
+def _gap(first, second):
+    return (second["energy_hartree"] - first["energy_hartree"]) * _JMOL / 1000
+
+
+def _gas_comparison(indices, gap, solvent):
+    return dict(
+        frame_indices=indices, gas_second_minus_first_kj_mol=gap,
+        solvent_second_minus_first_kj_mol=solvent, solvent_minus_gas_gap_kj_mol=solvent-gap,
+        population_inferred=False,
+        next_action="verify_phase_specific_minima_frequencies_degeneracy_temperature_and_standard_states",
+    )
 
 
 def solvent_pair(preview, policy, read):
@@ -566,19 +598,13 @@ def solvent_pair(preview, policy, read):
             raise ValueError("same_version_pyscf_outputs_required")
         if first["sha256"] == second["sha256"] or first["scf_conv_tol"] != second["scf_conv_tol"]:
             raise ValueError("independent_same_tolerance_gas_points_required")
-        report["gas_second_minus_first_kj_mol"] = (second["energy_hartree"] - first["energy_hartree"]) * _JMOL / 1000
+        report["gas_second_minus_first_kj_mol"] = _gap(first, second)
     if len(receipts) == 2:
         if a["version"] != b["version"] or a["sha256"] == b["sha256"]:
             raise ValueError("independent_same_version_pyscf_outputs_required")
-        report.update(status="complete", second_minus_first_kj_mol=(
-            b["energy_hartree"] - a["energy_hartree"]) * _JMOL / 1000)
+        report.update(status="complete", second_minus_first_kj_mol=_gap(a, b))
         if gas:
-            gap = report["gas_second_minus_first_kj_mol"]
-            solvent = report["second_minus_first_kj_mol"]
-            report["gas_comparison"] = dict(
-                frame_indices=indices, gas_second_minus_first_kj_mol=gap,
-                solvent_second_minus_first_kj_mol=solvent, solvent_minus_gas_gap_kj_mol=solvent-gap,
-                population_inferred=False,
-                next_action="verify_phase_specific_minima_frequencies_degeneracy_temperature_and_standard_states",
+            report["gas_comparison"] = _gas_comparison(
+                indices, report["gas_second_minus_first_kj_mol"], report["second_minus_first_kj_mol"],
             )
     return report
