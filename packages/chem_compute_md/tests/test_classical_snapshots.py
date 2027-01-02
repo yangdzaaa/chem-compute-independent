@@ -426,3 +426,21 @@ def test_find_initial_water_return(router):
         assert names(question)[0] == TOOL
     for unrelated in ("阳离子的氧化态怎么确定\uff1f", "访客离开后又回来了\uff1f", "离子离子"):
         assert TOOL not in names(unrelated)
+
+
+def test_find_hydrogen_threshold_and_archived_pair(router):
+    from mcp_router_catalog import chem_compute_list_tools
+
+    def names(query):
+        return [row["name"] for row in chem_compute_list_tools(dict(query=query))["tools"]]
+
+    for query in (
+        "这对水的氢键断了\uff0c是刚好过了几何阈值\uff0c还是相互作用能变了很多\uff1f",
+        "水分子间的氢键变了\uff0c能对照前后两帧的单点能吗\uff1f",
+        "从存档回看水对的相互作用能",
+        "氢键驻留",
+        "md_frozen_pair",
+    ):
+        assert names(query)[0] == TOOL
+    for query in ("催化剂和表面的相互作用能怎么求\uff1f", "氢键氢键", "前后两个季度的用水量差多少\uff1f"):
+        assert TOOL not in names(query)
