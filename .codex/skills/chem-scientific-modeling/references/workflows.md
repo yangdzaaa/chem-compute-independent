@@ -247,7 +247,20 @@ SD 吸附物的 `mapped_adsorbate.source_ctab_atoms` 按输入顺序列出同位
    交件前把同名副本交回同一份清单预检。对每个选中编号要求恰好一个匹配的合格行；再按用户选定的顺序取回，不能直接用批次返回顺序。位点名查原清单的 `candidates[manifest_index].site_type`，用 `adsorption.contacts` 核实际接触行，不从文件名猜。两份桥位副本即使都为 `ok`，编号 `[1,1]` 也不能交作 `[0,1]`；列出缺少的 0 和重复的 1，等核对原件，不自动补位。
 
 2. **逐项保留来源。** 对照清单的 `constraint_verification.poscar_sha256`（带 `sha256:` 前缀）、预检的 `source_poscar_sha256` 和实际文件字节。保存每项的清单摘要、原编号、`atom_identity_map_sha256`、`adsorbate_indices`、`selective_dynamics.frozen_direct_axes`、输入摘要与交件路径。例中 27 Cu 后 O、H 为 27、28，底层 0–8 三轴冻结；按实际 POSCAR 读回，不套用示例编号。不得用丢失约束的普通 XYZ 替换，或把居中预览摘要当原件摘要。
-3. **区别计划和运行。** 按 [MLIP 受控批次说明](../../chem-ml-real-compute-runbook/SKILL.md#controlled-mlip-manifest)，在已授权的目标范围内用 `mlip_prepare_batch_manifest`，按上述映射传 `structures`（目标端绝对路径列表）、新 `manifest_path`、`model`、`weight_ref`、`operation="relax_short"`、`steps`、`fmax`。此接口不上传本地文件；v1 清单只按路径列结构，不含上述原编号和逐项摘要。目标文件仍需逐项核验。权重、环境或输入未核时只看 `dry_run=true` 的计划，不提交。`result.status="dry_run"` 且 `remote_execution=null` 时，即使生命周期显示 `prepared` 也不代表已写清单或运行模型。真实准备后另核 `task_count` 和 `manifest_sha256`；后者是 MLIP 清单摘要，不是结构清单或各 POSCAR 的摘要。
+3. **路径与文件摘要同步排序。** `mlip_prepare_batch_manifest` 不上传本地文件。用已核验的同一份清单和预选行，按目标路径映射生成两列参数，不手录摘要。例中用户选择 `[1,0]`，两列均为桥位在前、顶位在后。保留原编号对照表；MLIP 的 `structure_index_zero_based=0` 此时指原编号 1。下例 `rows` 是原 POSCAR 的预检结果行，`manifest_sha` 是已核对的建模清单摘要，`target_paths` 按原编号给出目标端绝对路径。
+
+   ```python
+   selected = []
+   for i in [1, 0]:
+       row, = [r for r in rows if r["status"] == "ok"
+               and r.get("candidate_manifest_sha256") == manifest_sha
+               and r.get("manifest_index") == i]  # 缺失或重复即停
+       selected.append((target_paths[i], row["source_poscar_sha256"]))
+   batch_inputs = {"structures": [path for path, _ in selected],
+                   "structure_sha256": [sha for _, sha in selected]}
+   ```
+
+4. **区别计划和运行。** 按 [MLIP 受控批次说明](../../chem-ml-real-compute-runbook/SKILL.md#controlled-mlip-manifest)，在已授权的目标范围内给上述两列补新 `manifest_path`、`model`、`weight_ref`、`operation="relax_short"`、`steps`、`fmax`。逐项摘要为完整原件的 64 位小写十六进制；省略 `structure_sha256` 不会自动绑定输入。权重、环境或输入未核时只看 `dry_run=true` 计划，不提交。此时不读目标字节；即使生命周期显示 `prepared` 也不代表已写清单或运行模型。实际准备后查 `structure_sha256_checked=true` 和 `task_count`，重开时传回 `manifest_sha256`，这是 MLIP 清单摘要，不是建模清单或 POSCAR 的摘要。
 
 ## 本地读回已回收的 MLIP 预优化
 
