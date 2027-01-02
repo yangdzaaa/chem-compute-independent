@@ -1763,6 +1763,26 @@ def test_batch_net_amounts_one_trace_split_at_measured_sample(run):
         assert source["source_ref"]["current_sha256"] == sha256(trace.read_bytes()).hexdigest()
         assert source["point_sources"]["window-2"]["missing"]
         assert len(source["point_sources"]) == 4
+    replay = runpy.run_path(str(ROOT / ".codex/skills/chem-reaction-kinetics/scripts/check_batch_windows.py"))["replay_plot"]
+    archive, reply = run.project_root / "fe.plot.json", run.project_root / "reply.json"
+    saved = partial["sample_plots"]["fe"]["document"]
+    archive.write_text(json.dumps(saved))
+
+    def verify():
+        reply.write_text(json.dumps(run.call(TOOL, **replay(archive))))
+        return replay(archive, reply)
+
+    assert verify()["status"] == "matched"
+    altered = deepcopy(saved)
+    altered["datasets"][0]["points"][0]["y"] = 0
+    archive.write_text(json.dumps(altered))
+    changed = verify()
+    assert changed["status"] == "figure_differs" and not changed["points_match"] and changed["evidence_matches"]
+    archive.write_text(json.dumps(saved))
+    current = trace.read_text()
+    trace.write_text(current.replace("200,-20", "200,-25"))
+    assert verify()["status"] == "current_changed"
+    trace.write_text(current)
     assert partial["flow_table"]["missing_concentration_records"] == [4]
     assert partial["faradaic"]["reason"] == "no_measured_net_amounts"
     windows = partial["flow_table"]["sample_intervals"]["windows"]
@@ -1774,6 +1794,7 @@ def test_batch_net_amounts_one_trace_split_at_measured_sample(run):
         assert windows[i]["efficiency_fractions"] == rows[i]["efficiency_fractions"]
     assert not windows[3]["cumulative_net_amounts_mol"]
     sheet.write_text(original.replace("refill,800,1,1", "refill,800,1,"))
+    assert verify()["status"] == "liquid_changed" and json.loads(archive.read_text()) == saved
     windows = run(data)["flow_table"]["sample_intervals"]["windows"]
     assert windows[:3] == rows[:3] and windows[3]["inventory_umol"]["HCOO-"]["refilled"] is None
     sheet.write_text(original.replace("sample,600,1,2.2", "sample,600,1,invalid"))

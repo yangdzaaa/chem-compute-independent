@@ -7,7 +7,7 @@ import json
 import math
 import re
 import sys
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 
 def require(ok, reason):
@@ -311,9 +311,66 @@ def compare_currents(first, second, *other_pair, proofs=(None, None)):
                 scope="window_mean_magnitudes_only_no_assignment_of_charge_gap_or_cause")
 
 
+def replay_plot(path, response=None):
+    """Prepare a pinned flow_review, or compare a fresh MCP reply. Never open paths from the plot."""
+    from chem_compute_core.scientific_plot import ScientificPlot
+
+    raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    doc = ScientificPlot.model_validate(raw.get("document", raw))
+    dataset, = doc.datasets
+    metric = dataset.dataset_id
+    require(metric in {"net_rate", "fe"} and doc.figure_id.startswith(f"liquid-{metric}-"),
+            "expected a liquid sample plot")
+    source = dataset.source
+    context = source.analysis_input_identity["electrolysis"]
+    ref = source.source_ref
+    trace, cfg = context["current_trace"], context["faradaic"]
+    require(context["species"] == ref["species"] and context["condition_id"] == ref["condition_id"]
+            and cfg["condition_id"] == context["condition_id"], "inconsistent plot source")
+    for key, table in (("liquid", context), ("current", trace)):
+        file = PureWindowsPath(table["path"])
+        require(not file.anchor and ".." not in file.parts and file.suffix.lower() == ".csv",
+                "expected project-relative CSV references")
+        require(table["sha256"] == ref[key + "_sha256"] and re.fullmatch("[0-9a-f]{64}", table["sha256"]),
+                f"inconsistent {key} source digest")
+    task_id = "verify-" + doc.identity()
+    if response is None:
+        handoff = dict(
+            model="flow_review", mode="batch_net_amounts", unit="umol", source=context["source"],
+            boundary=context["boundary"], products=list(cfg["electron_equivalents"]),
+            flow_table=dict(path=context["path"], sha256=context["sha256"], condition_id=ref["condition_id"],
+                            liquid_inventory=context["liquid_inventory"], split_sample_s="all",
+                            sample_plot_species=ref["species"],
+                            current_trace={k: trace[k] for k in ("path", "sha256", "polarity", "alignment_source")}),
+            faradaic=dict(charge_from="flow_table", **{k: cfg[k] for k in (
+                "amount_basis", "amount_source", "electron_source", "electron_equivalents", "electrode_area") if k in cfg}),
+        )
+        return dict(task=dict(task_id=task_id, task_family="microkinetics", gate_status="PASS", handoff=handoff))
+
+    reply = json.loads(Path(response).read_text(encoding="utf-8"))
+    require(reply["task_id"] == task_id, "expected the flow_review response for this archived figure")
+    result = dict(archived_identity=doc.identity(), archived_source=ref, scope="compared_with_supplied_reply_only")
+    if reply["status"] != "ok":
+        issues = reply.get("caveats", [])
+        reasons = {"flow_table_sha256_mismatch": "liquid_changed", "current_trace_sha256_mismatch": "current_changed",
+                   "file_not_found": "source_missing"}
+        return dict(result, status=next((v for k, v in reasons.items() if k in issues), "unverified"), issues=issues)
+
+    record, = reply["required_followups"]
+    actual = record["sample_plots"][metric]
+    fresh = ScientificPlot.model_validate(actual["document"])
+    require(fresh.identity() == actual["figure_identity"] and fresh.datasets[0].source.source_ref == ref,
+            "unexpected replay source or figure identity")
+    return dict(result, status="matched" if doc.identity() == fresh.identity() else "figure_differs",
+                replay_identity=fresh.identity(), points_match=dataset.points == fresh.datasets[0].points,
+                evidence_matches=source == fresh.datasets[0].source)
+
+
 if __name__ == "__main__":
     try:
-        if len(sys.argv) == 9 and sys.argv[1] == "--currents" and sys.argv[6] == "--disjoint":
+        if len(sys.argv) in (3, 4) and sys.argv[1] == "--plot":
+            output = replay_plot(*sys.argv[2:])
+        elif len(sys.argv) == 9 and sys.argv[1] == "--currents" and sys.argv[6] == "--disjoint":
             proofs = [json.loads(Path(p).read_text(encoding="utf-8")) if p != "-" else None for p in sys.argv[7:]]
             output = compare_currents(*sys.argv[2:6], proofs=proofs)
         elif len(sys.argv) in (4, 6) and sys.argv[1] == "--currents":
@@ -325,7 +382,7 @@ if __name__ == "__main__":
         elif len(sys.argv) == 6 and sys.argv[1] != "--phases":
             output = check(*sys.argv[1:])
         else:
-            sys.exit("Expected liquid.csv current.csv early.json late.json whole.json OR --currents first.json second.json"
+            sys.exit("Expected --plot archive.plot.json [reply.json] OR liquid.csv current.csv early.json late.json whole.json OR --currents first.json second.json"
                      " OR --currents liquid1 gas1 liquid2 gas2 [--disjoint proof1 proof2] OR --phases liquid.json gas.json [--disjoint evidence.json]")
         print(json.dumps(output, ensure_ascii=False, allow_nan=False, indent=2))
     except PhaseOverlap as exc:

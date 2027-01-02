@@ -2761,6 +2761,29 @@ run1,cathode,HCOO-,final,600,9,3,-0.4,RHE,0,600
 
 分别把这两份原始 `document` 交给 `visualization_scientific_plot`（经 `chem_compute_call_tool`、`server="visualization"`），指定授权的 `project_root`、`operation="save"`，用不同 `path` 如 `rate.plot.json`、`fe.plot.json`。同路径用 `operation="load"` 重开，`operation="export",formats=["svg"]` 导出。保留 JSON：`datasets[0].source.source_ref` 含两表摘要，`analysis_input_identity.electrolysis` 留有工况和电子数来源，`point_sources` 一段一条，含原值、单位换算、取补液收支、电荷和警告。重开不重新校验原表或重算，不把同一次电解的时段当独立重复。
 
+<a id="verify-sample-plot"></a>
+### 这张分段图还是当前数据吗？核对电解速率、FE 图档与两份源表
+
+先用 `chem_compute_call_tool` 在授权项目重开旧图。它只说明图档可读，不说明数据仍有效。请替换路径：
+
+```json mcp=visualization_scientific_plot case=recorded-sample-plot
+{"server":"visualization","tool":"visualization_scientific_plot","arguments":{"project_root":"/path/to/project","operation":"load","path":"rate.plot.json"}}
+```
+
+在本 Skill 目录使用装有 Chem Compute 的 Python。以下命令只读取显式提供的文件，不自动访问图内路径。
+
+```sh
+python -B scripts/check_batch_windows.py --plot /path/to/project/rate.plot.json
+```
+
+脚本也接受上一步保存的 `result`。核对输出中的项目相对路径确为本次允许复核的两表后，将输出 JSON 原样作为 `chem_compute_campaign_plan_followups` 的参数在同一项目调用。保留两份 SHA256，不能去掉摘要或只看文件名；不要复用过去的回复。将**本次**完整返回另存为 `reply.json`，不要覆盖原图，再运行：
+
+```sh
+python -B scripts/check_batch_windows.py --plot /path/to/project/rate.plot.json reply.json
+```
+
+`matched` 表示和所给回执重建的图完全一致；`liquid_changed` / `current_changed` 表示相应表摘要已变（遇首个不符即停），`source_missing` 表示找不到源文件，不能据此判断表中数据；其他失败也不宣称已验证。两表相符但 `figure_differs` 时查 `points_match`、`evidence_matches`，区分端点变化与样式、标注或处理版本差异，不自动判定改动原因。旧图仍可作历史记录；只给 SVG、缺来源或无法确认回复时效均不足以验证当前数据。
+
 **哪段净生成最快，哪段 FE 最高？** 对同一产物分别从 `windows` 的 `window_mean_net_rates_mol_s` 和 `efficiency_fractions` 比较，报告各自的 `window_s`；零电荷时没有 FE，不能把仍能计算的库存变化归因于电流。净消耗保留负号，不当作生成；缺项和 `null` 不参加比较，有缺测只报告可核算段内的最高值。查看超额电荷等警告，不能用异常值推荐运行条件。
 
 仅在 `split_sample_s="all"` 时，取补液操作及体积完整但个别浓度空白，可查 `flow_table.missing_concentration_records` 和每段 `missing_products`。取样浓度缺失影响分界两侧，补液浓度缺失影响计入补液的时段；有完整起止库存的后续段仍可核算，但该物种累计量不从零重启。缺体积、非法数值或时间错位仍需先补正。

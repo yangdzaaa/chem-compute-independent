@@ -9,6 +9,7 @@ description: Design and execute reaction-kinetics models through Chem Compute, d
 
 只比较吸附自由能或限制电位时转[电催化](../chem-electrocatalysis/SKILL.md)。需要从势垒、速率或实验时间序列推断动力学时，先核对文末的守恒、参照和统计条件，再从[工作流](references/workflows.md)按以下标题选读，不必通读。
 
+- 已有分段图，要确认是否仍代表当前数据：查[两表与图档复核](references/workflows.md#verify-sample-plot)，用 `--plot` 从图档还原带摘要的原核算请求。
 - FE 降低但净生成速率不变，或电位、面积改变后需比较分电流和电流密度：查[工作流](references/workflows.md#batch-current)。已有两份批次回执或两组气液回执用 `--currents`，不必重做积分。
 - 液相取样、补液后的浓度与电流记录转法拉第效率：查[工作流](references/workflows.md#flow-basis)的 `liquid_inventory`，无需转录净量。
 - 已有反应器进出口流量、想核对论文选择性：查[流量与分母](references/workflows.md#flow-basis)。实测流量不是 Cantera 的界面速率。
