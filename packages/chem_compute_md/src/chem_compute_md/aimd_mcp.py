@@ -497,6 +497,10 @@ def _frame_page(frame, request):
     for key in keys:
         if frame.get(key) is not None:
             frame[key] = frame[key][request.atom_offset : end]
+    if review := frame.get("qe_relax_force_review"):
+        for key in ("if_pos", "projected_forces_ev_per_angstrom"):
+            if key in review:
+                review[key] = review[key][request.atom_offset : end]
     return frame
 
 

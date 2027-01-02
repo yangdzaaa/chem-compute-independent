@@ -1147,3 +1147,38 @@ def test_scf_replay_checks_printed_points_and_native_pseudo_digests(tmp_path):
             assert (await check())["blockers"] == ["qe_input_output_pseudopotential_digest_conflict"]
 
     asyncio.run(run())
+
+
+def test_qe_relax_frame_raw_and_projected_maxima_survive_paging(tmp_path):
+    output = _HEADER + _RESULTS.replace("-0.02000000", "-0.00100000") + "\n JOB DONE.\n"
+    (tmp_path / "scf.pwo").write_text(output)
+    spec = dict(format="qe_pw_output", path="scf.pwo", source_kind="synthetic")
+
+    async def run():
+        async with _router(tmp_path) as client:
+            for name, flags in [("masked", " 0 1 0"), ("unmarked", "")]:
+                inp = tmp_path / f"{name}.in"
+                deck = _INPUT.replace("MODE", "relax").replace("O 0.0 0.0 0.0", "O 0.0 0.0 0.0" + flags)
+                inp.write_text(deck)
+                db = name + ".db"
+                _ok(await _call(client, tmp_path, "ingest", store_path=db, execute=True,
+                                segments=[spec | dict(input_path=inp.name)]))
+                frame = _ok(await _call(client, tmp_path, "frame", store_path=db,
+                                        step=0, atom_limit=1))
+                assert frame["next_atom_offset"] == 1
+                raw, = frame["forces_ev_per_angstrom"]
+                assert raw[0] > 0
+                review = frame["qe_relax_force_review"]
+                assert review["raw_max"]["norm_ev_per_angstrom"] == pytest.approx(np.linalg.norm(raw))
+                if not flags:
+                    assert review["reason"] == "no_explicit_input_if_pos"
+                    assert "projected_max" not in review and "fully_free_max" not in review
+                    continue
+                assert review["if_pos"] == [[0, 1, 0]]
+                assert review["projected_forces_ev_per_angstrom"] == [[0, raw[1], 0]]
+                assert review["partially_free_atoms"] == review["fully_free_atoms"] == 1
+                assert review["fully_free_max"]["atom_index"] == 1
+                assert review["projected_max"] == dict(atom_index=0, norm_ev_per_angstrom=raw[1])
+                assert review["fully_free_max"]["norm_ev_per_angstrom"] < raw[1]
+
+    asyncio.run(run())

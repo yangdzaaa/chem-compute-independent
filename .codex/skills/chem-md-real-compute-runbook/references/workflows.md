@@ -1634,6 +1634,8 @@ Use native PWscf stdout with total energy in Ry, [Cartesian forces in Ry/au](htt
 
 After ingestion run `inspect` on `qe.db`. In `segments.items[i].companions.pwscf.input_metadata.sites`, look up each atom's `atom_types_1based` value in `species_labels_in_type_order` (type 2 means the second label, e.g. Fe2). Each `explicit_cartesian_if_pos` entry gives `atom_1based` and the x/y/z `if_pos` flags: 0 fixes that component, 1 permits motion. These are input constraints, not measured motion.
 
+**固定原子为何还有力？** 对配对输入的 QE `relax`，`md_analysis_aimd` 的 `frame.forces_ev_per_angstrom` 保留 stdout 原始力；固定位置并不要求该处势能梯度为零。看 `qe_relax_force_review` 的全帧原子力模长最大值：`raw_max` 含固定原子，`fully_free_max` 只含三个方向均可动的原子，`projected_max` 还包含部分可动原子的自由分量。后两者无相应原子时为空。按原子分页的投影向量来自输入的笛卡尔 `if_pos`，不是读取 XML；缺显式掩码、原子顺序未核或另有约束时只看原始力。核验优化终止要回到原生终止原因和收敛条件，不能以单帧最大力、SCF 收敛或未评价的试探坐标代替。
+
 Check `pwscf.site_label_check` (`matched` or `incomplete`) separately from `pwscf.force_type_check` (`observed_rows_match_input` or `no_force_table`). Without a paired input both report `no_input`; do not infer labels or constraints from element symbols.
 
 In CP2K segments `input_path` records the literal input's run type, ensemble and explicit timestep. Compare the timestep to the ingest declaration and the run type to available native log or energy evidence. Input files that use preprocessing report unresolved metadata. Supply a resolved input copy for crosschecks. CP2K input metadata alone does not establish convergence or validate same-element atom permutations.

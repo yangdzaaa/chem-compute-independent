@@ -334,10 +334,66 @@ def decode_frame(row: sqlite3.Row, natoms: int) -> dict:
 def get_aimd_frame(store_path: str | Path, step: int, *, check_source=None) -> dict:
     """Return one serialized frame with its ordered atom identity and artifact receipts."""
     with trajectory_snapshot(store_path, check_source=check_source) as connection:
-        return read_aimd_frame(connection, step)
+        return read_aimd_frame(connection, step, review_forces=True)
 
 
-def read_aimd_frame(connection: sqlite3.Connection, step: int) -> dict:
+def _qe_relax_forces(pwscf, forces):
+    """Describe input-axis projection separately from the original stdout vectors."""
+    review = dict(
+        status="raw_only",
+        units="eV/angstrom",
+        atom_index_base=0,
+        scope="Whole-frame maxima of Cartesian atom norms. Raw stdout forces on fixed sites "
+        "need not vanish. Projection uses input if_pos only, not XML or the optimizer's "
+        "stopping test. SCF convergence does not establish geometry convergence.",
+    )
+    if forces is None:
+        return dict(review, status="not_printed")
+    raw = np.linalg.norm(forces, axis=1)
+
+    def maximum(norms, indices):
+        if not len(indices):
+            return None
+        index = int(indices[np.argmax(norms[indices])])
+        return dict(atom_index=index, norm_ev_per_angstrom=float(norms[index]))
+
+    review["raw_max"] = maximum(raw, np.arange(len(raw)))
+    metadata = pwscf.get("input_metadata") or {}
+    sites = metadata.get("sites") or {}
+    flags = sites.get("explicit_cartesian_if_pos")
+    if not flags:
+        return dict(review, reason="no_explicit_input_if_pos")
+    if (
+        pwscf.get("site_label_check") != "matched"
+        or pwscf.get("force_type_check") != "observed_rows_match_input"
+        or len(sites.get("atom_types_1based", [])) != len(raw)
+    ):
+        return dict(review, reason="unverified_atom_order")
+    if metadata.get("sampling_declarations", {}).get("constraints_card") is not False:
+        return dict(review, reason="additional_constraints_not_projected")
+    mask = np.ones(forces.shape, dtype=int)
+    for row in flags:
+        mask[row["atom_1based"] - 1] = row["if_pos"]
+    projected = forces * mask
+    mobile = np.flatnonzero(mask.any(axis=1))
+    free = np.flatnonzero(mask.all(axis=1))
+    return dict(
+        review,
+        status="input_if_pos_projection",
+        basis="cartesian",
+        mask_source="Paired QE input ATOMIC_POSITIONS; omitted rows in this mask use QE 1 1 1.",
+        explicit_rows=len(flags),
+        if_pos=mask.tolist(),
+        fully_free_atoms=len(free),
+        fixed_atoms=len(raw) - len(mobile),
+        partially_free_atoms=len(mobile) - len(free),
+        projected_forces_ev_per_angstrom=projected.tolist(),
+        projected_max=maximum(np.linalg.norm(projected, axis=1), mobile),
+        fully_free_max=maximum(raw, free),
+    )
+
+
+def read_aimd_frame(connection: sqlite3.Connection, step: int, *, review_forces=False) -> dict:
     row = connection.execute("SELECT * FROM frames WHERE step=?", (step,)).fetchone()
     if row is None:
         raise ValueError(f"no committed AIMD frame at step {step}")
@@ -353,6 +409,8 @@ def read_aimd_frame(connection: sqlite3.Connection, step: int) -> dict:
     pwscf = audit.get("companions", {}).get("pwscf", {})
     if pwscf:
         frame["qe_upf_review"] = pwscf.get("qe_upf_review", {"check": "unbound"})
+    if review_forces and pwscf.get("input_calculation") == "relax":
+        frame["qe_relax_force_review"] = _qe_relax_forces(pwscf, forces)
     if "input_cutoffs_ry" in pwscf:
         frame["qe_input_cutoffs_ry"] = pwscf["input_cutoffs_ry"]
     if "kpoint_review" in pwscf:
