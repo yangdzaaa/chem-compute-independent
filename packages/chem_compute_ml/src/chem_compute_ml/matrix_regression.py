@@ -725,6 +725,12 @@ def _study_request(raw, *, partial_labels=False):
         sha = obs["clean"]["source_sha256"]
         metadata = request["dataset"]["sample_metadata"][key] if request.get("dataset") else {}
         if (
+            obs["isolated"]["source_sha256"].lower() != ref
+            or line["isolated_sha256"].lower() != ref
+            or label["reference"] != "isolated:" + ref
+        ):
+            raise ValueError(f"adsorption_evidence_mismatch:{key}:isolated_reference:{obs['substrate_id']}")
+        if (
             obs["reason"]
             or (
                 "element" in line
@@ -753,9 +759,6 @@ def _study_request(raw, *, partial_labels=False):
             or float(line["coverage_ml"]) != obs["coverage_ml"]
             or obs["site_label"] != stratum["site"]
             or line["site_label"] != obs["site_label"]
-            or obs["isolated"]["source_sha256"].lower() != ref
-            or line["isolated_sha256"].lower() != ref
-            or label["reference"] != "isolated:" + ref
             or label["settings_hash"] != settings
             or line["clean_sha256"] != sha
             or cleaned.setdefault(sha.lower(), obs["parent_id"]) != obs["parent_id"]

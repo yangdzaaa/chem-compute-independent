@@ -182,6 +182,21 @@ def test_upstream_evidence_required_on_both_routes(tmp_path, monkeypatch):
             assert not (response.get("result") or {}).get("training_executed")
 
 
+def test_isolated_reference_conflict_identifies_substrate_before_fitting():
+    import json
+
+    from chem_compute_ml.matrix_regression import _study_request
+
+    data = json.loads((Path(__file__).parent / "fixtures/adsorption_24924209.json").read_text())
+    obs = data["adsorption_study"]["observations"][0]
+    obs["isolated"]["source_sha256"] = "b" * 64
+    with pytest.raises(ValueError) as error:
+        _study_request(data)
+    assert str(error.value) == (
+        f"adsorption_evidence_mismatch:{obs['sample_id']}:isolated_reference:{obs['substrate_id']}"
+    )
+
+
 def test_adsorption_study(tmp_path, monkeypatch):
     import json
 

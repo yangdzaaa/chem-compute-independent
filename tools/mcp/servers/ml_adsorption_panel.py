@@ -224,10 +224,17 @@ def adsorption_panel(project: Path, raw: JsonDict) -> JsonDict:
             raise ValueError("adsorption_panel_requires_study:" + key)
         # Reuse the same CSV, matrix, reference, task and energy checks as a single study.
         study = request["adsorption_study"]
-        if key in compared and any(not (obs.get("isolated") or {}).get("source_sha256")
-                                   for obs in study["observations"]):
-            raise ValueError("covered_cell_study_requires_isolated_reference:" + key)
-        batch, _ = convert(request)
+        if key in compared:
+            for obs in study["observations"]:
+                if not (obs.get("isolated") or {}).get("source_sha256"):
+                    raise ValueError(
+                        f"covered_cell_study_requires_isolated_reference:{key}:{obs['sample_id']}:{obs['substrate_id']}"
+                    )
+        try:
+            batch, _ = convert(request)
+        except ValueError as exc:
+            # Sample IDs repeat across species. Keep the study key with a failed row.
+            raise ValueError(f"{exc}:study={key}") from exc
         labels = {r["sample_id"]: r for r in batch["rows"]}
         original = data.get("result", data)["sources"]
         sources = {r["id"]: r for r in original}
