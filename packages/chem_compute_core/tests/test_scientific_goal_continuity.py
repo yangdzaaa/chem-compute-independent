@@ -579,3 +579,37 @@ def test_compact_does_not_report_older_batch_as_absent(project, monkeypatch):
         "Chem Compute 持久任务恢复 "
     ))
     assert other_card["task_id"] == "task-0" and other_card["job_ids"] == ["995"]
+
+
+def test_recover_research_without_an_id_keeps_ambiguous_goals_separate(tmp_path, monkeypatch):
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "evidence"))
+    root = tmp_path / "project"
+    root.mkdir()
+    server = load_chem_mcp_server()
+    name = "chem_compute_research_list_plans"
+
+    def discover(query):
+        result = server.chem_compute_list_tools({"query": query, "detail": "index"})
+        return [item["name"] for item in result["tools"]]
+
+    assert discover("继续昨天催化剂A、B的路径，C只做初筛")[0] == name
+    assert discover("恢复上次研究目标")[0] == name
+    for query in ("给催化剂做初筛", "研究催化剂的偶联路径", "昨天完成的作业哪些还没收回"):
+        assert name not in discover(query)
+
+    # Identical summaries are not a selection. Inspect each card's own original question.
+    first = capture(root)
+    second = capture(root, GOAL_B, manifest_b())
+    listing = server.chem_compute_research_list_plans({"project_root": str(root)})
+    cards = listing["objectives"]
+    assert len(cards) == 2 and cards[0]["user_goal_summary"] == cards[1]["user_goal_summary"]
+    assert not listing["side_effects_executed"]
+    goals = {}
+    for card in cards:
+        details = dict(card["details"])
+        assert details.pop("tool") == name
+        result = server.chem_compute_research_list_plans(details)
+        assert len(result["objectives"]) == 1
+        assert not result["side_effects_executed"]
+        goals[card["objective_ref"]] = result["objective"]["user_goal_text"]
+    assert goals == {first["objective_ref"]: GOAL_A, second["objective_ref"]: GOAL_B}

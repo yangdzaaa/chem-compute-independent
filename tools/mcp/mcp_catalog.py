@@ -1946,6 +1946,9 @@ def research_tools(_handlers) -> list[ToolSpec]:
         ToolSpec(
             name="chem_compute_research_list_plans",
             description=(
+                "继续上次的研究计划、恢复研究目标和分支: 只读列出 project_root 下的 objectives, "
+                "按目标选 details.objective_ref 再查。歧义只问区别; 按 scope_manifest 和 branch_states "
+                "区分只做初筛与继续深入的分支, 不重启 deferred 分支。 "
                 "Read-only discovery of project-local research plans. Returns safe plan summaries, "
                 "the existing resume token only for waiting plans, and fixed skip diagnostics for "
                 "corrupt records; never executes, resumes, polls, or changes a plan. "
