@@ -811,6 +811,45 @@ def test_pwscf_type_order_and_declared_if_pos_survive_replay(tmp_path):
     asyncio.run(run())
 
 
+def test_qe_boundary_reimport_keeps_native_observation_but_changes_frame_id(tmp_path):
+    (tmp_path / "scf.pwi").write_text(_INPUT.replace("MODE", "scf"))
+    (tmp_path / "scf.pwo").write_text(_HEADER + _RESULTS + "\n JOB DONE.\n")
+    (tmp_path / "clock.csv").write_text("step,time_fs\n0,0\n")
+    spec = dict(time_path="clock.csv", format="qe_pw_output", path="scf.pwo", input_path="scf.pwi", source_kind="synthetic")
+    slab = spec | dict(pbc=[True, True, False])
+
+    async def run():
+        async with _router(tmp_path) as client:
+            async def ingest(store, segment):
+                return await _call(client, tmp_path, "ingest", execute=True, store_path=store,
+                                   segments=[segment])
+
+            async def select(store, destination):
+                result = _ok(await _call(
+                    client, tmp_path, "select", store_path=store, detail="summary",
+                    execute=True, destination=destination, options=dict(minimum_spacing_fs=1.0),
+                ))
+                return result["frames"][0]
+
+            _ok(await ingest("old.db", spec))
+            earlier = await select("old.db", "original")
+            original = (tmp_path / "old.db").read_bytes()
+            conflict = (await ingest("old.db", slab))["result"]
+            assert conflict["error"]["stored_pbc"] == [True] * 3
+            assert conflict["error"]["requested_pbc"] == slab["pbc"]
+            assert "new store_path" in conflict["error"]["message"]
+            assert not conflict["files_written"] and (tmp_path / "old.db").read_bytes() == original
+            _ok(await ingest("new.db", slab))
+            repeat = _ok(await ingest("new.db", slab))
+            assert repeat["cached_segments"] == repeat["frame_count"] == 1
+            corrected = await select("new.db", "corrected")
+            assert earlier["frame_id"] != corrected["frame_id"]
+            assert earlier["qe_observation"]["analysis_pbc"] == [True] * 3
+            assert corrected["qe_observation"] == earlier["qe_observation"] | dict(analysis_pbc=slab["pbc"])
+
+    asyncio.run(run())
+
+
 def test_static_summary_distinguishes_qe_declarations_from_written_geometry(tmp_path):
     import json
 

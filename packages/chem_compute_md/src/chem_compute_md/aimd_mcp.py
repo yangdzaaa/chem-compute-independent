@@ -797,10 +797,17 @@ def _response_summary(request, result):
         # in target order once per segment, without writing them into a new deck.
         reviews = {}
         for row, item in zip(summary["frames"], frames[:128], strict=True):
-            if "static_geometry" not in item:
-                continue
             source = item["source"]
             index = source["segment"]
+            if source_segments and source_segments[index]["source"]["format"] == "qe_pw_output":
+                # A corrected analysis mask changes frame_id, not the native observation.
+                row["qe_observation"] = dict(
+                    output_sha256=source["artifacts"]["path"]["sha256"],
+                    native_step=source["native_step"],
+                    analysis_pbc=item["geometry"]["pbc"],
+                )
+            if "static_geometry" not in item:
+                continue
             row["source"] = {
                 key: source[key] for key in ("segment", "native_step", "source_frame", "task_ref", "method_ref")
             }
@@ -1060,6 +1067,17 @@ def _execute(operation, paths, store):
                 check_source=paths.file,
             )
         )
+        error = result.get("error", {})
+        if error.get("code") in {"committed_source_changed", "periodicity_changed"}:
+            failed = operation.segments[result["failed_segment"] - operation.start_segment]
+            if failed.format == "qe_pw_output" and result["pbc"] and result["pbc"] != list(failed.pbc):
+                error.update(stored_pbc=result["pbc"], requested_pbc=list(failed.pbc))
+                error["message"] += (
+                    ". QE analysis PBC mismatch. The reported frames belong to the stored axes. "
+                    "Verify the intended axes, then ingest into a new store_path and reselect "
+                    "and bind there. Do not reuse old labels or count the same output SHA-256 "
+                    "and native step as another sample."
+                )
         result["files_written"] = bool(
             (not existed and store.exists())
             or result["committed_segments_added"]
