@@ -937,9 +937,12 @@ def test_clean_search_is_a_bounded_basis_screen_not_an_energy_ranking(tmp_path):
             f'<v name="divisions">{mesh}</v><v name="usershift">0 0 0</v></generation></kpoints>'
         ))
 
+    _observed_method(covered, [("Pt", 1), ("C", 2)])
     grid(Path(covered["output_directory"]))
     for name in ("a-lower", "cell", "fixed", "moved", "unknown", "z-match", "link"):
         directory = _write_run(root, name, -99 if name == "a-lower" else -10, atoms=(1, 0))
+        if name == "z-match":
+            _observed_method({"output_directory": str(directory)}, [("C", 1), ("Pt", 1)], gga="91")
         if name != "unknown":
             grid(directory, "4 4 1" if name == "a-lower" else "3 3 1")
         pos = directory / "POSCAR"
@@ -965,6 +968,24 @@ def test_clean_search_is_a_bounded_basis_screen_not_an_energy_ranking(tmp_path):
     assert "freedoms" in rows["fixed"]["conflicts"]
     assert rows["moved"]["unresolved"] == ["initial_site_correspondence"]
     assert all(rows[name]["assessment"] == "unverified" for name in ("link", "unknown", "moved"))
+    assert [k for k, row in rows.items() if "clean_slab" in row] == ["z-match"]
+    review = dict(task_id="selected", reference_review_only=True, slab_adsorbate=scan["slab_adsorbate"],
+                  clean_slab=rows["z-match"]["clean_slab"])
+    selected = _call(review)
+    assert selected["method_review"]["blockers"] == ["adsorption_method_mismatch:GGA"]
+    clean = selected["observations"]["clean_slab"]
+    assert clean["energy_ev"] == -10 and clean["parser_blockers"] == ["authorized_execution_evidence_required"]
+    assert selected["missing_for_absolute"] == ["isolated_adsorbate"] and selected["adsorption_energy_ev"] is None
+    xml = root / "z-match" / "vasprun.xml"
+    xml.write_text(xml.read_text().replace(">91<", ">PE<"))
+    outcar = Path(covered["output_directory"]) / "OUTCAR"
+    outcar.write_text(outcar.read_text() + "\n")
+    replaced = _call(review)
+    assert not replaced["method_review"]["blockers"]
+    assert "vasprun_xml_hash_mismatch" in replaced["observations"]["clean_slab"]["parser_blockers"]
+    assert "outcar_hash_mismatch" in replaced["observations"]["slab_adsorbate"]["parser_blockers"]
+    assert not replaced["can_promote_to_success"]
+    outcar.write_text(outcar.read_text()[:-1])
     for i in range(20):
         d = root / str(i)
         d.mkdir()

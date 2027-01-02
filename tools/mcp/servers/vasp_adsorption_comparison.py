@@ -358,6 +358,8 @@ def _slab_basis(directory: Path, indices: list[int] | None = None) -> JsonDict:
 
 
 def _clean_candidates(root: str, covered: JsonDict, partition: JsonDict) -> JsonDict:
+    from chem_compute_vasp.electronic_descriptors import digest_at, file_stamp
+
     from servers.vasp_campaign_paths import resolve_campaign_task_dirs
 
     scan = dict(status="unverified", rows=[], max_depth=5, inspection_limit=24,
@@ -381,6 +383,19 @@ def _clean_candidates(root: str, covered: JsonDict, partition: JsonDict) -> Json
         return dict(scan, reason="covered_files_unverified")
     limit = scan["inspection_limit"]
     scan.update(covered_basis=a, discovered=len(dirs), truncated=len(dirs) > limit, status="review")
+    scan["review_hint"] = (
+        "Reuse slab_adsorbate and one candidate row's clean_slab in reference_review_only, without "
+        "clean_search_root. Local inventory IDs and file pins are not execution receipts. Check parser_blockers "
+        "and method_review before considering any assignment. No conflicts does not prove equivalence."
+    )
+    if "OUTCAR" in covered["output_sha256"]:
+        scan["slab_adsorbate"] = dict(
+            run_label="slab_adsorbate", task_id=covered["task_id"], output_directory=str(source),
+            expected_poscar_sha256=a["poscar_sha256"], expected_contcar_sha256=a["contcar_sha256"],
+            expected_output_sha256=covered["output_sha256"], expected_atom_count=sum(covered["counts"]),
+        )
+        if covered["execution_evidence_ref"]:
+            scan["slab_adsorbate"]["execution_evidence_ref"] = covered["execution_evidence_ref"]
     for path in dirs[:limit]:
         row = dict(output_directory=str(path), assessment="unverified", conflicts=[], unresolved=[])
         scan["rows"].append(row)
@@ -412,6 +427,23 @@ def _clean_candidates(root: str, covered: JsonDict, partition: JsonDict) -> Json
             row["assessment"] = "conflict"
         elif not row["unresolved"]:
             row["assessment"] = "candidate"
+            outcar = path / "OUTCAR"
+            try:
+                if outcar.is_symlink() or not outcar.is_file():
+                    raise ValueError("OUTCAR_unavailable")
+                stamp = file_stamp(outcar)
+                if not 0 < stamp[2] <= 128_000_000:
+                    raise ValueError("OUTCAR_empty_or_over_review_limit")
+                outputs = {"vasprun.xml": b["xml_sha256"], "OUTCAR": digest_at(outcar, stamp)}
+            except (OSError, ValueError) as exc:
+                row["handoff_unavailable"] = str(exc)
+                continue
+            row["clean_slab"] = dict(
+                run_label="clean_slab", task_id="inventory-" + hashlib.sha256(str(path).encode()).hexdigest()[:16],
+                output_directory=str(path), expected_atom_count=sum(b["composition"].values()),
+                expected_poscar_sha256=b["poscar_sha256"], expected_contcar_sha256=b["contcar_sha256"],
+                expected_output_sha256=outputs,
+            )
     order = {"candidate": 0, "unverified": 1, "conflict": 2}
     scan["rows"].sort(key=lambda row: order[row["assessment"]])
     return scan
@@ -419,15 +451,18 @@ def _clean_candidates(root: str, covered: JsonDict, partition: JsonDict) -> Json
 
 def review_references(arguments: JsonDict) -> JsonDict:
     """Inventory observations without inventing paths, reference species or a reaction."""
+    from chem_compute_vasp.adsorption_method import adsorption_method_review
+
     roles = ("slab_adsorbate", "clean_slab", "isolated_adsorbate")
     observed = {}
+    runs = {}
     for role in roles:
         if role not in arguments:
             continue
         request = VaspRealOutputDirectoryRequest.model_validate(arguments[role])
         if request.run_label != role:
             raise ValueError(f"{role}:run_label_mismatch")
-        run = parse_vasp_real_output_directory(request)
+        run = runs[role] = parse_vasp_real_output_directory(request)
         data = run.parsed_result.data
         observed[role] = _source(run) | dict(
             energy_summary=data["energy_summary"], parser_blockers=data["parser_blockers"],
@@ -456,6 +491,7 @@ def review_references(arguments: JsonDict) -> JsonDict:
     return dict(
         status="review", task_id=arguments["task_id"], tool="vasp_real_adsorption_qualify",
         reference_review_only=True, observations=observed, covered_partition=partition,
+        method_review=adsorption_method_review(runs),
         **({"clean_search": _clean_candidates(arguments["clean_search_root"], covered, partition)}
            if "clean_search_root" in arguments else {}),
         missing_for_absolute=missing, adsorption_energy_ev=None,

@@ -810,6 +810,8 @@ Task-family additions:
 
 有一批已回收目录时，在上述只读请求中同时给 `substrate_indices_1based` 和 `clean_search_root`（明确授权的本地归档根）。查看 `clean_search.rows`，只按同胞、起始基底位点与 Direct 自由度、XML 实测网格及偏移初筛；小位移可能需要人工核对，不能依同元素序号配对。`candidate` 不是已确认裸面；核对来源、方法与收敛后才可显式指定 `clean_slab`，不按最低总能选择。仅查深度 0–5 的任务目录，发现超过 500 个请缩小范围；最多检查前 24 个，见 `truncated`、`reason` 和逐项目 `unresolved`。缺项不证明档案不存在。
 
+选中候选后，仍用 `reference_review_only=true` 与 `task_id`，把 `clean_search.slab_adsorbate` 和该行 `clean_slab` 原样带入同名字段，不再传搜索根。二者绑定结构和输出字节；`inventory-` 标识仅用于本地查档，不是执行证明。若 OUTCAR 不可读或超过 128 MB，不生成候选交接参数，查看 `handoff_unavailable`。先查两端 `observations.*.parser_blockers` 有无文件变动，再看 `method_review.conflicts` 及 `runs` 内 XML 参数；`not_observed` 或没有冲突均不表示已证明方法相同。只查两个目录时不需虚构孤立态，也不相减。
+
 ### 只有两个覆盖结构目录：构型能差与位点复核
 
 先分清要的是整胞能量高低、末态位点还是绝对吸附能。若只知道目录，先用 `vasp_parse_outcar_summary` 逐份读 OUTCAR；向用户确认共同基底、同一吸附物及份数、吸附面数、覆盖度、周期轴和计算方法。已有项目记录优先复用 `vasp_adsorption_run` 的执行依据、原子数、结构和输出哈希；不要用现算摘要冒充旧记录。
