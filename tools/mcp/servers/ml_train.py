@@ -129,8 +129,10 @@ from servers.ml_reopen import (
 from servers.ml_round_evaluation import tools as round_evaluation_tools
 from servers.ml_round_preparation import tools as round_preparation_tools
 from servers.ml_selection_handoff import (
+    RankingSelection,
     ScreenStaticResults,
     SelectionStructures,
+    ranked_structures,
     screen_static_results,
     selected_structures,
 )
@@ -751,6 +753,8 @@ def tools() -> list[ToolSpec]:
                 "the full bridge/proposals. Attached prediction evaluations also reverify "
                 "project-local sources; external artifacts require artifact_read_root redeclared on replay. "
                 "Previews without evaluations retain historical replay. "
+                "已导入的预算排名可传 selection_structures={prospective_guard,periodic_boundary_flags,kpoints}, "
+                "复查同源排除和入选 POSCAR, 返回只读静态预览参数; 原身份列须含 poscar_path 和 structure_sha256。 "
                 "Neither path authenticates model execution or scientific validity."
             ),
             input_schema=_artifact_scope_schema(_ranking_schema(restore=True)),
@@ -993,6 +997,9 @@ def _ranking_schema(*, restore: bool) -> JsonDict:
         schema = _dataset_schema("snapshot", MlRankingSnapshot)
         schema["properties"]["snapshot_sha256"] = {"type": "string", "pattern": "^[0-9a-f]{64}$"}
         schema["required"].append("snapshot_sha256")
+        selection = _dataset_schema("selection_structures", RankingSelection)
+        schema["properties"]["selection_structures"] = selection["properties"]["selection_structures"]
+        schema["$defs"].update(selection["$defs"])
         return schema
     schema = _dataset_schema("request", MlActiveLearningBridgeRequest)
     request = schema["properties"]["request"]
@@ -1721,7 +1728,7 @@ def _ranking_operation(arguments: JsonDict, *, restore: bool) -> JsonDict:
                 )
             )
             if "prospective_guard" in arguments:
-                request = protect_prospective_round(
+                request, _ = protect_prospective_round(
                     resolve_project_root(arguments["project_root"]), arguments["prospective_guard"], request,
                 )
             snapshot = build_ml_ranking_snapshot(request)
@@ -1730,7 +1737,14 @@ def _ranking_operation(arguments: JsonDict, *, restore: bool) -> JsonDict:
                 "ranking snapshot execution_mode must match the active project route mode"
             )
         exported = snapshot.model_dump(mode="json")
+        selection = {}
+        if restore and "selection_structures" in arguments and not snapshot.bridge.blockers:
+            selection["selection_structures"] = ranked_structures(
+                project, snapshot, arguments["snapshot_sha256"],
+                RankingSelection.model_validate(arguments["selection_structures"]),
+            )
         return result(
+            **selection,
             status="BLOCK" if snapshot.bridge.blockers else "ok",
             blockers=list(snapshot.bridge.blockers),
             snapshot=exported,

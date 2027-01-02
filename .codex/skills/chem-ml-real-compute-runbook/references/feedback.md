@@ -39,7 +39,11 @@ def training_element_budget(rows, owners, budget):
 
 ## 把预算排名交给结构预览
 
-普通 `ml_train_rank_candidates` 快照不同于已有 `selection_structures` 的采集计划。重开后只遍历
+**已有导入预测和分组审查时，直接让工具取入选行**。候选 CSV 的 `identity_columns` 要包含项目相对路径 `poscar_path` 和原件字节 `structure_sha256`。将 `grouped_parity_v1` 返回的 `prospective_review.prospective_guard` 原样交给 `ml_train_rank_candidates`，保持导入预测的原始池引用。用返回的 `snapshot`、`snapshot_sha256` 调用 `ml_train_validate_ranking`，另传顶层 `selection_structures={prospective_guard,periodic_boundary_flags,kpoints}`，其中 guard 仍为同一对象，周期轴和网格必须另有依据。
+
+读 `selection_structures.ranking_context` 的预算、排除族及关联划分，按 `items` 内每项的 `selection` 说明 ID、母体、成本、名次与采集分数。仅对未阻断项按顺序调用返回的 `canonical_call`、`preview_call`（静态、只读）；`blocked` 不补位、不退预算，快照中的后续动作不是提交授权。勿把候选行摘要当几何摘要。无此交接时，重开排名本身不重查 POSCAR。
+
+其他 `ml_train_rank_candidates` 快照不同于已有 `selection_structures` 的采集计划。重开后只遍历
 `snapshot.bridge.ranked_candidate_refs`，用精确 ID 连接 `campaign_task_proposals[].candidate_ref`、
 `snapshot.request.round_budget.candidates` 和独立保存的构型清单（同一候选池、ID、母体、元素、
 POSCAR 路径与 SHA-256）。核对排除项、停止原因和入选成本总和。**排名本身不证明结构身份**；

@@ -332,3 +332,53 @@ def test_prospective_guard_checks_original_import_even_outside_declared_score_co
     _pool(request, payload, tmp_path, rows)
     with pytest.raises(ValueError, match=r"missing_pool_identity:.*:rotation_group"):
         check_prospective_pool(FIXTURE["import_candidates"](request).request, records)
+
+
+def test_imported_ranking_previews_pin_each_selected_poscar_without_replacement(tmp_path, monkeypatch):
+    import hashlib
+
+    from chem_compute_ml.active_learning import MlActiveLearningBridgeRequest
+    from chem_compute_ml.ranking_archive import build_ml_ranking_snapshot
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools/mcp"))
+    from servers import ml_reopen
+    from servers.ml_selection_handoff import RankingSelection, ranked_structures
+
+    request, payload, case_input = case(tmp_path)
+    rows = _rows(request)
+    records = []
+    for i, row in enumerate(rows):
+        path = tmp_path / f"{i}.poscar"
+        path.write_text(f"Cu\n5\n1 0 0\n0 1 0\n0 0 1\nCu\n2\nDirect\n0 0 0\n.5 .5 .{i}\n")
+        pin = hashlib.sha256(path.read_bytes()).hexdigest()
+        row.update(parent_id=f"p{i}", material_id=f"m{i}", rotation_group=f"r{i}", element="Cu",
+                   poscar_path=path.name, structure_sha256=pin)
+        records.append(dict(row, sample_id=row["candidate_ref"], candidate_family=row["candidate_ref"],
+                            linked_partitions=[], purpose="review_new_parent_same_element"))
+    request["identity_columns"] += ["poscar_path", "structure_sha256"]
+    payload["identity_columns"] = request["identity_columns"]
+    _pool(request, payload, tmp_path, rows)
+    ranking, _ = FIXTURE["ranking_request"](request, case_input)
+    ranking["round_budget"] = dict(
+        unit="slot", total=2, spent=0, reserved=0, max_new_parents=2,
+        candidates={r["sample_id"]: dict(parent_ref=r["parent_id"], cost=1) for r in records},
+    )
+    options = RankingSelection.model_validate(dict(
+        prospective_guard=dict(receipt_path="saved", expected_file_sha256="a"*64, scope="out_of_fold",
+                               prospective_candidates=dict(csv_path="ids", expected_file_sha256="b"*64),
+                               review_ref="c"*64), periodic_boundary_flags=[True]*3, kpoints=[2]*3,
+    ))
+    monkeypatch.setattr(ml_reopen, "parity_report", lambda *_: dict(
+        prospective_review=dict(records=records[::-1], candidate_pool_ref="c"*64),
+    ))
+    parsed = MlActiveLearningBridgeRequest.model_validate_json(json.dumps(ranking))
+    guarded, _ = ml_reopen.protect_prospective_round(tmp_path, options.prospective_guard.model_dump(), parsed)
+    snapshot = build_ml_ranking_snapshot(guarded)
+    (tmp_path / "0.poscar").write_bytes((tmp_path / "1.poscar").read_bytes())
+    result = ranked_structures(tmp_path, snapshot, "d"*64, options)
+    assert result["blocked"] == {"candidate.A": "structure_digest_mismatch"}
+    assert list(result["items"]) == ["candidate.B"] and result["ranking_context"]["decision"]["planned_cost"] == 2
+    item = result["items"]["candidate.B"]
+    assert item["selection"]["cost"] == 1
+    assert item["preview_call"]["arguments"]["expected_structure_sha256"] == rows[1]["structure_sha256"]
+    assert not item["preview_call"]["arguments"]["write"] and not result["submission_requested"]

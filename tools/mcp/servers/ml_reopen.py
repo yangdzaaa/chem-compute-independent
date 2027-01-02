@@ -358,7 +358,7 @@ def parity_report(project: Path, request: JsonDict) -> JsonDict:
 
 def protect_prospective_round(
     project: Path, pins: JsonDict, request: MlActiveLearningBridgeRequest,
-) -> MlActiveLearningBridgeRequest:
+) -> tuple[MlActiveLearningBridgeRequest, JsonDict]:
     """Reopen both inputs. Only identity links, never held-out errors, inform the veto."""
     from chem_compute_ml.round_budget import prospective_exclusions
 
@@ -388,7 +388,7 @@ def protect_prospective_round(
             f"prospective_regression:{guard.expected_file_sha256}",
             f"prospective_pool:{guard.prospective_candidates.expected_file_sha256}",
         ],
-    })
+    }), review
 
 
 def _checked_bytes(project: Path, source: SavedRegression) -> tuple[bytes, str]:

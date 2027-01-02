@@ -9,12 +9,18 @@ from chem_compute_core.engine_worker import worker_local_directory
 from chem_compute_core.runtime_support import JsonDict
 from chem_compute_ml.json_records import parse_json_record
 from chem_compute_ml.matrix_regression import digest
+from chem_compute_ml.ranking_archive import MlRankingSnapshot
 from pydantic import BaseModel, ConfigDict, Field
 
 from servers.authorization import AuthorizationTicketRootPolicyError, assert_no_reparse_path
 from servers.ml_adsorption_table import StaticEnergy, _read_evidence, _RunIssue
 from servers.ml_data import _check_dataset_paths, sha256_file
-from servers.ml_reopen import SavedRegression, _read_project_json
+from servers.ml_reopen import (
+    ProspectiveGuard,
+    SavedRegression,
+    _read_project_json,
+    protect_prospective_round,
+)
 
 
 class DosRequestRef(BaseModel):
@@ -86,6 +92,15 @@ class StaticResults(BaseModel):
 class _ResolvedStaticResults(StaticResults):
     # A pinned lookup can legitimately find no usable files.
     samples: dict[str, StaticEnergy] = Field(max_length=32)
+
+
+class RankingSelection(BaseModel):
+    """Recheck the archived family guard and imported POSCARs before static previews."""
+
+    model_config = SelectionSource.model_config
+    prospective_guard: ProspectiveGuard
+    periodic_boundary_flags: list[bool] = Field(min_length=3, max_length=3)
+    kpoints: list[Annotated[int, Field(ge=1)]] = Field(min_length=3, max_length=3)
 
 
 class StreamSelection(_PreviewSettings):
@@ -677,9 +692,55 @@ def screen_static_results(project: Path, request: ScreenStaticResults) -> JsonDi
     return result
 
 
+def ranked_structures(
+    project: Path, snapshot: MlRankingSnapshot, snapshot_sha256: str, options: RankingSelection,
+) -> JsonDict:
+    """After snapshot replay, project only eligible, file-backed proposals. Never refill a blocked slot."""
+    request, bridge = snapshot.request, snapshot.bridge
+    budget, decision = request.round_budget, bridge.round_decision
+    if (not request.candidate_predictions or not budget or not decision or decision.stop_reason
+            or not bridge.active_learning_rank_ready or not bridge.campaign_task_proposals):
+        raise ValueError("ranking_preview_requires_imported_budgeted_selection")
+    checked, review = protect_prospective_round(project, options.prospective_guard.model_dump(), request)
+    if checked.round_budget != budget or set(checked.source_refs) != set(request.source_refs):
+        raise ValueError("ranking_preview_requires_matching_prospective_guard")
+    records = {r["sample_id"]: r for r in review["records"]}
+    reserved = {r["candidate_family"] for r in records.values() if r["parent_id"] in budget.held_out_parent_refs}
+    selected = []
+    for proposal in bridge.campaign_task_proposals:
+        key = proposal.candidate_ref
+        provenance = proposal.prediction_provenance
+        binding = provenance.candidate_prediction_binding if provenance else None
+        if not binding or binding.candidate.candidate_ref != key:
+            raise ValueError("ranking_preview_requires_candidate_binding")
+        refs = binding.candidate.identity_refs
+        selected.append(dict(
+            sample_id=key, parent_id=budget.candidates[key].parent_ref, cost=budget.candidates[key].cost,
+            element=records[key]["element"], candidate_row_sha256=binding.candidate.candidate_row_sha256,
+            candidate_family=records[key]["candidate_family"], linked_partitions=records[key]["linked_partitions"],
+            poscar_path=refs.get("poscar_path"), structure_sha256=refs.get("structure_sha256"),
+            rank=proposal.rank, selection_score=proposal.selection_score, uncertainty=proposal.uncertainty,
+            rationale=proposal.selection_rationale, required_next_actions=proposal.required_next_actions,
+        ))
+    source = request.candidate_predictions.request
+    plan = dict(selected=selected, plan_sha256=snapshot_sha256, pool_sha256=source.pool_artifact.sha256,
+                artifact_sha256=source.evaluation_receipt.request.model_artifact.sha256)
+    settings = dict(task_family="static", **options.model_dump(exclude={"prospective_guard"}))
+    return _poscar_preview(project, plan, str(project), settings, "ranking", ranking_context=dict(
+        decision=decision.model_dump(mode="json"), acquisition_function=request.acquisition_function,
+        score_unit=source.score_unit, target_unit=source.target_unit,
+        objective=budget.objective.model_dump(mode="json") if budget.objective else None,
+        prediction_sha256=source.prediction_artifact.sha256, review_ref=review["candidate_pool_ref"],
+        excluded={key: dict(candidate_family=records[key]["candidate_family"],
+                            linked_partitions=records[key]["linked_partitions"], purpose=records[key]["purpose"],
+                            reserved_family=records[key]["candidate_family"] in reserved)
+                  for key in budget.exclude_candidates},
+    ))
+
+
 def _poscar_preview(
-    project: Path, plan: JsonDict, workdir: str, settings: JsonDict, origin: Literal["mixed_csv", "stream"],
-    prior_geometries: dict[str, str] | None = None,
+    project: Path, plan: JsonDict, workdir: str, settings: JsonDict, origin: Literal["mixed_csv", "stream", "ranking"],
+    prior_geometries: dict[str, str] | None = None, *, ranking_context: JsonDict | None = None,
 ) -> JsonDict:
     from servers.ml_reopen import _structure_reader
 
@@ -730,6 +791,7 @@ def _poscar_preview(
         plan_sha256=plan["plan_sha256"], pool_sha256=plan["pool_sha256"],
         **({"model_sha256": plan["model_sha256"]} if origin == "stream" else {"artifact_sha256": plan["artifact_sha256"]}),
         **({"previous_handoff_sha256": plan["previous_handoff_sha256"]} if "previous_handoff_sha256" in plan else {}),
+        **({"ranking_context": ranking_context} if ranking_context else {}),
         items=items, blocked=blocked, submission_requested=False, preview_only=True, source_xml_reread=False,
         scope="Pinned POSCAR bytes only; correspondence to descriptors and label method not independently verified.",
     )
