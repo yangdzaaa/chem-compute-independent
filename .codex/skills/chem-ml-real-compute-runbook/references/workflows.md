@@ -438,6 +438,9 @@ CSV 必须含 rotation_group，task_id 对应已核对的 slab_adsorbate。多�
   covered_formula 包含吸附物；adsorbate_formula 和 isolated_formula 是整胞元素计数，不证明键合或异构体身份。
   按 `fragmented_material_ids` 查同元素跨材料分组的风险，independent_groups 不是独立金属数。
   regression_request 行的 element 只来自单元素空基底，混合基底留空；species 按吸附物原子顺序拼写。
+  同一物理空基底上的多个位点不能算独立母体。不同构型保留各自 sample_id、任务和原始证据，
+  共享 material_id 和 parent_id；Γ 与等效 Monkhorst 网格、不同 DOS 输出选项都不会制造新母体。
+  不同位点类型仍按 site_label 分批，不为成表改名。检验已知金属内的位点预测与新金属外推是不同问题。
   若要检验新金属，确认真实母体及 rotation_group 后用 leave_out_by=element 整组留出；
   只有一种金属时不能验证该目标。已有拆分时用 metal_split_csv 复核，formula 填 clean_formula。
   单独导出的 CSV 不替代源 XML、位点或参照证据。若某行身份或计量不符，不得只删错误字段；

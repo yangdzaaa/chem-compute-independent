@@ -454,7 +454,14 @@ def adsorption_table(
     for role, structures in structures_by_role.items():
         source = "clean_relaxation" if role == "initial_slab" else role
         evidence = [dict(row, source_sha256=row[source + "_sha256"]) for row in observed]
-        if issues := conflicts(evidence, ["material_id", "parent_id"], structures):
+        # Method compatibility was checked above. The geometry matcher buckets by
+        # method first; equivalent grid encodings and DOS options must not split
+        # one physical parent into independent groups. Leave XML evidence intact.
+        geometry_inputs = {
+            sid: dict(data, method={k: v for k, v in data["method"].items() if k not in {"kpoints", "NEDOS", "LORBIT"}})
+            for sid, data in structures.items()
+        }
+        if issues := conflicts(evidence, ["material_id", "parent_id"], geometry_inputs):
             raise ValueError("cross_group_geometry:" + role + ":" + issues[0].split(":")[0])
     common.update(
         reference_mode=spec.reference_mode, isolated_sha256=spec.isolated.source_sha256, isolated_method=gas["method"],

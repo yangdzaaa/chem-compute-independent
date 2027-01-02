@@ -406,3 +406,28 @@ def test_pinned_review_only_prepares_static_request(
     item["atoms_1based"] = [2]
     (root / "clean_slab" / "OUTCAR").write_text("changed")
     assert "source_hash_mismatch" in ml(query)["message"]
+
+
+def test_same_clean_slab_on_equivalent_mesh_is_not_a_new_group(
+    workflow: tuple[Path, Invoke, Invoke, Invoke], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root, ml, _, _ = workflow
+    request = _case(root, monkeypatch)
+    pair = deepcopy(request["samples"]["003"])
+    for role, before, after in (
+        ("clean", 'param="Gamma"', 'param="Monkhorst-Pack"'),
+        ("adsorbed", ".5 .5 .5", ".3 .5 .5"),
+    ):
+        pin = pair[role]
+        path = root / ("second-" + pin["path"])
+        path.write_text((root / pin["path"]).read_text().replace(before, after))
+        pin.update(task_id="second-" + pin["task_id"], path=path.name, source_sha256=sha256(path.read_bytes()).hexdigest())
+    request["samples"]["004"] = pair
+    table = Path(request["csv_path"])
+    table.write_text(table.read_text() + "004,second-Cu-H,alias,second-parent,1.2,angstrom\n")
+    request["expected_file_sha256"] = sha256(table.read_bytes()).hexdigest()
+    assert "cross_group_geometry:clean" in ml(request)["message"]
+    table.write_text(table.read_text().replace("alias,second-parent", "Cu,base-Cu"))
+    request["expected_file_sha256"] = sha256(table.read_bytes()).hexdigest()
+    report = ml(request)["receipt"]
+    assert report["independent_groups"] == 4 and len(report["regression_request"]["rows"]) == 5
