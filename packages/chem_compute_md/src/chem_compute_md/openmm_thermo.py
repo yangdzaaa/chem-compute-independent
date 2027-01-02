@@ -72,6 +72,8 @@ def thermo_inputs(output: Path, runs: list[JsonDict]) -> JsonDict:
 def _read_series(
     file: Callable[[str], Path],
     seed: int,
+    *,
+    recorded_trr: list[str | None] | None = None,
 ) -> tuple[str, OpenMMProtocol, list[list[float]], list[str], JsonDict]:
     from .openmm_run import OpenMMProtocol, _check_time
 
@@ -100,6 +102,8 @@ def _read_series(
         ):
             raise ValueError(f"OpenMM production record mismatch at {segment}")
         segments.append(record)
+        if recorded_trr is not None:
+            recorded_trr.append(record["files"].get("trajectory.trr"))
         parent = record["files"]["state.chk"]
         data = file(f"{segment}/thermo.tsv").read_bytes()
         digest = hashlib.sha256(data).hexdigest()
@@ -158,7 +162,8 @@ def summarize(
     traces: list[JsonDict] = []
     used: set[str] = set()
     for seed in seeds:
-        manifest, protocol, rows, hashes, _ = _read_series(file, seed)
+        recorded_trr: list[str | None] = []
+        manifest, protocol, rows, hashes, _ = _read_series(file, seed, recorded_trr=recorded_trr)
         if used.intersection(hashes):
             raise ValueError("OpenMM thermo segment reused between seeds")
         used.update(hashes)
@@ -189,6 +194,7 @@ def summarize(
                 dict(
                     segment_index=index,
                     thermo_sha256=hashes[index],
+                    recorded_trr_sha256=recorded_trr[index],
                     row_count=stop - start,
                     step_range=[int(steps[start]), int(steps[stop - 1])],
                     time_range_ps=[float(time[start]), float(time[stop - 1])],
@@ -223,10 +229,17 @@ def summarize(
                 target_pressure_bar=(
                     protocol.pressure_bar if protocol.production_ensemble == "npt" else None
                 ),
+                saved_interval_steps=stride,
                 row_count=len(values),
                 discarded_rows=first,
                 step_range=[int(steps[first]), int(steps[-1])],
                 time_range_ps=[float(time[first]), float(time[-1])],
+                **(dict(
+                    observed_temperature_range_k=[
+                        float(columns["temperature_k"].min()), float(columns["temperature_k"].max())
+                    ],
+                    mean_minus_target_k=float(columns["temperature_k"].mean()) - protocol.temperature_k,
+                ) if "temperature_k" in columns else {}),
                 min=float(values.min()),
                 max=float(values.max()),
                 last=float(values[-1]),
@@ -241,7 +254,7 @@ def summarize(
                     source_sha256=_digest([manifest, column, first, temperature]),
                     metadata=dict(xaxis="Time (ps)", yaxis=UNITS[column]),
                     legends={0: column},
-                ),
+                ) | {"source_engine": "openmm"},
             )
         )
     if production_digest(temperature, manifests, mass) != receipt["manifest_sha256"]:
@@ -249,6 +262,9 @@ def summarize(
     means = np.array([run["mean"] for run in series])
     result = dict(
         status="ok",
+        source_engine="openmm",
+        limitations="Production is a stage, not an equilibrium test. Match recorded TRR hashes, seed, "
+        "selected steps and stride before comparing geometry. RDF describes the saved frames only.",
         column=column,
         unit=UNITS[column],
         column_units={k: UNITS[k] for k in series[0]["means"]},

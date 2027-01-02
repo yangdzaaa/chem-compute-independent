@@ -494,6 +494,39 @@ def _gap_summary(data: dict[str, object]) -> dict[str, object]:
 
 def _md_observations(tool: object, result: dict) -> dict:
     """Keep diagnostic status next to short observations, never resume state or coordinates."""
+    if tool == "md_analysis_energy_table" and result.get("source_engine") == "openmm":
+        summary = _pick(result, (
+            "status", "source_engine", "column", "unit", "mean", "scientific_qualification_passed", "limitations",
+        ), 256)
+        runs = result.get("replicas")
+        if isinstance(runs, list) and len(runs) == 1 and isinstance(runs[0], dict):
+            run = runs[0]
+            row = _pick(run, (
+                "seed", "production_ensemble", "row_count", "step_range", "saved_interval_steps",
+                "time_range_ps", "target_temperature_k", "observed_temperature_range_k", "mean_minus_target_k",
+            ), 96, budget=448)
+            if isinstance(means := run.get("means"), dict):
+                row["means"] = _pick(means, ("temperature_k", "density_kg_m3"), 32)
+            if isinstance(diag := run.get("sampling_diagnostics"), dict):
+                row["sampling_diagnostics"] = _pick(diag, ("status", "reason", "qualification"), 64)
+            if isinstance(parts := run.get("selected_segments"), list) and 0 < len(parts) <= 3:
+                row["selected_segments"] = [
+                    _pick(part, ("segment_index", "recorded_trr_sha256"), 80)
+                    for part in parts if isinstance(part, dict)
+                ]
+            summary["replicas"] = [row]
+        return summary
+    if (tool == "md_analysis_interface" and isinstance(result.get("rdf"), dict)
+            and isinstance(binding := result.get("openmm_binding"), dict)):
+        summary = _pick(result, (
+            "status", "frames", "scientific_qualification_passed", "limitations", "rdf_sampling",
+        ), 256, budget=640)
+        summary["openmm_binding"] = _pick(binding, ("seed", "status", "segments_sha256"), 224)
+        if isinstance(trough := result["rdf"].get("first_minimum"), dict):
+            summary["rdf"] = {"first_minimum": _pick(trough, (
+                "status", "requested_cutoff_nm", "peak_range_nm", "range_nm", "pair_count", "scope",
+            ), 256, budget=512)}
+        return summary
     if tool == "md_analysis_diffusion_from_msd" and isinstance(fit := result.get("msd_fit_diagnostics"), dict):
         summary = _pick(result, ("status", "estimate_only", "units_validated", "warnings"), 512)
         summary["msd_fit_diagnostics"] = _pick(fit, (

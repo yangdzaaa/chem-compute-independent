@@ -332,6 +332,8 @@ OpenMM 8.6 的 [DCDReporter](https://github.com/openmm/openmm/blob/master/wrappe
 }
 ```
 
+**能当室温平衡轨迹吗？** OpenMM 的生产段标签不证明平衡。将归档的 `thermo_inputs` 传 `md_analysis_energy_table`，看每个种子的 `target_temperature_k` 与 `means.temperature_k`、`observed_temperature_range_k`、分段均值和 `sampling_diagnostics`。旧的 `profile_id` 是统计方法名；来源看 `source_engine`。与下面的 RDF 对照前，核对种子和 `selected_segments` 每个 `segment_index` 的 `recorded_trr_sha256` 是否对应 `openmm_binding.segments_sha256` 的同一项且绑定已验证（热力学入口仅读清单和 TSV，不核验 TRR 字节）。核对 `step_range`、`time_range_ps`、`saved_interval_steps` 和行数与 `rdf_sampling` 的选中步、时间、步距和 `frames`。筛掉前段时用相同绝对起点 `production_start_ps` 与 `discard_ps`，保留 stride=1。若实测偏离目标或统计不足，仍可描述这些帧中的几何和半径敏感性，不能据此报告室温平衡结构。
+
 **水合层半径怎么选？** 先用 `md_analysis_interface` 的 `detail="rdf"`，以离子作 `rdf_sites.reference`、各水的氧作 `neighbors`，给 `rdf_edges_nm`，先不传截断和交换开关。读每条轨迹的 `rdf.first_minimum`。按帧等权、未经平滑的 g(r) 中，`peak_range_nm` 是首个内部局部峰所在分箱范围；`range_nm` 是随后第一次下降转上升的谷底分箱范围，平坦谷取整个区间，不插值。范围是分箱分辨率，不是置信区间。`no_interior_peak` 或 `no_post_peak_rise` 不能定位谷底；`empty_trough` 是空分箱，`binned_trough` 也仅表示观测到局部谷。看 `pair_count`、`coordination_at_edges`，改变分箱宽度并对不同时间段和独立副本复核，不把噪声或空隙自动当作第一层边界。
 
 若需检查敏感性，分别把 `range_nm` 的两个边界原值传给下述 `coordination_cutoff_nm`，保持原分箱、时钟、选区不变，改截断时勿沿用旧分析状态。核对 `requested_cutoff_nm` 与完整驻留数、删失及驻留界限。谷底不清楚仍可按另有依据的指定半径做条件分析，但不能声称已确定第一层寿命。参见[配位数的离散积分](decisions.md)。

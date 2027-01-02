@@ -412,3 +412,55 @@ def test_unresolved_fixed_particles_exclude_full_mass():
     assert _total_mass_da(system) is None
     system.setVirtualSite(3, mm.ThreeParticleAverageSite(0, 1, 2, 0.8, 0.1, 0.1))
     assert _total_mass_da(system) == 18
+
+
+def test_archived_production_temperature_receipt_and_rdf_clock(tmp_path, monkeypatch):
+    """No engine binaries: an archive pin is not verification of TRR bytes."""
+    from chem_compute_md.openmm_thermo import FIELDS, summarize, thermo_inputs
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools" / "mcp"))
+    from mcp_delivery import _md_observations
+
+    protocol = _inputs(tmp_path)["protocol"] | dict(
+        temperature_k=287.0, nvt_steps=2, npt_steps=2, barostat_interval=1,
+        dt_ps=0.001, production_steps=4, segment_steps=4, output_stride=2,
+    )
+    identity = dict(seed=8, protocol=protocol)
+    start = dict(identity=identity, start_step=None, end_step=4, files={"state.chk": "1"*64})
+    warm = tmp_path / "seed-8/equilibrated"
+    warm.mkdir(parents=True)
+    (warm / "record.json").write_text(json.dumps(start))
+    folder = warm.parent / "production-000000008"
+    folder.mkdir()
+    trace = ("\t".join(FIELDS) + "\n6\t0.006\t-2\t75\t1\t2\n8\t0.008\t-3\t80\t1\t2\n").encode()
+    (folder / "thermo.tsv").write_bytes(trace)
+    files = {"thermo.tsv": hashlib.sha256(trace).hexdigest(), "trajectory.trr": "2"*64, "state.chk": "3"*64}
+    segment = dict(identity=identity, start_step=4, end_step=8, files=files, parent_checkpoint_sha256="1"*64)
+    (folder / "record.json").write_text(json.dumps(segment))
+    run = dict(
+        seed=8, input_identity=identity, checkpoint_chain=dict(equilibrated_sha256="1"*64),
+        segments=[segment], temperature=dict(degrees_of_freedom=2, kelvin_per_kinetic_kj_mol=2.0),
+    )
+    pin = thermo_inputs(tmp_path, [run])["openmm_production"]
+    result = summarize(tmp_path.joinpath, pin, "potential_kj_mol", start_ps=0.008)
+    short = _md_observations("md_analysis_energy_table", result)
+    single, = short["replicas"]
+    assert short["unit"] == "kJ/mol" and short["mean"] == -3
+    assert single["means"]["temperature_k"] == 160 and single["target_temperature_k"] == 287
+    assert single["mean_minus_target_k"] == -127 and single["observed_temperature_range_k"] == [160, 160]
+    assert single["sampling_diagnostics"]["reason"] == "too_few_samples"
+    assert result["replicas"][0]["sampling_diagnostics"]["source_engine"] == "openmm"
+    assert single["time_range_ps"] == [0.008, 0.008] and single["step_range"] == [8, 8]
+    assert single["selected_segments"][0]["recorded_trr_sha256"] == "2"*64
+    assert not _md_observations("md_analysis_energy_table", result | dict(source_engine="other"))
+    rdf = dict(rdf=dict(first_minimum=dict(status="empty_trough")), frames=1,
+               rdf_sampling=dict(selected_step_range=[8, 8]))
+    assert not _md_observations("md_analysis_interface", rdf)
+    rdf["openmm_binding"] = dict(seed=8, status="verified", segments_sha256=["4"*64])
+    out = _md_observations("md_analysis_interface", rdf)
+    assert out["rdf_sampling"]["selected_step_range"] == single["step_range"]
+    assert out["openmm_binding"]["segments_sha256"][0] != single["selected_segments"][0]["recorded_trr_sha256"]
+    files["trajectory.trr"] = "4"*64
+    (folder / "record.json").write_text(json.dumps(segment))
+    with pytest.raises(ValueError, match="manifest"):
+        summarize(tmp_path.joinpath, pin, "temperature_k")
