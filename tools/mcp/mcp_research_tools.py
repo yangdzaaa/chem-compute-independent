@@ -203,7 +203,25 @@ def _pyscf_reported_conditions(raw: bytes, *, include_symmetry: bool = False, mo
     return result
 
 
-def _peak_receipt_handoff(raw, routes, conditions, label, infrared):
+def _raw_ir_window(question):
+    """Offer a search bin for one raw wavenumber, never a shift or experimental match."""
+    if (not re.search(r"红外|\b(?:infrared|ir)\b", question)
+            or re.search(r"实验|实测|缩放|校正|同位素|拉曼|容差|误差|\b(?:measured|experimental|scaled|raman)\b", question)):
+        return None
+    text = re.sub(r"cm\s*(?:⁻¹|\^?[-\u2212]1)", "", question)
+    match = re.fullmatch(
+        r"[^0-9±.+\u2212-]*(\d{2,5})(?:\s*±\s*(\d{1,4}(?:\.\d+)?))?\s*附近[^0-9±.+\u2212-]*", text,
+    )
+    if not match:
+        return None
+    center = int(match[1])
+    half_width = float(match[2]) if match[2] else .5
+    if not 0 < half_width < center:
+        return None
+    return [center - half_width, center + half_width]
+
+
+def _peak_receipt_handoff(raw, routes, conditions, label, infrared, window):
     """Do not infer a channel, peak identity or a dipole deficit from printed modes."""
     try:
         from chem_compute_campaign.pyscf_ensemble import gas_frequency_record
@@ -225,12 +243,16 @@ def _peak_receipt_handoff(raw, routes, conditions, label, infrared):
             model=dict(**record["model"], charge=record["fragment"]["charge"], spin=0),
             frequency_source=dict(path=name, fragment=record["fragment"], raw_cm1=record["modes"]),
             sha256={name: routes[label]["expected_sha256"]},
+            **({"plan_dipoles": {"window_cm1": window}} if window else {}),
         ),
         next_action=(
             "打印位移不足以计数。核实气相末帧与目标模式,备齐同源全精度 log (末帧 JSON)、hessian、directions 和摘要。"
             "给 inventory_template 补这些文件及 plan_dipoles.inventory (原始偶极回执列表)、steps_bohr_sqrt_u (两档步长)。"
-            "只读复核后只数目标模式 missing_signed_steps_bohr_sqrt_u,不按全谱总数补算。"
-            "缺项为零仍需去掉 plan_dipoles,用该行 dipoles 和 fwhm 复核强度,不凭峰序归属。"
+            "仅核对目标模式,不按全谱总数补算。"
+            + ("保留并复核 window_cm1 (未指定容差时暂按整数波数 ±0.5 分箱,不是实验容差)。"
+               "多候选先看位移。唯一候选时按 missing 中带符号的 Bohr 几何和原模型准备缺失偶极,不直接执行。"
+               if window else "")
+            + "缺项为零仍需去掉 plan_dipoles,用该行 dipoles 和 fwhm 复核强度,不凭峰序归属。"
         ),
     )
 
@@ -472,7 +494,10 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                     and not _new_quantum_run_requested(question))
     if gas_to_water:
         allowed.add("parameters")
-    peak_check = kind == "spectroscopy" and not batch and _peak_evidence_review(question)
+    window = _raw_ir_window(question) if kind == "spectroscopy" and not batch else None
+    peak_check = kind == "spectroscopy" and not batch and (
+        _peak_evidence_review(question) or (window and not _new_quantum_run_requested(question))
+    )
     log_review = (population or distinguish_ir or gas_to_water or peak_check
                   or (reuse and _water_order_review(question) and len(sources) == 2))
     if log_review and len({Path(v) for v in sources.values() if isinstance(v, str)}) != len(sources):
@@ -591,7 +616,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                             digest = hashlib.file_digest(stream, "sha256").hexdigest()
                         routes[label] = dict(engine="pyscf", path=path, expected_sha256=digest)
                         if peak_check:
-                            return _peak_receipt_handoff(raw, routes, conditions, label, not unspecified_shift)
+                            return _peak_receipt_handoff(raw, routes, conditions, label, not unspecified_shift, window)
                         if gas_to_water:
                             try:
                                 from chem_compute_campaign.pyscf_ensemble import (

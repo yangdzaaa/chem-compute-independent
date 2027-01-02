@@ -277,6 +277,18 @@ def test_selected_dipole_receipt_preserves_area_without_promoting_to_full_ir(tmp
     assert [r["missing_signed_steps_bohr_sqrt_u"] for r in audit["modes"]] == [
         [.001, -.001, .002], [], [.001, -.001, .002, -.002],
     ]
+    def search(low, high):
+        return replay(dict(plan, plan_dipoles=dict(options, window_cm1=[low, high])))
+
+    mixed = search(freq[0]-.1, freq[1]+.1)
+    assert mixed["missing_single_points"] is None and "missing" not in mixed
+    assert [c["mode_1based"] for c in mixed["candidates"]] == [1, 2]
+    assert search(freq[2]+1, freq[2]+2)["reason"] == "no_mode_in_window"
+    selected = search(freq[0]-.1, freq[0]+.1)
+    assert selected["missing_single_points"] == 3 and selected["missing"] == preview["missing"][:-1]
+    complete = search(freq[1]-.1, freq[1]+.1)
+    assert complete["dipoles"] == "d.json" and complete["missing_single_points"] == 0
+    assert not complete["intensities_verified"] and not complete["executed"]
     with pytest.raises(ValueError, match="one reviewed receipt"):
         replay(dict(plan, plan_dipoles=dict(options, inventory=["d.json", "d.json"])))
     with pytest.raises(ValueError, match="source digest"):

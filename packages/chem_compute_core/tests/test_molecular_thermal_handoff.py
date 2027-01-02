@@ -9416,6 +9416,11 @@ def test_single_peak_inventory_does_not_count_printed_vectors_as_dipoles(analysi
     assert template["sha256"] == {trans["path"]: trans["expected_sha256"]}
     assert template["frequency_source"]["fragment"] == trans["pyscf_fragment"]
     assert template["frequency_source"]["raw_cm1"][-1] == 4024.1557
+    assert template["plan_dipoles"]["window_cm1"] == [4023.5, 4024.5]
+    wider = inspect("4024 ± 10 cm⁻¹ 附近的红外峰")
+    assert wider["inventory_template"]["plan_dipoles"]["window_cm1"] == [4014., 4034.]
+    for peak in ("实测4024附近的红外峰", "4024和3320附近的红外峰", "4024 nm 附近的红外峰"):
+        assert "plan_dipoles" not in inspect(peak)["inventory_template"]
     log = root / trans["path"]
     log.write_bytes(log.read_bytes().replace(b"4024.1557", b"4024.1557i"))
     assert "inventory_template" not in inspect("红外峰")

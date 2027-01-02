@@ -102,7 +102,7 @@ def plan_dipoles(request, state, coords, masses, freq, modes, directions, dipole
 def inventory(request, read, state, coords, masses, freq, modes, directions, inputs, log):
     """Audit one final geometry, counting signed samples rather than files."""
     names = request["inventory"]
-    check(set(request) == {"inventory", "steps_bohr_sqrt_u"} and isinstance(names, list),
+    check(set(request) - {"window_cm1"} == {"inventory", "steps_bohr_sqrt_u"} and isinstance(names, list),
           "give only the receipt inventory and two target steps")
     receipts = {}
     for name in names:
@@ -113,6 +113,24 @@ def inventory(request, read, state, coords, masses, freq, modes, directions, inp
               "one reviewed receipt per mode required")
         receipts[i] = (name, row)
     rows = []
+    window = request.get("window_cm1")
+    if "window_cm1" in request:
+        lo, hi = array(window, (2,))
+        check(0 < lo < hi, "ascending positive raw wavenumber window required")
+        candidates = [
+            dict(mode_1based=i, wavenumber_cm1=float(v), log_sha256=inputs[log])
+            for i, v in enumerate(freq, 1) if lo <= v <= hi
+        ]
+        info = dict(scope="raw_wavenumber_window", window_cm1=window, candidates=candidates,
+                    intensities_verified=False)
+        if len(candidates) != 1:
+            return dict(**info, executed=False, missing_single_points=None,
+                        reason="review_multiple_modes" if candidates else "no_mode_in_window")
+        mode, = candidates
+        name, row = receipts.get(mode["mode_1based"], (None, None))
+        plan = plan_dipoles(dict(mode=mode, steps_bohr_sqrt_u=request["steps_bohr_sqrt_u"]),
+                            state, coords, masses, freq, modes, directions, row, inputs, log)
+        return dict(**info, **plan, dipoles=name, missing_single_points=len(plan["missing"]))
     for i, v in enumerate(freq, 1):
         name, row = receipts.get(i, (None, None))
         mode = dict(mode_1based=i, wavenumber_cm1=float(v), log_sha256=inputs[log])
@@ -199,6 +217,8 @@ def replay(spec):
         # A selected-mode receipt pins the directions file, not the Hessian.
         # Link both through the actual vector and the recomputed frequencies.
         directions = array(np.load(io.BytesIO(read(source)), allow_pickle=False), (len(freq), n, 3))
+        if planning and "window_cm1" in spec["plan_dipoles"]:
+            check("inventory" in spec["plan_dipoles"], "review receipt inventory before counting a window")
         if planning and "inventory" in spec["plan_dipoles"]:
             check(dipoles is None, "list receipts in inventory instead of dipoles")
             audit = inventory(spec["plan_dipoles"], read, state, coords, masses, freq, modes["norm_mode"],
