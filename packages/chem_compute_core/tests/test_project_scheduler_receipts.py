@@ -1008,7 +1008,8 @@ def test_active_requeue_retires_output_and_terminal_evidence_from_prior_run(proj
         })
 
 
-def test_queue_update_reuse_is_limited_to_the_same_scheduler_attempt(project, monkeypatch):
+@pytest.mark.parametrize("live_run", ["s-1", "s-2"])
+def test_queue_update_reuse_is_limited_to_the_same_scheduler_attempt(project, monkeypatch, live_run):
     from chem_compute_ops.project_task_store import save_task_event
 
     from chem_compute_ops import project_task_actions as actions
@@ -1036,17 +1037,29 @@ def test_queue_update_reuse_is_limited_to_the_same_scheduler_attempt(project, mo
     request = {**args, "nice": 10, "execute": True}
     assert adjust(request)["allocation"]["sluid"] == "s-1"
     assert adjust(request)["reused"]
+    # The same-run fixture changes only the accounting segment and restart
+    # count. A new live run must also corroborate the prior row and submit time.
+    stamp = initial if live_run == "s-1" else "2026-12-16T11:05:01"
     output = (
-        f"WORKDIR={path}\nACCOUNT_USER=fixture\n{job}|{path}|{initial}|{job}|N/A\n"
+        f"WORKDIR={path}\nACCOUNT_USER=fixture\n{job}|{path}|{stamp}|{job}|N/A\n"
         "ACCOUNT_FIELDS=JobID,State,ExitCode,User,WorkDir,Submit,Cluster,SLUID,OriginalSLUID,Restarts\n"
-        f"ACCOUNT|{job}|PENDING|0:0|fixture|{path}|{initial}|fixture|s-2|s-1|1\n"
+        f"ACCOUNT|{job}|PENDING|0:0|fixture|{path}|{stamp}|fixture|s-2|{live_run}|1\n"
     )
+    if live_run != "s-1":
+        output += f"QUEUE_SLUID={live_run}\nACCOUNT|{job}|TIMEOUT|0:9|fixture|{path}|{initial}|fixture|s-1|s-1|0\n"
     observed = tool("reconcile", lambda **_: {"status": "completed", "stdout": output})(request)
-    assert observed["verified_requeue_submit_times"] == {job: initial}
+    assert observed["verified_requeue_submit_times"] == {job: stamp}
     assert observed["persistence_status"] == "saved"
-    assert adjust(request)["allocation"]["sluid"] == "s-2"
+    assert adjust(request)["allocation"] == {
+        "cluster": "fixture", "sluid": "s-2", "restarts": "1", "submit_time": stamp,
+    }
     assert adjust(request)["reused"]
-    assert len(mutations) == 2 and "s-1" in mutations[0] and "s-2" in mutations[1]
+    assert len(mutations) == 2
+    # squeue's live SLUID is sacct OriginalSLUID, not the segment SLUID.
+    for command, expected in zip(mutations, ("s-1", live_run), strict=True):
+        script = shlex.split(command)[-1]
+        assert "--Format=SLUID:64" in script
+        assert f"""test "$sluid" = '{expected}' || {{ echo SCHEDULER_ALLOCATION_UNCONFIRMED""" in script
 
 
 @pytest.mark.parametrize("action,job", [
