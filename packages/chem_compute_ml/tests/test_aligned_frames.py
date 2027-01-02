@@ -655,6 +655,26 @@ def test_unequal_strata(call):
     assert call(req)["status"] == "blocked"
 
 
+def test_screen_freezes_non_alias_structures_before_reference_returns(call):
+    rows = [
+        dict(candidate_id=str(i), kept=i == 0, valid=None, structure_sha256=digest(i))
+        for i in range(5)
+    ]
+    screen = dict(
+        composition="CuN", model_version="m1", dft_settings_hash="pbe",
+        validity_rule="intact", k=1, degeneracy_ev=0, sampling="stratified_srswor",
+        draw=dict(seed=7, rejected_per_stratum=2), candidates=rows,
+    )
+    request = dict(result_rows=[], screens=[screen])
+    first = call(request)["screens"][0]
+    screen["expected_design_sha256"] = first["design_sha256"]
+    rows[0].update(valid=True, dft_ev=-1.0)
+    rows.reverse()
+    assert call(request)["screens"][0]["draw"] == first["draw"]
+    rows[-1]["structure_sha256"] = digest("different pose")
+    assert call(request)["blockers"] == ["screening_design_drift"]
+
+
 def test_recorded_stratified_draw_preserves_withdrawal_and_pins_membership(call):
     rows = [
         dict(candidate_id=str(i), kept=i == 0, sampled=i < 3,

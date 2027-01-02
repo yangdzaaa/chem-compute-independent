@@ -984,11 +984,13 @@ def screening(data):
         )
     }
     design.update(energy_convention)
+    # A stable score record is not evidence that the structure sent to DFT
+    # is unchanged. Preserve legacy designs that declared no structure hashes.
+    pool_fields = ("candidate_id", "source_sha256", "kept", "stratum", "ml_ev")
+    if any(r.get("structure_sha256") is not None for r in rows):
+        pool_fields += ("structure_sha256",)
     design["pool"] = sorted(
-        [
-            {k: r.get(k) for k in ("candidate_id", "source_sha256", "kept", "stratum", "ml_ev")}
-            for r in rows
-        ],
+        [{k: r.get(k) for k in pool_fields} for r in rows],
         key=lambda r: str(r["candidate_id"]),
     )
     if stages is not None:

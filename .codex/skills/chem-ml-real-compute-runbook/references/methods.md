@@ -76,6 +76,28 @@ different endpoints under one initial ID. Check
 `dft_check.missed_by_all_models` and `consensus_top_k_recall` for shared
 ranking failures. They are retrospective, not a calibrated probability.
 
+**From an MLIP screen to a DFT subset (before labels).** For one comparable
+pool, keep consensus top K including ties as `kept=true`. Give the other
+`dft_review.additional_disputed_ids` their own risk stratum, and sample the
+remaining tail too. Do not promote risk controls to kept hits. In a second
+`mlip_compare_model_agreement(result_rows=[], screens=[...])` call use
+`sampling="stratified_srswor"` and a predeclared `draw` (seed and at least two
+rejected per stratum, capped at its size). To review every disputed pose,
+use singleton risk strata. Check that all kept plus drawn IDs fit the budget;
+never truncate the draw after seeing labels.
+
+For each candidate, bind the score evidence in `source_sha256` and the exact
+ordered POSCAR bytes in `structure_sha256`. Preserve weights, head, ordered
+geometry, constraints, PBC and DFT recipe separately. Pin `design_sha256` as
+`expected_design_sha256` on replay; older designs not binding supplied structure
+hashes need review against the original pool before re-pinning. Join
+`missing_planned_validation_ids` to those files by ID, excluding in-flight
+jobs. Check geometry and mask against the scored frame. Pass its file hash as
+`expected_structure_sha256` to `vasp_input_bundle_compile` with explicit PBC,
+reviewed settings, `task_family="static"`, `write=false`, `defer_potcar=true`.
+Check source and planned hashes; a preview is not a DFT result. Report
+unvalidated IDs and recall bounds, not full-pool recall from the subset.
+
 For held-out force calibration, keep all parent, material, sample, rotation
 and source identifiers through splitting. Declare the held-out metals before
 fitting. Verify that the training set excludes them. Examine independent
