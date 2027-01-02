@@ -14,7 +14,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from chem_compute_md.layer_pairs import layer_populations
-from chem_compute_md.online import grid_start, step_time
+from chem_compute_md.online import IncompleteMSDBlockError, grid_start, step_time
 from chem_compute_md.trajectory_state import ANALYSIS_REFS, json_state_numbers
 
 CHECKPOINT_BYTES = 2 * 1024**2
@@ -1777,7 +1777,7 @@ def density(
         if rdf_only:
             raise ValueError("at least one RDF frame required")
         if msd_only:
-            raise ValueError("at least one complete MSD block required")
+            raise IncompleteMSDBlockError(total, selected, width, seed)
         raise ValueError("at least one complete density block required")
     summary = dict(
         **snapshot(),

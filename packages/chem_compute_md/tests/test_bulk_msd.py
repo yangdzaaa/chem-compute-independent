@@ -806,6 +806,39 @@ def test_fixed_molecule_from_extract_is_not_a_nearest_water_request(tmp_path):
     assert early["status"] == "before_window" and "batch" not in early
 
 
+def test_msd_incomplete_block_reports_retained_frames(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools" / "mcp"))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    from mcp_router_call import chem_compute_call_tool
+
+    _water(tmp_path, 0, ["source.trr"])
+    args = dict(
+        paths=[str(tmp_path / "source.trr")], topology=str(tmp_path / "water.gro"),
+        detail="msd", discard_ps=19.625, stride=2, block_frames=4,
+        msd_block_max_lag_frames=3, molecules=[WATER],
+    )
+
+    def call(**updates):
+        return chem_compute_call_tool(dict(server="md-analysis", tool=TOOL, arguments=args | updates))
+
+    with pytest.raises(ValueError, match="at least one complete MSD block required"):
+        analyze_segments(**args)
+    blocked = call()
+    assert blocked["status"] == "blocked"
+    result = blocked["result"]
+    assert result["blockers"] == ["md_msd_incomplete_block"]
+    assert result["sampling"] == dict(
+        joined_frames=159, retained_frames=1, block_frames=4, complete_blocks=0,
+        additional_retained_frames_required=3,
+    )
+    assert not result["retry_permitted"] and "block_msd" not in result
+    assert "discard_ps" in result["next_action"] and str(tmp_path) not in str(result)
+    assert call(discard_ps=0)["result"]["block_msd"]
+    assert call(msd_block_max_lag_frames=4)["status"] == "error"
+
+
 def test_shell_scan_reports_discontinuities_without_paths(tmp_path, monkeypatch):
     from pathlib import Path
 

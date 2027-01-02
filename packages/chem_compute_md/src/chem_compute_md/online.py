@@ -181,6 +181,22 @@ def _gap_context(
     return context
 
 
+class IncompleteMSDBlockError(ValueError):
+    """A valid XDR read retained too few frames for the requested MSD block."""
+
+    def __init__(self, total: int, selected: int, width: int, seed: int | None):
+        super().__init__(
+            f"at least one complete MSD block required: retained {selected} of {total} "
+            f"joined frames; block_frames={width}"
+        )
+        self.sampling = dict(
+            joined_frames=total, retained_frames=selected, block_frames=width,
+            complete_blocks=0, additional_retained_frames_required=width - selected,
+        )
+        if seed is not None:
+            self.sampling["seed"] = seed
+
+
 class TrajectoryContinuityError(ValueError):
     """A join failure safe to describe to the caller without source paths."""
 

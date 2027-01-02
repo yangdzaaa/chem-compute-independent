@@ -1379,7 +1379,7 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
     if readiness["blockers"]:
         return md_analysis_blocked_payload(readiness)
     from chem_compute_md.interface import analyze_segments
-    from chem_compute_md.online import TrajectoryContinuityError
+    from chem_compute_md.online import IncompleteMSDBlockError, TrajectoryContinuityError
 
     # Resumable moments must not acquire different source declarations.
     options = {
@@ -1546,6 +1546,20 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
             raise ValueError("topology_symbols conflict with snapshot_elements")
     try:
         result = analyze_segments(**options)
+    except IncompleteMSDBlockError as error:
+        return md_boundary_payload({
+            "status": "blocked",
+            "blockers": ["md_msd_incomplete_block"],
+            "reason": str(error),
+            "sampling": error.sampling,
+            "next_action": (
+                "Check production trajectory, clock, discard_ps and stride. Supply enough "
+                "contiguous retained dynamics frames for the requested block. A snapshot or "
+                "minimization is not dynamics; one complete block alone does not establish diffusion."
+            ),
+            "retry_permitted": False,
+            "scientific_qualification_passed": False,
+        })
     except TrajectoryContinuityError as error:
         if not options.get("shell"):
             raise
