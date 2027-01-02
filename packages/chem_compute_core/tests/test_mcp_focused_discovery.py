@@ -1122,6 +1122,24 @@ def test_discovery_script_digits_preserve_signed_species():
     assert cards == original
 
 
+def test_electrolysis_sample_revision_discovery_stdio(tmp_path):
+    env = dict(CHEM_COMPUTE_PROJECT_ROOT=str(tmp_path), CHEM_COMPUTE_EVIDENCE_ROOT=str(tmp_path))
+    with start_mcp_server("compute", env_overrides=env) as process:
+        initialize_mcp(process)
+        ids = count(2)
+
+        def search(query):
+            return call_mcp_tool(process, "chem_compute_list_tools", {"query": query, "detail": "full"}, next(ids))["tools"]
+
+        flow = "chem_compute_campaign_plan_followups"
+        for q in ("我改了一行取样量\uff0c前面的图和哪些时段结论要更新\uff1f", "取样浓度修订后哪些时段的 FE 变了\uff1f"):
+            first = search(q)[0]
+            assert first["name"] == flow
+            assert "workflows.md#verify-sample-plot" in first["description"]
+        for q in ("我改了一行数据\uff0c哪些时段的图要重画\uff1f", "请重画分段图"):
+            assert flow not in {row["name"] for row in search(q)}
+
+
 def test_chinese_question_discovery_stdio(tmp_path):
     question = "我想从这条轨迹提取离一个离子最近的完整水分子做量化\uff0c应该怎么接"
     env = dict(CHEM_COMPUTE_PROJECT_ROOT=str(tmp_path), CHEM_COMPUTE_EVIDENCE_ROOT=str(tmp_path))

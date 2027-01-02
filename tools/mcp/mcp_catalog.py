@@ -1499,6 +1499,7 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
             description=(
                 "Cantera 温扫: 固定进料下比较升温前后的净生成与消耗速率、反应通量、前因子扰动的敏感性。"
                 "进出口转化率与碳收率、恒电位电解法拉第效率 (FE): microkinetics schema=flow_review。"
+                "电解取样量或浓度修订: 按时段核对 FE 和累计量, 见 chem-reaction-kinetics references/workflows.md#verify-sample-plot。"
                 "按分钟分段核对产物 FE、净增量与累计量。按电极面积比较 CO/H2 分电流和电流密度差。"
                 "电极的产率按几何面积或 ECSA 分别归一。"
                 "产物净生成量表与同窗电流积分, 分列 FE 和平均净速率。进出口摩尔流量、甲烷 CH4 转化率与 CO 碳收率核算。"
