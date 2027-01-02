@@ -57,6 +57,9 @@ def project_task_tools(executor: Any, *, facade: Any=None) -> Any:
             "chem_compute_project_tasks",
             "VASP 没收敛是否值得续算: recovery_children。"
             "计算中断后补哪些文件用 vasp_evidence 分查结构、力、能量和电子检查点。昨天收回的结果查 result_window。"
+            "PySCF 单点原件: 原始日志是否还在、原文件是否变动须另查。"
+            "Is my original PySCF single-point output file still available? See fields for a separate check. "
+            "The saved log identity is not a live check. "
             "集群已完成但本地结果不完整: 查 review.collection 分辨缺失和未核实, 不凭同名认定已收齐。补回缺文件查 collection_repair。"
             "按日期核对项目记录中导入的本地 VASP 目录: 用 vasp_adsorption_run 查缺件和吸附能对照参数。"
             "项目计算进度与待处理任务: 只读翻完各页, 区分补收、诊断和待核结果。"
@@ -86,6 +89,11 @@ def project_task_tools(executor: Any, *, facade: Any=None) -> Any:
                         "type": "array", "minItems": 1, "maxItems": 32, "uniqueItems": True,
                         "items": {"type": "string", "pattern": r"^[\w-]+(?:\.[\w-]+){0,7}$", "maxLength": 256},
                         "description": "Paths in each selected task, e.g. context.remote_workdir in full, review and optional next_call in results. "
+                                       "For PySCF single points, select task_record_ref and output_identity in results. "
+                                       "Read operation_results.analyze.analysis_result.source_project_path in full "
+                                       "using that record_ref. Check this project-relative path (no links or traversal) "
+                                       "via chem_compute_campaign_hash_manifest(source_root=project_root, paths=[path]); "
+                                       "compare status, size and sha256 to the saved bytes and digest. No automatic recheck. "
                                        "For current remote VASP results request collection_repair for local_check and "
                                        "a non-executing preview pinned to the original files and allocation. "
                                        "A completed job is not a complete local collection. For retained VASP files "

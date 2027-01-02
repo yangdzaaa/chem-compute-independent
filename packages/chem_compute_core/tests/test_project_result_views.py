@@ -971,3 +971,19 @@ converged SCF energy = -75.22
     info = saved["operation_results"]["analyze"]["analysis_result"]
     assert info["printed_model"] == {"basis": "sto-3g", "method": "RKS", "xc": "PBE"}
     assert info["printed_input_check"] == "matched" and info["pyscf_fragment"] == fragment
+
+
+def test_discover_saved_pyscf_source_without_claiming_a_live_check(project):
+    server, _ = project
+    search = server.chem_compute_list_tools
+    for query in ("上次的 PySCF 单点原件", "PySCF 单点的原始日志还在吗\uff1f",
+                  "我上次的水单点对应的原文件还在吗\uff1f", "check my original PySCF single-point log",
+                  "PySCF single point output file", "Is my PySCF log still available?"):
+        card = search(dict(query=query, detail="index"))["tools"][0]
+        assert card["name"] == "chem_compute_project_tasks"
+        assert "PySCF 原件另核" in card["description"]
+    spec, = search(dict(server="compute", tool=card["name"], detail="input"))["tools"]
+    guide = spec["inputSchema"]["properties"]["fields"]["description"]
+    assert "operation_results.analyze.analysis_result.source_project_path" in guide
+    assert "chem_compute_campaign_hash_manifest" in guide and "No automatic recheck" in guide
+    assert not search(dict(query="PySCF 原件 unknown_parameter"))["tools"]
