@@ -489,7 +489,16 @@ def _step_evidence(
     if issues:
         return dict(result, status="unresolved", state_issues=issues)
     try:
+        from .free_energy_archive import check_che_interfaces
+
         check_energy_context(rows[key] for key in terms)
+        # A bare reference without an interface declaration cannot vouch for
+        # two incompatible adsorbate calculations. Compare this step only.
+        check_che_interfaces(
+            rows[key]["static_sources"][role]
+            for key in terms if "static_sources" in rows[key]
+            for role in ("adsorbed", "support")
+        )
     except ValueError as exc:
         return dict(result, status="unresolved", blockers=[str(exc)])
     species = []

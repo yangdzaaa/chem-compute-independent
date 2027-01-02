@@ -337,3 +337,47 @@ def test_local_harmonics_to_path(project, monkeypatch):
         (run / "OUTCAR").write_bytes(raw + b"\n")
         stale = call_mcp_tool(process, FREE, data, 15)
         assert stale["status"] == "partial" and "H2*" in stale["unavailable_states"]
+
+
+def test_archived_che_surface_interface_not_inferred_from_profile_name(tmp_path):
+    data = example(tmp_path)
+    env = dict(CHEM_COMPUTE_PROJECT_ROOT=str(tmp_path), CHEM_COMPUTE_EVIDENCE_ROOT=str(tmp_path))
+    files = {name: (tmp_path / name / "INCAR").read_text() for name in ("clean", "one", "two")}
+
+    def declare(name, text):
+        (tmp_path / name / "INCAR").write_text(files[name] + text + "\n")
+
+    with start_mcp_server("compute", env_overrides=env) as process:
+        initialize_mcp(process)
+        for name, nelect in (("clean", 20), ("one", 21), ("two", 22)):
+            declare(name, f"LSOL=.TRUE.; EB_K=78.4; NELECT={nelect}")
+        good = call_mcp_tool(process, FREE, data, 2)
+        assert good["status"] == "ok"
+        assert good["che_profile"]["series"][0]["pathways"][0]["steps"][0]["delta_g_ev"] == pytest.approx(-.14)
+        for n, (text, reason) in enumerate((
+            ("LSOL=F", "che_surface_solvent_mismatch:LSOL"),
+            ("LSOL=T; EB_K=10", "che_surface_solvent_mismatch:EB_K"),
+            ("LSOL=T; EFERMI_REF=-4.5", "constant_potential_control_in_fixed_charge_che"),
+        ), 3):
+            declare("two", text)
+            response = call_mcp_tool(process, FREE, data, n)
+            assert response["unavailable_states"]["H2*"] == reason
+            assert [row["state_id"] for row in response["rows"]] == ["H*"]
+            step = response["che_profile"]["series"][0]["pathways"][0]["steps"][0]
+            assert step["status"] == "unresolved" and step.get("delta_g_ev") is None
+
+        declare("clean", "")
+        declare("two", "LSOL=F")
+        split = call_mcp_tool(process, FREE, data, 6)
+        assert len(split["rows"]) == 2
+        step = split["che_profile"]["series"][0]["pathways"][0]["steps"][0]
+        assert step["status"] == "unresolved" and step["blockers"] == ["che_surface_solvent_mismatch:LSOL"]
+        declare("two", "")
+        unknown = call_mcp_tool(process, FREE, data, 7)
+        assert unknown["status"] == "ok"
+        assert not unknown["rows"][1]["static_sources"]["adsorbed"]["vasp_interface"]["INCAR"]
+
+        outcar = tmp_path / "two" / "OUTCAR"
+        outcar.write_text("EFERMI_REF = -4.45\n" + outcar.read_text())
+        output_only = call_mcp_tool(process, FREE, data, 8)
+        assert output_only["unavailable_states"]["H2*"] == "constant_potential_control_in_fixed_charge_che"

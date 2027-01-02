@@ -5,7 +5,7 @@ import io
 import json
 import math
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +22,33 @@ from .free_energy_checks import formula_counts, reference_ledger
 Record = dict[str, Any]
 
 
+def check_che_interfaces(points: Iterable[Record]) -> None:
+    """Compare explicit slab declarations only, never gas or composition-dependent NELECT."""
+    from chem_compute_vasp.calculation_analysis import outcar_method_setting_matches
+
+    observed = {}
+    for point in points:
+        interface = point.get("vasp_interface", {})
+        if not isinstance(interface, dict):
+            raise ValueError("invalid_vasp_interface")
+        active = False
+        for settings in interface.values():
+            if not isinstance(settings, dict) or not all(isinstance(v, str) for v in settings.values()):
+                raise ValueError("invalid_vasp_interface")
+            if "EFERMI_REF" in settings and not outcar_method_setting_matches(
+                "EFERMI_REF", settings["EFERMI_REF"], "0"
+            ):
+                raise ValueError("constant_potential_control_in_fixed_charge_che")
+            active |= settings.get("LSOL", "").strip(".").upper() in {"T", "TRUE"}
+        # Dielectric parameters are not evidence of activation on their own.
+        for settings in interface.values():
+            for tag in (("LSOL", "ISOL", "EB_K", "TAU", "LAMBDA_D_K") if active else ("LSOL",)):
+                if tag in settings:
+                    value = settings[tag]
+                    if not outcar_method_setting_matches(tag, observed.setdefault(tag, value), value):
+                        raise ValueError("che_surface_solvent_mismatch:" + tag)
+
+
 class StaticArchive:
     """One request, one project and energy convention. Never cache across requests."""
 
@@ -30,10 +57,37 @@ class StaticArchive:
         self.table = request["vasp_sources"]
         self.profile = request["method_profile"]
         self.temperature = request["temperature_k"]
+        self.che = "che_profile" in request
         self.coverage = "coverage_series" in request.get("che_profile", {})
         self.assess = assess
         self.cache: dict[str, Record] = {}
         self.structures: dict[str, str] = {}
+
+    def _interface(self, result: Record) -> Record:
+        """Keep only explicit surface controls; bind any second read to the assessed bytes."""
+        from chem_compute_core.log_stream import scan_text_log
+        from chem_compute_vasp.calculation_analysis import collect_outcar_method, incar_values
+
+        tags = ("LSOL", "ISOL", "EB_K", "LAMBDA_D_K", "TAU", "EFERMI_REF", "NELECT")
+        incar = Path(result["input_dir"]) / "INCAR"
+        outcar = Path(result["source_dir"]) / "OUTCAR"
+        if any(f.is_symlink() or not f.resolve().is_relative_to(self.project) for f in (incar, outcar)):
+            raise ValueError("vasp_static_input_path_changed")
+        raw = incar.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != result["input_sha256"][str(incar)]:
+            raise ValueError("vasp_static_incar_changed")
+        declared = incar_values(raw.decode())
+        printed: dict[str, str] = {}
+
+        def observe(block: str) -> None:
+            lines = (line.split("!", 1)[0].split("#", 1)[0] for line in block.splitlines() if "=" in line)
+            collect_outcar_method(lines, printed)
+
+        scan = scan_text_log(outcar, observe)
+        if not scan["source_unchanged"] or scan["source_sha256"] != result["summary"]["source_sha256"]:
+            raise ValueError("vasp_static_outcar_changed")
+        return {source: {k: values[k] for k in tags if k in values}
+                for source, values in (("INCAR", declared), ("OUTCAR", printed))}
 
     def _read(self, location: Record) -> Record:
         key = json.dumps(location, sort_keys=True, allow_nan=False)
@@ -65,6 +119,8 @@ class StaticArchive:
                            if Path(key).parent == Path(result["input_dir"])},
             method_profile_source=result["method_profile_source"], warnings=result["warnings"],
         )
+        if self.che:
+            point["vasp_interface"] = self._interface(result)
         if self.coverage:
             point["cell_ang"] = atoms.cell.array.tolist()
         # Keep declared source metadata attached for the existing cross-role
@@ -94,6 +150,8 @@ class StaticArchive:
         row = dict(state)
         adsorbed = dict(self._read(row.pop("vasp_static")), state_id=name, system_ref=system)
         support = dict(self._read(self.table["supports"][system]), system_ref=system)
+        if self.che:
+            check_che_interfaces([adsorbed, support])
         references = {}
         for key in refs:
             location = self.table["references"][key]
