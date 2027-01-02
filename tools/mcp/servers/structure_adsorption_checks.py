@@ -794,12 +794,52 @@ def _align_slab_origins(frames, slab: list[int], tolerance: float):
             anchors.append(j)
 
 
+def _align_periodic_copies(rows, members, frames, tolerance):
+    """Use a verified whole-cell preview only when its exact copy is also present."""
+    import numpy as np
+    from ase.geometry import find_mic
+
+    copies = {}
+    originals = []
+    for i, indices in enumerate(members):
+        row = rows[indices[0]]
+        if "reference_path" in row:
+            continue  # Never suppress physical motion in an endpoint comparison.
+        periodic = row.get("adsorption_centering", {}).get(
+            "original_periodic_representation", row.get("periodic_representation", {})
+        )
+        review = periodic.get("transform_review")
+        if not review:
+            continue
+        if periodic["status"] == "ok":
+            copies.setdefault(review["source_geometry_sha256"], i)
+        elif periodic["status"] == "review":
+            originals.append((i, review))
+    # Only direct review -> unshifted target links. Never use an intermediate
+    # transformed frame or propagate a match through a tolerance chain.
+    for i, review in originals:
+        j = copies.get(review["preview_geometry_sha256"])
+        if j is None:
+            continue
+        source, target = frames[i], frames[j]
+        shift = np.asarray(review["translation_cartesian_angstrom"])
+        atol = min(1e-8, tolerance)
+        if not np.allclose(source.cell, target.cell, rtol=0, atol=atol):
+            continue
+        _, residual = find_mic(target.positions - source.positions - shift, source.cell, [True, True, False])
+        if max(residual) <= atol:
+            source.positions[:] += shift
+            yield dict(source_index=members[i][0], copy_index=members[j][0],
+                       added_angstrom=shift.tolist(), scope="geometry only; recheck fields and absolute origins")
+
+
 def _batch_equivalence(rows: list[JsonDict], policy: JsonDict, *, align_slab_origins: bool = False) -> JsonDict:
     """Keep original batch indices, including gaps, for advisory symmetry groups."""
     from chem_compute_ml.adsorption import equivalence
 
     partitions: dict[tuple, dict] = {}
     alignments = []
+    periodic_copies = []
     skipped = {}
     groups = []
     for index, row in enumerate(rows):
@@ -864,6 +904,8 @@ def _batch_equivalence(rows: list[JsonDict], policy: JsonDict, *, align_slab_ori
                 for j, anchor, shift in _align_slab_origins(frames, first["slab_indices"], policy["symprec_A"]):
                     alignments.extend(dict(index=k, origin_index=members[anchor][0], subtracted_angstrom=shift)
                                       for k in members[j])
+            else:
+                periodic_copies.extend(_align_periodic_copies(rows, members, frames, policy["symprec_A"]))
             report = equivalence(
                 frames,
                 {**policy, "adsorbate_indices": first["adsorbate_indices"], "normal": first["adsorption"]["normal"]},
@@ -881,6 +923,7 @@ def _batch_equivalence(rows: list[JsonDict], policy: JsonDict, *, align_slab_ori
         "status": "not_evaluated" if not evaluated else "partial" if skipped else "ok",
         "scope": "geometry only; no filtering",
         **({"slab_alignments": alignments} if align_slab_origins else {}),
+        **({"periodic_copies": periodic_copies} if periodic_copies else {}),
         "symprec_A": policy["symprec_A"],
         "groups": groups,
         "evaluated_count": evaluated,

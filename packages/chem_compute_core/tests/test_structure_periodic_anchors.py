@@ -146,3 +146,40 @@ def test_reviewed_periodic_copy_is_global_exclusive_and_source_bound(tmp_path):
         source.write_bytes(before.replace(b".98", b".97"))
         run(name, dict(request, output_path=str(new)), reject="adsorption_periodic_review_mismatch")
         assert not new.exists()
+
+
+def test_only_a_checked_whole_slab_copy_can_rebase_a_split_seed(tmp_path):
+    server = import_structure_server()
+    from servers.structure_adsorption_checks import _batch_equivalence
+
+    def make(name, slab_x, oxygen_x, flags="F F F"):
+        path = tmp_path / f"POSCAR.{name}"
+        path.write_text(
+            "split\n1\n10 0 0\n0 10 0\n0 0 20\nPt O\n2 2\nSelective dynamics\nDirect\n"
+            f"{slab_x} .1 .3 {flags}\n{slab_x + .2} .1 .4 T F T\n"
+            f"{oxygen_x} .5 .6 T T T\n{oxygen_x + .04} .52 .6 T T T\n"
+        )
+        return str(path)
+
+    split = make("split", .1, .98)
+    shifted = make("copy", .6, .48)
+    moved = make("moved", .6, .49)
+    mask = make("unfrozen", .6, .48, "T F F")
+    policy = dict(symprec_A=1e-5, ranges={"O-O": [.5, 1.3], "O-Pt": [.5, 1.3], "Pt-Pt": [.5, 1.3]})
+    result = server.structure_adsorption_batch_preflight(dict(
+        structure_paths=[moved, shifted, mask, split], adsorption=policy, xy_centering_policy="off",
+        slab_indices=[0, 1], adsorbate_indices=[2, 3], adsorbate_bond_pairs=[[2, 3]],
+    ))
+    groups = result["equivalence"]
+    assert groups["groups"] == [[0], [1, 3], [2]]
+    link, = groups["periodic_copies"]
+    assert (link["source_index"], link["copy_index"]) == (3, 1)
+    assert link["added_angstrom"] == pytest.approx([5, 0, 0])
+    assert "adsorbate_xy_coordinates_cross_periodic_boundary" in result["results"][3]["review_reasons"]
+    # The changed copy can no longer serve as evidence for a translation.
+    from pathlib import Path
+    Path(shifted).write_bytes(Path(moved).read_bytes())
+    stale = _batch_equivalence(result["results"], policy)
+    assert stale["groups"] == [[0], [2], [3]]
+    assert stale["skipped"] == [{"index": 1, "reason": "adsorption_geometry_changed_since_preflight"}]
+    assert "periodic_copies" not in stale

@@ -24,6 +24,8 @@
 
 若跨胞提示仍在，先以 `xy_centering_policy="off"` 对**原 POSCAR** 调用 `structure_adsorption_preflight`。需另存且已授权时，调用 `structure_convert_with_ase`，令 `input_path` 为该原件、`output_path` 为项目内新文件，输入输出格式均为 `vasp`。`adsorption_periodic_review` 传原零基 `adsorbate_indices` 和该次 `periodic_representation.transform_review`，不手改坐标。工具从原件重建整个晶胞的面内平移，不能仅挪动一个 OH。对副本重复同判据预检，核对新 `source_geometry_sha256` 等于原 `preview_geometry_sha256`，逐项比对接触、键和冻结行。保留原位点编号及两份文件摘要；未通过的仍单列。仅导出结构，不处理 INCAR、外场、固定空间原点或其他依赖绝对坐标的设置，这些须另核。
 
+检查重复种子时，将原件与副本一同交给 `structure_adsorption_batch_preflight`，不传 `reference`，沿用相同的分组和接触判据并指定 `adsorption.symprec_A`。对照 `equivalence.groups` 与 `periodic_copies`（零基行号），只把全胞平移已核实、同组的两项视作同一几何的候选；原件的跨胞提示仍保留。这里不核电子设置、外场或绝对原点，不能自动免算。核优化前后位移时另用实际交给引擎的副本作为参考，不用平移前原件替代，也不要因分组相同而忽略冻结行移动。
+
 ## 取向不同的合理构型 · 等价吸附位姿去重与覆盖度
 
 例：在同一 MgO 台阶顶位预筛水分子的转角，不想算一堆等价构型。合成裸态使用 12×16×24 Å 正交胞，Mg 依次在 (3,5,6)、(5.8,5,6)、(3,2.6,4.2)、(5.8,2.6,4.2)，O 依次在 (4.4,3.6,6)、(3,5,4)、(5.8,5,4)、(3,2.6,2.2)。水分子 O 在原点，H 坐标为 (±0.757,0,0.586) Å，+z 是分角线，+x 是分子切向。将分角线对准局部外法向，0° 时分子切向对准框架第一切向。更换分子后需重新指定这两个向量。
