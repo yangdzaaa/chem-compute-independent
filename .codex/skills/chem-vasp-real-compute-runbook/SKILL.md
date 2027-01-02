@@ -76,6 +76,16 @@ Use the database task reference returned by MCP for continuation and audit. Quer
 - 看 `task.collection_repair.candidate.files`。只有 `matches_manifest` 表示候选目录逐项符合这份清单，不代表独立运行、科学验收或重新挂接。未返回候选、目录不可核或文件未核实均不能视为匹配。
 - `local_files` 和 `preview` 仍只针对原目录。只想查旧值或已有匹配副本时不传输；不要把新目录传给收集或分析动作来尝试挂接。
 
+### 核对两个构型的能量来源
+
+`view="results"` 的 `metrics.energy_ev` 只有数值和单位，不能单凭它判断出处。用 `chem_compute_project_tasks` 在同一项目查两项的原分析（换成实际任务号）。若已有历史回执，删去 `task_ids`，逐项传 `record_ref=task_record_ref` 锁定原版本，不自动换用最新值。
+
+```json mcp=chem_compute_project_tasks case=review_energy_sources
+{"view":"full","task_ids":["relax-a","relax-b"],"fields":["analysis_id","output_identity","operation_results.analyze.parser_contract","operation_results.analyze.analysis_result.energy_ev","operation_results.analyze.analysis_result.files","operation_results.analyze.analysis_result.outcar_summary.total_energy_ev","operation_results.analyze.analysis_result.outcar_summary.source_sha256","operation_results.analyze.analysis_result.outcar_summary.energy_sigma0_ev","operation_results.analyze.analysis_result.outcar_summary.energy_without_entropy_ev","operation_results.analyze.analysis_result.oszicar_summary.last_free_energy"]}
+```
+
+核对 `analysis_id`、`output_identity` 和已有摘要，只解释同次分析。对 `chem.compute.vasp.output.v2`，读 `operation_results.analyze.analysis_result`：`energy_ev` 优先取 `outcar_summary.total_energy_ev`（TOTEN）；明确没有 TOTEN 时才核对 `oszicar_summary.last_free_energy`（F）。必须有对应文件的记录，且读数与非空的 `energy_ev` 一致；缺值不回填。两者均为电子自由能（eV/胞），不是 E0、σ→0 或去熵能；不能用与 σ→0 的差直接报熵贡献。只有旧标量、来源冲突或末步未对齐时，保留数值并标明未核实，找回原摘要匹配的输出再复核。同口径仍须核对组成、结构对应、方法、展宽、采样及收敛后才能比较。
+
 ## Core Rule
 
 ### Select the structure before reviewing settings
