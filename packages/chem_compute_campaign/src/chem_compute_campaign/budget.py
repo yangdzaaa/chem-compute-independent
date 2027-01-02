@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections import Counter
 from typing import Annotated, Literal, get_args
 
@@ -41,6 +42,13 @@ class _Request(_Strict):
     charge: int
     multiplicity: Annotated[int, Field(gt=0)]
     stages: list[Stage] = Field(min_length=1, max_length=len(STAGES))
+
+    @field_validator("stages")
+    @classmethod
+    def distinct_stages(cls, stages: list[Stage]) -> list[Stage]:
+        if len(stages) != len(set(stages)):
+            raise ValueError("duplicate_stage")
+        return stages
 
     @field_validator("input_sha256", "boundary", "reference_state")
     @classmethod
@@ -98,7 +106,9 @@ def budget_schema():
     schema = inline(schema)
     schema["description"] = (
         "Offline fixed-frame cost preview. Merge defaults with each item. "
-        "Invalid items are reported separately. Prior plans are not completed results. "
+        "Follow next_error_offset with the same roster. For invalid items use section and zero-based "
+        "index; id is diagnostic only for unique simple labels within that roster. missing_fields lists "
+        "absent inputs; other fields need correction. Prior plans are not completed results. "
         "For children awaiting optimized geometry, omit structure_sha256; never use the initial frame. "
         "unbound_geometry_demands counts otherwise valid unique-ID requests before deduplication, "
         "not ready jobs or savings. Match errors[].id to chem_compute_campaign_plan_dag dependency_blockers "
@@ -130,7 +140,9 @@ _DEFAULT_FIELDS = sorted(set(_Request.model_fields) - {"id", "structure_sha256",
 def _roster(data, section, errors):
     if data.defaults.keys() - set(_DEFAULT_FIELDS):
         raise ValueError("invalid_budget_defaults")
+    ids = Counter(item["id"] for item in data.items if isinstance(item, dict) and isinstance(item.get("id"), str))
     valid = {}
+    first_valid_index = {}
     conflicts = set()
     invalid_ids = set()
     for index, item in enumerate(data.items):
@@ -138,23 +150,30 @@ def _roster(data, section, errors):
             if not isinstance(item, dict):
                 raise ValueError
             request = _Request.model_validate({**data.defaults, **item})
-            if len(request.stages) != len(set(request.stages)):
-                raise ValueError
         except ValueError as exc:
-            if isinstance(item, dict) and isinstance(item.get("id"), str):
-                invalid_ids.add(item["id"])
-            fields = (
-                sorted({str(e["loc"][0]) for e in exc.errors() if e["loc"]})
-                if isinstance(exc, ValidationError) else []
-            )
-            errors.append(dict(section=section, index=index, reason="invalid_item", fields=fields))
+            # Report schema field names, never the raw error input or caller-defined keys.
+            issues = exc.errors(include_input=False) if isinstance(exc, ValidationError) else []
+            fields = {e["loc"][0] if e["loc"][0] in _Request.model_fields else "extra_field"
+                      for e in issues if e["loc"]}
+            error = dict(section=section, index=index, reason="invalid_item", fields=sorted(fields),
+                         missing_fields=sorted(e["loc"][0] for e in issues if e["type"] == "missing"))
+            name = item.get("id") if isinstance(item, dict) else None
+            if isinstance(name, str):
+                invalid_ids.add(name)
+                if ids[name] > 1:
+                    error["duplicate_id"] = True
+                elif "id" not in fields and re.fullmatch(r"\w[\w.-]{0,127}", name):
+                    error["id"] = name
+            errors.append(error)
             continue
+        first_valid_index.setdefault(request.id, index)
         request.stages.sort()
         if valid.setdefault(request.id, request) != request:
             conflicts.add(request.id)
     for name in sorted(conflicts | (invalid_ids & valid.keys())):
         del valid[name]
-        errors.append(dict(section=section, id=name, reason="conflicting_request_id"))
+        errors.append(dict(section=section, index=first_valid_index[name], duplicate_id=True,
+                           reason="conflicting_request_id"))
     jobs = {}
     for item in valid.values():
         # Keep existing keys stable when no extra bindings were supplied.
@@ -175,19 +194,16 @@ def _unbound_geometry_demands(items, errors):
     """Report requested stages only. Missing geometry alone says nothing about DAG readiness."""
     counts = Counter()
     if errors:
-        ids = Counter(item["id"] for item in items if isinstance(item, dict) and isinstance(item.get("id"), str))
         for error in errors:
             # Called before previous plans and receipts are processed. All other
             # fields must have passed _Request, and an invalid digest isn't absent.
             if error.get("fields") != ["structure_sha256"]:
                 continue
             item = items[error["index"]]
-            if "structure_sha256" in item or ids[item["id"]] != 1:
+            if "structure_sha256" in item or error.get("duplicate_id"):
                 continue
             stages = item["stages"]
-            if len(stages) != len(set(stages)):
-                continue
-            error.update(id=item["id"], stages=list(stages))
+            error["stages"] = list(stages)
             counts.update(stages)
     return {stage: counts[stage] for stage in STAGES}
 

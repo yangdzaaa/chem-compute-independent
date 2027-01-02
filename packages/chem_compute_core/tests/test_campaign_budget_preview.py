@@ -369,3 +369,66 @@ def test_only_unambiguous_missing_geometry_counts_across_error_pages():
     assert [(e["id"], e["stages"]) for e in errors if "stages" in e] == [
         ("unassigned", ["single_point", "vibration"])
     ]
+
+
+def test_unbound_budget_repair_by_unique_id_stdio(tmp_path):
+    """A row can be repaired without guessing which other tasks share its missing fields."""
+    template = roster(0, 0)["defaults"]
+    missing = ["charge", "multiplicity", "structure_sha256", "version"]
+    defaults = {k: v for k, v in template.items() if k not in missing}
+    rows = [dict(id=f"分支-{i}", stages=["vibration"]) for i in range(22)]
+    rows[-1]["id"] = rows[0]["id"]
+    budget = dict(defaults=defaults, items=rows, detail_limit=10,
+                  rates=dict(currency="CNY", source_ref="fixture", minor_per_stage={"vibration": 300}))
+    env = dict(CHEM_COMPUTE_PROJECT_ROOT=str(tmp_path), CHEM_COMPUTE_EVIDENCE_ROOT=str(tmp_path),
+               CHEM_COMPUTE_TASK_AUTHORITY_DSN="")
+    with start_mcp_server("compute", env_overrides=env) as server:
+        initialize_mcp(server)
+
+        def report(message, offset):
+            args = dict(tasks=[], efficiency=dict(budget=dict(budget, offset=offset)))
+            result = call_mcp_tool(server, TOOL, args, message)
+            assert result["status"] == "partial" and result["can_promote_to_success"] is False
+            plan = result["efficiency"]["budget"]
+            assert plan["estimated_fee_minor"]["required"] is None and not plan["submitted"]
+            assert not any(plan["verified_reuse"].values()) and not any(plan["unbound_geometry_demands"].values())
+            return plan
+
+        first = report(2, 0)
+        second = report(3, first["next_error_offset"])
+        last = report(4, second["next_error_offset"])
+        errors = first["errors"] + second["errors"] + last["errors"]
+        assert first["demands"] == 0 and last["next_error_offset"] is None
+        assert [e["index"] for e in errors] == list(range(22))
+        assert all(e["fields"] == e["missing_fields"] == missing and "stages" not in e for e in errors)
+        assert all(e["duplicate_id"] and "id" not in e for e in (errors[0], errors[-1]))
+        assert [e["id"] for e in errors[1:-1]] == [r["id"] for r in rows[1:-1]]
+        target = next(e for e in errors if e.get("id") == "分支-11")
+        rows[target["index"]].update(charge=0, multiplicity=1, version="6.0", structure_sha256="a"*64)
+        repaired = report(5, 0)
+        assert repaired["demands"] == 1 and repaired["error_count"] == 21
+        detail, = repaired["details"]
+        assert detail["ids"] == ["分支-11"] and detail["required_fee_minor"] == 300
+        assert report(6, 10)["errors"] == errors[10:11] + errors[12:21]
+
+
+def test_invalid_budget_diagnostics_omit_unsafe_labels_and_extra_keys():
+    spec = roster(0, 0)
+    spec["items"] = [
+        {"id": "/synthetic/private", "/synthetic/metadata": "hidden", "charge": None},
+        dict(id="bad\nlabel", stages=["vibration"]), dict(id=True),
+        dict(id="bad-state", charge=False, stages=["vibration"]),
+        dict(id="/synthetic/private", structure_sha256="c"*64, stages=["vibration"]),
+    ]
+    spec["previous"] = dict(defaults=spec["defaults"], items=[dict(id="bad-state", stages=["single_point"])])
+    report = preview(spec)
+    errors = report["errors"]
+    assert not any("id" in e for e in errors[:3])
+    assert "synthetic" not in str(errors) and "hidden" not in str(errors)
+    assert "extra_field" in errors[0]["fields"] and "id" in errors[2]["fields"]
+    assert errors[3]["fields"] == ["charge", "structure_sha256"]
+    assert errors[3]["missing_fields"] == ["structure_sha256"]
+    assert errors[4]["duplicate_id"] and errors[4]["index"] == 4 and "id" not in errors[4]
+    assert [(e["section"], e["index"], e["id"]) for e in errors if "id" in e] == [
+        ("items", 3, "bad-state"), ("previous", 0, "bad-state"),
+    ]
