@@ -169,6 +169,7 @@ def kinetics_backend_probe():
         cantera_capabilities(module_found=backends["cantera"]["module_discovery"] == "found")
     )
     backends["cantera"]["native_handoff_schemas"] = {
+        "cantera_gas": {"cantera_schema": "gas"},
         "cantera_surface": {"cantera_schema": "surface"},
         "cantera_mapped": {"cantera_schema": "mapped"},
         "cantera_compare": {"cantera_schema": "compare"},
@@ -334,6 +335,7 @@ def eyring_pair(
 
 def kinetic_transient(data, *, read_mechanism=None):
     operations = {
+        "cantera_gas",
         "cantera_surface",
         "cantera_mapped",
         "cantera_compare",
@@ -391,6 +393,10 @@ def kinetic_transient(data, *, read_mechanism=None):
         from .cantera_kinetics import cantera_compare
 
         return cantera_compare(data["cantera_compare"])
+    if "cantera_gas" in data:
+        from .cantera_flux import gas_flux
+
+        return gas_flux(data["cantera_gas"])
     if "cantera_surface" in data:
         from .cantera_kinetics import cantera_surface_transient
 

@@ -2417,3 +2417,33 @@ def test_batch_net_amounts_one_trace_split_at_measured_sample(run):
     assert windows[:3] == rows[:3] and windows[3]["inventory_umol"]["HCOO-"]["refilled"] is None
     sheet.write_text(original.replace("sample,600,1,2.2", "sample,600,1,invalid"))
     run(data, "missing_or_invalid_liquid_measurement")
+
+
+def test_bundled_gas_feed_direction_and_net_contributors(run):
+    ct = pytest.importorskip("cantera")
+    schema = run({"cantera_schema": "gas"})
+    assert "pressure_pa" in schema["required"]
+    cfg = dict(mechanism="gri30.yaml", temperatures_k=[1500, 2000], target_species="CH3",
+               gas_mole_fractions={"CH4": .1, "O2": .2, "N2": .7})
+    run({"cantera_gas": cfg}, "pressure_pa")
+    cfg["pressure_pa"] = 101325.
+    run({"cantera_gas": dict(cfg, mechanism="../gri30.yaml")}, "literal_error")
+    run({"cantera_gas": dict(cfg, target_species="CH3*")}, "cantera_unknown_gas_species")
+    result = run({"cantera_gas": cfg})
+    assert result["units"] == "kmol_m^-3_s^-1"
+    path = Path(ct.__file__).parent / "data" / cfg["mechanism"]
+    assert result["mechanism_sha256"] == sha256(path.read_bytes()).hexdigest()
+    gas = ct.Solution(str(path))
+    k = gas.species_index("CH3")
+    for row, t, leading in zip(result["conditions"], cfg["temperatures_k"], ("HO2", "(+M)"), strict=True):
+        gas.TPX = t, cfg["pressure_pa"], cfg["gas_mole_fractions"]
+        nu = (gas.product_stoich_coeffs - gas.reactant_stoich_coeffs)[k]
+        rates = nu * gas.net_rates_of_progress
+        assert row["net"] == pytest.approx(sum(rates), rel=1e-10)
+        assert row["temperature_k"] == t and row["omitted_count"] > 0
+        top = row["contributions"][0]
+        assert leading in top["equation"] and top["reaction_index"] == int(np.argmax(abs(rates)))
+        assert top["reverse_rop"] > top["forward_rop"]
+        assert top["net"] == pytest.approx(top["target_net_stoich"] * (top["forward_rop"] - top["reverse_rop"]))
+    sink = run({"cantera_gas": dict(cfg, target_species="CH4")})
+    assert all(row["net"] < 0 for row in sink["conditions"])

@@ -123,6 +123,10 @@ class CanteraComparisonInput(_Comparison[CanteraCondition]):
 
 
 def cantera_schema(mode):
+    if mode == "gas":
+        from .cantera_flux import CanteraGasInput
+
+        return CanteraGasInput.model_json_schema()
     if mode == "surface":
         return CanteraSurfaceInput.model_json_schema()
     if mode == "mapped":
@@ -145,7 +149,7 @@ def cantera_schema(mode):
         from .cantera_rate_plot import CanteraHistoryWindow
 
         return CanteraHistoryWindow.model_json_schema()
-    raise ValueError("cantera_schema_requires_surface_mapped_compare_rate_plot_history_window_reaction_flux_or_rate_sensitivity")
+    raise ValueError("cantera_schema_requires_gas_surface_mapped_compare_rate_plot_history_window_reaction_flux_or_rate_sensitivity")
 
 
 def _load_cantera():
@@ -170,6 +174,7 @@ def cantera_capabilities(*, module_found):
         runtime_version=None,
         native_model_executed=False,
         native_operations={
+            "cantera_gas": {"status": "unavailable", "mechanisms": []},
             "cantera_surface": {"status": "unavailable", "mechanisms": []},
             "cantera_mapped": {"status": "unavailable"},
         },
@@ -216,6 +221,9 @@ def cantera_capabilities(*, module_found):
         if (bundle / name).is_file() and (bundle / "gri30.yaml").is_file()
     ]
     native = runtime["native_operations"]
+    gases = [name for name in ("h2o2.yaml", "gri30.yaml") if (bundle / name).is_file()]
+    if gases and callable(getattr(ct, "Solution", None)):
+        native["cantera_gas"] = dict(status="available", mechanisms=gases, basis="instantaneous_feed_TPX")
     if mechanisms and callable(getattr(interface, "advance_coverages_to_steady_state", None)):
         native["cantera_surface"] = {
             "status": "available", "mechanisms": mechanisms,

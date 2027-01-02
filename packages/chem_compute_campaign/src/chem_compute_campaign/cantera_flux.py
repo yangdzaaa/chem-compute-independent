@@ -1,12 +1,16 @@
 """Re-evaluate instantaneous gas source terms at a recorded transient state."""
 
 import math
+from hashlib import sha256
+from typing import Literal
 
 from pydantic import Field
 
 from .cantera_archive import ArchiveReference
 from .cantera_kinetics import (
     CanteraSurfaceInput,
+    _bundled_data,
+    _check_gas_pressure,
     _load_cantera,
     _rates,
     _surface_inventory,
@@ -268,3 +272,55 @@ def _element_balance(element, surface, gas, indices, compositions):
         interpretation="Positive surface net is accumulation rate, not inventory. Fixed gas: no outlet yield "
                        "or attribution of product atoms to individual feeds.",
     )
+
+
+class CanteraGasInput(Input):
+    """Homogeneous gas rates at independent feed states. No residence time or reactor model implied."""
+
+    mechanism: Literal["h2o2.yaml", "gri30.yaml"]
+    gas_mole_fractions: dict[Name, Amount] = Field(min_length=1, max_length=128)
+    temperatures_k: list[Positive] = Field(min_length=1, max_length=64)
+    pressure_pa: Positive
+    target_species: Name
+
+
+def gas_flux(data):
+    cfg = CanteraGasInput.model_validate(data)
+    if abs(math.fsum(cfg.gas_mole_fractions.values()) - 1.0) > 1e-10:
+        raise ValueError("cantera_gas_mole_fractions_must_sum_to_one")
+    if len(set(cfg.temperatures_k)) != len(cfg.temperatures_k):
+        raise ValueError("cantera_comparison_temperatures_must_be_distinct")
+    ct = _load_cantera()
+    raw = (_bundled_data(ct) / cfg.mechanism).read_bytes()
+    rows = []
+    try:
+        gas = ct.Solution(yaml=raw.decode())
+        unknown = (set(cfg.gas_mole_fractions) | {cfg.target_species}) - set(gas.species_names)
+        if unknown:
+            raise ValueError(f"cantera_unknown_gas_species:{sorted(unknown)}")
+        k = gas.species_index(cfg.target_species)
+        for t in cfg.temperatures_k:
+            gas.TPX = t, cfg.pressure_pa, cfg.gas_mole_fractions
+            _check_gas_pressure(gas, cfg.pressure_pa)
+            f, r = gas.forward_rates_of_progress, gas.reverse_rates_of_progress
+            balance = _parts(gas, k, gas.reaction_equations(), f, r, gas.n_reactions, cancel_spectators=True)
+            native = float(gas.net_production_rates[k])
+            if not math.isfinite(native) or abs(native - balance["net"]) > balance["roundoff_allowance"]:
+                raise ValueError("cantera_gas_flux_balance_mismatch")
+            # Large forward/reverse exchange need not imply a large net contribution.
+            parts = balance["contributions"]
+            parts.sort(key=lambda row: abs(row["net"]), reverse=True)
+            balance["omitted_count"] = max(0, len(parts) - 10)
+            del parts[10:]
+            for part in parts:
+                i = part["reaction_index"]
+                part.update(forward_rop=float(f[i]), reverse_rop=float(r[i]),
+                            target_net_stoich=gas.product_stoich_coeff(k, i) - gas.reactant_stoich_coeff(k, i))
+            rows.append(dict(temperature_k=t, native_net=native,
+                             within_thermo_range=gas.min_temp <= t <= gas.max_temp, **balance))
+    except ct.CanteraError as exc:
+        raise ValueError("cantera_gas_state_failed") from exc
+    return dict(type="cantera_gas_instantaneous", basis="independent_feed_TPX_not_steady_yield_or_rate_control",
+                units="kmol_m^-3_s^-1", contributions_order="top_10_absolute_net_zero_based_totals_over_all_steps",
+                cantera_version=ct.__version__, mechanism_sha256=sha256(raw).hexdigest(),
+                phase=gas.name, conditions=rows, **cfg.model_dump())
