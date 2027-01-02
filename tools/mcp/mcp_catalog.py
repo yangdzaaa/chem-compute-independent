@@ -1501,8 +1501,9 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
             name="chem_compute_campaign_plan_followups",
             description=(
                 "进出口转化率与碳收率、恒电位电解法拉第效率 (FE): microkinetics schema=flow_review。"
-                "Cantera 反应分流: 物种稳定化与降低基元步势垒, 用 handoff.cantera_compare.conditions 对照产物分支与选择性。"
+                "均相气体初态: 先核机理与总压, handoff.cantera_schema=gas。反应分流: handoff.cantera_compare.conditions 对照物种稳定化与降低基元步势垒对产物分支与选择性的影响。"
                 "区分物种自由能和过渡态能量。查格式用 handoff.cantera_schema=compare。见 chem-reaction-kinetics 的 cantera-compare-conditions。"
+                "均相气体的反应生成与消耗: 确认进料摩尔分数和温度, handoff.cantera_gas 仅算初态瞬时通量。"
                 "Cantera 温扫: 固定进料下对照升温前后的净生成与消耗速率、反应通量、前因子扰动的敏感性。"
                 "两温度同一时间窗: 用 handoff.cantera_history_window 的 product_pair 核对按界面面积归一的累计净生成量"
                 "、窗末瞬时净速率及各自的产物份额, 不是出口收率。"
@@ -1549,7 +1550,7 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
                 " For model=open, discover schema=potential_protocol for potential or bulk activity"
                 " steps, or schema=condition_sweep for paged conditions including reservoir cases."
                 " Use schema=backend_probe for availability. For gated microkinetics, request"
-                " handoff.cantera_schema=surface|mapped|compare|rate_plot|reaction_flux|rate_sensitivity for Cantera."
+                " handoff.cantera_schema=gas|surface|mapped|compare|rate_plot|reaction_flux|rate_sensitivity for Cantera."
                 " Reuse the same saved cantera_surface required_followups[0] as prediction in handoff.cantera_rate_plot"
                 " and handoff.cantera_reaction_flux at recorded temperatures and time_s; flux is not rate control;"
                 " use handoff.cantera_rate_sensitivity for log sensitivity from three saved project YAML runs or"

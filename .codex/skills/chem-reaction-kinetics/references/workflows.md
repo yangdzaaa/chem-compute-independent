@@ -2560,11 +2560,18 @@ Check `condition_limits` before selecting a backend. Preserve the original poten
 
 Discover `schema=external_kinetics_replay` and apply this fragment to the matching closed single-pool network and its free-energy receipt. Coverage fractions are dimensionless. List species in the order of the external values. CatMAP requires a unique descriptor match. Cantera requires the same initial coverages and elapsed seconds as the network. Inspect the residual in s⁻¹ for both and the maximum absolute transient coverage difference for Cantera. The source version and digest are supplied by the caller. Correct the context or run the matching case again on rejection.
 
-### 均相进料：升温后哪些反应产生或消耗目标物种？
+<a id="cantera-gas"></a>
 
-通过 `chem_compute_campaign_plan_followups` 的 microkinetics 任务查 `handoff={"cantera_schema":"gas"}`，无需假造表面覆盖度。先确认机理（内置 gri30.yaml 或 h2o2.yaml）、总压 Pa、温度 K、归一化摩尔分数和目标物种。只有温度和进料时请补问，不默认常压。示例 handoff：
+### 均相气体混合：不同温度下哪些反应生成或消耗甲基自由基？
 
-`{"cantera_gas":{"mechanism":"gri30.yaml","gas_mole_fractions":{"CH4":0.1,"O2":0.2,"N2":0.7},"temperatures_k":[1500,2000],"pressure_pa":101325,"target_species":"CH3"}}`
+通过 `chem_compute_campaign_plan_followups` 的 microkinetics 任务查 `handoff={"cantera_schema":"gas"}`，无需假造表面覆盖度。先确认机理（内置 gri30.yaml 或 h2o2.yaml）、总压 Pa、温度 K、归一化摩尔分数和目标物种。只有温度和进料时请补问，不默认常压。甲烷与氧气要选含碳机理，不能用 h2o2.yaml。先经 `schema=backend_probe` 查看可用机理，按实际门控查格式，不执行求解。
+
+**Fixture:** 公开 GRI-Mech 3.0 与合成进料。稀释气、配比、压强、两个温度值及 PASS 仅供演示，不是用户条件或授权。
+
+```json mcp=chem_compute_campaign_plan_followups case=cantera-gas
+{"task":{"task_id":"gas-feed","task_family":"microkinetics","gate_status":"PASS",
+  "handoff":{"cantera_gas":{"mechanism":"gri30.yaml","gas_mole_fractions":{"CH4":0.1,"O2":0.2,"N2":0.7},"temperatures_k":[1500,2000],"pressure_pa":101325,"target_species":"CH3"}}}}
+```
 
 这是各独立初态的瞬时体积源项（kmol m⁻³ s⁻¹）。检查 `within_thermo_range`。按反应式书写方向，净贡献 = 目标净计量数 ×（正向进度速率 − 逆向进度速率）；负数为净消耗。相同计量的旁观部分抵消。各温度的 `contributions` 保留净贡献绝对值前十及所有温度的主要生成和消耗步。用零基 `reaction_index` 跨温度对照，不按行号匹配。`leaders.production/consumption` 指单向生成/消耗最大项，`net_source/net_sink` 指正逆抵消后的最大净源/汇；空值表示无该方向的贡献或净值未超过 `roundoff_allowance`。净值明确跨零表示该步贡献反向，未列出不等于零。总值含未展示反应，用 `native_net` 核对。不能据此推断出口收率、稳态或控速步骤。
 
