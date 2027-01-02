@@ -277,11 +277,54 @@ def _peak_receipt_handoff(raw, routes, conditions, label, infrared, window):
     )
 
 
+def _stretch_graph_check(question: str, smiles: str, targets: list[tuple[str, str]]) -> JsonDict:
+    """Check explicit graph properties only; no name resolution or spectral assignment."""
+    from collections import Counter
+
+    from servers.rdkit_molecules import load_molecule
+
+    check: JsonDict = {"smiles": smiles, "chemical_name_verified": False, "issues": []}
+    try:
+        from rdkit.Chem.rdMolDescriptors import CalcMolFormula
+
+        mol = load_molecule({"smiles": smiles})
+    except ImportError:
+        return {**check, "issues": ["rdkit_graph_check_unavailable"]}
+    except (ValueError, RuntimeError):
+        return {**check, "issues": ["invalid_smiles"]}
+    check["graph_formula"] = CalcMolFormula(mol)
+    # Only compare a labelled, plain molecular formula. Do not infer one from a name.
+    declared = re.findall(
+        r"分子式\s*(?:[:\uff1a=为是]\s*)?((?:[A-Z][a-z]?[0-9]{0,3})+)(?=$|[\s,\uff0c\u3002;\uff1b?\uff1f])", question,
+    )
+    check["declared_formula"] = declared[0] if len(declared) == 1 else None
+    if len(declared) == 1:
+        counts = Counter()
+        for symbol, n in re.findall(r"([A-Z][a-z]?)([0-9]*)", declared[0]):
+            counts[symbol] += int(n or 1)
+        if counts != Counter(atom.GetSymbol() for atom in mol.GetAtoms()):
+            check["issues"].append("formula_mismatch")
+    check["index_basis"] = "zero_based_rdkit_add_hs_before_embedding"
+    check["target_bonds"] = []
+    for a, b in targets:
+        pairs = []
+        for bond in mol.GetBonds():
+            x, y = bond.GetBeginAtom(), bond.GetEndAtom()
+            if (x.GetSymbol(), y.GetSymbol()) == (b, a):
+                x, y = y, x
+            if (x.GetSymbol(), y.GetSymbol()) == (a, b):
+                pairs.append([x.GetIdx(), y.GetIdx()])
+        check["target_bonds"].append({"elements": [a, b], "atom_pairs": pairs})
+        if not pairs:
+            check["issues"].append("target_bond_absent")
+    return check
+
+
 def _conformer_search_preview(question: str, scope: JsonDict, *, minimum: bool, ensemble_ir: bool) -> JsonDict | None:
     """Pass one explicit, case-sensitive SMILES as data to the existing RDKit validator."""
-    from chem_compute_campaign.research_goal_classification import _explicit_bond_stretch
+    from chem_compute_campaign.research_goal_classification import _stretch_targets
 
-    stretch = minimum and _explicit_bond_stretch(question)
+    stretch = _stretch_targets(question) if minimum else []
     if (set(scope) - {"project_root", "workspace_root", "backend", "smiles"}
             or scope.get("backend", "local") != "local"
             or re.search(r"不要|禁止|不许|不做|不使用|\b(?:never|without|avoid|do not)\b", question, re.I)):
@@ -310,6 +353,12 @@ def _conformer_search_preview(question: str, scope: JsonDict, *, minimum: bool, 
         smiles = token[1]
     if not isinstance(smiles, str) or not re.fullmatch(r"[A-Za-z0-9@+%#=:/\\()\[\]*-]{1,512}", smiles):
         return None
+    graph = _stretch_graph_check(question, smiles, stretch) if stretch else None
+    if graph and graph["issues"]:
+        return {"graph_check": graph, "next_action": (
+            "目标结构核对未通过: " + ", ".join(graph["issues"]) +
+            "。核实分子图、分子式及目标键后再筛选;不能据当前输入报告该伸缩峰。"
+        )}
     validation = (
         "核实环境、方法和授权后可用 local_run_python_env。先检查电子与几何收敛、末步梯度,"
         "仅在同级同态优化末帧求 Hessian,留存初末坐标、质量与日志。投影平移转动后核对模式数与虚频,"
@@ -323,7 +372,7 @@ def _conformer_search_preview(question: str, scope: JsonDict, *, minimum: bool, 
         reuse = "先查项目中同物种、同构象、同级同态的优化与频率回执,能复用则跳过筛选及已完成计算。"
         if stretch:
             followup += (
-                "先确认分子图包含目标键。单构象参考不代表常温谱;柔性分子应增加 num_conformers,逐个优化代表帧。"
+                "图核对不验证化学名;未明确给出普通分子式时未核对组成。单构象参考不代表常温谱;逐个优化代表帧。"
                 "核实目标键和原子映射,按末帧各模式沿键的相对位移筛查,不按频率排序猜归属。"
                 "有两套可比模式可用 spectroscopy_broaden_ir 的 stretch_comparison 核对。"
                 "仅需位置时报告构象和方法下的未缩放谐频参考,非实验值,不必补算偶极。"
@@ -339,12 +388,14 @@ def _conformer_search_preview(question: str, scope: JsonDict, *, minimum: bool, 
             "逐个给 ir_template 补 peaks(每项 frequency 为原始 cm⁻¹,intensity 为同单位峰高),统一展宽,勿逐谱归一。"
             "对照模式位移与布居加权贡献,不能凭最强峰判定最常见构象。"
         )
+    sample = not minimum or (stretch and re.search(r"常温|室温|room temperature", question, re.I))
     return {
+        **({"graph_check": graph} if graph else {}),
         **({"population_inferred": False, "ir_peaks_available": False, "ir_template": {
             "server": "spectroscopy", "tool": "spectroscopy_broaden_ir", "arguments": {"fwhm": 20},
         }} if ensemble_ir else {}),
         "search_template": {"server": "structure", "tool": "structure_conformer_search",
-                            "arguments": {"smiles": smiles, "num_conformers": 1 if minimum else 20, "write_converged_sdf": True}},
+                            "arguments": {"smiles": smiles, "num_conformers": 20 if sample else 1, "write_converged_sdf": True}},
         "candidate_preview": {"server": "visualization", "tool": "visualization_molecular_analysis",
                               "arguments": {"operation": "conformer_inputs"}},
         "next_action": (
@@ -1999,6 +2050,9 @@ def _orchestrate_captured_research(arguments: JsonDict) -> JsonDict:
     except (ValueError, OSError):
         return _research_blocked("local_scan_log_unreadable" if {"scan_minimum", "scan_barrier", "scan_ts_candidate"}.intersection(plan.research_task_kinds)
                                  else "local_ir_log_unreadable")
+    graph_issue = analysis_preview if (analysis_preview or {}).get("graph_check", {}).get("issues") else None
+    if graph_issue:
+        analysis_preview = None
     if analysis_preview:
         from chem_compute_campaign.autonomous_models import AutonomousPlanningStep
 
@@ -2122,8 +2176,8 @@ def _orchestrate_captured_research(arguments: JsonDict) -> JsonDict:
     preview_fields = {
         "execution_skipped_reason": "analysis_handoff", "analysis_handoff": analysis_preview,
         "next_action": analysis_preview["next_action"],
-    } if analysis_preview else {}
-    if (not analysis_preview and plan.research_task_kinds == ["molecular_minimum_review"]
+    } if analysis_preview else graph_issue or {}
+    if (not preview_fields and plan.research_task_kinds == ["molecular_minimum_review"]
             and "分子式" in question and "smiles" not in question.casefold()
             and "materials_or_structure_source" in plan.needs_information
             and not plan.blockers and not plan.steps and not request.recipe_id

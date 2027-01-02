@@ -1402,8 +1402,25 @@ def test_minimum_and_vibrations_from_one_smiles(structured_modeling):
     assert not named["side_effects_executed"] and not named["plan"]["steps"]
     handoff = named["analysis_handoff"]
     assert "先查项目" in handoff["next_action"] and "不代表常温谱" in handoff["next_action"]
+    graph = handoff["graph_check"]
+    assert graph["graph_formula"] == "C2H6O" and not graph["chemical_name_verified"]
+    assert graph["declared_formula"] is None and not graph["issues"]
+    assert graph["target_bonds"] == [{"elements": ["O", "H"], "atom_pairs": [[2, 8]]}]
+    labelled = question.replace("分子式", "分子式 C2H6O")
+    assert ask(labelled, smiles="CCO")["analysis_handoff"]["graph_check"]["declared_formula"] == "C2H6O"
+    for goal, smiles, formula, issues in (
+        (question, "COC", "C2H6O", ["target_bond_absent"]),
+        (labelled, "COC", "C2H6O", ["target_bond_absent"]),
+        (labelled, "CC", "C2H6", ["formula_mismatch", "target_bond_absent"]),
+        (labelled, "CO", "CH4O", ["formula_mismatch"]),
+    ):
+        conflict = ask(goal, smiles=smiles)
+        assert conflict["planning_status"] == "needs_information" and "analysis_handoff" not in conflict
+        assert conflict["graph_check"]["graph_formula"] == formula and conflict["graph_check"]["issues"] == issues
+        assert not conflict["side_effects_executed"] and not conflict["plan"]["steps"]
     search = handoff["search_template"]
-    result = invoke(search["server"], search["tool"], **dict(search["arguments"], num_conformers=20),
+    assert search["arguments"]["num_conformers"] == 20
+    result = invoke(search["server"], search["tool"], **search["arguments"],
                     output_path=str(root / "03_计算" / "alcohol.sdf"))
     assert result["energy_scope"] == "converged_force_field_screening_not_gibbs"
     preview = handoff["candidate_preview"]

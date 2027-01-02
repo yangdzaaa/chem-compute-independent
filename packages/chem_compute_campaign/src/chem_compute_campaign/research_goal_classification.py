@@ -803,12 +803,17 @@ def _classify_goal(user_goal_text: str) -> _GoalClassification:
     )
 
 
+def _stretch_targets(goal: str) -> list[tuple[str, str]]:
+    """Explicit element pairs, independent of bond order or mode assignment."""
+    return [(a.capitalize(), b.capitalize()) for a, b in re.findall(
+        r"(?<![a-z])([chonspf]|cl|br)\s*[-\u2010-\u2014\u2212]\s*([chonspf]|cl|br)(?![a-z])"
+        r"\s*(?:键的?|的)?\s*(?:伸缩|stretch(?:ing)?\b)", goal, re.I,
+    )]
+
+
 def _explicit_bond_stretch(goal: str) -> bool:
     """A named bond stretch can ask for a harmonic position without asking for IR intensity."""
-    return bool(re.search(
-        r"(?<![a-z])(?:[chonspf]|cl|br)\s*[-\u2010-\u2014\u2212]\s*(?:[chonspf]|cl|br)(?![a-z])"
-        r"\s*(?:键的?|的)?\s*(?:伸缩|stretch(?:ing)?\b)", goal, re.I,
-    ))
+    return bool(_stretch_targets(goal))
 
 
 def _bond_mode_inventory(goal: str) -> bool:
