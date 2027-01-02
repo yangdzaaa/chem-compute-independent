@@ -197,9 +197,21 @@ def _che_path_goal(text: str) -> bool:
     ))
 
 
+def _che_step_gap_goal(text: str) -> bool:
+    """A potential-dependent step evidence review, not a kinetic calculation."""
+    goal = _positive_goal(text)
+    return bool(
+        re.search(r"电位(?!能)|(?<![a-z])(?:she|rhe)(?![a-z])", goal)
+        and re.search(r"哪(?:一|些|几)?步|步骤|基元反应", goal)
+        and re.search(r"(?:缺|补|还需).{0,10}(?:动力学|势垒|过渡态|活化自由能)(?:的)?(?:证据|数据|依据)", goal)
+        and not re.search(r"(?:不用|不采用|不使用|不要|without)\s*che|非电化学|气相反应|恒电位|静电位|"
+                          r"速率|更快|快慢|控速|选择性|提交|补算|重算|运行|\b(?:neb|rates?|kinetics)\b", goal)
+    )
+
+
 def _che_step_missing(request: AutonomousResearchRequest) -> list[str]:
     """Clarify a requested reaction, never infer a step from the order of plotted states."""
-    if not (_che_step_goal(request.research_question) or _che_path_goal(request.research_question)):
+    if not any(check(request.research_question) for check in (_che_step_goal, _che_path_goal, _che_step_gap_goal)):
         return []
 
     def mapping(value: Any) -> dict[str, Any]:

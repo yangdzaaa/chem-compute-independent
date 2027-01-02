@@ -29,6 +29,7 @@ from chem_compute_campaign.autonomous_tool_steps import (
     _EXECUTABLE_TASK_FAMILIES,
     _PROJECT_OPERATIONS,
     _che_path_goal,
+    _che_step_gap_goal,
     _che_step_missing,
     _default_tool_steps,
     _explicit_step_conflict,
@@ -108,7 +109,7 @@ def build_autonomous_research_plan(
                        "target_system_missing", "target_property_missing", "research_task_kind_unclear",
                    ])
         reaction_only = question.target_system.get("requested_task_kinds") == ["reaction_mechanism"]
-        gap = generic and _barrier_gap_goal(request.research_question)
+        gap = generic and (_barrier_gap_goal(request.research_question) or _che_step_gap_goal(request.research_question))
         if gap or ((generic or reaction_only) and _che_path_goal(request.research_question)):
             question = question.model_copy(update={
                 "target_system": {"research_task_kind": "che_free_energy", "system_class": "electrochemistry"},

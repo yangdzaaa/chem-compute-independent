@@ -305,6 +305,16 @@ def test_potential_step_clarifies_before_using_archived_che_profile(tmp_path):
             assert reviewed["series"] == paired["series"] and not reviewed["kinetics_evaluated"]
         for i, goal in enumerate(("不用 CHE 算限制电位", "不同电位下哪条反应路径更快?"), 23):
             assert call(i, data, goal)["plan"]["research_task_kind"] != "che_free_energy"
+        goal = "电位调到哪,哪一步还要补动力学证据?"
+        assert "pathways" in call(25, levels, goal)["clarification_requests"][0]["question"]
+        review = deepcopy(data)
+        review["che_profile"]["potential_comparison"] = dict(condition_index=0, window_v=[0, .6])
+        answer = call(26, review, goal)["completed_steps"][0]["result"]["che_profile"]
+        assert answer["barrier_review"] == evidence and not answer["kinetics_evaluated"]
+        assert answer["potential_comparison"]["window_v"] == [0, .6]
+        review["che_profile"].pop("conditions")
+        assert "conditions" in call(27, review, goal)["clarification_requests"][0]["question"]
+        assert not call(28, data, goal + "并计算速率").get("completed_steps")
         assert evidence["new_calculations_required"] is None
         assert not evidence["activation_barriers_supplied"]
         assert [s["next_check"] for s in evidence["steps"]] == ["carrier_transfer_model"] * 3
