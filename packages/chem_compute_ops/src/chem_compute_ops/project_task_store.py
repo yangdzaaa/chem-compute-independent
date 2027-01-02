@@ -764,6 +764,9 @@ def analysis_metrics(receipt: JsonDict) -> JsonDict:
         "qualification_ceiling",
     )
     metrics = {k: data[k] for k in fields if data.get(k) is not None}
+    if data.get("energy_scope") == "external_converged_scf":
+        # Historical imports without process evidence have unknown wall time, not zero.
+        metrics["reported_process_wall_seconds"] = data.get("reported_process_wall_seconds")
     quality = data.get("quality")
     if isinstance(quality, dict) and "method_species_binding" in quality:
         metrics["quality"] = {key: quality[key] for key in (

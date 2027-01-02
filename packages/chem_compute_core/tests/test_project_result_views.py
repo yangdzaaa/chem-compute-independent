@@ -910,8 +910,10 @@ def test_reopen_partial_qe_archive_keeps_integrity_separate_from_original_exit(p
     assert "qe_retention" not in call("tasks", task_id="surface")["task"]
 
 
-def test_project_imports_one_pinned_external_pyscf_observation(project):
+@pytest.mark.parametrize("seconds", [None, 0, 2.294])
+def test_project_imports_one_pinned_external_pyscf_observation(project, seconds):
     import hashlib
+    import json
 
     server, base = project
     root = Path(base["project_root"])
@@ -958,6 +960,20 @@ converged SCF energy = -75.22
     )["blockers"]
     for change, code in ((dict(spin=2), "state"), (dict(atom=fragment["atom"][::-1]), "geometry")):
         assert f"pyscf_input_{code}_mismatch" in analyze(pyscf_fragment={**fragment, **change})["blockers"]
+    process = root / "receipt.json"
+    if seconds is not None:
+        raw = log.read_bytes()
+        payload = dict(tool_id="python", execution_location="local_process", transport="local_subprocess",
+                       status="completed", exit_code=0, stdout=raw.decode(), stdout_bytes_seen=len(raw),
+                       stdout_sha256=sha, stdout_truncated=False, duration_seconds=seconds,
+                       command_preview="private-process-command", workdir="private-process-directory")
+        opts["process_receipt_path"] = process.name
+        assert "process_receipt_path_outside_project" in analyze(process_receipt_path=str(outside))["blockers"]
+        for mismatch in (dict(stdout=raw.decode().replace("75.22", "75.23")), dict(stdout_sha256="0" * 64),
+                         dict(stdout_truncated=True), dict(exit_code=1), dict(duration_seconds=-1)):
+            process.write_text(json.dumps({**payload, **mismatch}))
+            assert analyze()["status"] == "blocked"
+        process.write_text(json.dumps(payload))
     result = analyze()
     assert result["status"] == "ok" and not result["can_promote_to_success"]
     assert "task_record_already_exists" in analyze()["blockers"]
@@ -965,10 +981,15 @@ converged SCF energy = -75.22
     assert card["task_record_ref"] == result["task_record_ref"]
     assert card["output_origin"] == "local_import" and not card["job_ids"]
     assert card["assessment_status"] == "not_evaluated" and card["metrics"]["energy_hartree"] == -75.22
+    assert card["metrics"]["reported_process_wall_seconds"] == seconds
     log.write_text("replaced")
     saved = invoke("tasks", view="full")["task"]
     assert not saved.get("calculation_id") and saved["output_identity"]["water.log"]["sha256"] == sha
     info = saved["operation_results"]["analyze"]["analysis_result"]
+    assert "private-process" not in str((saved, card, result))
+    if seconds is not None:
+        assert saved["analysis_input_identity"][process.name]["sha256"] == hashlib.sha256(process.read_bytes()).hexdigest()
+        assert set(saved["output_identity"]) == {"water.log"}
     assert info["printed_model"] == {"basis": "sto-3g", "method": "RKS", "xc": "PBE"}
     assert info["printed_input_check"] == "matched" and info["pyscf_fragment"] == fragment
 

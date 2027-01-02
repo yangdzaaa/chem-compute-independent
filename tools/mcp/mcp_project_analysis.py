@@ -120,6 +120,27 @@ def _analyze_orca_output(
     )
 
 
+def _reported_process_time(source: Path, raw: bytes, expected_sha256: str) -> float | None:
+    """A caller-supplied local process receipt, not authenticated scheduler usage."""
+    from chem_compute_ops.remote_artifact_manifest import _reject_constant, _unique_object
+
+    try:
+        record = json.loads(source.read_bytes(), object_pairs_hook=_unique_object, parse_constant=_reject_constant)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError("pyscf_process_receipt_invalid") from exc
+    if (not isinstance(record, dict) or record.get("tool_id") != "python"
+            or record.get("execution_location") != "local_process" or record.get("transport") != "local_subprocess"
+            or record.get("status") != "completed" or type(record.get("exit_code")) is not int
+            or record["exit_code"] != 0 or record.get("stdout_truncated") is not False
+            or record.get("stdout_sha256") != expected_sha256 or record.get("stdout_bytes_seen") != len(raw)
+            or not isinstance(record.get("stdout"), str) or record["stdout"].encode() != raw):
+        raise ValueError("pyscf_process_receipt_mismatch")
+    seconds = record.get("duration_seconds")
+    if seconds is not None and (type(seconds) not in (int, float) or not 0 <= seconds < math.inf):
+        raise ValueError("pyscf_process_duration_invalid")
+    return seconds
+
+
 def _import_pyscf_observation(
     arguments: JsonDict, *, project_root: Path, task_id: str, workdir: Path,
     backend: str, execute_requested: bool,
@@ -149,7 +170,7 @@ def _import_pyscf_observation(
     if path is None or not path.is_file():
         return receipt("blocked", "pyscf_log_path_required")
     opts = arguments.get("analyze_arguments") or {}
-    if (set(opts) != {"expected_sha256", "exit_code", "pyscf_fragment"}
+    if (set(opts) - {"process_receipt_path"} != {"expected_sha256", "exit_code", "pyscf_fragment"}
             or not re.fullmatch("[a-f0-9]{64}", str(opts["expected_sha256"]))
             or type(opts["exit_code"]) is not int or opts["exit_code"] != 0):
         return receipt("blocked", "pyscf_pinned_successful_log_required")
@@ -163,15 +184,34 @@ def _import_pyscf_observation(
                 and all(type(v) in (int, float) and abs(v) < math.inf for v in row[1])
                 for row in fragment["atom"])):
         return receipt("blocked", "pyscf_fragment_invalid")
+    process = None
+    if "process_receipt_path" in opts:
+        if not isinstance(opts["process_receipt_path"], str):
+            return receipt("blocked", "pyscf_process_receipt_path_invalid")
+        process, problem = _project_facade_resolve_local_path(
+            opts["process_receipt_path"], project_root=project_root, field="process_receipt_path"
+        )
+        if problem:
+            return receipt("blocked", *problem["blockers"])
+        if process is None or not process.is_file() or process.name == path.name:
+            return receipt("blocked", "pyscf_process_receipt_path_invalid")
     if not execute_requested:
         return receipt("planned", next_step="仅检查导入参数。execute=true 核对外部日志并登记观察, 不运行 PySCF。")
     digest = fragment_hash(fragment)
     try:
-        with verified_output_snapshot([path], max_total_bytes=16 * 1024 * 1024) as snapshot:
+        files = [path, process] if process else [path]
+        with verified_output_snapshot(files, max_total_bytes=16 * 1024 * 1024) as snapshot:
             source = snapshot.directory / path.name
-            if snapshot.identity[path.name]["sha256"] != opts["expected_sha256"]:
+            if snapshot.identity.get(path.name, {}).get("sha256") != opts["expected_sha256"]:
                 raise ValueError("pyscf_output_changed")
             raw = source.read_bytes()
+            duration = None
+            inputs = {}
+            if process:
+                if process.name not in snapshot.identity:
+                    raise ValueError("pyscf_process_receipt_missing")
+                duration = _reported_process_time(snapshot.directory / process.name, raw, opts["expected_sha256"])
+                inputs[process.name] = snapshot.identity[process.name]
             versions = re.findall(rb"^PySCF version ([0-9.]+)\s*$", raw, re.M)
             if len(versions) != 1 or b"SCF not converged" in raw:
                 raise ValueError("pyscf_single_record_required")
@@ -187,7 +227,8 @@ def _import_pyscf_observation(
             r"(?:pyscf_|output_)[a-z0-9_]+|missing_or_ambiguous_termination|unique_finite_energy_required", code
         ) else "pyscf_observation_unavailable")
     return receipt(
-        "ok", output_identity=snapshot.identity, output_origin=snapshot.origin,
+        "ok", output_identity={path.name: snapshot.identity[path.name]}, output_origin=snapshot.origin,
+        analysis_input_identity=inputs,
         next_step="这是导入的外部 SCF 观察, 不是项目启动的计算或已验收结果。用 chem_compute_project_tasks 复查。",
         parser_contract="pyscf.external_observation.v1", parser_parameters={"fragment_sha256": digest},
         source_mode="real.local", output_collected=True, output_parsed=True, integrity_passed=True,
@@ -196,6 +237,7 @@ def _import_pyscf_observation(
             "energy_hartree": row["source_value"], "energy_scope": "external_converged_scf",
             "pyscf_version": versions[0].decode(), "printed_input_check": row["printed_input_check"],
             "printed_model": row["printed_model"], "pyscf_fragment": fragment,
+            "reported_process_wall_seconds": duration,
             "reported_exit_code": opts["exit_code"], "scientific_qualification": False,
         },
     )
