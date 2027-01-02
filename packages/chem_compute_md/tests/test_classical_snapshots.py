@@ -456,3 +456,45 @@ def test_find_water_cluster_receipt_workflow(router):
     for query in ("中心原子磁矩", "晶簇形成能"):
         rows = chem_compute_list_tools(dict(query=query))["tools"]
         assert TOOL not in [row["name"] for row in rows]
+
+
+def test_single_cluster_skill_replays_geometry_not_selection_or_energy(monkeypatch, capsys):
+    import json
+    import sys
+
+    doc = (Path(__file__).resolve().parents[3] / ".codex/skills/chem-md-real-compute-runbook"
+           / "references/frozen-water-environment.md").read_text()
+    code = doc.split("## 只有整体水簇的一份关联回执")[1].split("```python\n")[1].split("```")[0]
+    ids = [3, 4, 5, 9, 10, 11]
+    symbols = ["O", "H", "H"] * 2
+    positions = [[x, y, 0] for x in (-.25, 0) for y in (0, .1, -.1)]
+    source = dict(source="sample", topology="water", center=9, neighbors=ids[:3],
+                  length_unit="nm", pbc=[False]*3, charge=0, spin=0, equilibrated_after_ps=0)
+    clock = dict(step=20, time_ps=.02, joined_frame=2, particle_ids=ids)
+    atoms = [[s, [10*x for x in xyz]] for s, xyz in zip(symbols, positions, strict=True)]
+    row = dict(**source, **clock, selection="exact_frame_time_ps", input_frame_count=1,
+               cutoff_angstrom=3.5, observations={},
+               fragments=dict(pyscf=dict(atom=atoms, unit="Angstrom", charge=0, spin=0)))
+    frame = dict(**clock, positions=positions, symbols=symbols)
+    cluster = dict(element_source="verified_openmm", handoff=dict(**source, frames=[frame]),
+                   waters=[dict(particle_ids=ids[:3])])
+    snap = dict(openmm_binding=dict(status="verified"),
+                indexed_snapshots=[dict(shell=dict(water_cluster=cluster))])
+
+    def run(*inputs):
+        monkeypatch.setattr(sys, "argv", ["skill", *map(json.dumps, inputs)])
+        exec(code, {})
+        return json.loads(capsys.readouterr().out)
+
+    first = run(row)
+    assert first["replay"]["extract_times_ps"] == [.02]
+    assert first["replay"]["shell"]["water_cluster"]["oxygen_ids"] == [3]
+    assert first["scope"] == "geometry only" and "matched_geometry" not in first
+    matched = run(row, snap)
+    assert matched["matched_geometry"] and len(matched["center_water_triples"]) == 4
+    assert matched["original_selection"] == matched["original_hbonds"] == "unknown"
+    with pytest.raises(ValueError, match="source frame"):
+        run(row | dict(step=21), snap)
+    atoms[0][1][0] += 20
+    with pytest.raises(ValueError, match="periodic image"):
+        run(row, snap)

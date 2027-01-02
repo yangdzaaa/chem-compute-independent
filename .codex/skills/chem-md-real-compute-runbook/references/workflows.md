@@ -473,7 +473,7 @@ OpenMM 8.6 的 [DCDReporter](https://github.com/openmm/openmm/blob/master/wrappe
 
 **固定同一对水跨帧比较。** 在同一条已核实的轨迹上保持 `shell.center` 和半径不变。用首帧选中的 `water.particle_ids` 在 `water_shell_change` 中匹配整组，取其 `oxygen_id`（不是最近的氢），传给 `shell.nearest_water.fixed_oxygen_id` 后重取两帧。检查 `selection="fixed_water"` 和两组完整粒子 ID；这会替代逐帧最近排名，不改变壳层进出统计。若指定编号不对应壳内另一颗完整水的氧，返回 `requested_water_not_in_shell`，不替换、不扩大半径。对每帧分别做下述冻结比较；若未固定且最近水换人，两帧能量差不是同一对水的变化。
 
-**中心水与多水环境。** 已有整体、中心水和其余整簇三份日志时，用[冻结水簇复核](frozen-water-environment.md)从原子身份与同帧打印输入复算三项差，不把多个单水能量之和当成环境能。
+**中心水与多水环境。** 仅有[整体水簇的一份关联回执](frozen-water-environment.md#只有整体水簇的一份关联回执)时，可按时间回提并核对原子顺序及取像。已有整体、中心水和其余整簇三份日志时，用[冻结水簇复核](frozen-water-environment.md)从原子身份与同帧打印输入复算三项差，不把多个单水能量之和当成环境能。
 
 **这一对分子的冻结相互作用。** 对已选定的中性单重态水二聚体，在 `shell.nearest_water` 内保留二聚体的 charge、spin、equilibrated_after_ps，另给 `"frozen_monomers":{"center":{"charge":0,"spin":0},"water":{"charge":0,"spin":0}}`（仅本例的电子态，spin 为 2S）。`handoff` 是 AB；`frozen_monomers.handoffs.center`、`.water` 是 A、B。各自直接交给 `md_interface`。仅支持多原子中心分子；单体总电荷不符不生成单体候选，仍可查 AB。沿用 AB 已跨周期取像的原坐标和粒子顺序，不分别重包裹、优化或手抄。核验三份轨迹来源、时刻、全局 ID、打印坐标和相同电子结构方法、基组、能量单位。计算 `E(AB)−E(A)−E(B)` 是该孤立构型的电子相互作用能，未做基组叠加误差校正，不代表松弛结合能、自由能、整盒或统计平均。
 

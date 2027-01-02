@@ -114,3 +114,60 @@ print(json.dumps(dict(roles_AB_A_B=[ab, a, b], extract=[whole["joined_frame"]],
 把输出的 `extract`、`shell` 作为第 1 步的参数，`roles_AB_A_B` 依序作第 3 步的后三项。需沿用原分子分析的 `analysis_inputs`，用同一条轨迹对应的 `replicas[].interface_inputs` 更新分段路径与绑定（可由原 OpenMM 任务 `reopen` 回读）。保留原分段顺序、discard_ps、stride 和分子定义；joined_frame 是该窗口中的索引，不是步号。必须再通过第 3 步的来源、时钟、整水与逐原子坐标核对；同一半径不保证同一取像。此法仅恢复指定成员，不证明原来按什么排序选水。
 
 若只有裸轨迹和三份孤立日志，缺少原始交接记录、拓扑、分段时钟或任务绑定，不得从能量、元素或相似坐标倒推粒子身份。先找原 `md_interface` 请求（含输出绑定）及原轨迹分析输入或可重开的父链；不足时只报告已核实的单项。
+
+## 只有整体水簇的一份关联回执
+
+只回查来源时，不必凑齐三份日志。取第 2 步中**整体**任务的单条 `required_followups[0]`（不是裸日志）。即使只剩预览，也可核对几何，但预览没有实算能量。下段作 `local_run_python_env` 的 `code`，第一个参数为该条记录的 JSON 字符串。先用输出的 `replay` 替换同源分子分析输入的抽帧与选壳参数（不叠加旧 `extract`、事件或其他筛选器），保留轨迹、分段时钟、采样窗及拓扑绑定。只读调用第 1 步，再把其精简 `result` 作为第二个参数复核。若原窗口已丢失，勿用同号帧替代。
+
+```python
+import json
+import sys
+
+row = json.loads(sys.argv[1])
+ids, env, center = row["particle_ids"], row["neighbors"], row["center"]
+frag = row["fragments"]["pyscf"]
+labels = {i: atom[0] for i, atom in zip(ids, frag["atom"], strict=True)}
+oxygens = [i for i in env if labels[i] == "O"]
+if (row["selection"] != "exact_frame_time_ps" or row["input_frame_count"] != 1
+        or row["length_unit"] != "nm" or row["pbc"] != [False]*3 or frag["unit"] != "Angstrom"
+        or any(row[k] != frag[k] for k in ("charge", "spin"))
+        or len(labels) != len(ids) or not oxygens or len(set(env)) != len(env)
+        or center in env or labels[center] != "O"
+        or sorted(labels[i] for i in ids if i not in env) != ["H", "H", "O"]
+        or sorted(labels[i] for i in env) != sorted(["H", "H", "O"]*len(oxygens))):
+    raise ValueError("check whole water cluster, exact frame, units and electronic state")
+state = {k: row[k] for k in ("charge", "spin", "equilibrated_after_ps")}
+result = dict(source=row["source"], step=row["step"], joined_frame=row["joined_frame"],
+              original_selection="unknown", original_hbonds="unknown", scope="geometry only",
+              replay=dict(extract_times_ps=[row["time_ps"]],
+                          shell=dict(center=center, radius_nm=row["cutoff_angstrom"]/10,
+                                     water_cluster=dict(oxygen_ids=oxygens, **state))))
+if len(sys.argv) > 2:
+    snapshot = json.loads(sys.argv[2])
+    snap, = snapshot["indexed_snapshots"]
+    cluster = snap["shell"]["water_cluster"]
+    h = cluster["handoff"]
+    frame, = h["frames"]
+    if (snapshot["openmm_binding"]["status"] != "verified"
+            or cluster["element_source"] != "verified_openmm"
+            or any(h[k] != row[k] for k in ("source", "topology", "center", "neighbors",
+                                           "length_unit", "pbc", *state))
+            or any(frame[k] != row[k] for k in ("step", "time_ps", "joined_frame", "particle_ids"))
+            or [[s, [10*x for x in xyz]] for s, xyz in
+                zip(frame["symbols"], frame["positions"], strict=True)] != frag["atom"]):
+        raise ValueError("source frame, atom order, periodic image or state mismatch")
+    groups = [[i for i in ids if i not in env]] + [w["particle_ids"] for w in cluster["waters"]]
+    if (sorted(i for g in groups for i in g) != sorted(ids)
+            or any(sorted(labels[i] for i in g) != ["H", "H", "O"] for g in groups)):
+        raise ValueError("incomplete water partition")
+    result["matched_geometry"] = True
+    result["center_water_triples"] = [
+        [d, hydrogen, a] for g in groups for d in g if labels[d] == "O"
+        for hydrogen in g if labels[hydrogen] == "H"
+        for a in (oxygens if d == center else [center])]
+print(json.dumps(result))
+```
+
+`selection=exact_frame_time_ps` 只说明选时刻。上述重放固定原成员；同帧固定列表和动态最近邻可能给出完全相同的坐标。要证明原选法，需找与该任务关联的原 `shell.water_cluster` 请求，核对 `oxygen_ids` 或 `nearest_oxygen_count`、半径和原帧。周期盒中以中心取像再截为孤立簇；`pbc=false` 不是原轨迹无周期性。若固定列表无法重现原取像，查原选法，不擅自移动原子或认领能量。
+
+`center_water_triples` 仅给中心与环境各水之间的双向 D–H–A 候选。回查原判定还需原分析的 `hbonds` 距离、角度及测试范围；缺失则标记未知。若需另作几何诊断，明确声明新判据，用[双帧水壳](workflows.md#界面复验和恢复)的 `shell.nearest_water` 与顶层 `hbonds.triples`，在原周期盒对齐同一时刻与另一已保存帧；不把该次最近水当作原整簇。单份能量不能证明氢键或分离作用能；需另核日志与打印输入，三项差仍按前文步骤。
