@@ -416,3 +416,32 @@ def test_intervening_job_may_replace_the_same_checkpoint(tmp_path, adapter, engi
     else:
         assert item["status"] == "verified" and item["restart_filename_matches"]
         assert result["comparable_pairs"] == 1
+
+
+def test_exported_source_rows_and_masses_are_not_isotope_or_atom_id_proof(tmp_path, adapter):
+    args = setup(tmp_path, orca)
+    header = "Properties=species:S:1:pos:R:3:source_index:I:1"
+    xyz = tmp_path / "h2.xyz"
+    plain = adapter.compare_states(args)
+    put(xyz, header, "H 0 0 0 0\nH .74 0 0 1")
+    indexed = adapter.compare_states(args)
+    assert indexed["geometry_evidence"]["source_indices"] == [0, 1]
+    assert "atom_ids_sha256" not in indexed["geometry_evidence"]
+    assert indexed["pairs"] == plain["pairs"]
+    put(xyz, header + ":masses:R:1", "H 0 0 0 0 1.007825\nH .74 0 0 1 2.01410")
+    labelled = adapter.compare_states(args)
+    proof = labelled["geometry_evidence"]
+    assert proof["mass_record"]["printed_masses"] == ["1.007825", "2.01410"]
+    assert proof["mass_record"]["source_masses_dalton"] == [1.007825, 2.01410]
+    assert not proof["isotope_identity_verified"]
+    assert "electronic_geometry_only_isotope_identity_unverified" in labelled["warnings"]
+    assert labelled["pairs"] == plain["pairs"]
+    # Permuting otherwise identical H atoms can leave the best-fit RMSD zero.
+    for rows in ("H 0 0 0 1 2\nH .74 0 0 0 1", "H 0 0 0 0 1\nH .74 0 0 0 2",
+                 "H 0 0 0 0 1\nH .74 0 0 2 2", "H 0 0 0 0 1\nH .74 0 0 1.0 2",
+                 "H 0 0 0 0 1\nH .74 0 0 1 0", "H 0 0 0 0 1\nH .74 0 0 1 NaN",
+                 "H 0 0 0 0 1\nH .74 0 0 1", "H 0 0 0 0 1\nH .74 0 0 1 2 9"):
+        put(xyz, header + ":masses:R:1", rows)
+        assert adapter.compare_states(args)["status"] == "BLOCK", rows
+    put(xyz, header + ":masses:S:1", "H 0 0 0 0 1\nH .74 0 0 1 2")
+    assert adapter.compare_states(args)["status"] == "BLOCK"

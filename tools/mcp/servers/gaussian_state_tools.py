@@ -62,6 +62,7 @@ def state_tool() -> ToolSpec:
         name="gaussian_compare_electronic_states",
         description=(
             "Screen charges and multiplicities at one ordered nonperiodic XYZ/extxyz geometry (angstrom). "
+            "Accepts exported source_index in original zero-based order; masses are metadata, not isotope evidence. "
             "Candidate state declarations must match that candidate. Optionally verify Gaussian or ORCA "
             "logs, parent endpoints, printed spin, local Mulliken signs and pinned Gaussian checkpoint evidence. "
             "Invalid scan fields or incompatible FCHK orbitals exclude the affected state. Only comparable pairs "
@@ -345,6 +346,8 @@ def _extended_columns(
     if len(columns) % 3 or len(set(columns[::3])) != len(columns[::3]):
         raise ValueError("invalid_extxyz_properties")
     fields = {":".join(columns[i:i + 3]) for i in range(0, len(columns), 3)}
+    if "source_index:I:1" in fields:
+        supported.update({"source_index:I:1", "masses:R:1"})
     if (not fields <= supported or "pos:R:3" not in fields or not {"species:S:1", "Z:I:1"} & fields):
         raise ValueError("ordered_xyz_atom_rows_required")
     types = [kind for kind, size in zip(columns[1::3], columns[2::3], strict=True) for _ in range(int(size))]
@@ -360,7 +363,21 @@ def _extended_columns(
     # structure from the comment or reinterpret other metadata as positions.
     frame = "\n".join([str(len(rows)), "Properties=" + properties, *(" ".join(row) for row in rows)]) + "\n"
     atoms, metadata = read_xyz_record(frame.encode(), None)
-    if "atom_properties" in metadata:
+    if "source_index:I:1" in fields:
+        # A parent row number is not an atom ID. Do not silently reorder a
+        # molecule (even symmetry-equivalent hydrogens) for an energy check.
+        indices = [item["parent_source_index"] for item in metadata["atom_properties"]]
+        if indices != list(range(len(rows))):
+            raise ValueError("ordered_parent_indices_required")
+        evidence["source_indices"] = indices
+        if "masses:R:1" in fields:
+            from chem_compute_core.molecular_candidates import _mass_record
+
+            masses = _mass_record(frame.encode(), atoms)
+            if not masses:
+                raise ValueError("missing_extxyz_masses")
+            evidence.update(mass_record=masses, isotope_identity_verified=False)
+    if "atom_id" in columns[::3]:
         ids = [item["atom_id"] for item in metadata["atom_properties"]]
         evidence["atom_ids_sha256"] = hashlib.sha256(json.dumps(ids, separators=(",", ":")).encode()).hexdigest()
     numbers = atoms.numbers.tolist()
@@ -907,10 +924,12 @@ def compare_states(arguments: JsonDict) -> JsonDict:
             reason = "invalid_state_input"
         return toolkit.boundary_payload({"blockers": [reason]}, status="BLOCK", side_effect_level="P0_readonly")
     ready = sum("delta_e_hartree" in pair for pair in pairs)
+    has_masses = "mass_record" in evidence or any("mass_record" in row.get("geometry_evidence", {}) for row in rows)
     return toolkit.boundary_payload({
         "contract_version": "molecular.electronic_state_review.v1",
         "geometry_sha256": digest, "atom_numbers": geometry[0], "model": arguments["model"],
         "geometry_evidence": evidence,
+        "warnings": ["electronic_geometry_only_isotope_identity_unverified"] if has_masses else [],
         "max_rmsd_angstrom": arguments["max_rmsd_angstrom"],
         "spin_tolerance": arguments.get("spin_tolerance"),
         "local_spin_threshold": arguments.get("local_spin_threshold"),
