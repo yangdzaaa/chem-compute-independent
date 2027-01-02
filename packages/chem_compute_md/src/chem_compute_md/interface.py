@@ -868,6 +868,13 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         or not (options.get("molecules") or options.get("molecule_blocks"))
     ):
         raise ValueError("fixed_molecule requires molecular MSD extracts from one XTC/TRR run")
+    scan = options.pop("water_neighbor_scan", None)
+    if scan is not None:
+        if (not msd_only or native_bulk or replicas or not (options.get("molecules") or options.get("molecule_blocks"))
+                or any(k in options for k in ("extract", "extract_turnover", "shell", "slab_exchange"))):
+            raise ValueError("water_neighbor_scan replaces extract for one molecular XTC/TRR MSD trajectory")
+        if len(paths) > 1 and not (options.get("gromacs_binding") or options.get("openmm_binding")):
+            raise ValueError("water_neighbor_scan requires bound continuity or one segment at a time")
     slab = options.pop("slab_exchange", None)
     if slab is not None:
         if not msd_only or native_bulk or replicas or any(
@@ -1496,7 +1503,8 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
     from chem_compute_md.joint_blocks import bind_block_sources, observe_block_sources
 
     exchange = rdf_only and options.get("rdf_sites", {}).get("neighbor_exchange")
-    if binding is not None or fixed is not None or water_export or turnover or exchange or slab is not None:
+    indexed_sources = fixed is not None or water_export or turnover or slab is not None or scan is not None
+    if binding is not None or exchange or indexed_sources:
         bound_sources = observe_block_sources(topology, paths)
     if binding is not None:
         bound_clock = options.get("step_clock")
@@ -1509,7 +1517,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
 
         if binding is None:
             frames = run["rdf"].get("turnover_frames") if exchange else None
-            if fixed is not None or water_export or turnover or slab is not None:
+            if indexed_sources:
                 frames = run["indexed_snapshots"]
             if not frames:
                 return {}
@@ -1666,7 +1674,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             openmm_ensemble=binding["ensemble_sha256"] if binding is not None and not is_gromacs else None,
             msd_only=msd_only,
             centers=centers,
-            scan_selected=slab is not None,
+            scan_selected=slab is not None or scan is not None,
             rdf_only=rdf_only,
             hbond_only=hbond_only,
             fit=fit,
@@ -1707,6 +1715,20 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
                     or ref["segment_sha256"] != source_hashes[1 + frame["source_segment"]]
                 ):
                     raise ValueError("Turnover source or time mismatch; restore original segments, topology, seed and clock")
+        if crop or scan is not None:
+            virtual = sum(
+                b["count"] * len(b.get("virtual_sites_local", []))
+                for b in options.get("molecule_blocks", [])
+            )
+            if centers is None or len(centers.indices) + virtual != top.n_atoms:
+                raise ValueError("MSD shell requires a complete molecular partition")
+        if scan is not None:
+            from .solvent_shell import scan_water_neighbors
+
+            result["water_neighbor_scan"] = scan_water_neighbors(
+                result.pop("indexed_snapshots"), scan, centers, symbols, element_source,
+                source_hashes, _vectors,
+            )
         if slab is not None:
             from .slab_exchange import observe_slab
 
@@ -1727,12 +1749,6 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             if crop:
                 from .solvent_shell import snapshot_shell
 
-                virtual = sum(
-                    b["count"] * len(b.get("virtual_sites_local", []))
-                    for b in options.get("molecule_blocks", [])
-                )
-                if len(centers.indices) + virtual != top.n_atoms:
-                    raise ValueError("MSD shell requires a complete molecular partition")
                 for frame in result["indexed_snapshots"]:
                     frame["shell"] = snapshot_shell(frame, crop, _vectors)
                 if cluster_request is not None:

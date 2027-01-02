@@ -730,3 +730,81 @@ def fixed_molecule(frames, request, sources, binding, symbols, element_source):
         task_family="bridge_batch", items=items, detail_ids=[item["task_id"] for item in items]
     )
     return dict(result, status="candidate")
+
+
+def scan_water_neighbors(frames, query, centers, symbols, source, hashes, vectors):
+    """Shortlist observed O-O membership changes without materializing a distance matrix."""
+    from scipy.spatial import cKDTree
+
+    radius, limit = query["radius_nm"], query.get("limit", 5)
+    if not np.isfinite(radius) or radius <= 0 or not 1 <= limit <= 10:
+        raise ValueError("water_neighbor_scan requires a positive radius and limit 1 to 10")
+    if source not in ("verified_openmm", "caller_declared"):
+        raise ValueError("water_neighbor_scan requires verified OpenMM elements or topology_symbols")
+    ends = [*centers.offsets[1:], len(centers.indices)]
+    groups = [tuple(sorted(centers.indices[i:j])) for i, j in zip(centers.offsets, ends, strict=True)]
+    waters = [
+        (ids, next(i for i in ids if symbols[i] == "O"))
+        for ids in groups if sorted(symbols[i] for i in ids) == ["H", "H", "O"]
+    ]
+    if len(waters) < 2:
+        raise ValueError("water_neighbor_scan requires at least two complete H2O molecules")
+
+    def neighbors(frame):
+        cell = np.asarray(frame["cell_nm"])
+        inverse = np.linalg.inv(cell)
+        if radius > 0.5 / np.linalg.norm(inverse, axis=0).max():
+            raise ValueError("shell radius exceeds half the minimum cell height")
+        xyz = np.asarray(frame["xyz_nm"])[[o for _, o in waters]]
+        # Fractional periodic tree gives a superset even in a skew cell. Bound
+        # candidate storage before allocating edges, then apply the usual MIC.
+        wrapped = (xyz @ inverse) % 1
+        wrapped[wrapped == 1] = 0  # negative roundoff may wrap to exactly one
+        tree = cKDTree(wrapped, boxsize=1)
+        reach = radius * np.linalg.norm(inverse, ord=2) + 1e-12
+        if tree.count_neighbors(tree, reach) > 500000:
+            raise ValueError("water_neighbor_scan exceeds bounded periodic candidate pairs")
+        pairs = tree.query_pairs(reach, output_type="ndarray")
+        graph = [{} for _ in waters]
+        if pairs.size:
+            delta = vectors(xyz[pairs[:, 0]] - xyz[pairs[:, 1]], cell)
+            for (i, j), distance in zip(pairs, np.linalg.norm(delta, axis=1), strict=True):
+                if distance <= radius:
+                    graph[i][waters[j]] = graph[j][waters[i]] = float(distance)
+        return graph
+
+    def ref(frame):
+        return dict(
+            **{k: frame[k] for k in ("seed", "source_segment", "source_frame", "joined_frame", "time_ps")},
+            segment_sha256=hashes[1 + frame["source_segment"]], topology_sha256=hashes[0],
+        )
+
+    changed, ranked = {}, set()
+    previous = neighbors(frames[0])
+    for a, b in pairwise(frames):
+        current = neighbors(b)
+        for (_, oxygen), before, after in zip(waters, previous, current, strict=True):
+            event = _rank_change(before, after)
+            if event["rank_changed"]:
+                ranked.add(oxygen)
+            if not event["entered"] and not event["left"]:
+                continue
+            row = changed.setdefault(oxygen, dict(center=oxygen, changed_intervals=0, examples=[]))
+            row["changed_intervals"] += 1
+            if len(row["examples"]) < 2:
+                row["examples"].append(dict(
+                    turnover_frames=[ref(a), ref(b)], oxygen=event,
+                    unselected_frames=b["joined_frame"] - a["joined_frame"] - 1,
+                ))
+        previous = current
+    selected = sorted(changed.values(), key=lambda row: (-row["changed_intervals"], row["center"]))
+    return dict(
+        status="observed" if len(frames) >= 2 else "insufficient_frames",
+        radius_nm=radius, element_source=source, waters=len(waters), observations=len(frames),
+        time_range_ps=[frames[0]["time_ps"], frames[-1]["time_ps"]],
+        changed_centers=len(changed), rank_only_centers=len(ranked.difference(changed)),
+        candidates=selected[:limit],
+        scope="O-O minimum image <= radius. Ranked by number of changed membership intervals, "
+              "then global oxygen ID. First two examples per center. Nearest rank alone is not "
+              "membership change. Only selected endpoints observed; no residence time or cause.",
+    )

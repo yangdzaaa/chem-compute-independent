@@ -844,3 +844,48 @@ def test_shell_scan_reports_discontinuities_without_paths(tmp_path, monkeypatch)
     pinned = blocked(**scan, openmm_binding=binding)["segment_ranges"]
     assert [row["matches_segment_hash"] for row in pinned] == [True, False]
     assert all("shell_scan_overrides" not in row for row in pinned)
+
+
+def test_water_neighbor_scan_replays_membership_not_rank(tmp_path):
+    md = pytest.importorskip("mdtraj")
+    pytest.importorskip("scipy")
+    gro = tmp_path / "waters.gro"
+    lines = [
+        f"{1 + i//3:5d}{'HOH':<5}{name:>5}{i+1:5d}   0.000   0.000   0.000"
+        for i, name in enumerate(["O", "H1", "H2"] * 3)
+    ]
+    gro.write_text("shell\n9\n" + "\n".join(lines) + "\n2 2 2\n")
+    path = tmp_path / "waters.trr"
+    xyz = np.tile([[0., 0., 0.], [.08, 0., 0.], [0., .08, 0.]], (6, 3, 1))
+    xyz[:, 3:6, 0] += np.array([1.8, 1.77, 1.77, 1.74, 1.77, 1.77])[:, None]
+    xyz[:, 6:, 0] += .21
+    with md.open(str(path), "w") as f:
+        f.write(xyz, time=np.arange(6)*.125, step=np.arange(6), box=np.tile(2*np.eye(3), (6, 1, 1)))
+    args = dict(
+        paths=[str(path)], topology=str(gro), discard_ps=0, stride=1, detail="msd",
+        block_frames=4, msd_block_max_lag_frames=2,
+        molecules=[dict(bonds=[[i, i+1], [i, i+2]], masses_da=[16, 1, 1]) for i in (0, 3, 6)],
+    )
+    query = dict(radius_nm=.25, limit=1)
+    with pytest.raises(ValueError, match="topology_symbols"):
+        analyze_segments(**args, water_neighbor_scan=query)
+    args["topology_symbols"] = ["O", "H", "H"]*3
+    result = analyze_segments(**args, water_neighbor_scan=query)
+    assert "indexed_snapshots" not in result
+    scan = result["water_neighbor_scan"]
+    assert scan["changed_centers"] == 2 and scan["waters"] == 3
+    candidate, = scan["candidates"]
+    assert candidate["center"] == 0 and candidate["changed_intervals"] == 2
+    exit_event, entry = candidate["examples"]
+    assert exit_event["oxygen"]["left"] == entry["oxygen"]["entered"] == [3]
+    for event in candidate["examples"]:
+        replay = analyze_segments(
+            **args, extract_turnover=event["turnover_frames"],
+            shell=dict(center=0, radius_nm=.25, nearest_water=dict(scan_changes=True)),
+        )
+        change, = replay["water_shell_events"]["changes"]
+        assert change["oxygen"] == event["oxygen"]
+    wide = analyze_segments(**args, water_neighbor_scan=dict(radius_nm=.30))["water_neighbor_scan"]
+    assert wide["rank_only_centers"] == 1 and wide["candidates"] == []
+    with pytest.raises(ValueError, match="bound continuity"):
+        analyze_segments(**(args | dict(paths=[str(path)]*2)), water_neighbor_scan=query)

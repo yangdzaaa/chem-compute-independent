@@ -434,6 +434,9 @@ OpenMM 8.6 的 [DCDReporter](https://github.com/openmm/openmm/blob/master/wrappe
 - 最近水没换，但 `left` 非空：有别的水离壳。即使中心到该水氧的距离略缩短，最近的氢也可能退到半径外。只有退出不能说有另一颗补入。排名和成员也可能同时变化，分开报告。
 - `no_water_in_radius` 表示半径内没有候选，不扩大半径补齐；缺元素或跨段身份未验证时不能据缺失字段判断换水。
 
+**先找哪些水值得看。** 对单条有完整分子图和已核元素的 XTC/TRR，用 `md_analysis_interface` 的 `detail="msd"`，保留原时钟与绑定，设 `discard_ps` 和 `stride=1`，以 `water_neighbor_scan={"radius_nm":0.31,"limit":5}` 代替 `extract` 与 `shell`（半径仅示例；先查 O–O RDF，至少另试相邻半径）。最多 50000 个入选原子位置，多段必须有延续绑定。用 `fields=["water_neighbor_scan","openmm_binding"]` 取小摘要。按周期 O–O 距离筛整水，`changed_centers` 数有成员进出的中心，不是水对数；`rank_only_centers` 仅排名变化。按发生变化的观测区间数排序，同分按全局氧 ID；每个候选给前两例，非寿命、显著性或因果排序。
+复核时去掉 `water_neighbor_scan`，把某例 `candidates[].examples[].turnover_frames` 原样给 `extract_turnover`，并用该候选的 `center`、原 `radius_nm` 及 `nearest_water={"scan_changes":true}` 组成 `shell`。对照 `water_shell_events.changes[].oxygen` 而非 `any_atom`。只回提固定水时，可另给 `fixed_molecule.center` 为进出水氧 ID。抽稀或未检出变化都不能排除观测间进出。
+
 **自动挑前后帧。** 不知道何时变化时，在 `shell.nearest_water` 加 `"scan_changes":true`，一次 `extract` 取窗口中连续多帧（分批时相邻批重叠一帧），用 `fields=["water_shell_events"]`。核对 `status` 和 `skipped`。按 joined_frame 排序去重，仅比较相邻选中观测；抽稀间隙未知。看 `sampling` 的最短、最长比较间隔（ps）、`endpoints_only` 区间数和 `unselected_frames` 帧数；即使未检出净变化，也要查看 `first_endpoints_only`。每个变化与双帧 `water_shell_change` 的 `interval.resolution` 区分相邻保存帧与仅比较端点。跳过的未绑定片段不计，保存帧之间的动态始终未知。读 `changes[]`：
 
 - `any_atom` 和 `oxygen` 分别用中心到最近原子、中心到水氧的最小镜像距离，同一半径下各自决定入层和排名。只有中心为氧时后者才是 O–O。两者均按完整水身份比较，独立于固定分片选择。
