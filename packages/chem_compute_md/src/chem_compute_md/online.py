@@ -307,9 +307,12 @@ def check_step_clock(
     mismatch = ~np.isfinite(rounded) | ~np.isfinite(times) | (np.abs(times - rounded) > tolerance)
     if np.any(mismatch):
         i = int(np.argmax(mismatch))
-        raise ValueError(
+        raise TrajectoryContinuityError(
             f"XDR time disagrees with integrator step clock at step {steps[i]}: "
-            f"stored {times[i]:.9g} ps, expected {expected[i]} ps"
+            f"stored {times[i]:.9g} ps, expected {expected[i]} ps",
+            "md_trajectory_clock_mismatch",
+            "Check dt_ps and origin_ps against the original run and verify the saved step and "
+            "time labels. Do not shift timestamps or join segments with an unverified clock.",
         )
     return expected
 

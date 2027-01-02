@@ -1592,7 +1592,8 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
         ranges = {}
         action = error.next_action
         if (
-            error.code == "md_trajectory_step_discontinuity" and options.get("detail") == "msd"
+            error.code in {"md_trajectory_step_discontinuity", "md_trajectory_clock_mismatch"}
+            and options.get("detail") == "msd"
             and not report and not checkpoint
         ):
             from chem_compute_md.trajectory_stream import shell_segment_ranges
@@ -1601,9 +1602,9 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
             with suppress(OSError, EOFError, ValueError, RuntimeError):
                 ranges = shell_segment_ranges(options)
             if ranges:
-                action = (
-                    "Check cadence. See segment_ranges: use paths[source_segment] alone with "
-                    "shell_scan_overrides if present. Do not bridge the gap or remove bindings."
+                action += (
+                    " See segment_ranges: use paths[source_segment] alone with shell_scan_overrides "
+                    "if present. Do not bridge the gap or remove bindings."
                 )
         return md_boundary_payload({
             **ranges,

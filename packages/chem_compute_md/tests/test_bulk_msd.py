@@ -953,6 +953,20 @@ def test_shell_scan_reports_discontinuities_without_paths(tmp_path, monkeypatch)
         run = analyze_segments(**local)
         assert run["frames"] == row["selected_frames"]
         assert run["water_shell_events"]["status"] == "observed"
+    # A contiguous step sequence cannot override a shifted XDR time column.
+    shifted = str(tmp_path / "shifted.xtc")
+    with md.open(shifted, "w") as writer:
+        writer.write(xyz[10:19], time=times[10:19]+.125, step=steps[10:19], box=cells[10:19])
+    offset = blocked(**(scan | dict(paths=[paths[0], shifted])))
+    assert offset["blockers"] == ["md_trajectory_clock_mismatch"]
+    assert "step 10: stored 1.375 ps, expected 1.25 ps" in offset["reason"]
+    assert "origin_ps" in offset["next_action"]
+    good, bad = offset["segment_ranges"]
+    assert good["last_step"] == 9 and "shell_scan_overrides" in good
+    assert bad["status"] == "unverified" and "shell_scan_overrides" not in bad
+    single = blocked(paths=[shifted], step_clock=args["step_clock"] | dict(first_step=10))
+    assert single["reason"] == offset["reason"] and "segment_ranges" not in single
+    assert "dt_ps" in single["next_action"] and "shifted.xtc" not in str(single)
     # A readable clock does not authorize stripping a mismatched manifest.
     binding = dict(
         ensemble_sha256=digest, trajectory_sha256=digest,
