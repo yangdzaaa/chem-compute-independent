@@ -23,6 +23,7 @@ from chem_compute_core.slurm_queue import (
 
 from chem_compute_ops import project_task_store as _store
 from chem_compute_ops._file_lock import project_file_lock
+from chem_compute_ops.output_identity import safe_file_identity
 from chem_compute_ops.project_authorization import (
     AuthorizationTicketRootPolicyError,
     assert_no_reparse_path,
@@ -500,6 +501,7 @@ class _ProjectTaskActions:
         revisions = []
         include_call = any(path.partition(".")[0] == "next_call" for path in arguments.get("fields") or [])
 
+        include_outputs = any(path.partition(".")[0] == "output_identity" for path in arguments.get("fields") or [])
         include_children = any(path.partition(".")[0] == "recovery_children" for path in arguments.get("fields") or [])
         include_repair = any(path.partition(".")[0] == "collection_repair" for path in arguments.get("fields") or [])
         include_run = any(path.partition(".")[0] == "vasp_adsorption_run" for path in arguments.get("fields") or [])
@@ -524,6 +526,10 @@ class _ProjectTaskActions:
                 record = _store.current_submission_snapshot(arguments, record)
             if view == "results" or "result_refs" in arguments:
                 row = recorded_result_card(record, include_next_call=include_call and not historical)
+                # A shared summary must identify the recorded bytes without
+                # opening today's files or exposing local source directories.
+                if view == "export" or include_outputs:
+                    row["output_identity"] = safe_file_identity(record.get("output_identity"))
                 if compare:
                     key = _store.result_output_key(record)
                     analysis = row.get("analysis_id")

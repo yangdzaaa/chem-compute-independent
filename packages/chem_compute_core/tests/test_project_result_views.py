@@ -707,9 +707,25 @@ def test_export_selected_window_results_preserves_prior_versions(project):
     outcar.write_text(original.replace("-12.34560000", "-10.34560000"))
     latest = analyze()
     assert latest not in {first, second}
+    # Two other local calculations have exactly the same output basename.
+    # A recipient cannot dereference project-local task references to tell the files apart.
+    logs = {}
+    for phase, energy in (("gas", -12.34), ("water", -12.39)):
+        (root / phase).mkdir()
+        path = root / phase / "sample.log"
+        path.write_text(f" SCF Done: E(RHF) = {energy} A.U. after 5 cycles\n Normal termination of Gaussian 16\n")
+        logs[phase] = str(path.relative_to(root))
+    assert invoke("analyze", engine="gaussian", backend="local", execute=True,
+                  local_outputs=logs, analyze_arguments={"use_cclib": False})["recorded_count"] == 2
+    gaussian = invoke("tasks", view="results", engine="gaussian")["tasks"]
+    chosen.extend(row["task_record_ref"] for row in gaussian)
+    expected = [hashlib.sha256(text.encode()).hexdigest()
+                for text in (original, original.replace("-12.34560000", "-11.34560000"))]
+    expected.extend(hashlib.sha256((root / logs[r["task_id"]]).read_bytes()).hexdigest() for r in gaussian)
+    (root / "gas").rename(root / "moved")
     current = invoke("tasks", task_id="same", view="results")["task"]
     selected = invoke("tasks", view="results", result_refs=chosen)
-    assert [row["metrics"]["energy_ev"] for row in selected["tasks"]] == [first, second]
+    assert [row["metrics"]["energy_ev"] for row in selected["tasks"][:2]] == [first, second]
     assert [row["task_record_ref"] for row in selected["tasks"]] == chosen
     destination = root / "chosen.json"
     request = dict(view="export", result_refs=chosen, export_path=str(destination))
@@ -731,8 +747,16 @@ def test_export_selected_window_results_preserves_prior_versions(project):
     body = destination.read_bytes()
     assert preview["sha256"] == result["sha256"] == hashlib.sha256(body).hexdigest()
     rows = json.loads(body)["tasks"]
-    assert [row["recorded_at_ns"] for row in rows] == [p["tasks"][0]["recorded_at_ns"] for p in (older, newest)]
-    assert [row["metrics"]["energy_ev"] for row in rows] == [first, second]
+    assert [row["recorded_at_ns"] for row in rows[:2]] == [p["tasks"][0]["recorded_at_ns"] for p in (older, newest)]
+    assert [row["metrics"]["energy_ev"] for row in rows[:2]] == [first, second]
+    assert [row["engine"] for row in rows] == ["vasp", "vasp", "gaussian", "gaussian"]
+    assert [row["task_record_ref"] for row in rows] == chosen
+    assert [row["analysis_id"] for row in rows] == [row["analysis_id"] for row in selected["tasks"]]
+    assert all(row["assessment_status"] == "not_evaluated" and not row["source_rechecked"] for row in rows)
+    assert [next(iter(row["output_identity"].values()))["sha256"] for row in rows] == expected
+    identities = invoke("tasks", view="results", result_refs=chosen, fields=["output_identity"])
+    assert [row["output_identity"] for row in rows] == [row["output_identity"] for row in identities["tasks"]]
+    assert str(root).encode() not in body
     assert all(row["historical"] and "next_call" not in row and not row["can_promote_to_success"] for row in rows)
     assert invoke("tasks", **request, execute=True)["status"] == "blocked"
     assert destination.read_bytes() == body

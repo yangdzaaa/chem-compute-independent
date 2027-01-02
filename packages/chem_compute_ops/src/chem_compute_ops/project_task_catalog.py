@@ -153,6 +153,8 @@ def project_task_tools(executor: Any, *, facade: Any=None) -> Any:
                         "description": "Ordered pinned events from one or more result_window pages. "
                                        "Use view=results to compare, or view=export with a new absolute .json path "
                                        "inside this project to preview the summary. execute=true writes once. "
+                                       "Export includes recorded output_identity (names, hashes, byte counts), not "
+                                       "a current file check. Request that field in results to inspect before sharing. "
                                        "Do not combine with other selectors.",
                     },
                     "result_window": {
