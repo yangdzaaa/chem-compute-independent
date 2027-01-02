@@ -1140,7 +1140,17 @@ def read_frames(
             audit["_resume_cursor"] = dict(last_native_step=previous, streams=resume_streams)
         for frame in frames:
             if cp2k_input is not None:
-                crosscheck_input(segment, cp2k_input, frame, geometry)
+                endpoint = audit.get("cp2k_optimization_endpoint", {})
+                # CP2K may save one more XYZ after the last numbered step.
+                # Permit only a fixed-coordinate check, never pair its energy or SCF.
+                unpaired_tail = (
+                    frame.calculation_mode == "unknown" and previous == frame.native_step - 1
+                    and previous is not None and previous == endpoint.get("last_numbered_step")
+                    and endpoint["closed"] and endpoint["program_ended"] and not endpoint["ambiguous"]
+                    and endpoint["post_optimization_evaluations"] == 1
+                    and audit.get("cp2k_optimization_termination") == "converged"
+                )
+                crosscheck_input(segment, cp2k_input, frame, geometry, unpaired_tail=unpaired_tail)
             step = frame.native_step
             if step < 0 or (previous is not None and step <= previous):
                 raise TrajectorySourceError(

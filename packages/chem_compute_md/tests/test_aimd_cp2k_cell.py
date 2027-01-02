@@ -419,3 +419,108 @@ def test_geo_opt_restart_uses_last_geometry_and_checks_boundary(tmp_path):
                 assert evidence["role"] == ("intermediate" if case == "unpaired_xyz" else "unverified")
 
     asyncio.run(run())
+
+
+def test_geo_opt_first_saved_step_one_checks_quickstep_startup_without_inventing_a_frame(tmp_path):
+    # Literal CP2K-like output, with no XYZ corresponding to the startup SCF.
+    coords = "".join(f" H {i} 0 0\n" for i in range(9))
+    deck = """&GLOBAL
+ RUN_TYPE GEO_OPT
+&END
+&FORCE_EVAL
+ &SUBSYS
+  &CELL
+   PERIODIC XYZ
+   A 12 0 0
+   B 0 12 0
+   C 0 0 12
+  &END
+  &COORD
+""" + coords + """  &END
+ &END
+&END
+&MOTION
+ &CONSTRAINT
+  &FIXED_ATOMS
+   COMPONENTS_TO_FIX XYZ
+   LIST 1..6
+  &END
+ &END
+&END
+"""
+    table = "".join(f" {i+1} 1 H 1 {i:.6f} 0.000000 0.000000 1.0000 1.0080\n" for i in range(9))
+    log = (
+        " GLOBAL| Run type GEO_OPT\n MODULE QUICKSTEP:  ATOMIC COORDINATES IN angstrom\n\n"
+        " Atom  Kind  Element    X   Y   Z   Z(eff)   Mass\n\n" + table +
+        "\n 1 2 3 4 5\n *** STARTING GEOMETRY OPTIMIZATION ***\n *** SCF run converged ***\n"
+        " ENERGY| Total FORCE_EVAL ( QS ) energy (a.u.): -2\n"
+        " --------  Informations at step =     0 ------------\n"
+    )
+    xyz = ""
+    for i in (1, 2):
+        log += (f" OPTIMIZATION STEP: {i}\n *** SCF run converged ***\n"
+                f" ENERGY| Total FORCE_EVAL ( QS ) energy (a.u.): -{2+i}\n")
+        xyz += f"9\ni={i}, E=-{2+i}\n" + coords.replace(" H 8 0 0", f" H 8 0 0.{i}")
+    log += (" *** GEOMETRY OPTIMIZATION COMPLETED ***\n *** SCF run converged ***\n"
+            " ENERGY| Total FORCE_EVAL ( QS ) energy (a.u.): -4.0000000000001\n PROGRAM ENDED AT 00:00\n")
+
+    async def run():
+        async with _router(tmp_path) as client:
+            async def ingest(name, inp=deck, out=log, trajectory=xyz):
+                for suffix, data in [(".xyz", trajectory), (".inp", inp), (".out", out)]:
+                    (tmp_path / (name+suffix)).write_text(data)
+                segment = dict(format="cp2k_xyz", path=name+".xyz", input_path=name+".inp",
+                               log_path=name+".out", source_kind="synthetic",
+                               fixed_cell_angstrom=(12*np.eye(3)).tolist())
+                return await _call(client, tmp_path, "ingest", execute=True,
+                                   store_path=name+".db", segments=[segment])
+
+            async def frame(name, step=2):
+                return _ok(await _call(client, tmp_path, "frame", store_path=name+".db", step=step))
+
+            for count in (6, 8):
+                name = f"literal{count}"
+                report = _ok(await ingest(name, inp=deck.replace("1..6", f"1..{count}")))
+                assert report["frame_count"] == 2 and report["last_step"] == 2
+                first = await frame(name, 1)
+                assert first["native_step"] == 1 and first["thermo"]["potential_ev"] == -3 * units.Hartree
+                end = await frame(name)
+                assert end["cp2k_optimization_frame"]["role"] == "converged_numbered_step"
+                proof = end["cp2k_fixed_atoms"]
+                assert proof["anchor_source"] == "quickstep_startup_coordinates_angstrom"
+                assert "initial_native_step" not in proof and proof["first_saved_native_step"] == 1
+                assert proof["active_mask"] == [[False]*3]*count + [[True]*3]*(9-count)
+                assert proof["log_sha256"] == end["artifacts"]["log_path"]["sha256"]
+
+            tail = "9\ni=3, E=-4.0000000000001\n" + coords.replace(" H 8 0 0", " H 8 0 0.2")
+            _ok(await ingest("mixed", trajectory=xyz+tail))
+            numbered = await frame("mixed")
+            assert numbered["source_calculation_mode"] == "mixed"
+            assert numbered["cp2k_fixed_atoms"]["status"] == "input_geometry_matched"
+            assert numbered["cp2k_fixed_atoms"]["unpaired_tail_native_step"] == 3
+            assert numbered["cp2k_optimization_frame"]["role"] == "converged_numbered_step"
+            extra = await frame("mixed", 3)
+            assert extra["scf"] == "unknown" and extra["cp2k_optimization_frame"]["role"] == "unverified"
+            wrong = await ingest("wrong", inp=deck.replace("H 8 0 0", "H 8 0 1"))
+            assert wrong["result"]["error"]["code"] == "cp2k_input_geometry_conflict"
+            cases = [
+                dict(trajectory=xyz+tail.replace(" H 5 0 0", " H 5 0 0.1")),
+                dict(trajectory=xyz+tail, out=log.rsplit(" *** SCF run", 1)[0]+" PROGRAM ENDED AT 00:00\n"),
+                dict(out=log.replace("IN angstrom", "IN bohr")),
+                dict(out=log.replace("step =     0", "step =     1")),
+                dict(out=log.replace(" 2 1 H 1 ", " 1 1 H 1 ")),
+                dict(out=log.replace(" 1 H 1 ", " 1 H 8 ")),
+                dict(out=log.replace(" *** SCF run converged ***", "", 1)),
+                dict(out=log.replace(table, table+table)),
+                dict(trajectory=xyz.replace(" H 0 0 0", " H 0 0 0.1", 1)),
+                dict(trajectory=xyz.replace(" H 5 0 0\n H 6 0 0\n H 7 0 0\n H 8 0 0.2", " H 5 0 0.1\n H 6 0 0\n H 7 0 0\n H 8 0 0.2")),
+                *(dict(inp=deck.replace("1..6", value)) for value in
+                  ("6..1", "1..10", "0..2", "1..9999999999", "1..2..3", "1..2 2..4")),
+            ]
+            for i, changes in enumerate(cases):
+                name = f"unchecked{i}"
+                _ok(await ingest(name, **changes))
+                proof = (await frame(name))["cp2k_fixed_atoms"]
+                assert proof["status"] == "unverified" and "active_mask" not in proof, i
+
+    asyncio.run(run())

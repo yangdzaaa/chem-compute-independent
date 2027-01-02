@@ -5,6 +5,7 @@ from collections.abc import Callable
 from typing import Any
 
 from .aimd_models import TrajectorySourceError
+from .aimd_trajectory_logs import quickstep_initial_positions
 
 _TIMESTEP_FACTORS = {"fs": 1.0, "ps": 1000.0}
 _MODE = {
@@ -48,7 +49,7 @@ class StaticGeometry:
         elif sections == ["FORCE_EVAL", "SUBSYS", "KIND"] and tokens[0].upper() == "ELEMENT":
             self.unsupported |= tokens[1:] != [self.kind]
 
-    def fixed_review(self, segment, frame, prior):
+    def fixed_review(self, segment, frame, prior, *, unpaired_tail=False):
         """Check literal CP2K constraints against the ordered initial XYZ and saved positions."""
         import numpy as np
         from ase.geometry import find_mic
@@ -59,11 +60,21 @@ class StaticGeometry:
         if prior is not None and prior["status"] != "input_geometry_matched":
             return prior
         if prior is None:
-            if frame.native_step != 0 or frame.calculation_mode != "ionic_steps":
+            if frame.native_step not in (0, 1) or frame.calculation_mode != "ionic_steps":
                 return unavailable("initial_geo_opt_evaluation_required")
             if self.unsupported_constraint:
                 return unavailable("unsupported_constraint_declaration")
-            checked = self.review(segment, frame, purpose="GEO_OPT")
+            positions = frame.positions
+            if frame.native_step == 1:
+                # The printed startup geometry is not a trajectory frame. It can
+                # anchor a mask but cannot fill a restart overlap or supply SCF.
+                if segment.allow_partial_tail or not segment.log_path:
+                    return unavailable("initial_geo_opt_evaluation_required")
+                startup = quickstep_initial_positions(segment.log_path, frame.symbols)
+                if startup is None:
+                    return unavailable("initial_geo_opt_evaluation_required")
+                positions = np.asarray(startup)
+            checked = self.review(segment, frame, purpose="GEO_OPT", reference_positions=positions)
             if checked["status"] != "matched":
                 return unavailable(checked["reason"])
             sites = {}
@@ -79,15 +90,21 @@ class StaticGeometry:
                 ):
                     return unavailable("partial_axes_require_positive_diagonal_cell")
                 for token in block["LIST"]:
-                    if not (token.isascii() and token.isdecimal() and len(token) <= 10):
+                    bounds = token.split("..")
+                    if len(bounds) > 2 or any(
+                        not (n.isascii() and n.isdecimal() and len(n) <= 10) for n in bounds
+                    ):
                         return unavailable("literal_atom_numbers_required")
-                    index = int(token) - 1
-                    if not 0 <= index < len(frame.symbols) or index in sites:
-                        return unavailable("duplicate_or_out_of_range_fixed_atom")
-                    sites[index] = components
-            self.anchor = frame
-            return dict(
-                status="input_geometry_matched", initial_native_step=0, atom_index_base=0,
+                    first, last = int(bounds[0]), int(bounds[-1])
+                    if not 1 <= first <= last <= len(frame.symbols):
+                        return unavailable("invalid_fixed_atom_range")
+                    for index in range(first - 1, last):
+                        if index in sites:
+                            return unavailable("duplicate_or_out_of_range_fixed_atom")
+                        sites[index] = components
+            self.anchor = frame.symbols, frame.cell, positions
+            prior = dict(
+                status="input_geometry_matched", atom_index_base=0,
                 sites=[dict(atom_1based=i+1, atom_index=i, symbol=frame.symbols[i],
                             components_to_fix=axes) for i, axes in sorted(sites.items())],
                 active_mask=[[axis not in sites.get(i, "") for axis in "XYZ"]
@@ -97,18 +114,29 @@ class StaticGeometry:
                       "geometry and saved fixed components checked, not proof of execution, "
                       "force projection or convergence.",
             )
-        if frame.calculation_mode != "ionic_steps":
+            if frame.native_step == 0:
+                return dict(prior, initial_native_step=0)
+            prior.update(
+                anchor_source="quickstep_startup_coordinates_angstrom",
+                first_saved_native_step=1,
+                startup_input_maximum_displacement_angstrom=checked["maximum_displacement_angstrom"],
+            )
+        if frame.calculation_mode != "ionic_steps" and not unpaired_tail:
             return unavailable("unpaired_geo_opt_evaluation")
-        if frame.symbols != self.anchor.symbols or not np.allclose(
-            frame.cell, self.anchor.cell, atol=2e-6, rtol=0
-        ):
+        symbols, cell, positions = self.anchor
+        if frame.symbols != symbols or not np.allclose(frame.cell, cell, atol=2e-6, rtol=0):
             return unavailable("ordered_atoms_or_cell_changed")
-        delta = find_mic(frame.positions - self.anchor.positions, frame.cell, segment.pbc)[0]
+        delta = find_mic(frame.positions - positions, frame.cell, segment.pbc)[0]
         if np.any(np.abs(delta[~np.asarray(prior["active_mask"])]) > 3e-5):
             return unavailable("fixed_components_changed")
+        if unpaired_tail:
+            prior.update(
+                unpaired_tail_native_step=frame.native_step,
+                tail_scope="Checked fixed coordinates only; no pairing to a numbered evaluation or SCF.",
+            )
         return prior
 
-    def review(self, segment: Any, frame: Any, *, purpose="single-point") -> dict[str, Any]:
+    def review(self, segment: Any, frame: Any, *, purpose="single-point", reference_positions=None) -> dict[str, Any]:
         import numpy as np
         from ase import units
         from ase.data import atomic_numbers
@@ -159,7 +187,8 @@ class StaticGeometry:
         if tuple(row[0] for row in self.coords) != frame.symbols:
             conflict("atom order or count")
         minimum_image: Callable[[np.ndarray, np.ndarray, tuple[bool, bool, bool]], tuple[np.ndarray, np.ndarray]] = find_mic
-        _, distances = minimum_image(positions - frame.positions, cell, segment.pbc)
+        reference = frame.positions if reference_positions is None else reference_positions
+        _, distances = minimum_image(positions - reference, cell, segment.pbc)
         if np.any(distances > 3e-5):
             conflict("positions")
         return dict(status="matched", checked=["cell", "periodicity", "ordered_positions"],
@@ -303,7 +332,7 @@ def thermostat_matches(kind, reported):
     return reported.casefold().replace("_", "-") in aliases[kind]
 
 
-def crosscheck_input(segment, evidence, frame, geometry):
+def crosscheck_input(segment, evidence, frame, geometry, *, unpaired_tail=False):
     if evidence["status"] != "literal_keywords":
         return
     expected_mode = _MODE.get(evidence["run_type"])
@@ -316,7 +345,7 @@ def crosscheck_input(segment, evidence, frame, geometry):
         )
     if evidence["run_type"] == "GEO_OPT" and geometry.fixed:
         evidence["fixed_atoms_review"] = geometry.fixed_review(
-            segment, frame, evidence.get("fixed_atoms_review")
+            segment, frame, evidence.get("fixed_atoms_review"), unpaired_tail=unpaired_tail
         )
     if expected_mode == "single_point":
         evidence["static_geometry_review"] = geometry.review(segment, frame)

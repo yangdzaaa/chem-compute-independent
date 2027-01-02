@@ -76,6 +76,69 @@ def cp2k_optimization_termination(previous, line):
     return "conflicting_markers"
 
 
+def quickstep_initial_positions(path, symbols):
+    """Read only a literal GEO_OPT startup prefix, never emit an XYZ or SCF frame."""
+    from ase.data import atomic_numbers
+
+    stage, positions = "global", []
+    for line, _, _ in _log_lines(path, None, False):
+        fields = line.split()
+        if not fields:
+            continue
+        title = " ".join(fields)
+        if _CP2K_ENDED.match(title) or "[ABORT]" in line or _CP_OPT_END.match(line):
+            return None
+        if match := _CP_RUN_TYPE.match(line):
+            if stage != "global" or match[1].upper() != "GEO_OPT":
+                return None
+            stage = "coordinates"
+        elif "ATOMIC COORDINATES IN" in title:
+            if stage != "coordinates" or title != "MODULE QUICKSTEP: ATOMIC COORDINATES IN angstrom":
+                return None
+            stage = "header"
+        elif stage == "header":
+            if title != "Atom Kind Element X Y Z Z(eff) Mass":
+                return None
+            stage = "rows"
+        elif stage == "rows" or (
+            stage == "start" and len(fields) >= 3 and fields[0].isdecimal()
+            and fields[1].isdecimal() and fields[2] in atomic_numbers
+        ):
+            index = len(positions)
+            if (index >= len(symbols) or len(fields) != 9 or fields[0] != str(index + 1)
+                    or not re.fullmatch(r"[1-9][0-9]*", fields[1]) or fields[2] != symbols[index]
+                    or fields[3] != str(atomic_numbers.get(symbols[index], -1))):
+                return None
+            try:
+                values = [_native_float(value) for value in fields[4:]]
+            except ValueError:
+                return None
+            positions.append(values[:3])
+            if len(positions) == len(symbols):
+                stage = "start"
+        elif "STARTING GEOMETRY OPTIMIZATION" in title:
+            if stage != "start":
+                return None
+            stage = "scf"
+        elif "SCF run NOT converged" in line:
+            return None
+        elif "SCF run converged" in line:
+            if stage != "scf":
+                return None
+            stage = "energy"
+        elif match := _CP_FORCE_EVAL.match(line):
+            if stage != "energy" or not _CP_ENERGY_VALUE.match(line, match.end()):
+                return None
+            stage = "info"
+        elif "Informations at step" in title:
+            if stage != "info" or not re.fullmatch(r"-+ Informations at step *= *0 -+", title):
+                return None
+            stage = "numbered"
+        elif match := _CP_OPT_STEP.match(line):
+            return positions if stage == "numbered" and match[1] == "1" else None
+    return None
+
+
 def cp2k_log(path, initial_step, *, cursor=None, growing=False, audit=None):
     """Use a single QS evaluation whose energy independently agrees with the MD footer."""
     step, time, status, evaluation, forces, in_forces = None, None, None, None, [], False
