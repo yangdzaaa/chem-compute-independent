@@ -329,6 +329,48 @@ def test_turnover_pair_uses_original_sources_after_window_change(exchange):
     assert analyze_segments(**motion, extract=[3, 3])["indexed_snapshots"] == [pair[0]] * 2
 
 
+def test_turnover_resegmented_clock_is_not_archive_identity(exchange, tmp_path, monkeypatch):
+    md = pytest.importorskip("mdtraj")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools" / "mcp"))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    from mcp_router_call import chem_compute_call_tool
+
+    # Same coordinates and clock, but tail frame 0 repeats the end of the prefix.
+    prefix, tail = exchange["paths"]
+    with md.open(prefix) as a, md.open(tail) as b:
+        xyz, times, steps, cells = [
+            np.concatenate([x, y[1:]]) for x, y in zip(a.read()[:4], b.read()[:4], strict=True)
+        ]
+    whole = str(tmp_path / "whole.trr")
+    with md.open(whole, "w") as f:
+        f.write(xyz, time=times, step=steps, box=cells)
+
+    def events(paths):
+        result = analyze_segments(**(exchange | dict(paths=paths, discard_ps=.5)))
+        return result["rdf"]["turnover_frames"]
+
+    def extract(refs):
+        args = dict(
+            paths=exchange["paths"], topology=exchange["topology"], seed=5,
+            discard_ps=0, stride=1, detail="msd", msd_directional=dict(mobile_atoms=[0]),
+            block_frames=5, msd_block_max_lag_frames=3, extract_turnover=refs, response_detail="full",
+        )
+        return chem_compute_call_tool(dict(server="md-analysis", tool=TOOL, arguments=args))
+
+    original, current = events([whole]), events(exchange["paths"])
+    assert [f["time_ps"] for f in original] == [f["time_ps"] for f in current]
+    reply = extract(original)
+    assert reply["status"] == "blocked", str(reply)[:500]
+    result = reply["result"]
+    assert result["blockers"] == ["md_turnover_source_mismatch"]
+    assert "extract_turnover[0]" in result["reason"] and "segment_sha256" in result["reason"]
+    assert "original ordered segments" in result["next_action"] and "turnover_frames" in result["next_action"]
+    assert not result["retry_permitted"] and "indexed_snapshots" not in result
+    assert str(tmp_path) not in str(result) and "tail.trr" not in str(result)
+    pair = extract(current)["result"]["indexed_snapshots"]
+    assert [(f["step"], f["source_segment"], f["source_frame"]) for f in pair] == [(3, 1, 1), (4, 1, 2)]
+
+
 def test_last_observed_exit_pins_shared_prefix_to_selected_branch(exchange, tmp_path, monkeypatch):
     """Simultaneous departures near a box face, no concurrent entries."""
     import hashlib

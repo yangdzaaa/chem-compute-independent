@@ -1782,13 +1782,21 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
                     "Restore all original ordered segments, selection and window. Copy both "
                     "rdf.last_exit_frames from the matching branch for RDF extraction.",
                 )
-            for ref, frame in zip(turnover, result["indexed_snapshots"], strict=True):
-                if (
-                    any(ref[k] != frame[k] for k in ("seed", "source_segment", "source_frame", "joined_frame", "time_ps"))
-                    or ref["topology_sha256"] != source_hashes[0]
-                    or ref["segment_sha256"] != source_hashes[1 + frame["source_segment"]]
-                ):
-                    raise ValueError("Turnover source or time mismatch; restore original segments, topology, seed and clock")
+            for i, (ref, frame) in enumerate(zip(turnover, result["indexed_snapshots"], strict=True)):
+                keys = ("seed", "source_segment", "source_frame", "joined_frame", "time_ps")
+                mismatch = [k for k in keys if ref[k] != frame[k]]
+                if ref["topology_sha256"] != source_hashes[0]:
+                    mismatch.append("topology_sha256")
+                if ref["segment_sha256"] != source_hashes[1 + frame["source_segment"]]:
+                    mismatch.append("segment_sha256")
+                if mismatch:
+                    raise TrajectoryContinuityError(
+                        f"Turnover source or time mismatch at extract_turnover[{i}]: {', '.join(mismatch)}",
+                        "md_turnover_source_mismatch",
+                        "Restore the original ordered segments, topology, seed and clock, or rerun "
+                        "event detection on the current inputs and copy their turnover_frames to "
+                        "extract_turnover. Matching times alone do not identify the source.",
+                    )
         if crop or scan is not None:
             virtual = sum(
                 b["count"] * len(b.get("virtual_sites_local", []))

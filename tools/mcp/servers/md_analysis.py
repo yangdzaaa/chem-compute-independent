@@ -1586,7 +1586,7 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
         if not options.get("shell") and "extract_times_ps" not in options and not (
             (options.get("detail") == "msd" and error.code == "md_trajectory_overlap_conflict")
             or (options.get("detail") == "rdf" and error.code == "md_trajectory_binding_mismatch")
-            or error.code == "md_last_exit_mismatch"
+            or error.code in {"md_last_exit_mismatch", "md_turnover_source_mismatch"}
         ):
             raise
         ranges = {}
