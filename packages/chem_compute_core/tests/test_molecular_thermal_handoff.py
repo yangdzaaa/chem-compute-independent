@@ -11225,6 +11225,20 @@ def test_research_pyscf_water_missing_single_point_reuses_one_receipt(analysis):
     b, = set(both["review_template"]["sources"]) - {a}
     assert candidate["electronic_model"] == dict(method="RHF", basis="6-31g*", solvation_model="ddCOSMO", epsilon=78.4)
     assert "exit_code" not in candidate["sources"][a]
+    # A different, explicit screening basis requires two independent inputs;
+    # the old 6-31G* observation cannot satisfy either 3-21G request.
+    small = dict(candidate["electronic_model"], basis="3-21g")
+    review = dict(selection=candidate["selection"], electronic_model=small)
+    args["parameters"]["single_point_review"] = review
+    pending = call(**args)["single_point_review"]
+    assert pending["status"] == "awaiting_outputs" and not pending["thermal_corrections_applied"]
+    assert not pending["population_inferred"] and "second_minus_first_kj_mol" not in pending
+    assert len(pending["observations"]) == 2
+    assert len({o["fragment_sha256"] for o in pending["observations"]}) == 2
+    for obs in pending["observations"]:
+        assert json.loads(obs["run_template"]["arguments"]["args"][1]) == small
+    review["sources"] = {a: dict(candidate["sources"][a], exit_code=0)}
+    assert call(**args)["blockers"] == ["pyscf_single_point_input_or_model_mismatch"]
     args["parameters"]["single_point_review"] = candidate
     assert call(**args)["blockers"] == ["pyscf_actual_exit_code_required"]
     candidate["sources"][a]["exit_code"] = receipts[0]["exit_code"]

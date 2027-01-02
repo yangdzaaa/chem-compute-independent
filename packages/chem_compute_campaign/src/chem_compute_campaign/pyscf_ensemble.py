@@ -310,7 +310,7 @@ def _ddcosmo_log(text, fragment, model):
                 energy_hartree=parsed["source_value"], printed_input_check="matched")
 
 
-_DDCOSMO_BASES = ("sto-3g", "6-31g*", "def2-svp")
+_DDCOSMO_BASES = ("sto-3g", "3-21g", "6-31g*", "def2-svp")
 
 
 def _ddcosmo_model(model):
