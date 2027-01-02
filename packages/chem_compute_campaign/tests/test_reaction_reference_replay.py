@@ -493,6 +493,42 @@ def test_missing_branch_barrier_is_distinct_from_unverified_results_and_controls
     assert final["status"] == "REVIEW" and final["mechanism"] == "not_evaluated"
 
 
+def test_stationary_mode_records_locate_only_missing_refinement(invoke):
+    # molecular.reaction.v1 conformers carry an indexed spectrum, not a mode count.
+    a = dict(species="TS-A", index=0, status="used", stationary_identity="a" * 64, sha256="1" * 64,
+             frequencies_cm1=[-100., 200., 300.], imaginary_cm1=[-100.], expected_mode_count=3,
+             imaginary_modes=[dict(mode_index=0, frequency_cm1=-100.)],
+             irc=dict(status="matched", assignment=dict(forward="product", reverse="reactant")))
+    b = dict(a, species="TS-B", status="blocked", reason="explicit_single_point_source_required",
+             stationary_identity="b" * 64, sha256="2" * 64)
+    del b["irc"]
+    a["single_point"] = dict(method="MP2", basis="def2-TZVP", environment="gas")
+    paths = [dict(name=k, required_labels=["R"], barriers=["TS-" + k]) for k in ("A", "B", "C")]
+    nodes = [dict(label="R", verified=True, evidence_ref="R.log")]
+    nodes.extend(dict(label=row["species"], verified=True, evidence_ref=row["sha256"], energy_source=row)
+                 for row in (a, b))
+    inventory = invoke(MISSING, dict(nodes=nodes, hypotheses=paths))
+    assert inventory["barrier_issues"] == {"TS-B": ["explicit_single_point_source_required"]}
+    assert inventory["unverified_evidence"] == {"TS-B": ["B"], "TS-C": ["C"]}
+    assert inventory["distinct_barrier_priority"] == [dict(label="TS-C", contrasting_pairs=2)]
+    assert inventory["hypotheses"][1]["review"]["barriers"]["supplied_for_review"] == ["TS-B"]
+    run = dict(schema_version="molecular.reaction.v1", status="partial", conformers=[a, b], id="paths")
+    batch = dict(schema_version="molecular.cycles.v1", analysis_id="cycles", runs=[run])
+    for handoff in (dict(molecular=run), dict(molecular=batch, case_id="paths")):
+        reply = invoke(FOLLOW, dict(task=dict(task_id="synthetic", task_family="microkinetics",
+                                              gate_status="PASS", handoff=handoff)))
+        assert reply["status"] == "BLOCK" and not reply["required_followups"]
+        assert reply["caveats"][0].endswith(":explicit_single_point_source_required:TS-B[0]")
+    del a["status"]
+    assert "molecular_stationary_record_unverified" in invoke(
+        MISSING, dict(nodes=nodes, hypotheses=paths))["barrier_issues"]["TS-A"]
+    a["status"] = "used"
+    a["imaginary_modes"][0]["mode_index"] = 1
+    del a["irc"]
+    flags = invoke(MISSING, dict(nodes=nodes, hypotheses=paths))["barrier_issues"]["TS-A"]
+    assert "invalid_barrier_modes" in flags and "irc_not_supplied" in flags
+
+
 def test_one_imaginary_mode_does_not_verify_optimization_or_irc(invoke):
     from chem_compute_gaussian.toolkit import parse_gaussian_text
 

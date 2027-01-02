@@ -141,6 +141,16 @@ state on each node. Keep the refinement method, basis and environment in
 extract that number as a substitute. Use the original molecular reaction
 report for ensembles or to recheck changed source files.
 
+For competing saddles, pass each native conformer as its barrier node's
+`energy_source`. Retain signed frequencies, mode records, status, reason,
+and IRC evidence. `explicit_single_point_source_required:TS-B[0]` in the
+kinetics caveat identifies the species and zero-based conformer lacking
+the requested single-point source. Check for an existing compatible
+output first. This is not an absent TS, a request to repeat frequencies,
+or proof that later IRC checks will pass. In a batch, select a complete
+case by `case_id` to inspect it independently, not as a rate comparison
+against the incomplete path.
+
 A native CP2K frame's `scf=converged` covers only its electronic calculation.
 Do not use a step-limited or intermediate geometry as a relaxed state, even
 if the segment later converged. Keep the numbered final frame, including

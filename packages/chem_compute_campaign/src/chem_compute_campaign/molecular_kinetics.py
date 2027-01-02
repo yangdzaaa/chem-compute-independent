@@ -55,6 +55,18 @@ def _check_molecular_record(record: object) -> None:
             _check_source(record[key])
 
 
+def _incomplete_reason(run, reason):
+    """Name explicitly absent refinements without prescribing another TS search."""
+    missing = [
+        f"{row['species']}[{row['index']}]"
+        for row in run.get("conformers", [])
+        if isinstance(row, dict) and row.get("status") == "blocked"
+        and row.get("reason") == "explicit_single_point_source_required"
+        and row.get("species") and type(row.get("index")) is int
+    ]
+    return reason + (":explicit_single_point_source_required:" + ",".join(missing) if missing else "")
+
+
 def _receipt(report):
     if "result" in report:
         if report.get("status") != "ok" or report.get("blockers"):
@@ -62,21 +74,28 @@ def _receipt(report):
         _check_source(report)
         report = report["result"]
     if report.get("schema_version") == "molecular.reaction.v1" and report.get("status") == "partial":
-        raise ValueError("complete_molecular_analysis_required")
+        raise ValueError(_incomplete_reason(report, "complete_molecular_analysis_required"))
     # A cycle collection may contain other, unsuccessful cases. Only the
     # explicitly selected, complete run supplies energies.
     if report.get("schema_version") == "molecular.cycles.v1" and report.get("status") == "partial":
         _check_source({k: v for k, v in report.items() if k != "status"})
     else:
-        _check_source(report)
+        try:
+            _check_source(report)
+        except ValueError as exc:
+            if report.get("schema_version") == "molecular.reaction.v1":
+                raise ValueError(_incomplete_reason(report, str(exc))) from exc
+            raise
     return report
 
 
 def _cycle(report, case):
     matches = [run for run in report["runs"] if run["id"] == case]
-    if len(matches) != 1 or not report["analysis_id"] or matches[0]["status"] != "complete":
+    if len(matches) != 1 or not report["analysis_id"]:
         raise ValueError("one_complete_molecular_case_required")
     run = matches[0]
+    if run["status"] != "complete":
+        raise ValueError(_incomplete_reason(run, "one_complete_molecular_case_required"))
     energies = {}
     kinetic = []
     for row in run["reactions"]:

@@ -759,12 +759,34 @@ def _barrier_issues(node: JsonDict) -> list[str]:
     from chem_compute_campaign.free_energy_checks import reaction_source_layers
 
     layers = reaction_source_layers(node)
-    modes = [layer[key] for layer in layers for key in ("imaginary_modes", "imaginary_frequency_count")
-             if key in layer]
+    modes = [layer["imaginary_frequency_count"] for layer in layers if "imaginary_frequency_count" in layer]
     optimization = [layer[key] for layer in layers for key in ("optimization_completed", "optimization_converged")
                     if key in layer]
     paths = [layer["irc"] for layer in layers if "irc" in layer]
     issues = []
+    for layer in layers:
+        if layer.get("reason") == "explicit_single_point_source_required":
+            issues.append("explicit_single_point_source_required")
+        if "imaginary_modes" not in layer:
+            continue
+        if not (isinstance(layer["imaginary_modes"], list) and layer.get("stationary_identity")
+                and layer.get("sha256") and layer.get("frequencies_cm1")):
+            modes.append(layer["imaginary_modes"])
+            continue
+        # Native molecular conformers carry signed modes, not a count.
+        # The reader checks the stationary geometry before marking a row used.
+        from chem_compute_campaign.molecular_kinetics import _check_molecular_modes
+
+        try:
+            _check_molecular_modes(layer, saddle=True)
+        except ValueError:
+            modes.append(0)
+        else:
+            modes.append(1)
+        if layer.get("status") == "used":
+            optimization.append(True)
+        elif layer.get("reason") != "explicit_single_point_source_required":
+            issues.append("molecular_stationary_record_unverified")
     if any(type(n) is not int or n != 1 for n in modes) or any(
         layer.get("invalid_frequency_count") for layer in layers
     ):
