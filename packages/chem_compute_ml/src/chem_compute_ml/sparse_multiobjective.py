@@ -1304,6 +1304,61 @@ def _restore_contrast_csv(raw: JsonDict, audit: JsonDict, previous: JsonDict) ->
                  retained_source_sha256=retained, retained_count=len(retained))
 
 
+def _contrast_source_records(panel: JsonDict, source: tuple[CsvReference, bytes]) -> list[JsonDict]:
+    audit = panel["table_audit"]
+    keys, ids, layers = audit["column_keys"], audit["record_sample_ids"], panel["layers"]
+    first = layers[keys[0]]
+    method = first["target"]["source"]
+    declarations = {k: first[k] for k in ("reference", "settings_hash", "energy_kind", "fidelity")}
+    if source[0].expected_file_sha256 != audit["file_sha256"]:
+        raise ValueError("contrast_trace_requires_original_table")
+    kind = next((obs["label_evidence"]["kind"] for k in keys for obs in layers[k]["observations"]),
+                audit.get("label_kind"))
+    if not kind:
+        raise ValueError("contrast_trace_missing_label_kind")
+    table = ContrastCsv(**source[0].model_dump(), method=method, kind=kind, **declarations)
+    records, checked = _parse(
+        [Column.model_validate(c) for c in panel["features"]], table, source[1],
+        [Column.model_validate(layers[k]["target"]) for k in keys],
+    )
+    if checked["rows_sha256"] != audit["rows_sha256"] or [r["sample_id"] for r in records] != ids:
+        raise ValueError("contrast_trace_source_records_mismatch")
+    return records
+
+
+def _completion_sources(panel: JsonDict, plan: JsonDict, source: tuple[CsvReference, bytes]) -> JsonDict:
+    """Only the selected training records; a CSV digest cannot qualify a structure."""
+    audit = panel["table_audit"]
+    keys = audit["column_keys"]
+    records = _contrast_source_records(panel, source)
+    if _contrast_gaps(records, keys) != audit["missing_branches"]:
+        raise ValueError("contrast_completion_source_gap_mismatch")
+    selected = []
+    for item in plan["selected"]:
+        sid = item["sample_id"]
+        row = records[item["csv_record_number"] - 2]
+        if (row["sample_id"] != sid or row["split"] != "train" or sid not in panel["folds"]
+                or row["material_id"] != item["material_id"] or row["labels"] != item["label_columns"]
+                or any(row[k] != v for k, v in item["reaction_context"].items())
+                or not set(item["missing_layers"]) <= set(keys) - row["labels"].keys()):
+            raise ValueError("contrast_completion_source_identity_mismatch:" + sid)
+        selected.append(dict(
+            **{k: row[k] for k in ("sample_id", "element", "material_id", "parent_id", "source_sha256", "split")},
+            csv_record_number=item["csv_record_number"], group=panel["groups"][sid],
+            reaction_context=item["reaction_context"], known_labels_ev=row["labels"],
+            to_calculate=item["missing_layers"], cost=item["cost"],
+        ))
+    first = panel["layers"][keys[0]]
+    return dict(
+        panel_receipt_sha256=panel["receipt_sha256"], csv_sha256=audit["file_sha256"],
+        method=first["target"]["source"], **{k: first[k] for k in ("reference", "settings_hash", "energy_kind", "fidelity")},
+        selected_records=selected, structures_verified=False,
+        scope="Coverage handoff only. source_sha256 is declared, not a verified geometry. Supply the clean slab, "
+              "site and anchor mapping, adsorbate connectivity, coverage and constraints before modeling. "
+              "No authorization, reservation or new budget.",
+    )
+
+
 def _contrast_trace(panel: JsonDict, material: str, source: tuple[CsvReference, bytes] | None) -> JsonDict:
     """Project the saved evidence, never join an updated table to old predictions."""
     audit = panel.get("table_audit", {})
@@ -1336,19 +1391,7 @@ def _contrast_trace(panel: JsonDict, material: str, source: tuple[CsvReference, 
     method = first["target"]["source"]
     declarations = {k: first[k] for k in ("reference", "settings_hash", "energy_kind", "fidelity")}
     if source is not None:
-        if source[0].expected_file_sha256 != audit["file_sha256"]:
-            raise ValueError("contrast_trace_requires_original_table")
-        kind = next((obs["label_evidence"]["kind"] for k in keys for obs in layers[k]["observations"]),
-                    audit.get("label_kind"))
-        if not kind:
-            raise ValueError("contrast_trace_missing_label_kind")
-        table = ContrastCsv(**source[0].model_dump(), method=method, kind=kind, **declarations)
-        records, checked = _parse(
-            [Column.model_validate(c) for c in panel["features"]], table, source[1],
-            [Column.model_validate(layers[k]["target"]) for k in keys],
-        )
-        if checked["rows_sha256"] != audit["rows_sha256"] or [r["sample_id"] for r in records] != ids:
-            raise ValueError("contrast_trace_source_records_mismatch")
+        records = _contrast_source_records(panel, source)
         gaps = _contrast_gaps(records, keys)
         for row in rows:
             raw = records[row["csv_record_number"] - 2]
@@ -1784,6 +1827,8 @@ def review_sparse_panel(
         if "adsorption_sources" in plan:
             retained["adsorption_sources"] = plan["adsorption_sources"]
     completion = _contrast_completion(panel, completion_budget, compare_to) if completion_budget else None
+    if completion is not None and source is not None:
+        completion["selected_sources"] = _completion_sources(panel, completion, source)
     if completion is not None and compare_to is None and panel.get("energy_contrast", {}).get("rows") is not None:
         completion["direction_review"] = _direction_review(panel, completion)
     adsorption = None

@@ -645,6 +645,7 @@ def tools() -> list[ToolSpec]:
                 "total,spent,reserved} to review_only. Read contrast_completion.selected, potential_new_pairs "
                 "and potential_completed_facets. With one panel, direction_review compares forest and Ridge "
                 "directions for blank training pairs against degeneracy_ev and descriptive test errors. "
+                "Add pinned source_table to bind contrast_completion.selected_sources to original training rows, not geometry. "
                 "For opposite resolved signs only set contrast_completion_budget.priority=opposite_only."
                 " This replaces coverage using the same balance, one blank training pair per family;"
                 " check selected and in_challenge_plan. No split changes or validation claims."
@@ -1302,7 +1303,7 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                         content = None
                         if "source_table" in raw:
                             table_ref = CsvReference.model_validate(raw["source_table"])
-                            if not material:
+                            if not material and completion_budget is None:
                                 raise ValueError("contrast_trace_requires_material_and_original_table")
                             content = (table_ref, read_table(project, table_ref))
                         returns = None

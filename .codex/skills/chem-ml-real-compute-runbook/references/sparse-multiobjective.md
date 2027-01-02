@@ -199,6 +199,11 @@ rows 仅列可配对的记录：csv_record_number 从表头 1 起计，label_col
 **只够补两条时**：对已有 missing_branches 索引的配对 CSV 回执，用文首 review_only 和 previous_panel，
 另加 `"contrast_completion_budget":{"cost_unit":"covered_states","total":5,"spent":1,"reserved":2}`。
 查看 contrast_completion.selected 的 material_id、reaction_context.facet、sample_id 和 missing_layers。
+交给建模者时，在预算请求内另附原表 `source_table={csv_path,expected_file_sha256}`，不传 contrast_material_id。
+直接转交 `contrast_completion.selected_sources`：按原表及面板摘要查 selected_records 的 element、parent_id、
+晶面、位点和 known_labels_ev，只补 to_calculate；在途任务须先计入下述 task_receipts。
+structures_verified=false：表中 source_sha256 只是声明。建模前还需裸面结构、位点与锚点映射、吸附物连接、
+覆盖度及冻结约束；不从化学式或另一晶面推定。不是新预算或计算授权。
 一个缺列算一项；优先补完一行，每个训练连通组最多一行，同价按样本 ID；留出组不候选，两列均缺不拆包。
 potential_new_pairs 是可新增配对行数，potential_completed_facets 是可补齐所有缺行的材料与晶面组合数。
 只有回算可比且成功才有这些增益，不保证精度，不预留或提交。勿与四态复核 contrast_review_budget 混用。
