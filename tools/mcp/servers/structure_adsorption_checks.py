@@ -170,6 +170,34 @@ def _endpoint_reference(arguments: JsonDict, atom_count: int) -> JsonDict:
     return {"path": path, "target_indices": mapping}
 
 
+def _initial_frame(reference: bytes, atoms, mapping: list[int], pbc: list[bool]) -> JsonDict:
+    """Keep original POSCAR order and images for the aligned-validation initial pin."""
+    from chem_compute_ml.aligned_validation import digest
+
+    if not isinstance(pbc, list) or len(pbc) != 3 or not all(type(x) is bool for x in pbc):
+        raise ValueError("initial_frame_requires_explicit_pbc")
+    parsed = _parse_poscar_bytes(reference, allow_velocity_block=True)
+    initial = {
+        "geometry": {
+            "species": atoms.get_chemical_symbols(),
+            "positions_angstrom": atoms.positions.tolist(),
+            "cell_angstrom": atoms.cell.tolist(),
+            "pbc": pbc,
+        },
+        "active_mask": parsed["selective_flags"] or [[True] * 3 for _ in atoms],
+    }
+    # compare_reference checked a full bijection. Validation indexes by DFT (target)
+    # row, whereas target_indices indexes by initial row.
+    inverse = [0] * len(mapping)
+    for start, target in enumerate(mapping):
+        inverse[target] = start
+    return {
+        "initial": {**initial, "mask_basis": "direct"},
+        "initial_hash": digest(initial),
+        "initial_atom_map": inverse,
+    }
+
+
 def structure_adsorption_preflight(arguments: JsonDict) -> JsonDict:
     structure_path = Path(str(arguments["structure_path"])).resolve()
     source = None
@@ -438,6 +466,8 @@ def structure_adsorption_preflight(arguments: JsonDict) -> JsonDict:
                 initial_atoms = read(StringIO(reference_bytes.decode()), format="vasp")
                 if isinstance(initial_atoms, list):
                     raise ValueError("single_adsorption_reference_required")
+                if "initial_frame_pbc" in arguments:
+                    original_atoms = initial_atoms.copy()
                 initial_frame, _ = adsorption_measurement_frame(
                     {
                         "lattice": initial_atoms.cell.tolist(),
@@ -482,6 +512,11 @@ def structure_adsorption_preflight(arguments: JsonDict) -> JsonDict:
                     _contact_evidence(comparison["initial"], policy)
                     endpoint = classify_endpoint(comparison, reference_bytes, geometry, structure)
                     result["endpoint_identity"] = endpoint
+                    if "initial_frame_pbc" in arguments:
+                        result["initial_frame"] = _initial_frame(
+                            reference_bytes, original_atoms, comparison["target_indices"],
+                            arguments["initial_frame_pbc"],
+                        )
                     comparison["retain_original_label"] = endpoint["retain_original_label"]
                     problems.extend(endpoint["geometry_blockers"])
                     if endpoint["retain_original_label"] is not True:
@@ -569,6 +604,8 @@ def structure_adsorption_preflight(arguments: JsonDict) -> JsonDict:
     elif "reference" in arguments:
         result["problems"].append("reference_requires_adsorption_policy_and_groups")
         result["status"] = "invalid"
+    if "initial_frame_pbc" in arguments and "initial_frame" not in result:
+        result["initial_frame_unavailable"] = "requires_unambiguous_full_adsorption_reference"
     centering_policy = arguments.get("xy_centering_policy", "boundary_only")
     if centering_policy not in {"off", "boundary_only", "always"}:
         result["problems"].append("xy_centering_policy_invalid")

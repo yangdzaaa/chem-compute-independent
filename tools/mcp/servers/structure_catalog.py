@@ -90,6 +90,19 @@ def _fixed_layer_indices() -> JsonDict:
     }
 
 
+def _initial_frame_pbc() -> JsonDict:
+    return {
+        "type": "array", "items": {"type": "boolean"}, "minItems": 3, "maxItems": 3,
+        "description": (
+            "Explicit validation PBC, not inferred from the slab. With adsorption and a full "
+            "mapped reference, merge initial_frame (initial, initial_hash, initial_atom_map) "
+            "into a validation frame only when target order is DFT order. Zero-based "
+            "initial_atom_map[DFT index] gives reference POSCAR row. Direct masks; "
+            "initial_hash is not the file SHA. Supply ML atom_map separately."
+        ),
+    }
+
+
 def _candidate_manifest() -> JsonDict:
     return {
         "type": "string",
@@ -486,6 +499,7 @@ def geometry_tools(_handlers) -> list[ToolSpec]:
                 {
                     **adsorption_policy_schema_properties(),
                     "candidate_manifest_path": _candidate_manifest(),
+                    "initial_frame_pbc": _initial_frame_pbc(),
                     "adsorption": {"type": "object", "description": "Optional ASE metrics. Zero-based surface_indices, normal, layers, axis, site_A, ranges by sorted element pair (distance/radii sum), pair_ranges by sorted i-j, required_contacts as unique [adsorbate,slab] pairs, reference_coordinates. Supply fragments as ordered disjoint lists covering all adsorbate atoms for coadsorption. Review missing fragment partitions and uncontacted_fragments. molecule_count cannot exceed adsorbate atom count."},
                     "reference": {"type":"object","description":"Reference POSCAR/CONTCAR path and target_indices (zero-based target atom for each reference atom), optional clean_slab=true."},
                     "structure_path": {"type": "string"},
@@ -517,6 +531,7 @@ def geometry_tools(_handlers) -> list[ToolSpec]:
                 {
                     **adsorption_policy_schema_properties(),
                     "candidate_manifest_path": _candidate_manifest(),
+                    "initial_frame_pbc": _initial_frame_pbc(),
                     "adsorption": {"type": "object", "description": "Optional ASE metrics as for single preflight. fragments partitions adsorbate_indices by molecule. Positive symprec_A (optional positive slab_symprec_A) requests geometry groups within compatible roles, masks and records. Groups and skipped indices use original batch order. The same geometry may have both ok and review rows. Inspect endpoint_identity separately per row; grouping does not filter candidates or transfer energies."},
                     "fit_recheck": {
                         "type": "array", "minItems": 1, "items": {"type": "object"},

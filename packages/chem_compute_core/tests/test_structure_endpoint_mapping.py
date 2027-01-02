@@ -302,3 +302,52 @@ def test_same_bidentate_endpoint_different_initial_contacts(tmp_path):
         assert stale["invalid_paths"] == [paths[0]]
         assert "candidate_manifest_requires_unique_poscar_match" in str(stale["results"][0]["problems"])
         assert stale["results"][1] == moved
+
+
+def test_pinned_reference_keeps_unwrapped_images_and_inverts_target_rows(tmp_path):
+    from chem_compute_ml.aligned_validation import digest
+
+    build = _inputs(tmp_path)
+    slab = Path(build["slab_path"])
+    slab.write_text(slab.read_text().replace("3 3 4 T F F", "12.1 3 4 T F F"))
+    Path(build["adsorbate_path"]).write_text("2\nOH\nO 0 0 0\nH 0.8 0 0.6\n")
+    with _router(tmp_path) as run:
+        made = run("structure_build_adsorption_sites", build)
+        source = Path(made["candidates"][0]["path"])
+        start = read(source, format="vasp")
+        order = [1, 2, 0, 3, 4]
+        endpoint = start[order]
+        endpoint.wrap()
+        assert start.positions[4, 0] - endpoint.positions[4, 0] == pytest.approx(12)
+        target = tmp_path / "CONTCAR"
+        write(target, endpoint, format="vasp", direct=True)
+        tool = "structure_adsorption_batch_preflight"
+        args = _example(tool, "oh_endpoints", tmp_path)
+        args.update(
+            structure_paths=[str(target)],
+            reference=dict(path=str(source), target_indices=[2, 0, 1, 3, 4]),
+        )
+        assert "initial_frame" not in run(tool, args)["results"][0]
+        args["initial_frame_pbc"] = [True, True, False]
+        [row] = run(tool, args)["results"]
+        pin = row["initial_frame"]
+        assert pin["initial_atom_map"] == order
+        expected = dict(
+            geometry=dict(
+                species=start.get_chemical_symbols(),
+                positions_angstrom=start.positions.tolist(),
+                cell_angstrom=start.cell.tolist(),
+                pbc=args["initial_frame_pbc"],
+            ),
+            active_mask=[[True, False, False], [True] * 3, [False] * 3, [True] * 3, [True] * 3],
+        )
+        assert pin["initial"] == dict(expected, mask_basis="direct")
+        assert pin["initial_hash"] == digest(expected)
+        assert pin["initial_hash"] != row["endpoint_identity"]["reference_sha256"]
+        assert row["endpoint_identity"]["retain_original_label"] is True
+
+        # The wrong Cu assignment is ambiguous, not a validated initial pin.
+        args["reference"]["target_indices"] = [0, 2, 1, 3, 4]
+        [ambiguous] = run(tool, args)["results"]
+        assert ambiguous["reference_mapping_review"]["status"] == "ambiguous"
+        assert "initial_frame" not in ambiguous
