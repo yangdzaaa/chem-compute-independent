@@ -2579,6 +2579,8 @@ Discover `schema=external_kinetics_replay` and apply this fragment to the matchi
 
 将 `document` 交给 `visualization_scientific_plot` 先 save 再 export（format=csv）。`total` 是所有反应合计，不与分项相加；`R数字` 为零基编号。`production` 与 `consumption` 均为非负大小，`net` 保留符号。`not_retained` 的速率留空。气相体积源项不能和按表面积计的通量混合。
 
+旧图图例超出画布时，从原气相回执再调用 `cantera_rate_plot`，另存新文件，无需求解。新图用大空心菱形标出总值。相近分项可能在同一坐标上重叠，不能凭点数判断缺测或零值，查 CSV 的 `direction` 和 `net`。只有旧图档时可编辑图例字号后另存，勿覆盖原图。
+
 For a native Cantera surface calculation, discover the domain schema with a gated microkinetics handoff of `{"cantera_schema":"surface"}`, then pass `cantera_surface` as below. The built-in mechanism and phase names are allowlisted. The fixed gas state uses K, Pa and mole fractions summing to one. Interface production rates for both phases are in kmol m⁻² s⁻¹, and the coverage derivative is in s⁻¹. Read the requested transient times in `history`. With `steady_state=true`, the endpoint rates and coverage refer to the subsequent steady solve. The selectivity uses molar net gas production through the interface, for the named products only. A missing Cantera installation or an unknown bare mechanism name blocks the request. Correct the input or retry in a runtime with Cantera available. [Cantera 3.1 kinetics API](https://cantera.org/3.1/python/kinetics.html)
 
 ### 项目已有 Cantera 表面反应机理 YAML · 比较不同温度下 CO 和 CO2 的净生成速率

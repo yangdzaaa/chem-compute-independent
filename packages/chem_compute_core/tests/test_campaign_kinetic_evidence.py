@@ -2520,3 +2520,34 @@ def test_reopen_gas_steps_align_duplicate_equations_and_missing_ranks(run):
     run(dict(cantera_rate_plot=dict(prediction=record)), "inconsistent_cantera_gas_reaction_index")
     record["units"] = "kmol_m^-2_s^-1"
     run(dict(cantera_rate_plot=dict(prediction=record)), "inconsistent_cantera_gas_feed_record")
+
+
+def test_gas_plot_union_keeps_total_and_legend_visible():
+    pytest.importorskip("matplotlib")
+    from chem_compute_campaign.cantera_rate_plot import rate_plot
+    from chem_compute_core.scientific_plot import ScientificPlot
+    from chem_compute_core.scientific_plot_render import build_figure
+
+    # Two disjoint retained top tens, not a simulation.
+    def condition(t, start):
+        steps = [dict(reaction_index=i, equation=f"S{i} => H + P{i}", target_net_stoich=1,
+                      forward_rop=1, reverse_rop=0, production=1, consumption=0, net=1)
+                 for i in range(start, start + 10)]
+        return dict(temperature_k=t, production=11, consumption=0, net=11, native_net=11,
+                    within_thermo_range=True, roundoff_allowance=1e-12, omitted_count=10, contributions=steps)
+
+    record = dict(type="cantera_gas_instantaneous", units="kmol_m^-3_s^-1", phase="gri30",
+                  basis="independent_feed_TPX_not_steady_yield_or_rate_control",
+                  mechanism="gri30.yaml", mechanism_sha256="1"*64, cantera_version="fixture",
+                  target_species="H", pressure_pa=101325, gas_mole_fractions={"H2": .5, "O2": .5},
+                  temperatures_k=[1000, 2000], conditions=[condition(1000, 1), condition(2000, 11)])
+    document = ScientificPlot.model_validate(rate_plot(dict(prediction=record))["document"])
+    fig = build_figure(document)
+    fig.canvas.draw()
+    ax = fig.axes[0]
+    assert len(ax.lines) == len(ax.get_legend().get_texts()) == 21
+    legend = ax.get_legend().get_window_extent(fig.canvas.get_renderer())
+    assert ax.bbox.contains(*legend.min) and ax.bbox.contains(*legend.max)
+    assert len({(line.get_color(), line.get_marker()) for line in ax.lines}) == 21
+    assert list(ax.lines[0].get_ydata()) == [11, 11]
+    assert all(line.get_linestyle() == "None" and np.isnan(line.get_ydata()).sum() == 1 for line in ax.lines[1:])

@@ -875,6 +875,8 @@ class _GasPoint(_GasRates):
 
 def _gas_plot(prediction):
     """Align one feed receipt by reaction index, never by rank or equation text."""
+    from chem_compute_core.scientific_plot_render import SERIES_PALETTE
+
     from .cantera_flux import CanteraGasInput
 
     feed = CanteraGasInput.model_validate({k: prediction.get(k) for k in CanteraGasInput.model_fields})
@@ -913,7 +915,7 @@ def _gas_plot(prediction):
     identity = digest(prediction)
     datasets, reversals = [], []
     omitted = 0
-    unit = "kmol m^-3 s^-1"
+    unit = "kmol m⁻³ s⁻¹"
     for index in [None, *sorted(labels)]:
         points, sources = [], {}
         previous = None
@@ -937,14 +939,23 @@ def _gas_plot(prediction):
             sources[str(j)] = source
             previous = source["direction"]
         name = "total" if index is None else f"R{index}"
+        # Reserve the large open diamond for the total, even where points coincide.
+        cycle = len(datasets) // len(SERIES_PALETTE)
+        marker = "diamond" if index is None else ("circle", "square", "triangle")[cycle % 3]
         datasets.append(PlotDataset(
             dataset_id=name, label=name, x_unit="K", y_unit=unit, points=points,
-            style=PlotSeriesStyle(marker="circle"),
+            style=PlotSeriesStyle(marker=marker, marker_size_pt=12 if index is None else 8),
             source=PlotSource(engine="Cantera", output_origin="caller_supplied_prediction",
                               source_ref=dict(prediction_sha256=identity),
                               analysis_input_identity=dict(gas_feed=context), point_sources=sources,
                               data_note="Zero-based step indices. Missing is not zero. Total includes omitted steps.")))
+    # The union of two top-ten lists already clips the standard 22 pt legend.
+    style = PlotStyle(legend_position="center" if len(conditions) == 2 else "best")
+    page = style.page
+    height_pt = (page.height_mm - page.top_mm - page.bottom_mm) * 72 / 25.4
+    style.legend_font.size_pt = min(style.legend_font.size_pt, height_pt / (1.6 * len(datasets) + 2))
     plot = ScientificPlot(
+        style=style,
         figure_id="cantera-gas-" + digest([identity, context, {s.dataset_id: s.source.point_sources for s in datasets}])[:16],
         title=f"{feed.mechanism} | {feed.target_species} | initial feed at {feed.pressure_pa:g} Pa",
         kind="scatter", x_axis=PlotAxis(label="Temperature", unit="K"),
@@ -960,9 +971,11 @@ def _gas_csv_rows(document):
     context = first.analysis_input_identity["gas_feed"]
     identity = first.source_ref["prediction_sha256"]
     sources = {s.dataset_id: s.source.point_sources for s in document.datasets}
-    unit = "kmol m^-3 s^-1"
+    unit = document.y_axis.unit
+    if unit not in ("kmol m^-3 s^-1", "kmol m⁻³ s⁻¹"):
+        raise ValueError("inconsistent_cantera_gas_source")
     if (document.figure_id != "cantera-gas-" + digest([identity, context, sources])[:16]
-            or (document.x_axis.unit, document.y_axis.unit) != ("K", unit) or context["units"] != "kmol_m^-3_s^-1"):
+            or document.x_axis.unit != "K" or context["units"] != "kmol_m^-3_s^-1"):
         raise ValueError("inconsistent_cantera_gas_source")
     rows = []
     for series in document.datasets:
