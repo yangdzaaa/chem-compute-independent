@@ -1067,6 +1067,7 @@ def read_frames(
                             path,
                             segment.first_native_step or 0,
                             cursor=cursors.get("log"),
+                            audit=audit,
                             growing=growing,
                         ),
                         path,

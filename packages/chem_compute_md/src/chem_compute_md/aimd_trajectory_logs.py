@@ -52,7 +52,27 @@ def _log_lines(path, cursor, growing):
             yield raw.decode("utf-8"), start, offset
 
 
-def cp2k_log(path, initial_step, *, cursor=None, growing=False):
+def cp2k_optimization_termination(previous, line):
+    """Native stop markers describe the run, not SCF success or any particular frame."""
+    if previous == "multiple_runs" or not line.lstrip().startswith("*"):
+        return previous
+    marker = line.strip().strip("*").strip()
+    if marker == "MAXIMUM NUMBER OF OPTIMIZATION STEPS REACHED":
+        status = "step_limit"
+    elif marker == "GEOMETRY OPTIMIZATION NOT COMPLETED":
+        status = "not_completed"
+    elif marker == "GEOMETRY OPTIMIZATION COMPLETED":
+        status = "converged"
+    else:
+        return previous
+    if previous in ("unverified", status):
+        return status
+    if {previous, status} == {"not_completed", "step_limit"}:
+        return "step_limit"
+    return "conflicting_markers"
+
+
+def cp2k_log(path, initial_step, *, cursor=None, growing=False, audit=None):
     """Use a single QS evaluation whose energy independently agrees with the MD footer."""
     step, time, status, evaluation, forces, in_forces = None, None, None, None, [], False
     run_type = cursor.get("run_type") if cursor else None
@@ -62,7 +82,17 @@ def cp2k_log(path, initial_step, *, cursor=None, growing=False):
     optimization_evaluations = 0
     single_point = {"ENERGY", "ENERGY_FORCE"}
     for line, _, end in _log_lines(path, cursor, growing):
+        if audit is not None and run_type == "GEO_OPT" and not growing:
+            audit["cp2k_optimization_termination"] = cp2k_optimization_termination(
+                audit["cp2k_optimization_termination"], line
+            )
         if match := _CP_RUN_TYPE.match(line):
+            if audit is not None and not growing and (
+                match[1].upper() == "GEO_OPT" or "cp2k_optimization_termination" in audit
+            ):
+                audit["cp2k_optimization_termination"] = (
+                    "unverified" if run_type is None else "multiple_runs"
+                )
             new_type = match[1].upper()
             if run_type is not None and (run_type in single_point or new_type in single_point):
                 raise ValueError("CP2K log contains multiple runs; split single-point outputs")

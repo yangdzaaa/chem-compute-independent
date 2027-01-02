@@ -417,6 +417,8 @@ def read_aimd_frame(connection: sqlite3.Connection, step: int, *, review_forces=
                 force_to_ev_per_angstrom=1.0 if unit == "eV/angstrom"
                 else conversion["energy_to_ev"] / conversion["bohr_to_angstrom"],
             )
+    if stop := audit.get("companions", {}).get("cp2k_optimization_termination"):
+        frame["source_optimization_termination"] = stop
     pwscf = audit.get("companions", {}).get("pwscf", {})
     if pwscf:
         frame["qe_upf_review"] = pwscf.get("qe_upf_review", {"check": "unbound"})

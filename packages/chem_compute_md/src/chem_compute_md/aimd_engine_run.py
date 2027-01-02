@@ -9,7 +9,7 @@ from .aimd_cp2k_input import thermostat_matches
 from .aimd_pwscf import _DYNAMICS, _START, _VERSION, KPointReview, record_smearing, smearing_review
 from .aimd_pwscf import input_evidence as qe_input
 from .aimd_trajectory import _fingerprint, _receipt
-from .aimd_trajectory_logs import _CP_RUN_TYPE, _CP_STEP
+from .aimd_trajectory_logs import _CP_RUN_TYPE, _CP_STEP, cp2k_optimization_termination
 
 _LOG_WINDOW = 256 * 1024
 _CP2K_VERSION = re.compile(r"^\s*CP2K\|\s+version string:\s+CP2K version\s+(\S+)")
@@ -70,10 +70,7 @@ def _log_evidence(engine, head, tail=None, *, review=None):
                     thermostat_type = match[1].strip()
                 error_seen |= "[ABORT]" in signal
                 terminated |= bool(_CP2K_ENDED.match(signal))
-                if "GEOMETRY OPTIMIZATION COMPLETED" in signal and signal.startswith("*"):
-                    optimization = "converged"
-                if "MAXIMUM NUMBER OF OPTIMIZATION STEPS REACHED" in signal and signal.startswith("*"):
-                    optimization = "step_limit"
+                optimization = cp2k_optimization_termination(optimization, signal)
                 continue
             if review is not None:
                 review.record(line)

@@ -4508,3 +4508,49 @@ def test_reopened_training_keeps_each_cp2k_conversion_and_atom_map(tmp_path):
             assert "provenance disagrees" in denied["result"]["message"]
 
     asyncio.run(run())
+
+
+def test_cp2k_geo_opt_stop_is_not_frame_scf_or_a_single_point(tmp_path):
+    deck = tmp_path / "aimd.in"
+    deck.write_text("&GLOBAL\n  RUN_TYPE GEO_OPT\n&END GLOBAL\n")
+    xyz = tmp_path / "pos.xyz"
+    _cp2k(xyz, [0])
+    failed = " *** GEOMETRY OPTIMIZATION NOT COMPLETED ***\n"
+    limit = " *** MAXIMUM NUMBER OF OPTIMIZATION STEPS REACHED ***\n"
+    success = " *** GEOMETRY OPTIMIZATION COMPLETED ***\n"
+
+    async def run():
+        async with _router(tmp_path) as client:
+            for index, (ending, expected) in enumerate([
+                (failed, "not_completed"), (failed + limit, "step_limit"),
+                (limit + failed, "step_limit"), (success, "converged"),
+                (failed + success, "conflicting_markers"),
+            ]):
+                log = tmp_path / f"opt-{index}.out"
+                log.write_text(
+                    " CP2K| version string: CP2K version 2025.1\n GLOBAL| Run type GEO_OPT\n"
+                    " OPTIMIZATION STEP: 0\n *** SCF run converged ***\n"
+                    " ENERGY| Total FORCE_EVAL ( QS ) energy [hartree] -2\n"
+                    " ATOMIC FORCES in [a.u.]\n 1 1 H 0.01 0 0\n SUM OF ATOMIC FORCES\n"
+                    + ending + " PROGRAM ENDED AT 00:00\n"
+                )
+                inspected = _ok(await _call(
+                    client, tmp_path, "inspect_engine_run", engine="cp2k",
+                    input_path=deck.name, output_path=log.name, log_mode="full",
+                ))["log"]
+                assert inspected["state"] == "termination_seen" and inspected["exit_code"] is None
+                assert inspected["optimization_termination"] == expected
+                store = log.with_suffix(".db").name
+                source = _segment(xyz, last=0, log_path=log.name, input_path=deck.name)
+                _ok(await _call(client, tmp_path, "ingest", execute=True, store_path=store, segments=[source]))
+                frame = _ok(await _call(client, tmp_path, "frame", store_path=store, step=0))
+                assert frame["source_optimization_termination"] == expected
+                assert frame["source_calculation_mode"] == "ionic_steps"
+                assert frame["scf"] == "converged" and frame["forces_ev_per_angstrom"]
+                assert frame["artifacts"]["log_path"]["sha256"] == inspected["whole_file_sha256"]
+                label = await _call(client, tmp_path, "label", store_path=store,
+                                    frame_id="a"*64, label_step=0, energy_kind="potential_ev",
+                                    source_to_label_atom_index=[0])
+                assert "single-point" in label["result"]["message"]
+
+    asyncio.run(run())
