@@ -57,6 +57,7 @@ def project_task_tools(executor: Any, *, facade: Any=None) -> Any:
             "chem_compute_project_tasks",
             "VASP 没收敛是否值得续算: recovery_children。"
             "计算中断后补哪些文件用 vasp_evidence 分查结构、力、能量和电子检查点。昨天收回的结果查 result_window。"
+            "PySCF 单点复用: view=results 配 pyscf_reuse 核对几何、方法、基组、电荷和自旋, 不重算或验收。"
             "PySCF 单点原件: 原始日志是否还在、原文件是否变动须另查。"
             "Is my original PySCF single-point output file still available? See fields for a separate check. "
             "The saved log identity is not a live check. "
@@ -75,6 +76,22 @@ def project_task_tools(executor: Any, *, facade: Any=None) -> Any:
                     "task_id": {"type": "string", "minLength": 1},
                     "record_ref": {"type": "string"},
                     "view": {"type": "string", "enum": ["summary", "results", "full", "history", "compact", "annotate", "export", "layout", "organize"]},
+                    "pyscf_reuse": {
+                        **object_schema({
+                            "atom": {"type": "array", "minItems": 1,
+                                     "items": {"type": "array", "minItems": 2, "maxItems": 2}},
+                            "unit": {"enum": ["Angstrom"]},
+                            "charge": {"type": "integer"},
+                            "spin": {"type": "integer", "description": "2S, not multiplicity."},
+                            **{k: {"type": "string", "pattern": r"\S"} for k in
+                               ("method", "xc", "basis", "medium", "grid")},
+                        }),
+                        "minProperties": 1,
+                        "description": "Read-only results comparison for a PySCF task_id, record_ref or engine=pyscf. "
+                                       "Supply proposed settings: atom=[[symbol,[x,y,z]],...] in original order "
+                                       "with unit=Angstrom, charge, spin, method (e.g. RKS), xc, basis. "
+                                       "A partial match never proves identical conditions or scientific acceptance.",
+                    },
                     "task_ids": {"type":"array", "minItems":1, "maxItems":100, "uniqueItems":True,
                                  "items":{"type":"string","minLength":1},
                                  "description":"Ordered subset for summary, results or full. Missing records remain explicit. Omit limit/cursor."},

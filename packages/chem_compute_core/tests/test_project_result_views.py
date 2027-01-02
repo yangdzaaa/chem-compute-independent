@@ -982,6 +982,27 @@ converged SCF energy = -75.22
     assert card["output_origin"] == "local_import" and not card["job_ids"]
     assert card["assessment_status"] == "not_evaluated" and card["metrics"]["energy_hartree"] == -75.22
     assert card["metrics"]["reported_process_wall_seconds"] == seconds
+    assert "pyscf_reuse" not in card
+    if seconds is None:
+        plan = dict(fragment, method="rks", xc="pbe", basis="STO-3G", medium="gas", grid="3")
+        first = invoke("tasks", view="results", pyscf_reuse=plan, fields=["metrics"])
+        review = first["task"]["pyscf_reuse"]
+        assert review["status"] == "review_candidate" and not review["can_promote_to_success"]
+        assert review["matched"] == ["atom", "charge", "spin", "method", "xc", "basis"]
+        assert review["unknown"] == ["medium", "grid"]
+        assert first["task"]["analysis_id"] == card["analysis_id"]
+        for variant in (dict(atom=fragment["atom"][::-1]), dict(basis="def2-SVP"),
+                        dict(method="UKS", spin=1, charge=1), dict(xc="PBE0")):
+            item = invoke("tasks", view="results", fields=["metrics"], if_task_version=first["task_version"],
+                          pyscf_reuse={**plan, **variant})["task"]
+            assert item["pyscf_reuse"]["status"] == "conflict"
+            assert set(item["pyscf_reuse"]["conflicts"]) == set(variant)
+        partial = invoke("tasks", view="results", pyscf_reuse={"basis": "sto-3g"})["task"]
+        assert partial["pyscf_reuse"]["status"] == "incomplete"
+        assert "atom" in partial["pyscf_reuse"]["unknown"]
+        assert invoke("tasks", view="results", pyscf_reuse={"atom": fragment["atom"]})["status"] == "blocked"
+        assert invoke("tasks", view="results", pyscf_reuse=plan, execute=True)["status"] == "blocked"
+        assert invoke("tasks", view="results")["task"] == card
     log.write_text("replaced")
     saved = invoke("tasks", view="full")["task"]
     assert not saved.get("calculation_id") and saved["output_identity"]["water.log"]["sha256"] == sha
@@ -997,7 +1018,7 @@ converged SCF energy = -75.22
 def test_discover_saved_pyscf_source_without_claiming_a_live_check(project):
     server, _ = project
     search = server.chem_compute_list_tools
-    for query in ("上次的 PySCF 单点原件", "PySCF 单点的原始日志还在吗\uff1f",
+    for query in ("PySCF 单点复用", "上次的 PySCF 单点原件", "PySCF 单点的原始日志还在吗\uff1f",
                   "我上次的水单点对应的原文件还在吗\uff1f", "check my original PySCF single-point log",
                   "PySCF single point output file", "Is my PySCF log still available?"):
         card = search(dict(query=query, detail="index"))["tools"][0]

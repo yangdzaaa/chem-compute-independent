@@ -146,6 +146,35 @@ def _submission_stamp(arguments: dict[str, Any], record: dict[str, Any], clock: 
     return None
 
 
+def _pyscf_reuse(record: dict[str, Any], plan: dict[str, Any]) -> dict[str, Any]:
+    """Compare only values actually bound to the selected local observation."""
+    receipt = _store._bound_analysis(record) or {}
+    data = receipt.get("analysis_result") or {}
+    if (receipt.get("output_origin") != "local_import" or data.get("printed_input_check") != "matched"
+            or data.get("energy_scope") != "external_converged_scf"):
+        return {"status": "unavailable", "reason": "no_bound_external_scf_observation"}
+    fragment = data.get("pyscf_fragment") or {}
+    model = data.get("printed_model") or {}
+    matched, conflicts, unknown = [], [], []
+    for key in ("atom", "charge", "spin", "method", "xc", "basis"):
+        actual = (fragment if key in {"atom", "charge", "spin"} else model).get(key)
+        intended = plan.get(key)
+        if actual is None or intended is None or (key == "atom" and fragment.get("unit") != "Angstrom"):
+            unknown.append(key)
+            continue
+        if key in {"method", "xc", "basis"}:
+            actual, intended = actual.casefold(), intended.strip().casefold()
+        (matched if actual == intended else conflicts).append(key)
+    # Even a matching SCF record does not bind the environment or integration grid.
+    status = "conflict" if conflicts else "incomplete" if unknown else "review_candidate"
+    return {
+        "status": status, "matched": matched, "conflicts": conflicts, "unknown": [*unknown, "medium", "grid"],
+        "scope": "saved_external_observation_only", "source_rechecked": False, "can_promote_to_success": False,
+        "next_step": ("条件不符。仅作历史对照, 不用旧能量代表新条件。" if conflicts else
+                      "仅复查历史读数。核实未记录或未指定条件后再判断能否沿用。"),
+    }
+
+
 def scheduler_accounting_format(fields: str) -> str:
     """Request optional columns only when the target's sacct advertises them."""
     requested = " ".join(SLURM_ACCOUNTING_IDENTITY)
@@ -465,6 +494,18 @@ class _ProjectTaskActions:
 
     def listing(self, arguments: dict[str, Any]) -> Any:
         view = arguments.get("view", "summary")
+        plan = arguments.get("pyscf_reuse")
+        if plan is not None:
+            if (view != "results" or arguments.get("execute") or arguments.get("engine", "pyscf") != "pyscf"
+                    or not (arguments.get("task_id") or arguments.get("record_ref") or arguments.get("engine"))):
+                return self.blocked("pyscf_reuse_requires_scoped_read_only_results")
+            arguments = {**arguments, "engine": "pyscf"}
+            if "atom" in plan and (plan.get("unit") != "Angstrom" or not all(
+                    isinstance(pair, list) and len(pair) == 2 and isinstance(pair[0], str)
+                    and isinstance(pair[1], list) and len(pair[1]) == 3
+                    and all(type(x) in (int, float) and abs(x) < float("inf") for x in pair[1])
+                    for pair in plan["atom"])):
+                return self.blocked("pyscf_reuse_requires_ordered_angstrom_coordinates")
         compare = "seen_result_refs" in arguments
         if compare and view != "results":
             return self.blocked("seen_result_refs_require_results")
@@ -510,6 +551,8 @@ class _ProjectTaskActions:
         def project_fields(row: dict[str, Any]) -> dict[str, Any]:
             if fields := arguments.get("fields"):
                 guards = _TASK_FIELD_GUARDS | {"result_comparison"} if compare else _TASK_FIELD_GUARDS
+                if plan is not None:
+                    guards = guards | {"pyscf_reuse", "task_record_ref", "analysis_id", "output_origin"}
                 if "result_window" in arguments or "result_refs" in arguments:
                     guards = guards | {"task_record_ref", "recorded_at_ns", "last_action", "last_status",
                                        "analysis_status", "recorded_next_action", "target", "engine"}
@@ -526,6 +569,8 @@ class _ProjectTaskActions:
                 record = _store.current_submission_snapshot(arguments, record)
             if view == "results" or "result_refs" in arguments:
                 row = recorded_result_card(record, include_next_call=include_call and not historical)
+                if plan is not None:
+                    row["pyscf_reuse"] = _pyscf_reuse(record, plan)
                 # A shared summary must identify the recorded bytes without
                 # opening today's files or exposing local source directories.
                 if view == "export" or include_outputs:
@@ -613,7 +658,7 @@ class _ProjectTaskActions:
                 result["selection"].update(submission_window=window, unverified_submission_time_task_ids=missing_times)
         scope = {k: arguments[k] for k in (
             "review_filter", "job_ids", "target", "result_window", "result_refs", "seen_result_refs",
-            "project_root", "task_id", "task_ids", "record_ref", "engine", "cursor", "limit", "fields"
+            "project_root", "task_id", "task_ids", "record_ref", "engine", "cursor", "limit", "fields", "pyscf_reuse"
         ) if k in arguments}
         version = hashlib.sha256(json.dumps(
             [scope, view, revisions, result], ensure_ascii=False, sort_keys=True, separators=(",", ":")
