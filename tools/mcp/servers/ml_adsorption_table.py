@@ -143,6 +143,8 @@ def _read_evidence(path: Path, *, relaxation: bool, expected_poscar: bytes | Non
     # non-spectral method and convergence checks from electronic_adsorption.
     run.tdos = None
     evidence = method(run)
+    if evidence["parameter_sources"].get("ENCUT") == "incar.ENCUT":
+        raise _RunIssue("missing_executed_ENCUT")
     evidence["method_issues"] = [i for i in evidence["method_issues"] if i != "dos_fermi_missing"]
     return dict(
         **energy(run), **evidence, **(_relaxation(run) if relaxation else {}), symbols=run.atomic_symbols, fractional=run.final_structure.frac_coords.tolist(),
@@ -261,6 +263,18 @@ def _write_table(rows: list[JsonDict], train: list[JsonDict], features: list[Col
     return dict(format="csv", media_type="text/csv", content=content, sha256=sha256(content.encode()).hexdigest())
 
 
+def _slab_offsets(grid: list[Any]) -> list[float]:
+    """Use the adsorption review's centering convention on the XML mesh."""
+    from chem_compute_vasp.adsorption_method import energy_settings
+    from chem_compute_vasp.execution_settings import XmlSettings
+
+    center, mesh, shift = grid
+    if len(mesh) != 3 or any(n <= 0 or int(n) != n for n in mesh):
+        raise ValueError("invalid_slab_mesh")
+    xml = dict(adsorption_grid=dict(centering=center, divisions=mesh, usershift=shift))
+    return list(energy_settings("", XmlSettings(), xml)["offsets"])
+
+
 def _cell_formula(symbols: list[str]) -> str:
     """Unreduced composition in first-occurrence order, not a bonding assignment."""
     return "".join(k + (str(n) if n != 1 else "") for k, n in Counter(symbols).items())
@@ -332,6 +346,7 @@ def adsorption_table(
     strains: list[float] = []
     observed: list[JsonDict] = []
     substrate_rows: dict[str, JsonDict] = {}
+    equivalent_grids: dict[str, JsonDict] = {}
     materials_by_element: dict[str, set[str]] = {}
     train: list[JsonDict] = []
     sources: set[str] = set()
@@ -350,7 +365,16 @@ def adsorption_table(
         ads = read(ref, "adsorbed")
         clean = read(pair.clean, "clean")
         try:
-            value = delta(ads, clean, term, {"species": spec.species})
+            # Compare effective sampling, not just Gamma versus Monkhorst names.
+            # Keep both original XML settings; only adapt the difference checker input.
+            a, b = ads["method"]["kpoints"], clean["method"]["kpoints"]
+            comparable = clean
+            if a and b and a != b and a[1] == b[1]:
+                x, y = _slab_offsets(a), _slab_offsets(b)
+                if all(abs(math.remainder(i - j, 1)) <= 1e-8 for i, j in zip(x, y, strict=True)):
+                    equivalent_grids[key] = dict(adsorbed=a, clean=b, adsorbed_offsets=x, clean_offsets=y)
+                    comparable = dict(clean, method=dict(clean["method"], kpoints=a))
+            value = delta(ads, comparable, term, {"species": spec.species})
         except ValueError as exc:
             raise ValueError(f"{key}:{exc}") from exc
         indices = {i - 1 for i in pair.atoms_1based}
@@ -463,6 +487,7 @@ def adsorption_table(
                        features=[c.model_dump() for c in spec.features], seed=spec.seed, folds=spec.folds)
         GroupedRegression.model_validate(request)
     return dict(
+        equivalent_slab_grids=equivalent_grids,
         substrate_audit=dict(
             by_sample=substrate_rows, unary_elements=sorted(materials_by_element),
             fragmented_material_ids={k: sorted(v) for k, v in materials_by_element.items() if len(v) > 1},

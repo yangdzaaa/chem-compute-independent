@@ -319,3 +319,38 @@ def test_explicit_half_hydrogen_is_per_cell_not_per_molecule(
     pair = ml(query)["receipt"]["rows"][0]
     assert pair["isolated_ev"] == -8 and pair["delta_e_ev"] == 3
     assert pair["delta_e_ev_unit"] == "eV/cell"
+
+
+def test_static_energy_roles_require_executed_cutoff_and_equivalent_slab_grid(
+    workflow: tuple[Path, Invoke, Invoke, Invoke], monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    root, ml, _, _ = workflow
+    request = _case(root, monkeypatch)
+    pins = [request["isolated"], *(pair[role] for pair in request["samples"].values()
+                                   for role in ("clean", "adsorbed"))]
+    originals = {p["path"]: (root / p["path"]).read_text() for p in pins}
+
+    def update(pin: JsonDict, n: int, center: str = "Gamma", *, echoed: bool = False) -> None:
+        path = root / pin["path"]
+        text = originals[pin["path"]].replace('param="Gamma"', f'param="{center}"')
+        text = text.replace('name="divisions">1 1 1', f'name="divisions">{n} {n} 1')
+        if echoed:
+            text = text.replace('<i type="int" name="ENMAX">450</i>', "").replace(
+                "<incar/>", '<incar><i type="int" name="ENCUT">450</i></incar>',
+            )
+        path.write_text(text)
+        pin["source_sha256"] = sha256(path.read_bytes()).hexdigest()
+
+    clean = request["samples"]["003"]["clean"]
+    for n in (3, 4):
+        for pin in pins[1:]:
+            update(pin, n)
+        update(clean, n, "Monkhorst-Pack")
+        result = ml(request)
+        if n == 3:
+            assert result["receipt"]["equivalent_slab_grids"]["003"]["clean_offsets"] == [0, 0, 0]
+            assert result["receipt"]["regression_request"] and not result["training_executed"]
+        else:
+            assert "clean_method_mismatch:kpoints" in result["message"]
+    update(clean, 4, echoed=True)
+    assert "missing_executed_ENCUT" in ml(request)["message"]

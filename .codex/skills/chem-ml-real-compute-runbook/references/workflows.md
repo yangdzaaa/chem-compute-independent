@@ -415,6 +415,9 @@ request["additional_batches"].append({**source, "labels": new_labels})
   本例按每胞一份显式孤立参考计量，`species` 顺序对应吸附体系 `atoms_1based`；
   用 Vasprun.final_energy 算 **吸附体系 − 固定空基底 − 孤立参考**（eV/胞），不是自由能、
   逐原子能或活性。不同参考/计量、晶面、位点、覆盖度或方法要分批。
+  三方 ENCUT 均须来自各自 XML 的 parameters（ENCUT 或 ENMAX），不能仅凭 INCAR 回显。
+  空板和吸附板要求相同网格及有效偏移。只因中心写法不同但等价时（例如奇数网格未偏移的 Γ 与 Monkhorst），
+  查 equivalent_slab_grids 保留的两套原设置。这里只查 XML 声明的自动网格，不证明采样收敛或核实 OUTCAR。
   孤立物可用不同的胞、k 点和自旋。去掉指定原子后要求与空基底周期几何等价，
   不适用于独立弛豫的空基底。位点、覆盖度、母体和描述符来源仍需人工核实。
 - 可否交训练：先按 sample_id 对照 `substrate_audit.by_sample` 与 rows。clean_formula 仅取裸基底 XML，
