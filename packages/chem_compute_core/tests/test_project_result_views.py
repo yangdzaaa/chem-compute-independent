@@ -1175,10 +1175,20 @@ def test_clean_static_lookup_uses_project_pins_and_effective_offsets(project):
     assert not changed["retry_permitted"] and not (root / "dry").exists()
 
 
-def test_site_choice_keeps_job_collection_query_separate_from_requeued_attempt(project, monkeypatch):
+@pytest.mark.parametrize("saved", [False, True])
+def test_site_choice_keeps_job_collection_query_separate_from_requeued_attempt(project, monkeypatch, saved):
+    import hashlib
+
     from chem_compute_ops.project_task_store import latest_task, save_task_event
 
-    _, base = project
+    server, base = project
+    source = Path(base["project_root"]) / "a" / "OUTCAR"
+    digest = hashlib.sha256(source.read_bytes()).hexdigest() if saved else "f" * 64
+    size = source.stat().st_size if saved else 120
+    transfer = dict(local_dir=str(source.parent), artifacts=[dict(
+        name="OUTCAR", local_path=str(source), remote_path="/validation/sample/OUTCAR",
+        local_sha256=digest, remote_sha256=digest, size=size,
+    )]) if saved else {}
     monkeypatch.delenv("CHEM_COMPUTE_TASK_AUTHORITY_DSN", raising=False)
     records = {}
     for site in ("north", "south"):
@@ -1189,10 +1199,10 @@ def test_site_choice_keeps_job_collection_query_separate_from_requeued_attempt(p
                                                             scheduler_terminal_confirmed=True))
         save_task_event(args, action="collect", result=dict(
             task_id=args["task_id"], status="partial", collection_status="partial", output_origin="collected",
-            output_identity={"OUTCAR": {"sha256": "f" * 64, "bytes": 120}},
+            output_identity={"OUTCAR": {"sha256": digest, "bytes": size}},
             vasp_collection=dict(remote_workdir=args["remote_workdir"], expected=["OUTCAR", "CONTCAR", "vasprun.xml"],
                                  collection_status="failed", transfer_summary={"received_files": 1},
-                                 missing=["CONTCAR"], unverified=["vasprun.xml"]),
+                                 missing=["CONTCAR"], unverified=["vasprun.xml"], **transfer),
         ))
         if site == "south":
             stamp = "2035-06-11T01:00:00"
@@ -1226,6 +1236,29 @@ def test_site_choice_keeps_job_collection_query_separate_from_requeued_attempt(p
         assert scope["without_recorded_identity"] == ["CONTCAR", "vasprun.xml"]
         assert scope["missing"] == ["CONTCAR"] and scope["unverified"] == ["vasprun.xml"]
         assert rows["south"]["next_action"] == "monitor" and not rows["south"].get("review", {}).get("collection")
+
+        def inspect(site):
+            selected = choices[site]
+            options = dict(selected["arguments"], fields=scope["inspect_fields"])
+            return call_mcp_tool(process, selected["tool"], options, next(seq))["tasks"][0]
+
+        seq = iter(range(7, 15))
+        assert inspect("south")["local_outcar"]["status"] == "verify_allocation_first"
+        row = inspect("north")
+        assert row["collection_repair"]["collection"] == scope
+        hint = row["local_outcar"]
+        if saved:
+            assert hint["status"] == "file_matches_at_lookup", hint
+            assert hint["next_call"]["arguments"] == {"path": str(source)}
+            result = server.chem_compute_call_tool(hint["next_call"])["result"]
+            assert result["source_sha256"] == hint["expected_source_sha256"] == digest
+            assert result["total_energy_ev"] == pytest.approx(-12.3456)
+            source.write_bytes(source.read_bytes() + b"\n")
+            assert "next_call" not in inspect("north")["local_outcar"]
+            source.unlink()
+            assert "next_call" not in inspect("north")["local_outcar"]
+        else:
+            assert hint == {"status": "local_binding_unverified"}
         for site, (args, event) in records.items():
             assert "next_call" not in rows[site] and latest_task(args)["event_id"] == event
     finally:

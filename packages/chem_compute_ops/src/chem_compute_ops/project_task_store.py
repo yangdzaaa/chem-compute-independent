@@ -932,6 +932,8 @@ def _task_review(record: JsonDict, bound: JsonDict | None, *, replay: bool = Fal
         }
     if collection := matching_vasp_collection(record):
         details = review.setdefault("collection", {})
+        if "partial_collection" in flags:
+            details["inspect_fields"] = ["local_outcar", "collection_repair"]
         for field in ("transfer_summary", "missing", "unverified", "empty"):
             if field in collection:
                 details[field] = collection[field]
@@ -1326,6 +1328,64 @@ def _matches_retained_collection(record: JsonDict) -> bool:
     ):
         return False
     return record["calculation_id"] == _calculation_id(record) and matches_retained_manifest(retained, identity)
+
+
+def local_outcar_review(record: JsonDict, card: JsonDict) -> JsonDict:
+    """Recheck one transfer, never scan a workdir or assume the whole receipt is valid."""
+    from chem_compute_ops.output_identity import collected_file_identity
+
+    if card["next_action"] in {"monitor", "reconcile"} or not record.get("scheduler_terminal_confirmed"):
+        return {"status": "verify_allocation_first"}
+    collection = matching_vasp_collection(record)
+    unavailable = {"status": "local_binding_unverified"}
+    if (not collection or "OUTCAR" not in (collection.get("expected") or [])
+            or not isinstance(collection.get("local_dir"), str) or not collection["local_dir"]
+            or not isinstance(collection.get("artifacts"), list)
+            or any("OUTCAR" in collection.get(k, []) for k in ("missing", "unverified", "empty"))):
+        return unavailable
+    rows = [a for a in collection["artifacts"] if isinstance(a, dict) and a.get("name") == "OUTCAR"]
+    if len(rows) != 1:
+        return unavailable
+    pin = safe_file_identity(record.get("output_identity")).get("OUTCAR")
+    if not record.get("output_identity"):
+        # A non-resumable transfer can lack byte counters on the transfer
+        # itself. Require the verified artifact and both hashes. This is
+        # only diagnostic, never a restart pin or a published result.
+        transfers = collection.get("transfers")
+        if not isinstance(transfers, list) or not interrupted_vasp_analysis(record):
+            return unavailable
+        sent = [t for t in transfers if isinstance(t, dict) and t.get("name") == "OUTCAR"]
+        artifact = rows[0]
+        digest, size = artifact.get("local_sha256"), artifact.get("size")
+        if (len(sent) != 1 or sent[0].get("verified") is not True or sent[0].get("status") != "completed"
+                or not digest or artifact.get("remote_sha256") != digest
+                or sent[0].get("source_sha256", digest) != digest
+                or sent[0].get("expected_bytes", size) != size or sent[0].get("bytes_present", size) != size
+                or artifact.get("remote_path") != str(PurePosixPath(collection["remote_workdir"]) / "OUTCAR")):
+            return unavailable
+        pin = {"sha256": digest, "bytes": size}
+    if not pin or not pin["bytes"]:
+        return unavailable
+    root = Path(record["project_root"])
+    local = root / collection["local_dir"]
+    if not local.is_relative_to(root) or ".." in local.parts:
+        return unavailable
+    try:
+        assert_no_reparse_path(root, local / "OUTCAR")
+        checked = collected_file_identity(
+            dict(collection, artifacts=rows, expected=["OUTCAR"]), project_root=root,
+        )
+    except (OSError, RuntimeError, ValueError):
+        return {"status": "local_file_unverified"}
+    if checked.get("OUTCAR") != pin:
+        return unavailable
+    return {
+        "status": "file_matches_at_lookup", "expected_source_sha256": pin["sha256"],
+        "next_call": {"server": "vasp", "tool": "vasp_parse_outcar_summary",
+                      "arguments": {"path": str(local / "OUTCAR")}},
+        "scope": "Only read total_energy_ev (TOTEN) if source_sha256 still matches. "
+                 "Diagnostic only; not convergence, complete collection or acceptance.",
+    }
 
 
 def collection_repair_preview(record: JsonDict, card: JsonDict, mode: str) -> JsonDict:

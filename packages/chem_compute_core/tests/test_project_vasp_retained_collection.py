@@ -1444,6 +1444,10 @@ def test_reopen_jobs_after_source_resolution_timeout(retained_case, monkeypatch)
     assert call["arguments"]["expected_allocation_sha256"]
     repair_query = dict(query, job_ids=["405"], fields=["collection_repair"])
     partial, = invoke(card["name"], repair_query)["tasks"]
+    evidence, = invoke(card["name"], dict(repair_query, fields=["local_outcar"]))["tasks"]
+    local = evidence["local_outcar"]
+    assert local["status"] == "file_matches_at_lookup", local
+    assert local["expected_source_sha256"] == hashlib.sha256(data["OUTCAR"]).hexdigest()
     repair_hint = partial["collection_repair"]
     assert repair_hint["collection"]["unverified"] == ["CONTCAR"]
     retry_args = repair_hint["preview"]["arguments"]
