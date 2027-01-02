@@ -940,6 +940,10 @@ def _task_review(record: JsonDict, bound: JsonDict | None, *, replay: bool = Fal
     if context.get("engine") == "vasp" and record.get("output_origin") == "collected":
         # Combined analysis and older receipts may carry only output identity.
         identity = safe_file_identity(record.get("output_identity"))
+        if (failed_stage and identity and context.get("backend") == "remote"
+                and context.get("task_family") in {"relax", "adsorption", "cell_relax"}
+                and not record.get("retained_vasp_collection") and "collection" not in review):
+            review["collection"] = {"inspect_fields": ["collection_repair"], "manifest": "unavailable"}
         if empty := sorted(name for name, item in identity.items() if item["bytes"] == 0):
             review.setdefault("collection", {})["empty"] = empty
     if (review.get("collection") or {}).get("empty"):
@@ -1511,6 +1515,51 @@ def _partial_collect_preview(record: JsonDict, mode: str) -> JsonDict:
     }}}
 
 
+def _legacy_relaxation_files(record: JsonDict) -> JsonDict:
+    """Inspect only the recorded workdir. No transfer scope can be inferred from these two files."""
+    import stat
+
+    from chem_compute_ops.output_identity import collected_file_identity
+
+    root = Path(record["project_root"])
+    folder = root / (record["context"].get("workdir") or "")
+    if folder == root or not folder.is_relative_to(root) or ".." in folder.parts:
+        return {"local_check_status": "workdir_unverified"}
+    pins = safe_file_identity(record.get("output_identity"))
+    checks = {}
+    for name in ("OUTCAR", "CONTCAR"):
+        path = folder / name
+        checks[name] = "unverified"
+        try:
+            assert_no_reparse_path(root, path)
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                checks[name] = "absent_in_workdir"
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                continue
+            if name not in pins:
+                checks[name] = "present_without_digest"
+                continue
+            collected_file_identity({
+                "local_dir": str(folder),
+                "artifacts": [dict(pins[name], name=name, local_path=name)],
+            }, project_root=root)
+            checks[name] = "matches_digest" if info.st_size else "empty"
+        except ValueError as exc:
+            if str(exc) in {"output_manifest_hash_mismatch", "output_manifest_size_mismatch"}:
+                checks[name] = "changed"
+        except (OSError, RuntimeError):
+            pass
+    return {
+        "source_rechecked": False, "local_files": checks,
+        "absent_in_workdir": [name for name, status in checks.items() if status == "absent_in_workdir"],
+        "next_step": "只核原工作目录。OUTCAR 用于诊断, CONTCAR 用于几何续算。"
+                     "按目的核对缺件来源; 空文件、无摘要或内容变动的原件保留。未查远端, 不重投。",
+    }
+
+
 def collection_repair_preview(record: JsonDict, card: JsonDict, mode: str) -> JsonDict:
     """Reopen the retained scope, never infer filenames or check the remote here."""
     if card["next_action"] in {"monitor", "reconcile"}:
@@ -1532,7 +1581,10 @@ def collection_repair_preview(record: JsonDict, card: JsonDict, mode: str) -> Js
             )
         return result
     if not record.get("job_ids") or not _matches_retained_collection(record):
-        return {"status": "retained_manifest_unavailable"}
+        result = {"status": "retained_manifest_unavailable"}
+        if (card["review"].get("collection") or {}).get("manifest") == "unavailable":
+            result.update(_legacy_relaxation_files(record))
+        return result
     manifest = record["retained_vasp_collection"]
     root = record["project_root"]
     return {

@@ -2059,3 +2059,41 @@ def test_failed_task_read_only_restart_handoff(retained_case, monkeypatch):
     linked = read()
     assert linked["status"] == "check_recoveries_first"
     assert "next_call" not in linked and "checkpoint_preview" not in linked
+
+
+def test_failed_relaxation_without_transfer_manifest(retained_case):
+    from chem_compute_ops.project_execution import file_identity
+
+    case = retained_case
+    folder = case.project / "03_计算" / "old"
+    folder.mkdir(parents=True)
+    key = dict(case.arguments, task_id="old", task_family="relax", workdir=str(folder),
+               local_dir=str(folder), remote_workdir="/validation/old")
+    save = case.tasks.save_task_event
+    save(key, action="submit", result=dict(status="submitted", job_id="503"))
+    save(key, action="status", result=dict(status="failed", job_ids=["503"], scheduler_terminal_confirmed=True))
+    out = folder / "OUTCAR"
+    out.write_text("electronic not converged")
+    save(key, action="collect", result=dict(status="collected", job_id="503", output_origin="collected",
+                                           output_identity={"OUTCAR": file_identity(out)}))
+    before = case.tasks.latest_task(key)
+    tools = case.server.build_tools("compute")
+    index = case.server.chem_compute_list_tools(dict(query="作业号503\uff0c只看已取回材料还缺什么", detail="index"))
+    call = index["next_call"]
+
+    def read(**extra):
+        result = case.server.invoke_mcp_tool("compute", call["tool"], tools, {**call["arguments"], **extra})
+        row, = result["payload"]["tasks"]
+        return row
+
+    fields = read()["review"]["collection"]["inspect_fields"]
+    repair = read(fields=fields)["collection_repair"]
+    assert repair["absent_in_workdir"] == ["CONTCAR"] and repair["local_files"]["OUTCAR"] == "matches_digest"
+    assert "preview" not in repair and not repair["source_rechecked"]
+    (folder / "CONTCAR").write_text("unbound")
+    out.write_text("user edit")
+    repair = read(fields=fields)["collection_repair"]
+    assert not repair["absent_in_workdir"] and "preview" not in repair
+    assert repair["local_files"] == {"OUTCAR": "changed", "CONTCAR": "present_without_digest"}
+    assert out.read_text() == "user edit" and (folder / "CONTCAR").read_text() == "unbound"
+    assert not case.calls and case.tasks.latest_task(key) == before
