@@ -1893,6 +1893,14 @@ def md_analysis_energy_table(arguments: JsonDict) -> JsonDict:
                     "scientific_qualification_passed": False,
                 })
         return md_boundary_payload(dict(result, readiness=readiness, path=str(path)))
+    if path.is_dir():
+        return md_boundary_payload({
+            "status": "blocked", "blockers": ["md_thermo_directory_requires_receipt"],
+            "reason": "A directory alone is not an energy table or a verified temperature series.",
+            "next_action": "Pass the run's complete thermo_inputs unchanged or select a table "
+            "file. For an OpenMM extension recover thermo_inputs with md_engine_openmm_run.",
+            "retry_permitted": False, "scientific_qualification_passed": False,
+        })
     if "production_start_ps" in arguments:
         raise ValueError("production_start_ps requires project thermo_inputs")
     if "lammps_final_step" in arguments:

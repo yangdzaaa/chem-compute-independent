@@ -1042,6 +1042,83 @@ def _production_action(runs, target, segment_steps):
     )
 
 
+def _extension_record(root: Path, directory: str) -> dict:
+    """Read one explicitly supplied extension root. Do not search for parents."""
+    path = Path(directory)
+    if (path.is_symlink() or not path.is_dir() or root == path.resolve()
+            or not path.resolve().is_relative_to(root)):
+        raise ValueError("expected an extension directory under the evidence root")
+    seeds = list(path.glob("seed-*"))
+    if len(seeds) != 1 or seeds[0].is_symlink() or not seeds[0].is_dir():
+        raise ValueError("expected one OpenMM extension seed directory")
+    segments = list(seeds[0].glob("production-*"))
+    if len(segments) != 1 or segments[0].is_symlink() or not segments[0].is_dir():
+        raise ValueError("expected one committed extension segment")
+    file = segments[0] / "record.json"
+    if file.is_symlink() or not file.is_file():
+        raise ValueError("missing extension record.json")
+    record = json.loads(file.read_bytes())
+    if not isinstance(record, dict) or not isinstance(record.get("extension_parent"), dict):
+        raise ValueError("expected an OpenMM extension record")
+    seed, end = record["identity"]["seed"], record["end_step"]
+    if (type(seed) is not int or type(end) is not int or seeds[0].name != f"seed-{seed}"
+            or segments[0].name != f"production-{end:09}"):
+        raise ValueError("extension record does not match its directory")
+    return record
+
+
+def reopen_extension(request: JsonDict) -> JsonDict:
+    """Recover a single-seed extension via the ordinary zero-budget verifier."""
+    configured_root = os.environ.get("CHEM_COMPUTE_EVIDENCE_ROOT")
+    if not configured_root:
+        raise ValueError("set CHEM_COMPUTE_EVIDENCE_ROOT for local verification")
+    root = Path(configured_root).resolve(strict=True)
+    terminal = _extension_record(root, request["output_dir"])
+    identity = terminal["identity"]
+    protocol = OpenMMProtocol.model_validate(identity["protocol"])
+    end = terminal["end_step"]
+    original = protocol.nvt_steps + protocol.npt_steps + protocol.production_steps
+    depth, rest = divmod(end - original, protocol.segment_steps)
+    if (rest or not 1 <= depth <= 255 or terminal["start_step"] != end - protocol.segment_steps
+            or depth + protocol.production_steps // protocol.segment_steps > 256):
+        raise ValueError("inconsistent extension step bounds")
+    ancestors = request.get("parent_dirs", [])
+    if not request.get("coordinate") or not request.get("topology") or len(ancestors) != depth:
+        return dict(
+            status="BLOCK", blockers=["openmm_extension_sources_required"],
+            execution_performed=False, files_written=False, scientific_qualification_passed=False,
+            recorded_window=dict(
+                verified=False, seed=identity["seed"], end_step=end,
+                first_saved_step=terminal["start_step"] + protocol.output_stride,
+                saved_interval_steps=protocol.output_stride, dt_ps=protocol.dt_ps,
+                target_temperature_k=protocol.temperature_k,
+            ),
+            expected_parent_count=depth,
+            qualification_boundary="Recorded schedule only; no checkpoint or observations verified",
+            diagnostic="Extension metadata only; not a verified chain or measured temperature.",
+            next_action=(
+                "Use the last complete result's thermo_inputs for temperature. To verify, "
+                f"supply reopen.coordinate, reopen.topology and {depth} parent_dirs ordered "
+                "from original through previous extension. No user-entered hashes."
+            ),
+        )
+    # Each child pins its immediate predecessor. The verifier checks these
+    # against actual bytes, source identity, full prefix manifest and clock.
+    children = [_extension_record(root, path) for path in ancestors[1:]] + [terminal]
+    pins = [
+        dict(output_dir=path, checkpoint_sha256=child["parent_checkpoint_sha256"])
+        for path, child in zip(ancestors, children, strict=True)
+    ]
+    origin = pins[0]
+    if pins[1:]:
+        origin["history"] = pins[1:]
+    return run_openmm(dict(
+        coordinate=request["coordinate"], topology=request["topology"],
+        protocol=protocol.model_dump(), seeds=[identity["seed"]],
+        output_dir=request["output_dir"], extend_from=origin, execute=True, max_segments=0,
+    ))
+
+
 def run_openmm(arguments):
     from openmm import OpenMMException
 
@@ -1340,6 +1417,13 @@ def run_openmm(arguments):
             thermo_inputs(extension["output"], runs, parent_output=output, history=extension["history"])
             if extension else thermo_inputs(output, runs)
         )
+        if extension:
+            result["reopen_inputs"] = dict(
+                coordinate=str(coordinate), topology=str(topology), output_dir=str(extension["output"]),
+                seeds=seeds, protocol=protocol.model_dump(), extend_from=arguments["extend_from"],
+                execute=True, max_segments=0,
+                **({"charge_audit": arguments["charge_audit"]} if "charge_audit" in arguments else {}),
+            )
         if extension and len(runs[0]["segments"]) < 256:
             result["next_extend_from"] = dict(
                 output_dir=str(output), checkpoint_sha256=extension["checkpoint_sha256"],

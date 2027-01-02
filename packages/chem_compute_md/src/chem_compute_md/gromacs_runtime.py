@@ -169,7 +169,8 @@ def tools() -> list[ToolSpec]:
                 "segments, seed and restraint. Use distinct seeds for independent replicas. "
                 "Keep each replica's interface_inputs.openmm_binding for md_analysis_interface. "
                 "Complete unbiased runs with verified parents also return thermo_inputs for md_analysis_energy_table. "
-                "Export final structures and bind explicit atomic numbers with export_final_frame."
+                "Export final structures and bind explicit atomic numbers with export_final_frame. "
+                "只读重开 OpenMM 续段: use reopen_inputs unchanged, or reopen with final directory."
             ),
             input_schema=object_schema(
                 {
@@ -178,6 +179,18 @@ def tools() -> list[ToolSpec]:
                     "output_dir": {"type": "string"},
                     "seeds": {"type": "array", "minItems": 1, "maxItems": 8, "items": {"type": "integer"}},
                     "protocol": OpenMMProtocol.model_json_schema(),
+                    "reopen": object_schema({
+                        "output_dir": {"type": "string", "minLength": 1},
+                        "coordinate": {"type": "string", "minLength": 1},
+                        "topology": {"type": "string", "minLength": 1},
+                        "parent_dirs": {"type": "array", "minItems": 1, "maxItems": 255,
+                                        "items": {"type": "string", "minLength": 1}},
+                    }, required=["output_dir"]) | {
+                        "description": "Read-only single-seed extension recovery. Supply only this "
+                        "object. Final output_dir alone lists missing evidence; add original "
+                        "coordinate, topology and parent_dirs (original first, excluding final) "
+                        "to verify the chain and recover thermo_inputs. Never propagates."
+                    },
                     "msd_handoff": MolecularMSD.model_json_schema() | {
                         "description": "Unbiased GRO/TOP only. Resolve one molecule type to compact mass and bond blocks. Pass analysis_inputs to md_analysis_interface for molecular COM self MSD after completion. With fit_ps and verified complete chains, optionally shallow-merge msd_block_review.overrides into analysis_inputs for within-block slope diagnostics, not diffusion qualification. During production, progress_msd_inputs is available once all verified seeds have the same frame count and at least one full block. Pass the returned resume_state with the next inputs. max_segments=0 recovers existing runs without propagation."
                     },
@@ -247,8 +260,11 @@ def tools() -> list[ToolSpec]:
                     },
                     "execute": {"type": "boolean", "default": False},
                 },
-                required=["coordinate", "topology", "output_dir", "seeds", "protocol"],
-            ),
+            ) | {"oneOf": [
+                {"required": ["coordinate", "topology", "output_dir", "seeds", "protocol"],
+                 "not": {"required": ["reopen"]}},
+                {"required": ["reopen"], "maxProperties": 1},
+            ]},
             handler=md_engine_openmm_run,
         ),
         ToolSpec(
@@ -603,12 +619,23 @@ def md_engine_plumed_plan(arguments: JsonDict) -> JsonDict:
 
 
 def md_engine_openmm_run(arguments: JsonDict) -> JsonDict:
-    from chem_compute_md.openmm_run import run_openmm
+    from chem_compute_md.openmm_run import reopen_extension, run_openmm
 
-    if arguments.get("execute") and _gromacs_execution_mode(arguments) == ExecutionMode.CONTROLLED:
+    if (arguments.get("execute") or "reopen" in arguments) and _gromacs_execution_mode(arguments) == ExecutionMode.CONTROLLED:
         return md_engine_boundary_payload({"status": "BLOCK", "blockers": ["openmm_local_controlled_route_unavailable"]})
     try:
-        result = run_openmm(arguments)
+        if "reopen" in arguments:
+            if len(arguments) != 1:
+                raise ValueError("reopen is read-only and cannot be combined with other options")
+            try:
+                result = reopen_extension(arguments["reopen"])
+            except (OSError, TypeError, KeyError, AttributeError, ValueError) as exc:
+                raise ValueError(
+                    "Cannot verify extension. Check the final directory, original inputs, "
+                    "ordered parent_dirs, seed, protocol, record.json and checkpoint files."
+                ) from exc
+        else:
+            result = run_openmm(arguments)
     except (ImportError, OSError, ValueError, KeyError, RuntimeError) as exc:
         result = {"status": "BLOCK", "blockers": ["openmm_local_run_blocked"], "diagnostic": str(exc)}
     return md_engine_boundary_payload(result, evidence_ceiling="developer_tool_md_openmm_local_run")

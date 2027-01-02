@@ -536,6 +536,9 @@ def test_archived_production_temperature_receipt_and_rdf_clock(tmp_path, monkeyp
     link["checkpoint_sha256"] = "0"*64
     rejected = md_analysis.md_analysis_energy_table(request | dict(production_start_ps=0.014))
     assert rejected["blockers"] == ["md_openmm_extension_lineage_mismatch"]
+    directory = md_analysis.md_analysis_energy_table(dict(path=str(child), column="temperature_k"))
+    assert directory["status"] == "blocked" and "thermo_inputs" in directory["next_action"]
+    assert str(tmp_path) not in str(directory)
     check_block("seed_scope", seeds=[8, 10])
     check_block("directory_overlap", parent_output_dir=str(child))
     check_block("manifest_mismatch", manifest_sha256=pin["manifest_sha256"])

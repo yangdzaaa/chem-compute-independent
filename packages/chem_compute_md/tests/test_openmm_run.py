@@ -64,6 +64,35 @@ def test_openmm_extension_recovery_distinguishes_child_and_snapshots(tmp_path):
     assert str(tmp_path) not in str(missing.value)
 
 
+def test_reopen_extension_recovers_pins_only_for_zero_budget(tmp_path, monkeypatch):
+    from chem_compute_md import openmm_run
+
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    protocol = skill_example(
+        "chem-md-real-compute-runbook", "md_engine_openmm_run", case="local_checkpoint"
+    )["protocol"]
+    parent, child, last = [tmp_path / name for name in ("parent", "child", "last")]
+    for directory, step, pin in ((child, 32, "a"), (last, 40, "b")):
+        segment = directory / "seed-11" / f"production-{step:09}"
+        segment.mkdir(parents=True)
+        (segment / "record.json").write_text(json.dumps(dict(
+            identity=dict(seed=11, protocol=protocol), start_step=step-8, end_step=step,
+            parent_checkpoint_sha256=pin*64, extension_parent={},
+        )))
+    request = dict(output_dir=str(last))
+    incomplete = openmm_run.reopen_extension(request)
+    assert incomplete["status"] == "BLOCK" and incomplete["expected_parent_count"] == 2
+    assert not incomplete["recorded_window"]["verified"] and "thermo_inputs" not in incomplete
+    request.update(coordinate="water.gro", topology="water.top", parent_dirs=[str(parent), str(child)])
+    monkeypatch.setattr(openmm_run, "run_openmm", lambda args: args)
+    verification = openmm_run.reopen_extension(request)
+    assert verification["max_segments"] == 0 and verification["execute"]
+    assert verification["extend_from"] == dict(
+        output_dir=str(parent), checkpoint_sha256="a"*64,
+        history=[dict(output_dir=str(child), checkpoint_sha256="b"*64)],
+    )
+
+
 def _check_final_frame(replica, symbols):
     import mdtraj as md
     import numpy as np
@@ -255,6 +284,13 @@ def test_openmm_engine_stdio(tmp_path):
             assert continued["thermo_inputs"] == recovered["thermo_inputs"]
             assert recovered["thermo_inputs"]["openmm_production"]["extension_history"] == chain["history"]
             second = recovered["replicas"][0]
+            reopened = await engine(dict(reopen=dict(
+                output_dir=again["output_dir"], parent_dirs=[str(run), str(child)],
+                coordinate=str(gro), topology=str(top),
+            )))
+            assert reopened["thermo_inputs"] == recovered["thermo_inputs"]
+            assert reopened["reopen_inputs"]["max_segments"] == 0
+            assert reopened["verification_only"] and not reopened["files_written"]
             assert second["segments"][:-1] == branch["segments"]
             assert second["last_step"] == 40 and second["new_segments"] == 0
             assert second["segments"][-1]["parent_checkpoint_sha256"] == chain["history"][0]["checkpoint_sha256"]

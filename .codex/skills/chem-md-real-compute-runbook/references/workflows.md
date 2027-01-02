@@ -1393,6 +1393,10 @@ OpenMM 新版 `bias_window.openmm_source` 将有序轨迹摘要、温度、原�
 
 **从已延长的末步再接一段。** 先按上次请求只读核验（含原来的 `extend_from` 和上次新增目录，`execute=true,max_segments=0`）。把回执的 `next_extend_from` 整体作为本次 `extend_from`：原始母目录及其末检查点摘要不变，`history` 按时间列出所有已延长目录及各自末 `checkpoint_sha256`。保持原协议与种子，换独立未用过的顶层 `output_dir`，先 `execute=false,max_segments=1`；确认预览起步和摘要对应上次末态后再按授权执行。总生产段上限 256；单独拿新增目录当原目录不成立，省略历史则从母档另开分支。回读时保留 `thermo_inputs.openmm_production.extension_history` 与母档和末段目录，一条连续轨迹只计一次。只有 TRR 或构型快照仍可分析几何，但不能替代检查点；需找回原种子目录的 equilibrated、各 production 段及匹配 record.json 的 state.chk 等原文件。
 
+**换会话重开单种子续段，不手填摘要。** 有完整回执时，把 `thermo_inputs` 直接交给 `md_analysis_energy_table`，从 `replicas[0].selected_segments` 读实际时间窗；需核验检查点则把 `reopen_inputs` 原样交给 `md_engine_openmm_run`（零段预算）。不要把 `next_extend_from` 用作重开请求。
+
+只有末段工作目录时，向 `md_engine_openmm_run` 单独传 `{"reopen":{"output_dir":"末段目录"}}`；此时返回 BLOCK 和未核验的记录步号、目标温度、所需父目录数，不是温度实测。旧档未存父路径，不能从摘要反推位置。补入 `reopen.coordinate`、`reopen.topology` 原文件路径，以及 `reopen.parent_dirs`（原始运行目录在前，随后依次列出各续段目录，不含本次末段）。有旧版 GRO/TOP 完整回执时，按 `thermo_inputs.openmm_production.parent_output_dir` 和 `extension_history[].output_dir` 取这些目录，原 GRO 见 `replicas[0].interface_inputs.topology`，主 TOP 按 `input_identity.topology_sha256` 对照 `topology_sources`。程序按各子记录反向取父摘要，再从原档正向验证。核对回收的 `thermo_inputs` 与旧回执，不匹配时先查来源，不合并数据。仅凭当前目录链的内部一致性不能证明它与已遗失的旧副本完全相同。
+
 若 `md_analysis_energy_table` 返回 `blocked` 和 `md_openmm_extension_*`，先看 `reason` 与 `next_action`。检查两目录是否重叠、是否同一颗种子、父检查点与续段记录是否配套、是否误传原档单独的摘要。保留原始记录，重新只读核验该分支取得整份 `thermo_inputs`；不要盲重试、改哈希或把未核验的片段加入均值。
 
 不同重复组必须使用互不重叠的种子。续算分叉、重新分段或改变输出频率会得到不同文件，仍不能把同一种子的两条轨迹算作独立重复。新版回执若跨组复用 `openmm_source.seed`，可先用 `overlap_only=true` 检查窗口重叠，估计副本误差前须改用独立重跑的完整组。早期回执可能只有来源摘要而没有种子，需按原始 `record.json` 核对。种子不同也不能保证已平衡或样本无相关。
