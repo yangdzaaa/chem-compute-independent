@@ -12015,3 +12015,60 @@ def test_ideal_gas_hydrogen_atm_to_bar_shift_uses_original_frequency_table(analy
     assert evaluate(temperature_k=350)["conformers"][0]["reason"] == "temperature_or_reference_pressure_mismatch"
     for override in (dict(reference="1M"), dict(environment="water")):
         assert evaluate(**override)["status"] == "blocked"
+
+
+def test_research_composite_review_requires_explicit_single_point_and_model(analysis):
+    from pathlib import Path
+
+    root, call = analysis
+    freq, point = root / "linked-h2.log", root / "synthetic-mp2.log"
+    freq.write_bytes((Path(__file__).parent / "fixtures/reference_state_calibration/h2_thermo_41472.log").read_bytes())
+    point.write_text(
+        " Entering Gaussian System, Link 0=g16\n#p MP2/def2-TZVP SP\n\n synthetic\nCharge = 0 Multiplicity = 1\n"
+        " Standard orientation:\n -----\n Center Atomic Atomic Coordinates (Angstroms)\n"
+        " Number Number Type X Y Z\n -----\n 1 1 0 0 0 0.013882\n 2 1 0 0 0 0.726118\n -----\n"
+        " SCF Done: E(RHF) = -1.12\n EUMP2 = -1.15\n Normal termination of Gaussian 16\n"
+    )
+
+    def inspect():
+        preview = call(tool="chem_compute_research_orchestrate",
+                       research_question="我有一个频率结果和一个电子单点结果,方法不同,可以组合自由能吗?",
+                       available_resources=dict(local_outputs={"a": point.name, "b": freq.name}))
+        route = preview["analysis_handoff"]
+        assert not preview["side_effects_executed"] and not route["comparison_performed"]
+        assert route["inventory_only"] and "single_point_model" in route["next_action"]
+        report = call(**route["summary_request"])
+        rows = call(**report["segment_review_request"])["rows"]
+        return {(r["path"], r["segment"]): r for r in rows}
+
+    rows = inspect()
+    assert rows[freq.name, 0]["optimization_converged"]
+    f, s = rows[freq.name, 1], rows[point.name, 0]
+    assert f["evidence"]["thermochemistry"]["temperature_kelvin"] == 298.15
+    assert s["printed_electronic"]["correlated_total_hartree"]["MP2"] == -1.15
+    member = dict(f["thermal_source"], degeneracy=1)
+    species = dict(smiles="[H][H]", rmsd_angstrom=.001, role="minimum", charge=0, multiplicity=1,
+                   atomnos=[1, 1], conformers=[member])
+    params = dict(ensemble_only=True, environment="gas", method="HF", basis="STO-3G", species={"H2": species},
+                  temperature_k=298.15, reference="1atm", target="1atm")
+
+    def review(**options):
+        result = call(operation="reaction_free_energies", engine="gaussian", parameters=dict(params, **options))
+        return result["conformers"][0]
+
+    assert review()["g_hartree"] == -1.116427
+    model = dict(method="MP2", basis="def2-TZVP", environment="gas", max_rmsd_angstrom=.0001)
+    assert review(single_point_model=model)["reason"] == "explicit_single_point_source_required"
+    member["single_point"] = s["thermal_source"]
+    assert review()["reason"] == "explicit_single_point_model_required"
+    params["single_point_model"] = model
+    result = review()
+    assert result["status"] == "used" and result["single_point_rmsd_angstrom"] < 1e-8
+    assert result["single_point"]["energy_selection"]["label"] == "EUMP2"
+    assert result["thermal_correction_hartree"] == pytest.approx(-1.116427 - f["energy_hartree"])
+    assert result["g_hartree"] == pytest.approx(-1.15 + result["thermal_correction_hartree"])
+    assert review(temperature_k=320)["reason"] == "temperature_or_reference_pressure_mismatch"
+    point.write_text(point.read_text().replace("0.726118", "0.826118"))
+    assert review()["reason"] == "single_point_source_revision_mismatch"
+    member["single_point"] = inspect()[point.name, 0]["thermal_source"]
+    assert review()["reason"] == "single_point_geometry_mismatch"

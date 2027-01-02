@@ -559,6 +559,20 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     scan = next((k for k in ("scan_barrier", "scan_minimum", "scan_ts_candidate") if k in plan.research_task_kinds), None)
     reuse = "conformer_reuse" in plan.research_task_kinds
     candidate_sources = request.available_resources.get("local_outputs")
+    # Two archives may support a composite G; file order never selects their roles.
+    composite_review = (
+        isinstance(candidate_sources, dict) and len(candidate_sources) == 2
+        and all(isinstance(v, str) for v in candidate_sources.values())
+        and len({Path(v) for v in candidate_sources.values()}) == 2
+        and plan.research_task_kinds in (["ambiguous"], ["thermochemistry"], ["quantum_output_analysis"])
+        and "parameters" not in request.available_resources and not gas_reference and not sp_audit
+        and re.search(r"频率|\bfreq(?:uenc(?:y|ies))?\b", question)
+        and re.search(r"单点|\bsingle[- ]point\b", question)
+        and re.search(r"热修正|热校正|自由能|\bgibbs\b|free energy|thermal correction", question)
+        and re.search(r"组合|叠加|合并|拼接|加到|\b(?:combine|composite|add)\b", question)
+        and not re.search(r"别读|禁止访问|不得|远程|集群|do not access", question)
+        and not _new_quantum_run_requested(question)
+    )
     if (isinstance(candidate_sources, dict) and not request.steps and not request.recipe_id
             and not request.materials and not plan.steps and not plan.blockers
             and plan.research_task_kinds in (["ambiguous"], ["conformer_reuse"])
@@ -597,7 +611,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         and not _new_quantum_run_requested(question)
     )
     local_kinds = ["transition_state_irc"] if endpoint_context else plan.research_task_kinds
-    if gas_reference and reference_query:
+    if composite_review or (gas_reference and reference_query):
         local_kinds = ["quantum_output_analysis"]
     reaction_identity = (
         endpoint_roles and "transition_state_irc" in plan.research_task_kinds
@@ -615,6 +629,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     )
     irc = saddle_review or candidate_gap or reaction_identity or ("transition_state_irc" in local_kinds and connection_query)
     transfer = "fixed_geometry_review" in plan.research_task_kinds
+    inventory = inventory or composite_review
     kind = (local_kinds[0] if gas_reference else
             "fixed_geometry_review" if transfer else "transition_state_irc" if irc else
             "conformer_reuse" if reuse else "quantum_output_analysis" if stability or inventory else
@@ -685,7 +700,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     peak_identity = (kind == "spectroscopy"
                      and (cross_medium or fingerprint or (len(sources) == 2 and _peak_identity_review(question)))
                      and any(isinstance(v, str) and v.lower().endswith(".csv") for v in sources.values()))
-    if batch and not (irc or reuse or minima or sp_audit or thermal_ir or pair_ir or peak_identity) and not re.search(
+    if batch and not (composite_review or irc or reuse or minima or sp_audit or thermal_ir or pair_ir or peak_identity) and not re.search(
         r"分别|逐个|逐份|逐一|各自|这些|多份|一批|批量|所有|哪些文件|比较|对比|[两二三四五六七八九十0-9][份个]|"
         r"\b(?:each|these|both|compare|separately|logs|outputs|files)\b", question,
     ):
@@ -697,7 +712,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         "composite_execution_route_unavailable", "quantum_output_engine_required",
         "quantum_output_source_scope_conflict", "two_distinct_local_conformer_logs_required",
     }
-    if endpoint_context or reference_query:
+    if endpoint_context or reference_query or composite_review:
         resolved.update({"target_system_missing", "target_property_missing", "research_task_kind_unclear"})
     if batch:
         resolved.add("multiple_quantum_output_engines_required")
@@ -858,7 +873,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
             return None
         unspecified_shift = True
     mixed_population = inventory and _mixed_population_inventory(question)
-    if not stability and not mixed_population and not gas_reference and re.search(r"自由能|gibbs|free energy", question):
+    if not (stability or mixed_population or gas_reference or composite_review) and re.search(r"自由能|gibbs|free energy", question):
         return None
     if batch and any(not label.strip() or len(label) > 128 for label in sources):
         return None
@@ -883,7 +898,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         try:
             with files.open_binary(path) as stream:
                 engine = _quantum_stream_engine(stream)
-                if gas_reference:
+                if gas_reference or composite_review:
                     stream.seek(0)
                     reference_digest = hashlib.file_digest(stream, "sha256").hexdigest()
                 if transfer:
@@ -1021,7 +1036,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         if stability or reuse or irc or inventory:
             routes[label] = dict(engine=engine, path=path, include_evidence=True,
                                  level="SCF" if engine == "gaussian" else "FINAL")
-            if gas_reference:
+            if gas_reference or composite_review:
                 routes[label]["expected_sha256"] = reference_digest
         elif unspecified_shift:
             routes[label] = {"import_request": {"operation": "import", "engine": engine, "source_path": path}}
@@ -1042,8 +1057,21 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                 "sources": recognized, "include_thermal_sources": True, "detail": "compact",
             }},
         }
-        if gas_reference:
+        if gas_reference or composite_review:
             handoff["summary_request"]["parameters"].pop("detail")
+        if composite_review:
+            handoff["next_action"] = (
+                "只读 summary_request,多段复查 segment_review_request。核实终止和 route,不按顺序猜角色。"
+                "同一引擎内,先核优化收敛、频率完整性、极小值、温压和标准态。只用频率段自己的 G-E,不重复加零点能。"
+                "单点核对 energy_selection,SCF 不等于相关能。先明确接受组合近似,再用 reaction_free_energies。"
+                "频率段 thermal_source 用作构象来源,另有优化段时绑定 optimization。"
+                "另把指定单点的 thermal_source 放入该构象的 single_point,显式给 single_point_model "
+                "(method,basis,environment,max_rmsd_angstrom)。核对原子映射、电荷自旋和同一几何。"
+                "仅 used 行核验 single_point.energy_hartree + thermal_correction_hartree,另列标准态等修正。"
+                "异介质不能据此认定溶液自由能。缺来源或跨引擎不拼接。"
+            )
+            return handoff
+        if gas_reference:
             handoff.update(
                 reference_compatibility="unverified",
                 next_action=(

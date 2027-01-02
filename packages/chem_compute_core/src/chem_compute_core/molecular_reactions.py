@@ -1627,6 +1627,10 @@ def reaction_batch(engine, version, p, source, reader, *, resolve_task=None):
                 if "single_point_model" in p or "single_point" in conf:
                     if "fragments" in conf or row["energy_scope"] != "molecular":
                         raise ValueError("composite_requires_uncorrected_molecular_reference")
+                    if "single_point_model" not in p:
+                        raise ValueError("explicit_single_point_model_required")
+                    if "single_point" not in conf:
+                        raise ValueError("explicit_single_point_source_required")
                     point = read(conf["single_point"], "single_point")
                     model = p["single_point_model"]
                     limit = model["max_rmsd_angstrom"]
