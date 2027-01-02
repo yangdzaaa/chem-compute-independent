@@ -12318,3 +12318,50 @@ def test_two_reactants_activation_inventory_without_product_or_path(analysis):
     rows = call(**review["summary_request"])["rows"]
     assert [r["evidence"]["thermochemistry"]["temperature_kelvin"] for r in rows] == [298.15, 320, 298.15]
     assert "candidate_gibbs_difference" not in replay()
+
+
+def test_pyscf_archived_gas_pair_printed_g_without_job_receipts(analysis):
+    from pathlib import Path
+
+    from ase import Atoms
+
+    root, call = analysis
+    files = {"x": "one.txt", "y": "two.txt"}
+    for name, path in zip(("cis", "trans"), files.values(), strict=True):
+        (root / path).write_bytes((Path(__file__).parent / "fixtures/pyscf" / f"{name}.txt").read_bytes())
+
+    def inspect():
+        return call(tool="chem_compute_research_orchestrate",
+                    research_question="甲酸两个构象有气相优化和频率旧结果,298.15 K 下哪个更稳定?",
+                    available_resources=dict(local_outputs=files))
+
+    plan = inspect()
+    assert not plan["side_effects_executed"] and not plan["plan"]["steps"]
+    handoff = plan["analysis_handoff"]
+    assert handoff["missing_or_ambiguous"] == ["environment"]
+    request = handoff["geometry_template"]
+    params = request["parameters"]
+    params.update(smiles="C(O)=O", rmsd_angstrom=.1, symmetry_aware=True)
+    assert "printed_gibbs_preview" not in call(**request)
+    params.update(temperature_k=298.15, environment="gas")
+    result = call(**request)
+    preview = result["printed_gibbs_preview"]
+    assert not preview["exit_codes_verified"] and not preview["population_inferred"]
+    assert preview["second_minus_first_kj_mol"] == pytest.approx((-188.74787 + 188.73853) * 2625.49964)
+    assert preview["model"] == dict(method="RHF", basis="6-31g*")
+    for i, (obs, row) in enumerate(zip(preview["observations"], result["candidates"], strict=True)):
+        assert obs["candidate_id"] == row["candidate_id"] and obs["mode_count"] == 9
+        assert obs["expected_sha256"] == hashlib.sha256((root / obs["path"]).read_bytes()).hexdigest()
+        symbols, xyz = zip(*row["pyscf_start"]["atom"], strict=True)
+        angle = Atoms(symbols=symbols, positions=xyz).get_dihedral(3, 0, 1, 4)
+        assert math.cos(math.radians(angle)) == pytest.approx(1 if i == 0 else -1)
+    params["temperature_k"] = 320
+    assert "printed_gibbs_preview" not in call(**request)
+    params["temperature_k"] = 298.15
+    (root / "one.txt").write_bytes((root / "two.txt").read_bytes())
+    assert "printed_gibbs_preview" not in call(**request)
+    fresh = inspect()["analysis_handoff"]["geometry_template"]
+    fresh["parameters"].update(smiles="C(O)=O", rmsd_angstrom=.1, environment="gas", temperature_k=298.15)
+    assert "printed_gibbs_preview" not in call(**fresh)
+    (root / "one.txt").write_text("not a PySCF record")
+    assert "analysis_handoff" not in inspect()

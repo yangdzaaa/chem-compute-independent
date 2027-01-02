@@ -428,12 +428,12 @@ def gas_frequency_record(raw, conditions):
         fragment = dict(atom=atoms, unit="Angstrom", charge=conditions["charge"], spin=0)
         model = dict(method="RHF", basis=conditions["basis"])
         point = _gas_point(text, fragment, model)
-        _thermal(text, [a[0] for a in atoms], point["energy_hartree"])
+        thermal, _ = _thermal(text, [a[0] for a in atoms], point["energy_hartree"])
         if min(modes) <= 0 or not all(math.isfinite(v) for _, xyz in atoms for v in xyz):
             return dict(reason="review_gas_geometry_and_modes")
     except (ValueError, OverflowError, StopIteration):
         return dict(reason="review_original_gas_rhf_geometry_gradient_and_frequency_record")
-    return dict(fragment=fragment, modes=modes, model=model, point=point)
+    return dict(fragment=fragment, modes=modes, model=model, point=point, thermal=thermal)
 
 
 def gas_structure_preview(raw, conditions, params, *, read):
@@ -505,17 +505,23 @@ def gas_pair_preview(source_path, params, review, read):
     from chem_compute_core.molecular_candidates import reviewed_candidates
 
     pins = params.pop("gas_frame_sources")
-    if (not isinstance(pins, list) or len(pins) != 2 or not isinstance(review, dict)
+    gas_only = review is None
+    if gas_only:
+        temperature = params.pop("temperature_k", None)
+        if (params.pop("environment", None) != "gas" or type(temperature) not in (int, float)
+                or not math.isfinite(temperature) or temperature <= 0):
+            raise ValueError("confirm_gas_environment_and_target_temperature")
+    if (not isinstance(pins, list) or len(pins) != 2 or not (gas_only or isinstance(review, dict))
             or params.get("review_only") is not True or params.get("multiplicity") != 1
             or params.keys() - {"review_only", "smiles", "charge", "multiplicity", "rmsd_angstrom",
                                 "symmetry_aware", "atom_maps"}):
         raise ValueError("pinned_pyscf_gas_pair_review_required")
-    bound = review.get("unassigned_outputs")
+    bound = pins if gas_only else review.get("unassigned_outputs")
     if bound is None and isinstance(review.get("gas_sources"), dict):
         bound = [dict(path=p["path"], expected_sha256=p["expected_sha256"]) for p in review["gas_sources"].values()]
     if not isinstance(bound, list):
         raise ValueError("pinned_pyscf_gas_pair_review_required")
-    lines = []
+    lines, records = [], []
     for pin in pins:
         if (not isinstance(pin, dict) or set(pin) != {"path", "expected_sha256"}
                 or not isinstance(pin["path"], str) or not pin["path"].lower().endswith((".log", ".out", ".txt"))
@@ -530,6 +536,7 @@ def gas_pair_preview(source_path, params, review, read):
         record = gas_frequency_record(raw, info)
         if "reason" in record:
             raise ValueError(record["reason"])
+        records.append(record)
         atoms = record["fragment"]["atom"]
         lines.extend([str(len(atoms)), digest])
         lines.extend(" ".join([symbol, *map(str, xyz)]) for symbol, xyz in atoms)
@@ -540,6 +547,24 @@ def gas_pair_preview(source_path, params, review, read):
     rows, metadata = reviewed_candidates(raw, digest, params, pyscf_starts=True)
     if metadata["selection"]["frame_indices"] != [0, 1]:
         raise ValueError("two_distinct_gas_representatives_required")
+    if gas_only:
+        a, b = records
+        if (a["model"] != b["model"] or any(a["point"][k] != b["point"][k] for k in ("version", "scf_conv_tol"))
+                or any(r["thermal"]["temperature"] != temperature or r["thermal"]["pressure"] != 1
+                       for r in records)):
+            raise ValueError("matching_pyscf_model_temperature_and_one_atm_required")
+        observations = [
+            dict(**pin, frame_index=row["frame_index"], candidate_id=row["candidate_id"],
+                 printed_g_hartree=record["thermal"]["freeenergy"], mode_count=len(record["modes"]),
+                 rotational_symmetry_number=record["thermal"]["rotational_symmetry_number"])
+            for pin, row, record in zip(pins, rows, records, strict=True)
+        ]
+        metadata["printed_gibbs_preview"] = dict(
+            observations=observations, temperature_k=temperature, pressure_atm=1, model=a["model"],
+            second_minus_first_kj_mol=(b["thermal"]["freeenergy"] - a["thermal"]["freeenergy"]) * _JMOL / 1000,
+            quantity="printed_gas_rrho_gibbs_only", exit_codes_verified=False, population_inferred=False,
+            scientifically_qualified=False,
+        )
     return dict(status="ok", result=dict(**metadata, status="complete", engine="pyscf", candidates=rows,
                                          gas_frame_sources=pins, derived_xyz_sha256=digest, scientifically_qualified=False))
 

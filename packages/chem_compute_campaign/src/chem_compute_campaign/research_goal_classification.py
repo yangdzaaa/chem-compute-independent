@@ -939,7 +939,7 @@ def _vibration_stability_review(goal: str) -> bool:
         not re.search(r"\b(?:vasp|outcar|gromacs|lammps|openmm)\b|分子动力学", goal)
         and re.search(r"振动|频率|\b(?:vibrational|frequenc(?:y|ies))\b", goal)
         and re.search(r"更稳定|稳定性|\b(?:more stable|stability)\b", goal)
-        and re.search(r"输出|日志|已有.{0,10}结果|\b(?:outputs?|logs?|existing results?)\b", goal)
+        and re.search(r"输出|日志|旧结果|已有.{0,10}结果|\b(?:outputs?|logs?|existing results?)\b", goal)
     )
 
 

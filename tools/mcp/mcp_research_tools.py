@@ -795,7 +795,11 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     peak_check = kind == "spectroscopy" and not batch and (
         _peak_evidence_review(question) or (window and not _new_quantum_run_requested(question))
     )
-    log_review = (population or distinguish_ir or gas_to_water or peak_check
+    gas_stability = (stability and not (identity or inventory) and len(sources) == 2
+                     and re.search(r"气相|\bgas[- ]phase\b", question)
+                     and re.search(r"构象|\bconformers?\b", question)
+                     and not re.search(r"电子能|单点|溶液|溶剂|水中|水相|electronic|solvent", question))
+    log_review = (population or gas_stability or distinguish_ir or gas_to_water or peak_check
                   or (reuse and _water_order_review(question) and len(sources) == 2))
     if log_review and len({Path(v) for v in sources.values() if isinstance(v, str)}) != len(sources):
         return None
@@ -938,13 +942,18 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     conditions: JsonDict = {}
     for label, path in sources.items():
         hess = modes and isinstance(path, str) and path.lower().endswith(".hess")
-        if not hess and (not isinstance(path, str) or not path.lower().endswith((".log", ".out"))):
+        gas_text = (population or gas_stability) and len(sources) == 2 and isinstance(path, str) and path.lower().endswith(".txt")
+        if not hess and not gas_text and (not isinstance(path, str) or not path.lower().endswith((".log", ".out"))):
             if not batch or stability or reuse or irc:
                 return None
             routes[label] = {"reason": "local_log_path_required" if inventory else "local_ir_log_path_required"}
             continue
         try:
             with files.open_binary(path) as stream:
+                if gas_text:
+                    if not re.match(rb"PySCF version [\w.+-]+\r?\n", stream.read(128)):
+                        return None
+                    stream.seek(0)
                 engine = _quantum_stream_engine(stream)
                 if gas_reference or composite_review:
                     stream.seek(0)
@@ -966,14 +975,14 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                         if re.search(rb"(?m)^method = ddCOSMORHF\r?$", header):
                             solvent_logs.append(label)
                         stream.seek(0)
-                        if peak_check or gas_to_water or population or distinguish_ir or (media_review and len(sources) <= 3):
+                        if peak_check or gas_to_water or population or gas_stability or distinguish_ir or (media_review and len(sources) <= 3):
                             raw = stream.read(16 * 1024 * 1024 + 1)
                             if len(raw) <= 16 * 1024 * 1024:
                                 digest = hashlib.sha256(raw).hexdigest()
                                 conditions[label] = _pyscf_reported_conditions(
                                     raw, include_symmetry=thermal_ir, modes=distinguish_ir or thermal_ir,
                                 )
-                            elif peak_check or gas_to_water or population:
+                            elif peak_check or gas_to_water or population or gas_stability:
                                 return None
                             else:
                                 stream.seek(0)
@@ -1090,6 +1099,10 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
             routes[label] = {"import_request": {"operation": "import", "engine": engine, "source_path": path}}
         else:
             routes[label] = _ir_handoff(engine, path)
+    if gas_stability and conditions:
+        if len(conditions) != 2:
+            return None
+        reuse = population = True
     # Even when the question omits engine names, a single-engine ensemble
     # request cannot represent one Gaussian and one ORCA source.
     if population and {r.get("engine") for r in routes.values()} == {"gaussian", "orca"}:
@@ -1488,6 +1501,19 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                     "逐份补齐 member_templates 后放入 species 下同一物种的 conformers 列表,不按顺序认领回执。"
                     "确认气相后才填 environment=gas。仅同一气相 1 atm 标准态可在核实原表后选 recompute_rrho_at_temperature=true。"
                 )
+                if (not (thermal_ir or separate_phases or conflicting) and len(routes) == 2
+                        and all(c["pressure_pa"] == 101325 for c in conditions.values())):
+                    pins = list(handoff["member_templates"].values())
+                    handoff["geometry_template"] = dict(
+                        operation="conformer_inputs", engine="pyscf", source_path=pins[0]["path"],
+                        parameters=dict(review_only=True, gas_frame_sources=pins,
+                                        charge=next(iter(conditions.values()))["charge"], multiplicity=1),
+                    )
+                    handoff["next_action"] += (
+                        "同温 1 atm 且确认气相时,先给 geometry_template 补 environment=gas、temperature_k、独立"
+                        " smiles、rmsd_angstrom 及必要的 atom_maps。按 frame_index 核对末帧与原始构型。"
+                        "printed_gibbs_preview 仅是打印 RRHO G 第二帧减第一帧,不证明运行成功或平衡布居。"
+                    )
             else:
                 handoff["gas_template"]["parameters"]["environment"] = "gas"
             if not population and "source_path" in scope:
