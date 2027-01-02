@@ -648,10 +648,11 @@ def test_adsorption_csv_joins_by_site_without_subtracting_distinct_species(
     assert audit["descriptor_tables"][0]["record_numbers_in_primary_order"] == list(range(9, 1, -1))
     assert not audit["source_verified"] and audit["missing_targets"][0]["csv_record_number"] == 3
     rows[3]["OH"] = rows[6]["OH"] = ""  # training Ni and reserved Pt
-    planned = invoke(completion=dict(
+    costs = dict(
         layer_costs=dict(OH=1, OOH=2), max_parents=3,
         budget=dict(total=5, spent=1, reserved=1, cost_unit="credits"),
-    ))["receipt"]
+    )
+    planned = invoke(completion=costs)["receipt"]
     plan = planned["completion"]
     assert [(s["sample_id"], s["cost"]) for s in plan["selected"]] == [("s3", 1), ("s1", 2)]
     assert plan["remaining_after_plan"] == 0
@@ -659,6 +660,21 @@ def test_adsorption_csv_joins_by_site_without_subtracting_distinct_species(
     assert sources["selected_records"] == {"s3": 5, "s1": 3}
     assert sources["references"] == {"OH": "ref-OH", "OOH": "ref-OOH"}
     assert sources["csv_sha256"] == planned["adsorption_audit"]["file_sha256"]
+    saved = project / "prior.json"
+    saved.write_text(json.dumps(planned))
+    locator = dict(receipt_path=str(saved), expected_file_sha256=hashlib.sha256(saved.read_bytes()).hexdigest())
+    rows[3]["OH"] = 1.5
+    partial = invoke(completion=costs, previous_panel=locator)
+    delta = partial["receipt"]["completion_return"]
+    assert not partial["training_executed"] and delta["remaining_after_returns"] == delta["pending_cost"] == 2
+    assert delta["pending"] == [dict(sample_id="s1", layer="OOH")]
+    rows[6]["OH"] = 3
+    assert "unplanned_observation" in invoke(completion=costs, previous_panel=locator)["message"]
+    rows[6]["OH"], rows[1]["OOH"] = "", 2
+    updated = invoke(completion=costs, previous_panel=locator)["receipt"]
+    assert updated["test_subjects"] == planned["test_subjects"] and updated["folds"] == planned["folds"]
+    assert updated["completion"]["remaining_before_plan"] == 0 and not updated["completion"]["selected"]
+    assert planned["layers"]["OH"]["observations"][0] == updated["layers"]["OH"]["observations"][0]
     rows[0]["material_id"] = "Fe-111"
     assert "requires_one_material_id_per_element" in invoke()["message"]
     descriptors.pop()

@@ -859,6 +859,31 @@ def preview_completion(raw: JsonDict, previous: JsonDict) -> tuple[SparseMultiob
 
 def joined_completion_delta(raw: JsonDict, previous: JsonDict) -> JsonDict:
     """Return only pinned new observations from refreshed complete studies, without fitting or charging."""
+    return _completion_delta(raw, previous, declared_csv=False)
+
+
+def adsorption_csv_delta(raw: JsonDict, previous: JsonDict, audit: JsonDict) -> JsonDict:
+    """Reconcile a declared replacement sheet, not an independently verified calculation."""
+    prior = previous.get("adsorption_audit", {})
+    basis = previous.get("completion", {}).get("adsorption_sources", {})
+    if (not basis or basis.get("csv_sha256") != prior.get("file_sha256")
+            or prior.get("source_verified") is not False or prior.get("label_kind") != audit["label_kind"]):
+        raise ValueError("adsorption_csv_previous_plan_required")
+    delta = _completion_delta(raw, previous, declared_csv=True)
+    costs = audit["completion_basis"]["layer_costs"]
+    records = {sid: i for i, sid in enumerate(audit["record_sample_ids"], 2)}
+    for row in delta["returned"]:
+        row.update(csv_record_number=records[row["sample_id"]], cost=costs[row["layer"]])
+    returned_cost = sum(row["cost"] for row in delta["returned"])
+    delta.update(
+        previous_receipt_sha256=previous["receipt_sha256"], csv_sha256=audit["file_sha256"],
+        source_verified=False, returned_cost=returned_cost, pending_cost=delta["planned_cost"] - returned_cost,
+        remaining_after_returns=delta["remaining_before_plan"] - returned_cost,
+    )
+    return delta
+
+
+def _completion_delta(raw: JsonDict, previous: JsonDict, *, declared_csv: bool) -> JsonDict:
     panel, plan, current = _replay_completion(raw, previous)
     expected = {(r["sample_id"], k): token for r in plan["selected"] for k, token in r["completion_keys"].items()}
     returned = []
@@ -866,9 +891,9 @@ def joined_completion_delta(raw: JsonDict, previous: JsonDict) -> JsonDict:
         refreshed = current[layer.key]
         for old in layer.observations:
             row = refreshed.pop(old.sample_id, None)
-            # Do not trust equal labels alone. Only the outer CSV hash can change,
-            # and only when both rows carry the same individual source pin.
-            if not old.observation_sha256:
+            # Joined studies require individual source pins. Declared adsorption CSV
+            # returns compare cells only and retain the original evidence unchanged.
+            if not declared_csv and not old.observation_sha256:
                 raise ValueError("joined_completion_requires_pinned_observations")
             exclude: JsonDict = {"completion_key": True, "label_evidence": {"artifact_sha256"}}
             if not row or old.model_dump(exclude=exclude) != row.model_dump(exclude=exclude):

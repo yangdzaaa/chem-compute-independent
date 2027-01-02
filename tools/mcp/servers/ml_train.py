@@ -71,6 +71,7 @@ from chem_compute_ml.sparse_multiobjective import (
     ContrastTable,
     SparseAdsorptionTable,
     SparseMultiobjective,
+    adsorption_csv_delta,
     contrast_endpoint_review,
     expand_adsorption_csv,
     expand_contrast_csv,
@@ -577,7 +578,9 @@ def tools() -> list[ToolSpec]:
                 "references keyed per objective, optional descriptor_tables joined by sample_id), "
                 "features, objectives and seed. Optional completion={budget,layer_costs,max_parents} plans "
                 "only missing training bundles; see completion.adsorption_sources for CSV rows and references. "
-                "See sparse-multiobjective.md. No species subtraction."
+                "To return planned cells pin previous_panel, repeat the unchanged completion and update "
+                "the full adsorption_csv. If completion_return.pending is nonempty keep the original plan; "
+                "do not refit or resubmit. See sparse-multiobjective.md. No species subtraction."
                 " For paired adsorption columns (配对吸附能表), use sparse_multiobjective_v1 with features, "
                 "seed, energy_contrast and contrast_csv instead of subjects/layers. CSV: sample_id,material_id,"
                 "element,parent_id,rotation_group,task_id,source_sha256,split,facet,site,conditions,"
@@ -820,7 +823,7 @@ def _evaluation_schema() -> JsonDict:
         if model in (PredictGrouped, MultiobjectivePredict, MultiobjectiveFit, SparseMultiobjective):
             fields = (regression["$defs"]["MatrixRegression"] if model is MultiobjectiveFit else body)["properties"]
             fields["feature_matrix"] = {"oneOf": [fields["feature_matrix"], SavedElectronic.model_json_schema()]}
-        if model in (SparseMultiobjective, ContrastTable):
+        if model in (SparseMultiobjective, SparseAdsorptionTable, ContrastTable):
             body["properties"]["previous_panel"] = SavedRegression.model_json_schema()
         if model is ContrastTable:
             body["properties"]["contrast_endpoints"] = endpoints
@@ -1270,8 +1273,19 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                     table_audit = adsorption_audit = None
                     if "adsorption_csv" in raw:
                         raw, adsorption_audit = expand_adsorption_csv(
-                            SparseAdsorptionTable.model_validate(raw), partial(read_table, project),
+                            SparseAdsorptionTable.model_validate({k: v for k, v in raw.items() if k != "previous_panel"}),
+                            partial(read_table, project),
                         )
+                        if parent is not None:
+                            delta = adsorption_csv_delta(raw, parent, adsorption_audit)
+                            additions = delta.pop("request")
+                            if additions is None:
+                                return _preview_result(
+                                    operation, mode, receipt=dict(completion_return=delta, adsorption_audit=adsorption_audit),
+                                    independent_validation=False,
+                                )
+                            raw = additions
+                            adsorption_audit["completion_return"] = delta
                     elif "contrast_csv" in raw:
                         links = raw.get("contrast_endpoints")
                         paired = ContrastTable.model_validate({
