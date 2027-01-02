@@ -723,7 +723,7 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             name="md_analysis_energy_table",
-            description="OpenMM 温度、密度与室温平衡轨迹核对: 比较生产段实测和目标温度、采样时窗, 按记录的轨迹摘要关联水合层几何, 不自动判平衡。Summarize a table column, ordered GROMACS energy XVGs or pass thermo_inputs from a complete unbiased OpenMM run or a checked LAMMPS project to check production segments. For local LAMMPS text logs set lammps_final_step to check engine errors and integer steps in each thermo run. Check collected stdout and stderr separately.",
+            description="OpenMM 温度、密度与室温平衡轨迹核对: 生产段的实测温度、目标温度与采样时窗, 按记录的轨迹摘要关联水合层几何, 不自动判平衡。Summarize a table column, ordered GROMACS energy XVGs or pass thermo_inputs from a complete unbiased OpenMM run or a checked LAMMPS project to check production segments. For local LAMMPS text logs set lammps_final_step to check engine errors and integer steps in each thermo run. Check collected stdout and stderr separately.",
             input_schema=object_schema(
                 {
                     "path": {"type": "string"},

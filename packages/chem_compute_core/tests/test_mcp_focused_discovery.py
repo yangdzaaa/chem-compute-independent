@@ -1198,6 +1198,7 @@ def test_chinese_question_discovery_stdio(tmp_path):
                           "这次为什么不能取消电影票\uff1f", "室温下怎样调红外空调"):
             assert names(unrelated) == []
         assert names("室温下怎么比较构象占比") == ["chem_compute_research_orchestrate"]
+        assert "md_analysis_energy_table" in names("这段能当室温平衡轨迹吗\uff1f")
         assert names("这些作业占了几个节点\uff0c什么时候能还\uff1f") == ["chem_compute_project_status"]
 
         # Rank across servers before pagination; leave weaker candidates accessible.
