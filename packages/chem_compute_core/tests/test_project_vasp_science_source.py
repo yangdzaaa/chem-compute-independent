@@ -1135,3 +1135,43 @@ def test_batch_rechecks_accepted_collections_only_on_request(science_source_case
         assert "next_call" not in row and not row["can_promote_to_success"]
     assert rows["unbound"]["collection_repair"]["status"] == "retained_manifest_unavailable"
     assert [latest_task(key) for key in keys] == before and not case.calls
+
+
+@pytest.mark.parametrize("science_source_case", [("assist", "full")], indirect=True)
+def test_assessment_preview_preserves_workbench(science_source_case, monkeypatch):
+    from project_tasks import latest_task, save_task_event
+
+    case = science_source_case
+    key = {k: case.arguments[k] for k in ("project_root", "task_id")}
+    projection = Path(key["project_root"]) / ".chem-compute" / "workbench" / "projection.json"
+
+    def snapshot():
+        return projection.stat().st_mtime_ns, projection.read_bytes()
+
+    save_task_event(case.arguments, action="reconcile", result=dict(
+        status="observed", job_ids=["123"], scheduler_terminal_confirmed=True,
+        accounting={"123": dict(state="COMPLETED", exit_code="0:0")},
+    ))
+    _collect(case, monkeypatch)
+    case.calls.clear()
+    before = snapshot()
+    saved = _public(case, "vasp_assess", dict(key, execute=True))
+    assert saved["status"] == "accepted" and saved["workbench_projection_updated"]
+    after = snapshot()
+    assert before[1] != after[1]
+    record = latest_task(key)
+    assert record["event_id"] == saved["event_id"]
+    outcar = case.collected_directory / "OUTCAR"
+    for changed in (False, True):
+        if changed:
+            outcar.write_bytes(outcar.read_bytes().replace(b"11.0", b"15.0"))
+        for flags in ({}, {"execute": False}):
+            result = _public(case, "vasp_assess", key | flags)
+            if changed:
+                assert "output_manifest_hash_mismatch" in result["blockers"]
+            else:
+                assert result["status"] == "accepted"
+            assert "workbench_projection_updated" not in result
+            assert snapshot() == after
+            assert latest_task(key) == record
+    assert not case.calls

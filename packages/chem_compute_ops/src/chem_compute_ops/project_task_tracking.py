@@ -181,7 +181,7 @@ def _finish(action: Any, call_arguments: Any, result: dict[str, Any]) -> Any:
     )
     if (result.get("source_mode") == "preview" or result.get("status") == "planned"
             or call_arguments.get("dry_run") is True
-            or (action in {"prepare", "submit", "recover", "collect", "analyze", "cancel"}
+            or (action in {"prepare", "submit", "recover", "collect", "analyze", "assess", "cancel"}
                 and call_arguments.get("execute") is not True and not read_result)):
         return result
     return _record_workbench_projection(
