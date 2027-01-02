@@ -43,6 +43,10 @@ class PathSide(_ProfileInput):
 class CHEAlignment(_ProfileInput):
     left: PathSide
     right: PathSide
+    segment_to: _Name | None = Field(
+        default=None, description="Left state ID. Compare both directed path prefixes through unique formation "
+        "of this state and its state_map counterpart, instead of specifying segment_steps.",
+    )
     state_map: dict[_Name, _Name] = Field(min_length=2, description="Explicit left to right state correspondence.")
 
 
@@ -91,7 +95,8 @@ def _segment(points, states, side, target, reference, temperature):
     terms = {k: v for k in names if (v := math.fsum(step.stoichiometry.get(k, 0) for step in steps))}
     net = ReactionStep(step_id=steps[0].step_id, stoichiometry=terms)
     identity, conventions, refs, _, _ = _checked_step(net, states, side, target, reference, temperature)
-    point = dict(points[0], step_id=" -> ".join(side.segment_steps), segment_steps=side.segment_steps,
+    ids = [step.step_id for step in steps]
+    point = dict(points[0], step_id=" -> ".join(ids), segment_steps=ids,
                  components=points, stoichiometry=terms, net_reference_stoichiometry=refs,
                  system_refs={k: states[k].get("system_ref") for k in terms},
                  largest_step_delta_g_ev=max(p["delta_g_ev"] for p in points))
@@ -100,7 +105,22 @@ def _segment(points, states, side, target, reference, temperature):
     return point, conventions, identity
 
 
-def _record(side, receipt, source, mapping, unmatched):
+def _prefix(steps, endpoint):
+    """Use the recorded start, not an inferred shortest route or a visit chosen from a loop."""
+    hits = [i for i, step in enumerate(steps) if step["stoichiometry"].get(endpoint, 0) > 0]
+    if len(hits) != 1:
+        raise ValueError("ambiguous_segment_endpoint" if hits else "segment_endpoint_not_produced")
+    seen = set()
+    prefix = steps[:hits[0] + 1]
+    for step in prefix:
+        terms = step["stoichiometry"]
+        if any(k in seen and n > 0 for k, n in terms.items()):
+            raise ValueError("repeated_state_requires_explicit_segment_steps")
+        seen.update(terms)
+    return [step["step_id"] for step in prefix]
+
+
+def _record(side, receipt, source, mapping, unmatched, endpoint):
     profile = receipt["che_profile"]
     temperature = receipt["temperature_k"]
     if (receipt["status"] not in ("ok", "partial") or receipt["unit"] != "eV"
@@ -124,6 +144,13 @@ def _record(side, receipt, source, mapping, unmatched):
             continue
         path = paths[0]
         selected = side.segment_steps
+        if endpoint is not None:
+            entry["segment_to"] = endpoint
+            try:
+                selected = _prefix(path["steps"], endpoint)
+            except (ValueError, TypeError, KeyError, AttributeError) as exc:
+                unmatched.append(dict(entry, reason=str(exc)))
+                continue
         rows = list(enumerate(path["steps"]))
         if selected:
             rows = [(i, raw) for i, raw in rows if raw["step_id"] in selected]
@@ -243,6 +270,13 @@ def compare_che_steps(data):
     mapping = request.state_map
     if len(set(mapping.values())) != len(mapping):
         raise ValueError("one_to_one_CHE_state_map_required")
+    endpoints = {}
+    if request.segment_to is not None:
+        if request.left.segment_steps or request.right.segment_steps:
+            raise ValueError("choose_segment_to_or_segment_steps")
+        if request.segment_to not in mapping:
+            raise ValueError("segment_to_requires_mapped_left_state")
+        endpoints = {"left": request.segment_to, "right": mapping[request.segment_to]}
     unmatched, pairs, sources, candidates = [], [], [], []
     conditions = defaultdict(set)
     groups = defaultdict(lambda: {"left": [], "right": []})
@@ -257,7 +291,7 @@ def compare_che_steps(data):
                                 reference=profile.get("reference") if isinstance(profile, dict) else None,
                                 reference_ref=profile.get("reference_ref") if isinstance(profile, dict) else None))
             try:
-                entries = list(_record(side, receipt, source, translate, unmatched))
+                entries = list(_record(side, receipt, source, translate, unmatched, endpoints.get(label)))
             except (ValueError, TypeError, KeyError, AttributeError, ArithmeticError) as exc:
                 unmatched.append(dict(source, reason=str(exc)))
                 continue

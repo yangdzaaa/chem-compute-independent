@@ -947,6 +947,37 @@ def test_saved_che_segment_compares_checked_contiguous_steps(invoke):
     assert any(x["reason"] == "step_energy_mismatch" for x in changed["unmatched"])
 
 
+def test_saved_che_prefix_uses_mapped_state_not_step_numbers(invoke):
+    doc = peroxide()
+    first = doc["che_profile"]["pathways"][0]["steps"][0]
+    back = dict(step_id="back", stoichiometry={k: -v for k, v in first["stoichiometry"].items()})
+    doc["che_profile"]["pathways"].append(dict(
+        path_id="loop", steps=[first, back, dict(first, step_id="again")]))
+    receipt = invoke(FREE, doc)
+    other = deepcopy(receipt)
+    left = dict(path_id="peroxide", receipts={"A": receipt})
+    right = dict(path_id="concerted", receipts={"B": other})
+    request = dict(left=left, right=right, state_map={k: k for k in doc["che_profile"]["counts"]})
+
+    def compare(endpoint):
+        task = dict(task_id="prefix", task_family="periodic_review", gate_status="PASS",
+                    handoff=dict(che_step_comparison=dict(request, segment_to=endpoint)))
+        return invoke(TOOL, {"task": task})["required_followups"][0]
+
+    full = compare("H2O2+*")
+    assert full["status"] == "ok" and full["solver_invocations"] == 0
+    assert full["pairs"][0]["left"]["segment_steps"] == ["form", "release"]
+    assert full["pairs"][0]["right"]["segment_steps"] == ["two"]
+    assert not compare("OOH*")["pairs"]
+    right["path_id"] = "loop"
+    loop = compare("OOH*")
+    assert not loop["pairs"] and any(r["reason"] == "ambiguous_segment_endpoint" for r in loop["unmatched"])
+    right["path_id"] = "peroxide"
+    assert compare("OOH*")["pairs"][0]["right"]["segment_steps"] == ["form"]
+    other["rows"][1]["sites"] = {"M": 2}
+    assert not compare("OOH*")["pairs"]
+
+
 def test_saved_che_distinguishes_extent_direction_and_scale(invoke):
     doc = peroxide()
     cfg = doc["che_profile"]
