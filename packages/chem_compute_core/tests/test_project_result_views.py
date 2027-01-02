@@ -866,3 +866,45 @@ def test_reopen_molecular_labels_keeps_engine_scope_for_single_task_and_revision
         wrong = invoke("tasks", view="full", engine="vasp", **selector)
         assert wrong["status"] == "blocked" and "task" not in wrong
         assert wrong["blockers"] == ["task_record_engine_mismatch"]
+
+
+def test_reopen_partial_qe_archive_keeps_integrity_separate_from_original_exit(project, monkeypatch):
+    server, args = project
+    retention = {
+        "integrity": "evidence_changed", "recorded_state": "failed", "attempt_state": "evidence_changed",
+        "required": ["started.json", "receipt.json", "version.log", "version.err", "aimd.in", "stdout.log"],
+        "missing": ["version.err", "version.log"], "changed": [], "unverified": [],
+        "matched": ["aimd.in", "stdout.log"],
+    }
+    observation = dict(
+        engine="qe", task="optimization", run_id="relax", attempt=1,
+        input_sha256="b" * 64, receipt_sha256="a" * 64, failure="nonzero_exit", exit_code=3,
+        status="partial", state="evidence_changed", blockers=["aimd_artifact_changed"],
+        qe_retention=retention, parsed_trajectory={"last_native_step": 1},
+    )
+
+    def call(name, **kw):
+        return server.invoke_mcp_tool(
+            "compute", "chem_compute_project_" + name, server.build_tools("compute"),
+            {"project_root": args["project_root"], **kw},
+        )["payload"]
+
+    host = load_mcp_module("project_host")
+    monkeypatch.setattr(host, "_monitor_engine", lambda _: observation)
+    request = dict(engine="md", task_id="surface", aimd_run_id="relax", execute=True)
+    result = call("monitor", **request)
+    assert result["monitor"]["failure"]["blockers"] == ["aimd_artifact_changed"]
+    assert result["monitor"]["latest_valid_step"] is None
+    assert result["monitor_snapshot"]["qe_retention"] == retention
+    monkeypatch.setattr(host, "_monitor_engine", lambda _: pytest.fail("saved snapshot must not refresh"))
+    saved = call("monitor", task_ids=["surface"])["tasks"][0]
+    assert saved["monitor_snapshot"]["qe_retention"] == retention
+    for row in (call("tasks")["tasks"][0], call("tasks", view="results", task_id="surface")["task"]):
+        assert row["stage"] == "evidence_changed" and row["next_action"] == "review"
+        assert row["qe_retention"] == dict(retention, observed_at=saved["observed_at"], source_rechecked=False)
+        assert "next_call" not in row and "native_recovery" not in row
+    # Older readers had no file-level evidence: never infer matches from a name.
+    observation.pop("qe_retention")
+    monkeypatch.setattr(host, "_monitor_engine", lambda _: observation)
+    call("monitor", **request)
+    assert "qe_retention" not in call("tasks", task_id="surface")["task"]

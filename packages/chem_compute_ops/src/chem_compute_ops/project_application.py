@@ -640,11 +640,17 @@ class ProjectApplication:
                 "checkpoint": observed.get("checkpoint"),
             },
         }
-        if failure:
-            result["blockers"] = [str(failure)] if not isinstance(failure, list) else failure
+        # Archive damage is today's observation. A nonzero exit in the
+        # original receipt must not replace the current integrity blocker.
         if state == "evidence_changed":
+            result["blockers"] = observed.get("blockers") or ["aimd_artifact_changed"]
+            retention = observed.get("qe_retention")
+            if observed.get("engine") == "qe" and isinstance(retention, dict):
+                result["monitor_snapshot"]["qe_retention"] = retention
             for key in ("parsed_trajectory", "output_artifacts", "inspection"):
                 result.pop(key, None)
+        elif failure:
+            result["blockers"] = [str(failure)] if not isinstance(failure, list) else failure
         return result
 
     @staticmethod

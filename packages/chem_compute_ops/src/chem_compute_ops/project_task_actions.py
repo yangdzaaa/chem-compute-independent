@@ -69,7 +69,7 @@ from chem_compute_ops.task_record_storage import (
 
 _TASK_LIST_KEYS = (
     "task_id", "engine", "job_ids", "stage", "next_action", "submission_state", "check_stale", "scheduler_failure_stage",
-    "pending_cancellations",
+    "pending_cancellations", "qe_retention",
     "local_run_id", "local_process_status", "local_terminal_confirmed", "exit_code", "failure_domain", "failure_codes",
 )
 _TASK_FIELD_GUARDS = {

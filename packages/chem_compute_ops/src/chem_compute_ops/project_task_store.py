@@ -1099,7 +1099,9 @@ def recorded_result_card(record: JsonDict, *, include_next_call: bool = False) -
         "job_ids": card["job_ids"],
         "stage": card["stage"],
         "next_action": card["next_action"],
-        **{key: card[key] for key in ("failure_codes", "failure_domain", "scheduler_failure_stage", "pending_cancellations") if key in card},
+        **{key: card[key] for key in (
+            "failure_codes", "failure_domain", "scheduler_failure_stage", "pending_cancellations", "qe_retention",
+        ) if key in card},
         "last_action": record.get("action"),
         "last_status": record.get("status"),
         "blockers": record.get("blockers") or [],
@@ -1526,6 +1528,17 @@ def _recovery_card(record: JsonDict, analysis: JsonDict | None) -> JsonDict:
         next_call["arguments"]["expected_allocation_sha256"] = collection_allocation_digest(record)
     monitor = _safe_background_monitor(record.get("background_monitor")) or {}
     recovery: JsonDict = {}
+    if context.get("aimd_run_id"):
+        observation = record.get("last_observation") or {}
+        snapshot = observation.get("monitor_snapshot") or {}
+        if snapshot.get("state") == "evidence_changed":
+            # Neither an unstarted job nor evidence of calculation failure.
+            stage = "evidence_changed"
+            if snapshot.get("qe_retention"):
+                recovery["qe_retention"] = {
+                    **snapshot["qe_retention"], "observed_at": observation.get("observed_at"),
+                    "source_rechecked": False,
+                }
     local = _local_exit_observation(record)
     if "exit_code" in local:
         recovery["exit_code"] = local["exit_code"]
