@@ -520,9 +520,10 @@ def _reference_matches(key: str, expected: object, actual: object) -> bool:
     elif key == "temperature_k":
         if not _finite_number(expected) or not _finite_number(actual) or expected <= 0:
             return False
-    elif key in {"method", "energy_kind", "geometry_hash", "reference_state"}:
-        if not isinstance(expected, str) or not expected.strip():
-            return False
+    elif key in {"method", "energy_kind", "geometry_hash", "reference_state"} and (
+        not isinstance(expected, str) or not expected.strip()
+    ):
+        return False
     return expected is not None and expected != "" and same_evidence_value(expected, actual)
 
 
