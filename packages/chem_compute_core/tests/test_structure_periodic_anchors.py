@@ -59,3 +59,52 @@ def test_horizontal_automatic_top_retains_full_sheared_c_image_shift(tmp_path):
         candidate["builder_receipt"]["operation_parameters"]["automatic_placement"]
         == candidate["automatic_placement"]
     )
+
+
+def test_cu111_oh_grouping_uses_checked_original_not_centered_preview(tmp_path):
+    from copy import deepcopy
+    from hashlib import sha256
+
+    from ase.build import add_adsorbate
+
+    server = import_structure_server()
+    from servers.structure_adsorption_checks import _batch_equivalence
+
+    slab = fcc111("Cu", size=(3, 3, 3), a=3.61, vacuum=10)
+    add_adsorbate(slab, "O", 1.9, "ontop")
+    add_adsorbate(slab, "H", 2.87, "ontop")
+    paths = []
+    for label in ("top", "wrapped", "flipped", "shifted"):
+        pose = slab.copy()
+        if label == "wrapped":
+            pose.positions[-1] += pose.cell[0]
+        elif label == "flipped":
+            pose.positions[-2:] = pose.positions[[-1, -2]]
+        elif label == "shifted":
+            pose.positions[-2:, 0] += 0.4
+        path = tmp_path / f"POSCAR.{label}"
+        write(path, pose, format="vasp", direct=True)
+        paths.append(str(path))
+    source = tmp_path / "POSCAR.wrapped"
+    raw = source.read_bytes()
+    policy = _example("structure_adsorption_batch_preflight", "oh_endpoints", tmp_path)["adsorption"]
+    policy["symprec_A"] = 1e-5
+    result = server.structure_adsorption_batch_preflight(dict(
+        structure_paths=paths, adsorption=policy, adsorbate_indices=[27, 28],
+        slab_indices=list(range(27)), adsorbate_bond_pairs=[[27, 28]],
+    ))
+    assert result["equivalence"]["groups"] == [[0, 1], [2], [3]]
+    row = result["results"][1]
+    preview = row["adsorption_centering"]["files"]["POSCAR"]
+    assert preview["source_sha256"] == sha256(raw).hexdigest() != preview["sha256"]
+    assert row["source_poscar_sha256"] == preview["sha256"]
+    assert source.read_bytes() == raw
+    tampered = deepcopy(row)
+    tampered["adsorption_centering"]["files"]["POSCAR"]["content"] += "\n"
+    assert _batch_equivalence([tampered], policy)["skipped"] == [
+        {"index": 0, "reason": "adsorption_preview_changed_since_preflight"}
+    ]
+    source.write_bytes(raw + b"\n")
+    assert _batch_equivalence([row], policy)["skipped"] == [
+        {"index": 0, "reason": "adsorption_geometry_changed_since_preflight"}
+    ]

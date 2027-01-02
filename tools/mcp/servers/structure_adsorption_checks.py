@@ -811,7 +811,24 @@ def _batch_equivalence(rows: list[JsonDict], policy: JsonDict, *, align_slab_ori
             skipped[index] = "substrate_mapping_or_exchange_unresolved"
             continue
         try:
-            atoms, labels = _checked_batch_frame(row)
+            if row.get("structure_representation") == "centered_in_memory":
+                # The recheck hashes a translated preview, not the file on disk.
+                # Compare original frames in their common slab origin and still
+                # require both the preview and the original to match the receipt.
+                centering = row["adsorption_centering"]
+                preview = centering["files"]["POSCAR"]
+                source = centering["original_periodic_representation"]["transform_review"]
+                if source["source_poscar_sha256"] != preview["source_sha256"]:
+                    raise ValueError("adsorption_geometry_changed_since_preflight")
+                if not (
+                    hashlib.sha256(preview["content"].encode()).hexdigest()
+                    == preview["sha256"] == row["source_poscar_sha256"]
+                ):
+                    raise ValueError("adsorption_preview_changed_since_preflight")
+                original = dict(row, source_poscar_sha256=preview["source_sha256"])
+            else:
+                original = row
+            atoms, labels = _checked_batch_frame(original)
         except (ValueError, OSError, IndexError, RuntimeError) as exc:
             skipped[index] = str(exc)
             row["status"] = "invalid"
@@ -830,7 +847,7 @@ def _batch_equivalence(rows: list[JsonDict], policy: JsonDict, *, align_slab_ori
         # Each path was checked separately. Only compare identical inputs once
         # in the quadratic distance/matching step, then restore all row indices.
         partition = partitions.setdefault(key, {})
-        indices, _ = partition.setdefault(row["source_poscar_sha256"], ([], atoms))
+        indices, _ = partition.setdefault(original["source_poscar_sha256"], ([], atoms))
         indices.append(index)
     for items in partitions.values():
         members, frames = zip(*items.values(), strict=True)
