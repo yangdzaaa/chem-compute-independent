@@ -2592,3 +2592,23 @@ def test_named_submission_lookup_lists_same_name_tasks_without_selecting_one(tmp
     assert len(rows) == 2 and all(row["context"]["display_name"] == common["display_name"] for row in rows.values())
     assert rows["prior"]["job_ids"] == ["1901"]
     assert not rows["current"]["job_ids"] and rows["current"]["submission_uncertain"]
+
+
+def test_vasp_copy_review_suggests_only_scoped_local_hash_checks(tmp_path, monkeypatch):
+    discover = load_chem_mcp_server().chem_compute_list_tools
+    name = "chem_compute_project_tasks"
+    question = "请确认收回的 VASP 优化结果有没有被替换\uff0c先别重投"
+    query = dict(query=question, detail="index")
+    monkeypatch.delenv("CHEM_COMPUTE_PROJECT_ROOT", raising=False)
+    unscoped = discover(query)
+    assert unscoped["tools"][0]["name"] == name and "next_call" not in unscoped
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(tmp_path))
+    expected = dict(project_root=str(tmp_path), execution_mode="assist", engine="vasp",
+                    view="results", fields=["collection_repair", "collection_repair.local_files"])
+    for text in (question, "上次收回来的VASP弛豫文件和当时一样吗\uff1f", "核对一下已取回的 vasp 作业输出\uff0c哪些改过了\uff1f"):
+        assert discover(dict(query, query=text))["next_call"] == dict(tool=name, arguments=expected)
+    by_job = discover(dict(query, query="收回的VASP作业号00150结果是不是被换了\uff1f"))
+    assert by_job["next_call"] == dict(tool=name, arguments=dict(expected, job_ids=["00150"]))
+    for extra in ("和QE", " /tmp/test", " unknown_parameter", " 500", " ENCUT=500", "参数", "路径"):
+        assert discover(dict(query, query=question + extra)).get("next_call", {}).get("tool") != name
+    assert not discover(dict(query, server="vasp"))["tools"]

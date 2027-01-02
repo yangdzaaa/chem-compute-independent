@@ -1089,10 +1089,27 @@ def _named_submission_question(query: str) -> bool:
     )
 
 
+def _vasp_copy_review(query: str) -> list[str] | None:
+    """Recognize retained-file identity questions, optionally scoped to labelled jobs."""
+    prose, count = re.subn(r"(?<![a-z0-9_])vasp(?![a-z0-9_])", "", query, flags=re.I)
+    if (count != 1 or re.search(r"参数|路径|目录|任务号|任务编号", prose)
+            or not re.search(r"收回|取回|回收|收齐", prose)
+            or not re.search(r"文件|输出|结果|原件", prose)
+            or not re.search(r"确认|核对|检查|查查|看看|有没有|是否|哪些|是不是|没有|[吗呢?\uff1f]", prose)
+            or not re.search(r"被换|换过|替换|改过|改动|修改|变了|变化|一致|一样", prose)):
+        return None
+    # Never turn an unresolved selector (another engine, a path, a number,
+    # or a parameter assignment) into a project-wide file inspection.
+    if re.fullmatch(r"[一-鿿\s,\uff0c?\uff1f。]+", prose):
+        return []
+    jobs = _collection_job_ids(prose)
+    return jobs if 0 < len(jobs) <= 100 else None
+
+
 def _question_variants(query: str | None) -> Iterator[str | None]:
     """Only retry an empty search. Keep the original query in pagination and cache identities."""
     yield query
-    if query and _named_submission_question(query):
+    if query and (_named_submission_question(query) or _vasp_copy_review(query) is not None):
         yield "chem_compute_project_tasks"
         return
     if not query or not re.search(r"吸附|位点|顶位|桥位|晶面|表面", query):
@@ -1623,6 +1640,17 @@ def chem_compute_list_tools(arguments: JsonDict, *, catalog: Callable) -> JsonDi
                     "arguments": {"project_root": root, "execution_mode": execution_mode.value, "view": "full",
                                   "fields": ["context.display_name", "context.remote_name",
                                              "objective_ref", "branch_ref", "event_id"]},
+                }
+            return page
+        if (jobs := _vasp_copy_review(query)) is not None:
+            root = os.environ.get("CHEM_COMPUTE_PROJECT_ROOT", "").strip()
+            if Path(root).is_absolute():
+                page["next_call"] = {
+                    "tool": "chem_compute_project_tasks",
+                    "arguments": {"project_root": root, "execution_mode": execution_mode.value,
+                                  "engine": "vasp", "view": "results",
+                                  "fields": ["collection_repair", "collection_repair.local_files"],
+                                  **({"job_ids": jobs} if jobs else {})},
                 }
             return page
         if not (jobs := _collection_job_ids(query)):
