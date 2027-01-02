@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 from collections import Counter
 from io import StringIO
 from pathlib import Path
@@ -375,6 +376,17 @@ def bind_candidate(arguments: JsonDict, structure: JsonDict, reference: bytes | 
     if len(candidates) != 1:
         raise ValueError("candidate_manifest_requires_unique_poscar_match")
     candidate = candidates[0]
+    # A copied POSCAR may match by content, but a registered path cannot
+    # silently switch to a sibling's map. Never open paths from the manifest.
+    supplied = arguments["reference"]["path"] if reference is not None else arguments.get("structure_path")
+    if supplied is not None:
+        source_path = os.path.abspath(supplied)
+        for row in manifest["candidates"]:
+            if row is candidate:
+                continue
+            for path in (row.get("path"), row.get("builder_receipt", {}).get("output_path")):
+                if isinstance(path, str) and path and os.path.abspath(path) == source_path:
+                    raise ValueError("candidate_manifest_path_digest_conflict")
     verified = candidate["constraint_verification"]
     rows = candidate["atom_identity_map"]
     checksum = stable_json_hash({"poscar_sha256": digest, "atom_identity_map": rows})

@@ -474,3 +474,59 @@ def test_periodic_endpoint_group_keeps_both_origins_but_skips_ambiguous_maps(tmp
     for row in unresolved:
         assert row["status"] == "review" and "initial_frame" not in row
         assert row["source_poscar_sha256"] == first["source_poscar_sha256"]
+
+
+def test_manifest_cannot_reassign_an_initial_path_to_a_sibling(tmp_path):
+    build = _inputs(tmp_path)
+    del build["placement"]
+    build["site_types"] = ["top", "bridge", "hollow"]
+    with _router(tmp_path) as run:
+        made = run("structure_build_adsorption_sites", build)
+        sources = [Path(c["path"]) for c in made["candidates"]]
+        originals = [src.read_bytes() for src in sources]
+        refs = {}
+        for i, source in enumerate(sources):
+            target = tmp_path / f"CONTCAR.{i}"
+            target.write_bytes(originals[i])
+            refs[str(target)] = dict(
+                path=str(source), target_indices=list(range(5)), candidate_id=f"ads{i}"
+            )
+        tool = "structure_adsorption_batch_preflight"
+        args = _example(tool, "oh_endpoints", tmp_path)
+        args["adsorption"]["symprec_A"] = 1e-5
+        args.update(
+            structure_paths=list(refs), initial_frame_pbc=[True, True, False],
+            reference=dict(paths_by_structure=refs),
+        )
+        before = run(tool, args)["results"]
+        assert len({r["initial_frame"]["initial_hash"] for r in before}) == 3
+        # Neither rearranged Cu rows nor a moved H can replace the original.
+        lines = originals[0].splitlines(keepends=True)
+        lines[9], lines[10] = lines[10], lines[9]
+        sources[0].write_bytes(b"".join(lines))
+        sources[1].write_bytes(originals[1].replace(b"6.8", b"6.9"))
+        changed = run(tool, args)
+        assert changed["invalid_paths"] == list(refs)[:2]
+        assert all("initial_frame" not in r for r in changed["results"][:2])
+        assert changed["results"][2] == before[2]
+
+        # A sibling has a valid digest, but not for this registered initial path.
+        sources[1].write_bytes(originals[1])
+        sources[0].write_bytes(originals[1])
+        replaced = run(tool, args)
+        assert replaced["invalid_paths"] == list(refs)[:1]
+        bad = replaced["results"][0]
+        assert "candidate_manifest_path_digest_conflict" in str(bad["problems"])
+        assert bad["candidate_id"] == "ads0" and "initial_frame" not in bad
+        assert replaced["equivalence"]["groups"] == [[1], [2]]
+        assert replaced["results"][1:] == before[1:]
+
+        # A separately archived copy of the original is still usable by digest.
+        archived = tmp_path / "archived.POSCAR"
+        archived.write_bytes(originals[0])
+        refs[next(iter(refs))]["path"] = str(archived)
+        recovered = run(tool, args)["results"][0]
+        assert recovered["initial_frame"] == before[0]["initial_frame"]
+        assert recovered["endpoint_identity"] == before[0]["endpoint_identity"]
+        del args["candidate_manifest_path"]
+        assert all("initial_frame" not in row for row in run(tool, args)["results"])
