@@ -1143,6 +1143,9 @@ def test_chinese_question_discovery_stdio(tmp_path):
         xyz = "我有一个 xyz\uff0c帮我算这个结构的气相单点能"
         for wording in (xyz, xyz.replace(" ", ""), "这个 XYZ 结构做真空单点要先核对什么电荷和多重度"):
             assert names(wording)[0] == "structure_check_connectivity"
+        model = "水分子的 XYZ\uff0c中性单重态\uff0c气相用 PBE/STO-3G 看能量"
+        assert names(model)[0] == names(model.replace("用 PBE/STO-3G ", ""))[0] == "structure_check_connectivity"
+        assert names(model + "unknown_parameter") == []
         assert names(xyz + "unknown_parameter") == names("请帮我找出这个 xyz 文件是谁创建的") == []
         flow = "chem_compute_campaign_plan_followups"
         assert names("我有电流和取补液记录\uff0c想看哪一段甲酸根生成得最快")[0] == flow

@@ -92,6 +92,24 @@ prepare an explicit revision. Do not substitute a sibling POSCAR.
 - 将核实的原子符号和数值坐标、单位、电荷、`spin=2S` 作为 JSON 数据随 `args` 传给固定库调用，绝不拼接用户文本为代码。例中两 H 相距 0.74 Å，电荷和 spin 均为 0，可用 `gto.Mole.build(parse_arg=False, verbose=4, ...)`、`dft.RKS` 和明确的泛函与基组。不要把此闭壳层示例套给开壳层。无需为独立分子伪造轨迹。
 - 独占新建日志，核对退出码、`solver.converged`、打印结构、模型、总能量和单位，保留版本与日志摘要。若已有 `chem_compute_campaign_plan_followups` 的 `fragments.pyscf`，复用它，并把日志路径、SHA-256、片段摘要和退出码放回原 `handoff.output_files.pyscf` 核对 `printed_input_check`。单点不证明极小值，也不是自由能。
 
+**只预览，不启动进程。** 以明确指定气相 PBE/STO-3G 的中性单重态水为例：核对非周期、O 和两个 H、10 电子，使用用户声明的电荷与多重度（与文件冲突先澄清）。展示来源摘要、帧号及拟用的 PySCF RKS、泛函、基组和单位。若未指定方法且只是想初看能量，AI 可提议 PBE/def2-SVP，说明它比极小基 STO-3G 有更多描述极化的自由度，建议后续用更大基组检查敏感性；有原对照时优先沿用其条件。不要让用户挑执行命令，也不把示例当默认值。
+
+拟给 `local_run_python_env` 的参数只展示、不调用：`env_id` 取上面登记的候选（未核实依赖时标明），`workdir` 为拟用的隔离绝对目录，`args` 为一个字符串的列表，该字符串是 JSON 编码的 `[[element,coordinates_angstrom],...]`，逐行取自 `identity_record.source_atom_mapping`，不改排序。`code` 固定如下，仅适用于该水分子和指定模型：
+
+```python
+import json, sys
+from pyscf import gto, dft
+mol = gto.Mole()
+mol.build(parse_arg=False, atom=json.loads(sys.argv[1]), unit="Angstrom",
+          charge=0, spin=0, basis="sto-3g", verbose=4)
+solver = dft.RKS(mol)
+solver.xc = "PBE"
+energy = solver.kernel()
+if not solver.converged:
+    raise RuntimeError("SCF not converged")
+print("Total energy (Hartree):", energy)
+```
+
 ### 优化到谐频
 
 以气相中性单重态水为例，若目标是低成本核查几何和振动模式，可在上述已核验的本地环境运行 PySCF 的 RHF/def2-SVP（不代替用户指定方法）。优化全部原子的笛卡尔坐标时，SciPy BFGS 用 Bohr，返回每一步的 SCF 总能量和解析梯度（Ha/Bohr）。逐步检查 SCF 收敛。用最终几何重新计算梯度并核对优化器退出原因；只达到迭代上限时保留几何和诊断，不判为极小值。
