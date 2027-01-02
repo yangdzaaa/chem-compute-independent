@@ -1719,3 +1719,25 @@ def test_batch_net_amounts_one_trace_split_at_measured_sample(run):
     table["split_sample_s"] = 600
     trace.write_text(trace.read_text().replace("600,-10", "601,-10"))
     run(data, "recorded_current_window_endpoints_required")
+
+    table["split_sample_s"] = "all"
+    run(data, "recorded_current_window_endpoints_required")
+    trace.write_text(trace.read_text().replace("601,-10", "600,-10"))
+    # Three interior samples, two refills and a terminal sample reported with residual stock.
+    table["liquid_inventory"] = "final_after_sample"
+    sheet.write_text(sheet.read_text().replace("final,1200,9,7.5", ",-0.4,RHE,0,1200\na,cell,HCOO-,".join(
+        ["sample,800,2,4", "refill,800,1,1", "sample,1200,1,5.5", "final,1200,7,5.5"])))
+    result = run(data)
+    series = result["flow_table"]["sample_intervals"]
+    rows = series["windows"]
+    assert [r["window_s"] for r in rows] == [[0, 200], [200, 600], [600, 800], [800, 1200]]
+    assert [r["signed_charge_c"] for r in rows] == [-3, -6, -4, -10]
+    assert [r["cumulative_signed_charge_c"] for r in rows] == [-3, -9, -13, -23]
+    assert [r["cumulative_net_amounts_mol"]["HCOO-"] for r in rows] == pytest.approx([11e-6, 20e-6, 36.2e-6, 51.2e-6])
+    assert rows[-1]["cumulative_net_amounts_mol"] == pytest.approx(result["faradaic"]["net_amounts_mol"])
+    assert series["missing_products"] == ["CH3OH"] and all("CH3OH" not in r["net_amounts_mol"] for r in rows)
+    stocks = [r["inventory_umol"]["HCOO-"] for r in rows]
+    assert [v["sampled"] for v in stocks] == pytest.approx([0, 3, 2.2, 13.5])
+    assert [v["refilled"] for v in stocks] == [0, 1, 0, 1]
+    assert [v["net"] for v in stocks] == pytest.approx([11, 9, 16.2, 15])
+    assert [v["initial"] for v in stocks[1:]] == [v["final"] for v in stocks[:-1]]

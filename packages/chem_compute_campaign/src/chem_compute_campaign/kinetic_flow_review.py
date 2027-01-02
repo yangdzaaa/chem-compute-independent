@@ -61,9 +61,10 @@ class FlowTable(Input):
         default=None, description="Batch umol: replace net_amount,unit with event,time_s,volume_mL,concentration_mM. "
         "Use initial_sample_refill_final for pre-sampling final stock (transfers strictly inside the window). "
         "Only final_after_sample requires one sample at end time immediately before final residual stock.")
-    split_sample_s: float | None = Field(
+    split_sample_s: float | Literal["all"] | None = Field(
         default=None, description="One liquid inventory with current_trace: compare windows before and after an "
-        "interior sample time (s), recorded on both tables. Boundary sample and refill count in the later window.")
+        "interior sample time (s), or 'all' for adjacent windows at every interior sample. Each cut must be "
+        "recorded on both tables. Boundary sample and refill count in the later window.")
     current_trace: CurrentTrace | None = Field(
         default=None, description="With charge_from=flow_table, replaces the four charge columns, not collection times.")
     operation: Literal["list_conditions"] | None = Field(
@@ -169,7 +170,7 @@ def _trace_rows(trace, read, keys):
     return sheet["hash"], traces
 
 
-def _trace_charge(request, key, traces, start, end):
+def _trace_integrator(request, key, traces):
     digest, grouped = traces
     trace = request.flow_table.current_trace
     samples = grouped[key]
@@ -183,24 +184,29 @@ def _trace_charge(request, key, traces, start, end):
     times = [float(r["time_s"]) for r in samples]
     if not all(map(math.isfinite, times)) or any(b <= a for a, b in pairwise(times)):
         raise ValueError("current_times_must_increase")
-    if start >= end or start not in times or end not in times:
-        raise ValueError("recorded_current_window_endpoints_required")
-    window = slice(times.index(start), times.index(end) + 1)
-    currents = [float(r["current"]) * units[unit] for r in samples[window]]
-    sign = 1 if trace.polarity == "positive" else -1
-    if any(not math.isfinite(v) or sign * v < 0 for v in currents):
-        raise ValueError("current_not_finite_or_not_declared_single_polarity")
-    gaps = [b - a for a, b in pairwise(times[window])]
-    try:
-        signed = integrate_samples(currents, gaps)
-    except OverflowError as exc:
-        raise ValueError("current_integral_out_of_range") from exc
-    if not math.isfinite(signed):
-        raise ValueError("current_integral_out_of_range")
-    meta = dict(trace.model_dump(), sha256=digest, signed_charge_c=signed, current_unit=unit,
-                formula="trapezoid", sample_count=len(currents), max_sample_gap_s=max(gaps),
-                integration_error="not_estimated")
-    return dict(charge_start_s=start, charge_end_s=end, absolute_charge_c=sign * signed, charge_source=ref), meta
+    positions = {t: i for i, t in enumerate(times)}
+
+    def charge(start, end):
+        if start >= end or start not in positions or end not in positions:
+            raise ValueError("recorded_current_window_endpoints_required")
+        window = slice(positions[start], positions[end] + 1)
+        currents = [float(r["current"]) * units[unit] for r in samples[window]]
+        sign = 1 if trace.polarity == "positive" else -1
+        if any(not math.isfinite(v) or sign * v < 0 for v in currents):
+            raise ValueError("current_not_finite_or_not_declared_single_polarity")
+        gaps = [b - a for a, b in pairwise(times[window])]
+        try:
+            signed = integrate_samples(currents, gaps)
+        except OverflowError as exc:
+            raise ValueError("current_integral_out_of_range") from exc
+        if not math.isfinite(signed):
+            raise ValueError("current_integral_out_of_range")
+        meta = dict(trace.model_dump(), sha256=digest, signed_charge_c=signed, current_unit=unit,
+                    formula="trapezoid", sample_count=len(currents), max_sample_gap_s=max(gaps),
+                    integration_error="not_estimated")
+        return dict(charge_start_s=start, charge_end_s=end, absolute_charge_c=sign * signed, charge_source=ref), meta
+
+    return charge
 
 
 def _from_table(request, read):
@@ -302,7 +308,7 @@ def _liquid_amounts(rows, mode, split):
         schedule = timeline
         volume = events[0][2]
         terms = [-volume * events[0][3]]
-        cut = None
+        cuts = []
         if mode == "final_after_sample":
             if events[-2][:2] != (end, "sample"):
                 raise ValueError("terminal_sample_required_before_residual_stock")
@@ -313,9 +319,9 @@ def _liquid_amounts(rows, mode, split):
             if (event not in {"sample", "refill"} or (not terminal and not start < t < end) or t < previous[0]
                     or (t == previous[0] and (previous[1], event) != ("sample", "refill"))):
                 raise ValueError(f"invalid_or_duplicate_liquid_event:{i}")
-            if t == split and event == "sample" and start < t < end:
+            if split in ("all", t) and event == "sample" and start < t < end:
                 # Well-mixed inventory immediately BEFORE withdrawal, not the withdrawn amount.
-                cut = len(terms), volume * concentration, i
+                cuts.append((len(terms), volume * concentration, i, t))
             sign = 1 if event == "sample" else -1
             volume -= sign * transfer
             if volume <= 0 or not math.isfinite(volume):
@@ -327,13 +333,20 @@ def _liquid_amounts(rows, mode, split):
             terms.append(events[-1][2] * events[-1][3])
             net = math.fsum(terms)
             if split is not None:
-                if cut is None:
+                if not cuts:
                     raise ValueError("split_requires_recorded_interior_liquid_sample")
-                index, stock, record = cut
-                if not math.isfinite(stock):
-                    raise ValueError("liquid_inventory_out_of_range")
-                parts[name] = dict(sample_record=record, stock_before_sample_umol=stock,
-                                   early=math.fsum([*terms[:index], stock]), late=math.fsum([-stock, *terms[index:]]))
+                cuts.append((len(terms) - 1, terms[-1], events[-1][-1], end))
+                begin, initial = 1, -terms[0]
+                parts[name] = []
+                for index, stock, record, time in cuts:
+                    if not math.isfinite(stock):
+                        raise ValueError("liquid_inventory_out_of_range")
+                    transfers = terms[begin:index]
+                    parts[name].append(dict(end_s=time, end_record=record, initial=initial, final=stock,
+                                            sampled=math.fsum(v for v in transfers if v > 0),
+                                            refilled=math.fsum(-v for v in transfers if v < 0),
+                                            net=math.fsum([-initial, *transfers, stock])))
+                    begin, initial = index, stock
         except OverflowError as exc:
             raise ValueError("liquid_inventory_out_of_range") from exc
         result.append((events[0][-1], dict(common, species=name, net_amount=str(net), unit="umol")))
@@ -352,7 +365,8 @@ def _condition_rows(request, digest, key, rows, traces):
         net_rows = [row for _, row in rows]
     if traces:
         start, end = (float(rows[0][1][k]) for k in ("collection_start_s", "collection_end_s"))
-        charge, meta = _trace_charge(request, key, traces, start, end)
+        integrate = _trace_integrator(request, key, traces)
+        charge, meta = integrate(start, end)
         rows = [(i, dict(row, **charge)) for i, row in rows]
     readings, amounts = set(), {}
     flows, records, conditions, seen = {}, [], set(), set()
@@ -426,7 +440,7 @@ def _condition_rows(request, digest, key, rows, traces):
             cfg = FaradaicReview(**cfg.model_dump(exclude={"charge_from"}), condition_id=key,
                                  **charge_data, net_amounts_mol=amounts or None)
             if request.flow_table.split_sample_s is not None:
-                source["sample_intervals"] = _sample_intervals(request, source, cfg, parts, traces)
+                source["sample_intervals"] = _sample_intervals(request, source, cfg, parts, integrate)
     return flows, source, cfg
 
 
@@ -555,27 +569,42 @@ def _faradaic(request, rows, table, cfg):
     )
 
 
-def _sample_intervals(request, table, cfg, parts, traces):
+def _sample_intervals(request, table, cfg, parts, integrate):
     """Reuse the same CSV snapshots, clock, signed net inventory and per-window FE review."""
-    start, end = cfg.collection_window_s
     split = request.flow_table.split_sample_s
-    result = dict(split_sample_s=split, inventory_umol=parts, boundary_basis="before_sample",
+    result = dict(split_sample_s=split, boundary_basis="before_sample",
                   missing_products=[k for k in request.products if k not in parts],
                   scope="same_run_recorded_liquid_only_not_independent_replicates")
-    for label, a, b in (("early", start, split), ("late", split, end)):
-        charge, trace = _trace_charge(request, table["condition_id"], traces, a, b)
-        amounts = {k: parts[k][label] * MOL["umol"] for k in request.products if k in parts}
+    a = cfg.collection_window_s[0]
+    windows, cumulative, signed = [], {}, 0.
+    for i, segment in enumerate(next(iter(parts.values()))):
+        b = segment["end_s"]
+        charge, trace = integrate(a, b)
+        amounts = {k: parts[k][i]["net"] * MOL["umol"] for k in request.products if k in parts}
         window = cfg.model_copy(update=dict(collection_window_s=[a, b], charge_window_s=[a, b],
                                             absolute_charge_c=charge["absolute_charge_c"], net_amounts_mol=amounts))
         review = _faradaic(request, {}, table, window)
         rates = {k: n / (b - a) for k, n in amounts.items()}
         if not all(map(math.isfinite, rates.values())):
             raise ValueError("window_mean_net_rates_out_of_range")
-        result[label] = dict(window_s=[a, b], signed_charge_c=trace["signed_charge_c"],
-                             net_amounts_mol=amounts, window_mean_net_rates_mol_s=rates,
-                             charge_minus_signed_products_c=review.get("charge_minus_signed_products_c"),
-                             efficiency_fractions=review.get("efficiency_fractions", {}),
-                             warnings=review.get("warnings", []), unavailable=review.get("reason"))
+        row = dict(window_s=[a, b], signed_charge_c=trace["signed_charge_c"],
+                   net_amounts_mol=amounts, window_mean_net_rates_mol_s=rates,
+                   charge_minus_signed_products_c=review.get("charge_minus_signed_products_c"),
+                   efficiency_fractions=review.get("efficiency_fractions", {}),
+                   warnings=review.get("warnings", []), unavailable=review.get("reason"))
+        if split == "all":
+            signed += trace["signed_charge_c"]
+            cumulative = {k: cumulative.get(k, 0.) + value for k, value in amounts.items()}
+            row.update(cumulative_signed_charge_c=signed, cumulative_net_amounts_mol=cumulative,
+                       inventory_umol={k: rows[i] for k, rows in parts.items()})
+        windows.append(row)
+        a = b
+    if split == "all":
+        return dict(result, windows=windows)
+    result["early"], result["late"] = windows
+    result["inventory_umol"] = {
+        k: dict(sample_record=left["end_record"], stock_before_sample_umol=left["final"],
+                early=left["net"], late=right["net"]) for k, (left, right) in parts.items()}
     delta = result["late_minus_early"] = {}
     for metric in ("signed_charge_c", "charge_minus_signed_products_c"):
         first, last = result["early"][metric], result["late"][metric]

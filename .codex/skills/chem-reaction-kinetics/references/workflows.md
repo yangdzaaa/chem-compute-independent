@@ -2753,6 +2753,10 @@ run1,cathode,HCOO-,final,600,9,3,-0.4,RHE,0,600
 
 在 `required_followups[0].flow_table.sample_intervals` 对照 `early`、`late` 和 `late_minus_early` 的净量（mol）、`window_mean_net_rates_mol_s`（mol/s）和 `efficiency_fractions`（差值乘 100 为百分点）。分段独立积分，不相减累计 FE；时长不等时比较净速率而非净量。全程值仍在原 `faradaic`。净消耗不报正 FE，零电荷不算 FE，缺测不填零，电荷差不归给未知产物。仅代表所记液相边界，不包括未计气相或跨膜转移。没有分界取样或同刻电流时不要插值；若已有分段档案则用下述复核。
 
+**连续多次取样，怎样一次看相邻时段和累计量？** 将同一请求的 `flow_table.split_sample_s` 改为 `"all"`。读 `flow_table.sample_intervals.windows`，按所有中途实测 `sample` 时刻切分；单独补液不是分界点。每段取样前库存是前一段的终量和下一段的起量，分界取样、补液归入后段。若采用 `final_after_sample`，最末次取样归最后一段，余液为终量，不再生成零长窗口。电流表缺任一分界时刻则不拆分，不均分、不插值。
+
+逐段用 `inventory_umol` 核对 `net = final − initial + sampled − refilled`（均为 µmol 物质的量，非体积），并检查 `end_record` 对应的原始样品。每段净量和电荷读 `net_amounts_mol`、`signed_charge_c`，从全程起点至该段末的累积读 `cumulative_net_amounts_mol`、`cumulative_signed_charge_c`；末段累计须与全程同口径相符。分段 FE 用本段净量和电荷，不是累计 FE 的差。未测组分见 `missing_products`，不要填零。
+
 **只算最后一段电解新生成了多少？** 同一实验分前段、后段、全程三个 `condition_id`，在液相表和电流表中按相同 ID、原始时间轴和实际窗口对应，保留同一 `charge_source`，逐段查而不用 `batch_replicates`。若分界时取样，前段按 `final_after_sample` 记取出量和余液。后段 `initial` 直接接余液（同一时间、体积、浓度），不再扣样；全程只把这次取样记一次为中途 `sample`。若终点未再取样，后段和全程用 `initial_sample_refill_final`。入口按 ID 独立核算，不自动核对跨段带入。
 
 例如 600 s 余液 9 mL × 2.2 mM，900 s 为 9 mL × 3.2 mM，中间无转移，后段净增 9 µmol。误填起始浓度为零会得到 28.8 µmol，单段体积仍闭合。用全程独立核对净量与电荷：若前段 20 µmol、−9 C，后段 600/700/900 s 的电流 −10/−30/−20 mA 积分得 −7 C，则全程应为 29 µmol、−16 C。二电子产物后段 FE 为 24.81%，全程为 34.98%；不用末点电流乘时长，也不平均各段 FE。
