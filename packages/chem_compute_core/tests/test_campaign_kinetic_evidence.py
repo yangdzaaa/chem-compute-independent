@@ -788,8 +788,20 @@ def test_cantera_window_product_pair_resolves_each_basis_separately(run, saved_h
     assert end["molar_fractions"] == {"CO": .5, "CO2": .5}
     assert amount["denominator_species"] == ["CO", "CO2"] and amount["denominator"] == 10
     assert amount["denominator_unit"] == "kmol_m^-2" and amount["molar_fractions"] == {"CO": .4, "CO2": .6}
+    request["plot_pair"] = True
+    plot = run(payload)["pair_plot"]
+    assert plot["status"] == "ok" and plot["document"]["y_axis"]["unit"] == "fraction"
+    series = plot["document"]["datasets"]
+    assert [d["points"][0]["y"] for d in series] == [.5, .4, .5, .6]
+    for dataset in series:
+        src = dataset["source"]["point_sources"]["0"]
+        assert src["denominator_species"] == ["CO", "CO2"]
+        assert src["numerator"] / src["denominator"] == dataset["points"][0]["y"]
     record["rates"]["gas_species_net_production"]["CO"] = 1e-11
-    pair = run(payload)["pair_distribution"]
+    result = run(payload)
+    assert result["pair_plot"]["status"] == "partial"
+    assert result["pair_plot"]["document"]["datasets"][0]["points"][0]["y"] is None
+    pair = result["pair_distribution"]
     assert pair["instantaneous"]["molar_fractions"] is None
     assert pair["instantaneous"]["unavailable"] == {"CO": "unresolved"}
     assert pair["cumulative"]["molar_fractions"] is not None

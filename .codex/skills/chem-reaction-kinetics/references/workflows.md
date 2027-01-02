@@ -2603,6 +2603,12 @@ Keep the parent prediction when handing off `temperature_comparison`: its `prove
 
 **两种产物的分配：窗末和累计是否不同？** 在上述 `cantera_history_window` 中显式加 `"product_pair":["CO","CO2"]`，两者须为 `species` 中不同的物种；列出的 CH4 不进入分母。各温度及共同采样复核结果的 `pair_distribution` 分列 `instantaneous`（窗末净速率除以两者净速率之和）和 `cumulative`（先各自按实际秒数积分，再除以两者累计净量之和，不平均瞬时份额）。读 `denominator_species`、`denominator`、`denominator_unit` 与 `molar_fractions`。其中任一个净消耗或未超过记录的分辨率，该口径的份额为空，查 `unavailable`，不可当零或改用绝对值。只表示指定两物种间的净摩尔分配，不等同于完整产物选择性、碳收率或进料转化率。
 
+### Cantera 两产物瞬时份额和累计份额画在一起
+
+在上述 `cantera_history_window` 请求中同时设置 `"product_pair":["CO","CO2"],"plot_pair":true`。可用两份温度不同、其他条件一致的归档。取 `required_followups[0].pair_plot.document`，经 `chem_compute_call_tool` 调用 `server="visualization",tool="visualization_scientific_plot"`，在授权的 `project_root` 下用 `operation="save",path="pair.plot.json",document=...` 保存，随后同路径 `load` 重开或 `export` 配 `formats=["svg"]` 导出。
+
+按温度分组，四列只画指定两物种的无量纲净摩尔份额。instantaneous 是末时刻速率份额；cumulative 是全窗净量份额。原分子、分母和各自单位、采样秒数及归档摘要见 `datasets[].source.point_sources`。缺测或未分辨的柱留空，不读作零；`unavailable` 时查原结果。不是转化率，也不证明积分已收敛。
+
 <a id="flow-basis"></a>
 ### 进出口流量：核对论文的产物摩尔份额、碳基选择性分母与碳缺口
 

@@ -9,9 +9,11 @@ from typing import Annotated, Any, Literal
 from chem_compute_core.scientific_plot import (
     PlotAxis,
     PlotDataset,
+    PlotFont,
     PlotPoint,
     PlotSeriesStyle,
     PlotSource,
+    PlotStyle,
     ScientificPlot,
 )
 from pydantic import BaseModel, ConfigDict, Field
@@ -153,6 +155,8 @@ class CanteraHistoryWindow(Input):
         description="Two distinct entries in species. Report molar fractions within this pair only, "
         "separately for resolved positive end net rates and integrated net amounts.",
     )
+    plot_pair: bool = Field(default=False, description="Editable temperature plot of both products' "
+                            "end and cumulative molar fractions; requires product_pair.")
     start_s: float = Field(ge=0, description="Exact recorded sample time. Zero must have been sampled.")
     end_s: float = Field(gt=0, description="Later recorded sample time, not a subsequent steady solve.")
     formula: Literal["trapezoid"] = Field(description="Sum (r[i]+r[i+1])/2 * (t[i+1]-t[i]) over saved history.")
@@ -231,10 +235,64 @@ def _integrals(window, request):
     return summary
 
 
+def _pair_plot(request, first, second=None):
+    rows = [first] if second is None else [first, second]
+    if second is not None and first["temperature_k"] == second["temperature_k"]:
+        return dict(status="unavailable", reason="temperature_axis_requires_distinct_temperatures")
+    context = {key: first[key] for key in (
+        "mechanism", "mechanism_file_sha256", "pressure_pa", "feed_mole_fractions", "initial_coverages",
+        "scope", "integration_error", "yield_unavailable",
+    )}
+    context.update(product_pair=request.product_pair, start_s=request.start_s, end_s=request.end_s,
+                   formula=request.formula)
+    datasets = []
+    omitted = 0
+    for i, name in enumerate(request.product_pair):
+        for basis, field in (("instantaneous", "end_net_rate_per_area"), ("cumulative", "net_amount_per_area")):
+            points, sources = [], {}
+            for j, row in enumerate(rows):
+                raw = row["pair_distribution"][basis]
+                y = raw["molar_fractions"][name] if raw["molar_fractions"] else None
+                omitted += y is None
+                points.append(PlotPoint(point_id=str(j), x=row["temperature_k"], y=y))
+                sources[str(j)] = dict(
+                    **raw, numerator=row[field][name], temperature_k=row["temperature_k"],
+                    prediction_sha256=row["prediction_sha256"], prediction_archive=row.get("prediction_archive"),
+                    sample_times_s=row["sample_times_s"],
+                )
+            datasets.append(PlotDataset(
+                dataset_id=f"{basis}-{i}", label=f"{name} {basis}", x_unit="K", y_unit="fraction", points=points,
+                source=PlotSource(
+                    engine="Cantera", output_origin="caller_supplied_prediction", point_sources=sources,
+                    source_ref=dict(species=name, basis=basis), analysis_input_identity=dict(history_window=context),
+                    data_note="Net molar shares within the named pair only. Not conversion or yield.",
+                ),
+            ))
+    if omitted == 4 * len(rows):
+        return dict(status="unavailable", omitted_points=omitted)
+    identity = digest([context, [r["prediction_sha256"] for r in rows]])
+    title = (f"Net molar shares: {' + '.join(request.product_pair)}"
+             f"\nEnd at {request.end_s:g} s | Integrated over {request.start_s:g} to {request.end_s:g} s")
+    if omitted:
+        title += f" | {omitted} unavailable"
+    plot = ScientificPlot(
+        figure_id=f"pair-window-{identity[:16]}", title=title, kind="bar",
+        x_axis=PlotAxis(label="Temperature", unit="K", tick_labels={r["temperature_k"]: str(r["temperature_k"]) for r in rows}),
+        # Reserve space above the bars so the legend cannot obscure either near-unity fraction.
+        y_axis=PlotAxis(label="Net molar share", unit="fraction", bounds=(0, 1.35),
+                        tick_labels={i / 4: f"{i / 4:g}" for i in range(5)}),
+        style=PlotStyle(legend_position="upper right", legend_font=PlotFont(size_pt=13)), datasets=datasets,
+    )
+    return dict(status="partial" if omitted else "ok", omitted_points=omitted,
+                document=plot.model_dump(mode="json"), figure_identity=plot.identity())
+
+
 def history_window(data: dict[str, Any], reader=None) -> dict[str, Any]:
     request = CanteraHistoryWindow.model_validate(data)
     names = request.species
 
+    if request.plot_pair and not request.product_pair:
+        raise ValueError("cantera_plot_requires_product_pair")
     if request.product_pair and (len(set(request.product_pair)) != 2 or not set(request.product_pair) <= set(names)):
         raise ValueError("choose_two_distinct_cantera_window_species")
 
@@ -264,6 +322,8 @@ def history_window(data: dict[str, Any], reader=None) -> dict[str, Any]:
         scientific_qualification="not_assessed",
     )
     if request.compare_prediction is None:
+        if request.plot_pair:
+            output["pair_plot"] = _pair_plot(request, output)
         return output
 
     other, other_window, second = evaluate(request.compare_prediction)
@@ -289,6 +349,8 @@ def history_window(data: dict[str, Any], reader=None) -> dict[str, Any]:
         net_amount_order_reversed=reversed_order,
         scope="exact_common_samples_only_not_convergence_or_matched_conversion",
     )
+    if request.plot_pair:
+        output["pair_plot"] = _pair_plot(request, output, second)
     return output
 
 
