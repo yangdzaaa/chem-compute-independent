@@ -176,7 +176,9 @@ def _read_solvent_receipt(files, path):
     return raw, hashlib.sha256(raw).hexdigest()
 
 
-def _pyscf_reported_conditions(raw: bytes, *, include_symmetry: bool = False, modes: bool = False) -> JsonDict:
+def _pyscf_reported_conditions(
+    raw: bytes, *, include_symmetry: bool = False, modes: bool = False, energies: bool = False,
+) -> JsonDict:
     """Inventory only, never a fragment, success receipt or proof of a gas phase."""
     text = raw.decode("utf-8", errors="replace").replace("\r\n", "\n")
     result: JsonDict = {"environment": None}
@@ -193,6 +195,19 @@ def _pyscf_reported_conditions(raw: bytes, *, include_symmetry: bool = False, mo
         rows = re.findall("^" + re.escape(prefix) + r"(.*)$", text, re.M)
         match = re.fullmatch(pattern, rows[0]) if len(rows) == 1 else None
         result[key] = convert(match[1]) if match else None
+    if energies:
+        result["exit_code"] = None
+        try:
+            from chem_compute_campaign.pyscf_ensemble import gas_frequency_record
+
+            record = gas_frequency_record(raw, result)
+        except ImportError:
+            record = {"reason": "pyscf_analysis_dependencies_missing"}
+        if "reason" in record:
+            result["energy_review_issue"] = record["reason"]
+        else:
+            result.update(printed_electronic_hartree=record["point"]["energy_hartree"],
+                          printed_g_hartree=record["thermal"]["freeenergy"])
     if modes:
         try:
             from chem_compute_campaign.pyscf_ensemble import printed_mode_inventory
@@ -748,8 +763,18 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         and not re.search(r"整体|总体|总反应|总速率|选择性|反应网络|\b(?:overall|selectivity|network)\b", question)
         and not _new_quantum_run_requested(question)
     )
+    archived_energies = (
+        plan.research_task_kinds == ["ambiguous"]
+        and isinstance(candidate_sources, dict) and len(candidate_sources) == 2
+        and re.search(r"构象|\bconformers?\b", question)
+        and re.search(r"能量|电子能|自由能|\benerg(?:y|ies)\b", question)
+        and re.search(r"比较|对比|比一?下|核对|\bcompare\b", question)
+        and not re.search(r"别读|勿读|禁止|不得|不读|远程|集群|水相|水中|水里|溶液|溶剂|\b(?:water|solvent|solution|aqueous)\b", question)
+        and not _new_quantum_run_requested(question)
+    )
+    stability = stability or archived_energies
     local_kinds = ["transition_state_irc"] if endpoint_context or activation or selectivity_path else plan.research_task_kinds
-    if isotope_rates or mixed_archive or branch_inventory or composite_review or (gas_reference and reference_query):
+    if archived_energies or isotope_rates or mixed_archive or branch_inventory or composite_review or (gas_reference and reference_query):
         local_kinds = ["quantum_output_analysis"]
     reaction_identity = (
         endpoint_roles and "transition_state_irc" in plan.research_task_kinds
@@ -846,7 +871,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                      and (cross_medium or fingerprint or (len(sources) == 2 and _peak_identity_review(question)))
                      and any(isinstance(v, str) and v.lower().endswith(".csv") for v in sources.values()))
     modes = kind == "spectroscopy" and len(sources) == 2 and _bond_mode_inventory(question)
-    if batch and not (isotope_rates or mixed_archive or composite_review or irc or reuse or minima or sp_audit or thermal_ir or pair_ir or peak_identity
+    if batch and not (archived_energies or isotope_rates or mixed_archive or composite_review or irc or reuse or minima or sp_audit or thermal_ir or pair_ir or peak_identity
                       or (modes and "另一份" in question)) and not re.search(
         r"分别|逐个|逐份|逐一|各自|这些|多份|一批|批量|所有|哪些文件|比较|对比|[两二三四五六七八九十0-9][份个]|"
         r"\b(?:each|these|both|compare|separately|logs|outputs|files)\b", question,
@@ -859,7 +884,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         "composite_execution_route_unavailable", "quantum_output_engine_required",
         "quantum_output_source_scope_conflict", "two_distinct_local_conformer_logs_required",
     }
-    if isotope_rates or mixed_archive or endpoint_context or selectivity_path or reference_query or composite_review:
+    if archived_energies or isotope_rates or mixed_archive or endpoint_context or selectivity_path or reference_query or composite_review:
         resolved.update({"target_system_missing", "target_property_missing", "research_task_kind_unclear"})
     if batch:
         resolved.add("multiple_quantum_output_engines_required")
@@ -898,7 +923,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     peak_check = kind == "spectroscopy" and not batch and (
         _peak_evidence_review(question) or (window and not _new_quantum_run_requested(question))
     )
-    gas_stability = (stability and not (identity or inventory) and len(sources) == 2
+    gas_stability = archived_energies or (stability and not (identity or inventory) and len(sources) == 2
                      and re.search(r"气相|\bgas[- ]phase\b", question)
                      and re.search(r"构象|\bconformers?\b", question)
                      and not re.search(r"电子能|单点|溶液|溶剂|水中|水相|electronic|solvent", question))
@@ -1126,6 +1151,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                                 digest = hashlib.sha256(raw).hexdigest()
                                 conditions[label] = _pyscf_reported_conditions(
                                     raw, include_symmetry=thermal_ir, modes=distinguish_ir or thermal_ir,
+                                    energies=bool(archived_energies),
                                 )
                             elif peak_check or gas_to_water or population or gas_stability:
                                 return None
@@ -1247,6 +1273,8 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
             routes[label] = {"import_request": {"operation": "import", "engine": engine, "source_path": path}}
         else:
             routes[label] = _ir_handoff(engine, path)
+    if archived_energies and (len(conditions) != 2 or solvent_logs):
+        return None
     if gas_stability and conditions:
         if len(conditions) != 2:
             return None
@@ -1670,11 +1698,36 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                 conflicting = [key for key in fields if len({v.get(key) for v in conditions.values()}) > 1
                                and key not in missing]
                 handoff.update(missing_or_ambiguous=["environment", *missing], differing_conditions=conflicting)
+                if archived_energies:
+                    handoff.update(archived_energy_inventory=True, exit_codes_verified=False,
+                                   scientifically_qualified=False, population_inferred=False)
+                    handoff["next_action"] = (
+                        "先逐份查看 reported_conditions 中的电子能与 RRHO G (Hartree),两份都未提供退出回执。"
+                        "按 independent_sources 的摘要追查实际退出码与输入,不据打印值认定任务成功或可复用。"
+                    )
+                    if (missing or conflicting or any(v.get("energy_review_issue") or v["pressure_pa"] != 101325
+                                                      for v in conditions.values())):
+                        handoff["next_action"] += "核实各文件的原始记录与差异,条件不齐不合并比较。"
+                        return handoff
                 if ((solvent_logs and not separate_phases) or missing or set(conflicting) - {"temperature_k"}
                         or any(v["spin"] != 0 or v["method"] != "RHF" for v in conditions.values())):
                     handoff["next_action"] = ("先找同一电子态与模型的完整频率、热化学记录和输入回执;"
                                               "单点不产生布居。" + guidance)
                     return handoff
+                if (not (thermal_ir or separate_phases or conflicting) and len(routes) == 2
+                        and all(c["pressure_pa"] == 101325 for c in conditions.values())):
+                    pins = [dict(path=r["path"], expected_sha256=r["expected_sha256"]) for r in routes.values()]
+                    handoff["geometry_template"] = dict(
+                        operation="conformer_inputs", engine="pyscf", source_path=pins[0]["path"],
+                        parameters=dict(review_only=True, gas_frame_sources=pins,
+                                        charge=next(iter(conditions.values()))["charge"], multiplicity=1),
+                    )
+            if archived_energies:
+                handoff["next_action"] += (
+                    "仅确认同物种、气相和原表温度后,补 environment=gas、temperature_k、独立 smiles、"
+                    "rmsd_angstrom 和必要的 atom_maps。按 frame_index 看第二帧减第一帧的打印电子能差与 G 差,不是布居。"
+                )
+                return handoff
             handoff["gas_template"] = {
                 "operation": "reaction_free_energies", "engine": "pyscf",
                 "parameters": {"ensemble_only": True},
@@ -1701,14 +1754,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                     "逐份补齐 member_templates 后放入 species 下同一物种的 conformers 列表,不按顺序认领回执。"
                     "确认气相后才填 environment=gas。仅同一气相 1 atm 标准态可在核实原表后选 recompute_rrho_at_temperature=true。"
                 )
-                if (not (thermal_ir or separate_phases or conflicting) and len(routes) == 2
-                        and all(c["pressure_pa"] == 101325 for c in conditions.values())):
-                    pins = list(handoff["member_templates"].values())
-                    handoff["geometry_template"] = dict(
-                        operation="conformer_inputs", engine="pyscf", source_path=pins[0]["path"],
-                        parameters=dict(review_only=True, gas_frame_sources=pins,
-                                        charge=next(iter(conditions.values()))["charge"], multiplicity=1),
-                    )
+                if "geometry_template" in handoff:
                     handoff["next_action"] += (
                         "同温 1 atm 且确认气相时,先给 geometry_template 补 environment=gas、temperature_k、独立"
                         " smiles、rmsd_angstrom 及必要的 atom_maps。按 frame_index 核对末帧与原始构型。"
@@ -1980,6 +2026,10 @@ def _orchestrate_captured_research(arguments: JsonDict) -> JsonDict:
                 and ("path_sources" in analysis_preview or "path_request" in analysis_preview)):
             plan = plan.model_copy(update={"research_task_kind": "transition_state_irc",
                                             "research_task_kinds": ["transition_state_irc"]})
+        if analysis_preview.get("archived_energy_inventory"):
+            plan = plan.model_copy(update={"research_task_kind": "quantum_output_analysis",
+                                           "research_task_kinds": ["quantum_output_analysis"],
+                                           "normalized_question": "Inspect archived conformer energies and missing receipts."})
         if analysis_preview.get("fixed_geometry_inventory") and plan.research_task_kinds == ["ambiguous"]:
             plan = plan.model_copy(update={"research_task_kind": "conformer_reuse",
                                             "research_task_kinds": ["conformer_reuse"]})
@@ -1989,7 +2039,7 @@ def _orchestrate_captured_research(arguments: JsonDict) -> JsonDict:
                   "conformer-reuse" if "conformer_reuse" in plan.research_task_kinds else
                   "irc-endpoints" if "path_sources" in analysis_preview or "path_request" in analysis_preview else
                   "imaginary-mode" if analysis_preview.get("summary_request", {}).get("parameters", {}).get("imaginary_review") else
-                  "output-inventory" if analysis_preview.get("inventory_only") else
+                  "output-inventory" if analysis_preview.get("inventory_only") or analysis_preview.get("archived_energy_inventory") else
                   "stability" if "summary_request" in analysis_preview else
                   "scan-ts-candidate" if "scan_ts_candidate" in plan.research_task_kinds else
                   "scan-barrier" if "scan_barrier" in plan.research_task_kinds else

@@ -12639,6 +12639,23 @@ def test_pyscf_archived_gas_pair_printed_g_without_job_receipts(analysis):
     for name, path in zip(("cis", "trans"), files.values(), strict=True):
         (root / path).write_bytes((Path(__file__).parent / "fixtures/pyscf" / f"{name}.txt").read_bytes())
 
+    def audit():
+        result = call(tool="chem_compute_research_orchestrate",
+                      research_question="没保存当时的任务号,能否看已有能量及条件并比较两个构象,哪些还差运行回执?",
+                      available_resources=dict(local_outputs=files))
+        assert not result["side_effects_executed"] and not result["can_promote_to_success"]
+        assert not result["plan"]["steps"] and result["plan"]["research_task_kind"] == "quantum_output_analysis"
+        return result["analysis_handoff"]
+
+    archive = audit()
+    assert not archive["exit_codes_verified"] and not archive["scientifically_qualified"]
+    assert not archive["comparison_performed"] and not archive["population_inferred"]
+    for key, energy in (("x", -188.75111002133), ("y", -188.760879155342)):
+        condition = archive["reported_conditions"][key]
+        assert condition["exit_code"] is None and condition["environment"] is None
+        assert condition["printed_electronic_hartree"] == pytest.approx(energy, abs=1e-10)
+        assert condition["temperature_k"] == 298.15 and condition["pressure_pa"] == 101325
+
     def inspect():
         return call(tool="chem_compute_research_orchestrate",
                     research_question="甲酸两个构象有气相优化和频率旧结果,298.15 K 下哪个更稳定?",
@@ -12648,12 +12665,17 @@ def test_pyscf_archived_gas_pair_printed_g_without_job_receipts(analysis):
     assert not plan["side_effects_executed"] and not plan["plan"]["steps"]
     handoff = plan["analysis_handoff"]
     assert handoff["missing_or_ambiguous"] == ["environment"]
-    request = handoff["geometry_template"]
+    request = archive["geometry_template"]
+    assert request == handoff["geometry_template"]
     params = request["parameters"]
     params.update(smiles="C(O)=O", rmsd_angstrom=.1, symmetry_aware=True)
-    assert "printed_gibbs_preview" not in call(**request)
+    assert not {"printed_gibbs_preview", "printed_electronic_preview"} & call(**request).keys()
     params.update(temperature_k=298.15, environment="gas")
     result = call(**request)
+    electronic = result["printed_electronic_preview"]
+    assert not electronic["exit_codes_verified"] and not electronic["scientifically_qualified"]
+    assert electronic["second_minus_first_kj_mol"] == pytest.approx((-188.760879155342 + 188.75111002133)*2625.49964)
+    assert all(o["exit_code"] is None for o in electronic["observations"])
     preview = result["printed_gibbs_preview"]
     assert not preview["exit_codes_verified"] and not preview["population_inferred"]
     assert preview["second_minus_first_kj_mol"] == pytest.approx((-188.74787 + 188.73853) * 2625.49964)
@@ -12667,6 +12689,10 @@ def test_pyscf_archived_gas_pair_printed_g_without_job_receipts(analysis):
     params["temperature_k"] = 320
     assert "printed_gibbs_preview" not in call(**request)
     params["temperature_k"] = 298.15
+    path = root / "one.txt"
+    path.write_text(path.read_text().replace("basis = 6-31g*", "basis = 3-21g"))
+    different = audit()
+    assert different["differing_conditions"] == ["basis"] and "geometry_template" not in different
     (root / "one.txt").write_bytes((root / "two.txt").read_bytes())
     assert "printed_gibbs_preview" not in call(**request)
     fresh = inspect()["analysis_handoff"]["geometry_template"]

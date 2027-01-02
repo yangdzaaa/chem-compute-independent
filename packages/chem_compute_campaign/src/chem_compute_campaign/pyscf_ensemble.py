@@ -559,6 +559,14 @@ def gas_pair_preview(source_path, params, review, read):
                  rotational_symmetry_number=record["thermal"]["rotational_symmetry_number"])
             for pin, row, record in zip(pins, rows, records, strict=True)
         ]
+        metadata["printed_electronic_preview"] = dict(
+            observations=[dict(**pin, frame_index=row["frame_index"], candidate_id=row["candidate_id"],
+                               energy_hartree=record["point"]["energy_hartree"], exit_code=None)
+                          for pin, row, record in zip(pins, rows, records, strict=True)],
+            model=a["model"], second_minus_first_kj_mol=_gap(a["point"], b["point"]),
+            quantity="printed_gas_electronic_only", exit_codes_verified=False, population_inferred=False,
+            scientifically_qualified=False,
+        )
         metadata["printed_gibbs_preview"] = dict(
             observations=observations, temperature_k=temperature, pressure_atm=1, model=a["model"],
             second_minus_first_kj_mol=(b["thermal"]["freeenergy"] - a["thermal"]["freeenergy"]) * _JMOL / 1000,
