@@ -2550,3 +2550,45 @@ def test_stdio_rejects_reuse_for_non_deterministic_local_batch(tmp_path):
     finally:
         proc.terminate()
         proc.wait(timeout=10)
+
+
+def test_named_submission_lookup_lists_same_name_tasks_without_selecting_one(tmp_path, monkeypatch):
+    from chem_compute_ops.project_task_store import save_task_event
+
+    root = tmp_path / "project"
+    root.mkdir()
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path / "evidence"))
+    monkeypatch.delenv("CHEM_COMPUTE_TASK_AUTHORITY_DSN", raising=False)
+    monkeypatch.delenv("CHEM_COMPUTE_PROJECT_ROOT", raising=False)
+    server = load_chem_mcp_server()
+    discover = server.chem_compute_list_tools
+    query = dict(query="昨天的Cu111_表面单点交上去了没有\uff1f", detail="index")
+    name = "chem_compute_project_tasks"
+    unscoped = discover(query)
+    assert [item["name"] for item in unscoped["tools"]] == [name]
+    assert "next_call" not in unscoped
+    monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(root))
+    for text in (query["query"], "任务 Cu111_static 提交成功了吗?", "Ni211-弛豫提交了没"):
+        lookup = discover(dict(query, query=text))
+        assert [item["name"] for item in lookup["tools"]] == [name]
+        call = lookup["next_call"]
+        assert call["tool"] == name and call["arguments"]["project_root"] == str(root)
+        assert set(call["arguments"]) == {"project_root", "view", "execution_mode", "fields"}
+    for text in ("我的报告 Cu111 交上去了没有?", "报告 report_static 提交了吗?", "Cu111_单点登录提交了吗?",
+                 query["query"] + "unknown_parameter"):
+        result = discover(dict(query, query=text))
+        assert name not in {item["name"] for item in result["tools"]}
+    assert not discover(dict(query, server="vasp"))["tools"]
+
+    common = dict(project_root=str(root), engine="vasp", backend="remote", display_name="Cu111_表面单点",
+                  remote_name="Cu111_static", task_family="static", target="fixture.invalid")
+    save_task_event(dict(common, task_id="current", remote_workdir="/fixture/new"), action="submit",
+                    result=dict(status="uncertain", submission_uncertain=True))
+    save_task_event(dict(common, task_id="prior", remote_workdir="/fixture/old"), action="status",
+                    result=dict(status="completed", job_ids=["1901"], scheduler_terminal_confirmed=True))
+    tools = server.build_tools("compute")
+    response = server.invoke_mcp_tool("compute", name, tools, discover(query)["next_call"]["arguments"])
+    rows = {r["task_id"]: r for r in response["payload"]["tasks"]}
+    assert len(rows) == 2 and all(row["context"]["display_name"] == common["display_name"] for row in rows.values())
+    assert rows["prior"]["job_ids"] == ["1901"]
+    assert not rows["current"]["job_ids"] and rows["current"]["submission_uncertain"]

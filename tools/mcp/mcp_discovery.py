@@ -1069,9 +1069,32 @@ def _search_notation(text: str) -> str:
     return _SCRIPT_RUN.sub(lambda m: m[0].translate(_SCRIPT_DIGITS) if m[0].isdigit() else m[0], text)
 
 
+def _named_submission_question(query: str) -> bool:
+    """One mixed-language calculation label, followed by a submission status question."""
+    match = re.fullmatch(
+        r"([一-鿿a-zA-Z0-9_. \-]{2,128}?)[,\uff0c ]*"
+        r"(?:交上去?|提交(?:成功)?|投递(?:成功)?)了?(?:没(?:有)?|吗)[?\uff1f。]?",
+        query.strip(),
+    )
+    if not match:
+        return False
+    subject = match[1]
+    # Do not swallow other identifiers, parameter assignments or numeric job IDs.
+    labels = re.findall(r"[a-zA-Z0-9_.-]+", subject)
+    return bool(
+        len(labels) == 1 and re.search("[a-zA-Z]", labels[0])
+        and (re.search(r"(?:单点|弛豫|结构优化)(?:计算|任务|作业)?$|计算任务|集群作业", subject.rstrip())
+             or (re.search(r"任务|作业", subject)
+                 and re.search(r"[_-](?:static|relax|neb)(?:$|[_-])", labels[0], re.I)))
+    )
+
+
 def _question_variants(query: str | None) -> Iterator[str | None]:
     """Only retry an empty search. Keep the original query in pagination and cache identities."""
     yield query
+    if query and _named_submission_question(query):
+        yield "chem_compute_project_tasks"
+        return
     if not query or not re.search(r"吸附|位点|顶位|桥位|晶面|表面", query):
         return
     if not re.search(r"帮我|我想|请|比较|对比|哪些|怎么|如何|枚举|预览|[吗呢?\uff1f]", query):
@@ -1588,7 +1611,22 @@ def chem_compute_list_tools(arguments: JsonDict, *, catalog: Callable) -> JsonDi
     if (page.get("status") in {"ok", "partial"} and not page.get("next_call")
             and any(item["name"] == "chem_compute_project_tasks"
                     for item in [*page["tools"], *page.get("reused_tools", [])])
-            and (jobs := _collection_job_ids(arguments.get("query") or ""))):
+            and arguments.get("query")):
+        query = arguments["query"]
+        if _named_submission_question(query):
+            # A label is not a task ID. Compare scoped records across pages;
+            # do not infer a project from the server's working directory.
+            root = os.environ.get("CHEM_COMPUTE_PROJECT_ROOT", "").strip()
+            if Path(root).is_absolute():
+                page["next_call"] = {
+                    "tool": "chem_compute_project_tasks",
+                    "arguments": {"project_root": root, "execution_mode": execution_mode.value, "view": "full",
+                                  "fields": ["context.display_name", "context.remote_name",
+                                             "objective_ref", "branch_ref", "event_id"]},
+                }
+            return page
+        if not (jobs := _collection_job_ids(query)):
+            return page
         # A copied lookup must not silently follow a new session's defaults.
         # Request recorded evidence only, not executable task continuations.
         root = os.environ.get("CHEM_COMPUTE_PROJECT_ROOT", "").strip() or str(Path.cwd())
