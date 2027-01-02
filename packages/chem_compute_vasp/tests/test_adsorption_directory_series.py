@@ -1630,3 +1630,65 @@ def test_configuration_pair_hands_off_bound_final_moment_checks(tmp_path):
     site = _call(follow["runs"][1]["arguments"], follow["tool"])["site_magnetization"]
     assert site["status"] == "unavailable"
     assert "local_moment_review" not in _call(args)["configuration_comparison"]
+
+
+def test_slab_smearing_conflicts_do_not_create_static_adsorption_differences(tmp_path):
+    from .test_static_output_parse import FINAL_CYCLE, IONIC_MARKER, _static_texts
+
+    args = _series(tmp_path)
+    one = args["slab_adsorbate"][0]
+    args["slab_adsorbate"] = [one]
+    bare, gas = args["clean_slab"], args["isolated_adsorbate"]
+
+    def static(item, mode, width, *, xml_only=False):
+        out = Path(item["output_directory"]) / "OUTCAR"
+        xml = out.with_name("vasprun.xml")
+        tags = "" if xml_only else f" ISMEAR = {mode}; SIGMA = {width}\n"
+        header = out.read_text().splitlines()[0]
+        tail = out.read_text().split(" TOTAL-FORCE", 1)[1].replace(IONIC_MARKER, "")
+        out.write_text(f"{header}\n{tags} NSW = 0\n IBRION = -1\n{FINAL_CYCLE} TOTAL-FORCE{tail}")
+        head = _static_texts()[1].split("<calculation>", 1)[0]
+        if xml_only and mode is not None:
+            head = head.replace("</parameters>", f'<i name="ISMEAR">{mode}</i><i name="SIGMA">{width}</i></parameters>')
+        xml.write_text(head + "<calculation>" + xml.read_text().split("<calculation>", 1)[1])
+
+    static(gas, 0, .01)
+    for left, right, tag in (
+        ((0, .05), (-1, .20), "ISMEAR"), ((-1, .20), (0, .05), "ISMEAR"),
+        ((0, .05), (0, .20), "SIGMA"), ((0, .05), (0, .05), None),
+        ((-5, .05), (-5, .20), None), ((0, .05), (None, None), None),
+    ):
+        static(bare, *left)
+        static(one, *right, xml_only=True)
+        [row] = _call(args)["rows"]
+        assert row["energy_ev"] == -12.1
+        if tag:
+            assert "fixed_geometry_review" not in row
+            assert f"adsorption_method_mismatch:{tag}" in row["blockers"]
+            assert "missing static energies" in row["method_review"]["next_check"]
+        else:
+            assert row["fixed_geometry_review"]["adsorption_energy_ev"] == pytest.approx(-.6)
+    static(one, 0, .05, xml_only=True)
+    out = Path(one["output_directory"]) / "OUTCAR"
+    out.write_text(out.read_text().replace(" NSW", " ISMEAR = 0; SIGMA = 0.20\n NSW"))
+    [row] = _call(args)["rows"]
+    assert "slab_adsorbate:conflicting_energy_setting:SIGMA" in row["blockers"]
+    assert "fixed_geometry_review" not in row
+
+
+def test_adjacent_coverage_checks_width_when_clean_slab_has_no_smearing_record(tmp_path):
+    args = _series(tmp_path)
+    one, _, two = args["slab_adsorbate"]
+    two["adsorbed_faces"] = 1
+    args.update(slab_adsorbate=[two, one], plot_basis="coverage")
+    for item, width in ((one, "0.05"), (two, "0.20")):
+        out = Path(item["output_directory"]) / "OUTCAR"
+        out.write_text(out.read_text().replace(" TOTAL-FORCE", f" ISMEAR = 0; SIGMA = {width}\n TOTAL-FORCE"))
+    last, first = _call(args)["rows"]
+    assert first["incremental_adsorption_energy_ev"] == pytest.approx(-.6)
+    assert last["adsorption_energy_ev_per_reference_unit"] == pytest.approx(-.4)
+    assert "incremental_adsorption_energy_ev" not in last
+    assert last["increment"]["reason"] == "incompatible_adjacent_runs"
+    assert last["increment"]["method_conflicts"] == [
+        dict(roles=["previous", "current"], tag="SIGMA", values=[.05, .20])
+    ]

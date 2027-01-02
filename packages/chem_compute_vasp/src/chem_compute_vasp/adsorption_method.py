@@ -13,6 +13,7 @@ from chem_compute_vasp.execution_settings import XmlSettings
 from chem_compute_vasp.input_validation import ldau_species_settings
 
 JsonDict = dict[str, Any]
+_NO_WIDTH = {-2, -3, -4, -5}
 METHOD_FIELDS = {
     "GGA", "METAGGA", "LHFCALC", "AEXX", "HFSCREEN",
     "LDAU", "LDAUTYPE", "LDAUL", "LDAUU", "LDAUJ",
@@ -21,6 +22,7 @@ METHOD_FIELDS = {
 
 def energy_settings(text: str, method: XmlSettings, xml: JsonDict, *, pair_out: JsonDict | None = None) -> JsonDict:
     """Use executed parameters only, never current INCAR/KPOINTS or PAW ENMAX."""
+    from chem_compute_vasp.calculation_analysis import outcar_method_setting_matches
     from chem_compute_vasp.execution_settings import OutcarSettings, within_print_resolution
     from chem_compute_vasp.periodic_sampling import OutcarGrid
 
@@ -62,23 +64,13 @@ def energy_settings(text: str, method: XmlSettings, xml: JsonDict, *, pair_out: 
                    for s, n in zip(shift, mesh, strict=True)]
     if mesh and sampling.mesh and mesh != sampling.mesh:
         issues.append("k_mesh")
-    if pair_out is not None:
-        from chem_compute_vasp.calculation_analysis import outcar_method_setting_matches
 
-        # Use this parser's exact bytes. Never read today's INCAR, KPOINTS or
-        # POTCAR as evidence of the settings that produced the two energies.
-        headers = list(re.finditer(r"^[ \t]*vasp\.\d", text, re.M))
-        bound = len(headers) == 1
-        expected = {"mesh": mesh, "shift": shift, "centering": "Gamma" if center == "gamma" else "Monkhorst"} if offsets else None
-        check = sampling.compare(expected, None) if bound else {"status": "unverified_run_header"}
-        pair_out.update(kpoints=check, parameters={}, conflicts=[])
-        if check["status"] == "mismatch":
-            pair_out["conflicts"].append("k_mesh" if check.get("mesh_conflict") else "k_shift")
-        if bound:
-            pair_out["outcar_titles"] = re.findall(
-                r"^[ \t]*TITEL[ \t]*=[ \t]*([^\n]{1,200})$", text[headers[0].end():], re.M,
-            )
-        for tag in ("ISMEAR", "SIGMA", "ISPIN", "NELECT", "NUPDOWN", "LSORBIT", "LNONCOLLINEAR"):
+    # Only trust the executed settings of an unambiguous OUTCAR segment.
+    headers = list(re.finditer(r"^[ \t]*vasp\.\d", text, re.M))
+    bound = len(headers) == 1
+
+    def collect(tags, parameters, conflicts):
+        for tag in tags:
             records = {}
             for source, values, previous in (
                 ("vasprun.xml", method.values["parameters"], method.prior["parameters"]),
@@ -91,12 +83,30 @@ def energy_settings(text: str, method: XmlSettings, xml: JsonDict, *, pair_out: 
                 if any(not outcar_method_setting_matches(tag, first, value)
                        and not within_print_resolution(tag, first, value, source)
                        for value in (values[tag], *previous.get(tag, []))):
-                    pair_out["conflicts"].append(tag)
+                    conflicts.append(tag)
             if records:
-                pair_out["parameters"][tag] = records
+                parameters[tag] = records
+
+    smearing: JsonDict = {}
+    smearing_conflicts: list[str] = []
+    if pair_out is not None:
+        expected = {"mesh": mesh, "shift": shift, "centering": "Gamma" if center == "gamma" else "Monkhorst"} if offsets else None
+        check = sampling.compare(expected, None) if bound else {"status": "unverified_run_header"}
+        pair_out.update(kpoints=check, parameters={}, conflicts=[])
+        if check["status"] == "mismatch":
+            pair_out["conflicts"].append("k_mesh" if check.get("mesh_conflict") else "k_shift")
+        if bound:
+            pair_out["outcar_titles"] = re.findall(
+                r"^[ \t]*TITEL[ \t]*=[ \t]*([^\n]{1,200})$", text[headers[0].end():], re.M,
+            )
+        collect(("ISMEAR", "SIGMA", "ISPIN", "NELECT", "NUPDOWN", "LSORBIT", "LNONCOLLINEAR"),
+                pair_out["parameters"], pair_out["conflicts"])
+    else:
+        collect(("ISMEAR", "SIGMA"), smearing, smearing_conflicts)
     return dict(
         cutoff_ev=None if "ENCUT" in issues else cutoff,
         cutoff_sources=sources, xml_grid=grid, outcar_mesh=sampling.mesh,
+        smearing=smearing, smearing_conflicts=sorted(set(smearing_conflicts)),
         mesh=mesh or sampling.mesh, offsets=offsets, conflicts=issues,
     )
 
@@ -166,6 +176,28 @@ def _channels(
     return {key: value for key, value in unique.items() if key not in ambiguous}
 
 
+def _slab_smearing(settings: JsonDict) -> tuple[int | None, float | None]:
+    """Keep missing or ambiguous output distinct from a measured difference."""
+    tags = settings.get("smearing", {})
+    conflicts = settings.get("smearing_conflicts", [])
+
+    def value(key: str) -> str:
+        return "" if key in conflicts else next(iter(tags.get(key, {}).values()), "")
+
+    try:
+        mode = int(value("ISMEAR"))
+    except ValueError:
+        return None, None
+    # Fixed occupations and ordinary tetrahedra do not use the printed width.
+    if mode in _NO_WIDTH:
+        return mode, None
+    try:
+        width = float(value("SIGMA").upper().replace("D", "E"))
+    except ValueError:
+        return mode, None
+    return mode, width if math.isfinite(width) and width >= 0 else None
+
+
 def adsorption_method_review(runs: JsonDict, *, covered_group: bool = False) -> JsonDict:
     from chem_compute_vasp.calculation_analysis import outcar_method_setting_matches
 
@@ -205,7 +237,8 @@ def adsorption_method_review(runs: JsonDict, *, covered_group: bool = False) -> 
     for left, right in combinations(details, 2):
         a, b = details[left]["parameters"], details[right]["parameters"]
         checks = ["cutoff_ev"]
-        if covered_group or {left, right} == {"clean_slab", "slab_adsorbate"}:
+        compare_slabs = covered_group or {left, right} == {"clean_slab", "slab_adsorbate"}
+        if compare_slabs:
             checks.extend(("mesh", "offsets"))
         for key in checks:
             x, y = (details[r]["energy_settings"].get(key) for r in (left, right))
@@ -220,6 +253,18 @@ def adsorption_method_review(runs: JsonDict, *, covered_group: bool = False) -> 
             if different:
                 tag = {"cutoff_ev": "ENCUT", "mesh": "k_mesh", "offsets": "k_shift"}[key]
                 conflicts.append(dict(roles=[left, right], tag=tag, values=[x, y]))
+        if compare_slabs:
+            # TOTEN is the electronic free energy. A matching cell and mesh do
+            # not remove dependence on the occupation scheme. Gas is independent.
+            (ma, wa), (mb, wb) = (_slab_smearing(details[r]["energy_settings"]) for r in (left, right))
+            for role, mode in ((left, ma), (right, mb)):
+                for tag in details[role]["energy_settings"].get("smearing_conflicts", []):
+                    if tag == "ISMEAR" or (mode is not None and mode not in _NO_WIDTH):
+                        blockers.append(f"{role}:conflicting_energy_setting:{tag}")
+            if ma is not None and mb is not None and ma != mb:
+                conflicts.append(dict(roles=[left, right], tag="ISMEAR", values=[ma, mb]))
+            elif wa is not None and wb is not None and not math.isclose(wa, wb, rel_tol=1e-6):
+                conflicts.append(dict(roles=[left, right], tag="SIGMA", values=[wa, wb]))
         keys = {"GGA", "METAGGA", "LHFCALC"}
         if all(s.get("LHFCALC", "").strip(".").upper() in {"T", "TRUE"} for s in (a, b)):
             keys.update(("AEXX", "HFSCREEN"))
@@ -243,10 +288,16 @@ def adsorption_method_review(runs: JsonDict, *, covered_group: bool = False) -> 
     for difference in conflicts:
         suffix = ":" + difference["element"] if "element" in difference else ""
         blockers.append(f"adsorption_method_mismatch:{difference['tag']}{suffix}")
+    advice = ""
+    if any(c["tag"] in {"ISMEAR", "SIGMA"} for c in conflicts):
+        advice = ("For slab TOTEN choose a common occupation scheme and applicable width. Reuse matched "
+                  "records; obtain only missing static energies on checked geometries. Check active forces "
+                  "under the target settings before claiming relaxation. Do not substitute sigma->0 or "
+                  "energy without entropy for TOTEN. ")
     return {
-        "scope": "Observed cutoff, clean/covered slab mesh and offsets, XML XC and shared species DFT+U. "
+        "scope": "Observed cutoff, clean/covered slab sampling and occupation settings, XML XC and shared species DFT+U. "
                  "Null means unknown, not agreement. Gas grids are independent. Not proof of matching methods.",
-        "next_check": "Check only disputed or missing settings first. For a cutoff change, look for an existing "
+        "next_check": advice + "Check only disputed or missing settings first. For a cutoff change, look for an existing "
                       "static energy at the intended cutoff; verify its POSCAR against the relaxed CONTCAR. "
                       "Match sampling between slabs, not to an isolated molecule. Do not repeat relaxation by default.",
         "runs": details, "conflicts": conflicts, "blockers": list(dict.fromkeys(blockers)),
