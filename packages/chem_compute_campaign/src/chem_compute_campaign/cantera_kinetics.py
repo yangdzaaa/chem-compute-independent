@@ -606,10 +606,15 @@ def _surface_endpoint(config, ct, project):
     }
 
 
-def _mapped_phases(ct, network, density, temperature, names, reservoir, rows):
+def _mapped_pressure(network, reservoir):
     pressure = math.fsum(network.species[name].pressure_bar for name in reservoir) * 1e5
     if not math.isfinite(pressure) or pressure <= 0:
         raise ValueError("cantera_requires_positive_total_ideal_gas_pressure")
+    return pressure
+
+
+def _mapped_phases(ct, network, density, temperature, names, reservoir, rows):
+    pressure = _mapped_pressure(network, reservoir)
     rt = ct.gas_constant * temperature
     energy_scale = elementary_charge * Avogadro * 1e3
 
@@ -657,8 +662,8 @@ def _mapped_phases(ct, network, density, temperature, names, reservoir, rows):
     return gas, surface, pressure, standards
 
 
-def _mapped_integration(config, ct):
-    """Cross-check a neutral, fixed-temperature, ideal-gas open network."""
+def _mapped_preflight(config):
+    """Validate mapped species and compile stoichiometry without loading Cantera or integrating."""
     network = config.network
     if any(
         s.charge or (s.sites and list(s.sites.values()) != [1]) for s in network.species.values()
@@ -670,6 +675,13 @@ def _mapped_integration(config, ct):
     if any(network.species[n].pressure_bar is None for n in reservoir):
         raise ValueError("cantera_mapping_requires_explicit_ideal_gas_pressure_and_standard")
     _validate_products(config.selectivity_products, reservoir)
+    return weights, reservoir, left, right, rates
+
+
+def _mapped_integration(config, ct):
+    """Cross-check a neutral, fixed-temperature, ideal-gas open network."""
+    network = config.network
+    weights, reservoir, left, right, rates = _mapped_preflight(config)
     density = config.site_density_mol_cm2 * 10
     pool_capacities = np.array(list(network.pools.values()))
     surface_scale = _surface_amount_scale(pool_capacities, weights)
@@ -955,6 +967,30 @@ def _steady_control(config, low, baseline, high, span):
             selectivity_control=factor * (math.log(selectivities[-1]) - math.log(selectivities[0])),
         )
     return dict(status="sampled_window_stationary", products=products, dimensionless=True, **window)
+
+
+def branch_comparison_inputs(data):
+    """Check the declared product denominator before offering a comparison, not a scientific verdict."""
+    config = _Comparison[_ConditionEnvelope].model_validate(data)
+    products = None
+    if len(config.conditions) < 2:
+        raise ValueError("multiple_branch_conditions_required")
+    for row in config.conditions:
+        mapped = _mapped_input(row.input)
+        _, reservoir, *_ = _mapped_preflight(mapped)
+        _mapped_pressure(mapped.network, reservoir)
+        times = mapped.network.sample_times_s
+        if times and (times != sorted(set(times)) or times[-1] > mapped.network.time_s):
+            raise ValueError("ordered_sample_times_within_horizon_required")
+        if mapped.sensitivity and not any(
+            step.ts == mapped.sensitivity.transition_state for step in mapped.network.steps
+        ):
+            raise ValueError("cantera_sensitivity_requires_declared_transition_state")
+        selected = mapped.selectivity_products
+        if len(selected) < 2 or (products is not None and set(selected) != set(products)):
+            raise ValueError("common_branch_products_required")
+        products = selected
+    return [row.id for row in config.conditions], products
 
 
 def cantera_compare(data):

@@ -510,6 +510,48 @@ def _archived_media_review(scope, sources):
     return result
 
 
+def _cantera_branch_preview(request: AutonomousResearchRequest, plan: AutonomousResearchPlan) -> JsonDict | None:
+    """Offer a supplied comparison verbatim, without authorizing or dispatching a solve."""
+    scope = request.available_resources
+    task = scope.get("kinetic_task")
+    if (not isinstance(task, dict) or task.get("task_family") != "microkinetics"
+            or plan.research_task_kinds != ["ambiguous"] or plan.blockers or plan.steps
+            or request.steps or request.recipe_id or request.materials
+            or set(scope) - {"project_root", "kinetic_task", "task_id", "logical_task_id"}
+            or set(plan.needs_information) - {
+                "target_system_missing", "target_property_missing", "research_task_kind_unclear",
+                "materials_or_structure_source",
+            }):
+        return None
+    goal = request.research_question
+    if (not re.search("分支|分流|选择性|产物比例", goal)
+            or not re.search("中间体|吸附态", goal) or not re.search("势垒|能垒|过渡态", goal)
+            or re.search("建模|结构|提交|排队|改用|改为|换成|忽略|排除|不用|不要用|不使用", goal)
+            or re.search(r"(?:不|别|禁止|跳过|without|exclude|no )[^,。\uff0c;\uff1b]{0,12}cantera", goal, re.I)):
+        return None
+    from chem_compute_campaign.cantera_kinetics import branch_comparison_inputs
+    from chem_compute_campaign.task_evidence import source_issue
+
+    data = task.get("handoff")
+    if (source_issue(task) or task.get("warnings") or not isinstance(data, dict)
+            or set(data) != {"cantera_compare"} or task.get("schema")
+            or any(scope.get(k, task["task_id"]) != task["task_id"] for k in ("task_id", "logical_task_id"))):
+        return None
+    try:
+        conditions, products = branch_comparison_inputs(data["cantera_compare"])
+    except (TypeError, ValueError, ArithmeticError):
+        return None
+    return {
+        "comparison_request": {"tool": "chem_compute_campaign_plan_followups", "arguments": {"task": task}},
+        "condition_ids": conditions, "selectivity_products": products,
+        "next_action": (
+            "只预览已给定的 Cantera 对照,未求解。核实同温、进料、初态、时刻与能量参照,"
+            "区分中间体稳定与过渡态移动,获准后再调用 comparison_request。逐组检查失败项、"
+            "覆盖度、净生成速率和同一组产物的份额,不能据此认定真实机理。"
+        ),
+    }
+
+
 def _local_molecular_preview(request: AutonomousResearchRequest, plan: AutonomousResearchPlan) -> JsonDict | None:
     """Resolve existing molecular logs, never an executable project step."""
     from chem_compute_campaign.research_goal_classification import (
@@ -1883,7 +1925,7 @@ def _orchestrate_captured_research(arguments: JsonDict) -> JsonDict:
     except (ValueError, TypeError) as exc:
         return _research_blocked(str(exc))
     try:
-        analysis_preview = _local_molecular_preview(request, plan)
+        analysis_preview = _local_molecular_preview(request, plan) or _cantera_branch_preview(request, plan)
     except (ValueError, OSError):
         return _research_blocked("local_scan_log_unreadable" if {"scan_minimum", "scan_barrier", "scan_ts_candidate"}.intersection(plan.research_task_kinds)
                                  else "local_ir_log_unreadable")
@@ -1892,7 +1934,13 @@ def _orchestrate_captured_research(arguments: JsonDict) -> JsonDict:
 
         # Separate identity from any saved general research plan. This is
         # a handoff to the agent, not authority to dispatch or resume a tool.
-        if "candidate_preview" in analysis_preview:
+        if "comparison_request" in analysis_preview:
+            engine = "cantera"
+            identity = json.dumps(analysis_preview, sort_keys=True, ensure_ascii=False)
+            plan = plan.model_copy(update={"normalized_question": request.research_question,
+                                           "research_task_kind": "cantera_condition_comparison",
+                                           "research_task_kinds": ["cantera_condition_comparison"]})
+        elif "candidate_preview" in analysis_preview:
             engine = "structure"
             identity = json.dumps(analysis_preview, sort_keys=True, ensure_ascii=False)
         elif "workload_request" in analysis_preview:
@@ -1912,7 +1960,8 @@ def _orchestrate_captured_research(arguments: JsonDict) -> JsonDict:
         if analysis_preview.get("fixed_geometry_inventory") and plan.research_task_kinds == ["ambiguous"]:
             plan = plan.model_copy(update={"research_task_kind": "conformer_reuse",
                                             "research_task_kinds": ["conformer_reuse"]})
-        review = ("fixed-geometry" if "fixed_geometry_review" in plan.research_task_kinds else
+        review = ("branch-comparison" if engine == "cantera" else
+                  "fixed-geometry" if "fixed_geometry_review" in plan.research_task_kinds else
                   "conformer-screening" if "candidate_preview" in analysis_preview else
                   "conformer-reuse" if "conformer_reuse" in plan.research_task_kinds else
                   "irc-endpoints" if "path_sources" in analysis_preview or "path_request" in analysis_preview else

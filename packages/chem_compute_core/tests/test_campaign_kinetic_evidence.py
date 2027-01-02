@@ -827,6 +827,49 @@ def test_cantera_branch_hypothesis_discovery(run):
     assert "conditions" in run({"cantera_schema": "compare"})["required"]
 
 
+def test_cantera_branch_comparison_is_a_preview_not_a_solve(run):
+    task = skill_example(
+        "chem-reaction-kinetics", TOOL, case="branch-rate-control", reference="product-control.md",
+    )["task"]["items"][0]
+    network = task.pop("handoff")
+    for key in ("condition_sweep", "steady_review"):
+        network.pop(key)
+    for species in network["species"].values():
+        if "activity" in species:
+            species.update(pressure_bar=species.pop("activity"), standard_pressure_bar=1)
+    rows = []
+    for name, shift in (("state", -0.03), ("saddle", 0)):
+        net = deepcopy(network)
+        net["species"]["X*"]["g_ev"] += shift
+        for step in net["steps"]:
+            step["forward_barrier_ev"] -= shift * step["reactants"].get("X*", 0)
+            if name == "saddle" and step["ts"] == "outB":
+                step["forward_barrier_ev"] -= 0.03
+        rows.append(dict(id=name, input=dict(network=net, site_density_mol_cm2=2e-9,
+                         site_density_ref="fixture", source=name, selectivity_products=["B", "C"])))
+    task["handoff"] = {"cantera_compare": {"conditions": rows}}
+    question = "稳定中间体还是降低某步势垒更能解释分支比例?"
+
+    def preview(goal, supplied, execute=False):
+        reply = run.call("chem_compute_research_orchestrate", research_question=goal,
+                         project_root=str(run.project_root), available_resources={"kinetic_task": supplied},
+                         execute=execute)
+        assert reply["side_effects_executed"] is False
+        return reply
+
+    for goal, flag in ((question, False), (question + "只查不执行。", True)):
+        reply = preview(goal, task, flag)
+        assert not reply["information_requests"] and not reply["plan"]["steps"]
+        assert reply["analysis_handoff"]["comparison_request"] == {"tool": TOOL, "arguments": {"task": task}}
+    assert "analysis_handoff" not in preview("比较中间体几何结构", task)
+    assert "analysis_handoff" not in preview(question + "本轮禁止 Cantera", task)
+    assert "analysis_handoff" not in preview(question, dict(task, gate_status="BLOCK"))
+    rows[1]["input"]["selectivity_products"] = ["B", "A"]
+    assert "analysis_handoff" not in preview(question, task)
+    rows[1]["input"].pop("network")
+    assert "analysis_handoff" not in preview(question, task)
+
+
 def test_cantera_window_discovery_distinguishes_amount_from_share(run):
     for query in ("CO 的比例升高,可我想提高的是单位面积产量,这两个温度究竟怎么选?",
                   "Cantera 同一时间窗的累计净量与瞬时份额如何比较?"):
