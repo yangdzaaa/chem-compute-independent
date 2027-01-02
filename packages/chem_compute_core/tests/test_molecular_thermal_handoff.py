@@ -82,6 +82,8 @@ def analysis(tmp_path_factory):
                 arguments = dict(kw, project_root=str(root))
                 validate(arguments, schema)
                 return call_mcp_tool(process, tool, arguments, next(ids))
+            if tool == "spectroscopy_broaden_ir":
+                return invoke("chem_compute_call_tool", server="spectroscopy", tool=tool, arguments=kw)
             if tool in {"gaussian_render_qst2", "gaussian_gate_transition_state"}:
                 return invoke("chem_compute_call_tool", server="gaussian", tool=tool, arguments=kw)
             if tool not in schemas:
@@ -9355,11 +9357,10 @@ def test_gas_population_and_ir_visibility_review_is_not_a_peak_ratio(analysis):
         assert "gas_template" not in review(question)
 
 
-def test_pyscf_gas_rrho_uses_native_final_geometry_and_modes(analysis):
+def _formic_rrho_inputs(root):
     """PySCF 2.15.1 formic acid excerpts; host paths and iterative SCF chatter removed."""
     from pathlib import Path
 
-    root, call = analysis
     members = []
     for name, xyz in (
         ("trans", [(-0.024607810479, 0.061427649202), (1.294716992866, -0.031508365766),
@@ -9378,8 +9379,64 @@ def test_pyscf_gas_rrho_uses_native_final_geometry_and_modes(analysis):
                             pyscf_fragment=dict(atom=atoms, unit="Angstrom", charge=0, spin=0)))
     spec = dict(smiles="C(O)=O", charge=0, multiplicity=1, atomnos=[6, 8, 8, 1, 1],
                 rmsd_angstrom=0.1, role="minimum", conformers=members)
-    params = dict(temperature_k=298.15, method="RHF", basis="6-31g*", environment="gas",
-                  ensemble_only=True, reference="1atm", target="1atm", species=dict(formic=spec))
+    return dict(temperature_k=298.15, method="RHF", basis="6-31g*", environment="gas",
+                ensemble_only=True, reference="1atm", target="1atm", species=dict(formic=spec))
+
+
+def test_conditional_ir_reopens_population_and_matches_reversed_sticks(analysis):
+    root, call = analysis
+    params = _formic_rrho_inputs(root)
+    population = call(operation="reaction_free_energies", engine="pyscf", parameters=params)
+    sources, sticks = [], []
+    members = params["species"]["formic"]["conformers"]
+    # Real thermal excerpts, synthetic mode receipts for the file join only.
+    for i, (member, entry) in enumerate(zip(members, population["conformers"], strict=True)):
+        path = root / f"mode-{i}.json"
+        freq = entry["frequencies_cm1"]
+        path.write_text(json.dumps(dict(method="RHF", basis="6-31g*", final=member["pyscf_fragment"],
+                                        frequencies_cm1=freq, converged=True)))
+        sources.append(path.name)
+        stick = root / f"stick-{i}.json"
+        area = 4+i
+        height = area / (4 * math.sqrt(math.pi / (4 * math.log(2))))
+        stick.write_text(json.dumps(dict(
+            scope="selected_mode_only", total_modes=len(freq), normalized=False, population_weighted=False,
+            area_unit="km/mol", model=dict(method="RHF", basis="6-31g*", charge=0, spin=0),
+            sha256={"mode": hashlib.sha256(path.read_bytes()).hexdigest(), **{str(j): str(j)*64 for j in range(3)}},
+            lines=[dict(mode_1based=1, frequency=freq[0], km_mol=area)],
+            broaden_arguments=dict(fwhm=4, peaks=[dict(frequency=freq[0], intensity=height)]),
+        )))
+        sticks.append(stick.name)
+    scenario = dict(parameters=params, analysis_id=population["analysis_id"], mode_sources=sources)
+
+    def preview(**extra):
+        return call(tool="spectroscopy_broaden_ir", project_root=str(root), computed_ir_files=sticks[::-1],
+                    equilibrium_scenario=scenario, x_min=100, x_max=900, fwhm=20, **extra)["result"]
+
+    result = preview()
+    assert not result["population_inferred"] and "equal_amounts_preview" not in result
+    second, first = result["equilibrium_scenario"]["rows"]
+    for line, row, area in zip([first, second], population["conformers"], [4, 5], strict=True):
+        assert line["thermal_sha256"] == row["sha256"]
+        assert line["weighted_km_mol"] == pytest.approx(area*row["weight"])
+    assert preview(equal_amounts_preview=True)["status"] == "BLOCK"
+    del members[0]["degeneracy"]
+    assert preview()["blockers"] == ["two_conformers_with_explicit_degeneracies_required"]
+    members[0]["degeneracy"] = 2
+    assert preview()["blockers"] == ["complete_population_and_original_analysis_id_required"]
+    members[0]["degeneracy"] = 1
+    (root / sources[0]).write_bytes((root / sources[1]).read_bytes())
+    assert preview()["status"] == "BLOCK"
+
+
+def test_pyscf_gas_rrho_uses_native_final_geometry_and_modes(analysis):
+    root, call = analysis
+    params = _formic_rrho_inputs(root)
+    spec = params["species"]["formic"]
+    members = spec["conformers"]
+    log = root / members[1]["path"]
+    raw = log.read_bytes()
+    atoms = members[1]["pyscf_fragment"]["atom"]
 
     def review(**changes):
         return call(operation="reaction_free_energies", engine="pyscf", parameters={**params, **changes})

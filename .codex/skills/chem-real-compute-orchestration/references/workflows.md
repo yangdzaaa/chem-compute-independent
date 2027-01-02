@@ -140,6 +140,10 @@ prepare an explicit revision. Do not substitute a sibling POSCAR.
 
 高斯核面积为 1，乘各自积分强度后曲线面积不再是 1；谱线未逐条归一。增大线宽会降低峰高，不改变积分强度。仅做等量假设对照时显式传 `equal_amounts_preview=true`，计算两支线各一份的和并查 `strict_maxima_cm1`。比较不同合理线宽和更细网格；即使两中心间隔大于半高全宽，强峰尾部仍可能掩盖弱峰。这不是全谱、实测可见性或构象丰度。
 
+**用已核对的两构象气相布居做条件预览。** 仅在有理由采用热平衡或明确做假设对照时使用。保留上文 PySCF 气相 `reaction_free_energies` 原请求的 `parameters`（同一物种、两个不同极小值、各自显式正整数简并度）和完整结果的 `analysis_id`。简并度或平衡不明时只展示分谱，或说明每个假设如何改变结果。不能据重复文件数或起始帧镜像推断权重。
+
+在上述双文件展宽请求中去掉 `equal_amounts_preview`，加 `equilibrium_scenario={parameters, analysis_id, mode_sources}`。`mode_sources` 为两份已在单模式回执中固定摘要的终态 JSON 项目相对路径（含 final 与 frequencies_cm1）。工具只读重放原热化学日志，按摘要、终态几何和整列频率关联，不按文件顺序或振动编号配对。核查 `equilibrium_scenario.rows` 的 `weight` 与 `weighted_km_mol`；权重已包含简并度，不再乘一次。`spectra` 是未加权单线，合成曲线为 `equilibrium_scenario.xy`，取样不足时先调整网格。假设下的局部极大值不保证实验可见，尤其还缺其他模式强度时。
+
 **指纹区的混合振动。** 先在同法、同态、同缩放下检查候选与两个构象全部邻峰的间距，包括窗口外近邻；统一 FWHM 下半高区间不交仅代表位置上较孤立，不能保证有强度或能分辨。无实算强度不根据等高预览选最强峰。
 
 只想核实某支已检查过方向的振动是否有强度时，可把 `plan_dipoles.bond` 替换为 `plan_dipoles.mode` 对象，保留两档步长。给出同一 `log` 文件的 `log_sha256`（含优化末帧）、`mode_1based`（去平移转动后原始振动序列从 1 起）及 `wavenumber_cm1`（同一行完整未缩放值）。逐构象独立选择，不凭编号跨文件配对。脚本核对来源、原频率和所存方向，近简并先复核；`bond_assigned=false` 不声称是孤立键伸缩。

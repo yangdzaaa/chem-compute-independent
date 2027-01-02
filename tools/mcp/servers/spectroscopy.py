@@ -31,7 +31,9 @@ def tools() -> list[ToolSpec]:
             "用相同线宽预览 OH 伸缩与指纹区的候选识别峰;缺强度时仅示峰位。 "
             "两个构象的指纹峰有强度时,可传 project_root + computed_ir_files + fwhm 按积分强度分别展宽。"
             "Use two project-relative selected-mode receipts from ir_from_dipoles.py instead of peaks. "
-            "Only equal_amounts_preview=true adds a hypothetical two-line sum, not a population estimate. "
+            "equal_amounts_preview=true adds an unweighted sum. For a conditional 布居加权 preview instead, "
+            "supply equilibrium_scenario: original PySCF gas reaction_free_energies parameters, returned "
+            "analysis_id, and mode_sources (two project-relative final result JSON files pinned by the sticks). "
             "Generate Gaussian-broadened IR data on x_min + i*step through x_max inclusive "
             "when aligned. Peak intensities are heights, not integrated areas. "
             "Omitting intensity uses height 1 for a position preview, not predicted IR strength. "
@@ -47,6 +49,12 @@ def tools() -> list[ToolSpec]:
                     "project_root": {"type": "string", "minLength": 1},
                     "computed_ir_files": {"type": "array", "minItems": 2, "maxItems": 2, "uniqueItems": True,
                                           "items": {"type": "string", "minLength": 1}},
+                    "equilibrium_scenario": object_schema({
+                        "analysis_id": {"type": "string", "pattern": "^[a-f0-9]{64}$"},
+                        "parameters": {"type": "object"},
+                        "mode_sources": {"type": "array", "minItems": 2, "maxItems": 2, "uniqueItems": True,
+                                         "items": {"type": "string", "minLength": 1}},
+                    }, required=["analysis_id", "parameters", "mode_sources"]),
                     "equal_amounts_preview": {"type": "boolean", "default": False},
                     "fwhm": {"type": "number"},
                     "x_min": {"type": "number"},
@@ -170,6 +178,63 @@ def spectroscopy_parse_gaussian_freq(arguments: JsonDict) -> JsonDict:
     )
 
 
+class _ScenarioError(ValueError):
+    """Only expose a fixed diagnosis, never source data or file errors."""
+
+
+def _ir_scenario(root, spec, modes):
+    """Replay the pinned gas RRHO analysis; bind each stick via its own final mode source."""
+    from chem_compute_campaign.external_observation import fragment_hash
+    from chem_compute_campaign.pyscf_ensemble import ensemble_reader
+    from chem_compute_core.molecular_reactions import reaction_batch
+
+    def source(path):
+        extension = Path(path).suffix.lower()[1:]
+        if extension not in {"log", "txt", "out"}:
+            raise ValueError("thermal log required")
+        raw = _ir_bytes(root, path, extension)
+        return raw, hashlib.sha256(raw).hexdigest()
+
+    params = spec["parameters"]
+    version, reader = ensemble_reader(params)
+    species, = params["species"].values()
+    if (len(species["conformers"]) != 2 or len(spec["mode_sources"]) != 2
+            or any(type(c.get("degeneracy")) is not int or c["degeneracy"] < 1 for c in species["conformers"])):
+        raise _ScenarioError("two_conformers_with_explicit_degeneracies_required")
+    report = reaction_batch("pyscf", version, params, source, reader)
+    if report["status"] != "complete" or report["analysis_id"] != spec["analysis_id"]:
+        raise _ScenarioError("complete_population_and_original_analysis_id_required")
+    records = {}
+    for path in spec["mode_sources"]:
+        raw = _ir_bytes(root, path, "json")
+        records[hashlib.sha256(raw).hexdigest()] = json.loads(raw)
+    remaining = {r["segment"]["fragment_sha256"]: r for r in report["conformers"]}
+    rows = []
+    for mode in modes:
+        matches = records.keys() & set(mode["input_digests"])
+        if len(matches) != 1:
+            raise _ScenarioError("one_pinned_mode_source_per_stick_required")
+        digest, = matches
+        record = records[digest]
+        final = record["final"]
+        row = remaining.pop(fragment_hash(final), None)
+        model = dict(method=params["method"], basis=params["basis"], charge=species["charge"], spin=0)
+        frequencies = record["frequencies_cm1"]
+        if (not row or row["status"] != "used" or record["converged"] is not True or mode["model"] != model
+                or any(record[key] != model[key] for key in ("method", "basis"))
+                or mode["total_modes"] != len(frequencies)
+                or not math.isclose(mode["raw"], frequencies[mode["mode_1based"]-1], rel_tol=0, abs_tol=1e-4)
+                or not all(math.isclose(a, b, rel_tol=0, abs_tol=1e-4)
+                           for a, b in zip(row["frequencies_cm1"], frequencies, strict=True))):
+            raise _ScenarioError("check_unique_final_geometry_model_and_frequencies")
+        rows.append(dict(ir_sha256=mode["sha256"], mode_source_sha256=digest, thermal_sha256=row["sha256"],
+                         mode_1based=mode["mode_1based"], wavenumber_cm1=mode["raw"], km_mol=mode["km_mol"],
+                         degeneracy=row["degeneracy"], weight=row["weight"],
+                         weighted_km_mol=mode["km_mol"]*row["weight"]))
+    return dict(analysis_id=report["analysis_id"], conditions=report["conditions"], rows=rows,
+                limitation="Conditional equilibrium of two supplied minima only; degeneracies are inputs, not inferred.")
+
+
 def _broaden_selected_modes(arguments):
     """Replay two selected sticks on one grid. Never reuse a height at a new width."""
     from itertools import pairwise
@@ -195,6 +260,18 @@ def _broaden_selected_modes(arguments):
     warnings = ["selected_modes_only_not_full_spectra"]
     result = dict(spectra=[], fwhm_cm1=width, area_unit="km/mol", density_unit="km/mol per cm^-1",
                   frequency_scale=1, normalized=False, population_inferred=False, warnings=warnings)
+    scenario = "equilibrium_scenario" in arguments
+    if scenario:
+        if arguments.get("equal_amounts_preview"):
+            return block("choose_equal_amounts_or_conditional_equilibrium")
+        try:
+            result["equilibrium_scenario"] = _ir_scenario(
+                arguments["project_root"], arguments["equilibrium_scenario"], modes)
+        except _ScenarioError as exc:
+            return block(str(exc))
+        except (AttributeError, KeyError, IndexError, TypeError, ValueError, OSError, ArithmeticError, RecursionError):
+            return block("verify_pinned_pyscf_ensemble_degeneracies_and_unique_final_mode_sources")
+        warnings.append("conditional_weights_not_observed_populations")
     adequate_grid = True
     for mode in modes:
         height = mode["km_mol"] / width / math.sqrt(math.pi/(4*math.log(2)))
@@ -212,21 +289,25 @@ def _broaden_selected_modes(arguments):
                                       peak_height=height, sampled_area_km_mol=area, xy=xy))
     if not adequate_grid:
         warnings.append("check_window_and_sampling_before_counting_maxima")
-    elif arguments.get("equal_amounts_preview"):
+    elif scenario or arguments.get("equal_amounts_preview"):
         a, b = result["spectra"]
-        xy = [[x, u+v] for (x, u), (_, v) in zip(a["xy"], b["xy"], strict=True)]
+        weights = [r["weight"] for r in result["equilibrium_scenario"]["rows"]] if scenario else [1, 1]
+        xy = [[x, u*weights[0]+v*weights[1]] for (x, u), (_, v) in zip(a["xy"], b["xy"], strict=True)]
         if not all(math.isfinite(y) for _, y in xy):
             return block("invalid_spectrum_peak")
         maxima = [xy[i][0] for i in range(1, len(xy)-1) if xy[i-1][1] < xy[i][1] > xy[i+1][1]]
-        result["equal_amounts_preview"] = dict(
-            xy=xy, strict_maxima_cm1=maxima,
-            limitation="One unit of each selected line only; sampled maxima do not establish detectability.")
-        warnings.append("hypothetical_equal_amounts_not_populations")
+        if scenario:
+            result["equilibrium_scenario"].update(xy=xy, strict_maxima_cm1=maxima)
+        else:
+            result["equal_amounts_preview"] = dict(
+                xy=xy, strict_maxima_cm1=maxima,
+                limitation="One unit of each selected line only; sampled maxima do not establish detectability.")
+            warnings.append("hypothetical_equal_amounts_not_populations")
     return boundary(result, status="ok", side_effect_level="P0_readonly")
 
 
 def spectroscopy_broaden_ir(arguments: JsonDict) -> JsonDict:
-    if "computed_ir_files" in arguments or arguments.get("equal_amounts_preview"):
+    if "computed_ir_files" in arguments or "equilibrium_scenario" in arguments or arguments.get("equal_amounts_preview"):
         return _broaden_selected_modes(arguments)
     peaks = [dict(peak) for peak in arguments.get("peaks") or []]
     fwhm = float(arguments.get("fwhm", 20.0))
@@ -423,7 +504,8 @@ def _ir_mode(root: str, path: str) -> JsonDict:
             or not all(re.fullmatch("[0-9a-f]{64}", value) for value in hashes.values())):
         raise ValueError("inconsistent IR receipt")
     return dict(path=path, sha256=hashlib.sha256(raw).hexdigest(), model=model, mode_1based=mode,
-                total_modes=count, raw=freq, unit="cm^-1", km_mol=area, fwhm_cm1=width, scope=record["scope"])
+                input_digests=sorted(hashes.values()), total_modes=count, raw=freq, unit="cm^-1",
+                km_mol=area, fwhm_cm1=width, scope=record["scope"])
 
 
 def _ir_overlay(trace, samples, positions, scale, conversion):
