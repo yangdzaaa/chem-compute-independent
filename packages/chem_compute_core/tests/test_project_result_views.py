@@ -1087,3 +1087,67 @@ def test_scan_bound_static_labels_through_empty_pages(project):
                     result=dict(status="unknown", job_ids=["900"], blockers=["remote_unreachable"]))
     groups = read(5)["selection"]["matched_by_evidence"]
     assert not groups["monitor"] and groups["unknown"] + groups["reconcile"] == ["running"]
+
+
+def test_clean_static_lookup_uses_project_pins_and_effective_offsets(project):
+    from chem_compute_ops.project_task_store import save_task_event
+    from packages.chem_compute_vasp.tests.test_adsorption_directory_series import (
+        _call,
+        _sync_force_positions,
+        _write_run,
+    )
+
+    server, args = project
+    root = Path(args["project_root"])
+    archive = root / "archive"
+    archive.mkdir()
+    tools = server.build_tools("compute")
+
+    def tasks(**kw):
+        reply = server.invoke_mcp_tool("compute", "chem_compute_project_tasks", tools,
+                                      dict(project_root=str(root), **kw))
+        assert reply["call_status"] == "ok", reply
+        return reply["payload"]
+
+    for name, atoms, cutoff in (("bare", (0,), 270), ("covered", (0, 1, 2), 400), ("gas", (1, 2), 400)):
+        folder = _write_run(archive, name, -11, atoms=atoms)
+        if name == "gas":
+            for file in (folder / "POSCAR", folder / "CONTCAR"):
+                file.write_text(file.read_text().replace("3.000000", "14.000000"))
+        _sync_force_positions(folder)
+        xml = folder / "vasprun.xml"
+        mesh = "1 1 1" if name == "gas" else "10 10 1"
+        xml.write_text(xml.read_text().replace(
+            "<modeling>", f'<modeling><parameters><i name="ENMAX">{cutoff}</i><i name="GGA">PE</i></parameters>'
+            f'<kpoints><generation param="Monkhorst-Pack"><v name="divisions">{mesh}</v>'
+            '<v name="usershift">0.5 0 0</v></generation></kpoints>',
+        ))
+        result = server.chem_compute_project_analyze(dict(args, task_id=name, execute=True, vasp_output_dir=str(folder)))
+        assert result["status"] == "ok", result
+
+    inventory = _call(dict(task_id="archive", clean_search_root=str(archive), reference_review_only=True))
+    case, = inventory["hypotheses"]
+    link = case["static_preview"]
+    preview = _call(dict(link["arguments"], workdir=str(root / "dry"), periodic_boundary_flags=[True, True, False]),
+                    link["tool"])
+    assert not preview["files_written"]
+    lookup = dict(parent_task_id="bare", method_task_id="covered", source=preview["clean_static_review"]["source"],
+                  target_if_confirmed=case["target_if_confirmed"])
+    query = dict(view="results", limit=1, clean_static_lookup=lookup)
+    labels = tasks(**query)["selection"]["review_filter"]["labels"]
+    assert labels["offsets"] == ["0.0 0.5 0.0"]
+    assert labels["mesh"] == ["10 10 1"] and labels["cutoff_ev"] == ["400.0"]
+    assert labels["method_source_sha256"] == [lookup["source"]["slab_adsorbate"]["expected_output_sha256"]["OUTCAR"]]
+    assert labels["parent_contcar_sha256"] == [lookup["source"]["clean_slab"]["expected_contcar_sha256"]]
+    job = dict(args, task_family="static", task_id="other", backend="remote", target="site.fixture",
+               remote_root="/validation", remote_workdir="/validation/other")
+    save_task_event(job, action="submit", result=dict(status="submitted", job_id="900"))
+    assert tasks(view="annotate", task_id="other", note="fixture",
+                 labels={k: v[0] for k, v in labels.items()})["status"] == "recorded"
+    assert tasks(**query)["selection"]["matched_by_evidence"]["monitor"] == ["other"]
+    wrong = tasks(**dict(query, clean_static_lookup=dict(lookup, parent_task_id="gas")))
+    assert wrong["status"] == "blocked" and not wrong["retry_permitted"]
+    (archive / "covered/vasprun.xml").write_text("replaced")
+    changed = tasks(**query)
+    assert changed["blockers"] == ["clean_static_sources_unverified_recheck_imports"]
+    assert not changed["retry_permitted"] and not (root / "dry").exists()

@@ -146,6 +146,30 @@ def _submission_stamp(arguments: dict[str, Any], record: dict[str, Any], clock: 
     return None
 
 
+def _clean_static_filter(arguments, lookup):
+    """Match preview pins to selected local imports, never open paths from the preview."""
+    ids = [lookup["parent_task_id"], lookup["method_task_id"]]
+    source = lookup["source"]
+    if ids[0] == ids[1] or source["clean_slab"].get("output_directory") == source["slab_adsorbate"].get("output_directory"):
+        return None
+    records = selected_latest_tasks(dict(arguments, task_ids=ids))
+    for role, record in zip(("clean_slab", "slab_adsorbate"), records, strict=True):
+        if not record or record["context"].get("engine") != "vasp":
+            return None
+        run = _store.vasp_adsorption_run(record, recorded_result_card(record)).get("run")
+        pin = source[role]
+        if not run or not pin.get("expected_poscar_sha256") or any(pin.get(k) != run.get(k) for k in (
+                "output_directory", "expected_output_sha256", "expected_contcar_sha256", "expected_poscar_sha256")):
+            return None
+    target = lookup["target_if_confirmed"]
+    labels = dict(reference="clean_static", parent=ids[0],
+                  parent_contcar_sha256=source["clean_slab"]["expected_contcar_sha256"],
+                  method_source_sha256=source["slab_adsorbate"]["expected_output_sha256"]["OUTCAR"],
+                  cutoff_ev=str(float(target["cutoff_ev"])), mesh=" ".join(map(str, target["mesh"])),
+                  offsets=" ".join(str(float(x)) for x in target["offsets"]))
+    return dict(task_family=["static"], labels={k: [v] for k, v in labels.items()}, scan_pages=10)
+
+
 def _pyscf_reuse(record: dict[str, Any], plan: dict[str, Any]) -> dict[str, Any]:
     """Compare only values actually bound to the selected local observation."""
     receipt = _store._bound_analysis(record) or {}
@@ -494,6 +518,18 @@ class _ProjectTaskActions:
 
     def listing(self, arguments: dict[str, Any]) -> Any:
         view = arguments.get("view", "summary")
+        lookup = arguments.get("clean_static_lookup")
+        conflicting_labels = []
+        if lookup is not None:
+            if (view != "results" or arguments.get("engine", "vasp") != "vasp" or arguments.get("execute")
+                    or any(k in arguments for k in ("task_id", "task_ids", "job_ids", "record_ref", "result_refs",
+                                                    "result_window", "review_filter", "pyscf_reuse"))):
+                return self.blocked("clean_static_lookup_requires_current_vasp_page")
+            with project_authorization_scope(arguments.get("project_root"), read_only=True):
+                resolved = _clean_static_filter(arguments, lookup)
+            if not resolved:
+                return self.blocked("clean_static_sources_unverified_recheck_imports")
+            arguments = dict(arguments, engine="vasp", review_filter=resolved)
         plan = arguments.get("pyscf_reuse")
         if plan is not None:
             if (view != "results" or arguments.get("execute") or arguments.get("engine", "pyscf") != "pyscf"
@@ -626,6 +662,8 @@ class _ProjectTaskActions:
                 requested = criteria.get("labels", {})
                 labels = review["labels"]
                 if any(k in labels and labels[k] not in choices for k, choices in requested.items()):
+                    if lookup and labels.get("parent") == lookup["parent_task_id"]:
+                        conflicting_labels.append(row["task_id"])
                     return None
                 if requested.keys() - labels.keys():
                     if scan_pages:
@@ -700,6 +738,13 @@ class _ProjectTaskActions:
                     unverified_label_task_ids=missing_labels,
                     covered_from_start=not arguments.get("cursor") and not result.get("has_more")
                     and len(rows) == result["total"],
+                )
+            if lookup:
+                result["selection"].update(
+                    review_filter=criteria, conflicting_parent_label_task_ids=conflicting_labels,
+                    method_task_id=lookup["method_task_id"], parent_task_id=lookup["parent_task_id"],
+                    scope_note="Recorded labels only. Check outstanding or uncertain work first. "
+                               "No match does not establish no submission or authorize a retry.",
                 )
             if window:
                 result["selection"].update(submission_window=window, unverified_submission_time_task_ids=missing_times)

@@ -77,6 +77,27 @@ def project_task_tools(executor: Any, *, facade: Any=None) -> Any:
                     "task_id": {"type": "string", "minLength": 1},
                     "record_ref": {"type": "string"},
                     "view": {"type": "string", "enum": ["summary", "results", "full", "history", "compact", "annotate", "export", "layout", "organize"]},
+                    "clean_static_lookup": {
+                        **object_schema({
+                            "parent_task_id": {"type": "string", "minLength": 1},
+                            "method_task_id": {"type": "string", "minLength": 1},
+                            "source": {"type": "object", "required": ["clean_slab", "slab_adsorbate"],
+                                       "properties": {role: {"type": "object"} for role in ("clean_slab", "slab_adsorbate")}},
+                            "target_if_confirmed": object_schema({
+                                "cutoff_ev": {"type": "number", "exclusiveMinimum": 0},
+                                "mesh": {"type": "array", "minItems": 3, "maxItems": 3,
+                                         "items": {"type": "integer", "minimum": 1}},
+                                "offsets": {"type": "array", "minItems": 3, "maxItems": 3,
+                                            "items": {"type": "number", "minimum": 0, "exclusiveMaximum": 1}},
+                            }, ["cutoff_ev", "mesh", "offsets"]),
+                        }, ["parent_task_id", "method_task_id", "source", "target_if_confirmed"]),
+                        "description": "Read-only view=results. For check_one_clean_static pass the matching "
+                                       "clean_static_review.source and inventory hypothesis.target_if_confirmed "
+                                       "(effective offsets, not raw usershift), with current relaxed clean and covered "
+                                       "project IDs respectively. Rechecks both local imports then scans up to 10 pages "
+                                       "of recorded static labels. Follow next_cursor with the same lookup. Review "
+                                       "unverified and conflicting labels before any new work. Not a live or method check.",
+                    },
                     "pyscf_reuse": {
                         **object_schema({
                             "atom": {"type": "array", "minItems": 1,
