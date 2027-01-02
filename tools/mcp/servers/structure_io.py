@@ -123,7 +123,7 @@ import json
 from hashlib import file_digest, sha256
 from chem_compute_core.project_structure_io import bound_sd_record, read_xyz_record, sd_atoms, selected_frame, xyz_frame_offsets
 from chem_compute_core.project_structure_io import bind_trajectory_columns, declared_state, particle_columns, restore_trajectory_columns
-from chem_compute_core.project_structure_io import local_charge_columns, verify_local_charges
+from chem_compute_core.project_structure_io import local_charge_columns, verify_local_charges, potential_columns
 input_path, output_path, input_format, output_format, frame, receipt = sys.argv[1:7]
 append_paths = sys.argv[7:]
 report = {}
@@ -320,7 +320,7 @@ else:
         raise ValueError("element_grouping_requires_xyz_or_traj_to_vasp")
     if coordinate_export:
         from chem_compute_core.project_structure_conversion import order_for_poscar
-        regroup = fmt != "traj" if group_by_element is None else group_by_element
+        regroup = False if fmt == "traj" and group_by_element is None else group_by_element
         atoms, report["atom_mapping"] = order_for_poscar(atoms, group_by_element=regroup)
 if output_type in {"sdf","mol"}:
     if not source_sd or output_type != "sdf" or get_compression(output_path)[1]:
@@ -351,9 +351,11 @@ if output_type=="traj":
     for image in images:
         bind_trajectory_columns(image)
 typed = output_type in {"traj","extxyz"}
+if not typed and output_type != "vasp" and any(potential_columns(image) for image in images):
+    raise ValueError("site_potential_labels_require_extxyz_traj_or_poscar")
 charges = sorted({key for image in images for key in local_charge_columns(image)}) if typed else []
 check_identity = typed and any(
-    particle_columns(image) or declared_state(image) or native_frame(image)
+    particle_columns(image) or potential_columns(image) or declared_state(image) or native_frame(image)
     or "spin" in image.info for image in images)
 periodic_poscar = output_type == "vasp" and ("espresso_site_labels" in report or "cif_selection" in report)
 if constrained or "atom_mapping" in report or source_sd or check_identity or plain_header or charges or periodic_poscar:
@@ -385,6 +387,7 @@ if constrained or "atom_mapping" in report or source_sd or check_identity or pla
                 verify_local_charges(before,after)
             if check_identity:
                 if (particle_columns(before)!=particle_columns(after)
+                        or potential_columns(before)!=potential_columns(after)
                         or declared_state(before)!=declared_state(after)
                         or native_frame(before)!=native_frame(after)
                         or spin_annotation(before)!=spin_annotation(after)):
@@ -513,6 +516,9 @@ print(f"converted {len(atoms)} frames" if append_paths else f"converted {len(ato
             "conflicting_declared_charge",
             "invalid_native_frame_identity",
             "invalid_spin_annotation",
+            "invalid_site_potential_label", "conflicting_site_potential_label_columns",
+            "site_potential_element_mismatch", "element_grouping_would_merge_distinct_potentials",
+            "distinct_potentials_in_one_poscar_block", "site_potential_labels_require_extxyz_traj_or_poscar",
             "invalid_local_charge_column",
             "local_charge_round_trip_mismatch",
             "invalid_declared_multiplicity",

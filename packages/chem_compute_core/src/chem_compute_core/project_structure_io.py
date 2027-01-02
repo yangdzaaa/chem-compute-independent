@@ -481,6 +481,30 @@ def _xyz_block(content: bytes, frame: int | None) -> tuple[bytes, int, int]:
     return content[start:end], index, count
 
 
+POTENTIAL_COLUMNS = frozenset({"potcar_label", "potential_label", "potcar", "potential"})
+
+
+def is_potential_label_column(key: str, values: Any) -> bool:
+    # A numeric local potential is not a pseudopotential identifier.
+    name = key.casefold()
+    return name in POTENTIAL_COLUMNS and (name != "potential" or all(isinstance(v, str) for v in values))
+
+
+def potential_columns(atoms: Atoms) -> dict[str, list[str]]:
+    """Retain per-site labels separately from unique particle IDs (labels may repeat)."""
+    columns = {}
+    for key, array in atoms.arrays.items():
+        if not is_potential_label_column(key, array):
+            continue
+        values = array.tolist()
+        if any(not isinstance(v, str) or not v.strip() for v in values):
+            raise ValueError("invalid_site_potential_label")
+        if columns and values != next(iter(columns.values())):
+            raise ValueError("conflicting_site_potential_label_columns")
+        columns[key] = values
+    return columns
+
+
 def _check_xyz_columns(lines: list[str], header: dict[str, Any]) -> None:
     """ASE can supply zero positions or discard trailing fields. Require the actual geometry."""
     properties = header.get("Properties", "species:S:1:pos:R:3")
@@ -494,7 +518,7 @@ def _check_xyz_columns(lines: list[str], header: dict[str, Any]) -> None:
     for i in range(0, len(columns), 3):
         name, kind, size = columns[i : i + 3]
         lower = name.casefold()
-        if lower in {
+        if lower in POTENTIAL_COLUMNS or lower in {
             "id",
             "atom_id",
             "source_index",
@@ -636,6 +660,7 @@ def verify_local_charges(before: Atoms, after: Atoms) -> None:
 
 def _trajectory_columns(atoms: Atoms) -> dict[str, object]:
     columns: dict[str, object] = dict(particle_columns(atoms))
+    columns.update(potential_columns(atoms))
     for key, values in local_charge_columns(atoms).items():
         if _custom_charge_column(key):
             columns[key] = values.tolist()
@@ -671,7 +696,8 @@ def restore_trajectory_columns(atoms: Atoms) -> None:
         not isinstance(columns, dict)
         or not columns
         or any(
-            key not in {"id", "atom_id", "source_index"} and not _custom_charge_column(key)
+            key not in {"id", "atom_id", "source_index"}
+            and key.casefold() not in POTENTIAL_COLUMNS and not _custom_charge_column(key)
             for key in columns
         )
         or mapping.get("digest") != _particle_digest(atoms, columns)

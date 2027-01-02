@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import io
 import json
+import re
 from collections.abc import Mapping, Sequence
 from hashlib import sha256
 from typing import Any, cast
@@ -27,8 +28,10 @@ from chem_compute_core.project_structure_candidates import _check_source, geomet
 from chem_compute_core.project_structure_declarations import XYZ_STATE_FIELDS, ase_state_info
 from chem_compute_core.project_structure_io import (
     XYZ_RESULT_KEYS,
+    is_potential_label_column,
     is_site_charge_column,
     particle_properties,
+    potential_columns,
 )
 
 
@@ -57,7 +60,7 @@ def select_mlip_frame(trajectory: Any, structure_sha256: str) -> int:
     return found
 
 
-def order_for_poscar(atoms: Any, *, group_by_element: bool = True) -> tuple[Any, dict[str, Any]]:
+def order_for_poscar(atoms: Any, *, group_by_element: bool | None = None) -> tuple[Any, dict[str, Any]]:
     """Report the actual POSCAR blocks and both permutations for coordinate-only sources."""
     from itertools import groupby
 
@@ -65,7 +68,24 @@ def order_for_poscar(atoms: Any, *, group_by_element: bool = True) -> tuple[Any,
 
     symbols = atoms.get_chemical_symbols()
     order = list(range(len(symbols)))
-    if group_by_element:
+    columns = potential_columns(atoms)
+    labels = next(iter(columns.values()), [])
+    split = False
+    if labels:
+        first: dict[str, str] = {}
+        for symbol, label in zip(symbols, labels, strict=True):
+            match = re.fullmatch(r"([A-Z][a-z]?)(?:[0-9]+|[_.][A-Za-z0-9_.-]+)?", label)
+            if not match:
+                raise ValueError("invalid_site_potential_label")
+            if match[1] != symbol:
+                raise ValueError("site_potential_element_mismatch")
+            if first.setdefault(symbol, label) != label:
+                split = True
+        if split and group_by_element:
+            raise ValueError("element_grouping_would_merge_distinct_potentials")
+        if split and any(symbols[i] == symbols[i - 1] and labels[i] != labels[i - 1] for i in order[1:]):
+            raise ValueError("distinct_potentials_in_one_poscar_block")
+    if not split and group_by_element is not False:
         groups: dict[str, list[int]] = {}
         for i, symbol in enumerate(symbols):
             groups.setdefault(symbol, []).append(i)
@@ -81,6 +101,15 @@ def order_for_poscar(atoms: Any, *, group_by_element: bool = True) -> tuple[Any,
         "output_pbc": [True] * 3,
         "requires_potential_and_incar_review": True,
     }
+    if labels:
+        mapping.update(
+            potential_label_columns=list(columns),
+            output_potcar_labels=[labels[i] for i in order],
+            potcar_labels=[labels[i] for j, i in enumerate(order)
+                           if j == 0 or symbols[order[j - 1]] != symbols[i]],
+            requires_per_block_potential_assignment=split,
+            element_only_potential_mapping_compatible=not split,
+        )
     _map_particle_properties(mapping, atoms.arrays, order)
     ordered = atoms[order]
     if len(ordered.constraints) != len(atoms.constraints):
@@ -110,7 +139,11 @@ def _check_retained_particles(original: Mapping[str, Any], proposed: Mapping[str
     except ValueError as exc:
         raise ScientificEditError(str(exc)) from exc
     charges = [name for name in original["site_properties"] if is_site_charge_column(name)]
-    if not old and not charges:
+    potentials = [
+        name for name, values in original["site_properties"].items()
+        if is_potential_label_column(name, values)
+    ]
+    if not old and not charges and not potentials:
         return
     indices = {site: i for i, site in enumerate(original["site_ids"])}
     for i, site in enumerate(proposed["site_ids"]):
@@ -121,6 +154,12 @@ def _check_retained_particles(original: Mapping[str, Any], proposed: Mapping[str
             for key, values in old.items()
         ):
             raise ScientificEditError("candidate_particle_mapping_changed")
+        if any(
+            key not in proposed["site_properties"]
+            or proposed["site_properties"][key][i] != original["site_properties"][key][indices[site]]
+            for key in potentials
+        ):
+            raise ScientificEditError("candidate_site_potential_mapping_changed")
         if any(
             key not in proposed["site_properties"]
             or (
@@ -258,6 +297,9 @@ def serialize_structure_candidate(
                 from ase.io.vasp import write_vasp
 
                 if source["format"] in {"xyz", "extxyz"}:
+                    for key, values in properties.items():
+                        if is_potential_label_column(key, values):
+                            cast(Any, atoms.new_array)(key, np.asarray(values))
                     atoms, mapping = order_for_poscar(atoms)
                     order = mapping["output_to_source"]
                     mapping["source_pbc"] = proposed["pbc"]

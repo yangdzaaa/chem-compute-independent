@@ -15,13 +15,17 @@ def test_split_and_grouped_surface_keep_particle_identity_and_potential_blocks(t
     ids = [*range(176), 352, *range(176, 352)]
     lattice = " ".join(map(str, slab.cell.array.flatten()))
 
-    def frame(dz):
+    def frame(dz, labelled=False):
         lines = ["353", f'Lattice="{lattice}" Properties=species:S:1:pos:R:3:atom_id:I:1:'
                          'source_index:I:1:move_mask:L:3 pbc="T T F"']
+        if labelled:
+            lines[1] = lines[1].replace("move_mask:L:3", "move_mask:L:3:potcar_label:S:1")
         for i in ids:
             x, y, z = slab.positions[i]
             flags = "F F F" if i < 176 else ("F F T" if i == 352 else "T T T")
             lines.append(f"{slab[i].symbol} {x} {y} {z + (dz if i == 352 else 0)} {1001+i} {i} {flags}")
+            if labelled:
+                lines[-1] += " Cu_pv" if i < 176 else (" H" if i == 352 else " Cu")
         return "\n".join(lines) + "\n"
 
     source = tmp_path / "initial.extxyz"
@@ -99,3 +103,93 @@ def test_split_and_grouped_surface_keep_particle_identity_and_potential_blocks(t
             pot.write_text(cu + h + header("Cu", "Unknown"))
             assert "potcar_title_element_conflict" not in run(verify, pair)["problems"]
         assert source.read_text() == raw
+        labelled = tmp_path / "tagged.extxyz"
+        labelled.write_text(frame(0, True) + frame(0.13, True))
+        tagged = tmp_path / "POSCAR.labelled"
+        result = run(convert, dict(params, input_path=str(labelled), output_path=str(tagged), frame=1))
+        assert result["constraint_round_trip"] == "verified"
+        assert tagged.read_bytes() == (tmp_path / "POSCAR.split").read_bytes()
+        mapped = result["atom_mapping"]
+        assert mapped["output_source_indices"] == ids
+        assert mapped["potcar_labels"] == ["Cu_pv", "H", "Cu"]
+        assert mapped["output_potcar_labels"] == ["Cu_pv"] * 176 + ["H"] + ["Cu"] * 176
+        assert mapped["requires_per_block_potential_assignment"]
+        assert not mapped["element_only_potential_mapping_compatible"]
+
+
+def test_explicit_site_potential_labels_survive_or_block_before_publication(tmp_path):
+    def frame(name, last="C_h"):
+        return (
+            f'3\nLattice="6 0 0 0 6 0 0 0 9" Properties=species:S:1:pos:R:3:{name}:S:1:atom_id:I:1\n'
+            f"C 0 0 0 C 7\nO 1 0 0 O 5\nC 2 0 0 {last} 3\n"
+        )
+
+    with _router(tmp_path) as run:
+        def convert(src, dest, **options):
+            return run("structure_convert_with_ase", dict(
+                input_path=str(src), output_path=str(dest),
+                output_format="traj" if dest.suffix == ".traj" else "vasp", **options,
+            ))
+
+        for name in ("potcar_label", "potential_label", "potcar", "potential"):
+            src = tmp_path / (name + ".extxyz")
+            src.write_text(frame(name, "C") + frame(name))
+            out = tmp_path / (name + ".vasp")
+            mapping = convert(src, out, frame=1)["atom_mapping"]
+            assert mapping["output_atom_ids"] == [7, 5, 3]
+            assert mapping["potcar_labels"] == ["C", "O", "C_h"]
+            assert out.read_text().splitlines()[5].split() == ["C", "O", "C"]
+        same = convert(src, tmp_path / "same.vasp", frame=0)["atom_mapping"]
+        assert same["output_atom_ids"] == [7, 3, 5]
+        assert same["potcar_labels"] == ["C", "O"]
+        assert same["output_potcar_labels"] == ["C", "C", "O"]
+        assert same["element_only_potential_mapping_compatible"]
+        via = tmp_path / "saved.traj"
+        assert convert(src, via, frame=-1)["identity_round_trip"] == "verified"
+        assert convert(via, tmp_path / "via.vasp")["atom_mapping"] == mapping
+        rejected = tmp_path / "reject.vasp"
+        blocked = convert(via, rejected, group_by_element=True)
+        assert "element_grouping_would_merge_distinct_potentials" in blocked["blockers"]
+        assert not rejected.exists()
+        sample = frame("potcar_label")
+        for text, reason in (
+            (sample.replace("O 1 0 0 O", "C 1 0 0 C"), "distinct_potentials_in_one_poscar_block"),
+            (sample.replace("C_h", "Cu"), "site_potential_element_mismatch"),
+            (sample.replace(":atom_id", ":potential_label:S:1:atom_id")
+             .replace("C 7", "C C 7").replace("O 5", "O O 5").replace("C_h 3", "C_h C 3"),
+             "conflicting_site_potential_label_columns"),
+        ):
+            invalid = tmp_path / "invalid.extxyz"
+            invalid.write_text(text)
+            assert reason in convert(invalid, rejected)["blockers"]
+            assert not rejected.exists()
+        adjacent = tmp_path / "adjacent.extxyz"
+        adjacent.write_text(frame("potential").replace("O 1 0 0 O 5\nC 2 0 0 C_h 3", "C 2 0 0 C_h 3\nO 1 0 0 O 5"))
+        assert "distinct_potentials_in_one_poscar_block" in convert(
+            adjacent, rejected, group_by_element=False
+        )["blockers"]
+        assert not rejected.exists()
+        numeric = tmp_path / "numeric.extxyz"
+        numeric.write_text(frame("potential", "-1.2").replace("potential:S", "potential:R")
+                           .replace("C 7", "2.1 7").replace("O 5", "0.1 5"))
+        plain = convert(numeric, tmp_path / "numeric.vasp")["atom_mapping"]
+        assert plain["potcar_order"] == ["C", "O"] and "potcar_labels" not in plain
+
+
+def test_candidate_export_cannot_drop_labels_or_attach_them_to_other_sites():
+    import pytest
+    from chem_compute_core.project_structure_candidates import geometry_from_source
+    from chem_compute_core.project_structure_conversion import serialize_structure_candidate
+    from chem_compute_core.project_structure_io import read_xyz_structure
+
+    raw = (
+        b'3\nLattice="6 0 0 0 6 0 0 0 9" Properties=species:S:1:pos:R:3:potcar:S:1\n'
+        b"C 0 0 0 C\nO 1 0 0 O\nC 2 0 0 C_h\n"
+    )
+    source = read_xyz_structure("ml", "sites.extxyz", raw)
+    geometry = geometry_from_source(source)
+    result = serialize_structure_candidate(source, geometry, "vasp", require_ack=False)
+    assert result["structure"]["metadata"]["atom_mapping"]["potcar_labels"] == ["C", "O", "C_h"]
+    for properties in ({}, {"potcar": ["C_h", "O", "C"]}):
+        with pytest.raises(ValueError, match="candidate_site_potential_mapping_changed"):
+            serialize_structure_candidate(source, dict(geometry, site_properties=properties), "vasp", require_ack=False)
