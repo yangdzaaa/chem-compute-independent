@@ -122,6 +122,13 @@ def _covered_cells(
     )
 
 
+def _covered_pair_pin(entries: JsonDict, totals: JsonDict, clean: str, left: str, right: str) -> str:
+    """The same ordered covered calculations remain one target across gas-reference exports."""
+    return digest(["covered_cell_delta_v1", clean, [
+        (entries[k]["source_sha256"].lower(), totals[k]) for k in (left, right)
+    ]])
+
+
 def _contrast_regression(result: JsonDict) -> None:
     """Keep the raw observed contrast separate from both original adsorption layers."""
     comparison = result["covered_cell_contrast"]
@@ -136,8 +143,8 @@ def _contrast_regression(result: JsonDict) -> None:
         if sid not in subjects:
             continue
         subject = subjects[sid]
-        terms = {k: result["observations"][sid][k] for k in (left, right)}
-        evidence = digest([terms, data["total_ev"], result["surfaces"][sid]["clean_sha256"]])
+        evidence = _covered_pair_pin(result["observations"][sid], data["total_ev"],
+                                     result["surfaces"][sid]["clean_sha256"], left, right)
         rows.append(dict(
             **{key: subject[key] for key in ("sample_id", "material_id", "element", "parent_id",
                                              "rotation_group", "task_id", "source_sha256", "values")},
@@ -160,7 +167,9 @@ def _contrast_regression(result: JsonDict) -> None:
         distinct_training_labels=len({row["label"] for row in rows}),
         regression_scope="Leave one material_id (= metal, including all facets) out. Requires three metals "
                          "with descriptors and paired totals. Unresolved signs retain numeric labels. "
-                         "Retrospective cross-validation only, not a prospective blind test.",
+                         "Retrospective cross-validation only, not a prospective blind test. "
+                         "Label artifact pins bind ordered covered sources, totals and clean surface; "
+                         "changing isolated references does not add independent targets.",
     )
 
 

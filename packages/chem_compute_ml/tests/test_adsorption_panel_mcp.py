@@ -164,3 +164,18 @@ def test_adsorption_isomer_contact(monkeypatch: pytest.MonkeyPatch) -> None:
     assert contact("NHO", obs, source, obs, 1.2)["contact"] == "N"
     with pytest.raises(ValueError, match="contact_mismatch"):
         contact("NHO", obs, source, obs, 2.0)
+
+
+def test_covered_pair_source_identity(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools/mcp"))
+    pin = import_module("servers.ml_adsorption_panel")._covered_pair_pin
+    terms = {"NOH": dict(source_sha256="a" * 64, label=-1.0), "NHO": dict(source_sha256="b" * 64, label=-2.0)}
+    totals = {"NOH": -14.0, "NHO": -15.0}
+    clean = "c" * 64
+    original = pin(terms, totals, clean, "NOH", "NHO")
+    terms["NHO"]["label"] = -1.0  # Changed isolated reference; covered calculations unchanged.
+    assert pin(terms, totals, clean, "NOH", "NHO") == original
+    assert pin(terms, totals, clean, "NHO", "NOH") != original
+    assert pin(terms, totals, "e" * 64, "NOH", "NHO") != original
+    terms["NOH"]["source_sha256"] = "d" * 64
+    assert pin(terms, totals, clean, "NOH", "NHO") != original
