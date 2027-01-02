@@ -281,7 +281,7 @@ def visualization_scientific_plot(arguments: JsonDict) -> JsonDict:
                     from chem_compute_campaign.free_energy_plot import path_levels_csv
 
                     content = path_levels_csv(document)
-                elif document.figure_id.startswith("cantera-"):
+                elif document.figure_id.startswith(("cantera-", "pair-window-")):
                     from chem_compute_campaign.cantera_rate_plot import rate_csv
 
                     content = rate_csv(document)

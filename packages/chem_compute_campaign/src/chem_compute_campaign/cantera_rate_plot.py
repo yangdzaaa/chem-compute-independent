@@ -597,12 +597,95 @@ def rate_plot(data):
     )
 
 
+def _pair_rows(document: ScientificPlot):
+    """Check both partners against the saved window, never infer the basis from editable labels."""
+    context = document.datasets[0].source.analysis_input_identity["history_window"]
+    pair = context["product_pair"]
+    if (len(set(pair)) != 2 or len(pair) != 2 or len(document.datasets) != 4
+            or document.x_axis.unit != "K" or document.y_axis.unit != "fraction"):
+        raise ValueError("expected_cantera_pair_window")
+    expected = {f"{basis}-{i}": dict(basis=basis, species=name)
+                for i, name in enumerate(pair) for basis in ("instantaneous", "cumulative")}
+    n = len(document.datasets[0].points)
+    ids = [str(i) for i in range(n)]
+    if n not in (1, 2):
+        raise ValueError("expected_cantera_pair_window")
+    groups, origins = {}, {}
+    for series in document.datasets:
+        src = series.source
+        style = series.style
+        if (src.engine != "Cantera" or src.source_ref != expected.pop(series.dataset_id)
+                or src.analysis_input_identity["history_window"] != context
+                or (series.x_unit, series.y_unit) != ("K", "fraction")
+                or (style.x_scale, style.y_scale, style.x_offset, style.y_offset) != (1, 1, 0, 0)
+                or sorted(src.point_sources) != ids or sorted(p.point_id for p in series.points) != ids):
+            raise ValueError("inconsistent_cantera_pair_source")
+        name, basis = src.source_ref["species"], src.source_ref["basis"]
+        for point in series.points:
+            key = point.point_id
+            raw = dict(src.point_sources[key])
+            value = raw.pop("numerator")
+            origin = {k: raw.pop(k) for k in ("temperature_k", "prediction_sha256", "prediction_archive", "sample_times_s")}
+            times = origin["sample_times_s"]
+            info, values = groups.setdefault((key, basis), (raw, {}))
+            if (point.x != origin["temperature_k"] or origins.setdefault(key, origin) != origin
+                    or not times or times[0] != context["start_s"] or times[-1] != context["end_s"]
+                    or any(a >= b for a, b in pairwise(times)) or info != raw
+                    or raw["denominator_species"] != pair or not math.isfinite(value)
+                    or point.y != (None if raw["unavailable"] else raw["molar_fractions"][name])):
+                raise ValueError("inconsistent_cantera_pair_point")
+            values[name] = value
+    identity = digest([context, [origins[i]["prediction_sha256"] for i in ids]])
+    if document.figure_id != f"pair-window-{identity[:16]}":
+        raise ValueError("inconsistent_cantera_pair_identity")
+    rows = []
+    figure = document.identity()
+    for (key, basis), (raw, values) in groups.items():
+        end = basis == "instantaneous"
+        unit = "kmol_m^-2_s^-1" if end else "kmol_m^-2"
+        total = math.fsum(values.values())
+        missing = raw["unavailable"]
+        if (raw["denominator_unit"] != unit or raw["denominator"] != total
+                or (end and raw["time_s"] != context["end_s"])
+                or (not end and any(raw[k] != context[k] for k in ("start_s", "end_s", "formula")))
+                or not missing.keys() <= values.keys()
+                or any(v not in ("unresolved", "net_consumption") for v in missing.values())
+                or any((v <= 0 and k not in missing) or (v >= 0 and missing.get(k) == "net_consumption")
+                       for k, v in values.items())
+                or raw["molar_fractions"] != (None if missing else {k: v / total for k, v in values.items()})):
+            raise ValueError("inconsistent_cantera_pair_distribution")
+        for name in pair:
+            rows.append(dict(
+                species=name, basis=basis, numerator=values[name], numerator_unit=unit,
+                denominator_species=pair, denominator=total, denominator_unit=unit,
+                plotted_value=None if missing else raw["molar_fractions"][name], plotted_unit="fraction",
+                unavailable=missing, time_s=raw.get("time_s") if end else None,
+                **origins[key], **context, figure_identity=figure,
+            ))
+    return rows
+
+
 def rate_csv(document: ScientificPlot) -> str:
     """Export recorded points, not a refit or a rescaled presentation of rates."""
     from .kinetic_sweep_artifact import _cell
 
     if not document.datasets or not all(series.points for series in document.datasets):
         raise ValueError("expected_cantera_temperature_comparison")
+    if document.figure_id.startswith("pair-window-"):
+        try:
+            rows = _pair_rows(document)
+        except (KeyError, TypeError, AttributeError, ArithmeticError) as exc:
+            raise ValueError("inconsistent_cantera_pair_source") from exc
+    else:
+        rows = _rate_rows(document)
+    output = io.StringIO(newline="")
+    writer = csv.DictWriter(output, fieldnames=list(rows[0]))
+    writer.writeheader()
+    writer.writerows({key: _cell(value) for key, value in row.items()} for row in rows)
+    return output.getvalue()
+
+
+def _rate_rows(document: ScientificPlot):
     first = document.datasets[0].source
     context = first.analysis_input_identity["isotherms"]
     prediction = first.source_ref["prediction_sha256"]
@@ -664,8 +747,4 @@ def rate_csv(document: ScientificPlot) -> str:
                         consumed_carbon_products=raw.get("consumed_carbon_products"))
                    if carbon else dict(consumed_products=raw.get("consumed_products")) if shares else {}),
             ))
-    output = io.StringIO(newline="")
-    writer = csv.DictWriter(output, fieldnames=list(rows[0]))
-    writer.writeheader()
-    writer.writerows({key: _cell(value) for key, value in row.items()} for row in rows)
-    return output.getvalue()
+    return rows

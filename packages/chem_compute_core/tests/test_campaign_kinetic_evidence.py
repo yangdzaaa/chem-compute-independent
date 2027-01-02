@@ -805,6 +805,40 @@ def test_cantera_window_product_pair_resolves_each_basis_separately(run, saved_h
     assert pair["instantaneous"]["molar_fractions"] is None
     assert pair["instantaneous"]["unavailable"] == {"CO": "unresolved"}
     assert pair["cumulative"]["molar_fractions"] is not None
+
+    # Reopen a saved plot, not a prediction: missing shares stay blank while the net amount is retained.
+    import csv
+
+    def export(path, doc):
+        def call(operation, **args):
+            return run.call("chem_compute_call_tool", server="visualization", tool="visualization_scientific_plot",
+                            arguments=dict(operation=operation, project_root=str(run.project_root),
+                                           path=path + ".plot.json", **args))["result"]
+
+        assert call("save", document=doc)["status"] == "saved"
+        return call("export", format="csv", output_stem=path)
+
+    document = result["pair_plot"]["document"]
+    assert export("window", document)["status"] == "exported"
+    with (run.project_root / "window.csv").open() as stream:
+        rows = list(csv.DictReader(stream))
+    assert len(rows) == 4
+    for row in rows:
+        assert json.loads(row["denominator_species"]) == ["CO", "CO2"]
+        assert json.loads(row["sample_times_s"]) == [0, 2]
+        assert float(row["temperature_k"]) == 800
+        if row["basis"] == "instantaneous":
+            assert row["plotted_value"] == "" and json.loads(row["unavailable"]) == {"CO": "unresolved"}
+            assert row["numerator_unit"] == "kmol_m^-2_s^-1"
+        else:
+            assert row["numerator_unit"] == "kmol_m^-2"
+            assert float(row["numerator"]) / float(row["denominator"]) == float(row["plotted_value"])
+    for field, value in (("denominator", 2), ("numerator", 4), ("time_s", 3)):
+        bad = deepcopy(document)
+        bad["datasets"][0]["source"]["point_sources"]["0"][field] = value
+        assert export(field, bad)["status"] == "blocked"
+        assert not (run.project_root / (field + ".csv")).exists()
+
     request["product_pair"] = ["CH4", "CO2"]
     pair = run(payload)["pair_distribution"]
     for basis in ("instantaneous", "cumulative"):
