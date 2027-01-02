@@ -97,6 +97,53 @@ def _wants_selectivity(request: AutonomousResearchRequest, task_kind: str) -> bo
     )
 
 
+def _cantera_window_step(request: AutonomousResearchRequest) -> AutonomousToolStep | None:
+    """Bind a temperature/amount question only to a supplied pair of pinned project histories."""
+    scope = request.available_resources
+    task = scope.get("kinetic_task")
+    if not isinstance(task, dict) or task.get("task_family") != "microkinetics":
+        return None
+    data = task.get("handoff")
+    if not isinstance(data, dict) or set(data) != {"cantera_history_window"}:
+        return None
+    from hashlib import sha256
+
+    from .cantera_archive import ArchiveReference
+    from .cantera_rate_plot import CanteraHistoryWindow
+    from .task_evidence import source_issue
+
+    root = _scope_string(scope, "project_root")
+    if (not root or source_issue(task) or task.get("warnings")
+            or any(scope.get(k, task["task_id"]) != task["task_id"] for k in ("task_id", "logical_task_id"))):
+        return None
+    try:
+        window = CanteraHistoryWindow.model_validate(data["cantera_history_window"])
+        files = [ArchiveReference.model_validate(ref).archive
+                 for ref in (window.prediction, window.compare_prediction)]
+    except (TypeError, ValueError):
+        return None
+    project = sha256(root.encode()).hexdigest()
+    pair = set(window.product_pair or [])
+    if (len(pair) != 2 or not pair <= set(window.species) or window.start_s >= window.end_s
+            or any(not f.sha256 or f.project_root_sha256 != project for f in files)
+            or files[0].path == files[1].path or files[0].sha256 == files[1].sha256):
+        return None
+    goal = request.research_question.translate(str.maketrans("₀₁₂₃₄₅₆₇₈₉", "0123456789"))
+    if (not re.search(r"温度|升温|降温", goal) or not re.search(r"比较|对比|哪个|哪种|选|变化|提高", goal)
+            or not re.search(r"单位面积|累计净量|累计产量|净生成量", goal)
+            or not re.search(r"比例|占比|份额|分配|瞬时", goal)
+            or re.search(r"出口|收率|稳态|转化|提交|运行|模拟|求解|重算|重新|不要|禁止|不用|别用|不读|不比|不使用|忽略|排除|不看|另算|改用|改为|换成", goal)):
+        return None
+    # Do not drop conflicting formulae, charges or numeric condition overrides.
+    tokens = set(re.findall(r"[A-Za-z0-9_⁺⁻]+(?:[+\u2212-])?", re.sub(r"(?i)\bCantera\b", "", goal)))
+    if not tokens or not tokens <= pair:
+        return None
+    return AutonomousToolStep(
+        step_id="cantera_window_comparison", stage_kind="analyze",
+        tool_name="chem_compute_campaign_plan_followups", arguments={"task": deepcopy(task)},
+    )
+
+
 def _selectivity_step(request: AutonomousResearchRequest) -> AutonomousToolStep | None:
     """Use only a supplied, reviewed open network. Never manufacture a passing task."""
     from chem_compute_campaign.kinetic_sweep import SweepNetwork

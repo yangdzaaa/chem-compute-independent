@@ -28,6 +28,7 @@ from chem_compute_campaign.autonomous_models import (
 from chem_compute_campaign.autonomous_tool_steps import (
     _EXECUTABLE_TASK_FAMILIES,
     _PROJECT_OPERATIONS,
+    _cantera_window_step,
     _che_path_goal,
     _che_step_gap_goal,
     _che_step_missing,
@@ -118,6 +119,19 @@ def build_autonomous_research_plan(
                 "target_properties": ["barrier_review" if gap else "free_energy_diagram"], "ambiguity_flags": [],
                 "blocks_taskgraph_compilation": False, "clarification_required": False,
             })
+    window = None
+    if (automatic and question.target_system.get("research_task_kind") == "ambiguous"
+            and question.ambiguity_flags == [
+                "target_system_missing", "target_property_missing", "research_task_kind_unclear",
+            ]):
+        window = _cantera_window_step(request)
+        if window:
+            question = question.model_copy(update={
+                "target_system": {"research_task_kind": "cantera_history_window", "system_class": "microkinetics"},
+                "normalized_question": "Compare recorded net amounts per area, endpoint rates and pair shares",
+                "target_properties": ["net_amount_per_area", "end_net_rate_per_area", "pair_distribution"],
+                "ambiguity_flags": [], "blocks_taskgraph_compilation": False, "clarification_required": False,
+            })
     observations = _extract_characterization_observations(request.characterization)
     candidate_methods = _candidate_methods_for_question(
         str(question.target_system.get("research_task_kind") or "ambiguous")
@@ -130,7 +144,7 @@ def build_autonomous_research_plan(
         preview = True
         request = request.model_copy(update={"execute_requested": False})
     explicit_engine, engine_errors = _requested_engine(request)
-    sweep = _wants_selectivity(request, research_task_kind)
+    sweep = window is not None or _wants_selectivity(request, research_task_kind)
     operation = automatic and (research_task_kind in _PROJECT_OPERATIONS or sweep)
     engine: str | None = None
     preconditions: list[str] = []
@@ -314,7 +328,7 @@ def build_autonomous_research_plan(
     )
     if operation:
         if not preconditions:
-            steps, missing = _project_operation(
+            steps, missing = ([window], []) if window else _project_operation(
                 request, research_task_kind, engine=explicit_engine, plan_id=plan_id
             )
             needs_information.extend(missing)

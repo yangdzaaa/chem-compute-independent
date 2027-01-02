@@ -211,14 +211,20 @@ def _candidate_selection(step: AutonomousToolStep, result: dict[str, Any]) -> di
 
 
 def _is_bound_sweep(request: AutonomousResearchRequest, step: AutonomousToolStep) -> bool:
-    from chem_compute_campaign.autonomous_tool_steps import _selectivity_step, _wants_selectivity
+    from chem_compute_campaign.autonomous_tool_steps import (
+        _cantera_window_step,
+        _selectivity_step,
+        _wants_selectivity,
+    )
 
     return (
         step.tool_name == "chem_compute_campaign_plan_followups"
         and len(request.steps) == 1
         and request.recipe_id is None
-        and _wants_selectivity(request, _classify_goal(request.research_question).research_task_kind)
-        and step == _selectivity_step(request)
+        and (step == _cantera_window_step(request) or (
+            _wants_selectivity(request, _classify_goal(request.research_question).research_task_kind)
+            and step == _selectivity_step(request)
+        ))
     )
 
 
@@ -226,12 +232,23 @@ def _sweep_outcome(step: AutonomousToolStep, result: dict[str, Any]) -> dict[str
     """A successful campaign call can contain failed points or an incomplete grid."""
     followups = result.get("required_followups")
     task = step.arguments["task"]
+    window = step.step_id == "cantera_window_comparison"
     if (result.get("status") != "ok" or result.get("gate_status") != "PASS"
             or result.get("task_id") != task["task_id"] or not isinstance(followups, list)
             or len(followups) != 1 or not isinstance(followups[0], dict)
-            or followups[0].get("type") != "open_condition_sweep"):
+            or followups[0].get("type") != ("cantera_history_window" if window else "open_condition_sweep")):
         return {**result, "status": "blocked", "blockers": result.get("blockers") or ["kinetic_sweep_unavailable"]}
     sweep = followups[0]
+    if window:
+        spec = task["handoff"]["cantera_history_window"]
+        check = sweep.get("sampling_check")
+        other = check.get("second") if isinstance(check, dict) else None
+        if (sweep.get("solver_invocations") != 0 or not isinstance(other, dict)
+                or sweep.get("temperature_k") == other.get("temperature_k")
+                or sweep.get("prediction_archive") != spec["prediction"]["archive"]
+                or other.get("prediction_archive") != spec["compare_prediction"]["archive"]):
+            return {**result, "status": "blocked", "blockers": ["distinct_cantera_histories_required"]}
+        return result
     rows = sweep.get("conditions")
     if not isinstance(rows, list) or not rows:
         return {**result, "status": "blocked", "blockers": ["kinetic_conditions_missing"]}

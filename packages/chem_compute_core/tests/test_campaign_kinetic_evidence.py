@@ -773,6 +773,50 @@ def saved_history(run):
     return save
 
 
+def test_research_window_binds_reviewed_pair_and_reuses_archives(run, saved_history):
+    question = "CO 的比例升高,可我想提高的是单位面积产量,这两个温度究竟怎么选?"
+    archives = []
+    for name, temperature, rates in (("lo.json", 800, [6, 1]), ("hi.json", 900, [1, 3])):
+        record = saved_history(name, temperature, [(0, -1), (2, -1)])
+        record["standard_state"]["gas_composition"].update(CO=0, CO2=0)
+        for row, co in zip(record["history"], rates, strict=True):
+            row["rates"]["gas_species_net_production"].update(CO=co, CO2=3)
+            row["rates"]["gas_flux_resolution"].update(CO=0, CO2=0)
+        path = run.project_root / name
+        path.write_text(json.dumps(record))
+        archives.append(dict(archive=dict(path=name, sha256=sha256(path.read_bytes()).hexdigest(),
+                                          project_root_sha256=sha256(str(run.project_root).encode()).hexdigest())))
+    window = dict(prediction=archives[0], compare_prediction=archives[1], start_s=0, end_s=2,
+                  formula="trapezoid", species=["CO", "CO2"], product_pair=["CO", "CO2"])
+    task = dict(task_id="reuse-histories", task_family="microkinetics", gate_status="PASS",
+                handoff=dict(cantera_history_window=window))
+
+    def plan(goal=question, execute=False):
+        return run.call("chem_compute_research_orchestrate", project_root=str(run.project_root),
+                        research_question=goal, available_resources={"kinetic_task": task}, execute=execute)
+
+    for goal in (question.replace("CO", "H₂"), question.replace("CO", "CO2⁻"), "比较两个温度的电池寿命"):
+        assert not plan(goal)["plan"]["steps"]
+    task.pop("gate_status")
+    assert not plan()["plan"]["steps"]
+    task["gate_status"] = "PASS"
+    window.pop("compare_prediction")
+    assert not plan()["plan"]["steps"]
+    window["compare_prediction"] = archives[1]
+    assert plan()["planning_status"] == "ready"
+    result = plan(execute=True)
+    assert result["status"] == "completed" and not result["side_effects_executed"]
+    first = result["completed_steps"][0]["result"]["required_followups"][0]
+    second = first["sampling_check"]["second"]
+    assert first["solver_invocations"] == 0
+    assert first["net_amount_per_area"]["CO"] > second["net_amount_per_area"]["CO"]
+    assert first["end_net_rate_per_area"]["CO"] < second["end_net_rate_per_area"]["CO"]
+    task["task_id"] = "stale-histories"
+    archives[1]["archive"]["sha256"] = "0" * 64
+    stale = plan(execute=True)
+    assert stale["status"] != "completed" and "cantera_archive_sha256_mismatch" in repr(stale)
+
+
 def test_cantera_window_discovery_distinguishes_amount_from_share(run):
     for query in ("CO 的比例升高,可我想提高的是单位面积产量,这两个温度究竟怎么选?",
                   "Cantera 同一时间窗的累计净量与瞬时份额如何比较?"):
