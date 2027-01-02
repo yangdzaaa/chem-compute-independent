@@ -343,7 +343,7 @@ def _increments(rows: list[JsonDict], references: JsonDict, runs: dict[int, Vasp
             # Shared references may lack XML tags that contradict each other
             # in the two covered runs. Compare those outputs directly as well.
             a, b = runs[previous["index"]], runs[row["index"]]
-            method = adsorption_method_review(dict(previous=a, current=b))
+            method = adsorption_method_review(dict(previous=a, current=b), covered_group=True)
             surface = surface_review(dict(clean_slab=a, slab_adsorbate=b, isolated_adsorbate=isolated))
             if method["blockers"] or surface["blockers"]:
                 step.update(reason="incompatible_adjacent_runs", method_conflicts=method["conflicts"],

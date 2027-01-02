@@ -743,6 +743,37 @@ def test_increment_requires_unique_adjacent_same_face_task_and_compatible_output
     assert first[key] == pytest.approx(-.6)
 
 
+def test_increment_compares_covered_meshes_even_if_bare_sampling_is_unknown(tmp_path):
+    args = _series(tmp_path)
+    one, _, two = args["slab_adsorbate"]
+    two["adsorbed_faces"] = 1
+    args.update(slab_adsorbate=[two, one], plot_basis="coverage")
+
+    def grid(item, mesh, shift="0 0 0"):
+        xml = Path(item["output_directory"]) / "vasprun.xml"
+        xml.write_text(
+            f'<modeling><kpoints><generation param="Gamma"><v name="divisions">{mesh}</v>'
+            f'<v name="usershift">{shift}</v></generation></kpoints><calculation>'
+            + xml.read_text().split("<calculation>", 1)[1]
+        )
+
+    grid(args["isolated_adsorbate"], "1 1 1")
+    grid(one, "5 1 5")
+    grid(two, "5 1 5")
+    key = "incremental_adsorption_energy_ev"
+    assert _call(args)["rows"][0][key] == pytest.approx(-.2)
+    for mesh, shift, tag in (("7 1 7", "0 0 0", "k_mesh"), ("5 1 5", ".5 0 0", "k_shift")):
+        grid(two, mesh, shift)
+        result = _call(args)
+        last, first = result["rows"]
+        assert first[key] == pytest.approx(-.6)
+        assert last["adsorption_energy_ev_per_reference_unit"] == pytest.approx(-.4)
+        assert key not in last and last["increment"]["reason"] == "incompatible_adjacent_runs"
+        conflict, = last["increment"]["method_conflicts"]
+        assert conflict["roles"] == ["previous", "current"] and conflict["tag"] == tag
+        assert not next(csv.DictReader(io.StringIO(result["csv"])))[key]
+
+
 def test_coverage_plot_reopens_with_both_csv_observables_and_no_gap_interpolation(tmp_path, monkeypatch):
     project = tmp_path / "project"
     project.mkdir()
