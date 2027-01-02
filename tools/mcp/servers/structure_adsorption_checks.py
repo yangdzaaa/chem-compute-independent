@@ -797,6 +797,10 @@ def _batch_equivalence(rows: list[JsonDict], policy: JsonDict, *, align_slab_ori
         if row["status"] == "invalid" or "adsorption" not in row:
             skipped[index] = "adsorption_geometry_unavailable"
             continue
+        if row.get("reference_mapping_review", {}).get("status") == "ambiguous":
+            # Identical bytes cannot disambiguate exchanged atoms from a bad map.
+            skipped[index] = "substrate_mapping_or_exchange_unresolved"
+            continue
         try:
             atoms, labels = _checked_batch_frame(row)
         except (ValueError, OSError, IndexError, RuntimeError) as exc:

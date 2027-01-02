@@ -424,3 +424,53 @@ def test_constraint_changes_name_reference_rows_after_wrapping_and_permutation(t
     assert changes[0] == changed["constraint_changes"][0]
     assert changes[1]["reference_row_1based"] == 3 and changes[1]["target_row_1based"] == 2
     assert changes[1]["moved_frozen_direct_axes"] == ["c"]
+
+
+def test_periodic_endpoint_group_keeps_both_origins_but_skips_ambiguous_maps(tmp_path):
+    server = import_structure_server()
+    build = _inputs(tmp_path)
+    del build["placement"]
+    built = server.structure_build_adsorption_sites(dict(build, site_types=["top", "bridge"]))
+    top, bridge = [row["path"] for row in built["candidates"]]
+    refs = {}
+    for key, source in (
+        ("screen", top), ("reference", bridge), ("broken", top), ("detached", bridge),
+        ("unresolved-a", top), ("unresolved-b", bridge),
+    ):
+        atoms = read(top, format="vasp")
+        if key == "reference":
+            atoms.positions[4] += atoms.cell[0]
+        elif key == "broken":
+            atoms.positions[4, 2] += 1.5
+        elif key == "detached":
+            atoms.positions[3:, 2] += 4
+        path = str(tmp_path / f"CONTCAR.{key}")
+        write(path, atoms, format="vasp", direct=True)
+        refs[path] = dict(
+            path=source, candidate_id=key,
+            target_indices=[1, 0, 2, 3, 4] if key.startswith("unresolved") else list(range(5)),
+        )
+    args = _example("structure_adsorption_batch_preflight", "oh_endpoints", tmp_path)
+    args.update(
+        structure_paths=list(refs), reference=dict(paths_by_structure=refs),
+        initial_frame_pbc=[True, True, False],
+    )
+    args["adsorption"]["symprec_A"] = 1e-5
+    result = server.structure_adsorption_batch_preflight(args)
+    group = result["equivalence"]
+    assert group["groups"] == [[0, 1], [2], [3]]
+    assert group["duplicate_fraction"] == 0.25 and group["evaluated_count"] == 4
+    assert group["skipped"] == [
+        dict(index=i, reason="substrate_mapping_or_exchange_unresolved") for i in (4, 5)
+    ]
+    first, second, broken, detached, *unresolved = result["results"]
+    assert first["initial_frame"]["initial_hash"] != second["initial_frame"]["initial_hash"]
+    assert first["source_poscar_sha256"] != second["source_poscar_sha256"]
+    assert first["endpoint_identity"]["retain_original_label"] is True
+    assert "site_migration" in second["endpoint_identity"]["events"]
+    assert second["endpoint_identity"]["retain_original_label"] is False
+    assert "dissociation" in broken["endpoint_identity"]["events"]
+    assert "contact_loss_check_desorption" in detached["endpoint_identity"]["events"]
+    for row in unresolved:
+        assert row["status"] == "review" and "initial_frame" not in row
+        assert row["source_poscar_sha256"] == first["source_poscar_sha256"]
