@@ -1800,13 +1800,17 @@ def summaries(service, request, *, workload_route: str | None = None):
     }
     # A pinned whole-file reference may end in an SP after an earlier
     # frequency job. Offer a bounded replay, not an implicit composite energy.
-    if (handoff and len(rows) == 1 and len(sources) == 1 and rows[0].get("thermal_source")
-            and set(sources[0]) == {"path", "engine", "level", "include_evidence", "expected_sha256"}
-            and sources[0]["include_evidence"]):
-        count = rows[0]["progress"]["segment"] + 1
-        if 1 < count <= 16 and rows[0]["bytes"] * count <= 32 * 1024 * 1024:
+    if (handoff and 1 <= len(rows) == len(sources) <= 2 and all(
+            row.get("thermal_source")
+            and set(spec) == {"path", "engine", "level", "include_evidence", "expected_sha256"}
+            and spec["include_evidence"] for row, spec in zip(rows, sources, strict=True)
+    )):
+        counts = [row["progress"]["segment"] + 1 for row in rows]
+        if (len(rows) < sum(counts) <= 16
+                and sum(row["bytes"] * n for row, n in zip(rows, counts, strict=True)) <= 32 * 1024 * 1024):
             result["segment_review_request"] = dict(operation="output_summaries", parameters=dict(
-                sources=[dict(sources[0], segment_index=i) for i in range(count)],
+                sources=[dict(spec, segment_index=i)
+                         for spec, n in zip(sources, counts, strict=True) for i in range(n)],
                 include_thermal_sources=True,
             ))
     if sp_geometry:

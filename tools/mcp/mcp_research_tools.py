@@ -530,18 +530,20 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     inventory = _molecular_output_inventory(question) and "quantum_output_analysis" in plan.research_task_kinds
     # A surface comparison can start by inspecting a supplied molecular reference
     # without choosing an adsorption structure or claiming model compatibility.
+    surface_reference = (
+        re.search(r"气相|气体|\bgas(?:[- ]phase)?\b", question)
+        and re.search(r"参考|参照|基准|\breference\b", question)
+        and (plan.research_task_kinds == ["surface_adsorption"]
+             or re.search(r"表面|\bsurface\b", question))
+    )
     reference_query = (
         plan.research_task_kinds == ["ambiguous"]
-        and re.search(r"(?:参考|参照|基准)(?:的)?能量?|\breference energ(?:y|ies)\b", question)
+        and (surface_reference or re.search(r"(?:参考|参照|基准)(?:的)?能量?|\breference energ(?:y|ies)\b", question))
         and re.search(r"哪个|哪一|哪段|哪项|多少|如何选|怎么选|\b(?:which|what)\b", question)
-        and not re.search(r"别读|不要打开|不许读|禁止访问|不得|远程|集群|do not access", question)
     )
     gas_reference = (
-        (reference_query or (
-            plan.research_task_kinds == ["surface_adsorption"]
-            and re.search(r"气相|气体|\bgas(?:[- ]phase)?\b", question)
-            and re.search(r"参考|参照|基准|\breference\b", question)
-        ))
+        (reference_query or (surface_reference and plan.research_task_kinds == ["surface_adsorption"]))
+        and not re.search(r"别读|不要打开|不许读|禁止访问|不得|远程|集群|do not access", question)
         and not _new_quantum_run_requested(question)
         and "parameters" not in request.available_resources
     )
@@ -619,7 +621,10 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     sources = scope.get("local_outputs", {"log": scope.get("log_path")})
     if not isinstance(sources, dict) or not 1 <= len(sources) <= 100:
         return None
-    if gas_reference and len(sources) != 1:
+    if gas_reference and len(sources) != 1 and (
+        not surface_reference or len(sources) != 2 or not all(isinstance(v, str) for v in sources.values())
+        or len({Path(v) for v in sources.values()}) != 2
+    ):
         return None
     inventory = inventory or gas_reference
     if transfer and (len(sources) != 1 or "engine" in scope
@@ -1011,6 +1016,8 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         if stability or reuse or irc or inventory:
             routes[label] = dict(engine=engine, path=path, include_evidence=True,
                                  level="SCF" if engine == "gaussian" else "FINAL")
+            if gas_reference:
+                routes[label]["expected_sha256"] = reference_digest
         elif unspecified_shift:
             routes[label] = {"import_request": {"operation": "import", "engine": engine, "source_path": path}}
         else:
@@ -1031,8 +1038,6 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
             }},
         }
         if gas_reference:
-            source, = recognized
-            source["expected_sha256"] = reference_digest
             handoff["summary_request"]["parameters"].pop("detail")
             handoff.update(
                 reference_compatibility="unverified",
@@ -1045,7 +1050,10 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                     "缺频率或未核实极小值不推自由能。G-E 已含零点能,不可再加。"
                     "跨段先核原子映射、几何、电荷和自旋;优化及单点两段可用 single_point_geometry_review。"
                     "只用频率段自己的 G-E,另配单点须有明确组合方案,不能混称同级结果。"
-                    + ("" if reference_query else
+                    + ("按路径与摘要逐份核对 independent_sources,不可按新旧或文件顺序选择。"
+                       "同几何同方法不等于热修正可互换;核 isotope_masses_amu、温压与标准态,缺失则待证。"
+                       if batch else "")
+                    + ("" if not surface_reference else
                     "按反应计量扣除整分子电子能,例如每吸附一个 H 扣 1/2 E(H2),不是孤立 H 原子能。"
                     "先查干净表面与吸附态结构和能量、同一电子方法及能量基准下的气相参照。"
                     "不同方法的总能不能直接相减;另用气相热修正须说明近似并核对温度、压力和标准态。")

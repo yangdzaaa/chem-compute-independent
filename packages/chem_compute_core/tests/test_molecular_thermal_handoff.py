@@ -11926,3 +11926,50 @@ def test_reference_energy_review_keeps_linked_frequency_and_correlated_sp_separa
     assert "analysis_handoff" not in ask("别读文件,我的参照能量是哪个值?")
     log.write_text(log.read_text() + "\n")
     assert all(row["reason"] == "reviewed_source_revision_mismatch" for row in call(**replay)["rows"])
+
+
+def test_surface_reference_pair_reports_segment_specific_masses_and_conditions(analysis):
+    from pathlib import Path
+
+    root, call = analysis
+    fixture = Path(__file__).parent / "fixtures/reference_state_calibration/h2_thermo_41472.log"
+    old, new = root / "earlier.log", root / "latest.log"
+    old.write_bytes(fixture.read_bytes())
+    # Synthetic conflict probe only: changed isotope/pressure fields, not a calculated D2 spectrum.
+    new.write_text(fixture.read_text().replace("mass   1.00783", "mass   2.01410")
+                   .replace("Pressure   1.00000", "Pressure   2.00000") +
+                   " Link1:  Proceeding to internal job step number  3.\n"
+                   "#p MP2/def2-TZVP SP\n\n synthetic\nCharge = 0 Multiplicity = 1\n"
+                   " Standard orientation:\n -----\n Center Atomic Atomic Coordinates (Angstroms)\n"
+                   " Number Number Type X Y Z\n -----\n 1 1 0 0 0 0.013882\n 2 1 0 0 0 0.726118\n -----\n"
+                   " SCF Done: E(RHF) = -1.12\n EUMP2 = -1.15\n Normal termination of Gaussian 16\n")
+
+    def ask(question, a, b):
+        return call(tool="chem_compute_research_orchestrate", research_question=question,
+                    available_resources={"local_outputs": {"a": a.name, "b": b.name}})
+
+    question = "我发现两个气相 H₂ 文件,哪一个适合作表面计算的参照?"
+    preview = ask(question, new, old)
+    route = preview["analysis_handoff"]
+    assert not preview["side_effects_executed"] and not route["comparison_performed"]
+    assert route["reference_compatibility"] == "unverified" and "isotope_masses_amu" in route["next_action"]
+    last = call(**route["summary_request"])
+    replay = last["segment_review_request"]
+    rows = {(r["path"], r["segment"]): r for r in call(**replay)["rows"]}
+    assert len(rows) == 5
+    h, d, sp = rows[old.name, 1], rows[new.name, 1], rows[new.name, 2]
+    assert h["route"] == d["route"] and "RHF/STO-3G" in h["route"]
+    gh, gd = (r["evidence"]["geometry"] for r in (h, d))
+    assert gh["coordinates_angstrom"] == gd["coordinates_angstrom"]
+    assert gh["isotope_masses_amu"] == [1.00783] * 2 and gd["isotope_masses_amu"] == [2.01410] * 2
+    assert [r["evidence"]["thermochemistry"]["pressure_atm"] for r in (h, d)] == [1, 2]
+    assert "MP2" in sp["route"] and sp["energy_hartree"] == -1.12
+    assert sp["printed_electronic"]["correlated_total_hartree"] == {"MP2": -1.15}
+    assert sp["evidence"]["thermochemistry"]["status"] == "unavailable"
+    reverse = ask("两个气相参照哪个能用于表面吸附能?", old, new)["analysis_handoff"]
+    assert reverse["independent_sources"]["a"] == route["independent_sources"]["b"]
+    assert "analysis_handoff" not in ask(question, old, old)
+    assert "analysis_handoff" not in ask("不要读文件。" + question, new, old)
+    new.write_text(new.read_text() + "\n")
+    stale = call(**route["summary_request"])["rows"]
+    assert stale[0]["reason"] == "reviewed_source_revision_mismatch" and stale[1]["status"] == "available"
