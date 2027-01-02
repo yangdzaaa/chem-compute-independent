@@ -218,7 +218,8 @@ def review_archive(arguments, *, preview_source=None):
                 next_check="Supply a preview workdir and declared periodic_boundary_flags; inspect unresolved choices.",
             )
             if preview_source is not None and digest == preview_source["group_sha256"]:
-                preview_source.update(pins=pins, covered=records[case["covered"]], clean=records[case["relaxed_clean"]])
+                preview_source.update(pins=pins, covered=records[case["covered"]], clean=records[case["relaxed_clean"]],
+                                      isolated=records[case["isolated_candidates"][0]])
     return dict(
         status="review", task_id=arguments["task_id"], tool="vasp_real_adsorption_qualify",
         reference_review_only=True, discovered=len(paths), truncated=truncated, records=list(rows.values()),

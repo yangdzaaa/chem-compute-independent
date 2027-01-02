@@ -964,6 +964,17 @@ def _parse_vasprun_text(
                 "species": [(row[1].text or "").strip() for row in rows],
                 "counts": [int(row[0].text or "0") for row in rows],
             }
+            tables = root.findall("./atominfo/array[@name='atomtypes']")
+            fields = [(field.text or "").strip().lower() for field in tables[0].findall("field")]
+            if (len(tables) == 1 and fields[:2] == ["atomspertype", "element"]
+                    and fields.count("valence") == 1):
+                column = fields.index("valence")
+                try:
+                    valences = [float((row[column].text or "").upper().replace("D", "E")) for row in rows]
+                except (IndexError, ValueError):
+                    valences = []
+                if valences and all(math.isfinite(v) and v > 0 for v in valences):
+                    order["valence_electrons"] = valences
     return {
         "xml_valid": True,
         **({"adsorption_species_blocks": order} if order else {}),

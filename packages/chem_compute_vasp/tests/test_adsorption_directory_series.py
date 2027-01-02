@@ -1349,6 +1349,41 @@ def test_missing_static_preview_rechecks_group_and_keeps_clean_charge_and_moment
     incar = result["files"]["INCAR"]["content"]
     for line in ("ENCUT = 400", "MAGMOM = 1.8", "NELECT = 11", "NSW = 0"):
         assert line in incar
+    assert result["clean_static_review"]["archive_charge_review"]["residual_e_if_fixed_charge"] is None
+
+    def types(name, values):
+        xml = tmp_path / name / "vasprun.xml"
+        rows = "".join(f"<rc><c>1</c><c>{symbol}</c><c>1</c><c>{z}</c></rc>" for symbol, z in values)
+        xml.write_text(xml.read_text().replace(
+            "<modeling>", '<modeling><atominfo><array name="atomtypes"><field>atomspertype</field>'
+            f'<field>element</field><field>mass</field><field>valence</field><set>{rows}</set></array></atominfo>'
+        ))
+
+    def preview(**choices):
+        scan = _call(dict(task_id="scan", clean_search_root=str(tmp_path), reference_review_only=True))
+        options = scan["hypotheses"][0]["static_preview"]["arguments"]
+        return _call(dict(args, **options, **choices), link["tool"])["clean_static_review"]
+
+    before = {f: f.read_text() for f in tmp_path.glob("*/vasprun.xml")}
+    types("a", [("Pt", 11), ("C", 4), ("O", 6)])
+    types("g", [("C", 4), ("O", 6)])
+    types("p", [("Pt", 11)])
+    assert preview()["archive_charge_review"]["residual_e_if_fixed_charge"] == 0
+    parent = bare / "vasprun.xml"
+    original = parent.read_text()
+    parent.write_text(original.replace('name="NELECT">11', 'name="NELECT">10'))
+    charged = preview()
+    assert charged["archive_charge_review"]["residual_e_if_fixed_charge"] == -1
+    assert charged["unresolved"] == ["NELECT"] and "NELECT" not in charged["incar"]
+    parent.write_text(original.replace("<c>11</c>", "<c>17</c>"))
+    valence = preview()
+    assert valence["archive_charge_review"]["valence_conflicts"]["Pt"] == {"clean": 17, "covered": 11}
+    assert valence["unresolved"] == ["NELECT"]
+    chosen = preview(incar_overrides=dict(NELECT=11, ISPIN=1))
+    assert chosen["incar"]["NELECT"] == 11 and "MAGMOM" not in chosen["incar"]
+    assert "ISPIN" in chosen["slab_setting_differences"]
+    for file, content in before.items():
+        file.write_text(content)
     xml = covered / "vasprun.xml"
     xml.write_text(xml.read_text().replace("400", "410"))
     assert _call(args, link["tool"])["blockers"] == ["clean_static_source_or_gap_changed"]

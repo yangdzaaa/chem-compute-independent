@@ -27,6 +27,52 @@ def _settings(record, tag):
             for value in (tags[tag], *prior.get(tag, []))]
 
 
+def _archived_charge(record):
+    """Balance the pseudopotential valences against effective NELECT, never atom oxidation states."""
+    data = record[0].parsed_result.data
+    layout = data["contcar_summary"]
+    blocks = data["vasprun_summary"].get("adsorption_species_blocks", {})
+    valence = {}
+    neutral = None
+    if (blocks.get("valence_electrons") and blocks["species"] == layout["species"]
+            and blocks["counts"] == layout["counts"] and len(set(blocks["species"])) == len(blocks["species"])):
+        valence = dict(zip(blocks["species"], blocks["valence_electrons"], strict=True))
+        total = sum(n * v for n, v in zip(blocks["counts"], blocks["valence_electrons"], strict=True))
+        if math.isfinite(total):
+            neutral = total
+    values = _settings(record, "NELECT")
+    observed = [v for source, v in values if source.endswith(".parameters")]
+    electrons = None
+    if observed and all(outcar_method_setting_matches("NELECT", observed[0], v) for _, v in values):
+        try:
+            n = float(observed[0].upper().replace("D", "E"))
+            if math.isfinite(n) and n > 0:
+                electrons = n
+        except ValueError:
+            pass
+    return dict(paw_valence_electrons=valence, neutral_electrons=neutral, nelect=electrons,
+                nelect_sources=values, charge_e=None if electrons is None or neutral is None else neutral - electrons)
+
+
+def _charge_review(bound):
+    runs = {role: _archived_charge(bound[role]) for role in ("clean", "isolated", "covered")}
+    covered = runs["covered"]["paw_valence_electrons"]
+    conflicts = {}
+    for role in ("clean", "isolated"):
+        for symbol, value in runs[role]["paw_valence_electrons"].items():
+            if symbol in covered and not math.isclose(value, covered[symbol], rel_tol=0, abs_tol=1e-6):
+                conflicts[symbol] = {role: value, "covered": covered[symbol]}
+    # The archive screen already verified the one-cell composition hypothesis.
+    delta = None
+    if all(r["charge_e"] is not None for r in runs.values()):
+        delta = runs["covered"]["charge_e"] - runs["clean"]["charge_e"] - runs["isolated"]["charge_e"]
+    return dict(runs=runs, valence_conflicts=conflicts, residual_e_if_fixed_charge=delta,
+                scope="Archive only, not the new input. Assuming fixed charges and one isolated cell: "
+                      "q/e = sum(count * XML atomtypes.valence) - NELECT; residual = covered - clean - isolated. "
+                      "Unknown if incomplete. Not oxidation states, potential control or proof of identical PAWs. "
+                      "A nonzero residual may require a declared electron reservoir.")
+
+
 def preview(args, compile_bundle):
     if (args["task_family"] != "static" or args.get("write") is not False or args.get("prefer_vaspkit")
             or not args.get("defer_potcar") or set(args) - _ALLOWED):
@@ -48,6 +94,8 @@ def preview(args, compile_bundle):
     for key in tags.keys() & selected.keys():
         if not outcar_method_setting_matches(key, str(selected[key]), str(tags[key])):
             raise ValueError(f"clean_static_setting_conflict:{key}")
+    charge = _charge_review(bound)
+    delta = charge["residual_e_if_fixed_charge"]
     missing, observed = [], {}
     for tag in ("GGA", "ISMEAR", "SIGMA", "ISPIN", "NELECT", "MAGMOM"):
         roles = ("clean",) if tag in ("NELECT", "MAGMOM") else ("covered", "clean") if tag == "ISPIN" else ("covered",)
@@ -59,6 +107,10 @@ def preview(args, compile_bundle):
             if tag in selected:
                 raise ValueError("clean_static_neutral_nelect_conflict")
             origins[tag] = "explicit_neutral_defer_to_PAW"
+            continue
+        if (tag == "NELECT" and tag not in selected and
+                (charge["valence_conflicts"] or (delta is not None and abs(delta) > 1e-6))):
+            missing.append(tag)
             continue
         if tag in selected:
             if tag == "GGA" and any(not outcar_method_setting_matches(tag, str(selected[tag]), v) for _, v in values):
@@ -100,7 +152,16 @@ def preview(args, compile_bundle):
         missing.append("vasp_version")
     if sum(args.get("periodic_boundary_flags", [])) != 2:
         missing.append("periodic_boundary_flags")
+    differences = {}
+    for key in ("ISPIN", "ISMEAR", "SIGMA"):
+        values = {role: _settings(bound[role], key) for role in ("clean", "covered")}
+        if key in tags:
+            values["preview"] = [(origins[key], str(tags[key]))]
+        entries = [v for sources in values.values() for _, v in sources]
+        if entries and any(not outcar_method_setting_matches(key, entries[0], v) for v in entries[1:]):
+            differences[key] = values
     detail = dict(
+        archive_charge_review=charge, slab_setting_differences=differences,
         source=bound["pins"], grid=grid, incar=tags, origins=origins, unresolved=missing,
         observed_settings=observed, observed_versions=versions, target_version=version, version_override="vasp_version" in args,
         scope="Draft only. Confirm the same PAW valence and method. Recheck spin, charge, smearing and corrections. "
