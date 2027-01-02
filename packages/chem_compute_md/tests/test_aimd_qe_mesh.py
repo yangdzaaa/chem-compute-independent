@@ -211,8 +211,28 @@ def test_gap_scan_checks_signed_range_not_only_latest_drift(sealed):
     assert result["last_three_range_mev_per_cell"] == pytest.approx(1.7)
     assert result["last_three_refined_axes"] == ["a"]
     assert result["rows"][-1]["drift_mev_per_cell"] == pytest.approx(0.8)
+    # One more pair can drop the -0.9 outlier, leaving the last two in range.
+    assert result["mesh_followup"]["minimum_additional_pairs"] == 1
+    assert result["mesh_followup"]["reusable_tail_rows_1based"] == [3, 4]
+    assert result["cutoff_review"]["status"] == "not_tested"
+    assert result["cutoff_review"]["input_cutoffs_ry"] == {"ecutwfc": 40}
+    assert scan(.5)["mesh_followup"]["minimum_additional_pairs"] == 2
     assert scan(2)["target_met"] is True
+    assert scan(2)["mesh_followup"]["minimum_additional_pairs"] == 0
     assert scan(2, pairs[-2:])["target_met"] is None
+    assert scan(2, pairs[-2:])["mesh_followup"]["minimum_additional_pairs"] == 1
+    assert scan(2, pairs[-1:])["mesh_followup"]["minimum_additional_pairs"] == 2
+    # A new cutoff on both poses is still not a pure mesh refinement.
+    original = records.copy()
+    for x, role in enumerate(("current", "reference")):
+        name = f"{role}4"
+        changed = sealed(name, x, -100, n=4, cutoff=60)
+        records[name] = dict(original[name], deck=changed["deck"], output_artifacts=changed["output_artifacts"])
+        records[name]["output_artifacts"][NATIVE_XML] = {}
+    mixed = scan()
+    assert mixed["rows"][-1]["reason"] == "changed_input_cutoffs"
+    assert "mesh_followup" not in mixed
+    records.update(original)
     assert scan(100, [pairs[1], pairs[0], *pairs[2:]])["rows"][1]["reason"] == "not_strict_mesh_refinement"
     assert scan(100, [pairs[0], pairs[0], *pairs[2:]])["target_met"] is None
     pairs[1]["current"], pairs[1]["reference"] = pairs[1]["reference"], pairs[1]["current"]
@@ -223,6 +243,7 @@ def test_gap_scan_checks_signed_range_not_only_latest_drift(sealed):
     pairs[1]["current"] = dict(run_id="missing", receipt_sha256="0"*64)
     missing = scan(100)
     assert missing["target_met"] is None and "gap_mev_per_cell" not in missing["rows"][1]
+    assert "mesh_followup" not in missing and "cutoff_review" not in missing
     assert "drift_mev_per_cell" not in missing["rows"][2]
     assert missing["rows"][3]["drift_mev_per_cell"] == pytest.approx(0.8)
 

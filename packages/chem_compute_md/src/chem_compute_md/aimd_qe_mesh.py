@@ -163,6 +163,7 @@ def _configuration(record, raw):
         raise ValueError("input_deck_changed")
     text = raw.decode("utf-8")
     atoms = read_espresso_in(StringIO(text))
+    system = read_fortran_namelist(StringIO(text))[0]["system"]
     header, marker, rows = text.partition("ATOMIC_POSITIONS angstrom\n")
     # The local writer ends with unconstrained positions. Everything else
     # (including cutoffs, occupations, species cards and grid) stays identical.
@@ -177,6 +178,7 @@ def _configuration(record, raw):
         source_poscar_sha256=record.get("qe_source_mobility", {}).get("source_poscar_sha256"),
         symbols=symbols, positions_angstrom=atoms.positions.tolist(), cell_angstrom=atoms.cell.tolist(),
         composition=dict(Counter(symbols)), potential_sha256=potentials,
+        input_cutoffs_ry={key: system[key] for key in ("ecutwfc", "ecutrho") if key in system},
         non_position_input_sha256=hashlib.sha256(header.encode()).hexdigest(),
         version=record["reported_version"], executable_sha256=record["executable"]["sha256"],
     )
@@ -301,6 +303,7 @@ def _gap_row(pair, read_attempt, read_deck):
     grid = point["declared_sampling"]
     row.update(
         mesh=grid["mesh"], offsets=grid["offsets"], periodic_boundary_flags=point["periodic_boundary_flags"],
+        input_cutoffs_ry=comparison["current_configuration"]["input_cutoffs_ry"],
         gap_mev_per_cell=1000 * comparison["delta_ev_per_cell"],
     )
     # Each side must retain its own geometry and method, not merely the same composition.
@@ -310,6 +313,39 @@ def _gap_row(pair, read_attempt, read_deck):
             return row | dict(reason=f"{role}_missing_series_identity")
         row[role].update(series_sha256=series, executable_sha256=records[role]["executable"]["sha256"])
     return row
+
+
+def _gap_followup(rows, tolerance):
+    """Earliest possible passing window when appending pairs, without predicting any energy."""
+    # Any older outlier still inside the terminal window prevents a pass.
+    keep = min(3, len(rows))
+    while keep > 1:
+        gaps = [row["gap_mev_per_cell"] for row in rows[-keep:]]
+        if max(gaps) - min(gaps) <= tolerance:
+            break
+        keep -= 1
+    latest = rows[-1]
+    return dict(
+        mesh_followup=dict(
+            minimum_additional_pairs=3 - keep,
+            reusable_tail_rows_1based=list(range(len(rows) - keep + 1, len(rows) + 1)),
+            next_check=(
+                "No more pairs required by this local rule." if keep == 3 else
+                "Look for archived denser pairs first. Extend one pair at a time from the last mesh; "
+                "keep both poses, cutoffs, offsets and vacuum sampling fixed. Recheck after each pair."
+            ),
+            scope="Lower bound for appending to this sequence, not guaranteed convergence or a job count. "
+                  "Each pair needs both configurations on one common grid. Spread is not an error bound.",
+        ),
+        cutoff_review=dict(
+            status="not_tested", baseline_row_1based=len(rows),
+            input_cutoffs_ry=latest["input_cutoffs_ry"],
+            next_check="For cutoff sensitivity, reuse the baseline pair and look for one higher-cutoff pair "
+                       "on that same mesh with unchanged poses, offsets, potentials and other settings. "
+                       "Compare signed gaps separately; do not append to the mesh scan. A single contrast "
+                       "does not prove cutoff convergence.",
+        ),
+    )
 
 
 def compare_gap_scan(scan, request, read_attempt, read_deck):
@@ -337,8 +373,10 @@ def compare_gap_scan(scan, request, read_attempt, read_deck):
             previous = None
             continue
         if previous:
-            if any(row[role][key] != previous[role][key] for role in ("current", "reference")
-                   for key in ("series_sha256", "executable_sha256")):
+            if row["input_cutoffs_ry"] != previous["input_cutoffs_ry"]:
+                row.update(reason="changed_input_cutoffs")
+            elif any(row[role][key] != previous[role][key] for role in ("current", "reference")
+                     for key in ("series_sha256", "executable_sha256")):
                 row.update(reason="changed_pose_method_boundary_or_executable")
             elif offsets != previous["offsets"]:
                 row.update(reason="changed_grid_offsets")
@@ -349,6 +387,7 @@ def compare_gap_scan(scan, request, read_attempt, read_deck):
         previous = row
     if any("reason" in row for row in rows):
         return result | dict(reason="incomplete_or_inconsistent_pairs")
+    result.update(_gap_followup(rows, scan.tolerance_mev_per_cell))
     if len(rows) < 3:
         return result | dict(reason="need_three_paired_meshes")
     window = rows[-3:]

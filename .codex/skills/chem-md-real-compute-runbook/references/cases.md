@@ -42,6 +42,10 @@ CP2K 恒温示例沿用下方 `local-aimd-prepare` 的 H₂，按本机版本填
 
 读 `qe_gap_scan.rows` 的 `gap_mev_per_cell`（N−B）及 `drift_mev_per_cell`（此组减上组），不要以总能漂移代替。仅当所列配对全可比且至少三组，才用**末三组有符号能差的极差**与容差比较。例：−0.652、−2.304、−0.519 meV/胞，极差约 1.785，在 1 meV 下仍需加密，2 meV 下只满足这段局部检查。`last_three_refined_axes` 仅列实际加密方向，不代表独立检验每个方向或全局收敛。不自动选择位点。缺件或错配时查 `reason` 和各行回执，补齐后重查；无法识别未列入清单的计算。
 
+`mesh_followup.minimum_additional_pairs` 是**按原顺序追加时最早可能满足末三组规则**的配对数下界，不是作业数或误差保证。上例末两组相差 1.785 meV/胞，追加一对仍会保留这两组，所以 1 meV 目标至少再需两对，2 meV 目标在当前窗口不需追加。看 `reusable_tail_rows_1based`（从 1 编号）；先找已有更密网格的同设置两态结果，只补缺失构型，每添一对即重查。真空轴不加密。缺件或错配时先修复，不按缺项猜补算数。
+
+网格检查不能判断截断误差。`cutoff_review` 标记未测试，给出可复用的末组行号与输入中的 ecutwfc、ecutrho（Ry）。要单独看截断敏感性，在该网格找一对较高截断的同构型记录，保持赝势、偏移及其他方法不变，记录两项截断如何调整。用 `compare_qe_to.kind="configuration"` 分别核对两组有符号能差，统一单位后相减；不要混入网格序列。一次对照不是截断收敛证明。
+
 回读 QE 展宽单点，先在 `md_analysis_aimd` 的 `inspect_engine_run` 查看 `log.qe_smearing`；归档后 `frame` 和 `label` 中的 `qe_smearing` 区分输入 `input_degauss_ry` 与输出原文 `stdout.width_ry`。例如 `0.02004` 和 `0.0200` 只在打印精度内相容，不等于两个输入的展宽相同。未核实（`unverified`）时查原始输入或 XML；冲突（`conflict`）时保留诊断帧，核对文件配对后再导出 `electronic_free_energy_ev` 标签。旧缓存提示 `parser_refresh_from_segment` 时按原始文件用 `replace_changed_suffix=true` 刷新。
 
 ```json mcp=md_engine_aimd_run case=local-aimd-prepare
