@@ -405,6 +405,18 @@ def geometry_tools(_handlers) -> list[ToolSpec]:
                     "input_format": {"type": "string"},
                     "output_format": {"type": "string"},
                     "frame": {**_FRAME, "description": "Zero-based, negative from end. For multiple records supply frame or mlip_frame."},
+                    "adsorption_periodic_review": {
+                        **object_schema({
+                            "adsorbate_indices": {"type": "array", "minItems": 1, "uniqueItems": True,
+                                                  "items": {"type": "integer", "minimum": 0}},
+                            "transform_review": {"type": "object"},
+                        }, required=["adsorbate_indices", "transform_review"]),
+                        "description": (
+                            "POSCAR only. Pass zero-based guest indices and periodic_representation.transform_review "
+                            "from structure_adsorption_preflight with xy_centering_policy=off. Export its whole-system "
+                            "preview to a new project file, then repeat preflight. Review absolute origins and fields."
+                        ),
+                    },
                     "mlip_frame": {
                         **object_schema({
                             "output_sha256": {"type": "string", "pattern": "^[a-f0-9]{64}$"},

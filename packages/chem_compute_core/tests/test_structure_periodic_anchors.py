@@ -108,3 +108,41 @@ def test_cu111_oh_grouping_uses_checked_original_not_centered_preview(tmp_path):
     assert _batch_equivalence([row], policy)["skipped"] == [
         {"index": 0, "reason": "adsorption_geometry_changed_since_preflight"}
     ]
+
+
+def test_reviewed_periodic_copy_is_global_exclusive_and_source_bound(tmp_path):
+    from hashlib import sha256
+
+    source = tmp_path / "POSCAR"
+    source.write_text(
+        "split\n1\n10 0 0\n0 10 0\n0 0 20\nPt O\n2 2\nSelective dynamics\nDirect\n"
+        ".1 .1 .3 F F F\n.3 .1 .4 T F T\n.98 .5 .6 T T T\n.02 .52 .6 T T T\n"
+    )
+    before = source.read_bytes()
+    destination = tmp_path / "POSCAR.shifted"
+    check = dict(adsorbate_indices=[2, 3], slab_indices=[0, 1], xy_centering_policy="off")
+    name = "structure_convert_with_ase"
+    with _router(tmp_path) as run:
+        def inspect(path):
+            return run("structure_adsorption_preflight", dict(check, structure_path=str(path)))
+
+        original = inspect(source)
+        review = original["periodic_representation"]["transform_review"]
+        request = dict(
+            input_path=str(source), output_path=str(destination), input_format="vasp", output_format="vasp",
+            adsorption_periodic_review=dict(adsorbate_indices=[2, 3], transform_review=review),
+        )
+        out = run(name, request)
+        assert out["status"] == "completed", out
+        assert source.read_bytes() == before
+        assert out["output_sha256"] == sha256(destination.read_bytes()).hexdigest()
+        final = inspect(destination)
+        assert final["periodic_representation"]["transform_review"]["source_geometry_sha256"] == review["preview_geometry_sha256"]
+        assert final["selective_dynamics"]["frozen_direct_axes"] == {"0": [0, 1, 2], "1": [1]}
+        assert read(destination, format="vasp").get_scaled_positions()[:, 0] == pytest.approx([.6, .8, .48, .52])
+        assert run(name, request)["status"] != "completed"
+        assert out["output_sha256"] == sha256(destination.read_bytes()).hexdigest()
+        new = tmp_path / "POSCAR.new"
+        source.write_bytes(before.replace(b".98", b".97"))
+        run(name, dict(request, output_path=str(new)), reject="adsorption_periodic_review_mismatch")
+        assert not new.exists()

@@ -80,7 +80,87 @@ def ase_with_core() -> str:
     )
 
 
+def _reviewed_adsorption_copy(arguments: JsonDict, *, process_executor) -> JsonDict:
+    """Export only the deterministic a,b translation from the original POSCAR review."""
+    import hashlib
+
+    from chem_compute_core.file_output import PinnedOutputDirectory
+    from chem_compute_vasp.structure_review_vasp_input import validate_vasp_selective_flags
+    from chem_mcp_shared import is_remote_sensitive_content_name
+
+    from servers.structure_geometry import (
+        _adsorption_geometry_digest,
+        adsorption_periodic_representation,
+    )
+    from servers.structure_poscar import _parse_poscar_bytes
+
+    review = arguments["adsorption_periodic_review"]
+    allowed = {"input_path", "output_path", "input_format", "output_format", "timeout_seconds", "adsorption_periodic_review"}
+    if set(arguments) - allowed or any(arguments.get(k, "vasp") != "vasp" for k in ("input_format", "output_format")):
+        raise ValueError("adsorption_periodic_copy_requires_single_ordered_poscar")
+    root = os.environ.get("CHEM_COMPUTE_PROJECT_ROOT")
+    if not root or not Path(root).is_absolute():
+        raise ValueError("adsorption_periodic_copy_requires_project_root")
+    project = Path(root).resolve(strict=True)
+    source, target = (project / arguments[k] for k in ("input_path", "output_path"))
+    for path in (source, target):
+        if not path.is_relative_to(project) or ".." in path.parts or is_remote_sensitive_content_name(path.name):
+            raise ValueError("adsorption_periodic_copy_outside_project")
+    with PinnedOutputDirectory(source.parent) as directory:
+        raw, _ = directory.read_bytes(source.name, max_bytes=32 * 1024 * 1024)
+    structure = _parse_poscar_bytes(raw)
+    validate_vasp_selective_flags(raw.splitlines(), require_species=True)
+    ids = review["adsorbate_indices"]
+    if not ids or any(type(i) is not int or not 0 <= i < len(structure["fractional"]) for i in ids) or len(set(ids)) != len(ids):
+        raise ValueError("adsorption_periodic_copy_indices_invalid")
+    periodic = adsorption_periodic_representation(structure, ids)
+    binding = periodic["transform_review"]
+    if binding != review["transform_review"] or periodic["status"] != "review":
+        raise ValueError("adsorption_periodic_review_mismatch")
+    # Preserve species blocks and Direct flags even for repeated element labels.
+    lines = raw.decode().splitlines()
+    mode = 7 + int(structure["selective_dynamics"])
+    lines[mode] = "Direct"
+    for i, point in enumerate(periodic["whole_system_fractional_preview"], mode + 1):
+        lines[i] = " ".join([*map(str, point), *lines[i].split()[3:]])
+    payload = ("\n".join(lines) + "\n").encode()
+    parsed = _parse_poscar_bytes(payload)
+    if _adsorption_geometry_digest(parsed, parsed["fractional"]) != binding["preview_geometry_sha256"]:
+        raise ValueError("adsorption_periodic_copy_round_trip_mismatch")
+    with tempfile.TemporaryDirectory(prefix="ase-periodic-") as scratch:
+        staged = Path(scratch) / "POSCAR"
+        staged.write_bytes(payload)
+        digest = hashlib.sha256(payload).hexdigest()
+        code = ase_with_core() + """
+from hashlib import sha256
+from ase.io import read
+from chem_compute_core.file_output import PinnedOutputDirectory, publish_new_bytes
+source, staged, target = map(Path, sys.argv[1:4])
+with PinnedOutputDirectory(target.parent) as dest, PinnedOutputDirectory(source.parent) as src:
+    read(staged, format="vasp")
+    data = staged.read_bytes()
+    raw, _ = src.read_bytes(source.name, max_bytes=32 * 1024 * 1024)
+    if sha256(raw).hexdigest() != sys.argv[4] or sha256(data).hexdigest() != sys.argv[5]:
+        raise ValueError("adsorption_periodic_copy_changed")
+    dest.verify()
+    publish_new_bytes(Path(target.name), data, parent_fd=dest.fd)
+"""
+        result = process_executor(
+            command=[MAIN_PYTHON, "-c", code, str(source), str(staged), str(target), binding["source_poscar_sha256"], digest],
+            workdir=str(target.parent), expected_outputs=[str(target)], tool_id="ase-convert",
+            env_id="main-python", side_effect_level="P2_local_file_write",
+            timeout_seconds=int(arguments.get("timeout_seconds") or 120),
+            qualification_boundary="Geometry only; recheck adsorption, external fields and absolute-origin settings.",
+        )
+    if result["status"] == "completed":
+        result.update(output_sha256=digest, transform_review=binding, geometry_round_trip="verified",
+                      whole_system_translation_fractional=periodic["whole_system_translation_fractional"])
+    return result
+
+
 def structure_convert_with_ase(arguments: JsonDict, *, process_executor) -> JsonDict:
+    if "adsorption_periodic_review" in arguments:
+        return _reviewed_adsorption_copy(arguments, process_executor=process_executor)
     with tempfile.TemporaryDirectory(prefix="ase-map-") as scratch:
         receipt = Path(scratch) / "conversion.json"
         result = _convert(arguments, process_executor, receipt)

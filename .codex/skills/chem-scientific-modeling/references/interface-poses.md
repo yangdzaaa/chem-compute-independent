@@ -22,6 +22,8 @@
 
 半径比仅为示例。逐组核对 `fragment_contacts`，比较 `fragment_clearance.between` 的片段间周期距离与 `self_image_A` 的自身镜像距离。若第二组 OH 的 x 改为 1.4 或 10.6 Å，两种情况下 O–O 最近距离都为 1.4 Å。`interfragment_bond_candidates` 表示按给定范围出现跨片段连边，要复核摆位、分组和阈值；不是已经成键或发生反应的判据。
 
+若跨胞提示仍在，先以 `xy_centering_policy="off"` 对**原 POSCAR** 调用 `structure_adsorption_preflight`。需另存且已授权时，调用 `structure_convert_with_ase`，令 `input_path` 为该原件、`output_path` 为项目内新文件，输入输出格式均为 `vasp`。`adsorption_periodic_review` 传原零基 `adsorbate_indices` 和该次 `periodic_representation.transform_review`，不手改坐标。工具从原件重建整个晶胞的面内平移，不能仅挪动一个 OH。对副本重复同判据预检，核对新 `source_geometry_sha256` 等于原 `preview_geometry_sha256`，逐项比对接触、键和冻结行。保留原位点编号及两份文件摘要；未通过的仍单列。仅导出结构，不处理 INCAR、外场、固定空间原点或其他依赖绝对坐标的设置，这些须另核。
+
 ## 取向不同的合理构型 · 等价吸附位姿去重与覆盖度
 
 例：在同一 MgO 台阶顶位预筛水分子的转角，不想算一堆等价构型。合成裸态使用 12×16×24 Å 正交胞，Mg 依次在 (3,5,6)、(5.8,5,6)、(3,2.6,4.2)、(5.8,2.6,4.2)，O 依次在 (4.4,3.6,6)、(3,5,4)、(5.8,5,4)、(3,2.6,2.2)。水分子 O 在原点，H 坐标为 (±0.757,0,0.586) Å，+z 是分角线，+x 是分子切向。将分角线对准局部外法向，0° 时分子切向对准框架第一切向。更换分子后需重新指定这两个向量。
