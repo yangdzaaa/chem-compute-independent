@@ -920,3 +920,54 @@ def test_explicit_reference_review_does_not_subtract_or_assume_an_isolated_unit(
     assert row["observations"]["slab_adsorbate"]["energy_ev"] == -14.1
     assert not row["observations"]["slab_adsorbate"]["convergence"]["ionic_converged"]
     assert row["observations"]["slab_adsorbate"]["parser_blockers"]
+
+
+def test_clean_search_is_a_bounded_basis_screen_not_an_energy_ranking(tmp_path):
+    args = _inputs(tmp_path)
+    covered = args["slab_adsorbate"]
+    root = tmp_path / "archive"
+    root.mkdir()
+    req = dict(task_id="inventory", slab_adsorbate=covered, reference_review_only=True,
+               clean_search_root=str(root), substrate_indices_1based=[1, 2])
+
+    def grid(path, mesh="3 3 1"):
+        xml = path / "vasprun.xml"
+        xml.write_text(xml.read_text().replace(
+            "<modeling>", '<modeling><kpoints><generation param="Gamma">'
+            f'<v name="divisions">{mesh}</v><v name="usershift">0 0 0</v></generation></kpoints>'
+        ))
+
+    grid(Path(covered["output_directory"]))
+    for name in ("a-lower", "cell", "fixed", "moved", "unknown", "z-match", "link"):
+        directory = _write_run(root, name, -99 if name == "a-lower" else -10, atoms=(1, 0))
+        if name != "unknown":
+            grid(directory, "4 4 1" if name == "a-lower" else "3 3 1")
+        pos = directory / "POSCAR"
+        if name == "cell":
+            pos.write_text(pos.read_text().replace("3.000000", "4.000000"))
+        if name == "fixed":
+            pos.write_text(pos.read_text().replace("T T F", "F F F"))
+        if name == "moved":
+            pos.write_text(pos.read_text().replace("0.500000", "0.500010"))
+        if name == "link":
+            pos.unlink()
+            pos.symlink_to(root / "z-match" / "POSCAR")
+    result = _call(req)
+    assert result["adsorption_energy_ev"] is None
+    assert result["missing_for_absolute"] == ["clean_slab", "isolated_adsorbate"]
+    scan = result["clean_search"]
+    assert not scan["truncated"] and scan["discovered"] == 7
+    rows = {Path(r["output_directory"]).name: r for r in scan["rows"]}
+    assert next(iter(rows)) == "z-match"
+    assert rows["z-match"]["assessment"] == "candidate"
+    assert rows["a-lower"]["conflicts"] == ["observed_mesh"]
+    assert rows["cell"]["conflicts"] == ["input_cell"]
+    assert "freedoms" in rows["fixed"]["conflicts"]
+    assert rows["moved"]["unresolved"] == ["initial_site_correspondence"]
+    assert all(rows[name]["assessment"] == "unverified" for name in ("link", "unknown", "moved"))
+    for i in range(20):
+        d = root / str(i)
+        d.mkdir()
+        (d / "INCAR").touch()
+    limited = _call(req)["clean_search"]
+    assert limited["truncated"] and len(limited["rows"]) == limited["inspection_limit"] < limited["discovered"]

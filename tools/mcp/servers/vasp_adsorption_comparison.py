@@ -319,6 +319,104 @@ def _site_interpretation(summary: JsonDict) -> str:
     return "Endpoint equivalence unresolved. Do not infer two independent sites."
 
 
+def _slab_basis(directory: Path, indices: list[int] | None = None) -> JsonDict:
+    """Screen initial sites without assigning relaxed atoms by index or proximity."""
+    from chem_compute_vasp.text_output import stream_vasprun_summary
+
+    from servers.structure_poscar import _parse_poscar_bytes
+
+    def structure(name):
+        path = directory / name
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > 8_000_000:
+            raise ValueError(f"{name}_unavailable")
+        return _parse_poscar_bytes(path.read_bytes(), allow_velocity_block=True)
+
+    pos = structure("POSCAR")
+    end = structure("CONTCAR")
+    if pos["atom_symbols"] != end["atom_symbols"]:
+        raise ValueError("species_order_changed")
+    rows = range(len(pos["atom_symbols"])) if indices is None else [i - 1 for i in indices]
+    sites, masks = [], []
+    for i in rows:
+        symbol = pos["atom_symbols"][i]
+        sites.append((symbol, *(round(x % 1, 7) % 1 for x in pos["fractional"][i])))
+        flags = pos["selective_flags"][i] if pos["selective_dynamics"] else [True] * 3
+        masks.append((symbol, "".join("T" if value else "F" for value in flags)))
+    xml = directory / "vasprun.xml"
+    summary = {}
+    if not xml.is_symlink() and xml.is_file() and xml.stat().st_size <= 64_000_000:
+        summary = stream_vasprun_summary(xml)
+    return dict(
+        poscar_sha256=pos["source_poscar_sha256"], contcar_sha256=end["source_poscar_sha256"],
+        xml_sha256=summary.get("source_sha256"), grid=summary.get("kpoints_generation") or {},
+        xml_steps=summary.get("calculation_count", 0),
+        input_cell=pos["lattice"], final_cell=end["lattice"],
+        composition=dict(Counter(x[0] for x in sites)), freedoms=dict(Counter(":".join(x) for x in masks)),
+        sites_sha256=hashlib.sha256(repr(sorted(sites)).encode()).hexdigest(),
+        masks_at_sites_sha256=hashlib.sha256(repr(sorted(zip(sites, masks, strict=True))).encode()).hexdigest(),
+    )
+
+
+def _clean_candidates(root: str, covered: JsonDict, partition: JsonDict) -> JsonDict:
+    from servers.vasp_campaign_paths import resolve_campaign_task_dirs
+
+    scan = dict(status="unverified", rows=[], max_depth=5, inspection_limit=24,
+                scope="Campaign folders only, depth 0-5. Screening only: compare unordered POSCAR substrate "
+                      "sites (7 decimal fractional coordinates modulo cell), Direct freedoms, input and final "
+                      "cells (Å), XML mesh/centering/shift. Not method, convergence or endpoint validation. "
+                      "Inspect compatible records before assigning any reference. No energy ranking.")
+    if partition["status"] != "declared_rows_only":
+        return dict(scan, reason="covered_partition_unverified")
+    source = Path(covered["output_directory"]).resolve()
+    try:
+        base = Path(root).expanduser()
+        if not root.strip() or base.is_symlink() or not base.is_dir():
+            return dict(scan, reason="invalid_search_root")
+        dirs = [p for p in resolve_campaign_task_dirs({"project_root": str(base)}) if p != source]
+        a = _slab_basis(source, partition["substrate_indices_1based"])
+    except (ValueError, IndexError, RuntimeError, OSError, ArithmeticError) as exc:
+        return dict(scan, reason=str(exc))
+    if (a["poscar_sha256"] != covered["poscar_sha256"] or a["contcar_sha256"] != covered["contcar_sha256"]
+            or a["xml_sha256"] != covered["output_sha256"].get("vasprun.xml")):
+        return dict(scan, reason="covered_files_unverified")
+    limit = scan["inspection_limit"]
+    scan.update(covered_basis=a, discovered=len(dirs), truncated=len(dirs) > limit, status="review")
+    for path in dirs[:limit]:
+        row = dict(output_directory=str(path), assessment="unverified", conflicts=[], unresolved=[])
+        scan["rows"].append(row)
+        try:
+            b = row["basis"] = _slab_basis(path)
+        except (ValueError, IndexError, RuntimeError, OSError, ArithmeticError) as exc:
+            row["unresolved"].append(str(exc))
+            continue
+        for key in ("composition", "freedoms"):
+            if a[key] != b[key]:
+                row["conflicts"].append(key)
+        for key in ("input_cell", "final_cell"):
+            if any(abs(x - y) > 2e-5 for u, v in zip(a[key], b[key], strict=True)
+                   for x, y in zip(u, v, strict=True)):
+                row["conflicts"].append(key)
+        if a["sites_sha256"] != b["sites_sha256"]:
+            row["unresolved"].append("initial_site_correspondence")
+        elif a["masks_at_sites_sha256"] != b["masks_at_sites_sha256"]:
+            row["conflicts"].append("freedoms_at_same_sites")
+        for key in ("observed_mesh", "centering", "usershift"):
+            x, y = a["grid"].get(key), b["grid"].get(key)
+            if not x or not y:
+                row["unresolved"].append(key)
+            elif x != y:
+                row["conflicts"].append(key)
+        if not a["xml_steps"] or not b["xml_steps"]:
+            row["unresolved"].append("missing_xml_step")
+        if row["conflicts"]:
+            row["assessment"] = "conflict"
+        elif not row["unresolved"]:
+            row["assessment"] = "candidate"
+    order = {"candidate": 0, "unverified": 1, "conflict": 2}
+    scan["rows"].sort(key=lambda row: order[row["assessment"]])
+    return scan
+
+
 def review_references(arguments: JsonDict) -> JsonDict:
     """Inventory observations without inventing paths, reference species or a reaction."""
     roles = ("slab_adsorbate", "clean_slab", "isolated_adsorbate")
@@ -358,6 +456,8 @@ def review_references(arguments: JsonDict) -> JsonDict:
     return dict(
         status="review", task_id=arguments["task_id"], tool="vasp_real_adsorption_qualify",
         reference_review_only=True, observations=observed, covered_partition=partition,
+        **({"clean_search": _clean_candidates(arguments["clean_search_root"], covered, partition)}
+           if "clean_search_root" in arguments else {}),
         missing_for_absolute=missing, adsorption_energy_ev=None,
         supplied_without_energy=[role for role, row in observed.items() if row["energy_ev"] is None],
         declared_basis={k: arguments[k] for k in ("reference_state_ref", "method_profile_ref",

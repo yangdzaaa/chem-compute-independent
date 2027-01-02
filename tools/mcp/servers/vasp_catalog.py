@@ -2574,6 +2574,12 @@ def _surface_option(schema: JsonDict) -> JsonDict:
     pair = {**series, "minItems": 2, "maxItems": 2}
     return dict(schema, required=["task_id", "slab_adsorbate"], properties={
         **properties, "compare_surface": other,
+        "clean_search_root": {
+            "type": "string", "minLength": 1,
+            "description": "Only with reference_review_only and substrate_indices_1based. Read a local archive "
+                           "root for clean-slab candidates by cell, initial sites, constraints and actual XML grid. "
+                           "Depth 5; inspect first 24 run folders; never assign references automatically.",
+        },
         "reference_review_only": {
             "const": True,
             "description": "Read one covered output and any available reference directories. No subtraction. "
@@ -2595,7 +2601,9 @@ def _surface_option(schema: JsonDict) -> JsonDict:
         },
         "substrate_indices_1based": {"type": "array", "items": {"type": "integer", "minimum": 1},
                                     "minItems": 1, "uniqueItems": True},
-    }, oneOf=[
+    }, allOf=[{"if": {"required": ["clean_search_root"]},
+               "then": {"required": ["reference_review_only", "substrate_indices_1based"]}}],
+        oneOf=[
         {"required": schema["required"],
          "not": {"anyOf": [{"required": [key]} for key in (
              "configuration_only", "substrate_indices_1based", "reference_review_only"
