@@ -38,6 +38,25 @@ from chem_compute_ops.workbench_vasp_sources import (
 )
 
 
+def _vasp_scalar_source(analysis: Mapping[str, Any], key: str, value: float) -> str | None:
+    """Mirror project_endpoint_scalars; E0 is never the free-energy fallback."""
+    out = analysis.get("outcar_summary")
+    out = out if isinstance(out, Mapping) else {}
+    if key == "energy_sigma0_ev":
+        return "OUTCAR" if finite_metric(out.get(key)) and out[key] == value else None
+    total = out.get("total_energy_ev")
+    if total is not None:
+        return "OUTCAR" if finite_metric(total) and total == value else None
+    log = analysis.get("oszicar_summary")
+    files = analysis.get("files")
+    if (("total_energy_ev" in out or (isinstance(files, Mapping) and files.get("OUTCAR") is False))
+            and out.get("run_header_count", 0) in (0, 1)
+            and isinstance(log, Mapping) and finite_metric(log.get("last_free_energy"))
+            and log["last_free_energy"] == value):
+        return "OSZICAR"
+    return None
+
+
 def _numeric_figures(
     *,
     engine: str,
@@ -70,6 +89,7 @@ def _numeric_figures(
         if isinstance(sigma0, (int, float)) and not isinstance(sigma0, bool) and math.isfinite(sigma0):
             candidates["energy_sigma0_ev"] = ("E(sigma→0)", "E(sigma→0)", "eV", "custom_xy")
     figures: list[WorkbenchFigure] = []
+    energy_file = None
     for key, (title, y_label, unit, figure_type) in candidates.items():
         value = analysis.get(key)
         if key == "diffusion_coefficient" and diffusion:
@@ -88,6 +108,24 @@ def _numeric_figures(
             continue
         task_key = f"{_identifier(engine)}:{_identifier(task_id)}"
         figure_id = _stable_id(f"figure:{engine}:{task_id}:{key}")
+        series_id = _stable_id(f"series:{engine}:{task_id}:{key}")
+        identity = None
+        note = "计算结果观察值 暂不代表科学资格或论文结论"
+        if engine == "vasp" and key in ("energy_ev", "energy_sigma0_ev"):
+            name = _vasp_scalar_source(analysis, key, value)
+            identity = source_identity(result.get("output_identity"), name) if name else None
+            if key == "energy_ev":
+                energy_file = name
+            if name == "OSZICAR":
+                # Keep the same replaceable figure slot, but distinguish this
+                # series from historical OUTCAR bindings when reopening it.
+                series_id = _stable_id(f"series:{task_key}:{figure_id}:oszicar:energy_ev")
+                label = "OSZICAR F（电子自由能，非 E0）"
+            elif key == "energy_sigma0_ev":
+                label = "OUTCAR E(sigma→0)" if name else "E(sigma→0) 来源未核实"
+            else:
+                label = "OUTCAR TOTEN（电子自由能 F）" if name else "能量定义及来源未核实"
+            note = f"VASP {label}；结果观察，不代表科学资格或论文结论。"
         point = WorkbenchFigurePoint(
             task_ids=[task_key],
             point_id=_stable_id(f"point:{engine}:{task_id}:{action}:{key}"),
@@ -101,32 +139,22 @@ def _numeric_figures(
             WorkbenchFigure(
                 task_ids=[task_key],
                 figure_id=figure_id,
-                source_ref=(
-                    WorkbenchReference(ref_id="sha256:" + outcar["sha256"], ref_type="artifact")
-                    if engine == "vasp" and key in ("energy_ev", "energy_sigma0_ev")
-                    and (outcar := source_identity(result.get("output_identity"), "OUTCAR"))
-                    else None
-                ),
+                source_ref=(WorkbenchReference(ref_id="sha256:" + identity["sha256"], ref_type="artifact")
+                            if identity else None),
+                output_identity=_portable_file_identity(result.get("output_identity")) if identity else {},
                 figure_type=figure_type,
                 chart_type="scatter",
                 title=f"{engine.upper()} · {task_id} · {title}",
                 x_axis_label="任务操作",
                 y_axis_label=y_label,
                 y_axis_unit=unit,
-                data_note=(
-                    "VASP OUTCAR TOTEN（电子自由能 F）；E(sigma→0) 在单独图表列出，"
-                    "本值是结果观察，不代表科学资格或论文结论。"
-                    if engine.lower() == "vasp" and key == "energy_ev"
-                    else "VASP OUTCAR E(sigma→0)，与 TOTEN 分开显示；结果观察，不代表科学资格或论文结论。"
-                    if engine.lower() == "vasp" and key == "energy_sigma0_ev"
-                    else "计算结果观察值 暂不代表科学资格或论文结论"
-                ),
+                data_note=note,
                 parser_contract=(result.get("parser_contract") if isinstance(result.get("parser_contract"), str) else None),
                 point_update="replace",
                 series=[
                     WorkbenchFigureSeries(
                         task_ids=[task_key],
-                        series_id=_stable_id(f"series:{engine}:{task_id}:{key}"),
+                        series_id=series_id,
                         label=engine.upper(),
                         points=[point],
                     )
@@ -163,14 +191,17 @@ def _numeric_figures(
             figure.data_note = issue + "不能沿用旧曲线。"
     figures.extend(dos)
     if "OUTCAR" in sources:
-        problem = source_problem(result, "OUTCAR")
         energy_ids = {_stable_id(f"figure:vasp:{task_id}:{key}") for key in ("energy_ev", "energy_sigma0_ev")}
         supplied = {f.figure_id for f in figures}
         for previous in previous_figures:
             if previous.figure_id in energy_ids and previous.figure_id not in supplied:
                 figures.append(previous.model_copy())
         for figure in figures:
-            if figure.figure_id in energy_ids and (problem or figure.figure_id not in supplied):
+            if figure.figure_id not in energy_ids:
+                continue
+            name = energy_file if figure.figure_id == _stable_id(f"figure:vasp:{task_id}:energy_ev") else "OUTCAR"
+            problem = source_problem(result, name or "OUTCAR")
+            if problem or figure.figure_id not in supplied:
                 figure.series = []
                 figure.source_ref = None
                 figure.data_status = "unavailable"

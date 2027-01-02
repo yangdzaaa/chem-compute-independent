@@ -23,7 +23,14 @@ def cached_source_problem(figure: WorkbenchFigure) -> str | None:
     """Check workbench-managed curves, including archived calculations, before reuse."""
     slot = figure.figure_id.partition(".history.")[0]
     owner = figure.task_ids[0]
-    if figure.figure_type == "dos":
+    if (figure.figure_type == "custom_xy" and len(figure.series) == 1
+            and figure.series[0].series_id == _stable_id(f"series:{owner}:{slot}:oszicar:energy_ev")):
+        # Only the explicit fallback series can use this binding. Never
+        # relabel a legacy OUTCAR observation from a coincident digest.
+        name = "OSZICAR"
+        if not figure.source_ref or not figure.output_identity:
+            return "OSZICAR 缓存来源未核实。请核对原文件后重新解析。"
+    elif figure.figure_type == "dos":
         name = "DOSCAR"
     elif any(slot == _stable_id(f"figure:{owner}:{key}") for key in (
         "ionic:free_energy", "ionic:delta_e", "electronic:energy", "electronic:changes"

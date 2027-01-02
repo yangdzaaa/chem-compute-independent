@@ -340,3 +340,38 @@ def test_report_never_attributes_project_level_curve_to_unrelated_file(tmp_path:
     assert WorkbenchFigure.model_validate(ionic).series
     ionic["output_identity"]["OSZICAR"]["sha256"] = "9" * 64
     assert not WorkbenchFigure.model_validate(ionic).series
+
+
+def test_vasp_energy_fallback_is_bound_to_oszicar_not_outcar(tmp_path: Path) -> None:
+    data = _source()
+    analysis = data["analysis_result"]
+    out = analysis["outcar_summary"]
+    log = analysis["oszicar_summary"]
+    out.update(total_energy_ev=None, energy_sigma0_ev=-94.)
+    log.update(last_free_energy=-95., ionic_steps=[{"step": 1, "free_energy": -95., "e0": -94.}])
+
+    def energy():
+        view = _project(tmp_path, data)
+        return next(f for f in view["figures"] if f["title"].endswith("计算能量"))
+
+    figure = energy()
+    assert figure["data_note"].startswith("VASP OSZICAR F")
+    assert figure["source_ref"]["ref_id"] == "sha256:" + "a" * 64
+    assert WorkbenchFigure.model_validate(figure).series[0].points[0].y == -95.
+    for s in ("OSZICAR", "OUTCAR"):
+        cached = deepcopy(figure)
+        cached["output_identity"][s]["sha256"] = "b" * 64
+        assert bool(WorkbenchFigure.model_validate(cached).series) == (s == "OUTCAR")
+    assert not WorkbenchFigure.model_validate(dict(figure, output_identity={})).series
+    log["source_sha256"] = "b" * 64
+    assert not energy()["series"]
+    out["total_energy_ev"] = -95.
+    original = energy()
+    assert original["data_note"].startswith("VASP OUTCAR TOTEN")
+    assert original["source_ref"]["ref_id"] == "sha256:" + "c" * 64
+    # Even a matching OSZICAR hash must not rebind a prior OUTCAR observation.
+    original["source_ref"] = figure["source_ref"]
+    assert not WorkbenchFigure.model_validate(original).series
+    del out["total_energy_ev"], log["source_sha256"]
+    unknown = energy()
+    assert "来源未核实" in unknown["data_note"] and not unknown.get("source_ref")
