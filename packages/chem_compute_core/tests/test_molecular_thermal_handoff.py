@@ -927,6 +927,36 @@ def _signed_gaussian_transfer(analysis):
     return request
 
 
+def test_isotope_rate_discovery_and_unassigned_logs(analysis):
+    root, call = analysis
+    _signed_gaussian_transfer(analysis)
+    files = {}
+    for mass in (2.014, 1.008):
+        for role in ("ts", "reverse", "product", "reactant", "forward"):
+            path = root / f"source{len(files)}.out"
+            path.write_text(f" AtmWgt= 12.000 15.995 {mass}\n" + (root / f"{role}.out").read_text())
+            files[path.stem] = path.name
+
+    def preview(question):
+        plan = call(tool="chem_compute_research_orchestrate", research_question=question,
+                    available_resources={"local_outputs": files})
+        assert not plan["side_effects_executed"] and not plan["plan"]["steps"]
+        return plan.get("analysis_handoff", {})
+
+    for question in ("换氘后反应会慢多少,为什么", "氘代后这一步的速率比是多少?", "H/D KIE"):
+        tool = call(tool="chem_compute_list_tools", query=question, detail="index")["tools"][0]
+        handoff = preview(question)
+        assert tool["name"] == handoff["rate_tool"]["tool"] == "reaction_profile_isotope_rates"
+        assert handoff["inventory_only"] and not handoff["comparison_performed"]
+    rows = call(**handoff["summary_request"])["rows"]
+    assert len(rows) == 10 and all(r["thermal_source"]["expected_sha256"] == r["sha256"] for r in rows)
+    assert sorted(r["evidence"]["geometry"]["isotope_masses_amu"][2] for r in rows) == pytest.approx(
+        [1.008] * 5 + [2.014] * 5
+    )
+    for question in ("换氘后红外峰移多少", "氘代会使整体反应速率变慢吗", "氘代可以解释整体选择性吗"):
+        assert "rate_tool" not in preview(question)
+
+
 def test_selectivity_review_tracks_extra_minima_and_verifies_only_one_path(analysis):
     root, call = analysis
     prepare = _signed_gaussian_transfer(analysis)["parameters"]["prepare"]

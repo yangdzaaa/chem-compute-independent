@@ -740,8 +740,16 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         and re.search(r"构型|构象|结构|极小值|\b(?:structures?|geometries|conformers?|minima)\b", question)
         and not _new_quantum_run_requested(question)
     )
+    isotope_rates = (
+        isinstance(candidate_sources, dict) and len(candidate_sources) >= 2
+        and plan.research_task_kinds in (["ambiguous"], ["quantum_output_analysis"])
+        and re.search(r"氘|同位素|\b(?:isotope|kie|deuteration)\b", question)
+        and re.search(r"动力学同位素|速率|反应.{0,4}[慢快]|减慢|加快|\b(?:kie|rates?|slower|faster)\b", question)
+        and not re.search(r"整体|总体|总反应|总速率|选择性|反应网络|\b(?:overall|selectivity|network)\b", question)
+        and not _new_quantum_run_requested(question)
+    )
     local_kinds = ["transition_state_irc"] if endpoint_context or activation or selectivity_path else plan.research_task_kinds
-    if mixed_archive or branch_inventory or composite_review or (gas_reference and reference_query):
+    if isotope_rates or mixed_archive or branch_inventory or composite_review or (gas_reference and reference_query):
         local_kinds = ["quantum_output_analysis"]
     reaction_identity = (
         endpoint_roles and "transition_state_irc" in plan.research_task_kinds
@@ -760,7 +768,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     irc = (selectivity_path or activation or saddle_review or candidate_gap or reaction_identity
            or ("transition_state_irc" in local_kinds and connection_query))
     transfer = "fixed_geometry_review" in plan.research_task_kinds
-    inventory = inventory or composite_review or branch_inventory or mixed_archive
+    inventory = inventory or composite_review or branch_inventory or mixed_archive or isotope_rates
     kind = (local_kinds[0] if gas_reference else
             "fixed_geometry_review" if transfer else "transition_state_irc" if irc else
             "conformer_reuse" if reuse else "quantum_output_analysis" if stability or inventory else
@@ -838,7 +846,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                      and (cross_medium or fingerprint or (len(sources) == 2 and _peak_identity_review(question)))
                      and any(isinstance(v, str) and v.lower().endswith(".csv") for v in sources.values()))
     modes = kind == "spectroscopy" and len(sources) == 2 and _bond_mode_inventory(question)
-    if batch and not (mixed_archive or composite_review or irc or reuse or minima or sp_audit or thermal_ir or pair_ir or peak_identity
+    if batch and not (isotope_rates or mixed_archive or composite_review or irc or reuse or minima or sp_audit or thermal_ir or pair_ir or peak_identity
                       or (modes and "另一份" in question)) and not re.search(
         r"分别|逐个|逐份|逐一|各自|这些|多份|一批|批量|所有|哪些文件|比较|对比|[两二三四五六七八九十0-9][份个]|"
         r"\b(?:each|these|both|compare|separately|logs|outputs|files)\b", question,
@@ -851,7 +859,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         "composite_execution_route_unavailable", "quantum_output_engine_required",
         "quantum_output_source_scope_conflict", "two_distinct_local_conformer_logs_required",
     }
-    if mixed_archive or endpoint_context or selectivity_path or reference_query or composite_review:
+    if isotope_rates or mixed_archive or endpoint_context or selectivity_path or reference_query or composite_review:
         resolved.update({"target_system_missing", "target_property_missing", "research_task_kind_unclear"})
     if batch:
         resolved.add("multiple_quantum_output_engines_required")
@@ -1268,8 +1276,23 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                 "分列能回答的问题与证据缺口,不认定机理,不提交。"
             )
             return handoff
-        if gas_reference or composite_review:
+        if gas_reference or composite_review or isotope_rates:
             handoff["summary_request"]["parameters"].pop("detail")
+        if isotope_rates:
+            return {
+                **handoff,
+                "rate_tool": {"server": "reaction-profile", "tool": "reaction_profile_isotope_rates"},
+                "next_action": (
+                    "先只读 summary_request,按 path 和段核对 thermal_source、evidence.geometry 的原子顺序与"
+                    "isotope_masses_amu。核实替换位点、角色和 atom_map,不按文件名猜 H/D。"
+                    "同引擎、模型、电子态、温度和标准态下,用 reaction_free_energies 的 parameters.cases "
+                    "分别给出 H、D 的反应物、产物、TS 和双向 IRC,检查构象、简并度、完整频率与成断键。"
+                    "位点不明或缺态只列缺项。将完整 molecular.cycles.v1 原样传给 rate_tool 的 molecular,"
+                    "pairs 指定 numerator=H、denominator=D(对应 case id)。核实比较状态和正反方向,"
+                    "forward.rate_ratio 是单步 k_H/k_D;harmonic_zpe 不再加到自由能垒。"
+                    "局部峰移不等于速率变化,单步速率比不能判定整体选择性。"
+                ),
+            }
         if composite_review:
             handoff["next_action"] = (
                 "只读 summary_request,多段复查 segment_review_request。核实终止和 route,不按顺序猜角色。"

@@ -41,6 +41,8 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             "reaction_profile_isotope_rates",
+            "氢氘动力学同位素效应 H/D KIE: 换氘或氘代引起的单步反应速率比。"
+            "先用 visualization_molecular_analysis 的 reaction_free_energies 核对两套 cases。"
             "Compare forward and reverse Eyring rates from matching isotope cases of a "
             "reaction_free_energies batch, optionally with ensemble-weighted Wigner correction. "
             "Report harmonic ZPE separately for complete single-conformer channels.",
