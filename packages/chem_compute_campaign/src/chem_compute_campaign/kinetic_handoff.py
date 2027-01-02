@@ -380,7 +380,7 @@ def kinetic_transient(data, *, read_mechanism=None):
             return reaction_flux(options, read_mechanism=read_mechanism) | source
         from .cantera_rate_plot import rate_plot
 
-        return rate_plot(options) | source
+        return rate_plot(options, prediction_archive=source.get("prediction_archive")) | source
     if "cantera_history_window" in data:
         from .cantera_rate_plot import history_window
 

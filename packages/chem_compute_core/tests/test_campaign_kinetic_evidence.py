@@ -2512,6 +2512,13 @@ def test_reopen_gas_steps_align_duplicate_equations_and_missing_ranks(run):
     assert [(r["reaction_index"], r["net"]) for r in rows[2:]] == [
         ("114", "-4.0"), ("114", ""), ("115", "-2.0"), ("115", "4.0")]
     assert rows[3]["direction"] == "not_retained"
+    pin = plot.datasets[0].source.analysis_input_identity["gas_feed"]["prediction_archive"]
+    assert all(json.loads(row["prediction_archive"]) == pin == result["prediction_archive"] for row in rows)
+    assert [(r["condition_index"], r["contribution_index"]) for r in rows[2:]] == [
+        ("1", "0"), ("0", ""), ("1", "1"), ("0", "0")]
+    path.write_text(json.dumps(record, indent=2))
+    run(dict(cantera_rate_plot=dict(prediction=dict(archive=pin))), "cantera_archive_sha256_mismatch")
+    assert list(csv.DictReader(io.StringIO(rate_csv(plot)))) == rows
     plot.datasets[-1].points[-1].y = 0
     with pytest.raises(ValueError, match="inconsistent_cantera_gas_point"):
         rate_csv(plot)

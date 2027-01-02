@@ -546,12 +546,12 @@ def checked_comparison(prediction):
     return result, first, surface_id if consistent else None, feed, legacy
 
 
-def rate_plot(data):
+def rate_plot(data, *, prediction_archive=None):
     request = CanteraRatePlot.model_validate(data)
     if isinstance(request.prediction, dict) and request.prediction.get("type") == "cantera_gas_instantaneous":
         if request.metric != "net_rate" or request.species not in (None, [request.prediction.get("target_species")]):
             raise ValueError("expected_recorded_cantera_gas_target_net_rate")
-        return _gas_plot(request.prediction)
+        return _gas_plot(request.prediction, prediction_archive)
     result, first, surface_id, feed, legacy = checked_comparison(request.prediction)
     if not surface_id:
         raise ValueError("inconsistent_cantera_mechanism_or_initial_coverages")
@@ -873,7 +873,7 @@ class _GasPoint(_GasRates):
     contributions: list[_GasStep]
 
 
-def _gas_plot(prediction):
+def _gas_plot(prediction, prediction_archive):
     """Align one feed receipt by reaction index, never by rank or equation text."""
     from chem_compute_core.scientific_plot_render import SERIES_PALETTE
 
@@ -888,6 +888,9 @@ def _gas_plot(prediction):
             or [row.temperature_k for row in conditions] != feed.temperatures_k
             or len(set(feed.temperatures_k)) != len(conditions)):
         raise ValueError("inconsistent_cantera_gas_feed_record")
+    # The temperature-sorted point ID and reaction index are not archive row offsets.
+    positions = {row.temperature_k: (i, {step.reaction_index: j for j, step in enumerate(row.contributions)})
+                 for i, row in enumerate(conditions)}
     conditions.sort(key=lambda r: r.temperature_k)
     labels, records = {}, []
     for row in conditions:
@@ -912,6 +915,9 @@ def _gas_plot(prediction):
         records.append(lookup)
     context = {k: prediction[k] for k in (*CanteraGasInput.model_fields, "mechanism_sha256", "phase",
                                          "cantera_version", "units", "basis")}
+    if prediction_archive:
+        # Keep the explicit file binding inside the figure digest. Export never opens the source.
+        context.update(prediction_archive=prediction_archive, archive_scope="historical_snapshot_not_rechecked")
     identity = digest(prediction)
     datasets, reversals = [], []
     omitted = 0
@@ -926,6 +932,9 @@ def _gas_plot(prediction):
             points.append(PlotPoint(point_id=str(j), x=row.temperature_k, y=y))
             source = row.model_dump(exclude={"contributions", "production", "consumption", "net", "native_net"})
             source.update(production=None, consumption=None, net=None, direction="not_retained")
+            if prediction_archive:
+                condition, offsets = positions[row.temperature_k]
+                source.update(condition_index=condition, contribution_index=offsets.get(index))
             if index is not None:
                 source.update(reaction_index=index, equation=labels[index][0], target_net_stoich=labels[index][1])
             if part:
