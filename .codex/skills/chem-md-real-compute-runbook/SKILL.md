@@ -106,6 +106,7 @@ The current `md_analysis_energy_table` returns descriptive statistics with unver
 先区分分析已有轨迹、恢复中断的模拟和新建任务。已有轨迹分析不启动新模拟。保留拓扑、原子选择、周期盒、单位、步号、时间间隔和原始来源。GROMACS 远端分析用上方项目入口。本机文件可用 `md_analysis_interface` 读取，按所需观测量只打开下列部分。
 
 - [轨迹、界面与输运](references/workflows.md#界面轨迹与自由能调用)涵盖 TRR、XTC、LAMMPS、RDF、MSD、扩散拟合、偏置和自由能。核对坐标帧、周期边界与拟合区间，短轨迹只作诊断。可用 `md_analysis_diffusion_from_msd` 的 `xvg_text` 核对原始表头和指定数据列，冲突时先检查原始曲线和单位来源。
+- [中心水与整层水的相互作用](references/frozen-water-environment.md)：只读复核冻结单水、周围水簇和整体三份 RHF 日志。
 - [同一帧的势能和力是否一致](references/single-frame.md)：从已有 OpenMM 和 GROMACS 单帧记录只读比较，先核对原子顺序、周期映射和单位，不启动动力学。
 - [近邻变了是换水还是排名变化](references/workflows.md#近邻变了是换水还是排名变化)：从同一次双帧提取对照最近水身份与整壳进出，不用手填邻居编号。
 - [已知模型的纯水 GRO 缺 TOP](references/workflows.md#已知模型的纯水-gro-缺-top)：只为明确模型的新起点生成输入，不做跨引擎续算。
