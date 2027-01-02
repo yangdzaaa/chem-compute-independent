@@ -431,6 +431,24 @@ def test_experimental_ir_csv_retains_overlapping_candidates_and_raw_positions(tm
         assert "computed_candidate_shared_by_experimental_peaks" in compare(
             **{**template["arguments"], "tolerance": 32})["warnings"]
 
+        question_phase = "我有旧的气相乙醇振动结果,想对照一条溶液红外谱判断是不是同一构象"
+        phase = identify(question_phase)["analysis_handoff"]
+        assert phase["comparison_template"] == template
+        assert not phase["identity_confirmed"] and not phase["medium_verified"]
+        assert "氢键" in phase["next_action"] and "独立指纹带" in phase["next_action"]
+        assert "analysis_handoff" not in identify(question_phase.replace("红外", "拉曼"))
+        assert "analysis_handoff" not in identify(question_phase + ",峰位已缩放")
+        sources = dict(trace=source.name, x=names[0], y=names[1])
+        pair = call_mcp_tool(proc, "chem_compute_research_orchestrate", dict(
+            project_root=str(root), research_question=question_phase,
+            available_resources=dict(local_outputs=sources)), next(ids))["analysis_handoff"]
+        assert not pair["comparison_performed"] and not pair["population_inferred"]
+        screened = compare(**pair["comparison_template"]["arguments"])
+        assert [p["sha256"] for p in screened["computed_positions"]] == [
+            p["sha256"] for p in pair["independent_sources"]["theories"]]
+        assert screened["matches"][0]["candidate_indices"] == [0, 1]
+        assert "display_fwhm_windows_overlap" in screened["warnings"]
+
         adjacent = identify("这两个相邻峰是不是来自同一个振动?")["analysis_handoff"]
         assert not adjacent["identity_confirmed"] and "不能重复计证" in adjacent["next_action"]
         args = dict(adjacent["comparison_template"]["arguments"], project_root=str(root), tolerance=32, overlay=True)

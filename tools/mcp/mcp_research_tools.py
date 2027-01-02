@@ -533,7 +533,16 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     )
     # A single-log question with several supplied files remains ambiguous.
     pair_ir = distinguish_ir and re.search(r"[两二2]种构象|\btwo conformers\b", question)
-    peak_identity = (kind == "spectroscopy" and len(sources) == 2 and _peak_identity_review(question)
+    cross_medium = bool(
+        kind == "spectroscopy" and 2 <= len(sources) <= 3
+        and re.search(r"气相|\bgas[- ]phase\b", question)
+        and re.search(r"溶液|水相|\b(?:aqueous|solution)\b", question)
+        and re.search(r"红外|\b(?:ir|infrared)\b", question)
+        and re.search(r"(?:同一|相同)(?:个|种|的)?构象|\bsame conformer\b", question)
+        and not re.search(r"拉曼|同位素|氘|布居|比例|\b(?:raman|isotope|population)\b", question)
+        and not _new_quantum_run_requested(question)
+    )
+    peak_identity = (kind == "spectroscopy" and (cross_medium or (len(sources) == 2 and _peak_identity_review(question)))
                      and any(isinstance(v, str) and v.lower().endswith(".csv") for v in sources.values()))
     if batch and not (irc or reuse or minima or sp_audit or thermal_ir or pair_ir or peak_identity) and not re.search(
         r"分别|逐个|逐份|逐一|各自|这些|多份|一批|批量|所有|哪些文件|比较|对比|[两二三四五六七八九十0-9][份个]|"
@@ -635,25 +644,33 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
             return None
         from servers.spectroscopy import _ir_csv, _ir_mode
 
-        files = {Path(v).suffix.lower(): v for v in sources.values() if isinstance(v, str)}
-        if set(files) != {".csv", ".json"}:
+        traces = [v for v in sources.values() if isinstance(v, str) and v.lower().endswith(".csv")]
+        receipts = [v for v in sources.values() if isinstance(v, str) and v.lower().endswith(".json")]
+        if len(traces) != 1 or len(receipts) != len(sources) - 1:
             return None
         try:
-            mode = _ir_mode(scope["project_root"], files[".json"])
-            _, trace, _ = _ir_csv(scope["project_root"], files[".csv"])
+            receipt_modes = [_ir_mode(scope["project_root"], path) for path in receipts]
+            _, trace, _ = _ir_csv(scope["project_root"], traces[0])
         except (ValueError, KeyError, TypeError, OSError, OverflowError, RecursionError):
             return None
+        if len({mode["sha256"] for mode in receipt_modes}) != len(receipt_modes):
+            return None
+        evidence = dict(theory=receipt_modes[0]) if len(receipt_modes) == 1 else dict(theories=receipt_modes)
         return dict(
-            independent_sources=dict(trace=trace, theory=mode), comparison_performed=False,
+            independent_sources=dict(trace=trace, **evidence), comparison_performed=False,
             identity_confirmed=False, instrument_resolution_cm1=None,
+            **(dict(medium_verified=False, population_inferred=False) if cross_medium else {}),
             comparison_template=dict(server="spectroscopy", tool="spectroscopy_compare_experiment", arguments=dict(
-                computed_ir_files=[mode["path"]], experimental_csv=trace["path"], frequency_scale=1, tolerance=25,
+                computed_ir_files=receipts, experimental_csv=trace["path"], frequency_scale=1, tolerance=25,
             )),
             next_action=(
                 "先核实 CSV 是否实测红外、样品条件和回执分子。补 project_root,用 comparison_template "
-                "回查两份摘要与所有邻峰。默认未缩放、±25 cm⁻¹ 仅为候选筛查,请按独立依据复核容差与缩放。"
-                "若多个峰共享 candidate_indices 中的同一编号,仅有一个理论候选,不能重复计证或确认来自同一振动。"
+                "回查各份摘要与所有邻峰。默认未缩放、±25 cm⁻¹ 仅为候选筛查,请按独立依据复核容差与缩放。"
+                "若多个峰共享 candidate_indices 中的同一编号,该编号只代表一个理论候选,不能重复计证或确认来自同一振动。"
                 "采样间隔、理论显示线宽都不是仪器分辨率。单峰吻合不能证明身份,需核对其他特征峰与参照谱。"
+                + ("题述气相与溶液条件尚未由文件证实。核实相态、溶剂、浓度、温度及氢键影响。"
+                   "气相选峰只作位置参考,不是溶液全谱。对照其他构象的独立指纹带与同条件参照;"
+                   "保留容差内全部候选,展宽重叠或最近峰均不能确定同一构象或丰度。" if cross_medium else "")
             ),
         )
     if kind == "spectroscopy" and not batch and _peak_redraw(question):
