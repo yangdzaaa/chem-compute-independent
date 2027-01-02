@@ -1192,9 +1192,13 @@ def vasp_adsorption_run(record: JsonDict, card: JsonDict) -> JsonDict:
     """Opt-in, point-in-time directory check; never infer reference roles or execution provenance."""
     from chem_compute_ops.output_identity import collected_file_identity
 
+    if card["next_action"] in {"monitor", "reconcile"}:
+        # This task has outstanding scheduler evidence, not a missing local analysis.
+        attempt = record.get("last_observation_attempt") or {}
+        return {"status": card["next_action"] + "_first", "live_state_verified": False,
+                "last_check_status": attempt.get("status"), "last_checked_at": attempt.get("observed_at")}
     if (card.get("analysis_status") != "recorded" or record.get("output_origin") != "local_import"
-            or record.get("parser_contract") != "chem.compute.vasp.output.v2"
-            or card["next_action"] in {"monitor", "reconcile"}):
+            or record.get("parser_contract") != "chem.compute.vasp.output.v2"):
         return {"status": "local_analysis_required"}
     relative = record["operation_results"]["analyze"].get("import_directory")
     if not isinstance(relative, str) or not relative or Path(relative).is_absolute() or ".." in Path(relative).parts:

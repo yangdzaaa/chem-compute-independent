@@ -1736,6 +1736,41 @@ def test_geometry_preview_separates_unverified_job_and_unbound_endpoint(retained
     assert "recovery_local_geometry_changed:CONTCAR" in changed["blockers"]
 
 
+def test_reference_review_keeps_inflight_work_out_of_missing_local_analyses(retained_case):
+    case = retained_case
+    case.tasks.save_task_event(case.arguments, action="status",
+                               result=dict(status="running", job_id="123", scheduler_terminal_confirmed=False))
+    pending = dict(case.arguments, task_id="other", remote_workdir="/validation/other")
+    case.tasks.save_task_event(pending, action="submit_intent", result=dict(status="started", submission_uncertain=True))
+    search = case.server.chem_compute_list_tools
+    card = search(dict(query="哪些是已经算过且收全的裸面、气相、吸附结构\uff0c哪些还在跑\uff1f", detail="index"))["tools"][0]
+    assert card["name"] == "chem_compute_project_tasks"
+    spec, = search(dict(server="compute", tool=card["name"], detail="input"))["tools"]
+    assert "reference_review_only" in spec["inputSchema"]["properties"]["fields"]["description"]
+    tools = case.server.build_tools("compute")
+    query = dict(project_root=str(case.project), engine="vasp", view="results", fields=["vasp_adsorption_run"], limit=1)
+    rows = []
+    for _ in range(2):
+        page = case.server.invoke_mcp_tool("compute", card["name"], tools, query)["payload"]
+        rows.extend(page["tasks"])
+        query["cursor"] = page.get("next_cursor")
+    assert {r["task_id"]: r["vasp_adsorption_run"]["status"] for r in rows} == {
+        "retained-vasp": "monitor_first", "other": "reconcile_first",
+    }
+    assert all(not r["vasp_adsorption_run"]["live_state_verified"] for r in rows)
+    assert next(r for r in rows if r["job_ids"])["vasp_adsorption_run"]["last_check_status"] == "running"
+    # A failed refresh can retain a previous running observation.
+    case.tasks.save_task_event(case.arguments, action="status", result=dict(
+        status="unknown", job_ids=["123"], blockers=["remote_unreachable"], observed_at="2035-06-01T01:00:00Z",
+    ))
+    query = dict(project_root=str(case.project), task_id="retained-vasp", view="results", fields=["vasp_adsorption_run"])
+    item = case.server.invoke_mcp_tool("compute", card["name"], tools, query)["payload"]["task"]
+    assert item["vasp_adsorption_run"]["last_check_status"] == "unknown"
+    assert item["vasp_adsorption_run"]["last_checked_at"] == "2035-06-01T01:00:00Z"
+    assert item["next_action"] in {"monitor", "reconcile"}
+    assert not case.calls
+
+
 def test_local_import_reopens_adsorption_runs_without_using_generated_workdir(retained_case, monkeypatch):
     from datetime import datetime
 
