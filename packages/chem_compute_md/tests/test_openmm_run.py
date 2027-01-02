@@ -41,6 +41,29 @@ def test_openmm_resume_advice_preserves_original_target(monkeypatch):
     assert not _md_observations("md_engine_openmm_run", dict(source_mode="preview"))
 
 
+def test_openmm_extension_recovery_distinguishes_child_and_snapshots(tmp_path):
+    from types import SimpleNamespace
+
+    from chem_compute_md.openmm_run import _missing_warmup_hint, _read_record
+
+    protocol = SimpleNamespace(nvt_steps=4, npt_steps=4, production_steps=16, segment_steps=8)
+    segment = tmp_path / "production-000000032"
+    segment.mkdir()
+    (segment / "trajectory.trr").touch()
+    assert "snapshots cannot restore" in _missing_warmup_hint(tmp_path, protocol)
+    record = dict(
+        identity={}, start_step=24, end_step=32, extension_parent={"step": 24},
+        files={"state.chk": "absent", "trajectory.trr": "", "thermo.tsv": ""},
+    )
+    (segment / "record.json").write_text(json.dumps(record))
+    hint = _missing_warmup_hint(tmp_path, protocol)
+    assert "unverified extension" in hint and "Recursive extension is unsupported" in hint
+    assert "execute=true, max_segments=0" in hint
+    with pytest.raises(ValueError, match=r"production-000000032/state\.chk") as missing:
+        _read_record(segment, {}, 24, 32)
+    assert str(tmp_path) not in str(missing.value)
+
+
 def _check_final_frame(replica, symbols):
     import mdtraj as md
     import numpy as np

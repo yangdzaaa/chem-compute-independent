@@ -208,6 +208,7 @@ def tools() -> list[ToolSpec]:
                             "checkpoint_chain.last_checkpoint_sha256, keep original protocol and "
                             "one unbiased seed, use a new output_dir. Preview verifies parent; "
                             "execute with max_segments=1 adds one segment, 0 verifies the branch. "
+                            "No recursive extension or snapshot restart. "
                             "No exports, current, advance_seeds or msd_handoff. Combined "
                             "interface_inputs and thermo_inputs; not a separate replica."
                         )

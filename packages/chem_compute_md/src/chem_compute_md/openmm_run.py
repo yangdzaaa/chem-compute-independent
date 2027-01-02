@@ -215,9 +215,35 @@ def _hash(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+def _missing_warmup_hint(seed_dir, protocol):
+    """Recognize a possible child for recovery advice only, never as verified evidence."""
+    end = protocol.nvt_steps + protocol.npt_steps + protocol.production_steps + protocol.segment_steps
+    child = seed_dir / f"production-{end:09}"
+    record = child / "record.json"
+    if not child.is_symlink() and not record.is_symlink() and record.is_file():
+        try:
+            data = json.loads(record.read_text())
+        except (ValueError, OSError):
+            data = None
+        if isinstance(data, dict) and isinstance(data.get("extension_parent"), dict):
+            return (
+                "Found an unverified extension record, not an original run. Recursive extension "
+                "is unsupported. Reopen the original extend_from request (parent directory and "
+                "parent checkpoint digest, child output_dir) with execute=true, max_segments=0. "
+                "Extending the original again would branch, not continue this child."
+            )
+    return (
+        "missing equilibration checkpoint. Restore the original seed archive including "
+        "equilibrated and production records and "
+        "state.chk files. Trajectory frames or snapshots cannot restore checkpoint state."
+    )
+
+
 def _read_record(directory, identity, start, stop):
     if directory.is_symlink() or (directory / "record.json").is_symlink():
         raise ValueError(f"symlink in checkpoint segment {directory.name}")
+    if not (directory / "record.json").is_file():
+        raise ValueError(f"missing {directory.name}/record.json; restore the original segment")
     record = json.loads((directory / "record.json").read_text())
     if not isinstance(record, dict) or not isinstance(record.get("files"), dict):
         raise ValueError(f"invalid checkpoint record at {directory.name}")
@@ -234,6 +260,12 @@ def _read_record(directory, identity, start, stop):
         raise ValueError(f"missing output identity at {directory.name}")
     for name, digest in record["files"].items():
         file = directory / name
+        if not file.is_symlink() and not file.is_file():
+            hint = " Trajectory frames cannot replace checkpoint state." if name == "state.chk" else ""
+            raise ValueError(
+                f"missing {directory.name}/{name}; restore the original file matching record.json."
+                + hint
+            )
         if file.is_symlink() or _hash(file) != digest:
             raise ValueError(f"output identity changed at {directory.name}/{name}")
     return record
@@ -747,7 +779,7 @@ def _advance(
 
     warmup = seed_dir / "equilibrated"
     if not warmup.exists() and any(seed_dir.glob("production-*")):
-        raise ValueError("missing equilibration checkpoint for existing OpenMM production")
+        raise ValueError(_missing_warmup_hint(seed_dir, protocol))
     sim, barostat, positions, system_hash = _build(prepared, protocol, seed)
     recorded = protocol.model_dump(mode="json")
     if not protocol.record_current:
@@ -773,7 +805,7 @@ def _advance(
     warmup_step = protocol.nvt_steps + protocol.npt_steps
     restarted = warmup.exists()
     if extension and not restarted:
-        raise ValueError("extension requires an existing equilibration checkpoint")
+        raise ValueError(_missing_warmup_hint(seed_dir, protocol))
     if restarted:
         warmup_record = _read_record(warmup, identity, None, warmup_step)
     elif max_segments == 0:
@@ -1179,7 +1211,10 @@ def run_openmm(arguments):
             if budget and not extension:
                 seed_dir.mkdir(exist_ok=True)
             elif not seed_dir.is_dir():
-                raise ValueError(f"missing checkpoint directory for seed {seed}")
+                raise ValueError(
+                    f"missing checkpoint directory for seed {seed}; use the original output_dir "
+                    "with its seed archive. Snapshots cannot restore checkpoint state."
+                )
             fd = os.open(seed_dir, os.O_RDONLY | os.O_NOFOLLOW)
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -1269,7 +1304,9 @@ def run_openmm(arguments):
         result["next_action"] = (
             "One extra segment verified. Use replicas[0].interface_inputs once for the "
             "combined trajectory, not independent replicas. Use thermo_inputs for all segments; "
-            "production_start_ps selects a later window. Equilibration unassessed."
+            "production_start_ps selects a later window. Recursive extension is unsupported; "
+            "another extension from the original would branch, not continue this child. "
+            "Equilibration unassessed."
             if complete else "Inspect the extension failure and its reserved directory before retrying."
         )
     if complete and not umbrellas and all(
