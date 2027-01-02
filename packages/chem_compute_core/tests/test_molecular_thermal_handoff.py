@@ -12240,3 +12240,45 @@ def test_one_solvent_output_identifies_unmatched_gas_frame_from_folder(analysis)
     point.write_text(point.read_text().replace("-0.024607810500", "-0.224607810500"))
     _, review = inspect("水里会改变两个构象的稳定顺序吗?")
     assert review["status"] == "unresolved" and "missing_solvent_candidate" not in review
+
+
+def test_two_reactants_activation_inventory_without_product_or_path(analysis):
+    """Synthetic H2 + OH inventory, not an electronic structure calculation."""
+    from chem_compute_core.molecular_reactions import KJ, standard_shift_hartree
+
+    root, call = analysis
+    def log(rows, mult, freq, energy, g):
+        geometry = "".join(f" {i} {z} 0 {x} {y} 0\n" for i, (z, x, y) in enumerate(rows, 1))
+        return (f"#p HF/def2-SVP Opt Freq\nCharge = 0 Multiplicity = {mult}\n"
+                " Standard orientation:\n -----\n Center Atomic Atomic Coordinates (Angstroms)\n"
+                " Number Number Type X Y Z\n -----\n" + geometry + " -----\n"
+                f"SCF Done: E({'RHF' if mult == 1 else 'UHF'}) = {energy}\n"
+                "Optimization completed.\nStationary point found.\n Frequencies -- " + freq
+                + "\nTemperature 298.15 Kelvin. Pressure 1.00 Atm.\n"
+                f"Sum of electronic and thermal Free Energies= {g}\nNormal termination of Gaussian\n")
+
+    oh = [(8, 0, 0), (1, 0, .97)]
+    h2 = [(1, 0, 0), (1, .74, 0)]
+    ts = log([*oh, (1, 1.3, 0), (1, 2.3, 0)], 2, "-600 200 300\n Frequencies -- 400 2300 3400", -76.08, -76.05)
+    (root / "a.log").write_text(ts.replace("Opt Freq", "Opt=(TS,CalcFC) Freq"))
+    (root / "b.log").write_text(log(h2, 1, "4400", -1.11, -1.10))
+    (root / "c.log").write_text(log(oh, 2, "3500", -75.0, -74.99))
+    plan = call(tool="chem_compute_research_orchestrate", execute=True,
+                research_question="我只有两个反应物和一个过渡态的 Gaussian 输出,能不能算活化自由能?",
+                available_resources={"local_outputs": dict(a="a.log", b="b.log", c="c.log")})
+    assert not plan["side_effects_executed"] and not plan["plan"]["steps"]
+    review = plan["analysis_handoff"]
+    assert review["inventory_only"] and not review["comparison_performed"] and "reaction_template" not in review
+    assert "G(TS)-G(A)-G(B)" in review["next_action"] and "双向 IRC" in review["next_action"]
+    rows = call(**review["summary_request"])["rows"]
+    assert [r["imaginary_review"]["negative_count"] for r in rows] == [1, 0, 0]
+    assert rows[0]["imaginary_review"]["status"] == "blocked"  # No printed directions.
+    assert all(r["thermal_source"]["path"] == r["path"] for r in rows)
+    tables = [r["evidence"]["thermochemistry"] for r in rows]
+    assert all(t["pressure_atm"] == 1 and t["temperature_kelvin"] == 298.15 for t in tables)
+    saddle, first, second = [t["sum_electronic_thermal_gibbs_hartree"] for t in tables]
+    assert saddle - first - second == pytest.approx(.04)
+    assert -standard_shift_hartree(298.15, "1atm", "1M") * KJ == pytest.approx(-7.9259, abs=.001)
+    (root / "b.log").write_text(log(h2, 1, "4400", -1.11, -1.10).replace("298.15", "320.00"))
+    rows = call(**review["summary_request"])["rows"]
+    assert [r["evidence"]["thermochemistry"]["temperature_kelvin"] for r in rows] == [298.15, 320, 298.15]

@@ -624,6 +624,15 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         archived = _archived_media_review(request.available_resources, candidate_sources)
         if archived:
             return archived
+    # Three outputs need not be R, P and TS. Never infer the roles from their order.
+    activation = (
+        isinstance(candidate_sources, dict) and len(candidate_sources) == 3
+        and "transition_state_irc" in plan.research_task_kinds
+        and set(plan.research_task_kinds) <= {"transition_state_irc", "thermochemistry", "quantum_output_analysis"}
+        and re.search(r"(?:两|2)个?反应物|\btwo reactants?\b", question)
+        and re.search(r"活化自由能|自由能垒|\bactivation free energy\b", question)
+        and not _new_quantum_run_requested(question)
+    )
     candidate_gap = (isinstance(candidate_sources, dict) and set(candidate_sources) == {"reactant", "product", "ts"}
                      and "transition_state_irc" in plan.research_task_kinds
                      and re.search(r"能垒|势垒|电子能差|双向|内禀反应坐标|\b(?:barriers?|irc)\b", question)
@@ -643,7 +652,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         and re.search(r"构型|构象|结构|极小值|\b(?:structures?|geometries|conformers?|minima)\b", question)
         and not _new_quantum_run_requested(question)
     )
-    local_kinds = ["transition_state_irc"] if endpoint_context else plan.research_task_kinds
+    local_kinds = ["transition_state_irc"] if endpoint_context or activation else plan.research_task_kinds
     if composite_review or (gas_reference and reference_query):
         local_kinds = ["quantum_output_analysis"]
     reaction_identity = (
@@ -660,7 +669,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         and not re.search(r"内禀反应坐标|路径|端点|两端|扫描|\b(?:irc|endpoints?|scan)\b", question)
         and not _new_quantum_run_requested(question)
     )
-    irc = saddle_review or candidate_gap or reaction_identity or ("transition_state_irc" in local_kinds and connection_query)
+    irc = activation or saddle_review or candidate_gap or reaction_identity or ("transition_state_irc" in local_kinds and connection_query)
     transfer = "fixed_geometry_review" in plan.research_task_kinds
     inventory = inventory or composite_review
     kind = (local_kinds[0] if gas_reference else
@@ -687,7 +696,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                      or len({Path(v) for v in sources.values()}) != 2 or "parameters" in scope):
         return None
     shared_irc = irc and (len(sources) == 1 or set(sources) == {"irc", "reactant", "product"})
-    if irc and not shared_irc and not candidate_gap and set(sources) != {"forward", "reverse", "reactant", "product"}:
+    if irc and not shared_irc and not activation and not candidate_gap and set(sources) != {"forward", "reverse", "reactant", "product"}:
         return None
     batch = len(sources) > 1
     if ((scan or imaginary) and batch) or (stability and len(sources) != 2):
@@ -912,7 +921,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
             return None
         unspecified_shift = True
     mixed_population = inventory and _mixed_population_inventory(question)
-    if not (stability or mixed_population or gas_reference or composite_review) and re.search(r"自由能|gibbs|free energy", question):
+    if not (stability or mixed_population or gas_reference or composite_review or activation) and re.search(r"自由能|gibbs|free energy", question):
         return None
     if batch and any(not label.strip() or len(label) > 128 for label in sources):
         return None
@@ -1221,6 +1230,23 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     if irc:
         if len({r["engine"] for r in routes.values()}) != 1 or len({Path(p) for p in sources.values()}) != len(sources):
             return None
+        if activation:
+            return {
+                "server": "visualization", "tool": "visualization_molecular_analysis",
+                "independent_sources": routes, "comparison_performed": False, "inventory_only": True,
+                "summary_request": {"operation": "output_summaries", "parameters": {
+                    "sources": list(routes.values()), "include_thermal_sources": True, "imaginary_review": True,
+                }},
+                "next_action": (
+                    "先调 summary_request 按 thermal_source 固定各段。核实两个独立反应物及计量,不要把另一构象或"
+                    "预反应复合物算作第二个反应物。核实原子、同位素和电荷守恒、自旋面、同法同介质及优化收敛。"
+                    "查 evidence.thermochemistry 的 Gibbs 总值、温度和压力,不拿 SCF 或热修正代替总值。"
+                    "仅当 A+B 各一份独立分子且条件一致时,候选差为 G(TS)-G(A)-G(B),分子数变化为 -1;"
+                    "理想气体从 1 atm 换到 1 M 时净减 RT ln(c°RT/p°),不重复校正,不代表溶剂化。"
+                    "核实完整频率、极小值无虚频、候选恰一支目标虚频,查 imaginary_review 的位移方向。"
+                    "补查双向 IRC、两端优化极小值及与目标反应物和产物的对应;缺连接性不报已验证活化自由能。"
+                ),
+            }
         if candidate_gap:
             return {
                 "server": "visualization", "tool": "visualization_molecular_analysis",
