@@ -226,6 +226,10 @@ SD 吸附物的 `mapped_adsorbate.source_ctab_atoms` 按输入顺序列出同位
 {"server":"vasp","tool":"vasp_modeling_slab_candidates","arguments":{"request_id":"cu111","source_structure":{"structure_id":"Cu","species":["Cu","Cu","Cu","Cu"],"lattice_angstrom":[[3.6,0,0],[0,3.6,0],[0,0,3.6]],"fractional_coordinates":[[0,0,0],[0,0.5,0.5],[0.5,0,0.5],[0.5,0.5,0]],"pbc":[true,true,true],"constraints":[],"atom_identity":[{"source_index":0,"parent_source_index":null,"element":"Cu","role":"unspecified","constraint_identity":"free"},{"source_index":1,"parent_source_index":null,"element":"Cu","role":"unspecified","constraint_identity":"free"},{"source_index":2,"parent_source_index":null,"element":"Cu","role":"unspecified","constraint_identity":"free"},{"source_index":3,"parent_source_index":null,"element":"Cu","role":"unspecified","constraint_identity":"free"}],"content_sha256":"690ce7bd7f56287aa8e1ead323d021d8ae4f1ae5de78908f99d79f93e884d9d9"},"miller_index":[1,1,1],"min_slab_size_angstrom":5,"min_vacuum_size_angstrom":18}}
 ```
 
+上例的 3.60 Å 是演示晶格，不是实测或收敛结果。没有母体时先查项目结构，试摆可明确使用假设晶格，正式比较前再核实来源。
+
+若要比较单个 CO 的不同起点，沿用下方 3×3×1 板层，改用 `site_kinds=["ontop","bridge","fcc","hcp"]` 和默认对称约化，先读回位点数 N，再用 `coverage_fractions=[1/N]`（传实际数值）。本例 N=4，表示每个构型放一个分子，不是 1/4 单层。候选按方位角和已枚举的位点类别组合分别做结构去重，避免把空心位并入桥位。不要叠加指定 `hollow` 与其细分类作为覆盖分母。若按 C、O 行顺序改为 O 端朝下，须将 O 放在原点、C 朝局部 +z，同时把锚点改为 1；只改锚点不会翻转分子。沿分子轴转动可能产生相同方向，查 `first_matching_azimuth_deg`。将选中候选原样交给 `vasp_recommend_task_settings.modeling_candidate`，以返回的 `application_plan.preview_parameters` 调用 `vasp_input_bundle_compile` 只读预览；这些是起始几何，不是弛豫后的稳定性排名。
+
 切面前先核对母结构的标记。快照的 `constraints` 是从 0 起算的整原子冻结行号组；母位点的每个周期副本都会被冻结，并不代表只冻底层。部分轴冻结须在切面与重定向后按最终晶格另行核对，不能把旧轴布尔值当行号或原样套用。若 `metadata.source_site_mapping=verified_replication`，每个副本有独立的 `atom_identity[].source_index`，其 `parent_source_index` 指向母位点。带标记的母结构若因原胞化无法保留一一对应，改用 `primitive=false` 重试；未标记的常规结构可保留 `unresolved` 的几何候选。裸表面全部冻结时不能直接转为结构优化。
 
 1. 选定返回的终止面，将 `candidates[i].structure` 作为 `slab`。按表面法向投影选底层，再用含约束和对应哈希的新快照。将沿分子局部 +z 的 CO 作为非周期 `adsorbate`，C、O 距离 1.14 Å，C 在原点。

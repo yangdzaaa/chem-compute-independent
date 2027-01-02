@@ -37,6 +37,14 @@ def test_copper_slab_and_co_candidate_to_input_bundle(tmp_path):
     ) as server:
         initialize_mcp(server)
 
+        for question, expected in (
+            ("吸附位点如何枚举", "vasp_modeling_adsorption_sites"),
+            ("在铜(111)上摆放 CO,哪些位点可以预览?", "vasp_modeling_adsorption_sites"),
+            ("吸附位点的投影态密度", "vasp_parse_dos"),
+        ):
+            found = call_mcp_tool(server, "chem_compute_list_tools", {"query": question}, next(ids))
+            assert found["tools"][0]["name"] == expected
+
         def run(tool, **args):
             response = call_mcp_tool(
                 server,
@@ -115,6 +123,48 @@ def test_copper_slab_and_co_candidate_to_input_bundle(tmp_path):
             fractional_coordinates=[[0, 0, 0], [0, 0, 0.114]],
             pbc=(False, False, False),
         )
+
+        # A good match for the entire Cu slab need not preserve the CO registry.
+        common = dict(
+            request_id="single-co", slab=slab["structure"], surface_supercell=[3, 3, 1],
+            distance_angstrom=1.8, orientation_anchor_index=0,
+            adsorbate=molecule.model_dump(mode="json"),
+        )
+
+        def single_co(**settings):
+            request = {**common, **settings}
+            sites = run("vasp_modeling_adsorption_sites", **request)
+            return run(
+                "vasp_modeling_adsorbate_candidates", **request,
+                coverage_fractions=[1 / sites["site_count"]],
+            )["candidates"]
+
+        kinds = ["ontop", "bridge", "fcc", "hcp"]
+        assert len(single_co()) == 4  # default: two distinct hollow geometries
+        assert len(single_co(site_kinds=["hollow", "fcc", "hcp"])) == 2
+        translated = single_co(site_kinds=["ontop"], symm_reduce=0)
+        assert len(translated) == 1
+        assert translated[0]["metadata"]["enumeration"]["equivalent_seeds_omitted"] == 8
+        for anchor in (0, 1):
+            directed = molecule.model_copy(update={
+                "fractional_coordinates": molecule.fractional_coordinates[::-1] if anchor else molecule.fractional_coordinates,
+            })
+            poses = single_co(
+                site_kinds=kinds, orientation_anchor_index=anchor,
+                adsorbate=directed.model_dump(mode="json"),
+            )
+            assert [c["metadata"]["site_ids"] for c in poses] == [[f"{k}-0"] for k in kinds]
+            for pose in poses:
+                snapshot = pose["structure"]
+                assert snapshot["species"] == ["Cu"] * 27 + ["C", "O"]
+                lattice = np.asarray(snapshot["lattice_angstrom"])
+                normal = np.cross(*lattice[:2])
+                heights = np.asarray(snapshot["fractional_coordinates"]) @ lattice @ (
+                    normal / np.linalg.norm(normal)
+                )
+                relative = heights[-2:] - heights[:-2].max()
+                assert relative[anchor] == pytest.approx(1.8)
+                assert relative[1 - anchor] == pytest.approx(2.94)
 
         def generate(source, coverages):
             return run(

@@ -483,16 +483,29 @@ def enumerate_adsorbate_candidates(
     if not candidates and last_collision is not None:
         raise last_collision
     unique_structure_ids: set[str] = set()
-    for angle in (() if request.retain_equivalent_seeds else request.azimuth_angles_deg):
-        angle_candidates = [
-            candidate
-            for candidate in candidates
-            if candidate.metadata.get("azimuth_angle_deg") == angle
-        ]
-        unique_snapshots = deduplicate_snapshots(
-            [candidate.structure for candidate in angle_candidates]
-        )
-        unique_structure_ids.update(snapshot.structure_id for snapshot in unique_snapshots)
+    if not request.retain_equivalent_seeds:
+        # A full-cell StructureMatcher fit can absorb a change of registry
+        # of a small adsorbate on a large slab. Compare like seed classes
+        # only, preserving multiplicities and the requested angle. A generic
+        # hollow and its classified counterpart share the same finder point.
+        classified = {
+            site.fractional_coordinates: site.kind
+            for site in sites if site.kind in {"fcc", "hcp"}
+        }
+        kinds = {
+            site.site_id: classified.get(site.fractional_coordinates, site.kind)
+            if site.kind == "hollow" else site.kind
+            for site in sites
+        }
+        groups: dict[tuple[float, tuple[str, ...]], list[LocalStructureSnapshot]] = {}
+        for candidate in candidates:
+            registry = tuple(sorted(kinds[key] for key in candidate.metadata["site_ids"]))
+            group = (candidate.metadata["azimuth_angle_deg"], registry)
+            groups.setdefault(group, []).append(candidate.structure)
+        for snapshots in groups.values():
+            unique_structure_ids.update(
+                snapshot.structure_id for snapshot in deduplicate_snapshots(snapshots)
+            )
     retained = [candidate for candidate in candidates if request.retain_equivalent_seeds
                 or candidate.structure.structure_id in unique_structure_ids]
     repeated = sum(

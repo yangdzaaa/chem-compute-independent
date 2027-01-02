@@ -1306,18 +1306,23 @@ def vasp_modeling_tools() -> list[ToolSpec]:
         ),
         _spec(
             "vasp_modeling_slab_candidates",
+            "按给定晶胞切出晶面与终止层, 例如从常规胞生成 Cu(111) 铜表面。先核实晶格来源。"
             "Enumerate pymatgen slab and surface termination candidates.",
             SlabModelingRequest,
             vasp_modeling_slab_candidates,
         ),
         _spec(
             "vasp_modeling_adsorption_sites",
+            "枚举吸附位置并按对称性去重: 在铜(111)上摆放 CO 前, 预览铜晶面位点(顶位、桥位和三重空心位),"
+            "核实层间堆垛再分 fcc/hcp。先用 vasp_modeling_slab_candidates 切面; 不按能量排名。"
             "Return fractional sites and expanded lattice for the requested surface supercell. fcc/hcp require registered close-packed layers.",
             AdsorbateModelingRequest,
             vasp_modeling_adsorption_sites,
         ),
         _spec(
             "vasp_modeling_adsorbate_candidates",
+            "在 Cu(111) 等表面放置分子, 按候选位点生成初始构型。CO 的 C 端或 O 端须由输入朝向及锚点指定。"
+            "单分子用 vasp_modeling_adsorption_sites 的位点数倒数作为覆盖分数。"
             "Enumerate bounded adsorbate coverage candidates and requested azimuth angles about the surface normal; output records each angle and optional adsorbate anchor atom.",
             AdsorbateModelingRequest,
             vasp_modeling_adsorbate_candidates,
