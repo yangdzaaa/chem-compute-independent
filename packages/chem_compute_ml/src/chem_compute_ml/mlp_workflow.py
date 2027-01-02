@@ -409,9 +409,14 @@ class InspectOperation(MlpInput):
         "relaxation_seed",
         "candidates_extxyz",
         "relabel_extxyz",
+        "relabel_resume",
         "neb_path",
         "neb_candidates",
-    ] = "summary"
+    ] = Field(default="summary", description=(
+        "For a plan_relabel or bound import_aimd receipt use relabel_resume. "
+        "Check other branches, supply a new budget to plan_inputs and only pass "
+        "retry_feedback_for_review as retry_feedback after confirming release."
+    ))
     offset: Annotated[int, Field(strict=True, ge=0)] = 0
     limit: Annotated[int, Field(strict=True, ge=1, le=128)] = 20
     dataset_split: Literal["train", "validation", "test"] | None = None
@@ -1923,8 +1928,13 @@ def run_mlp_workflow(arguments, *, project: Path):
                     return result
                 if force_handoff:
                     result["applied_force_handoff"] = force_handoff
+                links = {}
+                if isinstance(operation, PlanOperation):
+                    links["relabel_plan"] = operation.model_dump(mode="json", exclude_none=True)
+                elif isinstance(operation, AimdOperation) and operation.feedback_plan:
+                    links["feedback_plan"] = operation.feedback_plan.model_dump(mode="json")
                 raw = _receipt_bytes(
-                    result, operation=name, request_sha256=request_sha, runtime_versions=runtime
+                    result, operation=name, request_sha256=request_sha, runtime_versions=runtime, **links
                 )
                 if len(raw) > MAX_ARTIFACT_BYTES:
                     raise MlpError("mlp_result_byte_budget_exceeded")
@@ -2258,6 +2268,56 @@ def _review_relaxations(project, scope, request):
     )
 
 
+def _relabel_resume(project, scope, receipt, envelope, result):
+    """Reopen just the pinned branch. Never discover siblings by directory order."""
+    plan_ref = receipt
+    feedback = None
+    if envelope["operation"] == "import_aimd":
+        if not envelope.get("feedback_plan"):
+            raise MlpError("mlp_relabel_history_unavailable")
+        feedback = receipt
+        plan_ref = FileRef.model_validate(envelope["feedback_plan"])
+        envelope = _decode(_read_ref(project, scope, plan_ref))
+        parent = _result_envelope(envelope, "plan_relabel")
+        if digest(parent["manifest"]) != result.get("feedback_manifest_sha256"):
+            raise MlpError("aimd_previous_feedback_plan_mismatch")
+    elif envelope["operation"] != "plan_relabel":
+        raise MlpError("mlp_detail_unavailable", "relabel_resume")
+    if not envelope.get("relabel_plan"):
+        raise MlpError("mlp_relabel_history_unavailable")
+    plan = PlanOperation.model_validate(envelope["relabel_plan"])
+    history = list(dict.fromkeys((*plan.previous_plans, plan_ref)))
+    labels = list(plan.known_labels)
+    if plan.retry_feedback:
+        # Previous retries also carried accepted frames, even when the new
+        # feedback contains only failures.
+        labels.append(plan.retry_feedback)
+    if feedback:
+        # Preserve even an all-failed return as an inspectable pin. Its empty
+        # frames array excludes no geometry and never releases a reservation.
+        labels.append(feedback)
+    inputs = plan.model_dump(mode="json", exclude_none=True, exclude={"retry_feedback"})
+    inputs["previous_plans"] = [ref.model_dump(mode="json") for ref in history]
+    inputs["known_labels"] = [ref.model_dump(mode="json") for ref in dict.fromkeys(labels)]
+    # Check pins and existing request bounds before suggesting the handoff;
+    # do not silently drop reservations to fit the history window.
+    next_plan = PlanOperation.model_validate(inputs)
+    _read_sources(project, scope, next_plan)
+    inputs.pop("budget")
+    return {
+        "plan_inputs": inputs,
+        "budget_required": True,
+        "scope": "pinned_branch_only_check_other_plans_and_returns_separately",
+        "prior_cost_is_payment": False,
+        "feedback_plan": plan_ref.model_dump(mode="json"),
+        "prior_retry_feedback": plan.retry_feedback.model_dump(mode="json") if plan.retry_feedback else None,
+        "retry_feedback_for_review": (
+            feedback.model_dump(mode="json") if feedback and (result["rejected"] or result["missing_frame_ids"])
+            else None
+        ),
+    }
+
+
 def inspect_mlp_workflow(arguments, *, project: Path):
     try:
         started = perf_counter()
@@ -2297,6 +2357,8 @@ def inspect_mlp_workflow(arguments, *, project: Path):
         section = request.section
         if section == "summary":
             value = _summary(result)
+        elif section == "relabel_resume":
+            value = _relabel_resume(project, scope, request.receipt, envelope, result)
         elif section == "relaxation_seed":
             if envelope["operation"] != "relax":
                 raise MlpError("mlp_detail_unavailable", section)

@@ -96,10 +96,25 @@ def test_mixed_single_points_and_outstanding_retry(tmp_path: Path) -> None:
         # A failure of the retry itself releases its own reservation, not a sibling's.
         failed = ml(dict(request, feedback_plan=queued, bindings=bindings[1:],
                          single_point_feedback=dict(feedback, labels=files[1:])))
-        again = ml(dict(retry, previous_plans=[first, queued], retry_feedback=failed["receipt"]))
+        def resume(receipt: JsonDict) -> JsonDict:
+            return ml(dict(operation="inspect", receipt=receipt, section="relabel_resume"))
+
+        reopened = resume(failed["receipt"])["value"]
+        inputs = reopened["plan_inputs"]
+        assert inputs["previous_plans"] == [first, queued]
+        assert inputs["known_labels"] == [pending["receipt"], failed["receipt"]]
+        assert inputs["segments"] == [segment] and "budget" not in inputs and "retry_feedback" not in inputs
+        assert ml(dict(inputs, budget=budget))["manifest"]["planned_cost"] == 0
+        assert reopened["retry_feedback_for_review"] == failed["receipt"]
+        again = ml(dict(inputs, budget=budget, retry_feedback=reopened["retry_feedback_for_review"]))
         assert again["manifest"]["retry_feedback_counts"]["selected_from_rejected"] == 1
         fixed = _source(tmp_path / "fixed.json", dict(labels[1], scf_status="converged", artifact_sha256="c"*64))
         done = ml(dict(request, previous_import=pending["receipt"], bindings=bindings[1:],
                        single_point_feedback=dict(feedback, labels=[fixed])))
         assert done["status"] == "ok" and done["frames_count"] == 2
         assert ml(dict(retry, retry_feedback=done["receipt"]))["manifest"]["planned_cost"] == 0
+        resumed = resume(again["receipt"])["value"]["plan_inputs"]
+        assert resumed["previous_plans"] == [first, queued, again["receipt"]]
+        assert ml(dict(resumed, budget=budget))["manifest"]["planned_cost"] == 0
+        Path(queued["path"]).write_bytes(b"replaced")
+        assert resume(again["receipt"])["code"] == "mlp_source_digest_mismatch"
