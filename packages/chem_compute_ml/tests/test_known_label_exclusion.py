@@ -305,3 +305,30 @@ def test_recovery_checks_original_sources(tmp_path, source):
     Path(path).write_bytes(Path(path).read_bytes() + b"changed")
     with pytest.raises(ValueError):
         ml.validate_ml_candidate_prediction_receipt(receipt)
+
+
+def test_prospective_guard_checks_original_import_even_outside_declared_score_columns(tmp_path):
+    from chem_compute_ml.candidate_predictions import check_prospective_pool
+
+    request, payload, _ = case(tmp_path)
+    rows = _rows(request)
+    for i, row in enumerate(rows):
+        row.update(parent_ref=f"p{i}", material_id=f"m{i}", rotation_group=f"r{i}", element="Cu")
+    _pool(request, payload, tmp_path, rows)
+    receipt = FIXTURE["import_candidates"](request)
+    assert receipt.request.candidate_pool_ref == "pool.fixture"
+    assert "rotation_group" not in receipt.candidate_scores[0].identity_refs
+    records = [
+        dict(sample_id=r["candidate_ref"], parent_id=r["parent_ref"], material_id=r["material_id"],
+             rotation_group=r["rotation_group"], element=r["element"]) for r in reversed(rows)
+    ]
+    check_prospective_pool(receipt.request, records)
+    with pytest.raises(ValueError, match="exact_imported_candidate_pool"):
+        check_prospective_pool(receipt.request, records[:1])
+    with pytest.raises(ValueError, match=r"identity_mismatch:candidate\.B:rotation_group"):
+        check_prospective_pool(receipt.request, [dict(records[0], rotation_group="blind"), records[1]])
+    for row in rows:
+        del row["rotation_group"]
+    _pool(request, payload, tmp_path, rows)
+    with pytest.raises(ValueError, match=r"missing_pool_identity:.*:rotation_group"):
+        check_prospective_pool(FIXTURE["import_candidates"](request).request, records)

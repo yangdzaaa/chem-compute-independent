@@ -411,6 +411,27 @@ def _candidate_pool(request: Any, snapshot: DatasetSnapshot) -> dict[str, dict[s
     return pool
 
 
+def check_prospective_pool(request: MlCandidatePredictionRequest, records: list[dict[str, Any]]) -> None:
+    """Join on exact IDs against the pinned raw CSV, not just the chosen identity_columns."""
+    pool = _candidate_pool(request, request.evaluation_receipt.request.dataset_snapshot)
+    if pool.keys() != {r["sample_id"] for r in records} or len(pool) != len(records):
+        raise ValueError("prospective_guard_requires_exact_imported_candidate_pool")
+    for record in records:
+        key = record["sample_id"]
+        row = pool[key]
+        if not candidate_parent(row) or candidate_parent(row) != record["parent_id"]:
+            raise ValueError(f"prospective_guard_check_pool_parent_id_or_parent_ref:{key}")
+        for field in ("material_id", "rotation_group", "element", "sample_id", "selection_basis",
+                      "task_id", "source_sha256", "structure_sha256"):
+            value = row.get(field) or None
+            if field in ("sample_id", "selection_basis") and field not in row:
+                continue  # candidate_ref is the key; predeclaration can come from the review.
+            if field in ("material_id", "rotation_group", "element") and not value:
+                raise ValueError(f"prospective_guard_missing_pool_identity:{key}:{field}")
+            if value != record.get(field):
+                raise ValueError(f"prospective_guard_pool_identity_mismatch:{key}:{field}")
+
+
 def _candidate_prediction_context(
     request: Any, evaluation: MlPredictionEvaluationReceipt
 ) -> dict[str, Any]:

@@ -136,7 +136,7 @@ def prospective_exclusions(
         row = pool[key]
         parent = row["parent_id"]
         if parent != budget.candidates[key].parent_ref or parent != candidate_parent(score):
-            raise ValueError("prospective_guard_parent_mismatch")
+            raise ValueError(f"prospective_guard_parent_mismatch:{key}:check_cost_and_score_parent_ref")
         for source in (score, score.get("identity_refs")):
             if isinstance(source, dict) and any(
                 k in source and source[k] != row.get(k) for k in (

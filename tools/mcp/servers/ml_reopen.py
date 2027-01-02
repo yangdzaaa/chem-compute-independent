@@ -9,6 +9,7 @@ from typing import Annotated, Literal
 
 from chem_compute_core.runtime_support import JsonDict
 from chem_compute_ml.active_learning import MlActiveLearningBridgeRequest
+from chem_compute_ml.candidate_predictions import check_prospective_pool
 from chem_compute_ml.electronic_table import project_table
 from chem_compute_ml.grouped_csv import (
     MAX_TABLE_BYTES,
@@ -240,6 +241,7 @@ class ProspectiveGuard(SavedRegression):
     scope: Literal["out_of_fold", "independent_test"]
     source_table: JoinedCsv | None = None
     prospective_candidates: ProspectiveCsv
+    review_ref: str | None = Field(default=None, pattern="^[0-9a-f]{64}$")
 
 
 class GroupedParity(SavedRegression):
@@ -350,6 +352,7 @@ def parity_report(project: Path, request: JsonDict) -> JsonDict:
             review["prospective_guard"] = options.model_dump(
                 include=set(ProspectiveGuard.model_fields), exclude_none=True,
             )
+            review["prospective_guard"]["review_ref"] = review["candidate_pool_ref"]
     return report
 
 
@@ -360,20 +363,31 @@ def protect_prospective_round(
     from chem_compute_ml.round_budget import prospective_exclusions
 
     guard = ProspectiveGuard.model_validate(pins)
-    review = parity_report(project, dict(operation="grouped_parity_v1", **guard.model_dump()))["prospective_review"]
-    if not request.round_budget or request.candidate_pool_ref != review["candidate_pool_ref"]:
+    options = guard.model_dump(exclude={"review_ref"})
+    review = parity_report(project, dict(operation="grouped_parity_v1", **options))["prospective_review"]
+    # Imported predictions already pin their original pool reference. Never
+    # rewrite it or the prediction file to insert a later family-review digest.
+    imported = request.candidate_predictions
+    if guard.review_ref and guard.review_ref != review["candidate_pool_ref"]:
+        raise ValueError("prospective_guard_stale_review_ref:refresh_grouped_parity_v1")
+    expected = guard.review_ref if imported and guard.review_ref else request.candidate_pool_ref
+    if not request.round_budget or expected != review["candidate_pool_ref"]:
         raise ValueError("prospective_guard_requires_budget_and_matching_review_candidate_pool_ref")
     scores = request.benchmark_payload.get("candidate_scores")
     held = set()
-    if imported := request.candidate_predictions:
+    if imported:
+        check_prospective_pool(imported.request, review["records"])
         scores = [row.model_dump() for row in imported.candidate_scores]
         held = {key for key, reason in imported.eligibility_exclusions.items() if reason == "held_out"}
     excluded = prospective_exclusions(request.round_budget, review["records"], scores, held)
     budget = request.round_budget.model_copy(update={"exclude_candidates": excluded})
     return request.model_copy(update={
         "round_budget": budget,
-        "source_refs": [*request.source_refs, f"prospective_regression:{guard.expected_file_sha256}",
-                        f"prospective_pool:{guard.prospective_candidates.expected_file_sha256}"],
+        "source_refs": [
+            *request.source_refs, f"prospective_review:{expected}",
+            f"prospective_regression:{guard.expected_file_sha256}",
+            f"prospective_pool:{guard.prospective_candidates.expected_file_sha256}",
+        ],
     })
 
 
