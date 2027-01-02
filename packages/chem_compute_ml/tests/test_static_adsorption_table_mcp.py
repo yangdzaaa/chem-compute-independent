@@ -431,3 +431,8 @@ def test_same_clean_slab_on_equivalent_mesh_is_not_a_new_group(
     request["expected_file_sha256"] = sha256(table.read_bytes()).hexdigest()
     report = ml(request)["receipt"]
     assert report["independent_groups"] == 4 and len(report["regression_request"]["rows"]) == 5
+    support = report["substrate_audit"]["element_holdout"]
+    assert support["status"] == "insufficient"
+    assert support["sample_groups"]["Cu"] == [["003", "004"]]
+    assert support["missing_groups_by_element"] == {"Cu": 1, "Fe": 1, "Co": 1, "Ni": 1}
+    assert any("rotation_group" in reason for reason in support["issues"])

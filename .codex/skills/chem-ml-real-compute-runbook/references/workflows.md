@@ -441,7 +441,12 @@ CSV 必须含 rotation_group，task_id 对应已核对的 slab_adsorbate。多�
   同一物理空基底上的多个位点不能算独立母体。不同构型保留各自 sample_id、任务和原始证据，
   共享 material_id 和 parent_id；Γ 与等效 Monkhorst 网格、不同 DOS 输出选项都不会制造新母体。
   不同位点类型仍按 site_label 分批，不为成表改名。检验已知金属内的位点预测与新金属外推是不同问题。
-  若要检验新金属，确认真实母体及 rotation_group 后用 leave_out_by=element 整组留出；
+  问“能否用于新金属”时，先检查三份 XML、计量和位点，再看 substrate_audit.element_holdout。
+  sample_groups 用训练入口相同的关联规则列出每种元素的独立组；先核实 issues 和 unknown_element_samples，
+  再看 missing_element_categories 和 missing_groups_by_element。当前 grouped_regression_v1 的
+  leave_out_by=element 要求至少两种元素，每种至少两个独立组；同基底多算位点无法补足。
+  这只是分组要求，不是精度保证。group_counts_only 或已有 regression_request 都不代表已训练或验证通过。
+  确认真实母体及 rotation_group 后，若计划检验新金属，用 leave_out_by=element 且 folds 省略或等于元素数整组留出；
   只有一种金属时不能验证该目标。已有拆分时用 metal_split_csv 复核，formula 填 clean_formula。
   单独导出的 CSV 不替代源 XML、位点或参照证据。若某行身份或计量不符，不得只删错误字段；
   保留原档，另用样本一致的 CSV 子集和 samples 重审合格行。缺证据的行回上游核验。

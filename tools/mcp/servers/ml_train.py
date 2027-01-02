@@ -327,8 +327,8 @@ def tools() -> list[ToolSpec]:
         ToolSpec(
             name="ml_train_evaluate_predictions",
             description=(
-                "CHON 吸附能预测: sparse_multiobjective_v1 按金属分组,查 element_transfer。按预算补算。 "
-                "已有模型 predict_grouped_v1 artifact={receipt_path,expected_file_sha256}。grouped_parity_v1。 "
+                "CHON吸附能预测 sparse_multiobjective_v1 按金属分组查element_transfer、预算补算。静态吸附表 adsorption_table_v1。"
+                "已有模型 predict_grouped_v1 receipt_path。grouped_parity_v1。 artifact={receipt_path,expected_file_sha256}。 "
                 "分组留出图用 grouped_parity_v1。 "
                 "稀疏多目标加 layer。预测需 expected_sha256、features、candidates。归档公式配具名带单位 CSV 可省 features。 "
                 "预测两行或整表均可重开模型不重训。对已保存的随机森林仅在指定 local_sample_ids 时计算局部解释。"
@@ -388,7 +388,9 @@ def tools() -> list[ToolSpec]:
                 "For half H2 set isolated_coefficient={numerator:1,denominator:2}; delta is eV per adsorbed cell. "
                 "Default fixed_cell or per_material with in_plane_axes_1based; unstrained_clean by material "
                 "is needed only for matched-strain regression in per_material mode. Review CSV and "
-                "regression_request for grouped_regression_v1; no training or activity inference."
+                "regression_request for grouped_regression_v1; no training or activity inference. "
+                "Check substrate_audit.element_holdout for independent groups and missing support before "
+                "attempting leave_out_by=element. A request is not evidence of new-metal accuracy."
                 " For request preparation only, adsorption_table_v1 with frozen_slab, species, features, CSV "
                 "and reviewed_samples keyed by sample ID (receipt_path, expected_file_sha256, atoms_1based, "
                 "facet, site_label, coverage_ml) reuses explicit vasp_real_adsorption_qualify reference reviews, "

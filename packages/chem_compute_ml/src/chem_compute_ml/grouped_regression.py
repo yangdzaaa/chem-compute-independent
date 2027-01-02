@@ -571,6 +571,41 @@ def label_provenance(batch):
     )
 
 
+MIN_CATEGORY_GROUPS = 2
+
+
+def element_holdout_support(rows: list[Sample], groups: list[int]) -> JsonDict:
+    """Structural prerequisites only; share grouping and category rules with leave-one-element-out."""
+    members: dict[str, dict[int, list[str]]] = {}
+    unknown = []
+    for row, group in zip(rows, groups, strict=True):
+        if not row.element:
+            unknown.append(row.sample_id)
+        else:
+            members.setdefault(row.element, {}).setdefault(group, []).append(row.sample_id)
+    missing = {k: MIN_CATEGORY_GROUPS - len(v) for k, v in members.items() if len(v) < MIN_CATEGORY_GROUPS}
+    issues = []
+    try:
+        _check_groups(rows, "element")
+    except ValueError as exc:
+        issues.append(str(exc))
+    except ImportError:
+        issues.append("ase_required_for_element_split")
+    if len(members) < 2:
+        issues.append("insufficient_element_categories")
+    if missing:
+        issues.append("insufficient_independent_groups_per_element")
+    return dict(
+        status="insufficient" if issues else "group_counts_only", issues=issues,
+        sample_groups={k: list(v.values()) for k, v in members.items()}, unknown_element_samples=unknown,
+        missing_groups_by_element=missing, missing_element_categories=max(0, 2 - len(members)),
+        minimum_groups_per_element=MIN_CATEGORY_GROUPS,
+        scope="Current grouped_regression_v1 leave_out_by=element prerequisites, not a fit or validation. "
+              "Verify source and site identities first. Count independent parent groups, not sites or aliases. "
+              "Hold all sites of each element together; site interpolation cannot validate unseen metals.",
+    )
+
+
 def _cv_splits(batch, rows, groups):
     from sklearn.model_selection import GroupKFold, LeaveOneGroupOut
 
@@ -595,9 +630,9 @@ def _cv_splits(batch, rows, groups):
             raise ValueError("insufficient independent groups for " + batch.leave_out_by)
         return LeaveOneGroupOut().split(rows, groups=categories)
     for category, ids in counts.items():
-        if len(ids) < 2:
+        if len(ids) < MIN_CATEGORY_GROUPS:
             raise ValueError(
-                f"insufficient independent groups for {batch.leave_out_by}={category}: {len(ids)}; require 2"
+                f"insufficient independent groups for {batch.leave_out_by}={category}: {len(ids)}; require {MIN_CATEGORY_GROUPS}"
             )
     return LeaveOneGroupOut().split(rows, groups=categories)
 

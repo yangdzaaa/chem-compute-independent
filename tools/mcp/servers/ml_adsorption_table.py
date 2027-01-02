@@ -12,7 +12,12 @@ from typing import Annotated, Any, Literal
 from chem_compute_core.runtime_support import JsonDict
 from chem_compute_ml.candidate_eligibility import ExactIdentifier, is_identifier
 from chem_compute_ml.grouped_csv import MAX_TABLE_BYTES, CsvReference, _parse
-from chem_compute_ml.grouped_regression import Column, GroupedRegression, Sample
+from chem_compute_ml.grouped_regression import (
+    Column,
+    GroupedRegression,
+    Sample,
+    element_holdout_support,
+)
 from chem_compute_ml.matrix_regression import digest
 from chem_compute_ml.split_calibration import components
 from pydantic import BaseModel, ConfigDict, Field
@@ -480,7 +485,8 @@ def adsorption_table(
             label_evidence=dict(kind="dft", method=target["source"], unit=target["unit"],
                                 artifact_sha256=export["sha256"], observation_id=sample["sample_id"]),
         )
-    groups = components([Sample.model_validate(row) for row in train])
+    samples = [Sample.model_validate(row) for row in train]
+    groups = components(samples)
     request = None
     reason = None
     if axes and not strains:
@@ -496,6 +502,7 @@ def adsorption_table(
     return dict(
         equivalent_slab_grids=equivalent_grids,
         substrate_audit=dict(
+            element_holdout=element_holdout_support(samples, groups),
             by_sample=substrate_rows, unary_elements=sorted(materials_by_element),
             fragmented_material_ids={k: sorted(v) for k, v in materials_by_element.items() if len(v) > 1},
             adsorbate_formula=_cell_formula(spec.species), isolated_formula=_cell_formula(gas["symbols"]),
