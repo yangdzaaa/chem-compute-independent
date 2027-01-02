@@ -256,6 +256,39 @@ def electronic_checks(
     return checks
 
 
+def _dft_convergence_issue(dft, endpoint):
+    """A converged SCF at a fixed geometry is not evidence of a relaxed basin."""
+    # Accept the existing flat frame and VASP review/parse convergence records.
+    # A generic converged=True cannot override a more specific failed check.
+    ionic = []
+    has_electronic = False
+    for source, electronic_key, ionic_key in (
+        (dft, "electronic_converged", "ionic_converged"),
+        (dft.get("numerical_convergence", {}), "electronic", "ionic"),
+        (dft.get("convergence_summary", {}), "electronic_converged", "ionic_converged"),
+    ):
+        if not isinstance(source, Mapping) or source.get(electronic_key, True) is not True:
+            return "unconfirmed_dft_settings_or_convergence"
+        has_electronic |= electronic_key in source
+        if ionic_key in source:
+            ionic.append(source[ionic_key])
+    if not endpoint:
+        return None
+    modes = {str(dft[k]).strip().lower().replace("-", "_")
+             for k in ("stage", "calculation", "calculation_type", "run_type", "task_type") if k in dft}
+    if modes & {"static", "single_point", "single_point_energy", "scf"} or dft.get("single_point") is True:
+        return "dft_single_point_not_endpoint"
+    if "optimizer_converged" in dft or "optimizer_steps" in dft:
+        ionic.append(dft.get("optimizer_converged"))
+    if "optimization_converged" in dft:
+        ionic.append(dft["optimization_converged"])
+    # Preserve legacy independent endpoint declarations without run metadata.
+    needs_ionic = has_electronic or modes & {"relax", "vc_relax", "relaxation", "optimization"}
+    if any(value is not True for value in ionic) or (not ionic and needs_ionic):
+        return "unverified_dft_endpoint_convergence"
+    return None
+
+
 def frame_state_issue(
     ml: Mapping[str, object], dft: Mapping[str, object], *, require_metadata: bool = True,
     endpoint: bool = False,
@@ -282,6 +315,8 @@ def frame_state_issue(
     for field, status in checks.items():
         if status in ("invalid", "mismatched"):
             return status + "_" + field
+    if issue := _dft_convergence_issue(dft, endpoint):
+        return issue
     # A stopped MLIP trajectory still describes a geometry and can supply
     # same-frame forces. It cannot attest to the optimized endpoint.
     if endpoint and ("optimizer_steps" in ml or "optimizer_converged" in ml) and ml.get("optimizer_converged") is not True:
@@ -304,6 +339,7 @@ def withhold_endpoint_scores(metrics):
 
 def descriptive_comparison(issue, dft):
     return issue in {
+        "dft_single_point_not_endpoint", "unverified_dft_endpoint_convergence",
         "unverified_ml_endpoint_convergence", "unverified_boundary",
         "unverified_magnetic_state", "unverified_charge", "reference_observation_only",
         "unverified_multiplicity", "unverified_external_field", "unverified_special_electronic_state",

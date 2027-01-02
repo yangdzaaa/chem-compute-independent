@@ -2719,3 +2719,51 @@ def test_matrix_does_not_turn_method_controls_into_weight_votes(monkeypatch):
     mixed = evaluate(control, model, anonymous, unknown, calibration=plan)
     assert mixed["calibration"] == evaluate(model, calibration=plan)["calibration"]
     assert mixed["frames"][0]["groups"]["all"]["component_rmse"] > 1
+
+
+@pytest.mark.parametrize(("evidence", "reason"), [
+    (dict(stage="static", numerical_convergence=dict(electronic=True, ionic=True)), "dft_single_point_not_endpoint"),
+    (dict(calculation="scf"), "dft_single_point_not_endpoint"),
+    (dict(optimizer_steps=10), "unverified_dft_endpoint_convergence"),
+    (dict(optimization_converged=False), "unverified_dft_endpoint_convergence"),
+    (dict(electronic_converged=True), "unverified_dft_endpoint_convergence"),
+    (dict(optimizer_converged=False), "unverified_dft_endpoint_convergence"),
+    (dict(stage="relax", electronic_converged=True, ionic_converged=False), "unverified_dft_endpoint_convergence"),
+    (dict(numerical_convergence=dict(electronic=True, ionic=False)), "unverified_dft_endpoint_convergence"),
+    (dict(ionic_converged=True, convergence_summary=dict(ionic_converged=False)), "unverified_dft_endpoint_convergence"),
+])
+def test_dft_endpoint_requires_relaxation_not_just_scf(call, evidence, reason):
+    from chem_compute_ml.dft_validation import validate_predictions
+
+    row = batch()["aligned_frames"][0]
+    row.update(endpoint=True, stable_substrate=[0])
+    row["ml"].update(site="top", dissociated=False, dft_settings_hash="pbe", dft_single_point_ev=1.)
+    row["dft"].update(independent_label=True, site="bridge", dissociated=True, **evidence)
+    good = batch()["aligned_frames"][2]
+    good.update(endpoint=True, stable_substrate=[0])
+    good["ml"].update(site="top", dissociated=False)
+    good["dft"].update(independent_label=True, site="top", dissociated=False, stage="relax",
+                       numerical_convergence=dict(electronic=True, ionic=True))
+    control = deepcopy(row)
+    control["ml"].update(method_kind="tight_binding", method="GFN2-xTB")
+    report = validate_predictions({"frames": [row, control, good]})
+    for metric in ("site_correct", "dissociated_correct"):
+        assert report["independent_endpoints"][metric] == dict(n=1, accuracy=1.)
+    for frame in report["frames"][:2] + call(dict(result_rows=[], aligned_frames=[row]))["aligned"]["frames"]:
+        assert frame["reason"] == reason and frame["status"] == "geometry_only"
+        assert frame["site_correct"] is frame["dissociated_correct"] is frame["dft_relaxation_drop_ev"] is None
+        assert "rmsd_angstrom" in frame
+    row["endpoint"] = False
+    assert "groups" in validate_predictions({"frames": [row]})["frames"][0]
+    assert "groups" in call(dict(result_rows=[], aligned_frames=[row]))["aligned"]["frames"][0]
+
+
+def test_explicit_failed_scf_overrides_generic_convergence_for_same_frame():
+    from chem_compute_ml.dft_validation import validate_predictions
+
+    row = batch()["aligned_frames"][0]
+    row["dft"].update(numerical_convergence=dict(electronic=False, ionic=True))
+    frame = validate_predictions({"frames": [row]})["frames"][0]
+    assert frame["status"] == "not_evaluated"
+    assert frame["reason"] == "unconfirmed_dft_settings_or_convergence"
+    assert "groups" not in frame
