@@ -586,3 +586,70 @@ def test_archived_production_temperature_receipt_and_rdf_clock(tmp_path, monkeyp
     monkeypatch.setattr(openmm_thermo, "summarize", unexpected)
     with pytest.raises(ValueError, match="unexpected internal failure"):
         check_block("lineage_mismatch")
+
+
+def test_interim_temperature_windows_require_whole_pinned_prefix(tmp_path):
+    from chem_compute_md.openmm_thermo import FIELDS, OpenMMReceiptError, summarize, thermo_inputs
+
+    protocol = _inputs(tmp_path)["protocol"] | dict(
+        temperature_k=300.0, nvt_steps=2, npt_steps=2, barostat_interval=1,
+        dt_ps=0.001, production_steps=12, segment_steps=4, output_stride=2,
+    )
+    identity = dict(seed=8, protocol=protocol)
+    base = tmp_path / "seed-8"
+    warm = base / "equilibrated"
+    warm.mkdir(parents=True)
+    parent = initial = "1"*64
+    (warm / "record.json").write_text(json.dumps(dict(
+        identity=identity, start_step=None, end_step=4, files={"state.chk": initial},
+    )))
+    segments = []
+    for end in (8, 12):
+        directory = base / f"production-{end:09}"
+        directory.mkdir()
+        trace = ("\t".join(FIELDS) + "\n" + "".join(
+            f"{i}\t{i/1000}\t-2\t{i}\t1\t2\n" for i in (end-2, end)
+        )).encode()
+        (directory / "thermo.tsv").write_bytes(trace)
+        files = {"thermo.tsv": hashlib.sha256(trace).hexdigest(),
+                 "trajectory.trr": f"{end:064x}", "state.chk": f"{end+1:064x}"}
+        segment = dict(identity=identity, start_step=end-4, end_step=end,
+                       parent_checkpoint_sha256=parent, files=files)
+        segments.append(segment)
+        (directory / "record.json").write_text(json.dumps(segment))
+        parent = files["state.chk"]
+    run = dict(
+        seed=8, input_identity=identity, checkpoint_chain=dict(equilibrated_sha256=initial),
+        segments=segments, temperature=dict(degrees_of_freedom=2, kelvin_per_kinetic_kj_mol=2.0),
+    )
+    receipt = thermo_inputs(tmp_path, [run])["openmm_production"] | dict(progress_end_step=12)
+
+    def read(start, stop, pin=receipt, **kwargs):
+        return summarize(tmp_path.joinpath, pin, "temperature_k", window=[start, stop], **kwargs)
+
+    result = read(.008, .010)
+    assert not result["production_complete"] and result["target_end_step"] == 16
+    row, = result["replicas"]
+    assert row["target_temperature_k"] == 300 and row["mean"] == 18
+    assert row["step_range"] == [8, 10] and row["row_count"] == 2
+    assert [s["step_range"] for s in row["selected_segments"]] == [[8, 8], [10, 10]]
+    assert row["sampling_diagnostics"]["reason"] == "too_few_samples"
+    late, = read(.010, .012)["replicas"]
+    assert late["mean"] == 22 and late["selected_segments"][0]["segment_index"] == 1
+    with pytest.raises(OpenMMReceiptError, match="read-only"):
+        read(.006, .008, destination=tmp_path / "report")
+    for times in ((.014, .016), (.007, .010), (.008, .014)):
+        with pytest.raises(OpenMMReceiptError, match="saved samples"):
+            read(*times)
+    with pytest.raises(OpenMMReceiptError, match="manifest"):
+        read(.006, .008, receipt | dict(progress_end_step=8))
+    for end in (8, 12):
+        path = base / f"production-{end:09}" / "thermo.tsv"
+        data = path.read_bytes()
+        path.unlink()
+        with pytest.raises(OpenMMReceiptError, match="Missing production"):
+            read(.010, .012)
+        path.write_bytes(data.replace(b"-2", b"-3"))
+        with pytest.raises(OpenMMReceiptError, match="digest mismatch"):
+            read(.006, .008)
+        path.write_bytes(data)

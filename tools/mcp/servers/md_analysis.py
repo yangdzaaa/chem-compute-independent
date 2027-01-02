@@ -759,7 +759,7 @@ def tools() -> list[ToolSpec]:
                         "thermo_inputs":seed_energy,
                     },required=["seed","status","missing_terms"]),"description":"Copy GROMACS collect thermo_results unchanged, with local project path and column Temperature, Pressure, Density or Volume. Compare native seed traces, reporting exclusions. No pooling."},
                     "thermo_window_origin":{"enum":["absolute","first_retained"],"description":"Only with thermo_window_ps. Default absolute; first_retained measures ps from each run's first archived selected observation, not an equilibration estimate."},
-                    "thermo_window_ps":{**edges,"minItems":2,"maxItems":2,"description":"With thermo_saved pointing to pinned manifest.json files rather than analysis.json. Recompute each mean and diagnostics over this closed ps interval (absolute by default) using archived CSVs, without reintroducing discarded rows or interpolating. OpenMM may also select another archived comparison column."},
+                    "thermo_window_ps":{**edges,"minItems":2,"maxItems":2,"description":"OpenMM progress_thermo_inputs: two saved absolute ps endpoints, read-only temperature. Otherwise use thermo_saved pointing to pinned manifest.json files rather than analysis.json. Recompute each mean and diagnostics over this closed ps interval (absolute by default) using archived CSVs, without reintroducing discarded rows or interpolating. OpenMM may also select another archived comparison column."},
                     "thermo_saved":{"type":"array","minItems":2,"maxItems":6,
                         "items":object_schema({
                             "label":{"type":"string","pattern":"^[a-zA-Z0-9][a-zA-Z0-9._-]{0,11}$"},
@@ -769,6 +769,7 @@ def tools() -> list[ToolSpec]:
                     "openmm_production": openmm_receipt | {
                         "properties": {
                             **openmm_receipt["properties"],
+                            "progress_end_step":{"type":"integer","minimum":1,"description":"Only from progress_thermo_inputs on a verified incomplete OpenMM run. Read-only."},
                             "extension_history": {"type":"array","minItems":1,"maxItems":254,
                                 "items":object_schema({"output_dir":{"type":"string","minLength":1},"checkpoint_sha256":digest},
                                     required=["output_dir","checkpoint_sha256"]),
@@ -1856,7 +1857,8 @@ def md_analysis_energy_table(arguments: JsonDict) -> JsonDict:
         raise ValueError("choose one thermo engine")
     if "thermo_window_origin" in arguments and "thermo_window_ps" not in arguments:
         raise ValueError("thermo_window_origin requires thermo_window_ps")
-    if "thermo_window_ps" in arguments and "thermo_saved" not in arguments:
+    progress = "progress_end_step" in arguments.get("openmm_production", {})
+    if "thermo_window_ps" in arguments and "thermo_saved" not in arguments and not progress:
         raise ValueError("thermo_window_ps requires saved thermo manifests")
     production = bool(engines)
     if bool(report) != arguments.get("execute", False) or (report and not production):
@@ -1908,6 +1910,12 @@ def md_analysis_energy_table(arguments: JsonDict) -> JsonDict:
             if "parent_output_dir" in receipt:
                 parent = _project_paths(receipt["parent_output_dir"])
             try:
+                if progress and (arguments.get("thermo_window_origin", "absolute") != "absolute"
+                                 or "production_start_ps" in arguments):
+                    raise OpenMMReceiptError(
+                        "progress_scope", "Interim temperature requires absolute simulation times.",
+                        "Pass progress_thermo_inputs and only thermo_window_ps to select a window.",
+                    )
                 history = [_project_paths(link["output_dir"]) for link in receipt.get("extension_history", [])]
                 roots = [paths.root, *(h.root for h in history)]
                 if parent:
@@ -1925,7 +1933,7 @@ def md_analysis_energy_table(arguments: JsonDict) -> JsonDict:
                 result = summarize(
                     paths.file, receipt, column, arguments.get("production_start_ps", 0),
                     destination=destination, parent_file=parent.file if parent else None,
-                    history_files=tuple(h.file for h in history),
+                    history_files=tuple(h.file for h in history), window=arguments.get("thermo_window_ps"),
                 )
             except OpenMMReceiptError as error:
                 return md_boundary_payload({

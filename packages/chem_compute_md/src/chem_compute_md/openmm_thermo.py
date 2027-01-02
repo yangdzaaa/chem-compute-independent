@@ -1,4 +1,4 @@
-"""Read complete OpenMM production thermodynamics without replaying binary trajectories."""
+"""Read pinned OpenMM production thermodynamics without replaying binary trajectories."""
 
 from __future__ import annotations
 
@@ -71,7 +71,7 @@ def thermo_inputs(
     output: Path, runs: list[JsonDict], *, parent_output: Path | None = None,
     history: list[JsonDict] | None = None,
 ) -> JsonDict:
-    """One small receipt for one complete, unbiased simulation ensemble."""
+    """Bind one unbiased ensemble to its original protocol and ordered records."""
     temperature = runs[0]["temperature"]
     seeds = [run["seed"] for run in runs]
     mass = runs[0].get("total_mass_da")
@@ -102,6 +102,7 @@ def _read_series(
     seed: int,
     *,
     recorded_trr: list[str | None] | None = None,
+    progress_end: int | None = None,
     parent_file: Callable[[str], Path] | None = None,
     history: tuple[tuple[Callable[[str], Path], str], ...] = (),
 ) -> tuple[str, OpenMMProtocol, list[list[float]], list[str], JsonDict]:
@@ -122,9 +123,17 @@ def _read_series(
     segments, rows, hashes = [], [], []
     extensions = (*history, (file, None)) if parent_file is not None else ()
     extra = protocol.segment_steps * len(extensions)
-    if (protocol.production_steps + extra) // protocol.segment_steps > 256:
+    span = protocol.production_steps + extra
+    if progress_end is not None:
+        span = progress_end - start
+        if not 0 < span < protocol.production_steps or span % protocol.segment_steps:
+            raise OpenMMReceiptError(
+                "progress_interval", "Expected the end of a complete segment before the original target.",
+                "Recover progress_thermo_inputs with the original request and max_segments=0.",
+            )
+    if span // protocol.segment_steps > 256:
         raise ValueError("OpenMM production exceeds 256 segments")
-    for offset in range(0, protocol.production_steps + extra, protocol.segment_steps):
+    for offset in range(0, span, protocol.segment_steps):
         appended = offset >= protocol.production_steps
         segment_file, pin = (
             extensions[(offset - protocol.production_steps) // protocol.segment_steps]
@@ -221,6 +230,7 @@ def summarize(
     destination: Path | None = None,
     parent_file: Callable[[str], Path] | None = None,
     history_files: tuple[Callable[[str], Path], ...] = (),
+    window: list[float] | None = None,
 ) -> JsonDict:
     import numpy as np
 
@@ -252,6 +262,17 @@ def summarize(
         (reader, link["checkpoint_sha256"])
         for reader, link in zip(history_files, links, strict=True)
     )
+    progress = receipt.get("progress_end_step")
+    if progress is not None and (
+        type(progress) is not int or len(seeds) != 1 or parent_file or destination
+        or column != "temperature_k" or start_ps != 0
+    ):
+        raise OpenMMReceiptError(
+            "progress_scope", "Interim temperature is read-only for one original production seed.",
+            "Use unchanged progress_thermo_inputs, optionally with absolute thermo_window_ps.",
+        )
+    if window is not None and progress is None:
+        raise ValueError("direct temperature window requires progress_thermo_inputs")
     conversion = temperature["kelvin_per_kinetic_kj_mol"]
     if column == "temperature_k" and (not conversion or temperature["degrees_of_freedom"] <= 0):
         raise ValueError("kinetic temperature requires positive degrees of freedom")
@@ -265,9 +286,18 @@ def summarize(
     used: set[str] = set()
     for seed in seeds:
         recorded_trr: list[str | None] = []
-        manifest, protocol, rows, hashes, _ = _read_series(
-            file, seed, recorded_trr=recorded_trr, parent_file=parent_file, history=history,
-        )
+        try:
+            manifest, protocol, rows, hashes, _ = _read_series(
+                file, seed, recorded_trr=recorded_trr, parent_file=parent_file, history=history,
+                progress_end=progress,
+            )
+        except FileNotFoundError as exc:
+            if progress is None:
+                raise
+            raise OpenMMReceiptError(
+                "progress_missing", "Missing production records or thermal data in the pinned prefix.",
+                "Restore the original equilibration and each segment up to progress_end_step.",
+            ) from exc
         if used.intersection(hashes):
             raise ValueError("OpenMM thermo segment reused between seeds")
         used.update(hashes)
@@ -277,7 +307,20 @@ def summarize(
         stride = protocol.output_stride
         steps = protocol.nvt_steps + protocol.npt_steps + stride * np.arange(1, len(rows) + 1)
         time = analysis_times(steps.astype(np.int64), {"dt_ps": protocol.dt_ps}, relative=True)
+        if window is not None:
+            start_ps, end_ps = window
         first = int(np.searchsorted(time, math.nextafter(start_ps, -math.inf)))
+        if window is not None:
+            hi = int(np.searchsorted(time, math.nextafter(end_ps, math.inf), side="right"))
+            if (not 0 <= start_ps <= end_ps or first >= hi or time[first] > math.nextafter(start_ps, math.inf)
+                    or time[hi - 1] < math.nextafter(end_ps, -math.inf)):
+                raise OpenMMReceiptError(
+                    "progress_window",
+                    f"Window endpoints must be saved samples ({time[0]} to {time[-1]} ps, "
+                    f"stride {stride} steps of {protocol.dt_ps} ps).",
+                    "Check the trajectory clock. Use two saved absolute times; no interpolation.",
+                )
+            steps, time, data = steps[:hi], time[:hi], data[:hi]
         if first == len(rows):
             raise ValueError("start time excludes all production samples")
         columns = {key: data[:, i] for i, key in enumerate(FIELDS[1:]) if i}
@@ -291,9 +334,9 @@ def summarize(
         # Keep its original segment index even when selection cuts through a file.
         per_segment = protocol.segment_steps // stride
         selected_segments = []
-        for index in range(first // per_segment, len(hashes)):
+        for index in range(first // per_segment, (len(time) - 1) // per_segment + 1):
             start = max(first, index * per_segment)
-            stop = (index + 1) * per_segment
+            stop = min((index + 1) * per_segment, len(time))
             selected_segments.append(
                 dict(
                     segment_index=index,
@@ -355,7 +398,8 @@ def summarize(
                 sampling_diagnostics=sampling_diagnostics(
                     trace,
                     sample_count=len(trace),
-                    source_sha256=_digest([manifest, column, first, temperature]),
+                    source_sha256=_digest([manifest, column, first, temperature]
+                                          + ([int(steps[-1])] if progress is not None else [])),
                     metadata=dict(xaxis="Time (ps)", yaxis=UNITS[column]),
                     legends={0: column},
                 ) | {"source_engine": "openmm"},
@@ -400,6 +444,17 @@ def summarize(
         scientific_qualification_passed=False,
     )
 
+    if progress is not None:
+        result.update(
+            production_complete=False, progress_end_step=progress,
+            target_end_step=protocol.nvt_steps + protocol.npt_steps + protocol.production_steps,
+            requested_window_ps=window,
+        )
+        result["limitations"] = (
+            f"Incomplete production at verification: step {progress} of {result['target_end_step']}. "
+            "Windows of the same seed are not independent runs or temperature changes. "
+            + result["limitations"]
+        )
     if mass is not None:
         result.update(
             total_mass_da=mass,

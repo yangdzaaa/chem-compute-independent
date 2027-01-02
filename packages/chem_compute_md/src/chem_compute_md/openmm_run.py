@@ -1600,6 +1600,21 @@ def run_openmm(arguments):
                 property="conductivity",
                 openmm_current=result["thermo_inputs"]["openmm_production"],
             )
+    if (
+        max_segments == 0 and not extension and not umbrellas and len(runs) == 1
+        and not runs[0]["complete"] and runs[0].get("segments")
+        and runs[0].get("checkpoint_chain", {}).get("status") == "verified_parents"
+        and runs[0]["temperature"]["degrees_of_freedom"] > 0
+    ):
+        from chem_compute_md.openmm_thermo import thermo_inputs
+
+        interim = thermo_inputs(output, runs)
+        interim["openmm_production"]["progress_end_step"] = runs[0]["last_step"]
+        result["progress_thermo_inputs"] = interim
+        result["next_action"] += (
+            " Read the verified prefix with progress_thermo_inputs in md_analysis_energy_table; "
+            "optional thermo_window_ps selects an absolute saved window. Not a complete run."
+        )
     if msd_plan:
         from chem_compute_md.openmm_msd import analysis_inputs, block_review
 

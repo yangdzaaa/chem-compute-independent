@@ -332,6 +332,8 @@ OpenMM 8.6 的 [DCDReporter](https://github.com/openmm/openmm/blob/master/wrappe
 }
 ```
 
+**生产还没跑完，能先查两个窗口吗？** 原 OpenMM 无偏单种子任务用原参数、`execute=true,max_segments=0`，不导出。若已有父链核实的完整生产段且可换算温度，回执仍为 partial。将 `progress_thermo_inputs` 原样传给 `md_analysis_energy_table`，仅可选加 `thermo_window_ps=[起点,终点]`（绝对 ps，含两端，都必须是已保存的时刻）。只读、无插值、不导出；不与 `production_start_ps` 混用。查 `production_complete=false`、`progress_end_step` 和 `target_end_step`；`replicas[0].selected_segments` 仅包含选中记录，但会校验整段前缀。若有 `progress_msd_inputs`，可用同源 `extract_times_ps` 取对应时刻的局部结构；只取两个端点不代表窗内全部帧。每窗核对下段的来源和步距，比较等长同采样窗口。查看 `replicas[0].equilibration` 的预热终点，不要将其当作平衡证明。同一次恒温任务中实测均值不同不代表换温；先找另一目标温度的同模型记录和独立重复，不擅自改协议续跑。
+
 **不同温度能放一起比较吗？** 对每个 OpenMM 运行，从同一份完成回执取 `thermo_inputs` 和各种子的 `interface_inputs`（保留绑定，加相同 RDF 选区和半径）。无需手填摘要。先按下段核对每个条件内部的来源和时钟，再比实际温度、生产系综、密度、模型和采样窗。遇到 `md_openmm_thermo_digest_mismatch` 找回指定段原热表；生产记录或清单冲突时恢复同一父链和完整回执；`md_trajectory_binding_mismatch` 按种子和原顺序核对 TRR。不要改摘要或移除绑定。单独的 XVG 即使温度、步长与另一条轨迹一致，也不能代替同源凭据。
 
 **能当室温平衡轨迹吗？** OpenMM 的生产段标签不证明平衡。将归档的 `thermo_inputs` 传 `md_analysis_energy_table`，看每个种子的 `target_temperature_k` 与 `means.temperature_k`、`observed_temperature_range_k`、分段均值和 `sampling_diagnostics`。旧的 `profile_id` 是统计方法名；来源看 `source_engine`。与下面的 RDF 对照前，核对种子和 `selected_segments` 每个 `segment_index` 的 `recorded_trr_sha256` 是否对应 `openmm_binding.segments_sha256` 的同一项且绑定已验证（热力学入口仅读清单和 TSV，不核验 TRR 字节）。核对 `step_range`、`time_range_ps`、`saved_interval_steps` 和行数与 `rdf_sampling` 的选中步、时间、步距和 `frames`。筛掉前段时用相同绝对起点 `production_start_ps` 与 `discard_ps`，保留 stride=1。若实测偏离目标或统计不足，仍可描述这些帧中的几何和半径敏感性，不能据此报告室温平衡结构。

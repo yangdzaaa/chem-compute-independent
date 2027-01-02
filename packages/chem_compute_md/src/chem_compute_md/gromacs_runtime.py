@@ -169,6 +169,7 @@ def tools() -> list[ToolSpec]:
                 "segments, seed and restraint. Use distinct seeds for independent replicas. "
                 "Keep each replica's interface_inputs.openmm_binding for md_analysis_interface. "
                 "Complete unbiased runs with verified parents also return thermo_inputs for md_analysis_energy_table. "
+                "For a single unfinished unbiased run, max_segments=0 can recover progress_thermo_inputs for read-only temperature windows. "
                 "Export final structures and bind explicit atomic numbers with export_final_frame. "
                 "只读重开 OpenMM 续段: use reopen_inputs unchanged, or reopen with final directory."
             ),
