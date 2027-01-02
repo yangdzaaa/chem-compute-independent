@@ -1960,6 +1960,44 @@ def test_batch_net_amounts_differences_only_corrected_cumulative_records(run):
     run(data, "correction_source")
 
 
+def test_compare_archived_currents_on_common_sample_window(run):
+    sheet, trace = run.project_root / "cells.csv", run.project_root / "electrolysis.csv"
+    sheet.write_text("condition_id,boundary,species,event,time_s,volume_mL,concentration_mM,potential_v,"
+                     "potential_scale,collection_start_s,collection_end_s\n" + "".join(
+                         f"{cell},cell,HCOO-,{event},{potential},RHE,0,{stop}\n"
+                         for cell, potential, stop, c in [("a", -.4, 1200, 2), ("b", -.5, 900, 3)]
+                         for event in ["initial,0,10,0", f"sample,600,1,{c}", f"final,{stop},9,4"]))
+    trace.write_text("condition_id,boundary,time_s,current,current_unit,charge_source\n" + "".join(
+        f"{cell},cell,{t},{i},mA,q-{cell}\n" for cell, stop, i in [("a", 1200, -15), ("b", 900, -20)]
+        for t in [0, 600, stop]))
+
+    def save(cell, basis):
+        table = dict(path=sheet.name, condition_id=cell, liquid_inventory="initial_sample_refill_final",
+                     split_sample_s=600, current_trace=dict(path=trace.name, polarity="negative", alignment_source="t0"))
+        area = dict(cm2=1 if cell == "a" else 2, basis=basis, source="synthetic") if basis else None
+        result = run(dict(model="flow_review", mode="batch_net_amounts", source="synthetic", boundary="cell",
+                          unit="umol", products=["HCOO-"], flow_table=table, faradaic=dict(
+                              charge_from="flow_table", amount_basis="net_amounts_mol", amount_source="assay",
+                              electrode_area=area, electron_source="CO2 reduction", electron_equivalents={"HCOO-": 2})))
+        path = run.project_root / f"{cell}-{basis}.json"
+        path.write_text(json.dumps(result))
+        return path
+
+    script = ROOT / ".codex/skills/chem-reaction-kinetics/scripts/check_batch_windows.py"
+    compare = runpy.run_path(str(script))["compare_currents"]
+    a, b = save("a", "geometric"), save("b", "geometric")
+    with pytest.raises(ValueError, match="unmatched window"):
+        compare(a, b)
+    with pytest.raises(ValueError, match="exact saved window"):
+        compare(a, b, window_s=[0, 300])
+    diff = compare(a, b, window_s=[0, 600])["second_minus_first"]
+    assert diff["efficiency_fraction"]["HCOO-"] > 0
+    assert diff["mean_a"]["products"]["HCOO-"] > 0 > diff["mean_a_per_cm2"]["products"]["HCOO-"]
+    for basis in (None, "ECSA"):
+        other = compare(a, save("b", basis), window_s=[0, 600])["second_minus_first"]
+        assert other["mean_a"] == diff["mean_a"] and "mean_a_per_cm2" not in other
+
+
 def test_batch_net_amounts_one_trace_split_at_measured_sample(run):
     sheet, trace = run.project_root / "stock.csv", run.project_root / "trace.csv"
     sheet.write_text("condition_id,boundary,species,event,time_s,volume_mL,concentration_mM,potential_v,"

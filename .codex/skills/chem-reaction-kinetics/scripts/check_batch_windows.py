@@ -142,19 +142,37 @@ def check(liquid, current, early, late, whole):
                 scope="recorded_liquid_and_saved_charges_only_not_independent_replicates")
 
 
-def current_record(result):
+def current_record(result, window_s=None):
     table, fe = result["flow_table"], result["faradaic"]
-    require(fe["status"] in ("review", "evaluated") and "window_mean_current" in fe,
-            "need measured window currents")
-    src, mean = fe["source"], fe["window_mean_current"]
+    src = fe["source"]
     trace = table.get("current_trace")
     require(trace and src["condition_id"] == table["condition_id"], "need matching batch and current trace")
     start, end = src["collection_window_s"]
-    require(start < end and [start, end] == src["charge_window_s"] and end - start == mean["duration_s"],
-            "unmatched collection and current windows")
-    require(abs(trace["signed_charge_c"]) == src["absolute_charge_c"] > 0 and
-            math.isclose(mean["total_magnitude_a"] * (end - start), src["absolute_charge_c"]),
-            "inconsistent total charge")
+    require(start < end and [start, end] == src["charge_window_s"], "unmatched collection and current windows")
+    require(abs(trace["signed_charge_c"]) == src["absolute_charge_c"] > 0, "inconsistent total charge")
+    q = trace["signed_charge_c"]
+    if window_s is not None:
+        series = table.get("sample_intervals")
+        require(series and result["type"] == "batch_net_amounts", "need saved interval windows")
+        rows = series["windows"] if series["split_sample_s"] == "all" else [series["early"], series["late"]]
+        matches = [row for row in rows if row["window_s"] == window_s]
+        require(len(matches) == 1 and start <= window_s[0] < window_s[1] <= end,
+                "need one exact saved window in each receipt")
+        start, end = window_s
+        fe = matches[0]
+        q = fe["signed_charge_c"]
+        require(0 < abs(q) <= src["absolute_charge_c"] and q * trace["signed_charge_c"] > 0,
+                "inconsistent interval charge")
+    else:
+        require(fe["status"] in ("review", "evaluated"), "need measured window currents")
+    mean = fe.get("window_mean_current")
+    require(mean and end - start == mean["duration_s"] and
+            math.isclose(mean["total_magnitude_a"] * (end - start), abs(q)), "need consistent window currents")
+    if window_s is not None:
+        require(mean.get("electrode_area") == src.get("electrode_area"), "unmatched interval electrode area")
+        for name, current in mean["partial_magnitude_a"].items():
+            require(math.isclose(current, fe["efficiency_fractions"][name] * mean["total_magnitude_a"]),
+                    "inconsistent interval partial current")
     measured = fe["net_amounts_mol"]
     listed = result["products"] if result["type"] == "batch_net_amounts" else result["listed_molar_share"]["species"]
     require(set(measured) <= set(listed) == set(src["electron_equivalents"]), "unmatched listed products")
@@ -166,7 +184,7 @@ def current_record(result):
                 table_sha256=table["sha256"], trace_sha256=trace["sha256"],
                 electron_equivalents=src["electron_equivalents"], warnings=fe["warnings"],
                 missing_products=sorted(set(listed) - measured.keys()),
-                net_consumed_products=fe["net_consumed_products"],
+                net_consumed_products=[k for k, n in measured.items() if n < 0],
                 net_rate_mol_s={k: n / (end - start) for k, n in measured.items()},
                 efficiency_fraction={k: fe["efficiency_fractions"][k] for k in mean["partial_magnitude_a"]},
                 charge_gap_c=fe["charge_minus_signed_products_c"], current=mean)
@@ -316,14 +334,15 @@ def _phase_record(liquid, gas, proof=None):
                 electron_equivalents={k: v["electrons"] for k, v in rows.items()})
 
 
-def compare_currents(first, second, *other_pair, proofs=(None, None)):
+def compare_currents(first, second, *other_pair, proofs=(None, None), window_s=None):
+    require(not other_pair or window_s is None, "interval windows require two batch receipts")
     if other_pair:
         left = _phase_record(first, second, proofs[0])
         right = _phase_record(*other_pair, proofs[1])
         require(all(v["phase"] == right["products"].get(k, {}).get("phase")
                     for k, v in left["products"].items()), "unmatched collection phases")
     else:
-        left, right = current_record(receipt(first)), current_record(receipt(second))
+        left, right = current_record(receipt(first), window_s), current_record(receipt(second), window_s)
     for key in ("boundary", "window_s", "potential_scale", "polarity", "electron_equivalents"):
         require(left[key] == right[key], f"unmatched {key}")
     require(left["condition_id"] != right["condition_id"] and left["charge_source"] != right["charge_source"],
@@ -429,6 +448,8 @@ if __name__ == "__main__":
             sys.exit(0)
         if len(sys.argv) in (3, 4) and sys.argv[1] == "--plot":
             output = replay_plot(*sys.argv[2:])
+        elif len(sys.argv) == 7 and sys.argv[1] == "--currents" and sys.argv[4] == "--window-s":
+            output = compare_currents(*sys.argv[2:4], window_s=[float(v) for v in sys.argv[5:]])
         elif len(sys.argv) == 9 and sys.argv[1] == "--currents" and sys.argv[6] == "--disjoint":
             proofs = [json.loads(Path(p).read_text(encoding="utf-8")) if p != "-" else None for p in sys.argv[7:]]
             output = compare_currents(*sys.argv[2:6], proofs=proofs)
@@ -441,7 +462,7 @@ if __name__ == "__main__":
         elif len(sys.argv) == 6 and sys.argv[1] != "--phases":
             output = check(*sys.argv[1:])
         else:
-            sys.exit("Expected --intervals-csv reply.json OR --plot archive.plot.json [reply.json] OR liquid.csv current.csv early.json late.json whole.json OR --currents first.json second.json"
+            sys.exit("Expected --intervals-csv reply.json OR --plot archive.plot.json [reply.json] OR liquid.csv current.csv early.json late.json whole.json OR --currents first.json second.json [--window-s start end]"
                      " OR --currents liquid1 gas1 liquid2 gas2 [--disjoint proof1 proof2] OR --phases liquid.json gas.json [--disjoint evidence.json]")
         print(json.dumps(output, ensure_ascii=False, allow_nan=False, indent=2))
     except PhaseOverlap as exc:
