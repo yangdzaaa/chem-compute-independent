@@ -670,7 +670,7 @@ class _ProjectTaskActions:
                 if (not historical and row["next_action"] == "collect" and row["engine"] == "vasp"
                         and row["job_ids"] and not row["output_origin"] and "collection" not in row["review"]):
                     row["review"]["collection"] = {"inspect_fields": ["collection_repair"]}
-                if (not historical and row["next_action"] in {"analyze", "review"} and row["job_ids"]
+                if (not historical and row["next_action"] in {"analyze", "review", "done"} and row["job_ids"]
                         and record.get("retained_vasp_collection") and _store._matches_retained_collection(record)):
                     # This is a recorded receipt, not a check of today's local copy.
                     collection = row["review"].setdefault("collection", {})
@@ -756,7 +756,7 @@ class _ProjectTaskActions:
                     record, row, mode.value, copy_dir=copy_dir,
                     compare_files="collection_repair.local_files" in arguments["fields"],
                 )
-                if row["next_action"] in {"analyze", "review"} and (
+                if row["next_action"] in {"analyze", "review", "done"} and (
                     repair.get("local_metadata_gaps") or repair["status"] == "local_review_required"
                 ):
                     # The collection event remains true; today's local copy cannot back a fresh analysis.

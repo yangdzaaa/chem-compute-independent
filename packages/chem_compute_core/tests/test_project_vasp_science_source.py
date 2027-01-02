@@ -1073,3 +1073,65 @@ def test_read_only_assessment_reports_saved_local_file_differences(project, monk
     assert diff["saved_sha256"]["OUTCAR"] == old["summary"]["source_sha256"]
     task = _public(case, "tasks", dict(key, view="full"))["task"]
     assert task["event_id"] == old["event_id"]
+
+
+@pytest.mark.parametrize("science_source_case", [("assist", "full")], indirect=True)
+def test_batch_rechecks_accepted_collections_only_on_request(science_source_case, monkeypatch):
+    from project_tasks import latest_task, save_task_event
+
+    from chem_compute_ops import output_identity
+
+    case = science_source_case
+    keys = []
+    for number, name in enumerate(("changed", "missing", "unbound"), 2):
+        folder = case.original.parent / f"Cu111_纯Cu_结构优化_{number:02d}"
+        folder.mkdir()
+        args = dict(case.arguments, task_id=name, workdir=str(folder),
+                    remote_workdir=f"/scratch/project/calculations/Cu111_clean_relax_{number:02d}")
+        for file in ("POSCAR", "INCAR", "KPOINTS"):
+            (folder / file).write_bytes(case.payloads[file])
+        job = str(150 + number)
+        save_task_event(args, action="submit_intent", result={"status": "submitted", "job_id": job})
+        save_task_event(args, action="reconcile", result=dict(
+            status="observed", job_ids=[job], scheduler_terminal_confirmed=True,
+            accounting={job: dict(state="COMPLETED", exit_code="0:0")},
+        ))
+        key = dict(project_root=args["project_root"], task_id=name)
+        keys.append(key)
+        if name != "unbound":
+            result = _public(case, "collect", dict(key, artifact_names=list(case.payloads),
+                                                    local_dir=str(folder), execute=True))
+            assert result["status"] == "collected"
+            assert _public(case, "vasp_assess", dict(key, execute=True))["scientific_qualification_passed"]
+
+    before = [latest_task(key) for key in keys]
+    case.calls.clear()
+    hashed = []
+    original = output_identity.collected_file_identity
+
+    def observe(collection, **kwargs):
+        hashed.append(collection["local_dir"])
+        return original(collection, **kwargs)
+
+    monkeypatch.setattr(output_identity, "collected_file_identity", observe)
+
+    def read(**options):
+        result = _public(case, "tasks", dict(project_root=case.arguments["project_root"],
+                                             task_ids=[k["task_id"] for k in keys], view="results", **options))
+        return {row["task_id"]: row for row in result["tasks"]}
+
+    fields = ["collection_repair", "collection_repair.local_files", "next_call"]
+    assert read()["changed"]["assessment_status"] == "accepted" and not hashed
+    original_rows = read(fields=fields)
+    assert original_rows["changed"]["collection_repair"]["status"] == "local_digests_match"
+    outcar = Path(before[0]["context"]["workdir"]) / "OUTCAR"
+    outcar.write_bytes(outcar.read_bytes().replace(b"11.0", b"15.0"))
+    (Path(before[1]["context"]["workdir"]) / "CONTCAR").unlink()
+    rows = read(fields=fields)
+    for name, file, reason in (("changed", "OUTCAR", "changed"), ("missing", "CONTCAR", "missing")):
+        row = rows[name]
+        assert row["assessment_status"] == "accepted" and row["next_action"] == "review"
+        assert row["collection_repair"]["local_files"][file] == reason
+        assert "next_call" not in row and not row["can_promote_to_success"]
+    assert rows["unbound"]["collection_repair"]["status"] == "retained_manifest_unavailable"
+    assert [latest_task(key) for key in keys] == before and not case.calls

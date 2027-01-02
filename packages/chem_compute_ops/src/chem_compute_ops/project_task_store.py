@@ -1401,11 +1401,19 @@ def _matches_retained_collection(record: JsonDict) -> bool:
     retained = record.get("retained_vasp_collection")
     context = record.get("context") or {}
     identity = record.get("output_identity")
+    # Assessment changes the event status, not the retained file identities.
+    assessment = record.get("assessment")
+    assessed = (
+        record.get("action") == "assess" and record.get("status") == "accepted"
+        and _assessment_matches_record(record, assessment)
+        and assessment.get("status") == "accepted"
+        and assessment.get("scientific_qualification_passed") is True
+    )
     if (
         context.get("engine") != "vasp" or context.get("backend") != "remote"
         or not isinstance(retained, dict) or not isinstance(identity, dict) or not identity
         or record.get("output_origin") != "collected" or record.get("scheduler_terminal_confirmed") is not True
-        or record.get("status") not in {"ok", "completed", "analyzed", "collected"}
+        or (not assessed and record.get("status") not in {"ok", "completed", "analyzed", "collected"})
         or any(not record.get(k) or record[k] != retained.get(k)
                for k in ("task_id", "calculation_id", "project_root_sha256"))
         or any(not context.get(k) or context[k] != retained.get(k) for k in ("target", "remote_workdir"))
