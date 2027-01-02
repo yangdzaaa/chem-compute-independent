@@ -452,6 +452,61 @@ def _endpoint_modes(reader, raw, pin, row):
         return dict(status="review_required", reason=str(exc))
 
 
+def _single_point_geometry(service, rows):
+    """Measure printed geometry only; neither a common electronic model nor a ranking."""
+    from chem_compute_core.molecular_irc import verify_thermal_source
+    from chem_compute_core.molecular_reactions import _single_point_alignment
+
+    result = dict(status="unresolved", ranking_performed=False, isotope_identity_verified=False,
+                  scope="printed_coordinates_only_not_provenance", alignment="proper_rotation_and_translation")
+    try:
+        records = {}
+        for row in rows:
+            pin = row.get("thermal_source")
+            if not pin or row["status"] != "available":
+                raise ValueError("two_available_geometry_sources_required")
+            if pin["segment_index"] and row.get("segment_index") is None:
+                raise ValueError("select_geometry_segment_explicitly")
+            raw, digest = service._source(pin["path"])
+            row["io"] = {**row.get("io", {}), "geometry_review_bytes": len(raw)}
+            reader = service.readers[row["engine"]][1]
+            # ORCA summaries need not contain a convergence flag. Let the
+            # native readers validate roles, never the order or filename.
+            try:
+                role = "single_point"
+                record = reader(pin["path"], raw, segment_index=pin["segment_index"],
+                                irc_role=role, summary_level=row["level"])
+            except ValueError as exc:
+                if str(exc) != "independent_molecular_single_point_required":
+                    raise
+                role = "optimization"
+                record = reader(pin["path"], raw, segment_index=pin["segment_index"], irc_role=role)
+            if role in records:
+                raise ValueError("one_optimization_and_one_single_point_required")
+            verify_thermal_source(pin, {**record, "sha256": digest}, role)
+            if not record["frames"] or record.get("energy_scope", "molecular") != "molecular":
+                raise ValueError("molecular_geometry_required")
+            count = len(record["frames"][-1][0])
+            order = pin.get("atom_map", list(range(count)))
+            if not count or sorted(order) != list(range(count)):
+                raise ValueError("review_atom_order")
+            result[role] = dict(source=pin, engine=row["engine"], state=record["state"],
+                                order="explicit_map" if "atom_map" in pin else "printed", frame_count=len(record["frames"]))
+            records[role] = record, order
+        opt, order = records["optimization"]
+        point, mapping = records["single_point"]
+        numbers, xyz = opt["frames"][-1]
+        # Quantify the largest discrepancy across all SP orientations. A numeric
+        # measurement does not choose an acceptance threshold for the user.
+        rmsd = _single_point_alignment(point, mapping, [numbers[i] for i in order],
+                                       [xyz[i] for i in order], float("inf"))
+        drift = _single_point_alignment(point, list(range(len(numbers))), *point["frames"][0], float("inf"))
+        return dict(result, status="measured", max_rmsd_angstrom=rmsd, sp_internal_max_rmsd_angstrom=drift,
+                    printed_state_equal=opt["state"] == point["state"], atom_count=len(numbers))
+    except (ImportError, OSError, KeyError, ValueError, TypeError, IndexError, OverflowError) as exc:
+        return dict(result, reason=str(exc))
+
+
 def _conformer_identity(service, rows, qst2=None):
     """Screen two final Opt frames; never promote graph isomorphism to an energy comparison."""
     from ase.data import chemical_symbols
@@ -1506,6 +1561,13 @@ def summaries(service, request, *, workload_route: str | None = None):
         or any(not isinstance(s, dict) or "read_budget_bytes" in s for s in sources)
     )):
         raise ValueError("conformer_identity_requires_two_unbudgeted_outputs")
+    sp_geometry = p.get("single_point_geometry_review", False)
+    if type(sp_geometry) is not bool or (sp_geometry and (
+        identity_review or len(sources) != 2 or any(k in p for k in (
+            "page", "previous_revisions", "optimization_review", "followup_review", "imaginary_review",
+        )) or any(not isinstance(s, dict) or "read_budget_bytes" in s for s in sources)
+    )):
+        raise ValueError("single_point_geometry_requires_two_unbudgeted_outputs")
     handoff = p.get("include_thermal_sources", False)
     if type(handoff) is not bool:
         raise ValueError("include_thermal_sources_requires_boolean")
@@ -1573,7 +1635,7 @@ def summaries(service, request, *, workload_route: str | None = None):
             row.update(result)
             # A manifest of stream parts has no single file for thermal reuse.
             # Bind the observed segment, not the default (moving) last job.
-            if (handoff or reviewing or identity_review) and result["status"] == "available" and "sha256" in result:
+            if (handoff or reviewing or identity_review or sp_geometry) and result["status"] == "available" and "sha256" in result:
                 ref = dict(
                     path=spec["path"], segment_index=result["segment"],
                     expected_sha256=result["sha256"],
@@ -1697,6 +1759,9 @@ def summaries(service, request, *, workload_route: str | None = None):
         "analysis_id": analysis_id,
         "scientifically_qualified": False,
     }
+    if sp_geometry:
+        result["single_point_geometry_review"] = _single_point_geometry(service, rows)
+        result["analysis_id"] = identity([analysis_id, result["single_point_geometry_review"]])
     if identity_review:
         key = "qst2_review" if "qst2_review" in p else "conformer_identity_review"
         result[key] = _conformer_identity(service, rows, p.get("qst2_review"))

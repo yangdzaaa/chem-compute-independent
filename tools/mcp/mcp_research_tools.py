@@ -859,12 +859,15 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
             handoff["next_action"] = (
                 "按 summary_request 逐份核实引擎、路径、sha256、段号、终止和优化收敛,确认哪段是优化、哪段是单点,"
                 "不按文件顺序猜角色。多段摘要可能只见末段频率,用 sources[].segment_index 分段复查。"
-                "给 import_template 补 engine、source_path 和优化段 segment_index,核实末帧、原子顺序及 Å。"
+                "只查几何先看 single_point_geometry_review:按打印原序刚体对齐,另核同元素映射。"
+                "按精度评估 max_rmsd_angstrom 和单点内部 sp_internal_max_rmsd_angstrom,不假设方法相同。"
+                "只查几何无需导出或填模型。另需电子态核验时才给 import_template 补 engine、source_path 和优化段 segment_index。"
                 "获准后用 export_template 加 document、新 output_path 和 parameters.frame_index 导出该帧。"
                 "用 verification_template 核对两个来源各自相对该帧的 rmsd_angstrom 与 blockers,检查能量对应帧。"
                 "电荷、自旋、基组、方法、溶剂及同位素另核;几何一致不证明来源或能量可比,模型不同也不等于几何不同。"
             )
             if len(recognized) == 2:
+                handoff["summary_request"]["parameters"]["single_point_geometry_review"] = True
                 handoff["import_template"] = dict(operation="import")
                 handoff["export_template"] = dict(operation="export_data", format="xyz")
                 handoff["verification_template"] = dict(

@@ -11644,7 +11644,9 @@ FINAL SINGLE POINT ENERGY -1.10
     h = result["analysis_handoff"]
     assert not h["comparison_performed"]
     request = h["summary_request"]
-    rows = {r["path"]: r for r in call(**request)["rows"]}
+    initial = call(**request)
+    assert initial["single_point_geometry_review"]["reason"] == "select_geometry_segment_explicitly"
+    rows = {r["path"]: r for r in initial["rows"]}
     assert rows[log.name]["segment"] == 1 and "Freq" in rows[log.name]["route"]
     for source in request["parameters"]["sources"]:
         source["segment_index"] = 0
@@ -11672,3 +11674,35 @@ FINAL SINGLE POINT ENERGY -1.10
     assert all(c["status"] == "verified" and c["source"]["rmsd_angstrom"] < 1e-8 for c in report["candidates"])
     assert not report["comparable_pairs"]
     assert "verification_template" not in ask("换 ORCA 做单点,不再优化").get("analysis_handoff", {})
+
+    point.write_text(point.read_text().replace("HF STO-3G", "B3LYP def2-SVP"))
+    geometry = ask("两份日志只想核对单点几何,两种方法本来就不同")["analysis_handoff"]["summary_request"]
+    for source in geometry["parameters"]["sources"]:
+        if source["path"] == log.name:
+            source["segment_index"] = 0
+    review = call(**geometry)["single_point_geometry_review"]
+    assert review["status"] == "measured" and review["max_rmsd_angstrom"] < 1e-8
+    assert not review["ranking_performed"] and not review["isotope_identity_verified"]
+    assert review["single_point"]["source"]["expected_sha256"] == hashlib.sha256(point.read_bytes()).hexdigest()
+    assert review["optimization"]["source"]["segment_index"] == 0
+    point.write_text(point.read_text().replace("****ORCA", "CARTESIAN COORDINATES (ANGSTROEM)\n"
+                                               "------------------\nH 1 0 0\nH 2.1 0 0\n\n****ORCA"))
+    changed = call(**geometry)["single_point_geometry_review"]
+    assert changed["max_rmsd_angstrom"] == pytest.approx(.193882)
+    assert changed["sp_internal_max_rmsd_angstrom"] == pytest.approx(.193882)
+
+
+def test_sp_geometry_review_reverse_engine_roles(analysis):
+    root, call = analysis
+    (opt, _, _), _, _ = _outputs("orca", "opt")
+    (_, _, sp), _, _ = _outputs("gaussian", "sp")
+    (root / "first-out.out").write_text(opt)
+    (root / "other-method.log").write_text(sp)
+    params = dict(single_point_geometry_review=True, sources=[
+        dict(path="first-out.out", engine="orca", level="FINAL"),
+        dict(path="other-method.log", engine="gaussian", level="SCF"),
+    ])
+    review = call(operation="output_summaries", parameters=params)["single_point_geometry_review"]
+    assert review["status"] == "measured", review
+    assert review["max_rmsd_angstrom"] < 1e-8
+    assert review["single_point"]["engine"] == "gaussian" and review["optimization"]["engine"] == "orca"

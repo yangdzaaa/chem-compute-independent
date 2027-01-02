@@ -950,9 +950,9 @@ def _single_point_geometry_audit(goal: str) -> bool:
     """Existing SP provenance, not a request to generate the next calculation."""
     return bool(
         re.search(r"单点|\bsingle[- ]point\b", goal)
-        and re.search(r"优化|\boptimi[sz]ed\b", goal)
+        and re.search(r"优化|\boptimi[sz]ed\b|[两二2]份(?:计算)?(?:日志|输出)", goal)
         and re.search(r"结构|几何|构型|构象|\b(?:geometry|structure)\b", goal)
-        and re.search(r"用的是|是否(?:沿用|使用|相同|一致)|是不是同一|一致吗|相同吗|"
+        and re.search(r"(?:核对|核实|检查|对照).{0,12}(?:几何|结构|构型)|用的是|是否(?:沿用|使用|相同|一致)|是不是同一|一致吗|相同吗|"
                       r"\b(?:did .{0,50}use|used|match(?:es)?)\b", goal)
         and not re.search(r"(?:换|改用|准备|生成|再做|重算|提交).{0,24}单点|vasp|分子动力学", goal)
         and not _new_quantum_run_requested(goal)
