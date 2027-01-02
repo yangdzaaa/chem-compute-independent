@@ -68,6 +68,7 @@ from chem_compute_ops.task_record_storage import (
 )
 
 _TASK_LIST_KEYS = (
+    "submission_uncertain", "retry_permitted", "blockers",
     "task_id", "engine", "job_ids", "stage", "next_action", "submission_state", "check_stale", "scheduler_failure_stage",
     "pending_cancellations", "qe_retention", "target", "observed_at", "last_check_status", "last_checked_at",
     "local_run_id", "local_process_status", "local_terminal_confirmed", "exit_code", "failure_domain", "failure_codes",
@@ -1154,6 +1155,9 @@ class _ProjectTaskActions:
                         "stage",
                         "next_action",
                         "next_call",
+                        "submission_uncertain",
+                        "retry_permitted",
+                        "blockers",
                         "input_revision",
                         "input_identity",
                         "job_ids",

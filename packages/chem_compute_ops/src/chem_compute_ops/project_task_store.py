@@ -1970,6 +1970,20 @@ def _recovery_card(record: JsonDict, analysis: JsonDict | None) -> JsonDict:
             "arguments": {"action": "recover", "project_root": record["project_root"],
                           "monitor_id": monitor["monitor_id"]},
         }
+    # Lifecycle stage can still be planned/prepared after a lost reply.
+    # Only an explicit uncertainty marker overrides the submission display.
+    submission_state = stage
+    if record.get("submission_uncertain") is True:
+        submission_state = "uncertain"
+        recovery.update(submission_uncertain=True, retry_permitted=False)
+        codes = [code for code in _safe_authority_messages(record.get("blockers"))
+                 if re.fullmatch(r"[a-z][a-z0-9_]{0,95}", code)]
+        if codes:
+            recovery["blockers"] = codes[:4]
+    elif stage == "prepared" and next_action == "submit":
+        submission_state = "submit_ready"
+    elif next_action == "configure":
+        submission_state = "configuration_required"
     return {
         "task_id": record.get("task_id"),
         **recovery,
@@ -1977,8 +1991,7 @@ def _recovery_card(record: JsonDict, analysis: JsonDict | None) -> JsonDict:
         "stage": stage,
         "next_action": next_action,
         **({"next_call": next_call} if next_call else {}),
-        "submission_state": "submit_ready" if stage == "prepared" and next_action == "submit" else (
-            "configuration_required" if next_action == "configure" else stage),
+        "submission_state": submission_state,
         "input_revision": record.get("input_revision", int(bool(record.get("input_identity")))),
         "checked_version": preparation.get("check_id"), "checked_at": preparation.get("checked_at"),
         "check_stale": check_stale,

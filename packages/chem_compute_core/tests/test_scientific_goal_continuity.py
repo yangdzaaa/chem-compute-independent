@@ -613,3 +613,52 @@ def test_recover_research_without_an_id_keeps_ambiguous_goals_separate(tmp_path,
         assert not result["side_effects_executed"]
         goals[card["objective_ref"]] = result["objective"]["user_goal_text"]
     assert goals == {first["objective_ref"]: GOAL_A, second["objective_ref"]: GOAL_B}
+
+
+def test_submission_uncertainty_survives_summary_and_session_compaction(project):
+    from chem_compute_ops.project_task_store import (
+        TaskIntegrations,
+        save_task_event,
+        task_integrations_scope,
+    )
+
+    server, args, _ = project
+    read = server.build_tools("compute")["chem_compute_project_tasks"].handler
+    scope = {"project_root": args["project_root"]}
+    reason = "submission_connection_interrupted"
+
+    def cards():
+        summary = read(scope)["tasks"]
+        context = read(dict(scope, view="compact", session_id="capture"))["hookSpecificOutput"]["additionalContext"]
+        compact = json.loads(context.removeprefix("Chem Compute 持久任务恢复 "))
+        return [{row["task_id"]: row for row in rows} for rows in (summary, compact)]
+
+    with task_integrations_scope(TaskIntegrations(thread_identity=lambda: "capture")):
+        save_task_event(dict(args, task_id="other"), action="prepare", result={"status": "planned"})
+        save_task_event(args, action="submit", result={
+            "status": "uncertain", "submission_uncertain": True, "blockers": [reason, "detail: /path"],
+        })
+        summary, compact = cards()
+        key = args["task_id"]
+        assert summary[key]["submission_state"] == "uncertain"
+        assert compact[key]["next_call"]["tool"] == "chem_compute_project_reconcile"
+        for rows in (summary, compact):
+            row = rows[key]
+            assert row["stage"] == "planned" and row["job_ids"] == []
+            assert row["submission_uncertain"] and not row["retry_permitted"]
+            assert row["next_action"] == "reconcile" and row["blockers"] == [reason]
+            assert not rows["other"]["job_ids"] and "submission_uncertain" not in rows["other"]
+
+        save_task_event(args, action="reconcile", result={
+            "status": "observed", "job_ids": ["779"], "submission_uncertain": False,
+        })
+        for stage in ("submitted", "cancelled"):
+            if stage == "cancelled":
+                save_task_event(args, action="status", result={
+                    "status": "cancelled", "job_ids": ["779"], "scheduler_terminal_confirmed": True,
+                })
+            summary, compact = cards()
+            assert summary[key]["submission_state"] == stage
+            for rows in (summary, compact):
+                assert rows[key]["job_ids"] == ["779"] and "submission_uncertain" not in rows[key]
+                assert rows[key]["stage"] == stage and "blockers" not in rows[key]
