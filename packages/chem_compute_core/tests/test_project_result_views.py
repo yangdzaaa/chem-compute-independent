@@ -1175,7 +1175,7 @@ def test_clean_static_lookup_uses_project_pins_and_effective_offsets(project):
     assert not changed["retry_permitted"] and not (root / "dry").exists()
 
 
-@pytest.mark.parametrize("saved", [False, True])
+@pytest.mark.parametrize("saved", [False, True, "managed"])
 def test_site_choice_keeps_job_collection_query_separate_from_requeued_attempt(project, monkeypatch, saved):
     import hashlib
 
@@ -1183,6 +1183,10 @@ def test_site_choice_keeps_job_collection_query_separate_from_requeued_attempt(p
 
     server, base = project
     source = Path(base["project_root"]) / "a" / "OUTCAR"
+    if saved == "managed":
+        folder = source.parents[1] / "03_计算" / "sample"
+        folder.mkdir(parents=True)
+        source = copyfile(source, folder / "OUTCAR")
     digest = hashlib.sha256(source.read_bytes()).hexdigest() if saved else "f" * 64
     size = source.stat().st_size if saved else 120
     transfer = dict(local_dir=str(source.parent), artifacts=[dict(
@@ -1253,12 +1257,27 @@ def test_site_choice_keeps_job_collection_query_separate_from_requeued_attempt(p
             result = server.chem_compute_call_tool(hint["next_call"])["result"]
             assert result["source_sha256"] == hint["expected_source_sha256"] == digest
             assert result["total_energy_ev"] == pytest.approx(-12.3456)
+            repair = row["collection_repair"]
+            if saved == "managed":
+                assert repair["reuse_if_unchanged"] == ["OUTCAR"] and not repair["source_rechecked"]
+                preview = repair["preview"]
+                params = preview["arguments"]
+                assert preview["tool"] == "chem_compute_project_collect"
+                assert params["artifact_names"] == ["OUTCAR", "CONTCAR", "vasprun.xml"]
+                assert params["task_id"] == "north-sample" and params["local_dir"] == str(source.parent)
+                assert params["expected_partial_sha256"] == {"OUTCAR": digest}
+                assert params["expected_allocation_sha256"] and not params["execute"] and not params["parse"]
+                planned = call_mcp_tool(process, preview["tool"], params, next(seq))
+                assert planned["status"] == "planned", planned.get("blockers")
+            else:
+                assert "preview" not in repair and repair["preview_blocker"] == "collection_directory_requires_review"
             source.write_bytes(source.read_bytes() + b"\n")
             assert "next_call" not in inspect("north")["local_outcar"]
             source.unlink()
             assert "next_call" not in inspect("north")["local_outcar"]
         else:
             assert hint == {"status": "local_binding_unverified"}
+            assert "preview" not in row["collection_repair"]
         for site, (args, event) in records.items():
             assert "next_call" not in rows[site] and latest_task(args)["event_id"] == event
     finally:

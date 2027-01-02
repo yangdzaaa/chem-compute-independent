@@ -1388,6 +1388,60 @@ def local_outcar_review(record: JsonDict, card: JsonDict) -> JsonDict:
     }
 
 
+def _partial_collect_preview(record: JsonDict, mode: str) -> JsonDict:
+    """Separate collect receipts may lack a prepared task family or use a custom local directory."""
+    from chem_compute_ops.output_identity import verify_collection_file_claims
+    from chem_compute_ops.project_layout import directory_path
+
+    receipt = matching_vasp_collection(record)
+    files = safe_file_identity(record.get("output_identity"))
+    if (not record.get("job_ids") or not record.get("scheduler_terminal_confirmed")
+            or not files or files != record.get("output_identity") or not (record.get("context") or {}).get("target")
+            or not isinstance(receipt.get("local_dir"), str) or not receipt["local_dir"]):
+        return {}
+    names = receipt.get("expected")
+    artifacts = receipt.get("artifacts")
+    if (not isinstance(names, list) or not all(isinstance(n, str) and n not in {".", ".."}
+                                               and re.fullmatch(r"[a-zA-Z0-9_.-]{1,128}", n) for n in names)
+            or len(names) != len(set(names)) or set(names) != incomplete_collection_names(record)
+            or not files.keys() <= set(names) or not isinstance(artifacts, list) or len(artifacts) != len(files)
+            or not all(isinstance(a, dict) and isinstance(a.get("name"), str) for a in artifacts)
+            or {a["name"] for a in artifacts} != files.keys()
+            or any(files.keys() & set(receipt.get(k) or []) for k in ("missing", "unverified", "empty"))):
+        return {}
+    root = Path(record["project_root"])
+    local = root / receipt["local_dir"]
+    remote = receipt["remote_workdir"]
+    if not local.is_relative_to(root) or ".." in local.parts:
+        return {}
+    try:
+        assert_no_reparse_path(root, local)
+        for artifact in artifacts:
+            name = artifact["name"]
+            pin = files[name]
+            if (artifact.get("remote_sha256") != pin["sha256"] or not pin["bytes"]
+                    or artifact.get("local_sha256") != pin["sha256"]
+                    or artifact.get("remote_path") != str(PurePosixPath(remote) / name)):
+                return {}
+            verify_collection_file_claims(artifact, project_root=root, local_dir=local, remote_workdir=remote,
+                                          sha256=pin["sha256"], size=pin["bytes"])
+    except (OSError, RuntimeError, ValueError):
+        return {}
+    try:
+        relative = directory_path(root, local).relative_to(root)
+        if relative.parts[0] not in {"03_计算", "04_分析"} or "回收站" in relative.parts:
+            raise ValueError("layout_directory_role_invalid")
+    except (OSError, ValueError, RuntimeError):
+        return {"preview_blocker": "collection_directory_requires_review",
+                "next_step": "原目录不符合当前回收布局。可独立核查原件, 不自动换目录或重新下载。"}
+    return {"preview": {"tool": "chem_compute_project_collect", "arguments": {
+        "project_root": str(root), "execution_mode": mode, "task_id": record["task_id"],
+        "execute": False, "parse": False, "local_dir": str(local), "artifact_names": names,
+        "expected_allocation_sha256": collection_allocation_digest(record),
+        "expected_partial_sha256": {name: item["sha256"] for name, item in files.items()},
+    }}}
+
+
 def collection_repair_preview(record: JsonDict, card: JsonDict, mode: str) -> JsonDict:
     """Reopen the retained scope, never infer filenames or check the remote here."""
     if card["next_action"] in {"monitor", "reconcile"}:
@@ -1398,6 +1452,15 @@ def collection_repair_preview(record: JsonDict, card: JsonDict, mode: str) -> Js
         args = retry.get("arguments", {})
         if retry.get("tool") == "chem_compute_project_collect" and args.get("expected_partial_sha256"):
             result["preview"] = {"tool": retry["tool"], "arguments": dict(args, execution_mode=mode, execute=False)}
+        elif card["next_action"] == "collect":
+            result.update(_partial_collect_preview(record, mode))
+        if "preview" in result:
+            result.update(
+                source_rechecked=False,
+                reuse_if_unchanged=list(result["preview"]["arguments"]["expected_partial_sha256"]),
+                next_step="保留原清单和摘要。预览不查远端; 仅当本地、远端和原摘要一致才可复用。"
+                          "已缺件先核源, 未核实项另查, 不要覆盖本地改动。",
+            )
         return result
     if not record.get("job_ids") or not _matches_retained_collection(record):
         return {"status": "retained_manifest_unavailable"}
