@@ -6,6 +6,7 @@ from hashlib import sha256
 from pathlib import Path
 
 from chem_compute_vasp.adsorption_method import adsorption_method_review
+from chem_compute_vasp.calculation_analysis import outcar_method_setting_matches
 from chem_compute_vasp.electronic_descriptors import file_stamp, unchanged
 from chem_compute_vasp.execution_settings import OutcarSettings, XmlSettings
 from chem_compute_vasp.parse import VaspRealOutputDirectoryRequest, parse_vasp_real_output_directory
@@ -60,7 +61,8 @@ def _inspect(path, row, budget, capture, stamps):
     data = run.parsed_result.data
     row.update(_source(run), composition=Counter(pos["atom_symbols"]), review_input=pins,
                endpoint_frame=data["outcar_summary"]["endpoint_frame"], parser_blockers=data["parser_blockers"],
-               settings=data["outcar_summary"]["adsorption_energy_settings"])
+               settings=data["outcar_summary"]["adsorption_energy_settings"],
+               poscar_constraints=data["force_summary"].get("poscar_constraints"))
     logs = OutcarSettings()
     if capture:
         logs.consume(files["OUTCAR"].decode(errors="replace"))
@@ -170,13 +172,53 @@ def _screen(rows, records, a, b, extra):
     return case
 
 
+def _repeat_settings(indices, records):
+    """Compare the covered outputs to each other, not to their proposed references."""
+    method = adsorption_method_review({str(i): records[i][0] for i in indices}, covered_group=True)
+    missing = {}
+    observed = {}
+    differences = []
+    for i in indices:
+        evidence = method["runs"][str(i)]
+        xml = records[i][5]
+        settings = evidence["energy_settings"]
+        absent = [key for key in ("mesh", "offsets", "cutoff_ev") if settings[key] is None]
+        if "GGA" not in evidence["parameters"]:
+            absent.append("GGA")
+        tags = observed[str(i)] = {}
+        for tag in ("ISPIN", "ISMEAR", "SIGMA", "NELECT", "IVDW", "LSORBIT", "LNONCOLLINEAR", "LDIPOL", "IDIPOL"):
+            value = xml.values["parameters"].get(tag, "")
+            if (value.upper() in {"", "--", "?", "UNKNOWN", "N/A"} or len(value) > 48
+                    or any(not outcar_method_setting_matches(tag, value, v)
+                           for v in xml.prior["parameters"].get(tag, []))):
+                absent.append(tag)
+                continue
+            tags[tag] = value
+        missing[str(i)] = absent
+    for tag in sorted(set().union(*observed.values())):
+        values = {i: r[tag] for i, r in observed.items() if tag in r}
+        first = next(iter(values.values()))
+        if any(not outcar_method_setting_matches(tag, first, v) for v in values.values()):
+            differences.append(dict(tag=tag, values=values))
+    return dict(
+        indices=indices, method_conflicts=method["conflicts"], method_blockers=method["blockers"],
+        xml_parameter_differences=differences, missing_or_ambiguous=missing,
+        scope="Record numbers, not site labels. Covered runs only. See records for source hashes, settings "
+              "and POSCAR constraints. Missing is not agreement. Differences warrant review, not proof of "
+              "the cause of an energy spread. Check PAW identity, final spin states and convergence separately.",
+    )
+
+
 def _archive_endpoints(arguments, rows, records, cases, stamps):
     """Only carry an unambiguous ordered input partition into geometry review."""
     check = arguments.get("endpoint_check")
     frames, partitions, candidates = {}, {}, {}
     for case in cases:
         a, b = case["covered"], case["relaxed_clean"]
-        if (set(case["reasons"]) - {"isolated_missing", "multiple_isolated_candidates", "isolated_frame_unverified"}
+        # A gas reference may expose a method mismatch. This changes energy
+        # eligibility, never the mapping of the two measured slab geometries.
+        if (set(case["reasons"]) - {"isolated_missing", "multiple_isolated_candidates",
+                                    "isolated_frame_unverified", "review_method_or_sampling"}
                 or rows[a]["geometry_evidence"] != "ionic_converged"):
             continue
         slab = rows[b]["composition"]
@@ -211,6 +253,8 @@ def _archive_endpoints(arguments, rows, records, cases, stamps):
         summary["geometry_equivalence"] = _geometry_groups(
             mapped, frames, check["symprec_A"], archive_partitions=partitions,
         )
+        summary["repeat_settings"] = [_repeat_settings(group, records)
+                                      for group in summary["geometry_equivalence"]["groups"] if len(group) > 1]
     try:
         unchanged(stamps)
     except (ValueError, OSError):

@@ -528,6 +528,29 @@ def test_builder_to_initial_site_ticks_and_reopened_energy_plot(tmp_path, monkey
     assert candidate["final_site"]["mapping_source"] == "ordered_archive_substrate_match"
     assert "site_migration" in candidate["final_site"]["endpoint_identity"]["events"]
     assert candidate["final_site"]["geometry_group_indices"] == [1, 3]
+    [unknown] = endpoints["endpoint_summary"]["repeat_settings"]
+    assert not unknown["method_conflicts"] and "GGA" in unknown["missing_or_ambiguous"]["1"]
+    # A newly recovered gas record can affect reference eligibility but not
+    # whether two covered endpoints match. Only compare their own settings.
+    for i, gga, mesh, spin in ((0, "PE", 5, 1), (2, "91", 7, 2)):
+        path = anonymous / str(i) / "vasprun.xml"
+        path.write_text(path.read_text().replace(
+            "<modeling>", f'<modeling><parameters><i name="GGA">{gga}</i><i name="ISPIN">{spin}</i></parameters>'
+            f'<kpoints><generation param="Gamma"><v name="divisions">{mesh} {mesh} 1</v>'
+            '<v name="usershift">0 0 0</v></generation></kpoints>'
+        ))
+    before_gas = _call(inventory)["endpoint_summary"]
+    (anonymous / "3").mkdir()
+    for name in ("POSCAR", "CONTCAR", "OUTCAR", "vasprun.xml"):
+        (anonymous / "3" / name).write_bytes((project / "isolated_adsorbate" / name).read_bytes())
+    recovered = _call(inventory)
+    assert recovered["endpoint_summary"] == before_gas
+    assert before_gas["geometry_equivalence"]["groups"] == [[1, 3]]
+    [review] = before_gas["repeat_settings"]
+    assert {c["tag"] for c in review["method_conflicts"]} == {"GGA", "k_mesh"}
+    assert review["xml_parameter_differences"] == [dict(tag="ISPIN", values={"1": "1", "3": "2"})]
+    assert all("review_method_or_sampling" in h["reasons"] for h in recovered["hypotheses"])
+    assert recovered["adsorption_energy_ev"] is None
     # Replacing the initial file invalidates the ordered parent match.
     path = anonymous / "0" / "POSCAR"
     lines = path.read_text().splitlines()

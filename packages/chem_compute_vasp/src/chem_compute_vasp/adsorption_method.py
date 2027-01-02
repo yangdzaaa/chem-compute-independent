@@ -133,7 +133,7 @@ def _channels(
     return {key: value for key, value in unique.items() if key not in ambiguous}
 
 
-def adsorption_method_review(runs: JsonDict) -> JsonDict:
+def adsorption_method_review(runs: JsonDict, *, covered_group: bool = False) -> JsonDict:
     from chem_compute_vasp.calculation_analysis import outcar_method_setting_matches
 
     details: JsonDict = {}
@@ -172,7 +172,7 @@ def adsorption_method_review(runs: JsonDict) -> JsonDict:
     for left, right in combinations(details, 2):
         a, b = details[left]["parameters"], details[right]["parameters"]
         checks = ["cutoff_ev"]
-        if {left, right} == {"clean_slab", "slab_adsorbate"}:
+        if covered_group or {left, right} == {"clean_slab", "slab_adsorbate"}:
             checks.extend(("mesh", "offsets"))
         for key in checks:
             x, y = (details[r]["energy_settings"].get(key) for r in (left, right))
