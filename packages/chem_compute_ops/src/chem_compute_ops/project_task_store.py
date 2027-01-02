@@ -252,8 +252,6 @@ def research_references(record: JsonDict) -> JsonDict:
 
 
 def validate_research_references(arguments: JsonDict, previous: JsonDict) -> JsonDict:
-    from chem_compute_ops.research_plan_store import ResearchPlanStore
-
     refs = research_references(previous)
     for key in ("objective_ref", "branch_ref", "research_question_ref"):
         if key in arguments:
@@ -264,11 +262,18 @@ def validate_research_references(arguments: JsonDict, previous: JsonDict) -> Jso
         return {"objective_binding": "legacy_unbound"}
     if not all(isinstance(refs.get(key), str) and refs[key] for key in ("objective_ref", "branch_ref", "research_question_ref")):
         raise ValueError("task_research_references_incomplete")
-    objective = ResearchPlanStore(configured_authorization_context(arguments)["project_root"]).read_objective(refs["objective_ref"])
+    research_branch_state({**arguments, **refs})
+    return {**refs, "objective_binding": "bound"}
+
+
+def research_branch_state(refs: JsonDict) -> JsonDict:
+    from chem_compute_ops.research_plan_store import ResearchPlanStore
+
+    objective = ResearchPlanStore(configured_authorization_context(refs)["project_root"]).read_objective(refs["objective_ref"])
     state = (objective or {}).get("branch_states", {}).get(refs["branch_ref"])
     if state is None or state["research_question_ref"] != refs["research_question_ref"]:
         raise ValueError("research_branch_reference_mismatch")
-    return {**refs, "objective_binding": "bound"}
+    return state
 
 
 def _scheduler_terminal_stage(value: object) -> str | None:

@@ -140,3 +140,98 @@ def test_only_changed_condition_needs_fresh_review(tmp_path):
     ])
     assert final["objective_status"] == "completed" and len(final["scope_history"]) == 1
     assert final["branch_states"]["alpha"]["evidence_refs"] == ["alpha.400"]
+
+
+def test_reopened_project_respects_user_deferred_branches_without_hiding_diagnostics(project):
+    server, params, _ = project
+    tools = server.build_tools("compute")
+    root = Path(params["project_root"])
+
+    def call(name, **arguments):
+        response = server.invoke_mcp_tool(
+            "compute", "chem_compute_" + name, tools, {"project_root": str(root), **arguments},
+            execution_mode="assist",
+        )
+        assert response["call_status"] == "ok", response.get("error")
+        return response["payload"]
+
+    def branch(name):
+        return dict(branch_ref=name, research_question_ref="q." + name)
+
+    request = dict(
+        research_question="Stop the branch if the target bond breaks. No phonons this round.",
+        available_resources={"project_root": str(root)}, execute=False, objective_update_only=True,
+    )
+    scope = dict(exclusions=["phonons this round"], branches=[
+        dict(branch(key), question=question) for key, question in
+        (("a", "Path A?"), ("b", "Path B?"), ("modes", "Phonon stability?"))
+    ])
+    ref = call("research_orchestrate", **request, scope_manifest=scope)["objective"]["objective_ref"]
+    request["objective_ref"] = ref
+    (root / "h2.inp").write_text("! HF STO-3G SP\n%maxcore 64\n* xyz 0 1\nH 0 0 0\nH 0 0 0.75\n*\n")
+    prep = dict(engine="orca", backend="local", input_path="h2.inp", task_family="single_point",
+                resources=dict(nodes=1, ntasks=1, mem="256M", partition="local", walltime="00:00:10"),
+                execute=True, objective_ref=ref)
+    # An input prepared before the stop still belongs to this branch after reopening by task ID alone.
+    assert call("project_prepare", **prep, **branch("a"), task_id="prior")["status"] == "prepared"
+    call("research_orchestrate", **request, branch_updates=[
+        dict(branch("a"), status="deferred", source="user", reason="H-H beyond 1 A", evidence_refs=["a.xyz"]),
+        dict(branch("modes"), status="deferred", source="user", reason="No phonons this round"),
+    ])
+    stopped = call("research_list_plans", objective_ref=ref)["objective"]["branch_states"]
+    for key in ("a", "modes"):
+        result = call("project_prepare", **prep, **branch(key), task_id="new-" + key)
+        assert result["blockers"] == ["research_plan_branch_deferred"]
+        assert not result["files_written"] and result["branch_ref"] == key
+        assert "objective_update_only" in result["next_step"]
+    preview = call("project_submit", task_id="prior", engine="orca", backend="local", execute=False)
+    assert preview["blockers"] == ["research_plan_branch_deferred"] and not preview["can_submit"]
+    assert call("project_prepare", **prep, **branch("b"), task_id="new-b")["status"] == "prepared"
+    (root / "a.out").write_text("FINAL SINGLE POINT ENERGY -1.1\n****ORCA TERMINATED NORMALLY****\n")
+    analysis = call("project_analyze", task_id="diagnostic", engine="orca", backend="local", log_path="a.out",
+                    execute=True, objective_ref=ref, **branch("a"))
+    assert analysis["analysis_result"]["energy_hartree"] == -1.1
+    restored = call("research_list_plans", objective_ref=ref)["objective"]
+    assert restored["branch_states"]["a"]["status"] == "deferred"
+    assert restored["branch_states"]["a"]["evidence_refs"] == ["a.xyz"]
+    call("research_orchestrate", **request, branch_updates=[
+        dict(branch("a"), status="pending", source="user", reason="Resume A with corrected input"),
+    ])
+    assert call("project_prepare", **prep, **branch("a"), task_id="new-a")["status"] == "prepared"
+    updated = call("research_list_plans", objective_ref=ref)["objective"]
+    assert updated["branch_states"]["modes"] == stopped["modes"]
+    assert updated["scope_manifest"]["exclusions"] == scope["exclusions"]
+
+
+def test_deferred_branch_does_not_supersede_existing_dispatch_evidence(project):
+    from chem_compute_ops.project_task_store import latest_task, project_task_call, save_task_event
+
+    _, args, _ = project
+    store = ResearchPlanStore(args["project_root"])
+    branch = dict(branch_ref="a", research_question_ref="q.a")
+    objective = store.capture_objective("Test candidate A", scope_manifest={
+        "branches": [dict(branch, question="Candidate A?")],
+    })
+    ref = objective["objective_ref"]
+    requests = {}
+    for task, action, result in (
+        ("known", "submit", {"status": "submitted", "job_id": "123"}),
+        ("uncertain", "submit_intent", {"status": "started", "submission_uncertain": True}),
+        ("unstarted", "prepare", {"status": "prepared"}),
+    ):
+        request = dict(args, task_id=task, objective_ref=ref, **branch)
+        save_task_event(request, action=action, result=result)
+        requests[task] = dict(project_root=args["project_root"], task_id=task, execute=True)
+    store.update_objective(ref, branch_updates=[
+        dict(branch, status="deferred", source="user", reason="No new jobs"),
+    ])
+
+    def forbidden(_arguments):
+        raise AssertionError("No dispatch allowed")
+
+    submit = project_task_call(forbidden, action_name="submit")
+    assert submit(requests["known"])["submission_reused"]
+    assert submit(requests["uncertain"])["next_action"] == "reconcile"
+    original = latest_task(requests["unstarted"])
+    assert submit(requests["unstarted"])["blockers"] == ["research_plan_branch_deferred"]
+    assert latest_task(requests["unstarted"]) == original

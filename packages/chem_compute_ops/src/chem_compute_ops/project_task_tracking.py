@@ -851,6 +851,22 @@ def project_task_call(handler: Any, *, action_name: str | None = None) -> Any:
                 return reused
             if action == "submit" and not execute and tasks.submission_reserved(hydrated):
                 return _reservation_conflict(hydrated, mode)
+            # Recheck after historical reuse, before binding any new workdir or intent.
+            # A user deferral does not disable diagnostics or retire existing jobs.
+            if hydrated.get("objective_ref") and (action == "submit" or (action == "prepare" and execute)):
+                state = tasks.research_branch_state(hydrated)
+                if state["status"] == "deferred":
+                    if action == "submit" and tasks.submission_reserved(hydrated):
+                        return _reservation_conflict(hydrated, mode)
+                    return _blocked_projection(action, hydrated, {
+                        "blockers": ["research_plan_branch_deferred"],
+                        "objective_ref": hydrated["objective_ref"], "branch_ref": hydrated["branch_ref"],
+                        "research_question_ref": hydrated["research_question_ref"],
+                        "retry_permitted": False,
+                        "next_step": "此分支已暂缓。用 chem_compute_research_list_plans 核对原因和证据。"
+                                     "用户明确恢复后才用 chem_compute_research_orchestrate "
+                                     "(objective_update_only=true, execute=false) 将该分支状态更新为 pending。",
+                    }, execution_mode=mode)
             if (action == "submit" and record and record.get("input_identity")
                     and not tasks.submission_inputs_match(arguments, record["input_identity"])):
                 return _blocked_projection(action, hydrated, {
