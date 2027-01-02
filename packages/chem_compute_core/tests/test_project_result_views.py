@@ -1029,3 +1029,61 @@ def test_discover_saved_pyscf_source_without_claiming_a_live_check(project):
     assert "operation_results.analyze.analysis_result.source_project_path" in guide
     assert "chem_compute_campaign_hash_manifest" in guide and "No automatic recheck" in guide
     assert not search(dict(query="PySCF 原件 unknown_parameter"))["tools"]
+
+
+def test_scan_bound_static_labels_through_empty_pages(project):
+    from chem_compute_ops.project_task_store import save_task_event
+
+    server, args = project
+    tools = server.build_tools("compute")
+
+    def tasks(**kw):
+        result = server.invoke_mcp_tool("compute", "chem_compute_project_tasks", tools,
+                                       dict(project_root=args["project_root"], **kw))
+        assert result["call_status"] == "ok", result
+        return result["payload"]
+
+    labels = dict(reference="clean_static", parent="relaxed", parent_contcar_sha256="a" * 64,
+                  method_source_sha256="b" * 64)
+
+    def bind(task, values):
+        assert tasks(view="annotate", task_id=task, note="reference review", labels=values)["status"] == "recorded"
+
+    done = server.chem_compute_project_analyze(dict(args, local_outputs={"done": "a"}, task_family="static", execute=True))
+    assert done["recorded_count"] == 1
+    bind("done", labels)
+    for i, (task, values) in enumerate((
+        ("running", labels), ("partial", {"parent": "relaxed"}),
+        ("other", dict(labels, parent_contcar_sha256="c" * 64)),
+        ("different", dict(labels, method_source_sha256="d" * 64)),
+    )):
+        job = str(900 + i)
+        record = dict(args, task_family="static", task_id=task, backend="remote", target="site.fixture",
+                      remote_root="/validation", remote_workdir=f"/validation/{task}/same")
+        save_task_event(record, action="submit", result=dict(status="submitted", job_id=job))
+        save_task_event(record, action="status", result=dict(status="running", scheduler_terminal_confirmed=False, job_id=job))
+        bind(task, values)
+
+    def read(pages, **kw):
+        return tasks(view="results", engine="vasp", limit=1, fields=["vasp_adsorption_run"],
+                     review_filter=dict(task_family=["static"], labels={k: [v] for k, v in labels.items()},
+                                        scan_pages=pages), **kw)
+
+    first = read(2)
+    assert first["tasks"] == [] and first["has_more"] and not first["selection"]["covered_from_start"]
+    tail = read(5, cursor=first["next_cursor"])
+    assert not tail["has_more"] and not tail["selection"]["covered_from_start"]
+    page = read(5)
+    selection = page["selection"]
+    assert selection["covered_from_start"] and selection["pages"] == 5
+    assert selection["matched_by_evidence"] == {
+        "monitor": ["running"], "recorded_analysis": ["done"], "reconcile": [], "unknown": [], "review": [],
+    }
+    assert selection["unverified_label_task_ids"] == ["partial"]
+    assert not selection["side_effects_executed"] and not selection["live_state_verified"]
+    assert page["tasks"] == tail["tasks"]
+    assert read(5, if_task_version=page["task_version"])["not_modified"]
+    save_task_event(dict(record, task_id="running", remote_workdir="/validation/running/same"), action="status",
+                    result=dict(status="unknown", job_ids=["900"], blockers=["remote_unreachable"]))
+    groups = read(5)["selection"]["matched_by_evidence"]
+    assert not groups["monitor"] and groups["unknown"] + groups["reconcile"] == ["running"]

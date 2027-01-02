@@ -521,8 +521,16 @@ class _ProjectTaskActions:
         criteria = arguments.get("review_filter")
         if criteria is not None and (view != "results" or "task_id" in arguments
                                      or "record_ref" in arguments or not isinstance(criteria, dict)
-                                     or not criteria or set(criteria) - {"findings", "labels", "task_family", "stage", "submission_window"}):
+                                     or not criteria or set(criteria) - {"findings", "labels", "task_family", "stage", "submission_window", "scan_pages"}):
             return self.blocked("review_filter_requires_results_page")
+        scan_pages = (criteria or {}).get("scan_pages")
+        if "scan_pages" in (criteria or {}) and (
+            type(scan_pages) is not int or not 1 <= scan_pages <= 10 or not criteria.get("labels")
+            or set(criteria) - {"labels", "task_family", "scan_pages"} or "task_ids" in arguments
+        ):
+            return self.blocked("scan_pages_requires_current_label_filter")
+        missing_labels = []
+        label_groups = {"monitor": [], "reconcile": [], "unknown": [], "recorded_analysis": [], "review": []}
         window = (criteria or {}).get("submission_window")
         missing_times = []
         if "submission_window" in (criteria or {}):
@@ -613,10 +621,25 @@ class _ProjectTaskActions:
             if criteria:
                 review = row["review"]
                 if (any(row.get(k, review.get(k)) not in criteria[k] for k in ("stage", "task_family") if k in criteria)
-                        or ("findings" in criteria and not set(criteria["findings"]).intersection(review["findings"]))
-                        or any(review["labels"].get(k) not in choices
-                               for k, choices in criteria.get("labels", {}).items())):
+                        or ("findings" in criteria and not set(criteria["findings"]).intersection(review["findings"]))):
                     return None
+                requested = criteria.get("labels", {})
+                labels = review["labels"]
+                if any(k in labels and labels[k] not in choices for k, choices in requested.items()):
+                    return None
+                if requested.keys() - labels.keys():
+                    if scan_pages:
+                        missing_labels.append(row["task_id"])
+                    return None
+                if scan_pages:
+                    # Report only the current card's evidence, never infer a running job or acceptance.
+                    action = row["next_action"]
+                    attempt = record.get("last_observation_attempt") or {}
+                    if action == "monitor" and attempt.get("status") in {"unknown", "blocked", "error"}:
+                        action = "unknown"
+                    elif action not in {"monitor", "reconcile"}:
+                        action = "recorded_analysis" if row["analysis_status"] == "recorded" else "review"
+                    label_groups[action].append(row["task_id"])
                 if window:
                     stamp = _submission_stamp(arguments, record, window["clock"])
                     if stamp is None:
@@ -644,6 +667,23 @@ class _ProjectTaskActions:
                         if _store._bound_analysis(prior):
                             seen_analyses.add((key, prior["analysis_id"]))
             result = self._list_records(arguments, project_record)
+            pages = 1
+            if scan_pages and result.get("status") == "ok":
+                # Use the same scoped cursor even through empty matches. Do not exceed
+                # the ordinary 100-card response bound or skip the tail of a page.
+                rows = result["tasks"]
+                matched = sum(row is not None for row in rows)
+                while pages < scan_pages and result.get("next_cursor") and matched < 100:
+                    page = self._list_records({
+                        **arguments, "cursor": result["next_cursor"],
+                        "limit": min(arguments.get("limit", 20), 100 - matched),
+                    }, project_record)
+                    if page.get("status") != "ok":
+                        return page
+                    pages += 1
+                    matched += sum(row is not None for row in page["tasks"])
+                    rows.extend(page["tasks"])
+                    result = {**page, "tasks": rows}
         if not read_view or result.get("status") not in {"ok", "partial"}:
             return result
         if criteria:
@@ -654,6 +694,13 @@ class _ProjectTaskActions:
                 "task_ids": [row["task_id"] for row in result["tasks"]],
                 "live_state_verified": False, "side_effects_executed": False,
             }
+            if scan_pages:
+                result["selection"].update(
+                    scope="scanned_pages", pages=pages, matched_by_evidence=label_groups,
+                    unverified_label_task_ids=missing_labels,
+                    covered_from_start=not arguments.get("cursor") and not result.get("has_more")
+                    and len(rows) == result["total"],
+                )
             if window:
                 result["selection"].update(submission_window=window, unverified_submission_time_task_ids=missing_times)
         scope = {k: arguments[k] for k in (

@@ -214,6 +214,16 @@ def project_task_tools(executor: Any, *, facade: Any=None) -> Any:
                                        "Check review.collection.empty for verified zero-byte files; inspect the job output rather than retrying an unchanged source. "
                                        "For partial collection check review.collection.expected_names against the original scope before retrying.",
                         "properties": {
+                            "scan_pages": {
+                                "type": "integer", "minimum": 1, "maximum": 10,
+                                "description": "Current results with labels and optional task_family only. "
+                                               "Scan up to this many pages (limit per page, max 100 matches). "
+                                               "For VASP static check recorded parent ID, relaxed CONTCAR hash and "
+                                               "target method labels together. selection.matched_by_evidence refers "
+                                               "to recorded labels only, not verified inputs or live jobs. Check "
+                                               "unverified_label_task_ids and follow next_cursor even on zero matches. "
+                                               "covered_from_start=false means partial coverage; never authorize submission.",
+                            },
                             "submission_window": {
                                 "type": "object", "additionalProperties": False, "required": ["clock", "start", "end"],
                                 "description": "ISO 8601 with offset, start inclusive, end exclusive. first_submit_record: "
