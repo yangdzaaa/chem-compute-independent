@@ -530,15 +530,20 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     inventory = _molecular_output_inventory(question) and "quantum_output_analysis" in plan.research_task_kinds
     # A surface comparison can start by inspecting a supplied molecular reference
     # without choosing an adsorption structure or claiming model compatibility.
-    surface_reference = (
+    molecular_reference = (
         re.search(r"气相|气体|\bgas(?:[- ]phase)?\b", question)
         and re.search(r"参考|参照|基准|\breference\b", question)
+    )
+    pressure_reference = molecular_reference and re.search(r"压力|气压|\bpressure\b", question)
+    surface_reference = (
+        molecular_reference
         and (plan.research_task_kinds == ["surface_adsorption"]
              or re.search(r"表面|\bsurface\b", question))
     )
     reference_query = (
         plan.research_task_kinds == ["ambiguous"]
-        and (surface_reference or re.search(r"(?:参考|参照|基准)(?:的)?能量?|\breference energ(?:y|ies)\b", question))
+        and (surface_reference or pressure_reference
+             or re.search(r"(?:参考|参照|基准)(?:的)?能量?|\breference energ(?:y|ies)\b", question))
         and re.search(r"哪个|哪一|哪段|哪项|多少|如何选|怎么选|\b(?:which|what)\b", question)
     )
     gas_reference = (
@@ -1050,6 +1055,10 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                     "缺频率或未核实极小值不推自由能。G-E 已含零点能,不可再加。"
                     "跨段先核原子映射、几何、电荷和自旋;优化及单点两段可用 single_point_geometry_review。"
                     "只用频率段自己的 G-E,另配单点须有明确组合方案,不能混称同级结果。"
+                    + ("同温理想气体从 1 atm 到 1 bar 时,核温压后用 reaction_free_energies 的 ensemble_only=true,"
+                       "environment=gas,reference=1atm,target=1bar,按频率段 thermal_source 复核极小值。"
+                       "standard_shift_hartree 是每分子的 Gibbs 差,不改电子能;每个 H 对 H2 取一半。"
+                       if pressure_reference else "")
                     + ("按路径与摘要逐份核对 independent_sources,不可按新旧或文件顺序选择。"
                        "同几何同方法不等于热修正可互换;核 isotope_masses_amu、温压与标准态,缺失则待证。"
                        if batch else "")

@@ -11973,3 +11973,45 @@ def test_surface_reference_pair_reports_segment_specific_masses_and_conditions(a
     new.write_text(new.read_text() + "\n")
     stale = call(**route["summary_request"])["rows"]
     assert stale[0]["reason"] == "reviewed_source_revision_mismatch" and stale[1]["status"] == "available"
+
+
+def test_ideal_gas_hydrogen_atm_to_bar_shift_uses_original_frequency_table(analysis):
+    from pathlib import Path
+
+    from scipy.constants import Avogadro, R, elementary_charge, physical_constants
+
+    root, call = analysis
+    path = root / "h2-pressure.log"
+    path.write_bytes((Path(__file__).parent / "fixtures/reference_state_calibration/h2_thermo_41472.log").read_bytes())
+    preview = call(tool="chem_compute_research_orchestrate",
+                   research_question="氢气压力由 1 atm 到 1 bar,298.15 K 下每个 H 的气相参考修正差多少?",
+                   available_resources=dict(log_path=path.name))
+    route = preview["analysis_handoff"]
+    assert "standard_shift_hartree" in route["next_action"] and not preview["side_effects_executed"]
+    segments = call(**call(**route["summary_request"])["segment_review_request"])
+    opt, freq = segments["rows"]
+    assert opt["optimization_converged"] and "RHF/STO-3G" in freq["route"]
+    geometry = freq["evidence"]["geometry"]
+    assert geometry["atomnos"] == [1, 1] and geometry["state"] == [0, 1]
+    member = dict(freq["thermal_source"], degeneracy=1, expected_rotational_symmetry_number=2)
+    spec = dict(smiles="[H][H]", rmsd_angstrom=.001, role="minimum", charge=0, multiplicity=1,
+                atomnos=geometry["atomnos"], conformers=[member])
+    params = dict(ensemble_only=True, environment="gas", method="HF", basis="STO-3G", species={"H2": spec},
+                  temperature_k=298.15, reference="1atm", target="1bar")
+
+    def evaluate(**overrides):
+        return call(operation="reaction_free_energies", engine="gaussian", parameters=dict(params, **overrides))
+
+    original, = evaluate(target="1atm")["conformers"]
+    changed, = evaluate()["conformers"]
+    assert changed["status"] == "used" and original["standard_shift_hartree"] == 0
+    for key in ("electronic_hartree", "printed_g_hartree", "thermal_correction_hartree", "observed_pressure_atm"):
+        assert changed[key] == original[key]
+    delta = changed["standard_shift_hartree"]
+    assert changed["g_hartree"] - original["g_hartree"] == pytest.approx(delta, abs=1e-15)
+    joules_per_h = delta * physical_constants["Hartree energy"][0] / 2
+    assert joules_per_h * Avogadro == pytest.approx(R * 298.15 * math.log(100000 / 101325) / 2)
+    assert joules_per_h / elementary_charge == pytest.approx(-0.0001690955364)
+    assert evaluate(temperature_k=350)["conformers"][0]["reason"] == "temperature_or_reference_pressure_mismatch"
+    for override in (dict(reference="1M"), dict(environment="water")):
+        assert evaluate(**override)["status"] == "blocked"

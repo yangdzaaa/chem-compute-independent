@@ -13,7 +13,7 @@ from copy import deepcopy
 from typing import TYPE_CHECKING, Any, NotRequired, TypedDict
 
 import numpy as np
-from scipy.constants import Avogadro, Boltzmann, R, atm
+from scipy.constants import Avogadro, Boltzmann, R, atm, bar
 from scipy.special import logsumexp
 
 from .molecular_analysis import finite, identity, mode_identity
@@ -1248,6 +1248,8 @@ def _saved_followups(
 
 def standard_shift_hartree(temperature: float, reference: str, target: str) -> float:
     """Per-species ideal standard-state change, from the printed reference to the requested target."""
+    if (reference, target) == ("1atm", "1bar"):
+        return float(Boltzmann * temperature / EH * math.log(bar / atm))
     if reference not in ("1atm", "1M") or target not in ("1atm", "1M"):
         raise ValueError("explicit_temperature_and_standard_states_required")
     return float(Boltzmann * temperature / EH * math.log(R * temperature * 1000 / atm)
@@ -1272,7 +1274,9 @@ def reaction_batch(engine, version, p, source, reader, *, resolve_task=None):
         not finite(temperature)
         or temperature <= 0
         or p["reference"] not in ("1atm", "1M")
-        or p["target"] not in ("1atm", "1M")
+        or (p["target"] not in ("1atm", "1M") and not (
+            only and p["environment"] == "gas" and p["reference"] == "1atm" and p["target"] == "1bar"
+        ))
     ):
         raise ValueError("explicit_temperature_and_standard_states_required")
     if not all(isinstance(p[k], str) and p[k].strip() for k in ("method", "basis", "environment")):
