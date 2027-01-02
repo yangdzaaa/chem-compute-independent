@@ -462,6 +462,7 @@ def parse_vasp_real_output_directory(
         frame = outcar["endpoint_frame"] = _endpoint_frame(
             outcar, forces, outcar_text, poscar_text, contcar,
             payloads.get("CONTCAR", b"").decode("utf-8", errors="replace"), vasprun,
+            verify_static=check_endpoint and request.run_label == "clean_slab",
         )
         if frame["status"] == "matched":
             # Geometry alone cannot bind a preceding energy to the final force table.
@@ -806,7 +807,7 @@ def _endpoint_energy(outcar: dict[str, Any], xml: dict[str, Any], blockers: list
 
 def _endpoint_frame(
     outcar: dict[str, Any], forces: ForceMetrics, text: str, original: str,
-    contcar: dict[str, Any], final: str, xml: dict[str, Any],
+    contcar: dict[str, Any], final: str, xml: dict[str, Any], *, verify_static: bool = False,
 ) -> dict[str, Any]:
     """Check ordered CONTCAR positions, not a hash of a possibly stale file."""
     from chem_compute_vasp.calculation_analysis import (
@@ -815,13 +816,14 @@ def _endpoint_frame(
     )
     from chem_compute_vasp.text_output import _species_conflict
 
-    if outcar.get("static_observation", {}).get("mode_verified"):
+    static = outcar.get("static_observation", {}).get("mode_verified", False)
+    if static and not verify_static:
         return {"status": "static"}
     if (not forces.latest_complete or forces.pending_iteration is not None
             or (forces.observed_lattice and not forces.last_lattice)
             or len(forces.last_positions) != contcar["atom_count"]):
         return {"status": "missing", "reason": "terminal_force_frame_missing"}
-    if not (outcar["completed"] and outcar["reached_required_accuracy"]
+    if not (outcar["completed"] and (static or outcar["reached_required_accuracy"])
             and not outcar["nelm_reached"] and outcar.get("run_header_count", 1) == 1):
         return {"status": "unconfirmed", "reason": "ionic_convergence_not_proven"}
     step: dict[str, Any] = {
@@ -830,8 +832,10 @@ def _endpoint_frame(
         "cell_from_force_iteration": bool(forces.last_lattice and forces.observed_lattice),
     }
     try:
-        variable = forces.require_frame_lattice
-        issues = compare_geometry_text(original, final, {}, allow_cell_change=variable)["blockers"]
+        variable = forces.require_frame_lattice and not static
+        issues = compare_geometry_text(
+            original, final, {}, allow_cell_change=variable, fixed_geometry=static,
+        )["blockers"]
         issues.extend(_check_relaxation_geometry(step, original, final, allow_cell_change=variable))
         if not contcar["valid"]:
             raise ValueError("invalid_contcar")

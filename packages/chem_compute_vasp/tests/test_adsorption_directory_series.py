@@ -1161,3 +1161,51 @@ def test_surface_energy_roles_use_executed_cutoff_and_slab_sampling_not_gas_mesh
     assert review["electronic_difference_ev_per_cell"] == compatible["adsorption_energy_ev"]
     settings(gas, 270, "1 1 1")
     assert "mixed_geometry_review" not in _call(args)["rows"][0]
+
+
+def test_clean_relaxation_transfer_is_explicit_and_separate_from_energy_review(tmp_path):
+    from .test_static_output_parse import FINAL_CYCLE, IONIC_MARKER
+
+    args = _inputs(tmp_path)
+    args.pop("isolated_adsorbate")
+    args["reference_review_only"] = True
+    relaxed = args["clean_slab"]
+    parent = Path(relaxed["output_directory"])
+    _sync_force_positions(parent)
+    out = parent / "OUTCAR"
+    out.write_text(" ENCUT = 270 eV\n" + out.read_text())
+    folder = _write_run(tmp_path, "static", -11, atoms=(0,))
+    _sync_force_positions(folder)
+    out = folder / "OUTCAR"
+    out.write_text(" ENCUT = 400 eV\n NSW = 0\n IBRION = -1\n" + FINAL_CYCLE
+                   + out.read_text().replace(IONIC_MARKER, ""))
+    xml = folder / "vasprun.xml"
+    xml.write_text(xml.read_text().replace(
+        "<modeling>", '<modeling><parameters><i name="NSW">0</i><i name="IBRION">-1</i></parameters>'
+    ))
+    static = args["clean_slab"] = dict(relaxed, output_directory=str(folder), task_id="static")
+    assert _call(args)["clean_geometry_transfer"]["status"] == "not_declared"
+    args["clean_relaxation"] = relaxed
+    result = _call(args)
+    link = result["clean_geometry_transfer"]
+    assert link["status"] == "matched", link
+    assert link["static_energy_ev"] == -11
+    assert result["observations"]["clean_relaxation"]["energy_ev"] == -10
+    assert "clean_relaxation" not in result["method_review"]["runs"]
+    assert not link["energy_method_blockers"] and result["adsorption_energy_ev"] is None
+    swapped = _call(dict(args, clean_slab=relaxed, clean_relaxation=static))["clean_geometry_transfer"]
+    assert swapped["status"] == "unverified" and swapped["static_energy_ev"] is None
+    pos = folder / "POSCAR"
+    original = pos.read_text()
+    for coordinate, status in (("1.000000", "matched"), ("0.020000", "conflict")):
+        pos.write_text(original.replace("0.000000 0.000000 0.000000 T", f"{coordinate} 0.000000 0.000000 T"))
+        static["expected_poscar_sha256"] = sha256(pos.read_bytes()).hexdigest()
+        link = _call(args)["clean_geometry_transfer"]
+        assert link["status"] == status
+        if status == "conflict":
+            assert "static_input_geometry_mismatch" in link["conflicts"]
+    pos.write_text(original)
+    assert _call(args)["clean_geometry_transfer"]["status"] == "unverified"  # stale pin
+    static["expected_poscar_sha256"] = sha256(pos.read_bytes()).hexdigest()
+    (parent / "OUTCAR").write_text((parent / "OUTCAR").read_text().replace(IONIC_MARKER, ""))
+    assert _call(args)["clean_geometry_transfer"]["status"] == "unverified"

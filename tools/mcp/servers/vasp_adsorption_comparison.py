@@ -419,7 +419,9 @@ def _clean_candidates(root: str, covered: JsonDict, partition: JsonDict) -> Json
     scan.update(covered_basis=a, discovered=len(dirs), truncated=len(dirs) > limit, status="review")
     scan["review_hint"] = (
         "Reuse slab_adsorbate and one candidate row's clean_slab in reference_review_only, without "
-        "clean_search_root. Local inventory IDs and file pins are not execution receipts. Check parser_blockers "
+        "clean_search_root. To check a relaxation → static transfer, pass the two records as clean_relaxation "
+        "and clean_slab respectively; geometry_review_input is for unresolved site correspondence only. "
+        "Local inventory IDs and file pins are not execution receipts. Check parser_blockers "
         "and method_review before considering any assignment. No conflicts does not prove equivalence."
     )
     if "OUTCAR" in covered["output_sha256"]:
@@ -461,6 +463,7 @@ def _clean_candidates(root: str, covered: JsonDict, partition: JsonDict) -> Json
             row["assessment"] = "conflict"
         elif not row["unresolved"]:
             row["assessment"] = "candidate"
+        if not row["conflicts"] and row["unresolved"] in ([], ["initial_site_correspondence"]):
             outcar = path / "OUTCAR"
             try:
                 if outcar.is_symlink() or not outcar.is_file():
@@ -472,7 +475,8 @@ def _clean_candidates(root: str, covered: JsonDict, partition: JsonDict) -> Json
             except (OSError, ValueError) as exc:
                 row["handoff_unavailable"] = str(exc)
                 continue
-            row["clean_slab"] = dict(
+            key = "geometry_review_input" if row["unresolved"] else "clean_slab"
+            row[key] = dict(
                 run_label="clean_slab", task_id="inventory-" + hashlib.sha256(str(path).encode()).hexdigest()[:16],
                 output_directory=str(path), expected_atom_count=sum(b["composition"].values()),
                 expected_poscar_sha256=b["poscar_sha256"], expected_contcar_sha256=b["contcar_sha256"],
@@ -483,6 +487,55 @@ def _clean_candidates(root: str, covered: JsonDict, partition: JsonDict) -> Json
     return scan
 
 
+def _clean_transfer(observed: JsonDict, method: JsonDict) -> JsonDict:
+    """Check the declared geometry link; the geometry source is never an energy term."""
+    from chem_compute_vasp.calculation_analysis import compare_geometry_text
+
+    parent, child = observed["clean_relaxation"], observed["clean_slab"]
+
+    def read(row, filename):
+        path = Path(row["output_directory"]) / filename
+        if path.is_symlink() or not path.is_file() or path.stat().st_size > 8_000_000:
+            raise ValueError("structure_unavailable")
+        data = path.read_bytes()
+        if hashlib.sha256(data).hexdigest() != row[filename.lower() + "_sha256"]:
+            raise ValueError("structure_changed")
+        return data.decode()
+
+    issues, missing = [], []
+    try:
+        issues.extend(compare_geometry_text(
+            read(parent, "CONTCAR"), read(child, "POSCAR"), {}, fixed_geometry=True,
+        )["blockers"])
+    except (ValueError, OSError, RuntimeError, KeyError, IndexError, ArithmeticError, StopIteration):
+        missing.append("geometry_comparison_unavailable")
+    for role, mode in (("clean_relaxation", "ionic_converged"), ("clean_slab", "static")):
+        row = observed[role]
+        if row["geometry_evidence"] != mode:
+            missing.append(f"{role}:{mode}_not_proven")
+        frame = row["endpoint_frame"]
+        if frame["status"] == "conflict":
+            issues.extend(f"{role}:{b}" for b in frame["blockers"])
+        elif frame["status"] != "matched":
+            missing.append(f"{role}:{frame['status']}")
+        for b in row["parser_blockers"]:
+            if b not in {"authorized_execution_evidence_required", "poscar_hash_unbound",
+                          "contcar_hash_unbound", "expected_atom_count_unbound"}:
+                missing.append(f"{role}:{b}")
+    status = "conflict" if issues else "unverified" if missing else "matched"
+    return dict(
+        status=status, conflicts=issues, unresolved=missing,
+        relaxed_contcar_sha256=parent["contcar_sha256"], static_poscar_sha256=child["poscar_sha256"],
+        static_energy_ev=child["energy_ev"] if child["geometry_evidence"] == "static" else None,
+        static_energy_source=child["energy_source"] if child["geometry_evidence"] == "static" else None,
+        energy_method_blockers=method["blockers"],
+        scope="Ordered cell, species, Direct freedoms and periodic positions (2e-5 Å) with both output frames. "
+              "Compatibility is not proof of historical copying or authorization. Only matched geometry can "
+              "link the static energy to this relaxation; still inspect method_review and parser_blockers. "
+              "Never substitute the relaxation energy.",
+    )
+
+
 def review_references(arguments: JsonDict) -> JsonDict:
     """Inventory observations without inventing paths, reference species or a reaction."""
     from chem_compute_vasp.adsorption_method import adsorption_method_review
@@ -490,18 +543,24 @@ def review_references(arguments: JsonDict) -> JsonDict:
     roles = ("slab_adsorbate", "clean_slab", "isolated_adsorbate")
     observed = {}
     runs = {}
-    for role in roles:
+    for role in (*roles, "clean_relaxation"):
         if role not in arguments:
             continue
         request = VaspRealOutputDirectoryRequest.model_validate(arguments[role])
-        if request.run_label != role:
+        if request.run_label != ("clean_slab" if role == "clean_relaxation" else role):
             raise ValueError(f"{role}:run_label_mismatch")
-        run = runs[role] = parse_vasp_real_output_directory(request)
+        run = parse_vasp_real_output_directory(
+            request, check_endpoint="clean_relaxation" in arguments and role in ("clean_relaxation", "clean_slab"),
+        )
+        if role in roles:
+            runs[role] = run
         data = run.parsed_result.data
         observed[role] = _source(run) | dict(
             energy_summary=data["energy_summary"], parser_blockers=data["parser_blockers"],
             convergence=data["convergence_summary"], endpoint_frame=data["outcar_summary"].get("endpoint_frame"),
         )
+        if role == "clean_relaxation":
+            observed[role]["energy_settings"] = data["outcar_summary"]["adsorption_energy_settings"]
     covered = observed["slab_adsorbate"]
     partition = dict(status="not_declared")
     if indices := arguments.get("substrate_indices_1based"):
@@ -521,11 +580,19 @@ def review_references(arguments: JsonDict) -> JsonDict:
                 i += n
             partition.update(status="declared_rows_only", substrate_atoms=dict(+slab),
                              remaining_atoms=dict(+extra))
+    method = adsorption_method_review(runs)
+    transfer = {}
+    if "clean_relaxation" in observed:
+        transfer = _clean_transfer(observed, method)
+    elif observed.get("clean_slab", {}).get("geometry_evidence") == "static":
+        transfer = dict(status="not_declared", scope="Fixed-geometry energy only, subject to method and "
+                        "parser checks. No relaxation history established.")
     missing = [role for role in roles if role not in observed]
     return dict(
         status="review", task_id=arguments["task_id"], tool="vasp_real_adsorption_qualify",
         reference_review_only=True, observations=observed, covered_partition=partition,
-        method_review=adsorption_method_review(runs),
+        method_review=method,
+        **({"clean_geometry_transfer": transfer} if transfer else {}),
         **({"clean_search": _clean_candidates(arguments["clean_search_root"], covered, partition)}
            if "clean_search_root" in arguments else {}),
         missing_for_absolute=missing, adsorption_energy_ev=None,

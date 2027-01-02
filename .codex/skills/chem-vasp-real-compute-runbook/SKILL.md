@@ -812,6 +812,8 @@ Task-family additions:
 
 选中候选后，仍用 `reference_review_only=true` 与 `task_id`，把 `clean_search.slab_adsorbate` 和该行 `clean_slab` 原样带入同名字段，不再传搜索根。二者绑定结构和输出字节；`inventory-` 标识仅用于本地查档，不是执行证明。若 OUTCAR 不可读或超过 128 MB，不生成候选交接参数，查看 `handoff_unavailable`。先查两端 `observations.*.parser_blockers` 有无文件变动，再看 `method_review.conflicts` 及 `runs` 内 XML 参数；`not_observed` 或没有冲突均不表示已证明方法相同。只查两个目录时不需虚构孤立态，也不相减。
 
+若裸面先弛豫再做静态单点，在只读复核中把弛豫目录对象传给 `clean_relaxation`，静态目录对象传给 `clean_slab`（两者的 `run_label` 均为 `clean_slab`）。若初筛仅起始坐标不同，可以用该行 `geometry_review_input` 复核，不自动认定为同基底。看 `clean_geometry_transfer`：核对弛豫 CONTCAR→静态 POSCAR、两端末帧、原子顺序与约束。`matched` 只说明几何相容，不能证明历史拷贝，也不能豁免 `energy_method_blockers`、来源及执行证据检查。仅静态结果时 `not_declared` 不妨碍同口径固定几何比较；冲突或证据不足时不要把静态能量归到该弛豫末态。弛豫能量仅供查档，不进入此处的计能方法比较。
+
 ### 只有两个覆盖结构目录：构型能差与位点复核
 
 先分清要的是整胞能量高低、末态位点还是绝对吸附能。若只知道目录，先用 `vasp_parse_outcar_summary` 逐份读 OUTCAR；向用户确认共同基底、同一吸附物及份数、吸附面数、覆盖度、周期轴和计算方法。已有项目记录优先复用 `vasp_adsorption_run` 的执行依据、原子数、结构和输出哈希；不要用现算摘要冒充旧记录。

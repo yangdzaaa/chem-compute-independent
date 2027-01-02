@@ -2588,6 +2588,12 @@ def _surface_option(schema: JsonDict) -> JsonDict:
                            "also accepts explicit positive rational text (e.g. 1/2); never infer or round. "
                            "For a shared fraction omit counts in all rows. No coverage increments or facet comparison.",
         },
+        "clean_relaxation": {
+            "type": "object",
+            "description": "Only with reference_review_only and a static clean_slab. Supply another clean_slab "
+                           "directory object for geometry only: check its relaxed endpoint against the static "
+                           "input and force frame. Never use the relaxation energy for subtraction.",
+        },
         "clean_search_root": {
             "type": "string", "minLength": 1,
             "description": "Only with reference_review_only and substrate_indices_1based. Read a local archive "
@@ -2615,7 +2621,9 @@ def _surface_option(schema: JsonDict) -> JsonDict:
         },
         "substrate_indices_1based": {"type": "array", "items": {"type": "integer", "minimum": 1},
                                     "minItems": 1, "uniqueItems": True},
-    }, allOf=[{"if": {"required": ["clean_search_root"]},
+    }, allOf=[{"if": {"required": ["clean_relaxation"]},
+               "then": {"required": ["reference_review_only", "clean_slab"]}},
+              {"if": {"required": ["clean_search_root"]},
                "then": {"required": ["reference_review_only", "substrate_indices_1based"]}},
               {"if": {"required": ["isolated_reference_units"],
                       "properties": {"isolated_reference_units": {"type": "string"}}},
