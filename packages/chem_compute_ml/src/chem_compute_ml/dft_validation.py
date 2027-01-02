@@ -260,8 +260,10 @@ def _dft_convergence_issue(dft, endpoint):
     """A converged SCF at a fixed geometry is not evidence of a relaxed basin."""
     # Accept the existing flat frame and VASP review/parse convergence records.
     # A generic converged=True cannot override a more specific failed check.
+    if "scf" in dft and dft["scf"] != "converged":
+        return "unverified_dft_endpoint_scf" if endpoint else "unverified_dft_scf"
     ionic = []
-    has_electronic = False
+    has_electronic = "scf" in dft
     for source, electronic_key, ionic_key in (
         (dft, "electronic_converged", "ionic_converged"),
         (dft.get("numerical_convergence", {}), "electronic", "ionic"),
@@ -275,9 +277,33 @@ def _dft_convergence_issue(dft, endpoint):
     if not endpoint:
         return None
     modes = {str(dft[k]).strip().lower().replace("-", "_")
-             for k in ("stage", "calculation", "calculation_type", "run_type", "task_type") if k in dft}
+             for k in ("stage", "calculation", "calculation_type", "run_type", "task_type", "source_calculation_mode")
+             if k in dft}
     if modes & {"static", "single_point", "single_point_energy", "scf"} or dft.get("single_point") is True:
         return "dft_single_point_not_endpoint"
+    if any(k in dft for k in ("source_calculation_mode", "source_optimization_termination", "cp2k_optimization_frame")):
+        # md_analysis_aimd exposes the stop marker on *every* frame of a
+        # segment. Only the numbered converged CP2K step is an endpoint.
+        # A post-optimization single-point re-evaluation is not a new step.
+        if "source_optimization_termination" in dft and dft["source_optimization_termination"] != "converged":
+            return "unverified_dft_endpoint_convergence"
+        frame = dft.get("cp2k_optimization_frame")
+        step = dft.get("native_step")
+        source = dft.get("source")
+        # An unmatched companion XYZ frame can make the segment mixed.
+        if (
+            dft.get("source_calculation_mode") not in ("ionic_steps", "mixed")
+            or (isinstance(source, Mapping) and source.get("format", "cp2k_xyz") != "cp2k_xyz")
+            or dft.get("source_optimization_termination") != "converged"
+            or dft.get("scf") != "converged"
+            or not isinstance(frame, Mapping)
+            or frame.get("role") != "converged_numbered_step"
+            or frame.get("program_ended") is not True
+            or type(step) is not int or step < 0
+            or type(frame.get("last_numbered_step")) is not int or frame["last_numbered_step"] != step
+        ):
+            return "unverified_dft_terminal_frame"
+        ionic.append(True)
     if "optimizer_converged" in dft or "optimizer_steps" in dft:
         ionic.append(dft.get("optimizer_converged"))
     if "optimization_converged" in dft:
@@ -340,6 +366,7 @@ def withhold_endpoint_scores(metrics):
 def descriptive_comparison(issue, dft):
     return issue in {
         "dft_single_point_not_endpoint", "unverified_dft_endpoint_convergence",
+        "unverified_dft_terminal_frame", "unverified_dft_endpoint_scf",
         "unverified_ml_endpoint_convergence", "unverified_boundary",
         "unverified_magnetic_state", "unverified_charge", "reference_observation_only",
         "unverified_multiplicity", "unverified_external_field", "unverified_special_electronic_state",

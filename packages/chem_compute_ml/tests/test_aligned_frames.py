@@ -2877,3 +2877,71 @@ def test_matrix_dissociation_counts_separate_false_alarms_from_detection(monkeyp
     assert positive["recall"] == 1 and positive["false_positive_rate"] is None
     control["dft"]["dissociated"] = True
     assert evaluate(rows[1], control)["dissociation_by_method"] == []
+
+
+@pytest.mark.parametrize("mode", ["mixed", "ionic_steps"])
+def test_native_aimd_terminal_frame_not_segment_or_scf(call, mode):
+    from chem_compute_ml.dft_validation import validate_predictions
+
+    row = batch()["aligned_frames"][0]
+    row.update(endpoint=True, stable_substrate=[0])
+    row["ml"].update(site="top", dissociated=False)
+    ref = row["dft"]
+    ref.update(independent_label=True, site="top", dissociated=False, ionic_converged=True,
+               source=dict(format="cp2k_xyz"), source_calculation_mode=mode, source_optimization_termination="converged",
+               scf="converged", native_step=2)
+    role = dict(role="converged_numbered_step", last_numbered_step=2, program_ended=True,
+                post_optimization_evaluations=1, post_optimization_scf="converged")
+    terminal = deepcopy(row)
+    terminal["dft"]["cp2k_optimization_frame"] = role
+    cases = [
+        ({}, "unverified_dft_terminal_frame"),
+        (dict(cp2k_optimization_frame=dict(role, role="intermediate")), "unverified_dft_terminal_frame"),
+        (dict(cp2k_optimization_frame=role, source=dict(format="qe_pw_output")), "unverified_dft_terminal_frame"),
+        (dict(cp2k_optimization_frame=role, native_step=1), "unverified_dft_terminal_frame"),
+        (dict(cp2k_optimization_frame=dict(role, program_ended=False)), "unverified_dft_terminal_frame"),
+        (dict(cp2k_optimization_frame=role, source_optimization_termination="step_limit"),
+         "unverified_dft_endpoint_convergence"),
+        (dict(cp2k_optimization_frame=role, scf="unknown"), "unverified_dft_endpoint_scf"),
+    ]
+    rows = []
+    for i, (flags, _) in enumerate(cases):
+        item = deepcopy(row)
+        item["dft"].update(flags, observation_id=f"excluded-{i}")
+        rows.append(item)
+    report = validate_predictions(dict(frames=[*rows, terminal]))
+    panel = call(dict(result_rows=[], aligned_frames=[*rows, terminal]))["aligned"]
+    assert report["independent_endpoints"]["dissociated_correct"] == dict(n=1, accuracy=1.)
+    assert report["dissociation_by_method"][0]["dft_intact"] == 1
+    for result in (report, panel):
+        *excluded, accepted = result["frames"]
+        assert accepted["site_correct"] and accepted["dissociated_correct"]
+        for frame, (_, reason) in zip(excluded, cases, strict=True):
+            assert frame["status"] == "geometry_only" and frame["reason"] == reason
+            assert "rmsd_angstrom" in frame and frame["dissociated_correct"] is None
+    direct = validate_predictions(dict(frames=[dict(r, endpoint=False) for r in rows]))["frames"]
+    assert all("groups" in frame for frame in direct[:-1])
+    assert "groups" not in direct[-1] and direct[-1]["reason"] == "unverified_dft_scf"
+
+
+@pytest.mark.parametrize("source_format", ["cp2k_xyz", "qe_pw_output"])
+def test_native_aimd_single_point_keeps_ranking_and_forces_not_survival(call, source_format):
+    from chem_compute_ml.dft_validation import validate_predictions
+
+    args = batch()
+    for row in args["aligned_frames"]:
+        row["ml"].update(site="top", dissociated=False)
+        row["dft"].update(source=dict(format=source_format), source_calculation_mode="single_point",
+                          scf="converged", independent_label=True, site="top", dissociated=False,
+                          survived=True, survival_rule="keep_site")
+    endpoint = dict(row, endpoint=True, stable_substrate=[0])
+    result = validate_predictions(dict(frames=[endpoint]))
+    assert result["frames"][0]["reason"] == "dft_single_point_not_endpoint"
+    assert result["dissociation_by_method"] == []
+    review = call(args)
+    assert all("groups" in frame for frame in review["aligned"]["frames"])
+    model = review["comparisons"][0]["dft_check"]["models"]["m1"]
+    screen = model["facet_strata"][0]["retrospective_screen"]
+    assert screen["dft_top_k_recall"] == 1
+    assert screen["survival_fraction"] is None and screen["labelled"] == 0
+    assert screen["survival_endpoint_issues"] == {"0": "dft_single_point_not_endpoint"}

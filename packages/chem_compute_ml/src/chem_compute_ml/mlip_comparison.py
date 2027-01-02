@@ -565,7 +565,7 @@ def _facet_screen(
     k: int, tolerance: float, state_verified: bool,
 ) -> JsonDict:
     """Retrospective within-facet selection. Never infer endpoint survival from SCF."""
-    from chem_compute_ml.dft_validation import top_k_with_ties
+    from chem_compute_ml.dft_validation import _dft_convergence_issue, top_k_with_ties
 
     ranking = _spearman({
         "model": _tie_aware_ranks(predicted, tolerance),
@@ -576,9 +576,12 @@ def _facet_screen(
     rules = {
         refs[key]["survival_rule"] for key in predicted if is_identifier(refs[key].get("survival_rule"))
     }
+    endpoint_issues = {
+        key: issue for key in selected if (issue := _dft_convergence_issue(refs[key], endpoint=True))
+    }
     known = [
         refs[key]["survived"] for key in selected
-        if refs[key].get("independent_label") is True
+        if key not in endpoint_issues and refs[key].get("independent_label") is True
         and type(refs[key].get("survived")) is bool
         and is_identifier(refs[key].get("survival_rule"))
     ]
@@ -596,6 +599,7 @@ def _facet_screen(
         labelled=len(known), unknown=len(selected) - len(known),
         survival_fraction=sum(known) / len(selected) if reason is None else None,
         survival_withheld_reason=reason,
+        **({"survival_endpoint_issues": endpoint_issues} if endpoint_issues else {}),
     )
 
 
