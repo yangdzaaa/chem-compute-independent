@@ -167,10 +167,12 @@ Use the database task reference returned by MCP for continuation and audit. Quer
 
 候选只覆盖平行及单组反向的共线初值，不能推定氧化态、U 值或基态。SOC 需按自旋基底另给矢量。比较独立启动、同结构同方法的收敛解，检查末态局域磁矩、总磁矩、能量和几何。未完成的候选保留待查。
 
+比较同一结构的独立初猜时，选 `task_family="static"`，分开目录，分别合并候选的 `fresh_start_overrides`（含 `ISTART=0`、`ICHARG=2`），勿覆盖有意的续算设置。编译看 `spin_start_review`，预检看 `input_settings.spin_start_review`。`fresh_start_requested` 仅指输入请求，实际执行仍查输出。仅磁矩数值匹配不够：读取已有磁性波函数或密度时，[MAGMOM](https://vasp.at/wiki/MAGMOM) 用于对称性而非重设磁矩。经核实不含磁化密度的非磁 CHGCAR 配 `ICHARG=1` 是另一种初始化，不等同于独立原子密度起算。保留原检查点。
+
 下例把[双原子 Fe 共线候选](../vasp-calculation-brain/SKILL.md#adsorption-and-magnetic-controls)中的反平行初值交给输入预览。核对 `files.INCAR.content` 的位点顺序，`defer_potcar` 下缺少 PAW 文件，不能提交。这组网格只用于演示参数传递。
 
 ```json mcp=vasp_input_bundle_compile case=fe_seed_preview
-{"server":"vasp","tool":"vasp_input_bundle_compile","arguments":{"workdir":"/path/to/preview","poscar_path":"/path/to/Fe/POSCAR","task_family":"static","incar_overrides":{"ISPIN":2,"MAGMOM":"2 -2"},"kpoints":[3,3,3],"defer_potcar":true,"prefer_vaspkit":false,"write":false}}
+{"server":"vasp","tool":"vasp_input_bundle_compile","arguments":{"workdir":"/path/to/preview","poscar_path":"/path/to/Fe/POSCAR","task_family":"static","incar_overrides":{"ISPIN":2,"MAGMOM":"2 -2","ISTART":0,"ICHARG":2},"kpoints":[3,3,3],"defer_potcar":true,"prefer_vaspkit":false,"write":false}}
 ```
 
 `vasp_validate_input_set` 会复查已有文件。遇到 `magmom_count_mismatch` 或 `magmom_invalid_value`，先按正整数重复次数核对有限数值总数。共线每原子一个数，SOC 或非共线每原子三个数。不要自动补零或复制末项。明确目标版本时传入 `vasp_version`，再按该版手册核对非共线设置。

@@ -29,7 +29,7 @@ from chem_compute_vasp.input_validation import normalize_task_family as normaliz
 from chem_compute_vasp.input_validation import (
     parse_potcar_metadata_bytes as parse_potcar_metadata_bytes,
 )
-from chem_compute_vasp.magnetic_seeds import magmom_blocker
+from chem_compute_vasp.magnetic_seeds import magmom_blocker, spin_start_review
 from chem_compute_vasp.periodic_sampling import periodic_flags, planned_kspacing_review
 from chem_compute_vasp.text_output import parse_poscar_summary_text
 from chem_compute_vasp.vaspkit_runtime import (
@@ -1090,7 +1090,9 @@ def _compile_input_bundle(arguments: JsonDict, *, batch_child: bool = False) -> 
         incar_annotation_warnings.append(
             f"目标 VASP {vasp_version}; 注释目录参考 {DEFAULT_VASP_VERSION}, 版本兼容性未核验。"
         )
-    tags = incar_values(files["INCAR"] or "")
+    conflicts: set[str] = set()
+    tags = incar_values(files["INCAR"] or "", conflicts=conflicts)
+    spin_start = spin_start_review(tags, conflicts)
     missing_incar_parameter_reasons: list[str] = []
     if incar_annotations == "native_syntax_preserved":
         incar_annotation_warnings.append(
@@ -1184,6 +1186,9 @@ def _compile_input_bundle(arguments: JsonDict, *, batch_child: bool = False) -> 
                 "scope": "ICHARG only. No checkpoint transferred or verified. Check structure, "
                          "method and spin compatibility before reuse; review ISTART separately.",
             }
+    warnings = [sampling["code"]] if sampling and not native_spacing else []
+    if spin_start and spin_start["status"] != "fresh_start_requested":
+        warnings.append(spin_start["status"])
     return {
         "status": ("partial" if write else "preview")
         if defer_potcar
@@ -1222,7 +1227,8 @@ def _compile_input_bundle(arguments: JsonDict, *, batch_child: bool = False) -> 
         "local_potcar_read": False if defer_potcar else None,
         "kpoints_plan": kpoints_plan,
         **({"sampling_review": sampling} if sampling else {}),
-        **({"warnings": [sampling["code"]]} if sampling and not native_spacing else {}),
+        **({"spin_start_review": spin_start} if spin_start else {}),
+        **({"warnings": warnings} if warnings else {}),
         **(
             {"selective_dynamics_policy": selective_policy_summary}
             if selective_policy_summary is not None

@@ -70,6 +70,35 @@ def magmom_blocker(
     return None
 
 
+def spin_start_review(tags: Mapping[str, str], conflicts: set[str]) -> dict[str, Any] | None:
+    """Review collinear MAGMOM initialization controls, not execution or site identity."""
+    if "MAGMOM" not in tags or any(
+        tags.get(key, "").strip(".").upper() in {"TRUE", "T", "1", "YES"}
+        for key in ("LSORBIT", "LNONCOLLINEAR")
+    ):
+        return None
+    controls = {key: tags.get(key) for key in ("ISPIN", "ISTART", "ICHARG")}
+    if conflicts.intersection({*controls, "MAGMOM", "LSORBIT", "LNONCOLLINEAR"}):
+        status = "conflicting_spin_start_tags"
+    elif controls["ISPIN"] != "2":
+        status = "magmom_requires_collinear_ispin2"
+    elif controls["ICHARG"] in {"10", "11", "12"}:
+        status = "fixed_density_not_independent_scf"
+    elif controls["ISTART"] == "0" and controls["ICHARG"] == "2":
+        status = "fresh_start_requested"
+    elif controls["ISTART"] in {"1", "2", "3"} or controls["ICHARG"] == "1":
+        status = "review_magnetic_checkpoint"
+    else:
+        status = "independent_spin_start_not_explicit"
+    return {
+        "status": status, "incar": controls,
+        "scope": "INCAR only; checkpoint contents, actual initialization and final moments not verified.",
+        "guidance": "For independent collinear SCF seeds use separate directories and explicit "
+                    "ISPIN=2, ISTART=0, ICHARG=2. On magnetic restart MAGMOM sets symmetry, "
+                    "not new moments. ICHARG=1 with a verified nonmagnetic CHGCAR is distinct.",
+    }
+
+
 def element_table_magmom(symbols: Sequence[str], counts: Sequence[int]) -> dict[str, Any]:
     with files("chem_compute_vasp").joinpath(_TABLE).open("r", encoding="gbk") as stream:
         rows = csv.DictReader(stream)

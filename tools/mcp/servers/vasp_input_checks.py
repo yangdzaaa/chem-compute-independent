@@ -17,7 +17,7 @@ from chem_compute_vasp.band_path import (
 from chem_compute_vasp.calculation_analysis import incar_values
 from chem_compute_vasp.input_validation import ldau_species_settings, parse_potcar_metadata_bytes
 from chem_compute_vasp.input_validation import parse_potcar_metadata as parse_potcar_metadata
-from chem_compute_vasp.magnetic_seeds import magmom_blocker
+from chem_compute_vasp.magnetic_seeds import magmom_blocker, spin_start_review
 from chem_compute_vasp.periodic_sampling import (
     boundary_geometry,
     grid_problems,
@@ -192,6 +192,7 @@ def vasp_validate_input_set(arguments: JsonDict) -> JsonDict:
     problems: list[str] = []
     warnings: list[str] = []
     incar = None
+    spin_start = None
     grid = None
     comparison = None
     if "POTCAR" in raw:
@@ -200,7 +201,11 @@ def vasp_validate_input_set(arguments: JsonDict) -> JsonDict:
         warnings.append("POTCAR is licensed material; verify provenance and do not commit it")
     if "INCAR" in raw:
         text = raw["INCAR"].decode("utf-8", errors="replace")
-        incar = incar_values(re.sub(r"\\[ \t]*\r?\n", " ", text))
+        conflicts: set[str] = set()
+        incar = incar_values(re.sub(r"\\[ \t]*\r?\n", " ", text), conflicts=conflicts)
+        spin_start = spin_start_review(incar, conflicts)
+        if spin_start and spin_start["status"] != "fresh_start_requested":
+            warnings.append(spin_start["status"])
         if "ENCUT" not in incar:
             warnings.append("INCAR missing explicit ENCUT")
         if "EDIFF" not in incar:
@@ -389,6 +394,7 @@ def vasp_validate_input_set(arguments: JsonDict) -> JsonDict:
         "input_settings": {
             "periodic_boundary_flags": flags,
             "poscar_matches": poscar_matches,
+            **({"spin_start_review": spin_start} if spin_start else {}),
             "collinear_seed_matches": (
                 None if expected_moments is None or poscar_matches is False else moment_issue is None
             ),

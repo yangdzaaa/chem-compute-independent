@@ -666,6 +666,11 @@ def vasp_recommend_task_settings(arguments: JsonDict) -> JsonDict:
             warnings.append("soc_requires_explicit_vector_moments_in_spinor_basis")
         if order.get("method") == "relaxed_sites.v1" and intent == "dos":
             warnings.append("fixed_density_dos_requires_matching_spin_polarized_chgcar")
+        if intent == "static":
+            for candidate in order.get("candidates", []):
+                candidate["fresh_start_overrides"] = {
+                    **candidate["incar_overrides"], "ISTART": 0, "ICHARG": 2,
+                }
         recommendation["magnetic_order"] = order
     if schedule := arguments.get("aimd_temperature_schedule"):
         if family != "aimd":

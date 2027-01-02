@@ -696,3 +696,55 @@ def test_explicit_species_conflict_invalidates_partition_not_indexed_motion(tmp_
         advice = compute(tmp_path, compact=True, adsorbate_indices_1based=[2])
         assert advice["diagnosis"]["outcar_summary"]["species_conflict"] == raw["species_conflict"]
         assert not advice["restart_eligible"]
+
+
+def test_static_spin_candidates_separate_seed_values_from_restart_controls(tmp_path, local_compute):
+    from chem_compute_vasp.calculation_analysis import incar_values
+
+    parent = tmp_path / "relax"
+    parent.mkdir()
+    run_files(parent, [.4, .3, .2, .15, .1, .01])
+    (parent / "POSCAR").write_text(POSCAR.replace("0 0 .2", "0 0 .3"))
+    followup = local_compute(parent, compact=True, include_static_recommendation=True)["static_recommendation"]
+    args = dict(followup["arguments"])
+    args.pop("workdir")
+    rec = local_compute(
+        parent, followup["tool"], **args, periodic_boundary_flags=[True, True, False],
+        maximum_reciprocal_spacing_inv_angstrom=.5,
+        magnetic_order={"mode": "site_groups", "site_groups": [
+            {"symbol": "Cu", "indices": [0], "moment_mu_b": 2},
+            {"symbol": "H", "indices": [1], "moment_mu_b": 1},
+        ]},
+    )
+    plan = rec["application_plan"]
+    candidates = rec["recommendation"]["magnetic_order"]["candidates"]
+    for candidate, seed in zip(candidates, ("2 1", "2 -1"), strict=True):
+        child = tmp_path / candidate["name"]
+        child.mkdir()
+        for name in ("CHGCAR", "WAVECAR"):
+            (child / name).write_text("placeholder")
+        params = dict(plan["preview_parameters"], expected_collinear_moments_mu_b=candidate["moments_mu_b"])
+        for overrides, expected in (
+            (candidate["incar_overrides"], "independent_spin_start_not_explicit"),
+            (dict(candidate["incar_overrides"], ISTART=1, ICHARG=0), "review_magnetic_checkpoint"),
+            (dict(candidate["incar_overrides"], ISTART=0, ICHARG=1), "review_magnetic_checkpoint"),
+            (candidate["fresh_start_overrides"], "fresh_start_requested"),
+        ):
+            params["incar_overrides"] = overrides
+            preview = local_compute(child, plan["preview_tool"], **params)
+            assert preview["status"] == "preview"
+            assert preview["spin_start_review"]["status"] == expected
+            incar = preview["files"]["INCAR"]["content"]
+            tags = incar_values(incar)
+            assert tags["MAGMOM"] == seed and tags["ISPIN"] == "2"
+            if expected == "fresh_start_requested":
+                assert (tags["ISTART"], tags["ICHARG"]) == ("0", "2")
+            else:
+                assert expected in preview["warnings"]
+            assert all((child / name).read_text() == "placeholder" for name in ("CHGCAR", "WAVECAR"))
+        assert not (child / "INCAR").exists()
+        (child / "POSCAR").write_bytes((parent / "CONTCAR").read_bytes())
+        (child / "INCAR").write_text("ISTART=1\n" + incar)
+        review = local_compute(child, "vasp_validate_input_set", expected_collinear_moments_mu_b=candidate["moments_mu_b"])
+        assert review["input_settings"]["collinear_seed_matches"]
+        assert "conflicting_spin_start_tags" in review["warnings"]
