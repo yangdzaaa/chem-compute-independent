@@ -1001,10 +1001,11 @@ def _mcp_discovery_view(
 
 _JOB_NUMBER = r"[0-9]{1,20}(?:[_+][0-9]{1,20})?"
 _JOB_LIST = re.compile(rf"{_JOB_NUMBER}(?:(?:\s*[,、\uff0c和及]\s*|\s+){_JOB_NUMBER})*")
+_RESTART_QUESTION = re.compile(r"续算|接着算|(?:失败|中断|超时|没收敛).*继续")
 
 
 def _collection_job_ids(query: str) -> list[str]:
-    """Recognize one list in a collection question, not arbitrary numeric search terms."""
+    """Recognize one list for collection or an explicitly labelled restart review."""
     match = _JOB_LIST.search(query)
     if not match:
         return []
@@ -1013,11 +1014,18 @@ def _collection_job_ids(query: str) -> list[str]:
     intent = re.sub(r"(?i)\bslurm\s*(?=作业)", "", left) + right
     if not re.fullmatch(r"[\u4e00-\u9fff\s,\uff0c?\uff1f。]+", intent):
         return []  # Preserve other identifiers, parameter names, units and extra numbers.
-    if not re.search(r"取回|收回|收齐|收全|补收|回收|还缺|缺文件", intent):
-        return []
     ids = list(dict.fromkeys(re.findall(_JOB_NUMBER, match[0])))
     explicit = re.search(r"作业(?:号|编号)?$", left) or re.match(r"(?:这(?:几|批|些)个?)?作业", right)
     if re.match(r"(?:号?原子|度|摄氏|开尔文|号?订单|号?样品)", right):
+        return []
+    if _RESTART_QUESTION.search(intent):
+        labelled = re.search(r"作业(?:号|编号)?$", left) or (
+            not left and re.match(r"(?:这(?:几[个项]?|两[个项]|些|批))?作业", right)
+        )
+        if not labelled or re.match(r"号?(?:步|模型|温度|帧|层|轮|次)", right):
+            return []
+        return ids
+    if not re.search(r"取回|收回|收齐|收全|补收|回收|还缺|缺文件", intent):
         return []
     # Without a job label require both a batch receipt question and missing
     # output context. A list of atom indices or a bare number isn't enough.
@@ -1532,11 +1540,14 @@ def chem_compute_list_tools(arguments: JsonDict, *, catalog: Callable) -> JsonDi
         # A copied lookup must not silently follow a new session's defaults.
         # Request recorded evidence only, not executable task continuations.
         root = os.environ.get("CHEM_COMPUTE_PROJECT_ROOT", "").strip() or str(Path.cwd())
+        fields = ["target", "recorded_at_ns", "review.collection", "metrics", "recovery_children"]
+        if _RESTART_QUESTION.search(arguments["query"]):
+            fields.extend(["restart_review", "vasp_evidence"])
         page["next_call"] = {
             "tool": "chem_compute_project_tasks",
             "arguments": {"project_root": root, "execution_mode": execution_mode.value,
                           "view": "results", "job_ids": jobs,
-                          "fields": ["target", "recorded_at_ns", "review.collection", "metrics", "recovery_children"]},
+                          "fields": fields},
         }
     return page
 

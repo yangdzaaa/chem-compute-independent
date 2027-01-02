@@ -575,6 +575,20 @@ def test_project_handoff_by_scheduler_numbers(project, monkeypatch):
         assert not discover(question, 23, stage="submit")["tools"]
         bare = discover("401、405、999 哪些收回了\uff0c还缺什么\uff1f", 24, stage="monitor")
         assert bare["next_call"]["arguments"]["job_ids"] == ["401", "405", "999"]
+        no_ids = discover("只有作业号\uff0c失败后怎么继续\uff1f", 25)
+        assert no_ids["tools"][0]["name"] == name and "restart_review" in no_ids["tools"][0]["description"]
+        assert "next_call" not in no_ids
+        restart = discover("作业号\uff1a51、51_3\uff0c失败后怎么继续\uff1f", 26)["next_call"]
+        assert restart["tool"] == name and restart["arguments"]["job_ids"] == ["51", "51_3"]
+        assert "restart_review" in restart["arguments"]["fields"] and "execute" not in restart["arguments"]
+        assert "restart_review" not in handoff["arguments"]["fields"]
+        lookup = call_mcp_tool(process, name, restart["arguments"], 27)
+        assert lookup["ambiguous_job_ids"] == ["51"] and not lookup["live_state_verified"]
+        for number, text in enumerate((
+            "作业号 506、507 步后怎么续算", "温度 300、400 度续算", "模型编号 506、507 作业失败后继续",
+            "作业 506、507 号模型续算", "作业号 506、507 续算 unknown_parameter", "506、507 怎么续算",
+        ), 28):
+            assert discover(text, number).get("next_call", {}).get("tool") != name
     finally:
         process.terminate()
         process.wait(timeout=10)
