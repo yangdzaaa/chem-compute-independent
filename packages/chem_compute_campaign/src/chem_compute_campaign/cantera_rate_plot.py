@@ -141,6 +141,73 @@ class _History(_SurfaceRecord):
     history: list[_TransientSample] = Field(min_length=1)
 
 
+class _SteadyPlan(Input):
+    """Read-only next trial for each failing terminal pair, in input order. Never resume or submit."""
+
+    next_time_s: float = Field(gt=0, description="Absolute horizon from the original initial state.")
+    max_solves: int = Field(ge=0)
+    max_total_time_s: float = Field(ge=0, description="Sum of proposed full simulated horizons, not wall time.")
+    max_rate_drift_kmol_m2_s: float = Field(gt=0, description="Absolute drift allowed per selected gas species.")
+
+
+class _CoverageCheck(_Recorded):
+    max_abs_coverage_derivative_s_inv: float = Field(ge=0)
+    residual_resolution_s_inv: float = Field(ge=0)
+
+
+def _steady_trial(record, raw, plan, species, proposed):
+    from .cantera_kinetics import CanteraSurfaceInput
+
+    if record.endpoint_kind != "transient":
+        return dict(status="unavailable", reason="separate_steady_solve_not_a_history_sample")
+    if record.units.get("coverage_derivative") != "s^-1" or record.units.get("coverages") != "fraction_of_surface_sites":
+        return dict(status="unavailable", reason="coverage_units_required")
+    check = _Steady.model_validate(raw.get("steady"))
+    pair = record.history[-2:]
+    residuals = [_CoverageCheck.model_validate(row["rates"]) for row in raw["history"][-2:]]
+    last = residuals[-1]
+    if (check.requested or last.max_abs_coverage_derivative_s_inv != check.residual_s_inv
+            or last.residual_resolution_s_inv != check.residual_resolution_s_inv
+            or (check.status == "within_tolerance") != (
+                max(check.residual_s_inv, check.residual_resolution_s_inv) <= check.tolerance_s_inv)):
+        return dict(status="unavailable", reason="inconsistent_terminal_coverage_check")
+    start, end = pair
+    drift = {name: abs(end.rates.gas_species_net_production[name] - start.rates.gas_species_net_production[name])
+             for name in species}
+    floor = {name: sum(point.rates.gas_flux_resolution[name] for point in pair) for name in species}
+    peak = max(max(r.max_abs_coverage_derivative_s_inv, r.residual_resolution_s_inv) for r in residuals)
+    row = dict(sample_times_s=[start.time_s, end.time_s], max_residual_or_resolution_s_inv=peak,
+               tolerance_s_inv=check.tolerance_s_inv, rate_drift_kmol_m2_s=drift,
+               rate_resolution_sum_kmol_m2_s=floor,
+               terminal_net_rate_kmol_m2_s={name: end.rates.gas_species_net_production[name] for name in species})
+    if max(floor.values()) > plan.max_rate_drift_kmol_m2_s:
+        return dict(row, status="unavailable", reason="drift_tolerance_below_rate_resolution")
+    if peak <= check.tolerance_s_inv and max(drift.values()) <= plan.max_rate_drift_kmol_m2_s:
+        return dict(row, status="within_tolerance")
+    if plan.next_time_s <= end.time_s:
+        return dict(row, status="deferred", reason="later_horizon_required")
+    if proposed >= plan.max_solves or (proposed + 1) * plan.next_time_s > plan.max_total_time_s:
+        return dict(row, status="deferred", reason="solve_or_simulated_time_budget")
+    mechanism = record.mechanism
+    policy = raw["provenance"].get("configuration_policy")
+    if policy == "sha256_bound_self_contained_project_yaml":
+        mechanism = dict(path=mechanism, sha256=record.provenance.mechanism_file_sha256[mechanism])
+    elif policy != "allowlisted_bundled_mechanism":
+        return dict(row, status="unavailable", reason="mechanism_source_required")
+    state = record.standard_state
+    midpoint = end.time_s + (plan.next_time_s - end.time_s) / 2
+    if not end.time_s < midpoint < plan.next_time_s:
+        return dict(row, status="deferred", reason="later_horizon_required")
+    cfg = CanteraSurfaceInput(
+        mechanism=mechanism, gas_phase=record.gas_phase, surface_phase=record.surface_phase,
+        temperature_k=record.temperature_k, pressure_pa=state.gas_pressure_pa, gas_mole_fractions=state.gas_composition,
+        surface_coverages=record.initial_coverages, expected_site_density_mol_cm2=state.site_density_mol_cm2,
+        time_s=plan.next_time_s, sample_times_s=[end.time_s, midpoint],
+        steady_tolerance_s_inv=check.tolerance_s_inv, selectivity_products=list(record.product_carbon_atoms or {}),
+    )
+    return dict(row, status="proposed", handoff=dict(cantera_surface=cfg.model_dump(mode="json")))
+
+
 class CanteraHistoryWindow(Input):
     """Approximate signed amounts per area at each recorded reference temperature, not yields."""
 
@@ -155,6 +222,8 @@ class CanteraHistoryWindow(Input):
         description="Two distinct entries in species. Report molar fractions within this pair only, "
         "separately for resolved positive end net rates and integrated net amounts.",
     )
+    steady_plan: _SteadyPlan | None = Field(default=None, description="Review the last two saved samples of each "
+        "full history, independent of the integration window. Only propose bounded new transient trials.")
     plot_pair: bool = Field(default=False, description="Editable temperature plot of both products' "
                             "end and cumulative molar fractions; requires product_pair.")
     start_s: float = Field(ge=0, description="Exact recorded sample time. Zero must have been sampled.")
@@ -296,6 +365,8 @@ def history_window(data: dict[str, Any], reader=None) -> dict[str, Any]:
     if request.product_pair and (len(set(request.product_pair)) != 2 or not set(request.product_pair) <= set(names)):
         raise ValueError("choose_two_distinct_cantera_window_species")
 
+    trials = []
+
     def evaluate(raw):
         options, source = bind_prediction(dict(prediction=raw), reader)
         prediction = options["prediction"]
@@ -307,6 +378,13 @@ def history_window(data: dict[str, Any], reader=None) -> dict[str, Any]:
             end_net_rate_per_area={k: end.gas_species_net_production[k] for k in names},
             end_rate_resolution={k: end.gas_flux_resolution[k] for k in names}, rate_unit="kmol_m^-2_s^-1",
         )
+        if request.steady_plan:
+            try:
+                used = sum(row["status"] == "proposed" for row in trials)
+                trial = _steady_trial(record, prediction, request.steady_plan, names, used)
+            except (KeyError, ValueError, AttributeError):
+                trial = dict(status="unavailable", reason="terminal_rates_residual_or_restart_inputs_missing_or_invalid")
+            trials.append(dict(trial, temperature_k=record.temperature_k, prediction_sha256=summary["prediction_sha256"]))
         return record, samples, summary
 
     result, window, first = evaluate(request.prediction)
@@ -321,10 +399,23 @@ def history_window(data: dict[str, Any], reader=None) -> dict[str, Any]:
         mechanism=result.mechanism, mechanism_file_sha256=result.provenance.mechanism_file_sha256,
         scientific_qualification="not_assessed",
     )
+
+    def finish():
+        if plan := request.steady_plan:
+            if len({row["temperature_k"] for row in trials}) != len(trials):
+                raise ValueError("steady_plan_requires_distinct_temperatures")
+            proposed = sum(row["status"] == "proposed" for row in trials)
+            output["steady_plan"] = dict(
+                **plan.model_dump(), rows=trials, proposed_solves=proposed,
+                proposed_total_time_s=proposed * plan.next_time_s, submitted=False,
+                scope="last_two_saved_samples_not_unique_steady_state; restart_from_initial_not_checkpoint",
+            )
+        return output
+
     if request.compare_prediction is None:
         if request.plot_pair:
             output["pair_plot"] = _pair_plot(request, output)
-        return output
+        return finish()
 
     other, other_window, second = evaluate(request.compare_prediction)
     for key in ("mechanism", "provenance", "cantera_version", "gas_phase", "surface_phase",
@@ -351,7 +442,7 @@ def history_window(data: dict[str, Any], reader=None) -> dict[str, Any]:
     )
     if request.plot_pair:
         output["pair_plot"] = _pair_plot(request, output, second)
-    return output
+    return finish()
 
 
 def _point(row, name, steady, reference_rates):

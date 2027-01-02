@@ -849,6 +849,49 @@ def saved_history(run):
     return save
 
 
+def test_cantera_history_steady_plan_uses_terminal_pair_and_full_restart_budget(run, saved_history):
+    def record(temp):
+        doc = saved_history(f"{temp}.json", temp, [(0, -1), (1, -2), (2, -2)])
+        doc.update(mechanism="ptcombust.yaml", surface_phase="Pt_surf", initial_coverages={"PT(S)": 1.},
+                   steady=dict(requested=False, status="within_tolerance", residual_s_inv=0.,
+                               residual_resolution_s_inv=0., tolerance_s_inv=1e-6))
+        doc["provenance"].update(configuration_policy="allowlisted_bundled_mechanism",
+                                  mechanism_file_sha256={"ptcombust.yaml": "a" * 64, "gri30.yaml": "b" * 64})
+        doc["standard_state"]["site_density_mol_cm2"] = 2.7e-9
+        doc["units"].update(coverage_derivative="s^-1", coverages="fraction_of_surface_sites")
+        for row in doc["history"]:
+            row["rates"].update(max_abs_coverage_derivative_s_inv=0., residual_resolution_s_inv=0.)
+        return doc
+
+    first, other = record(500), record(950)
+    entry = first["history"][1]["rates"]
+    entry["max_abs_coverage_derivative_s_inv"] = .1
+    window = dict(prediction=first, compare_prediction=other, start_s=0, end_s=1,
+                  species=["CH4"], formula="trapezoid")
+
+    def plan(limit=1, seconds=5):
+        cfg = dict(next_time_s=5., max_total_time_s=seconds, max_solves=limit, max_rate_drift_kmol_m2_s=.01)
+        reply = run(dict(cantera_history_window=dict(window, steady_plan=cfg)))
+        assert not reply["solver_invocations"] and not reply["steady_plan"]["submitted"]
+        return reply["steady_plan"]
+
+    low, high = plan()["rows"]
+    assert low["status"] == "proposed" and high["status"] == "within_tolerance"
+    trial = low["handoff"]["cantera_surface"]
+    assert trial["temperature_k"] == 500 and trial["surface_coverages"] == first["initial_coverages"]
+    assert trial["sample_times_s"] == [2., 3.5] and trial["time_s"] == 5
+    assert not trial["selectivity_products"]  # the monitored feed is not a declared product
+    assert not plan(limit=0)["proposed_solves"] and not plan(seconds=3)["proposed_solves"]
+    other["history"][1]["rates"]["gas_species_net_production"]["CH4"] = -3.
+    assert plan()["rows"][1]["status"] == "deferred"
+    assert plan(limit=2, seconds=10)["proposed_solves"] == 2
+    entry["max_abs_coverage_derivative_s_inv"] = 0.
+    other["history"][1]["rates"]["gas_species_net_production"]["CH4"] = -2.
+    assert plan()["proposed_solves"] == 0
+    first["steady"]["status"] = "unresolved"
+    assert plan()["rows"][0]["status"] == "unavailable"
+
+
 def test_research_window_binds_reviewed_pair_and_reuses_archives(run, saved_history):
     question = "CO 的比例升高,可我想提高的是单位面积产量,这两个温度究竟怎么选?"
     archives = []

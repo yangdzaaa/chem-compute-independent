@@ -2607,6 +2607,11 @@ Keep the parent prediction when handing off `temperature_comparison`: its `prove
 
 **按目标选温度。** 如果目标是指定时间窗内每平方米多得到多少 CO，先看两份 `net_amount_per_area.CO`，而非比例或窗末速率。两温度窗口相同，平均净速率与累计净量的排序相同；窗末瞬时速率却可能相反。即使 CO 净量下降，只要 CO 与 CO₂ 的总净量降幅更大，CO 份额仍会升高。只比较已测窗口的界面净交换，不推断出口产量、稳态或最佳温度。
 
+**只建议延长未达标的温度，不启动计算。** 在上述单份或两份不同温度的 `cantera_history_window` 中，可选加
+`"steady_plan":{"next_time_s":5,"max_total_time_s":5,"max_solves":1,"max_rate_drift_kmol_m2_s":1e-11}`。
+数字仅为示例。按输入顺序检查各自**完整历史的最后两个记录点**（不截到积分窗末），同时检查覆盖度残差及其分辨率、所选气相物种的净速率绝对漂移。用记录的覆盖度容差，另由研究者指定漂移容差，单位 kmol m⁻² s⁻¹。
+`steady_plan.rows` 中只有 `proposed` 含候选 `handoff.cantera_surface`。它从原始初态重跑至指定绝对时刻，保留旧终点并在延长区间取中点，按完整模拟时长累计预算，不是续算或墙钟时间。须先核对机理版本与来源并获授权；本检查不加载机理。达标不代表唯一稳态；需比较灵敏度时另核正负扰动各自末段和共同观测时刻。
+
 **两种产物的分配：窗末和累计是否不同？** 在上述 `cantera_history_window` 中显式加 `"product_pair":["CO","CO2"]`，两者须为 `species` 中不同的物种；列出的 CH4 不进入分母。各温度及共同采样复核结果的 `pair_distribution` 分列 `instantaneous`（窗末净速率除以两者净速率之和）和 `cumulative`（先各自按实际秒数积分，再除以两者累计净量之和，不平均瞬时份额）。读 `denominator_species`、`denominator`、`denominator_unit` 与 `molar_fractions`。其中任一个净消耗或未超过记录的分辨率，该口径的份额为空，查 `unavailable`，不可当零或改用绝对值。只表示指定两物种间的净摩尔分配，不等同于完整产物选择性、碳收率或进料转化率。
 
 ### Cantera 两产物瞬时份额和累计份额画在一起
