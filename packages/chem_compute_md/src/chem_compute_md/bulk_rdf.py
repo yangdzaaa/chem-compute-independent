@@ -41,6 +41,37 @@ def curves(
     )
 
 
+def first_minimum(rdf: JsonDict, cutoff: float | None) -> JsonDict:
+    """Bracket the first interior post-peak trough, never choose a residence cutoff."""
+    review: JsonDict = dict(
+        requested_cutoff_nm=cutoff,
+        scope="Unsmoothed frame-weighted g(r). Bin edges for sensitivity checks, not a "
+              "confidence interval or a recommended shell. Check binning, pair counts and "
+              "independent sampling. A supplied residence cutoff is not validated by this scan.",
+    )
+    edges, values = rdf["edges_nm"], rdf["g_r"]
+    # Ignore zero differences so both ends of a flat extremum are preserved.
+    slopes = np.diff(values)
+    changes = np.flatnonzero(slopes)
+    rising = slopes[changes] > 0
+    peaks = np.flatnonzero(rising[:-1] & ~rising[1:])
+    if not len(peaks):
+        return dict(review, status="no_interior_peak")
+    i = int(peaks[0])
+    review["peak_range_nm"] = [edges[changes[i] + 1], edges[changes[i + 1] + 1]]
+    minima = np.flatnonzero(~rising[i + 1:-1] & rising[i + 2:])
+    if not len(minima):
+        return dict(review, status="no_post_peak_rise")
+    j = i + 1 + int(minima[0])
+    start, stop = int(changes[j]) + 1, int(changes[j + 1]) + 1
+    count = int(sum(rdf["pair_counts"][start:stop]))
+    return dict(
+        review, status="binned_trough" if count else "empty_trough",
+        range_nm=[edges[start], edges[stop]], pair_count=count, g_r=values[start],
+        coordination_at_edges=[rdf["coordination"][k - 1] for k in (start, stop)],
+    )
+
+
 def observe_population(
     state: JsonDict,
     occupancy: NDArray[np.int64],
@@ -106,6 +137,7 @@ def summarize(
         normalization="Observed pairs divided by shell volume times eligible ordered pairs times summed inverse volume. Full-cell homogeneous reference.",
         coordination_definition="Mean neighbors per reference atom up to each upper edge (exclusive except last, inclusive).",
     )
+    result["first_minimum"] = first_minimum(result, options["rdf_sites"].get("coordination_cutoff_nm"))
     if "coordination_population" in stats:
         cutoff = options["rdf_sites"]["coordination_cutoff_nm"]
         counts = stats["coordination_population"]["rows"]

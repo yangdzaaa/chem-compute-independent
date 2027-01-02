@@ -287,3 +287,26 @@ def test_reversing_sites_is_not_a_coordination_change(tmp_path):
         assert ["different sites" in d["label"] for d in graph["datasets"]] == [
             False, True, False, True
         ]
+
+
+@pytest.mark.parametrize(
+    ("values", "status", "span"),
+    [
+        ([1, 2, 3, 3], "no_interior_peak", None),
+        ([0, 3, 1, 0, 0], "no_post_peak_rise", None),
+        ([0, 2, 0, 0, 1], "empty_trough", [0.22, 0.34]),
+        ([0, 2, 2, 1, 3, 0, 4], "binned_trough", [0.30, 0.34]),
+    ],
+)
+def test_first_post_peak_minimum_preserves_bins_and_cutoff(values, status, span):
+    from chem_compute_md.bulk_rdf import first_minimum
+
+    edges = [0, 0.1, 0.22, 0.30, 0.34, 0.36, 0.4, 0.45]
+    rdf = dict(edges_nm=edges[:len(values) + 1], g_r=values, pair_counts=values,
+               coordination=np.cumsum(values).tolist())
+    result = first_minimum(rdf, 0.1)
+    assert result["requested_cutoff_nm"] == 0.1 and result["status"] == status
+    assert result.get("range_nm") == span
+    if status == "binned_trough":
+        assert result["peak_range_nm"] == [0.1, 0.30]
+        assert result["pair_count"] == 1 and result["coordination_at_edges"] == [4, 5]
