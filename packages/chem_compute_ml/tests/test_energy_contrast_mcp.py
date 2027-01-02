@@ -602,3 +602,51 @@ def test_paired_csv_keeps_ids_missing_and_common_holdout(
     rows[0]["NOH"] = rows[1]["NOH"] = rows[1]["NHO"] = ""
     rows[2]["NHO"] = ""
     assert "contrast_comparison_unpaired" in compare(refresh=True)["message"]
+
+
+def test_adsorption_csv_joins_by_site_without_subtracting_distinct_species(
+    workflow: tuple[Path, Invoke, Invoke, Invoke],
+) -> None:
+    project, ml, _, _ = workflow
+    rows: list[JsonDict] = [
+        dict(sample_id=f"s{i}", parent_id=f"p{i}", rotation_group=f"r{i}", material_id=metal,
+             element=metal, task_id=f"t{i}", source_sha256=digest(i), split="train" if i < 6 else "test",
+             facet="100" if i % 2 else "111", site="atop", conditions="fixed", stoichiometric_basis="one",
+             OH=i / 2, OH_unit="eV", OOH="" if i == 1 else i + 1, OOH_unit="eV")
+        for i, metal in enumerate(("Fe", "Fe", "Ni", "Ni", "Cu", "Cu", "Pt", "Pt"))
+    ]
+    descriptors = [dict(sample_id=f"s{i}", x=i * .3, x_unit="1") for i in reversed(range(8))]
+
+    def pin(name: str, data: list[JsonDict]) -> JsonDict:
+        path = project / name
+        with path.open("w", newline="") as f:
+            writer = csv.DictWriter(f, list(data[0]))
+            writer.writeheader()
+            writer.writerows(data)
+        return dict(csv_path=str(path), expected_file_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
+
+    def invoke() -> JsonDict:
+        return ml(dict(
+            operation="sparse_multiobjective_v1", seed=1, trees=4,
+            features=[dict(name="x", unit="1", source="fixture")],
+            objectives=dict(OH="minimize", OOH="minimize"),
+            adsorption_csv=dict(
+                **pin("labels.csv", rows), kind="electronic_structure", method="fixture",
+                settings_hash="same", fidelity="fixture", references=dict(OH="ref-OH", OOH="ref-OOH"),
+                descriptor_tables=[dict(**pin("x.csv", descriptors), source="fixture", columns=dict(x="x"))],
+            ),
+        ))
+
+    r = invoke()["receipt"]
+    assert "energy_contrast" not in r and r["layers"]["OH"]["observations"][0]["label"] == 0
+    assert r["layers"]["OOH"]["reference"] == "ref-OOH"
+    assert r["needs_labels"] == [dict(sample_id="s1", missing_layers=["OOH"])]
+    assert r["folds"]["s1"] == r["folds"]["s0"] and r["test_subjects"] == ["s6", "s7"]
+    assert r["layers"]["OH"]["test"]["element_transfer"]["unseen"] == dict(rows=2, elements=["Pt"])
+    audit = r["adsorption_audit"]
+    assert audit["descriptor_tables"][0]["record_numbers_in_primary_order"] == list(range(9, 1, -1))
+    assert not audit["source_verified"] and audit["missing_targets"][0]["csv_record_number"] == 3
+    rows[0]["material_id"] = "Fe-111"
+    assert "requires_one_material_id_per_element" in invoke()["message"]
+    descriptors.pop()
+    assert "descriptor_missing_sample" in invoke()["message"]

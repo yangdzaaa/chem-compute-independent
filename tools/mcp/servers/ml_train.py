@@ -69,8 +69,10 @@ from chem_compute_ml.regression_acquisition import AcquisitionFeedback
 from chem_compute_ml.sparse_multiobjective import (
     ContrastCompletionBudget,
     ContrastTable,
+    SparseAdsorptionTable,
     SparseMultiobjective,
     contrast_endpoint_review,
+    expand_adsorption_csv,
     expand_contrast_csv,
     fit_sparse_multiobjective,
     review_sparse_panel,
@@ -570,6 +572,10 @@ def tools() -> list[ToolSpec]:
                 " For a frozen-slab static return set completion_preview.adsorption_return to a pinned "
                 "{receipt_path,expected_file_sha256} of the adsorption_table_v1 request. Use selected_candidate_id "
                 "as adsorbed.task_id. Inspect completion_return before reusing its sparse request."
+                " For separate single-metal OH/OOH adsorption targets use sparse_multiobjective_v1 with "
+                "adsorption_csv (csv_path, expected_file_sha256, method, kind, settings_hash, fidelity, "
+                "references keyed per objective, optional descriptor_tables joined by sample_id), "
+                "features, objectives and seed. See sparse-multiobjective.md. No species subtraction."
                 " For paired adsorption columns (配对吸附能表), use sparse_multiobjective_v1 with features, "
                 "seed, energy_contrast and contrast_csv instead of subjects/layers. CSV: sample_id,material_id,"
                 "element,parent_id,rotation_group,task_id,source_sha256,split,facet,site,conditions,"
@@ -788,7 +794,7 @@ def _evaluation_schema() -> JsonDict:
     endpoints = {"type": "array", "minItems": 1, "maxItems": 32, "items": ContrastEndpoint.model_json_schema()}
     for model in (
         GroupedRegression, EmtRefit, MatrixRegression, StudyRegression, PredictGrouped, FeatureExplanation, GroupedParity, ElectronicTable, VaspTrajectoryLabels,
-        MultiobjectiveFit, MultiobjectivePredict, SparseMultiobjective, ContrastTable, AdsorptionTable, AdsorptionPanel,
+        MultiobjectiveFit, MultiobjectivePredict, SparseMultiobjective, SparseAdsorptionTable, ContrastTable, AdsorptionTable, AdsorptionPanel,
     ):
         regression = _dataset_schema("request", model)
         if model in (GroupedRegression, PredictGrouped):
@@ -1259,8 +1265,12 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                         return _preview_result(operation, mode, receipt=audit, independent_validation=False)
                     if "completion_preview" in raw:
                         return _preview_result(operation, mode, receipt=sparse_preview(project, raw, parent))
-                    table_audit = None
-                    if "contrast_csv" in raw:
+                    table_audit = adsorption_audit = None
+                    if "adsorption_csv" in raw:
+                        raw, adsorption_audit = expand_adsorption_csv(
+                            SparseAdsorptionTable.model_validate(raw), partial(read_table, project),
+                        )
+                    elif "contrast_csv" in raw:
                         links = raw.get("contrast_endpoints")
                         paired = ContrastTable.model_validate({
                             k: v for k, v in raw.items() if k not in {"previous_panel", "contrast_endpoints"}
@@ -1281,10 +1291,12 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                         {k: v for k, v in raw.items() if k != "previous_panel"}, previous=parent,
                         paired_csv=table_audit is not None,
                     )
-                    if electronic is not None or table_audit is not None:
+                    if electronic is not None or table_audit is not None or adsorption_audit is not None:
                         sparse_receipt.pop("receipt_sha256")
                         if table_audit is not None:
                             sparse_receipt["table_audit"] = table_audit
+                        elif adsorption_audit is not None:
+                            sparse_receipt["adsorption_audit"] = adsorption_audit
                         else:
                             sparse_receipt["reopened_electronic"] = electronic
                         sparse_receipt["receipt_sha256"] = digest(sparse_receipt)

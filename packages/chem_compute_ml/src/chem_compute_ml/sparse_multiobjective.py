@@ -14,7 +14,14 @@ from pydantic import Field
 
 from chem_compute_ml.acquisition_continuation import AcquisitionBalance
 from chem_compute_ml.candidate_eligibility import ExactIdentifier, GroupKey
-from chem_compute_ml.grouped_csv import ContrastCsv, CsvReference, _parse
+from chem_compute_ml.grouped_csv import (
+    AdsorptionCsv,
+    ContrastCsv,
+    CsvReference,
+    TableInput,
+    _joined_rows,
+    _parse,
+)
 from chem_compute_ml.grouped_regression import (
     Column,
     LabelEvidence,
@@ -95,6 +102,56 @@ def _contrast_gaps(rows: list[JsonDict], keys: list[str]) -> list[JsonDict]:
     ]
 
 
+class SparseAdsorptionTable(_Record):
+    operation: Literal["sparse_multiobjective_v1"]
+    adsorption_csv: AdsorptionCsv
+    objectives: dict[ExactIdentifier, Literal["minimize", "maximize"]] = Field(min_length=1, max_length=8)
+    features: list[Column] = Field(min_length=1, max_length=128)
+    seed: int = Field(ge=0, le=4294967295)
+    trees: int = Field(default=16, ge=2, le=64)
+
+
+def _surface_observations(
+    rows: list[JsonDict], layers: dict[str, JsonDict], table: AdsorptionCsv | ContrastCsv,
+) -> None:
+    materials: dict[str, str] = {}
+    for row in rows:
+        sid = row["sample_id"]
+        element = row["element"]
+        if missing_group_label(element) or materials.setdefault(element.casefold(), row["material_id"]) != row["material_id"]:
+            prefix = "contrast_csv" if isinstance(table, ContrastCsv) else "adsorption_csv"
+            raise ValueError(prefix + "_requires_one_material_id_per_element:" + sid)
+        context = {k: row.pop(k) for k in ReactionContext.model_fields}
+        row["reaction_context"] = context
+        for key, value in row.pop("labels").items():
+            layers[key]["observations"].append(dict(
+                sample_id=sid, label=value, reaction_context=context,
+                label_evidence=dict(kind=table.kind, method=table.method, unit="eV",
+                                    artifact_sha256=table.expected_file_sha256, observation_id=digest([sid, key])),
+            ))
+
+
+def expand_adsorption_csv(request: SparseAdsorptionTable, content: TableInput) -> tuple[JsonDict, JsonDict]:
+    """Keep distinct species as separate responses, never a shared-reference contrast."""
+    table = request.adsorption_csv
+    if table.references.keys() != request.objectives.keys():
+        raise ValueError("adsorption_csv_requires_reference_per_objective")
+    targets = {key.casefold() for key in request.objectives}
+    if any(name.casefold() in targets for src in table.descriptor_tables for name in src.columns.values()):
+        raise ValueError("adsorption_csv_target_in_descriptor_table")
+    columns = [Column(name=k, unit="eV", source=table.method) for k in request.objectives]
+    rows, audit = _joined_rows(request.features, table, content, columns)
+    layers = {
+        c.name: dict(key=c.name, target=c.model_dump(), observations=[], reference=table.references[c.name],
+                     settings_hash=table.settings_hash, fidelity=table.fidelity)
+        for c in columns
+    }
+    audit.update(record_sample_ids=[r["sample_id"] for r in rows], missing_targets=_contrast_gaps(rows, list(layers)),
+                 label_kind=table.kind)
+    _surface_observations(rows, layers, table)
+    return dict(request.model_dump(exclude={"adsorption_csv"}), subjects=rows, layers=list(layers.values())), audit
+
+
 def expand_contrast_csv(
     request: ContrastTable, content: bytes, previous: JsonDict | None = None,
 ) -> tuple[JsonDict, JsonDict]:
@@ -119,20 +176,7 @@ def expand_contrast_csv(
         for i, feature in enumerate(request.features)
     }
     audit.update(missing_branches=_contrast_gaps(rows, list(layers)), label_kind=table.kind)
-    materials: dict[str, str] = {}
-    for row in rows:
-        sid = row["sample_id"]
-        element = row["element"]
-        if missing_group_label(element) or materials.setdefault(element.casefold(), row["material_id"]) != row["material_id"]:
-            raise ValueError("contrast_csv_requires_one_material_id_per_element:" + sid)
-        context = {k: row.pop(k) for k in ReactionContext.model_fields}
-        row["reaction_context"] = context
-        for key, value in row.pop("labels").items():
-            layers[key]["observations"].append(dict(
-                sample_id=sid, label=value, reaction_context=context,
-                label_evidence=dict(kind=table.kind, method=table.method, unit="eV",
-                                    artifact_sha256=table.expected_file_sha256, observation_id=digest([sid, key])),
-            ))
+    _surface_observations(rows, layers, table)
     audit.update(column_keys=[pair.left, pair.right], record_sample_ids=[r["sample_id"] for r in rows])
     expanded = dict(request.model_dump(exclude={"contrast_csv"}), subjects=rows, layers=list(layers.values()))
     if previous is not None:

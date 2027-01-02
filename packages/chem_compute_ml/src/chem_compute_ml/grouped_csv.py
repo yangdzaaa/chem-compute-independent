@@ -64,6 +64,16 @@ class JoinedCsv(CsvReference):
     descriptor_tables: list[DescriptorCsv] = Field(default_factory=list, max_length=8)
 
 
+class AdsorptionCsv(JoinedCsv):
+    """Single-metal surface rows, with a separate eV reference for each measured target."""
+
+    kind: Literal["dft", "electronic_structure", "mlp"]
+    method: ExactIdentifier
+    settings_hash: ExactIdentifier
+    fidelity: ExactIdentifier
+    references: dict[ExactIdentifier, ExactIdentifier] = Field(min_length=1, max_length=8)
+
+
 TableInput = bytes | Callable[[CsvReference], bytes]
 
 
@@ -161,7 +171,7 @@ def _parse(
         raise ValueError("grouped_csv_digest_mismatch")
     mixed = isinstance(table, GroupedCsv) and table.include_candidates
     pool = not targets
-    paired = isinstance(table, ContrastCsv)
+    paired = isinstance(table, (ContrastCsv, AdsorptionCsv))
     metadata = set(_Origin.model_fields) if pool else _METADATA
     if paired:
         metadata = set(_Origin.model_fields) | {

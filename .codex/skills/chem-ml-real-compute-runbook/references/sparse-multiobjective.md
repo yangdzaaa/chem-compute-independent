@@ -260,3 +260,12 @@ rank_deficient 表示输入列的独立变化不足；正则化能选定一组�
 即使 checked 也仅说明公式复算吻合。full_column_rank 时看 condition_number（最大与最小奇异值之比），
 数值较大时警惕系数敏感性；满秩不证明因果解释或域外可信度。rank_unavailable 或旧回执缺字段不能视作通过。
 原单位复算不稳定时标记 `unstable_raw_basis` 并省略不可靠系数。该对照不是森林预测公式或因果解释。
+
+### 已有 OH、OOH 单金属多晶面宽表
+
+只问两个吸附能各自能否预测时，不用 `energy_contrast`，也不要临时假设共用气相参照。在 `ml_train_evaluate_predictions` 的 request 中传 `operation="sparse_multiobjective_v1"`、`seed`、`features`、用户指定方向的 `objectives`（例如 `{"OH":"minimize","OOH":"minimize"}` 仅适用于希望两项都更低），以及一个 `adsorption_csv`，代替 subjects 和 layers。
+
+- `adsorption_csv` 提供项目内绝对路径 csv_path、expected_file_sha256、kind、method、settings_hash、fidelity 及逐列 `references={"OH":"<OH 参照>","OOH":"<OOH 参照>"}`。仅限统一方法和设置下的电子吸附能，按声明使用，不验算原始计算。不同口径先分表。
+- 主表列：`sample_id,material_id,element,parent_id,rotation_group,task_id,source_sha256,split,facet,site,conditions,stoichiometric_basis,OH,OH_unit,OOH,OOH_unit`。每个表面位点独立一行，同一金属所有面和位点共用 material_id 与 split，保留真实主体来源。目标单位均填 eV，未测只留空数值，实测 0 仍是标签。
+- 每项 features 给 name、unit、source。主表追加各特征及其 _unit 列，或在 adsorption_csv.descriptor_tables 传已固定的副表，例如单个来源用 csv_path、expected_file_sha256、source 及 `columns={"Eads-C":"C","Eads-H":"H","Eads-O":"O","Eads-N":"N"}`。副表列 `sample_id,C,C_unit,H,H_unit,O,O_unit,N,N_unit`，按原样本 ID 一一关联，不按行号。描述符不完整时先核对缺失，不能填零或从目标列取值。
+- 看 adsorption_audit.missing_targets 的原行号、晶面、位点和分区；needs_labels 只列训练缺项。分层看 oof/test.element_transfer。只有一个金属时不能检验新金属泛化。方向仅用于目标排序，不代表活性。
