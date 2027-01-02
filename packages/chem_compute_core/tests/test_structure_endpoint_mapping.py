@@ -316,6 +316,24 @@ def test_same_bidentate_endpoint_different_initial_contacts(tmp_path):
             assert item["initial_frame"]["initial_atom_map"] == ref["target_indices"]
         assert mapped[0]["initial_frame"]["initial_hash"] != mapped[1]["initial_frame"]["initial_hash"]
         assert run(key, dict(request, structure_paths=[swapped, paths[0]]))["results"] == mapped[::-1]
+        # Exchanging two mobile Cu rows must not split a geometry group.
+        # Keep the mapped order for attribution even though the slab set is identical.
+        slab_order = [1, 0, 2, 3, 4, 5, 6]
+        slab_swap = str(tmp_path / "CONTCAR.slab_swap")
+        write(slab_swap, wrapped[slab_order], format="vasp", direct=True)
+        grouped = run(key, dict(
+            args, structure_paths=[paths[0], slab_swap, distinct],
+            reference=dict(paths_by_structure={
+                paths[0]: bindings[paths[0]],
+                slab_swap: dict(candidate_id="moved", path=refs[paths[1]], target_indices=slab_order),
+                distinct: dict(candidate_id="other", path=refs[paths[1]], target_indices=indices),
+            }),
+        ))
+        assert grouped["equivalence"]["groups"] == [[0, 1], [2]]
+        second = grouped["results"][1]
+        assert second["slab_indices"] == slab_order[:4]
+        assert "site_migration" in second["endpoint_identity"]["events"]
+        assert second["endpoint_identity"]["retain_original_label"] is False
         bindings[swapped]["candidate_id"] = "retained"
         for row in run(key, request)["results"]:
             assert "duplicate_endpoint_candidate_id" in row["problems"]

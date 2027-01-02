@@ -836,9 +836,14 @@ def _batch_equivalence(rows: list[JsonDict], policy: JsonDict, *, align_slab_ori
             continue
         # Review flags depend on the starting pose and on wrapping. They
         # belong to the individual row, not the endpoint geometry class.
+        slab = row["slab_indices"]
+        if not align_slab_origins and row.get("reference_comparison", {}).get("target_indices"):
+            # A mapped slab is a set of target rows, not a second atom order.
+            # Keep the actual row labels (element and fixed axes) and mapping intact.
+            slab = sorted(slab)
         key = (
             tuple(row["adsorbate_indices"]),
-            tuple(row["slab_indices"]),
+            tuple(slab),
             labels,
             row.get("mapped_adsorbate", {}).get("record_sha256"),
             row.get("directed_site", {}).get("bare_sha256"),
