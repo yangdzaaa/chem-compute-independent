@@ -343,3 +343,32 @@ def test_current_reference_required_for_inventory_table_and_replacement(invoke):
     assert invoke(MISSING, inventory)["status"] == "PASS"
     assert invoke(TABLE, table)["table"][0]["energy_hartree"] == -2
     assert invoke(MATRIX, matrix)["efficiency"]["verified_reuse"]["final_rate"] == 0.5
+
+
+def test_dissociated_product_cannot_fill_intact_adsorption_branch(invoke):
+    intact = dict(label="OH*", intact_target=True, energy_hartree=-10, verified=True,
+                  evidence_ref="a.log", parsed=dict(dissociated=False))
+    split = dict(label="O*+H*", intact_target=False, energy_hartree=-10.1, verified=True,
+                 evidence_ref="b.log", identity_valid=True, parsed=dict(dissociated=True))
+    wrong = dict(split, label="OH*-bridge", intact_target=True)
+    paths = [
+        dict(name="adsorption", required_labels=["OH*", "OH*-bridge"],
+             barriers=["TS"], solvation=["solv"], controls=["control"]),
+        dict(name="split", required_labels=["OH*", "O*+H*"]),
+    ]
+    for source in (
+        wrong,
+        dict(wrong, parsed={}, energy_source={"selected_frame": split["parsed"]}),
+        dict(wrong, parsed={"printed_electronic": dict(
+            dissociated=True, correlated_total_hartree={"MP2": -10.1})}, level="MP2"),
+    ):
+        inventory = invoke(MISSING, dict(nodes=[intact, source, split], hypotheses=paths))
+        assert inventory["missing"] == ["OH*-bridge"]
+        assert inventory["identity_issues"] == {"OH*-bridge": "dissociated_endpoint_for_intact_target"}
+        assert inventory["affected_hypotheses"] == {"OH*-bridge": ["adsorption"]}
+        assert inventory["unverified_evidence"] == {k: ["adsorption"] for k in ("TS", "solv", "control")}
+        assert inventory["mechanism"] == "not_evaluated"
+        assert invoke(TABLE, dict(nodes=[source]))["table"] == []
+    intact["attempts"] = [split]
+    table = invoke(TABLE, dict(nodes=[intact, split]))["table"]
+    assert [(row["label"], row["energy_hartree"]) for row in table] == [("OH*", -10), ("O*+H*", -10.1)]

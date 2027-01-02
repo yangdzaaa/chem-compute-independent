@@ -98,7 +98,11 @@ readback and plot request. A different `parsed.geometry_hash` or
 matches. Check atom order and constraint masks when supplied. Resolve conflicts
 from the original frame before replay. A dissociated product needs a separate
 identity confirmation (`identity_valid=true`), with evidence specific to that
-product. Check barriers, solvation and experimental controls independently.
+product. Set `intact_target=true` on a node requiring an intact adsorbate. For
+example, a confirmed O* + H* endpoint cannot fill OH* at another site. Keep the
+original observation and its `dissociated=true` flag; review O* + H* under its
+own label, not by clearing a failed OH* gate. Check barriers, solvation and
+experimental controls independently.
 
 ```json mcp=qc_workflow_manifest_create case=opt-before-freq
 {"server":"qc-workflow","tool":"qc_workflow_manifest_create","arguments":{

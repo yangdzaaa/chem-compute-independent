@@ -136,7 +136,9 @@ def profile_schema(extra: JsonDict | None = None) -> JsonDict:
             "and a common positive temperature_k. Declared energy units must be Hartree and "
             "reference_state must be shared. Never infer thermal values from SCF. A withdrawn "
             "reference, ineligible conformer screen or inconsistent trajectory cannot supply "
-            "a target state. Use a separately verified final product. Optional mapped "
+            "a target state. Set intact_target=true for intact intermediates. A dissociated "
+            "endpoint needs its own confirmed product node (identity_valid=true), not an "
+            "intact label. Optional mapped "
             "trajectory endpoints use atomic_numbers and zero-based bonds in a common atom order.",
         },
         "required_labels": {"type": "array", "items": {"type": "string"}},
@@ -473,36 +475,55 @@ def _energy_layers(node: JsonDict) -> tuple[JsonDict, JsonDict, JsonDict, bool, 
     return parsed, family, printed, oniom, cp
 
 
+def _selected_family(node: JsonDict) -> JsonDict | None:
+    layers = _energy_layers(node)
+    if layers is None:
+        return None
+    parsed, family, printed, oniom, cp = layers
+    if oniom or cp or parsed.get("energy_scope") == "qmmm":
+        return family
+    if not _thermal_node(node) and printed.get("correlated_total_hartree"):
+        return printed
+    return {}
+
+
+def _profile_identity_issue(node: JsonDict) -> str | None:
+    from chem_compute_campaign.free_energy_checks import (
+        reaction_identity_issue,
+        reaction_source_layers,
+    )
+
+    if issue := reaction_identity_issue(node):
+        return issue
+    sources = reaction_source_layers(node)
+    if selected := _selected_family(node):
+        sources.extend(reaction_source_layers(selected))
+    # Confirming the identity of a product cannot make it an intact intermediate.
+    if any(source.get("dissociated") for source in sources):
+        if any(source.get("intact_target", False) is not False for source in sources):
+            return "dissociated_endpoint_for_intact_target"
+        if node.get("identity_valid") is not True:
+            return "dissociated_product_identity_unverified"
+    return None
+
+
 def _excluded(node: JsonDict) -> bool:
     from chem_compute_campaign.free_energy_checks import (
         reaction_identity_issue,
         reaction_source_layers,
     )
 
-    # A dissociated product may be the intended node on this reaction path.
-    if (_selected_source_conflicts(node) or species_metric_issue(node) or reaction_identity_issue(node)
+    if (_selected_source_conflicts(node) or species_metric_issue(node) or _profile_identity_issue(node)
             or energy_evidence_issue(node, allow_dissociation=True)):
         return True
-    if any(
-        source.get("connectivity_verified", True) is not True
-        or (source.get("dissociated") and node.get("identity_valid") is not True)
-        for source in reaction_source_layers(node)
-    ):
+    if any(source.get("connectivity_verified", True) is not True for source in reaction_source_layers(node)):
         return True
-    layers = _energy_layers(node)
-    if layers is None:
+    selected = _selected_family(node)
+    if selected is None:
         return True
-    parsed, family, printed, oniom, cp = layers
-    if oniom or cp or parsed.get("energy_scope") == "qmmm":
-        selected = family
-    elif not _thermal_node(node) and printed.get("correlated_total_hartree"):
-        selected = printed
-    else:
-        return False
     return (selected.get("connectivity_verified", True) is not True
             or reaction_identity_issue(selected) is not None
             or species_metric_issue(selected) is not None
-            or (bool(selected.get("dissociated")) and node.get("identity_valid") is not True)
             or energy_evidence_issue(selected, allow_dissociation=True) is not None)
 
 
@@ -650,10 +671,7 @@ def reaction_profile_energy_table(arguments: JsonDict) -> JsonDict:
 
 
 def reaction_profile_missing_nodes(arguments: JsonDict) -> JsonDict:
-    from chem_compute_campaign.free_energy_checks import (
-        reaction_identity_issue,
-        reaction_source_layers,
-    )
+    from chem_compute_campaign.free_energy_checks import reaction_source_layers
 
     nodes = arguments.get("nodes") or []
     identifiers = [node["label"] for node in nodes if "label" in node]
@@ -707,7 +725,7 @@ def reaction_profile_missing_nodes(arguments: JsonDict) -> JsonDict:
             if mismatch:
                 conflicts[label] = mismatch
             elif label in unusable:
-                conflicts[label] = [reaction_identity_issue(node) or "reference_unusable"]
+                conflicts[label] = [_profile_identity_issue(node) or "reference_unusable"]
     labels.difference_update(conflicts)
     hypotheses = []
     coverage = {}
@@ -827,7 +845,7 @@ def reaction_profile_missing_nodes(arguments: JsonDict) -> JsonDict:
             "excluded_nodes": sorted(unusable),
             "identity_issues": {
                 label: reason for label in sorted(unusable)
-                if (reason := reaction_identity_issue(by_label[label]))
+                if (reason := _profile_identity_issue(by_label[label]))
             },
             "node_inventory": "not_evaluated"
             if not required
