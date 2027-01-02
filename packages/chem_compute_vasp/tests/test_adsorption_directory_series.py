@@ -483,6 +483,27 @@ def test_builder_to_initial_site_ticks_and_reopened_energy_plot(tmp_path, monkey
     assert mapped["endpoint_summary"]["original_label_review_indices"] == [1, 2]
     assert "same final geometry" in mapped["configuration_comparison"]["site_interpretation"]
     assert mapped["configuration_comparison"]["delta_ev_per_cell"] == pytest.approx(-.2)
+    # A task-local partition also binds old directories in an absolute
+    # adsorption series. Missing evidence never borrows another row's map.
+    local = [dict(item, substrate_indices_1based=[1, 2]) for item in legacy_items]
+    old = _call(dict(args, slab_adsorbate=[*local, double]))
+    assert old["endpoint_summary"]["geometry_equivalence"]["groups"] == [[1, 2]]
+    assert old["endpoint_summary"]["by_final_contacts"]["unverified"] == [3]
+    assert all("initial_site" not in r for r in old["rows"][:2])
+    assert [r["adsorption_energy_ev"] for r in old["rows"]] == [r["adsorption_energy_ev"] for r in matched["rows"]]
+    assert all(json.loads(r["final_site"])["geometry_group_indices"] == [1, 2]
+               for r in list(csv.DictReader(io.StringIO(old["csv"])))[:2])
+    plot = ScientificPlot.model_validate(old["document"])
+    assert "Possible repeated endpoints" in plot.title
+    figure = build_figure(plot)
+    figure.canvas.draw()
+    assert figure.axes[0].title.get_window_extent().y1 <= figure.bbox.y1
+    wrong = _call(dict(args, slab_adsorbate=[dict(local[0], substrate_indices_1based=[1, 3]), legacy_items[1]]))
+    assert [r["final_site"]["reason"] for r in wrong["rows"]] == [
+        "unverified_clean_partition", "initial_site_unverified",
+    ]
+    assert not wrong["endpoint_summary"]["geometry_equivalence"]["groups"]
+    assert wrong["endpoint_summary"]["raw_energy_indices"] == [1, 2]
     for key, changed in (("candidate_manifest_path", "missing.json"), ("expected_poscar_sha256", "0"*64)):
         broken = _call(dict(legacy, slab_adsorbate=[dict(legacy_items[0], **{key: changed}), legacy_items[1]]))
         assert broken["rows"][0]["final_site"]["assessment"] == "unverified"

@@ -2587,6 +2587,17 @@ def _surface_option(schema: JsonDict) -> JsonDict:
     # Only a shared rational coefficient replaces the per-row integer counts.
     item = batch["items"]
     optional_count = dict(item, required=[k for k in item["required"] if k != "isolated_reference_units"])
+    # Only absolute series accept row-local partitions. configuration_only
+    # retains its shared partition and cannot silently ignore a per-task map.
+    optional_count["properties"] = {
+        **item["properties"],
+        "substrate_indices_1based": {
+            "type": "array", "items": {"type": "integer", "minimum": 1}, "minItems": 1, "uniqueItems": True,
+            "description": "For endpoint_check without a manifest: this task's POSCAR substrate rows. "
+                           "Bind both structure hashes. No original site label inferred.",
+        },
+    }
+    optional_count["not"] = {"required": ["candidate_manifest_path", "substrate_indices_1based"]}
     return dict(schema, required=["task_id"], properties={
         **properties, "compare_surface": other,
         "slab_adsorbate": dict(covered, oneOf=[single, dict(batch, items=optional_count)]),
@@ -2728,7 +2739,7 @@ def execution_tools(_handlers) -> list[ToolSpec]:
                             "description": "Array including configuration_only, a/b surface. Sorted pair keys, e.g. C-Cu, and lower/upper "
                                            "distance divided by ASE covalent radii sum, as in structure_adsorption_preflight. "
                                            "Bind POSCAR and CONTCAR hashes. Use candidate_manifest_path per run; "
-                                           "configuration_only also accepts explicit substrate_indices_1based "
+                                           "Alternatively provide substrate_indices_1based per task (top-level for configuration_only) "
                                            "without a manifest for mapped geometry, not original labels.",
                             "additionalProperties": {
                                 "type": "array", "minItems": 2, "maxItems": 2,

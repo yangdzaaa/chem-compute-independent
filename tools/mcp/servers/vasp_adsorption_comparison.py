@@ -554,6 +554,27 @@ def _clean_transfer(
     )
 
 
+def _covered_partition(covered: JsonDict, indices: list[int] | None, issues: list[str]) -> JsonDict:
+    partition = dict(status="not_declared")
+    if indices:
+        partition = dict(status="unverified", substrate_indices_1based=indices)
+        count = sum(covered["counts"])
+        if (0 < len(indices) < count and max(indices) <= count
+                and not any("mismatch" in key or "structure_incomplete" in key for key in issues)):
+            # Use the parsed group counts, not element-specific guesses or the final contact list.
+            selected = set(indices)
+            slab, extra = Counter(), Counter()
+            i = 0
+            for symbol, n in zip(covered["species"], covered["counts"], strict=True):
+                matches = sum(i < j <= i + n for j in selected)
+                slab[symbol] += matches
+                extra[symbol] += n - matches
+                i += n
+            partition.update(status="declared_rows_only", substrate_atoms=dict(+slab),
+                             remaining_atoms=dict(+extra))
+    return partition
+
+
 def review_references(arguments: JsonDict, *, energy_runs: dict[str, VaspRealOutputPackage] | None = None) -> JsonDict:
     """Inventory observations without inventing paths, reference species or a reaction."""
     from chem_compute_vasp.adsorption_method import adsorption_method_review
@@ -585,24 +606,7 @@ def review_references(arguments: JsonDict, *, energy_runs: dict[str, VaspRealOut
         if role == "clean_relaxation":
             observed[role]["energy_settings"] = data["outcar_summary"]["adsorption_energy_settings"]
     covered = observed["slab_adsorbate"]
-    partition = dict(status="not_declared")
-    if indices := arguments.get("substrate_indices_1based"):
-        partition = dict(status="unverified", substrate_indices_1based=indices)
-        issues = covered["parser_blockers"]
-        count = sum(covered["counts"])
-        if (0 < len(indices) < count and max(indices) <= count
-                and not any("mismatch" in key or "structure_incomplete" in key for key in issues)):
-            # Use the parsed group counts, not element-specific guesses or the final contact list.
-            selected = set(indices)
-            slab, extra = Counter(), Counter()
-            i = 0
-            for symbol, n in zip(covered["species"], covered["counts"], strict=True):
-                matches = sum(i < j <= i + n for j in selected)
-                slab[symbol] += matches
-                extra[symbol] += n - matches
-                i += n
-            partition.update(status="declared_rows_only", substrate_atoms=dict(+slab),
-                             remaining_atoms=dict(+extra))
+    partition = _covered_partition(covered, arguments.get("substrate_indices_1based"), covered["parser_blockers"])
     method = adsorption_method_review(runs)
     transfer = {}
     if "clean_relaxation" in observed:
@@ -907,7 +911,9 @@ def comparison(
         rows.append(row)
         try:
             run = {k: item[k] for k in VaspRealOutputDirectoryRequest.model_fields if k in item}
-            inspect = bool(item.get("candidate_manifest_path") and "endpoint_check" in arguments)
+            inspect = "endpoint_check" in arguments and bool(
+                item.get("candidate_manifest_path") or item.get("substrate_indices_1based")
+            )
             covered = parse_vasp_real_output_directory(
                 VaspRealOutputDirectoryRequest.model_validate(run), check_endpoint=inspect,
             )
@@ -924,8 +930,6 @@ def comparison(
                         if "sha256:" + (references["clean_slab"].get(name.lower() + "_sha256") or "")
                         == site["source_sha256"]
                     ]
-            if "endpoint_check" in arguments:
-                row["final_site"] = _endpoint(row, item, arguments["endpoint_check"], flags, frames)
             settings = {
                 **common,
                 **{k: item[k] for k in ("structure_package_ref", "coverage_known") if k in item},
@@ -937,6 +941,15 @@ def comparison(
                 isolated_reference_units=units,
             )
             report = analyze_vasp_real_adsorption_outputs(request).report
+            if "endpoint_check" in arguments:
+                if indices := item.get("substrate_indices_1based"):
+                    partition = _covered_partition(row, indices, covered.parsed_result.data["parser_blockers"])
+                    if partition.get("substrate_atoms") != report["compositions"]["clean_slab"]:
+                        row["final_site"] = dict(assessment="unverified", reason="unverified_clean_partition")
+                    else:
+                        row["substrate_indices_1based"] = sorted(indices)
+                if "final_site" not in row:
+                    row["final_site"] = _endpoint(row, item, arguments["endpoint_check"], flags, frames)
         except (OSError, ValueError, TypeError, KeyError, ArithmeticError):
             row["blockers"] = ["covered_run_unreadable_or_invalid"]
             continue
@@ -1263,7 +1276,8 @@ def _export(references: JsonDict, rows: list[JsonDict], eligible: list[JsonDict]
         counts = sorted({r["isolated_reference_units"] for r in eligible})
         axis = PlotAxis(label="Reference units per cell (N)", minor_ticks=0,
                         tick_labels={n: str(n) for n in counts} if len(counts) <= 10 else {})
-    if review_count:
+    repeated = any(len(r.get("final_site", {}).get("geometry_group_indices", [])) > 1 for r in eligible)
+    if review_count or repeated:
         connect = False
     doc = ScientificPlot(
         figure_id=("adsorption-coverage-" if coverage else "adsorption-") + key,
@@ -1274,6 +1288,7 @@ def _export(references: JsonDict, rows: list[JsonDict], eligible: list[JsonDict]
             f"Ref: {_reference_formula(references['isolated_adsorbate'])}  |  "
             f"Pair: {references['reference_pair_id']}"
             + (f"\nReview initial site labels: {review_count}/{len(eligible)} tasks (see CSV)" if review_count else "")
+            + ("\nPossible repeated endpoints (see CSV)" if repeated else "")
         ),
         kind="line" if connect else "scatter",
         x_axis=axis,
