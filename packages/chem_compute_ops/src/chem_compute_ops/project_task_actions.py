@@ -69,7 +69,7 @@ from chem_compute_ops.task_record_storage import (
 
 _TASK_LIST_KEYS = (
     "task_id", "engine", "job_ids", "stage", "next_action", "submission_state", "check_stale", "scheduler_failure_stage",
-    "pending_cancellations", "qe_retention",
+    "pending_cancellations", "qe_retention", "target", "observed_at", "last_check_status", "last_checked_at",
     "local_run_id", "local_process_status", "local_terminal_confirmed", "exit_code", "failure_domain", "failure_codes",
 )
 _TASK_FIELD_GUARDS = {
@@ -654,7 +654,14 @@ class _ProjectTaskActions:
                 row = record
             else:
                 row = task_recovery_card(record)
-                row["engine"] = (record.get("context") or {}).get("engine")
+                context = record.get("context") or {}
+                row["engine"] = context.get("engine")
+                if context.get("backend") == "remote" and row["job_ids"]:
+                    # A later failed refresh can retain an older running observation.
+                    attempt = record.get("last_observation_attempt") or {}
+                    row.update(target=context.get("target"),
+                               observed_at=(record.get("last_observation") or {}).get("observed_at"),
+                               last_check_status=attempt.get("status"), last_checked_at=attempt.get("observed_at"))
                 if not single and "fields" not in arguments:
                     row = {k: row[k] for k in _TASK_LIST_KEYS if k in row}
             if historical and view != "full":
@@ -742,6 +749,13 @@ class _ProjectTaskActions:
                     result = {**page, "tasks": rows}
         if not read_view or result.get("status") not in {"ok", "partial"}:
             return result
+        if view in {"summary", "results"}:
+            result["live_state_verified"] = False
+            if result.get("missing_job_ids"):
+                result["missing_job_scope"] = (
+                    "No binding in the selected project records. Verify the original project path, "
+                    "task store and site. Not a live queue check or permission to resubmit."
+                )
         if criteria:
             rows = result["tasks"]
             result["tasks"] = [row for row in rows if row is not None]

@@ -1283,3 +1283,47 @@ def test_site_choice_keeps_job_collection_query_separate_from_requeued_attempt(p
     finally:
         process.terminate()
         process.wait(timeout=10)
+
+
+def test_offline_project_summary_preserves_site_and_observation_time(project, monkeypatch):
+    from shutil import copytree
+
+    from chem_compute_ops.project_task_store import save_task_event
+
+    server, args = project
+    monkeypatch.delenv("CHEM_COMPUTE_TASK_AUTHORITY_DSN", raising=False)
+    old = "2025-08-09T00:00:00Z"
+    later = "2025-08-10T00:00:00Z"
+    for site in ("north", "south"):
+        key = dict(args, backend="remote", task_id="sample-" + site, target=site,
+                   remote_root="/validation", remote_workdir="/validation/sample")
+        save_task_event(key, action="submit", result=dict(status="submitted", job_id="981"))
+        save_task_event(key, action="status", result=dict(status="running", job_ids=["981"], observed_at=old))
+    save_task_event(key, action="status", result=dict(status="unknown", job_ids=["981"], observed_at=later,
+                                                      blockers=["remote_unreachable"]))
+
+    root = Path(args["project_root"])
+    tools = server.build_tools("compute")
+
+    def read(path, **options):
+        response = server.invoke_mcp_tool("compute", "chem_compute_project_tasks", tools,
+                                          dict(project_root=str(path), **options))
+        assert response["call_status"] == "ok"
+        return response["payload"]
+
+    page = read(root)
+    assert not page["live_state_verified"]
+    north, south = sorted(page["tasks"], key=lambda item: item["target"])
+    assert north["job_ids"] == south["job_ids"] == ["981"]
+    assert north["observed_at"] == south["observed_at"] == old
+    assert north["last_check_status"] == "running"
+    assert south["last_check_status"] == "unknown" and south["last_checked_at"] == later
+    assert north["next_action"] == south["next_action"] == "monitor"
+    saved = read(root, view="results", task_id=south["task_id"])
+    assert not saved["live_state_verified"]
+    moved = copytree(root, root.parent / "moved")
+    missing = read(moved, view="results", job_ids=["981"])
+    assert missing["missing_job_ids"] == ["981"] and not missing["tasks"]
+    assert missing["missing_job_scope"] and not missing["live_state_verified"]
+    stale = read(moved, view="results", record_ref=saved["task_record_ref"])
+    assert stale["blockers"] == ["task_record_project_mismatch"] and not stale["retry_permitted"]
