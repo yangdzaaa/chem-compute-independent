@@ -1313,7 +1313,7 @@ def vasp_modeling_tools() -> list[ToolSpec]:
         ),
         _spec(
             "vasp_modeling_adsorption_sites",
-            "枚举吸附位置并按对称性去重: 在铜(111)上摆放 CO 前, 预览铜晶面位点(顶位、桥位和三重空心位),"
+            "理想晶面上单原子或分子吸附: 枚举吸附位置并按对称性去重。 在铜(111)上摆放 CO 前, 预览铜晶面位点(顶位、桥位和三重空心位),"
             "核实层间堆垛再分 fcc/hcp。先用 vasp_modeling_slab_candidates 切面; 不按能量排名。"
             "Return fractional sites and expanded lattice for the requested surface supercell. fcc/hcp require registered close-packed layers.",
             AdsorbateModelingRequest,

@@ -2685,7 +2685,7 @@ def execution_tools(_handlers) -> list[ToolSpec]:
         ToolSpec(
             name="vasp_real_adsorption_qualify",
             description=(
-                "只有吸附态目录时, reference_review_only 读取总能及还缺哪些吸附能参照, 不预设气相参考态。"
+                "复核已算完的吸附能。只有吸附态目录时, reference_review_only 读取总能及还缺哪些吸附能参照, 不预设气相参考态。"
                 "吸附结构缺裸面或气相参考时用 configuration_only 比较同基底同覆盖度的两构型能差, 不是绝对吸附能。"
                 "用 endpoint_check 复核弛豫末态和位点重合, 不按初始标签排名。比较 CO 等多构型吸附能与覆盖度: "
                 "顶位、桥位是否跑位或换位, 区分迁移、疑似解离和失去接触 (待查脱附)。"

@@ -41,9 +41,21 @@ def test_copper_slab_and_co_candidate_to_input_bundle(tmp_path):
             ("吸附位点如何枚举", "vasp_modeling_adsorption_sites"),
             ("在铜(111)上摆放 CO,哪些位点可以预览?", "vasp_modeling_adsorption_sites"),
             ("吸附位点的投影态密度", "vasp_parse_dos"),
+            ("帮我在理想 Cu(111) 上比较一个氢原子吸附在不同位点的情况", "vasp_modeling_adsorption_sites"),
+            ("我想在 Pt(100) 上枚举氧吸附位点", "vasp_modeling_adsorption_sites"),
+            ("Ni(111) 表面有哪些 CO 吸附位点?", "vasp_modeling_adsorption_sites"),
+            ("帮我对比 Pt(111) 不同位点已经算完的吸附能", "vasp_real_adsorption_qualify"),
+            ("帮我找上次 Cu(111) 的吸附任务记录", "chem_compute_project_tasks"),
+            ("帮我用模型预测 Pt(111) 不同位点的吸附能", "ml_train_evaluate_predictions"),
         ):
             found = call_mcp_tool(server, "chem_compute_list_tools", {"query": question}, next(ids))
             assert found["tools"][0]["name"] == expected
+
+        for query in (
+            "Ni(111) 吸附位点", "请在 Xx(111) 上枚举吸附位点",
+            "帮我在 Cu(111) 上枚举吸附位点 unknown_parameter",
+        ):
+            assert not call_mcp_tool(server, "chem_compute_list_tools", {"query": query}, next(ids))["tools"]
 
         def run(tool, **args):
             response = call_mcp_tool(

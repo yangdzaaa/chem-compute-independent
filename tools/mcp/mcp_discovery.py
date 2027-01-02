@@ -9,7 +9,7 @@ import re
 import stat
 import sys
 from collections import defaultdict
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import suppress
 from dataclasses import dataclass
 from difflib import get_close_matches
@@ -960,19 +960,24 @@ def _mcp_discovery_view(
     if detail == "index":
         index = _catalog_index(server, mode, scope, catalog, loader, directory, generation)
         descriptions, index_from_disk = index.descriptions, index.from_disk
-        selected_names = [name for name, _ in index.matches(query, stage_tools)]
+        match = index.matches
         available_names = index.available
-        rows = [mcp_discovery_index_row(name, descriptions[name]) for name in selected_names]
     else:
         available_tools = _mcp_discovery_catalog(server, catalog, loader)
         available_names = tuple(sorted(available_tools))
-        ranked = _matching_descriptions(
+        match = partial(
+            _matching_descriptions,
             {name: mcp_discovery_description(name, tool.description) for name, tool in available_tools.items()},
             {name: frozenset(_input_terms(tool.input_schema)) for name, tool in available_tools.items()}
             if query else {},
-            query, stage_tools,
         )
-        selected_names = [name for name, _ in ranked]
+    for search in _question_variants(query):
+        selected_names = [name for name, _ in match(search, stage_tools)]
+        if selected_names:
+            break
+    if detail == "index":
+        rows = [mcp_discovery_index_row(name, descriptions[name]) for name in selected_names]
+    else:
         rows = [
             mcp_tool_discovery_row(
                 server, available_tools[name], mode=mode, detail=detail, copy_input=False
@@ -1047,6 +1052,35 @@ def _search_notation(text: str) -> str:
     # Search copies only. Do not collapse a signed run (e.g. O²⁻ vs O₂⁻)
     # or normalize other Unicode in molecule labels, paths or tool arguments.
     return _SCRIPT_RUN.sub(lambda m: m[0].translate(_SCRIPT_DIGITS) if m[0].isdigit() else m[0], text)
+
+
+def _question_variants(query: str | None) -> Iterator[str | None]:
+    """Only retry an empty search. Keep the original query in pagination and cache identities."""
+    yield query
+    if not query or not re.search(r"吸附|位点|顶位|桥位|晶面|表面", query):
+        return
+    if not re.search(r"帮我|我想|请|比较|对比|哪些|怎么|如何|枚举|预览|[吗呢?\uff1f]", query):
+        return  # Keep keyword lists as AND filters.
+    # Match a case-sensitive element and three compact Miller indices only.
+    # Do not import a chemistry engine during public catalog discovery.
+    elements = (
+        " H He Li Be B C N O F Ne Na Mg Al Si P S Cl Ar K Ca Sc Ti V Cr Mn Fe Co Ni Cu Zn Ga Ge As Se Br Kr "
+        "Rb Sr Y Zr Nb Mo Tc Ru Rh Pd Ag Cd In Sn Sb Te I Xe Cs Ba La Ce Pr Nd Pm Sm Eu Gd Tb Dy Ho Er Tm "
+        "Yb Lu Hf Ta W Re Os Ir Pt Au Hg Tl Pb Bi Po At Rn Fr Ra Ac Th Pa U Np Pu Am Cm Bk Cf Es Fm Md No "
+        "Lr Rf Db Sg Bh Hs Mt Ds Rg Cn Nh Fl Mc Lv Ts Og "
+    )
+    # In a task lookup the facet is a record qualifier, not a modeling intent.
+    facet = "" if re.search(r"任务|作业", query) and re.search(r"查|找", query) else "晶面"
+    prose = re.sub(
+        r"(?<![a-zA-Z0-9_])([A-Z][a-z]?)\((?!000)[0-9]{3}\)(?![a-zA-Z0-9_])",
+        lambda m: facet if f" {m[1]} " in elements else m[0], query,
+    )
+    if prose == query:
+        return
+    prose = re.sub(r"(?<=[一-鿿])\s+(?=晶面)|(?<=晶面)\s+(?=[一-鿿])", "", prose)
+    if not facet:
+        prose = re.sub(r"(?<=[一-鿿])\s+(?=[一-鿿])", "", prose)
+    yield re.sub(r"(?<=[一-鿿])\s+([A-Z][a-zA-Z0-9]{0,7})\s+(?=[一-鿿])", r"\1", prose).strip()
 
 
 def _question_text(terms: list[str]) -> str:
@@ -1236,11 +1270,14 @@ def _catalog_search(
                 index_hits += index.from_disk
             except (ImportError, FileNotFoundError) as exc:
                 unavailable.append(_unavailable_domain(server, exc))
-        ranked = [
-            (server, name, score)
-            for server, index in catalogs.items()
-            for name, score in index.matches(query, stage_tools)
-        ]
+        for search in _question_variants(query):
+            ranked = [
+                (server, name, score)
+                for server, index in catalogs.items()
+                for name, score in index.matches(search, stage_tools)
+            ]
+            if ranked:
+                break
         # Rank fallback questions across domains before slicing. Exact matches
         # and parameter/keyword requests retain the original catalog order.
         if ranked and all(score for _, _, score in ranked):
