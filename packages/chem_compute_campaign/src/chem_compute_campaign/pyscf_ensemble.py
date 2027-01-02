@@ -370,6 +370,14 @@ def _propose_ddcosmo_sources(preview, outputs, read):
         template = dict(selection=selection, electronic_model=solvents[0], sources=sources)
         if gases:
             template["gas_sources"] = gases
+        if "gas_frame_sources" in preview and len(printed) == len(outputs) == 3:
+            # Only a gap in the supplied records. Nothing here proves a job did not run.
+            missing, = (row for row in rows if row["candidate_id"] not in sources)
+            result["missing_solvent_candidate"] = dict(
+                frame_index=missing["frame_index"], candidate_id=missing["candidate_id"],
+                gas_source=gases[missing["candidate_id"]], printed_model=solvents[0],
+                scope="unmatched_in_supplied_outputs_only", exit_codes_verified=False,
+            )
         if "gas_frame_sources" in preview and len(printed) == len(outputs) == 4:
             # These are readings from four uniquely matched logs, not verified job receipts.
             observations = []

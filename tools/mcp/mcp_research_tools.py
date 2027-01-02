@@ -454,7 +454,7 @@ def _archived_media_review(scope, sources):
                             if not re.match(rb"PySCF version [\w.+-]+\r?\n", stream.read(128)):
                                 continue
                     paths.append(child)
-        if len(paths) != 4 or len(set(map(Path, paths))) != 4:
+        if len(paths) not in (3, 4) or len(set(map(Path, paths))) != len(paths):
             return None
         pins, frames, conditions = {}, [], {}
         for i, path in enumerate(paths):
@@ -476,7 +476,7 @@ def _archived_media_review(scope, sources):
         return None
     result = dict(independent_sources=pins, reported_conditions=conditions, comparison_performed=False,
                   fixed_geometry_inventory=True,
-                  population_inferred=False, next_action="先核对四份输出的电荷、自旋和基组,不能混用不同条件。")
+                  population_inferred=False, next_action="先核对各份输出的电荷、自旋和基组,不能混用不同条件。")
     charges = {info["charge"] for info in conditions.values()}
     if (len(charges) != 1
             or len({info["basis"] for info in conditions.values()}) != 1
@@ -488,7 +488,7 @@ def _archived_media_review(scope, sources):
                         single_point_review=dict(unassigned_outputs=list(pins.values()))),
     )
     result["next_action"] = (
-        "仅识别两份 RHF 与两份 ddCOSMORHF 打印条件,尚未核实同一物种、几何与水介电常数。"
+        f"仅识别两份 RHF 与 {len(paths)-2} 份 ddCOSMORHF 打印条件,尚未核实同一物种、几何与水介电常数。"
         "在 geometry_template 补独立 smiles、rmsd_angstrom 和必要的 atom_maps。"
         "按 gas_frame_sources 顺序读两帧,用 single_point_review 按打印几何匹配,不按文件顺序认领。"
         "printed_gap_preview 仅为打印值,未验证运行成功。先核实输入来源与水介电常数。"
@@ -496,6 +496,14 @@ def _archived_media_review(scope, sources):
         "比较同方向的第二帧减第一帧固定几何电子能差,不沿用气相热修正,不是水中自由能或布居。"
         "求溶液平衡比例先查同一水模型下各构象优化与频率,只补缺项,核实极小值、去重、简并度、同温与标准态。"
     )
+    if len(paths) == 3:
+        result["next_action"] = (
+            "只识别一份 ddCOSMORHF 输出,不够比较两个构象。核实来源、溶剂模型与介电常数后,在 geometry_template 补"
+            "独立 smiles、rmsd_angstrom 和必要的 atom_maps。只在唯一匹配时查 single_point_review 的 "
+            "missing_solvent_candidate,按 gas_source 和 frame_index 定位缺少对应单点记录的气相几何。"
+            "未找到不等于未运行,先查其他目录、在途任务及实际退出回执,不自动补算。"
+            "固定几何电子能不是溶液自由能或布居。"
+        )
     return result
 
 
@@ -584,6 +592,18 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         and not re.search(r"别读|禁止访问|不得|远程|集群|do not access", question)
         and not _new_quantum_run_requested(question)
     )
+    # A follow-up can omit both media. Require one supplied folder and both
+    # intents; only the verified RHF/ddCOSMO contents can establish the route.
+    folder_gap = (
+        isinstance(candidate_sources, dict) and len(candidate_sources) == 1
+        and re.search(r"比较|对比|\bcompare\b", question)
+        and re.search(r"没(?:有)?算|未算|漏算|还缺|缺哪|\b(?:missing|not calculated)\b", question)
+    )
+    media_order = (
+        (_water_order_review(question) or re.search(r"气相|\bgas[- ]phase\b", question))
+        and re.search(r"水中|水相|水里|水溶液|\b(?:water|aqueous)\b", question)
+        and re.search(r"顺序|排序|次序|\b(?:order|ranking)\b", question)
+    )
     if (isinstance(candidate_sources, dict) and not request.steps and not request.recipe_id
             and not request.materials and not plan.steps and not plan.blockers
             and plan.research_task_kinds in (["ambiguous"], ["conformer_reuse"])
@@ -592,9 +612,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                 "materials_or_structure_source", "quantum_output_source_scope_conflict",
                 "execution_route_unavailable:conformer_reuse", "two_distinct_local_conformer_logs_required",
             }
-            and (_water_order_review(question) or re.search(r"气相|\bgas[- ]phase\b", question))
-            and re.search(r"水中|水相|水里|水溶液|\b(?:water|aqueous)\b", question)
-            and re.search(r"顺序|排序|次序|\b(?:order|ranking)\b", question)
+            and (media_order or folder_gap)
             and not re.search(r"自由能|布居|比例|频率|峰位|红外|拉曼|gibbs|population|free energy|文件顺序|"
                               r"gaussian|orca|vasp|轨迹|动力学|远程|集群|禁止访问|不得|不许|"
                               r"(?:不|别|禁止|do not|never)\s*(?:要)?(?:看|打开|分析|读取?|read|open|analy[sz]e)", question)
