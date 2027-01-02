@@ -422,7 +422,7 @@ def compare_msd(
         result.update(
             msd_nm2=first["msd_nm2"],
             sem_nm2=first.get("block_sem_nm2"),
-            sem_kind="unavailable" if region else "block",
+            sem_kind="unavailable" if region or first.get("block_sem_nm2") is None else "block",
         )
     result.update(lag_ps=lags, status="common_grid")
     if fit_windows_ps is not None:

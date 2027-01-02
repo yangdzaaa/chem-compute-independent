@@ -537,6 +537,11 @@ def test_windows_share_one_curve_not_replicas(power, expected_pct):
     scan = motion["window_sensitivity"]
     assert scan["replica_count"] == 1 and scan["distinct_fitted_supports"] == 2
     assert motion["sem_nm2"] is None and "candidate_diffusion_cm2_s" not in motion
+    assert motion["sem_kind"] == "unavailable"
+    from chem_compute_md.msd_report import _window_table
+
+    table = _window_table([dict(label="one", msd_comparison=motion)])
+    assert {r["msd_sem_kind"] for r in csv.DictReader(table.decode().splitlines())} == {"unavailable"}
     early, late = scan["windows"]
     assert early["log_log_exponent"] == pytest.approx(power)
     assert late["shared_lag_count_with_first"] == 2

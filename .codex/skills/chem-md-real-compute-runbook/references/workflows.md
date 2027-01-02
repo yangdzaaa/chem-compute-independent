@@ -2559,7 +2559,7 @@ For large growing trajectories use `md_analysis_interface` with `detail="density
 
 `basis` 可取 lab（含仿射运动）或 nonaffine，`component` 为 parallel、normal 或 total，对应 2、1、3 维。仅同滞后网格等权汇总，不按块数或重叠原点数加权。拟合支撑不一致时不给合并斜率，检查原始时钟或提供 step_clock。保留非正斜率，检查 nonpositive_slope_seeds。正的均值斜率可用 fit_handoff.arguments 直接调 md_analysis_diffusion_from_msd，核对实际拟合窗、残差和对数斜率；受控模式另补证据引用。比较图 msd-0.png 和可编辑 msd-0.plot.json 按条件编号，竖线表示共同拟合窗端点；单副本误差棒是块 SEM，多副本仅对均值画副本间 SEM，逐行数值在 msd.csv。副本独立性、扩散区间和有限尺寸影响仍须另验。
 
-**换拟合窗会怎样？** 在 `md_analysis_interface` 的 `msd_comparison` 中随 `basis`、`component` 传 `"fit_windows_ps":[[0.02,0.06],[0.04,0.08]]`（示例滞后而非绝对时刻；也适用 `saved_profiles`）。读取 `window_sensitivity.windows` 中各窗实测支持、带符号斜率、对数指数和描述性候选 D；`change_vs_first_pct` 仅对首窗有正候选、当前窗有正候选且首次出现的不同实测支持给出。相同实测点标记 `same_support_as_index`，超范围不外推。各窗用同一平均曲线，不按窗数计算 SEM，不自动选最佳窗或覆盖原拟合。若随窗明显变化或指数仍接近 2，先检查块长与滞后上限、保存间隔和漂移，再确认是否需要延长平衡后的采样；接近 1 不证明已达到扩散区间。
+**换拟合窗会怎样？** 在 `md_analysis_interface` 的 `msd_comparison` 中随 `basis`、`component` 传 `"fit_windows_ps":[[0.02,0.06],[0.04,0.08]]`（示例滞后而非绝对时刻；也适用 `saved_profiles`）。读取 `window_sensitivity.windows` 中各窗实测支持、带符号斜率、对数指数和描述性候选 D；`change_vs_first_pct` 仅对首窗有正候选、当前窗有正候选且首次出现的不同实测支持给出。相同实测点标记 `same_support_as_index`，超范围不外推。单轨迹仅一完整块时，曲线和窗口表均标记标准误不可用（`unavailable`），不是误差为零。各窗用同一平均曲线，不按窗数计算 SEM，不自动选最佳窗或覆盖原拟合。若随窗明显变化或指数仍接近 2，先检查块长与滞后上限、保存间隔和漂移，再确认是否需要延长平衡后的采样；接近 1 不证明已达到扩散区间。
 
 导出报告时，已得到 `window_sensitivity` 的条件另有 `msd-windows.csv`，按请求顺序列出各窗（从 0 编号）。核对 `measured_lag_ps`、`log_log_exponent` 和不可用原因；图上竖线仍只标原拟合或显式 `fit_ps` 的支持，不表示选定了最佳窗。`msd_sem_kind` 指位移曲线误差。仅在已有副本间斜率 SEM 且实测滞后点完全一致时填 `slope_replica_sem_nm2_ps`，空白不是零。图题 `shared samples` 提示跨条件同源或几何重复，查表中 `shared_source_with` 和 `shared_geometry`；没有提示也不证明独立。若无可比较均值，查 `manifest.json` 中相应条件的 `msd_comparison.status` 与单条曲线。
 
