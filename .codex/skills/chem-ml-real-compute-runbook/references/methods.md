@@ -389,6 +389,8 @@ MD uses fixed-cell NVE or Langevin NVT. `record_stress=true` requests the native
 }
 ```
 
+For QE relaxation, a converged electronic step is not a converged relaxation or an isolated single-point label. Never pair a final trial geometry with the preceding step's energy or forces. A constrained XML force can be zero on fixed sites while the corresponding stdout raw force is nonzero. Do not fill missing raw components with zeros. Use the evaluated frame geometry, match a verified single-point result for that frame, and keep the upstream feedback split and trajectory together. On `aimd_upstream_split_mismatch`, check the original MD binding rather than moving it between training and test. For a two-axis QE surface, inspect `surface_archive` and the original PBC, cutoff, mesh and UPF hashes; archive success does not enable fitting or dynamics.
+
 For Gaussian-smeared QE labels, keep `qe_smearing` in the bound report or standalone feedback. Use `electronic_free_energy_ev` (`free_energy` in EXTXYZ), not a fixed-occupation total. Preserve `qe_smearing=gaussian` and `qe_degauss_ry` in the EXTXYZ header. Check `source.qe_smearing_contract` in the import or `dataset_export` and group by exact input width in Ry, including across `previous_import` rounds. Equal printed widths do not imply equal inputs. Import checks declarations, not the original DFT run. On `incompatible_qe_smearing_contract` or missing evidence, re-import the verified files separately rather than guessing from the method name.
 
 For a candidate from `plan_relabel`, obtain the full standalone result of

@@ -220,6 +220,28 @@ def _surface_contract(label, contract):
         raise MlpError("aimd_qe_surface_contract_mismatch", label["frame_id"])
 
 
+def _check_import_split(report, frame, split):
+    """An explicit upstream MD partition follows the source, not a new caller's aliases."""
+    source = frame["source"]
+    lineage = report.get("mlp_lineage") or {}
+    declared = [report.get("feedback_split", split)]
+    if "mlp_bindings" in report:
+        item = report["mlp_bindings"].get(frame["filename"], {})
+        if item.get("frame_id") != frame["frame_id"]:
+            raise MlpError("aimd_frame_identity_mismatch", frame["frame_id"])
+        declared.append(item.get("split"))
+    for field, identity in (
+        ("trajectory_splits", source.get("trajectory_id")),
+        ("geometry_splits", frame["geometry_sha256"]),
+        ("trajectory_task_splits", source.get("task_ref")),
+        ("trajectory_artifact_splits", source.get("artifacts", {}).get("path", {}).get("sha256")),
+    ):
+        if identity and identity in lineage.get(field, {}):
+            declared.append(lineage[field][identity])
+    if any(value != split for value in declared):
+        raise MlpError("aimd_upstream_split_mismatch", frame["frame_id"])
+
+
 def import_aimd_labels(
     report, bindings, *, energy_reference, expected_manifest=None, previous=None
 ):
@@ -282,6 +304,7 @@ def import_aimd_labels(
             or label["energy_kind"] != report["energy_kind"]
         ):
             raise MlpError("aimd_label_method_or_scf_mismatch", frame_id)
+        _check_import_split(report, frame, binding.split)
         bound = binding.model_dump()
         for record in (qualifiers, row, frame, label):
             check_label_binding(record, bound)

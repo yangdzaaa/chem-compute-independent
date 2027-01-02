@@ -81,3 +81,28 @@ def test_slab_rechecks_declared_qe_method_at_archive_boundary():
     label["qe_input_cutoffs_ry"] = dict(cuts, ecutwfc=40.)
     with pytest.raises(MlpError, match="aimd_qe_surface_contract_mismatch"):
         import_aimd_labels(report, [binding], energy_reference="fixture")
+
+
+@pytest.mark.parametrize("split,reassigned", [("test", "train"), ("train", "test")])
+def test_import_respects_upstream_md_partition(split, reassigned):
+    manifest = _manifest([2.6])
+    frame = manifest["frames"][0]
+    label = _label(frame, 0)
+    report = feedback_report(manifest, [label], method_ref=label["method_ref"], energy_kind=label["energy_kind"])
+
+    def ingest(role, **fields):
+        binding = AimdFrameBinding(
+            frame_id=frame["frame_id"], split=role, parent_id="family", trajectory_id="alias",
+            electronic_state=STATE,
+        )
+        return import_aimd_labels(report | fields, [binding], energy_reference="fixture")
+
+    for evidence in [
+        dict(feedback_split=split),
+        dict(mlp_bindings={frame["filename"]: dict(frame_id=frame["frame_id"], split=split)}),
+        dict(mlp_lineage=dict(geometry_splits={frame["geometry_sha256"]: split})),
+        dict(mlp_lineage=dict(trajectory_task_splits={frame["source"]["task_ref"]: split})),
+    ]:
+        assert ingest(split, **evidence)["status"] == "ok"
+        with pytest.raises(MlpError, match="aimd_upstream_split_mismatch"):
+            ingest(reassigned, **evidence)
