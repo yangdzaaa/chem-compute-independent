@@ -433,6 +433,10 @@ _DISCOVERY_HINTS = {
     "chem_compute_project_collect": (
         "结果没收齐时接着收取或断点补收: 先查任务卡, 按 next_call 原范围继续。"
     ),
+    "structure_check_connectivity": (
+        "XYZ 分子坐标文件做气相单点能或真空单点前, 用 structure_path 只读核对结构、帧、周期性、"
+        "电荷和自旋多重度。identity_record 只报告声明, 缺项不猜。先确认方法、基组再预览输入。"
+    ),
     "structure_build_defect": (
         "构建表面空位: 按 site_index 去掉表面的指定原子, 保留挖掉原子前的 POSCAR 和 builder_receipt。"
     ),

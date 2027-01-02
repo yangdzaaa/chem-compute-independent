@@ -85,6 +85,8 @@ prepare an explicit revision. Do not substitute a sibling POSCAR.
 
 “用 PBE/def2-SVP 算一下气相中性单重态 H₂ 在 0.74 Å 的单点总能量”指定了模型，没指定程序。先核对已有输入、输出、项目约定和授权。如已指定 Gaussian、ORCA 或要求与旧结果可比，不擅自换引擎。若只需读现成输出，不运行新计算。
 
+- 只有 XYZ 时，先用 `structure_check_connectivity(structure_path=...)` 只读查看 `identity_record`。多帧要明确 `frame`；核对来源摘要、单位、元素与顺序、周期性和电荷、多重度声明。缺失或冲突时先问清，不凭连通性推断中性单重态，不擅自去掉周期性。
+- 例如确认选用 Gaussian 后，先用 `gaussian_audit_charge_multiplicity` 核对 `charge`、`multiplicity` 和扣除电荷后的 `electron_count`。奇偶相容不证明基态。用确认的方法和基组、SP 路由、电子态及 `source_atom_mapping` 中依次排列的元素和 Å 坐标组成输入文本，交 `gaussian_audit_input(text=...)` 只读预览；不要传 XYZ 前两行或把写文件的渲染当成预览。此时还没有能量结果。
 - 研究入口预览的 `needs_information` 不是软件清单。复核原问题里的物种、构型、单位、电荷、自旋和目标，不重复询问已明确的条件。PySCF 不是该入口的自动配方。
 - 用 `chem_compute_list_tools(query="分子单点能")` 查候选；通过 `chem_compute_call_tool` 查询 `local-runtime.local_list_python_envs`。工具可见不代表库可用。获准本地运行后，在干净、隔离的绝对工作目录用 `local_run_python_env` 核实所选环境的 PySCF 版本及导入；不自动安装、不绕过受控权限。模型支持、资源和精度合适时才选用，并说明选择理由。
 - 将核实的原子符号和数值坐标、单位、电荷、`spin=2S` 作为 JSON 数据随 `args` 传给固定库调用，绝不拼接用户文本为代码。例中两 H 相距 0.74 Å，电荷和 spin 均为 0，可用 `gto.Mole.build(parse_arg=False, verbose=4, ...)`、`dft.RKS` 和明确的泛函与基组。不要把此闭壳层示例套给开壳层。无需为独立分子伪造轨迹。

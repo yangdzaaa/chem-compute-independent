@@ -1140,6 +1140,10 @@ def test_chinese_question_discovery_stdio(tmp_path):
             "chem_compute_campaign_plan_followups"
         ]
         assert names(query.replace("H₂", "H₂⁺")) == names(query + "unknown_parameter") == []
+        xyz = "我有一个 xyz\uff0c帮我算这个结构的气相单点能"
+        for wording in (xyz, xyz.replace(" ", ""), "这个 XYZ 结构做真空单点要先核对什么电荷和多重度"):
+            assert names(wording)[0] == "structure_check_connectivity"
+        assert names(xyz + "unknown_parameter") == names("请帮我找出这个 xyz 文件是谁创建的") == []
         flow = "chem_compute_campaign_plan_followups"
         assert names("我有电流和取补液记录\uff0c想看哪一段甲酸根生成得最快")[0] == flow
         assert names("从水轨迹挑四个相邻的水分子\uff0c算个气相单点")[0] == "md_analysis_interface"

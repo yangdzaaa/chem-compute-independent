@@ -1064,7 +1064,7 @@ def _question_text(terms: list[str]) -> str:
     # In a Chinese sampling window, the duration is observation data, not
     # a tool identifier. Keep the unit and leave bare IDs and formulas intact.
     question = re.sub(r"(?<=[前后每]) *[0-9]+(?:\.[0-9]+)? *(?=分钟|小时|秒钟)", ",", question)
-    if len(terms) > 1 and re.search(r"是不是|是否|怎么|如何|为何|为什么|哪些|能不能|[吗呢?\uff1f]", question):
+    if len(terms) > 1 and re.search(r"是不是|是否|怎么|如何|为何|为什么|哪些|能不能|帮我|什么|[吗呢?\uff1f]", question):
         question = re.sub(r"(?<=[一-鿿]) (?=[a-z0-9_])|(?<=[a-z0-9_⁺⁻₊₋+\u2212-]) (?=[一-鿿])", "", question)
     if " " in question or not re.search(r"[一-鿿]", question):
         return ""
