@@ -1031,6 +1031,16 @@ def _collection_job_ids(query: str) -> list[str]:
     return ids
 
 
+_SCRIPT_DIGITS = str.maketrans("₀₁₂₃₄₅₆₇₈₉⁰¹²³⁴⁵⁶⁷⁸⁹", "01234567890123456789")
+_SCRIPT_RUN = re.compile(r"[₀-₉⁰¹²³⁴-⁹⁺⁻₊₋]+[+\u2212-]?")
+
+
+def _search_notation(text: str) -> str:
+    # Search copies only. Do not collapse a signed run (e.g. O²⁻ vs O₂⁻)
+    # or normalize other Unicode in molecule labels, paths or tool arguments.
+    return _SCRIPT_RUN.sub(lambda m: m[0].translate(_SCRIPT_DIGITS) if m[0].isdigit() else m[0], text)
+
+
 def _question_text(terms: list[str]) -> str:
     # Chinese prose often pads an inline engine name with spaces. Keep keyword
     # lists as AND searches and every identifier mandatory.
@@ -1052,7 +1062,7 @@ def _question_text(terms: list[str]) -> str:
             if count:
                 question = re.sub(r"(?<=[一-鿿]) (?=smiles)", "", question)
     if len(terms) > 1 and re.search(r"是不是|是否|怎么|如何|为何|为什么|哪些|能不能|[吗呢?\uff1f]", question):
-        question = re.sub(r"(?<=[一-鿿]) (?=[a-z0-9_])|(?<=[a-z0-9_]) (?=[一-鿿])", "", question)
+        question = re.sub(r"(?<=[一-鿿]) (?=[a-z0-9_])|(?<=[a-z0-9_⁺⁻₊₋+\u2212-]) (?=[一-鿿])", "", question)
     if " " in question or not re.search(r"[一-鿿]", question):
         return ""
     return re.sub(
@@ -1101,10 +1111,10 @@ def _question_matches(
     # word. Do not split domain words merely because they contain 时 or 下.
     prefix = re.match(r"[一-鿿]{2,12}?(?:下|时|期间)(?=\W)", question)
     context_end = prefix.end() if prefix else 0
-    identifiers = re.findall(r"[a-z0-9_]+", question)
+    identifiers = re.findall(r"[a-z0-9_₀-₉⁰¹²³⁴-⁹⁺⁻₊₋]+(?:[+\u2212-](?![a-z0-9_]))?", question)
     scores = {}
     for name in names:
-        text = f"{name} {descriptions[name]}".casefold()
+        text = _search_notation(f"{name} {descriptions[name]}".casefold())
         if not all(term in text or term in inputs[name] for term in identifiers):
             continue
         if score := _question_score(pairs, text, context_end):
@@ -1118,7 +1128,7 @@ def _matching_descriptions(
     query: str | None,
     stage_tools: frozenset[str] | None,
 ) -> tuple[tuple[str, int], ...]:
-    terms = (query or "").casefold().split()
+    terms = _search_notation(query or "").casefold().split()
     names = sorted(
         descriptions.keys() if stage_tools is None else descriptions.keys() & stage_tools
     )
@@ -1127,7 +1137,7 @@ def _matching_descriptions(
     matches = []
     parameter_matches = []
     for name in names:
-        text = f"{name} {descriptions[name]}".casefold()
+        text = _search_notation(f"{name} {descriptions[name]}".casefold())
         if all(term in text for term in terms):
             matches.append(name)
         elif all(term in text or term in inputs[name] for term in terms):

@@ -1108,6 +1108,19 @@ def test_catalog_keyword_filter_is_case_insensitive_and_combines_with_stage():
     assert "vasp_kpoints_plan" in bad["error"]["details"]["suggestions"]
 
 
+def test_discovery_script_digits_preserve_signed_species():
+    discovery = load_mcp_module("mcp_discovery")
+    cards = {key: f"电极面积与产物分电流 {symbol}" for key, symbol in
+             (("neutral", "O2"), ("oxide", "O²⁻"), ("superoxide", "O₂⁻"))}
+    original = cards.copy()
+    inputs = dict.fromkeys(cards, frozenset())
+    for symbol, expected in (("O₂", "neutral"), ("O²⁻", "oxide"), ("O₂⁻", "superoxide")):
+        question = f"电极面积与 {symbol} 产物分电流如何比较?"
+        hits = discovery._matching_descriptions(cards, inputs, question, None)
+        assert [name for name, _ in hits] == [expected]
+    assert cards == original
+
+
 def test_chinese_question_discovery_stdio(tmp_path):
     question = "我想从这条轨迹提取离一个离子最近的完整水分子做量化\uff0c应该怎么接"
     env = dict(CHEM_COMPUTE_PROJECT_ROOT=str(tmp_path), CHEM_COMPUTE_EVIDENCE_ROOT=str(tmp_path))
@@ -1121,6 +1134,11 @@ def test_chinese_question_discovery_stdio(tmp_path):
         def names(query, **scope):
             return [row["name"] for row in search(query=query, **scope)["tools"]]
 
+        query = "电极面积不同,CO 和 H₂ 哪种产物贡献的电流差更大?"
+        assert names(query) == names(query.replace("₂", "2")) == names(query.replace(" ", "")) == [
+            "chem_compute_campaign_plan_followups"
+        ]
+        assert names(query.replace("H₂", "H₂⁺")) == names(query + "unknown_parameter") == []
         interface = ["md_analysis_interface"]
         assert names(question) == names("轨迹 离子 水分子 量化") == interface
         assert names("我想知道结构优化为什么卡住了\uff1f") == ["vasp_recovery_advice"]
