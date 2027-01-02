@@ -140,6 +140,8 @@ prepare an explicit revision. Do not substitute a sibling POSCAR.
 
 **两支独立补算的指纹峰，展宽后还能分开吗？** 按下文逐构象核对模式清单和已存偶极。核实同物种、同模型、同介质及不同构象后，可直接给 `spectroscopy_broaden_ir` 传 `project_root`、`computed_ir_files`（两份项目相对路径，原始单模式 JSON 或含 replay、xy 的存档）、统一 `fwhm` 和 `x_min,x_max,step`。不要另传 peaks。更换宽度时仅重建线形，不重算量化。检查 `spectra` 的来源、原波数、积分强度与 `sampled_area_km_mol`，网格裁切或过疏时先扩大窗口或减小步长。
 
+只交付两条独立模拟线时，可在上述 `spectroscopy_broaden_ir` 请求加 `overlay=true`，将 `overlay_document` 原样交给 `visualization_scientific_plot` 保存，按保存路径重开导出。图例 1、2 按 `computed_ir_files` 的顺序，图注按各自 `source_sha256`、`source_ref`、`spectrum_parameters` 核对构象身份、介质与模型后标注。仅展示两个所选模式的未缩放、未归一、未按布居加权的理论曲线；不含实测和求和线。图例 km/mol 是各选定模式的积分强度，不是纵轴峰高。不与 `equilibrium_scenario` 混用；无绘图文档先看 warnings。
+
 高斯核面积为 1，乘各自积分强度后曲线面积不再是 1；谱线未逐条归一。增大线宽会降低峰高，不改变积分强度。仅做等量假设对照时显式传 `equal_amounts_preview=true`，计算两支线各一份的和并查 `strict_maxima_cm1`。比较不同合理线宽和更细网格；即使两中心间隔大于半高全宽，强峰尾部仍可能掩盖弱峰。这不是全谱、实测可见性或构象丰度。
 
 **用已核对的两构象气相布居做条件预览。** 仅在有理由采用热平衡或明确做假设对照时使用。保留上文 PySCF 气相 `reaction_free_energies` 原请求的 `parameters`（同一物种、两个不同极小值、各自显式正整数简并度）和完整结果的 `analysis_id`。简并度或平衡不明时只展示分谱，或说明每个假设如何改变结果。不能据重复文件数或起始帧镜像推断权重。

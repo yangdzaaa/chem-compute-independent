@@ -374,7 +374,17 @@ def test_experimental_ir_csv_retains_overlapping_candidates_and_raw_positions(tm
 
         base = broaden(fwhm=4)
         assert not base["normalized"] and not base["population_inferred"] and "equal_amounts_preview" not in base
-        wide = broaden(fwhm=8, equal_amounts_preview=True)
+        wide = broaden(fwhm=8, equal_amounts_preview=True, overlay=True)
+        panel = wide["overlay_document"]
+        assert panel["style"]["frame"] == "full" and panel["x_axis"]["reverse"]
+        assert "Computed IR only" in panel["title"] and "selected modes" in panel["title"] and "unscaled" in panel["title"]
+        for series, curve in zip(panel["datasets"], wide["spectra"], strict=True):
+            params = series["source"]["spectrum_parameters"]
+            assert series["source"]["source_sha256"] == curve["sha256"]
+            assert params["scope"] == "selected_mode_only" and not params["experimental_data_included"]
+            assert params["frequency_scale"] == 1 and not params["normalized"] and not params["population_weighted"]
+            assert params["fwhm_cm1"] == 8 and params["km_mol"] == curve["km_mol"]
+            assert [[p["x"], p["y"]] for p in series["points"]] == curve["xy"]
         assert wide["equal_amounts_preview"]["strict_maxima_cm1"] == [122]
         for before, after in zip(base["spectra"], wide["spectra"], strict=True):
             assert after["sampled_area_km_mol"] == pytest.approx(before["km_mol"])
@@ -382,7 +392,8 @@ def test_experimental_ir_csv_retains_overlapping_candidates_and_raw_positions(tm
             assert after["archived_fwhm_cm1"] == 4 and after["fwhm_cm1"] == 8
             assert after["raw"] == after["scaled"] == before["raw"]
         assert broaden(fwhm=8, peaks=[])["status"] == "BLOCK"
-        clipped = broaden(fwhm=8, x_max=121, equal_amounts_preview=True)
+        clipped = broaden(fwhm=8, x_max=121, equal_amounts_preview=True, overlay=True)
+        assert "overlay_document" not in clipped
         assert "equal_amounts_preview" not in clipped
         assert "check_window_and_sampling_before_counting_maxima" in clipped["warnings"]
         # Same grid in opposite orders. Only the sampled maximum changes.

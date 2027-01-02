@@ -31,6 +31,7 @@ def tools() -> list[ToolSpec]:
             "用相同线宽预览 OH 伸缩与指纹区的候选识别峰;缺强度时仅示峰位。 "
             "两个构象的指纹峰有强度时,可传 project_root + computed_ir_files + fwhm 按积分强度分别展宽。"
             "Use two project-relative selected-mode receipts from ir_from_dipoles.py instead of peaks. "
+            "overlay=true returns the two unweighted selected lines as overlay_document for visualization_scientific_plot. "
             "equal_amounts_preview=true adds an unweighted sum. For a conditional 布居加权 preview instead, "
             "supply equilibrium_scenario: original PySCF gas reaction_free_energies parameters, returned "
             "analysis_id, and mode_sources (two project-relative final result JSON files pinned by the sticks). "
@@ -55,6 +56,7 @@ def tools() -> list[ToolSpec]:
                         "mode_sources": {"type": "array", "minItems": 2, "maxItems": 2, "uniqueItems": True,
                                          "items": {"type": "string", "minLength": 1}},
                     }, required=["analysis_id", "parameters", "mode_sources"]),
+                    "overlay": {"type": "boolean", "default": False},
                     "equal_amounts_preview": {"type": "boolean", "default": False},
                     "fwhm": {"type": "number"},
                     "x_min": {"type": "number"},
@@ -303,11 +305,52 @@ def _broaden_selected_modes(arguments):
                 xy=xy, strict_maxima_cm1=maxima,
                 limitation="One unit of each selected line only; sampled maxima do not establish detectability.")
             warnings.append("hypothetical_equal_amounts_not_populations")
+    if arguments.get("overlay"):
+        if scenario:
+            warnings.append("overlay_requires_unweighted_selected_lines")
+        elif not adequate_grid or len(result["spectra"][0]["xy"]) > 10000:
+            warnings.append("review_overlay_window_and_grid")
+        else:
+            result["overlay_document"] = _selected_ir_plot(result)
     return boundary(result, status="ok", side_effect_level="P0_readonly")
 
 
+def _selected_ir_plot(result):
+    """Keep the interpretation on the exported figure as well as on each archived series."""
+    from chem_compute_core.scientific_plot import ScientificPlot
+
+    unit = result["density_unit"]
+    datasets = []
+    for i, curve in enumerate(result["spectra"], 1):
+        params = {k: v for k, v in curve.items() if k != "xy"}
+        params.update(frequency_scale=1, area_unit="km/mol", shape="Gaussian", normalized=False,
+                      population_weighted=False, experimental_data_included=False)
+        datasets.append(dict(
+            dataset_id=f"calc-{i}", x_unit="cm^-1", y_unit=unit,
+            label=(f"{i} · mode {curve['mode_1based']}/{curve['total_modes']} · "
+                   f"{curve['raw']:.1f} cm^-1 · {curve['km_mol']:.3g} km/mol"),
+            style=dict(width_pt=2, dash="solid" if i == 1 else "dash"),
+            points=[dict(x=x, y=y) for x, y in curve["xy"]],
+            source=dict(source_ref=dict(path=curve["path"]), source_sha256=curve["sha256"],
+                        spectrum_parameters=params, data_note="Selected mode only; no experiment or population weights."),
+        ))
+    high = max(s["peak_height"] for s in result["spectra"]) or 1
+    plot = ScientificPlot(
+        figure_id="ir-selected-theory", kind="spectrum", datasets=datasets,
+        title=f"Computed IR only · selected modes · unscaled · FWHM {result['fwhm_cm1']:g} cm^-1",
+        x_axis=dict(label="Wavenumber", unit="cm^-1", reverse=True),
+        y_axis=dict(label="Unweighted density", unit=unit, bounds=[-.04*high, 1.35*high]),
+        style=dict(frame="full", legend_position="upper left",
+                   legend_font=dict(size_pt=14, family="DejaVu Sans"),
+                   axis_font=dict(size_pt=14, family="DejaVu Sans"),
+                   title_font=dict(size_pt=14, family="DejaVu Sans")),
+    )
+    return plot.model_dump(mode="json", exclude_unset=True)
+
+
 def spectroscopy_broaden_ir(arguments: JsonDict) -> JsonDict:
-    if "computed_ir_files" in arguments or "equilibrium_scenario" in arguments or arguments.get("equal_amounts_preview"):
+    if ("computed_ir_files" in arguments or "equilibrium_scenario" in arguments
+            or arguments.get("equal_amounts_preview") or arguments.get("overlay")):
         return _broaden_selected_modes(arguments)
     peaks = [dict(peak) for peak in arguments.get("peaks") or []]
     fwhm = float(arguments.get("fwhm", 20.0))
