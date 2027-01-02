@@ -1862,9 +1862,32 @@ def _prediction_scope(row):
     return "unidentified" if declarations else "anonymous"
 
 
+def _dissociation_counts(scope, truth, votes, conflicts):
+    """Report integer counts by method, never pooling methods as independent observations."""
+    panels = {}
+    for observation, predictions in votes.items():
+        if observation in conflicts:
+            continue
+        positive = truth[observation]
+        for model, correct in predictions.items():
+            counts = panels.setdefault(model, dict(true_positives=0, false_negatives=0,
+                                                   true_negatives=0, false_positives=0))
+            if positive:
+                counts["true_positives" if correct else "false_negatives"] += 1
+            else:
+                counts["true_negatives" if correct else "false_positives"] += 1
+    for model, counts in sorted(panels.items()):
+        positives = counts["true_positives"] + counts["false_negatives"]
+        negatives = counts["true_negatives"] + counts["false_positives"]
+        yield dict(prediction_scope=scope, **json.loads(model), **counts,
+                   dft_dissociated=positives, dft_intact=negatives,
+                   recall=counts["true_positives"] / positives if positives else None,
+                   false_positive_rate=counts["false_positives"] / negatives if negatives else None)
+
+
 def _endpoint_accuracy(
     rows: list[dict[str, object]], frames: list[dict[str, object]], metric: str, scope: str,
-) -> tuple[dict[str, object], dict[str, int]]:
+) -> tuple[dict[str, object], dict[str, int], list[dict]]:
     """Average distinct models per DFT observation, then weight observations equally."""
     truth: dict[str, object] = {}
     votes: dict[str, dict[str, bool]] = defaultdict(dict)
@@ -1892,17 +1915,22 @@ def _endpoint_accuracy(
             unkeyed += 1
             unkeyed_correct += answer
             continue
-        digest = ml.get("weights_sha256")
-        # A version label or installation alias does not change the same weights.
-        weights = (
-            ["sha256", digest.lower()]
-            if isinstance(digest, str) and re.fullmatch("[0-9a-fA-F]{64}", digest)
-            else ["reference", ml.get("weight_ref"), row.get("model_version"), digest]
-        )
         config = ml.get("config_sha256")
         if isinstance(config, str) and re.fullmatch("[0-9a-fA-F]{64}", config):
             config = config.lower()
-        model = json.dumps([weights, ml.get("head"), ml.get("model_modal"), config], sort_keys=True)
+        identity = dict(config_sha256=config, head=ml.get("head"), model_modal=ml.get("model_modal"))
+        if scope == "method_control":
+            # Never use a copied ML weight as the identifier of an external control.
+            method = frame.get("method")
+            if not is_identifier(method) or any(src.get("method", method) != method for src in (row, ml)):
+                continue
+            identity.update(method=method, engine=frame.get("engine"), model_version=row.get("model_version"))
+        elif scope == "ml_weight" and ml.get("weights_sha256") is not None:
+            # A version label or installation alias does not change the same weights.
+            identity.update(weights_sha256=ml["weights_sha256"].lower())
+        else:
+            identity.update(weight_ref=ml.get("weight_ref"), model_version=row.get("model_version"))
+        model = json.dumps(identity, sort_keys=True)
         predictions = votes[observation]
         if model in predictions:
             if predictions[model] != answer:
@@ -1916,6 +1944,7 @@ def _endpoint_accuracy(
         {"n": n, "accuracy": fsum(scores) / n if n else None},
         {"observations": n, "unkeyed": unkeyed, "unkeyed_correct": unkeyed_correct,
          "repeated": repeated, "conflicting": len(conflicts)},
+        list(_dissociation_counts(scope, truth, votes, conflicts)) if metric == "dissociated_correct" else [],
     )
 
 
@@ -1987,21 +2016,28 @@ def validate_predictions(data):
     # denominator depend on how many identified methods accompany them.
     scores = {}
     counts = {}
+    rows = data.get("frames", [])
+    dissociation = []
     for scope in ("ml_weight", "anonymous"):
         scores[scope], counts[scope] = {}, {}
         for key in ("site_correct", "dissociated_correct"):
-            scores[scope][key], counts[scope][key] = _endpoint_accuracy(data.get("frames", []), frames, key, scope)
+            scores[scope][key], counts[scope][key], panels = _endpoint_accuracy(rows, frames, key, scope)
+            dissociation.extend(panels)
+    if any(f.get("prediction_scope") == "method_control" for f in frames):
+        dissociation.extend(_endpoint_accuracy(rows, frames, "dissociated_correct", "method_control")[2])
     primary = "ml_weight" if any(f.get("prediction_scope") == "ml_weight" for f in frames) else "anonymous"
     return {
         "version": "mlip.dft.v1",
         "frames": frames,
         "independent_endpoints": scores[primary],
         "endpoint_observations": counts[primary],
+        "dissociation_by_method": dissociation,
         "method_scope": {
             "independent_endpoints": primary,
             "endpoints_by_scope": scores,
             "scope": "Only ml_weight votes use declared weights. Anonymous comparisons are not model evidence. "
-                     "Method controls and unidentified predictions retain frame diagnostics only. "
+                     "Dissociation counts are per method; do not sum shared observations across methods. "
+                     "Null recall means no eligible dissociated DFT examples. Named controls are diagnostic only. "
                      "An ML engine declaration alone does not identify weights or prove training.",
         },
         "calibration": _calibration(data.get("frames", []), frames, data.get("calibration")),

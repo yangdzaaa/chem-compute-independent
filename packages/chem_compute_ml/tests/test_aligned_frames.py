@@ -2823,3 +2823,57 @@ def test_pinned_initial_basis_and_frozen_displacements(call):
     assert review()["reason"] == "initial_geometry_mismatch"
     row["initial_atom_map"] = [0, 2, 1]
     assert review()["reason"] == "initial_atom_or_cell_mismatch"
+
+
+def test_matrix_dissociation_counts_separate_false_alarms_from_detection(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "chem_compute_core/tests"))
+    from _mcp_router_helpers import load_mcp_module
+
+    matrix = load_mcp_module("mcp_campaign_tools").chem_compute_campaign_evidence_matrix
+
+    def evaluate(*rows):
+        result = matrix(dict(validation=dict(frames=list(rows))))
+        return result["validation"]
+
+    rows = batch()["aligned_frames"][::2]
+    for i, row in enumerate(rows):
+        row.update(endpoint=True, stable_substrate=[0])
+        row["dft"]["geometry"]["positions_angstrom"][1][2] += i * .1
+        row["ml"]["geometry"]["positions_angstrom"][2][2] += i * .1
+        row["dft"].update(independent_label=True, dissociated=False, ionic_converged=True)
+        row["ml"].update(dissociated=i == 1, weights_sha256="b" * 64)
+    alias = deepcopy(rows[1])
+    alias["ml"].update(weight_ref="renamed", weights_sha256="B" * 64)
+    control = deepcopy(alias)
+    control["ml"].update(method_kind="tight_binding", method="GFN2-xTB", dissociated=False)
+    anonymous = deepcopy(alias)
+    del anonymous["ml"]["weight_ref"], anonymous["ml"]["weights_sha256"]
+    report = evaluate(*rows, alias, control, anonymous)
+    assert report["independent_endpoints"]["dissociated_correct"] == dict(n=3, accuracy=2/3)
+    by_scope = {p["prediction_scope"]: p for p in report["dissociation_by_method"]}
+    model = by_scope["ml_weight"]
+    assert model["weights_sha256"] == "b" * 64
+    assert model["true_negatives"] == 2 and model["false_positives"] == 1
+    assert model["false_positive_rate"] == 1/3 and model["dft_intact"] == 3
+    assert model["dft_dissociated"] == 0 and model["recall"] is None
+    assert by_scope["anonymous"]["false_positives"] == 1
+    assert by_scope["method_control"]["method"] == "GFN2-xTB"
+    assert by_scope["method_control"]["true_negatives"] == 1
+    assert "weights_sha256" not in by_scope["method_control"]
+
+    # A missing independent label, unkeyed row and a contradictory retry
+    # cannot create cases. A new positive with a missed prediction can.
+    alias["ml"]["dissociated"] = False
+    missing = deepcopy(rows[0])
+    missing["dft"].update(observation_id="pending", independent_label=False)
+    unkeyed = deepcopy(rows[0])
+    del unkeyed["dft"]["observation_id"]
+    rows[2]["dft"]["dissociated"] = True
+    panel, = evaluate(*rows, alias, missing, unkeyed)["dissociation_by_method"]
+    assert panel["dft_intact"] == 1 and panel["false_positives"] == 0
+    assert panel["false_negatives"] == 1 and panel["recall"] == 0
+    rows[2]["ml"]["dissociated"] = True
+    positive, = evaluate(rows[2])["dissociation_by_method"]
+    assert positive["recall"] == 1 and positive["false_positive_rate"] is None
+    control["dft"]["dissociated"] = True
+    assert evaluate(rows[1], control)["dissociation_by_method"] == []
