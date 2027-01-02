@@ -417,6 +417,13 @@ def read_aimd_frame(connection: sqlite3.Connection, step: int, *, review_forces=
                 force_to_ev_per_angstrom=1.0 if unit == "eV/angstrom"
                 else conversion["energy_to_ev"] / conversion["bohr_to_angstrom"],
             )
+    cp2k = audit.get("companions", {}).get("cp2k_input", {})
+    if review := cp2k.get("fixed_atoms_review"):
+        artifacts = json.loads(segment["receipts"])
+        frame["cp2k_fixed_atoms"] = dict(
+            review, input_sha256=artifacts["input_path"]["sha256"],
+            log_sha256=artifacts.get("log_path", {}).get("sha256"),
+        )
     if stop := audit.get("companions", {}).get("cp2k_optimization_termination"):
         frame["source_optimization_termination"] = stop
     pwscf = audit.get("companions", {}).get("pwscf", {})
@@ -831,6 +838,9 @@ def _append(connection, index: int, segment: Segment, *, prior_audit=None, meter
             path=segment.path,
             step=observed_last,
         )
+    cp2k = companions.get("cp2k_input", {})
+    if "fixed_atoms_review" in cp2k and companions.get("cp2k_optimization_termination") == "multiple_runs":
+        cp2k["fixed_atoms_review"] = dict(status="unverified", reason="multiple_runs")
     if segment.input_path and companions.get("pwscf", {}).get("input_calculation") == "scf":
         # Capture the actual paired input during ingestion; do not reconstruct
         # missing cutoffs from stdout rounding, method names or QE defaults.

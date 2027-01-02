@@ -25,6 +25,9 @@ class StaticGeometry:
         self.seen: set[str] = set()
         self.unsupported = False
         self.kind: str | None = None
+        self.fixed: list[dict[str, list[str]]] = []
+        self.unsupported_constraint = False
+        self.anchor = None
 
     def section(self, name: str, args: list[str]) -> None:
         if name == "KIND":
@@ -45,7 +48,67 @@ class StaticGeometry:
         elif sections == ["FORCE_EVAL", "SUBSYS", "KIND"] and tokens[0].upper() == "ELEMENT":
             self.unsupported |= tokens[1:] != [self.kind]
 
-    def review(self, segment: Any, frame: Any) -> dict[str, Any]:
+    def fixed_review(self, segment, frame, prior):
+        """Check literal CP2K constraints against the ordered initial XYZ and saved positions."""
+        import numpy as np
+        from ase.geometry import find_mic
+
+        def unavailable(reason):
+            return dict(status="unverified", reason=reason)
+
+        if prior is not None and prior["status"] != "input_geometry_matched":
+            return prior
+        if prior is None:
+            if frame.native_step != 0 or frame.calculation_mode != "ionic_steps":
+                return unavailable("initial_geo_opt_evaluation_required")
+            if self.unsupported_constraint:
+                return unavailable("unsupported_constraint_declaration")
+            checked = self.review(segment, frame, purpose="GEO_OPT")
+            if checked["status"] != "matched":
+                return unavailable(checked["reason"])
+            sites = {}
+            for block in self.fixed:
+                axes = block.get("COMPONENTS_TO_FIX", [])
+                if (len(axes) != 1 or axes[0].upper() not in {"X", "Y", "Z", "XY", "XZ", "YZ", "XYZ"}
+                        or not block.get("LIST")):
+                    return unavailable("explicit_list_and_components_required")
+                components = axes[0].upper()
+                if components != "XYZ" and (
+                    not np.array_equal(frame.cell, np.diag(np.diag(frame.cell)))
+                    or np.any(np.diag(frame.cell) <= 0)
+                ):
+                    return unavailable("partial_axes_require_positive_diagonal_cell")
+                for token in block["LIST"]:
+                    if not (token.isascii() and token.isdecimal() and len(token) <= 10):
+                        return unavailable("literal_atom_numbers_required")
+                    index = int(token) - 1
+                    if not 0 <= index < len(frame.symbols) or index in sites:
+                        return unavailable("duplicate_or_out_of_range_fixed_atom")
+                    sites[index] = components
+            self.anchor = frame
+            return dict(
+                status="input_geometry_matched", initial_native_step=0, atom_index_base=0,
+                sites=[dict(atom_1based=i+1, atom_index=i, symbol=frame.symbols[i],
+                            components_to_fix=axes) for i, axes in sorted(sites.items())],
+                active_mask=[[axis not in sites.get(i, "") for axis in "XYZ"]
+                             for i in range(len(frame.symbols))],
+                mask_basis="direct",
+                scope="CP2K FIXED_ATOMS input in XYZ file order; true means mobile. Initial "
+                      "geometry and saved fixed components checked, not proof of execution, "
+                      "force projection or convergence.",
+            )
+        if frame.calculation_mode != "ionic_steps":
+            return unavailable("unpaired_geo_opt_evaluation")
+        if frame.symbols != self.anchor.symbols or not np.allclose(
+            frame.cell, self.anchor.cell, atol=2e-6, rtol=0
+        ):
+            return unavailable("ordered_atoms_or_cell_changed")
+        delta = find_mic(frame.positions - self.anchor.positions, frame.cell, segment.pbc)[0]
+        if np.any(np.abs(delta[~np.asarray(prior["active_mask"])]) > 3e-5):
+            return unavailable("fixed_components_changed")
+        return prior
+
+    def review(self, segment: Any, frame: Any, *, purpose="single-point") -> dict[str, Any]:
         import numpy as np
         from ase import units
         from ase.data import atomic_numbers
@@ -62,7 +125,7 @@ class StaticGeometry:
 
         def conflict(reason: str) -> None:
             raise TrajectorySourceError(
-                "cp2k_input_geometry_conflict", f"CP2K single-point input conflicts with XYZ segment: {reason}",
+                "cp2k_input_geometry_conflict", f"CP2K {purpose} input conflicts with XYZ segment: {reason}",
                 path=segment.input_path, step=frame.native_step,
             )
 
@@ -134,6 +197,12 @@ def input_evidence(path, *, geometry=None):
             sections.append(name[1:])
             if geometry is not None:
                 geometry.section(name[1:], args)
+                if sections[:2] == ["MOTION", "CONSTRAINT"]:
+                    if sections[2:] == ["FIXED_ATOMS"]:
+                        geometry.fixed.append({})
+                    elif len(sections) > 2:
+                        geometry.unsupported_constraint = True
+                    geometry.unsupported_constraint |= bool(args)
             if sections == ["MOTION", "MD", "THERMOSTAT"]:
                 if thermostat is not None:
                     raise ValueError("ambiguous CP2K input with multiple MD THERMOSTAT sections")
@@ -144,6 +213,12 @@ def input_evidence(path, *, geometry=None):
                 sections[:2] == ["MOTION", "CONSTRAINT"] and sections[-1] == "RESTRAINT"
             ):
                 bias.add("/".join(sections[1:]))
+        elif geometry is not None and sections[:2] == ["MOTION", "CONSTRAINT"]:
+            if (sections[2:] != ["FIXED_ATOMS"] or name not in {"LIST", "COMPONENTS_TO_FIX"}
+                    or not args or name in geometry.fixed[-1]):
+                geometry.unsupported_constraint = True
+            else:
+                geometry.fixed[-1][name] = args
         elif geometry is not None and sections[:2] == ["FORCE_EVAL", "SUBSYS"]:
             geometry.record(sections, tokens)
         elif sections == ["MOTION", "FREE_ENERGY", "METADYN"] and name == "USE_PLUMED":
@@ -238,6 +313,10 @@ def crosscheck_input(segment, evidence, frame, geometry):
             "CP2K input RUN_TYPE disagrees with native output",
             path=segment.input_path,
             step=frame.native_step,
+        )
+    if evidence["run_type"] == "GEO_OPT" and geometry.fixed:
+        evidence["fixed_atoms_review"] = geometry.fixed_review(
+            segment, frame, evidence.get("fixed_atoms_review")
         )
     if expected_mode == "single_point":
         evidence["static_geometry_review"] = geometry.review(segment, frame)

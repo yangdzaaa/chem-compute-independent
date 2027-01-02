@@ -200,3 +200,87 @@ def test_stale_suffix_cannot_publish_static_files_until_explicit_refresh(tmp_pat
             assert atoms.positions == pytest.approx(np.array([[4, 1, 1], [2, 1, 1]]) * units.Bohr)
 
     asyncio.run(run())
+
+
+def test_geo_opt_fixed_atoms_require_ordered_initial_geometry_and_literal_groups(tmp_path):
+    import hashlib
+
+    text = """&GLOBAL
+ RUN_TYPE GEO_OPT
+&END
+&FORCE_EVAL
+ &SUBSYS
+  &CELL
+   PERIODIC XYZ
+   A 8 0 0
+   B 0 8 0
+   C 0 0 8
+  &END
+  &COORD
+   H 0 0 0
+   O 1 0 0
+   H 1 1 0
+  &END
+ &END
+&END
+&MOTION
+ &CONSTRAINT
+  &FIXED_ATOMS
+   LIST 2
+   COMPONENTS_TO_FIX XYZ
+  &END
+  &FIXED_ATOMS
+   LIST 3
+   COMPONENTS_TO_FIX XY
+  &END
+ &END
+&END
+"""
+    xyz = tmp_path / "pos.xyz"
+    xyz.write_text("3\ni=0, E=-2\nH 0 0 0\nO 1 0 0\nH 1 1 0\n"
+                   "3\ni=1, E=-3\nH 0 0 0\nO 9 0 0\nH 1 1 0.1\n")
+    log = tmp_path / "cp.out"
+    log.write_text(" GLOBAL| Run type GEO_OPT\n" + "".join(
+        f" OPTIMIZATION STEP: {i}\n *** SCF run converged ***\n"
+        f" ENERGY| Total FORCE_EVAL ( QS ) energy [hartree] -{i+2}\n"
+        for i in (0, 1)
+    ) + " *** GEOMETRY OPTIMIZATION NOT COMPLETED ***\n")
+
+    async def run():
+        async with _router(tmp_path) as client:
+            async def ingest(name, deck):
+                (tmp_path / name).write_text(deck)
+                source = dict(format="cp2k_xyz", path=xyz.name, input_path=name, log_path=log.name,
+                              source_kind="synthetic", fixed_cell_angstrom=(8*np.eye(3)).tolist())
+                return (await _call(client, tmp_path, "ingest", execute=True, store_path=name+".db",
+                                    segments=[source]))["result"]
+
+            async def read_frame(name):
+                return _ok(await _call(client, tmp_path, "frame", store_path=name+".db", step=1))
+
+            assert (await ingest("ok", text))["frame_count"] == 2
+            frame = await read_frame("ok")
+            proof = frame["cp2k_fixed_atoms"]
+            assert proof["input_sha256"] == hashlib.sha256(text.encode()).hexdigest()
+            assert proof["log_sha256"] == hashlib.sha256(log.read_bytes()).hexdigest()
+            assert proof["active_mask"] == [[True]*3, [False]*3, [False, False, True]]
+            assert proof["mask_basis"] == "direct"
+            assert [(s["atom_1based"], s["atom_index"], s["symbol"], s["components_to_fix"])
+                    for s in proof["sites"]] == [(2, 1, "O", "XYZ"), (3, 2, "H", "XY")]
+            assert frame["source_optimization_termination"] == "not_completed"
+            swapped = text.replace("H 0 0 0", "H 1 1 0")
+            assert (await ingest("wrong", swapped))["error"]["code"] == "cp2k_input_geometry_conflict"
+            for key, deck in [
+                ("outside", text.replace("LIST 2", "LIST 4")),
+                ("missing", text.replace("COMPONENTS_TO_FIX XYZ", "")),
+                ("moved", text.replace("COMPONENTS_TO_FIX XY\n", "COMPONENTS_TO_FIX XYZ\n")),
+                ("indirect", text.replace("LIST 3", "LIST 1..3")),
+            ]:
+                assert (await ingest(key, deck))["frame_count"] == 2
+                review = (await read_frame(key))["cp2k_fixed_atoms"]
+                assert review["status"] == "unverified" and "active_mask" not in review
+            (tmp_path / "ok").write_text(text.replace("LIST 2", "LIST 1"))
+            stale = await _call(client, tmp_path, "frame", store_path="ok.db", step=1)
+            assert stale["status"] != "ok" and "cp2k_fixed_atoms" not in stale["result"]
+
+    asyncio.run(run())
