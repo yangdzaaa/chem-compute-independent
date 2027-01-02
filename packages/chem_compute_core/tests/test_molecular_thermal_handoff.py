@@ -11850,3 +11850,38 @@ def test_research_candidate_saddle_review_checks_direction_before_connectivity(a
     a, b = motion(diagnose(MODES.replace("1.00   0.00   0.00", "0.00   1.00   0.00", 1)))
     assert a*b > 0  # Same leading atom and imaginary frequency, different direction.
     assert diagnose(MODES.replace("200.00", "-200.00"))["negative_count"] == 2
+
+
+def test_gas_reference_can_be_inspected_before_adsorption_models_exist(analysis):
+    from pathlib import Path
+
+    root, call = analysis
+    log = root / "reference.log"
+    fixture = Path(__file__).parent / "fixtures/reference_state_calibration/h2_thermo_41472.log"
+    log.write_bytes(fixture.read_bytes())
+
+    def ask(question):
+        return call(tool="chem_compute_research_orchestrate", research_question=question,
+                    available_resources={"log_path": log.name})
+
+    plan = ask("氢分子做气相参照,只有一份旧量化输出,能直接拿来和表面吸附能一起算吗?")
+    assert not plan["side_effects_executed"] and not plan["plan"]["steps"]
+    route = plan["analysis_handoff"]
+    assert route["inventory_only"] and not route["comparison_performed"]
+    assert route["reference_compatibility"] == "unverified"
+    assert "不同方法" in route["next_action"] and "1/2 E(H2)" in route["next_action"]
+    row, = call(**route["summary_request"])["rows"]
+    assert "RHF/STO-3G" in row["route"] and row["segment"] == 1
+    assert row["thermal_source"]["expected_sha256"] == hashlib.sha256(fixture.read_bytes()).hexdigest()
+    geometry = row["evidence"]["geometry"]
+    assert geometry["atomnos"] == [1, 1] and geometry["state"] == [0, 1]
+    assert row["energy_hartree"] == pytest.approx(-1.11750588511, abs=1e-10)
+    table = row["evidence"]["thermochemistry"]
+    assert table["temperature_kelvin"] == 298.15 and table["pressure_atm"] == 1
+    assert table["zero_point_correction_hartree"] == .012487
+    assert table["thermal_correction_gibbs_hartree"] == .001079
+    assert table["sum_electronic_thermal_gibbs_hartree"] == -1.116427
+    log.write_bytes(fixture.read_bytes() + b"\n")
+    assert call(**route["summary_request"])["rows"][0]["reason"] == "reviewed_source_revision_mismatch"
+    assert "analysis_handoff" not in ask("不要读取这份气相参考,怎么计算表面吸附能?")
+    assert "analysis_handoff" not in ask("这份表面吸附能结果对吗?")

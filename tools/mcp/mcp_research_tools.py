@@ -528,6 +528,15 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     question = request.research_question.casefold()
     imaginary = _imaginary_mode_review(question) and "spectroscopy" in plan.research_task_kinds
     inventory = _molecular_output_inventory(question) and "quantum_output_analysis" in plan.research_task_kinds
+    # A surface comparison can start by inspecting a supplied molecular reference
+    # without choosing an adsorption structure or claiming model compatibility.
+    gas_reference = (
+        plan.research_task_kinds == ["surface_adsorption"]
+        and re.search(r"气相|气体|\bgas(?:[- ]phase)?\b", question)
+        and re.search(r"参考|参照|基准|\breference\b", question)
+        and not _new_quantum_run_requested(question)
+        and "parameters" not in request.available_resources
+    )
     sp_audit = inventory and _single_point_geometry_audit(question)
     minima = inventory and _minimum_population_inventory(question)
     identity = not minima and _optimized_conformer_review(question)
@@ -589,7 +598,8 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     )
     irc = saddle_review or candidate_gap or reaction_identity or ("transition_state_irc" in local_kinds and connection_query)
     transfer = "fixed_geometry_review" in plan.research_task_kinds
-    kind = ("fixed_geometry_review" if transfer else "transition_state_irc" if irc else
+    kind = ("surface_adsorption" if gas_reference else
+            "fixed_geometry_review" if transfer else "transition_state_irc" if irc else
             "conformer_reuse" if reuse else "quantum_output_analysis" if stability or inventory else
             scan or "spectroscopy")
     if (request.steps or request.recipe_id or request.materials or plan.steps or plan.blockers
@@ -599,6 +609,9 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     sources = scope.get("local_outputs", {"log": scope.get("log_path")})
     if not isinstance(sources, dict) or not 1 <= len(sources) <= 100:
         return None
+    if gas_reference and len(sources) != 1:
+        return None
+    inventory = inventory or gas_reference
     if transfer and (len(sources) != 1 or "engine" in scope
                      or re.search(r"(?:别|勿|不|不要|禁止)\s*(?:读|打开|分析|使用)", question)):
         return None
@@ -825,7 +838,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
             return None
         unspecified_shift = True
     mixed_population = inventory and _mixed_population_inventory(question)
-    if not stability and not mixed_population and re.search(r"自由能|gibbs|free energy", question):
+    if not stability and not mixed_population and not gas_reference and re.search(r"自由能|gibbs|free energy", question):
         return None
     if batch and any(not label.strip() or len(label) > 128 for label in sources):
         return None
@@ -850,6 +863,9 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         try:
             with files.open_binary(path) as stream:
                 engine = _quantum_stream_engine(stream)
+                if gas_reference:
+                    stream.seek(0)
+                    reference_digest = hashlib.file_digest(stream, "sha256").hexdigest()
                 if transfer:
                     return _orca_sp_from_gaussian(stream, path, engine)
                 if hess:
@@ -1004,6 +1020,23 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                 "sources": recognized, "include_thermal_sources": True, "detail": "compact",
             }},
         }
+        if gas_reference:
+            source, = recognized
+            source["expected_sha256"] = reference_digest
+            handoff["summary_request"]["parameters"].pop("detail")
+            handoff.update(
+                reference_compatibility="unverified",
+                next_action=(
+                    "只读分子参照,未算吸附能。执行 summary_request,核对 rows[0] 的任务段、终止、route、"
+                    "电子态和 evidence.geometry 的物种、同位素及气相条件。核对 energy_selection 与 energy_hartree,"
+                    "SCF 不一定是最终相关能。看 evidence.vibrations 与 thermochemistry 的温压、零点能和热修正;"
+                    "缺频率或未核实极小值不推自由能。G-E 已含零点能,不可再加。"
+                    "按反应计量扣除整分子电子能,例如每吸附一个 H 扣 1/2 E(H2),不是孤立 H 原子能。"
+                    "先查干净表面与吸附态结构和能量、同一电子方法及能量基准下的气相参照。"
+                    "不同方法的总能不能直接相减;另用气相热修正须说明近似并核对温度、压力和标准态。"
+                ),
+            )
+            return handoff
         if sp_audit:
             handoff["next_action"] = (
                 "按 summary_request 逐份核实引擎、路径、sha256、段号、终止和优化收敛,确认哪段是优化、哪段是单点,"
