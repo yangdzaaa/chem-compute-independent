@@ -256,6 +256,28 @@ def electronic_checks(
     return checks
 
 
+def _cp2k_constraint_issue(dft):
+    """A matching pair of final masks cannot clear a trajectory-wide veto."""
+    if "cp2k_fixed_atoms" not in dft:
+        return None
+    native = dft["cp2k_fixed_atoms"]
+    if isinstance(native, Mapping):
+        if native.get("reason") in ("fixed_components_changed", "ordered_atoms_or_cell_changed"):
+            return "dft_trajectory_constraint_conflict"
+        if native.get("status") == "input_geometry_matched":
+            try:
+                shape = (len(dft["geometry"]["species"]), 3)
+                actual = _array(native["active_mask"], shape, mask=True)
+                declared = _array(dft["active_mask"], shape, mask=True)
+            except (KeyError, ValueError, TypeError, OverflowError):
+                return "unverified_dft_trajectory_constraints"
+            if not np.array_equal(actual, declared):
+                return "dft_trajectory_constraint_conflict"
+            if native.get("atom_index_base") == 0 and native.get("mask_basis") == "direct":
+                return None
+    return "unverified_dft_trajectory_constraints"
+
+
 def _dft_convergence_issue(dft, endpoint):
     """A converged SCF at a fixed geometry is not evidence of a relaxed basin."""
     # Accept the existing flat frame and VASP review/parse convergence records.
@@ -276,6 +298,8 @@ def _dft_convergence_issue(dft, endpoint):
             ionic.append(source[ionic_key])
     if not endpoint:
         return None
+    if issue := _cp2k_constraint_issue(dft):
+        return issue
     modes = {str(dft[k]).strip().lower().replace("-", "_")
              for k in ("stage", "calculation", "calculation_type", "run_type", "task_type", "source_calculation_mode")
              if k in dft}
@@ -367,6 +391,7 @@ def descriptive_comparison(issue, dft):
     return issue in {
         "dft_single_point_not_endpoint", "unverified_dft_endpoint_convergence",
         "unverified_dft_terminal_frame", "unverified_dft_endpoint_scf",
+        "dft_trajectory_constraint_conflict", "unverified_dft_trajectory_constraints",
         "unverified_ml_endpoint_convergence", "unverified_boundary",
         "unverified_magnetic_state", "unverified_charge", "reference_observation_only",
         "unverified_multiplicity", "unverified_external_field", "unverified_special_electronic_state",
@@ -626,6 +651,16 @@ def compare_frame(row):
             k: float(np.sqrt(np.mean(dist[g] ** 2))) for k, g in groups.items()
         }
         _check_initial_constraints(row, ref_mask, result)
+        if "cp2k_fixed_atoms" in dft:
+            review = result["constraint_review"]
+            native = dft["cp2k_fixed_atoms"]
+            if isinstance(native, Mapping):
+                review["cp2k_fixed_atoms"] = {k: native[k] for k in ("status", "reason") if k in native}
+            if issue := _cp2k_constraint_issue(dft):
+                review["initial_status"] = review["status"]
+                review["status"] = "conflict" if issue == "dft_trajectory_constraint_conflict" else "unverified"
+                withhold_endpoint_scores(result)
+                return result
         for key in ("height_angstrom", "bond_length_angstrom"):
             result[key + "_error"] = (
                 ml[key] - dft[key]

@@ -2945,3 +2945,45 @@ def test_native_aimd_single_point_keeps_ranking_and_forces_not_survival(call, so
     assert screen["dft_top_k_recall"] == 1
     assert screen["survival_fraction"] is None and screen["labelled"] == 0
     assert screen["survival_endpoint_issues"] == {"0": "dft_single_point_not_endpoint"}
+
+
+def test_cp2k_fixed_path_conflict_overrides_matching_initial_and_final_masks(call):
+    from chem_compute_ml.dft_validation import validate_predictions
+
+    row = batch()["aligned_frames"][0]
+    start = deepcopy({k: row["ml"][k] for k in ("geometry", "active_mask")})
+    row.update(initial=start, initial_hash=digest(start), initial_atom_map=row["atom_map"],
+               endpoint=True, stable_substrate=[0])
+    row["ml"].update(site="top", dissociated=False, optimizer_converged=True)
+    ref = row["dft"]
+    ref.update(independent_label=True, site="top", dissociated=False, ionic_converged=True,
+               source=dict(format="cp2k_xyz"), source_calculation_mode="mixed",
+               source_optimization_termination="converged", scf="converged", native_step=17,
+               cp2k_optimization_frame=dict(role="converged_numbered_step", last_numbered_step=17,
+                                            program_ended=True))
+    positive = dict(status="input_geometry_matched", atom_index_base=0, mask_basis="direct",
+                    active_mask=ref["active_mask"])
+    for evidence in [dict(status="unverified", reason="fixed_components_changed"),
+                     dict(positive, active_mask=[[True]*3]*3), positive, None]:
+        test = deepcopy(row)
+        if evidence:
+            test["dft"]["cp2k_fixed_atoms"] = evidence
+        control = deepcopy(test)
+        control["ml"].update(method_kind="tight_binding", method="GFN2-xTB")
+        cases = [test, control]
+        report = validate_predictions(dict(frames=cases))
+        kept = not evidence or evidence == positive
+        assert report["independent_endpoints"]["site_correct"]["n"] == int(kept)
+        assert report["independent_endpoints"]["dissociated_correct"]["n"] == int(kept)
+        assert [f["prediction_scope"] for f in report["frames"]] == ["ml_weight", "method_control"]
+        panel = call(dict(result_rows=[], aligned_frames=cases))["aligned"]
+        for f in report["frames"] + panel["frames"]:
+            assert "rmsd_angstrom" in f and f["constraint_review"]["initial_hash_checked"]
+            if kept:
+                assert f["site_correct"] and f["dissociated_correct"]
+            else:
+                assert f["status"] == "geometry_only" and f["reason"] == "dft_trajectory_constraint_conflict"
+                assert f["constraint_review"]["status"] == "conflict"
+                assert f["site_correct"] is None and f["dissociated_correct"] is None
+        direct = validate_predictions(dict(frames=[dict(test, endpoint=False)]))["frames"][0]
+        assert "groups" in direct
