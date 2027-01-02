@@ -2590,9 +2590,9 @@ def _surface_option(schema: JsonDict) -> JsonDict:
         },
         "clean_relaxation": {
             "type": "object",
-            "description": "Only with reference_review_only and a static clean_slab. Supply another clean_slab "
-                           "directory object for geometry only: check its relaxed endpoint against the static "
-                           "input and force frame. Never use the relaxation energy for subtraction.",
+            "description": "With one static clean_slab, supply its geometry source (another clean_slab "
+                           "directory object). Preserve it when moving from read-only review to single analysis. Check "
+                           "the static input and force frame. Never use the relaxation energy for subtraction.",
         },
         "clean_search_root": {
             "type": "string", "minLength": 1,
@@ -2623,7 +2623,8 @@ def _surface_option(schema: JsonDict) -> JsonDict:
         "substrate_indices_1based": {"type": "array", "items": {"type": "integer", "minimum": 1},
                                     "minItems": 1, "uniqueItems": True},
     }, allOf=[{"if": {"required": ["clean_relaxation"]},
-               "then": {"required": ["reference_review_only", "clean_slab"]}},
+               "then": {"required": ["clean_slab"], "properties": {"slab_adsorbate": {"type": "object"},
+                                                                     "compare_surface": False}}},
               {"if": {"required": ["clean_search_root", "slab_adsorbate"]},
                "then": {"required": ["reference_review_only", "substrate_indices_1based"]}},
               {"if": {"required": ["isolated_reference_units"],

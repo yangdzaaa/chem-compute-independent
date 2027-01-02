@@ -1285,6 +1285,26 @@ def test_anonymous_archive_screens_clean_static_without_energy_ranking(tmp_path,
         assert verified["missing_for_absolute"] == ["isolated_adsorbate"]
         assert verified["adsorption_energy_ev"] is None
         return
+    linked = dict(item["review_arguments"])
+    linked.pop("reference_review_only")
+    linked.update(periodic_boundary_flags=[True, True, False], reference_state_ref="fixture.CO",
+                  method_profile_ref="fixture.PE", structure_package_ref="fixture.slab",
+                  isolated_reference_units=1, coverage_known=True, kpoint_density_ok=True,
+                  vacuum_angstrom=15, vacuum_minimum_angstrom=12)
+    missing = _call(linked)["report"]
+    assert missing["adsorption_energy_ev"] is None
+    assert "clean_relaxation:execution_evidence_missing" in missing["blockers"]
+    for role in ("slab_adsorbate", "clean_slab", "clean_relaxation", "isolated_adsorbate"):
+        linked[role] = dict(linked[role], execution_evidence_ref=f"synthetic:{role}")
+    result = _call(linked)["report"]
+    assert result["adsorption_energy_ev"] == 10
+    assert result["clean_geometry_transfer"]["status"] == "matched"
+    assert result["observations"]["clean_relaxation"]["execution_evidence_ref"] == "synthetic:clean_relaxation"
+    assert "clean_slab:ionic_convergence_not_proven" in result["blockers"]
+    for key in ("clean_relaxation", "reference_state_ref", "method_profile_ref", "periodic_boundary_flags"):
+        assert _call({k: v for k, v in linked.items() if k != key})["report"]["adsorption_energy_ev"] is None
+    changed = dict(linked["clean_relaxation"], expected_contcar_sha256="0" * 64)
+    assert _call(dict(linked, clean_relaxation=changed))["report"]["adsorption_energy_ev"] is None
     file = record("v1", (0,), 400, static=True, value=-100) / "OUTCAR"
     ambiguous = screen()
     assert ambiguous["reasons"] == ["multiple_static_candidates"] and "review_arguments" not in ambiguous

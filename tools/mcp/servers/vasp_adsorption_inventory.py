@@ -148,11 +148,15 @@ def _screen(rows, records, a, b, extra):
             case["target_if_confirmed"] = {k: rows[a]["settings"][k] for k in ("cutoff_ev", "mesh", "offsets")}
         elif gas is not None:
             reasons.append("review_method_or_sampling")
-    case["partial_review_arguments" if gas is None else "review_arguments"] = dict(
+    handoff = case["partial_review_arguments" if gas is None else "review_arguments"] = dict(
         task_id=f"archive-{a}-{b}", reference_review_only=True,
         **{role: dict(rows[i]["review_input"], run_label="clean_slab" if role == "clean_relaxation" else role)
            for role, i in roles.items()},
     )
+    if matching:
+        handoff["clean_slab"]["expected_relaxation_sha256"] = {
+            "POSCAR": rows[b]["poscar_sha256"], "CONTCAR": rows[b]["contcar_sha256"], **rows[b]["output_sha256"],
+        }
     return case
 
 

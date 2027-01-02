@@ -814,6 +814,8 @@ Task-family additions:
 
 在同一入口复核 `review_arguments`。仅当参照、方法、势、磁态和来源均确认，`static_candidate` 或 `relaxed_candidate` 才可考虑复用；`check_one_clean_static` 是条件建议，查过其他归档仍缺静态时才考虑用裸面弛豫 CONTCAR 和 `target_if_confirmed` 补裸面单点。不要把廉价弛豫能拿来相减。初筛不计算吸附能、不提交。
 
+要把 `static_candidate` 接入单组电子能分析：先复核 `review_arguments`。确认后复制该对象，只移除 `reference_review_only`，保留 `clean_relaxation` 与 `clean_slab.expected_relaxation_sha256` 等全部文件绑定。用独立资料给四条记录各自补 `execution_evidence_ref`，并明确 `reference_state_ref`、`isolated_reference_units`、`structure_package_ref`、`method_profile_ref` 和 `periodic_boundary_flags`，按下文补实际真空、覆盖度与采样证据。不能把 inventory 编号当作执行证据。仍调用同一工具，查 `report.clean_geometry_transfer`、`energy_terms_ev`、`adsorption_energy_ev` 和 `blockers`；弛豫记录只给几何来源，不作计能项。即使有电子能差，静态仍不证明离子收敛。声明须独立确认，工具不鉴别外部凭据真伪。`partial_review_arguments` 只读；缺参照或来源时先核档，不填默认能量或编造引用。
+
 有一批已回收目录时，在上述只读请求中同时给 `substrate_indices_1based` 和 `clean_search_root`（明确授权的本地归档根）。查看 `clean_search.rows`，只按同胞、起始基底位点与 Direct 自由度、XML 实测网格及偏移初筛；小位移可能需要人工核对，不能依同元素序号配对。`candidate` 不是已确认裸面；核对来源、方法与收敛后才可显式指定 `clean_slab`，不按最低总能选择。仅查深度 0–5 的任务目录，发现超过 500 个请缩小范围；最多检查前 24 个，见 `truncated`、`reason` 和逐项目 `unresolved`。缺项不证明档案不存在。
 
 选中候选后，仍用 `reference_review_only=true` 与 `task_id`，把 `clean_search.slab_adsorbate` 和该行 `clean_slab` 原样带入同名字段，不再传搜索根。二者绑定结构和输出字节；`inventory-` 标识仅用于本地查档，不是执行证明。若 OUTCAR 不可读或超过 128 MB，不生成候选交接参数，查看 `handoff_unavailable`。先查两端 `observations.*.parser_blockers` 有无文件变动，再看 `method_review.conflicts` 及 `runs` 内 XML 参数；`not_observed` 或没有冲突均不表示已证明方法相同。只查两个目录时不需虚构孤立态，也不相减。

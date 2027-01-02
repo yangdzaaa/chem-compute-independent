@@ -91,16 +91,15 @@ def vasp_acceptance_by_family(arguments: JsonDict) -> JsonDict:
     }
 
 
-def _adsorption_inputs(arguments: JsonDict) -> JsonDict:
-    clean_slab = parse_vasp_real_output_directory(
-        VaspRealOutputDirectoryRequest.model_validate(arguments["clean_slab"])
-    )
-    isolated_adsorbate = parse_vasp_real_output_directory(
-        VaspRealOutputDirectoryRequest.model_validate(arguments["isolated_adsorbate"])
-    )
+def _adsorption_inputs(arguments: JsonDict, *, parsed: JsonDict | None = None) -> JsonDict:
+    def get_run(role):
+        if parsed is not None:
+            return parsed[role]
+        return parse_vasp_real_output_directory(VaspRealOutputDirectoryRequest.model_validate(arguments[role]))
+
     return dict(
-        clean_slab=clean_slab,
-        isolated_adsorbate=isolated_adsorbate,
+        clean_slab=get_run("clean_slab"),
+        isolated_adsorbate=get_run("isolated_adsorbate"),
         reference_state_ref=optional_string(arguments.get("reference_state_ref")),
         method_profile_ref=optional_string(arguments.get("method_profile_ref")),
         structure_package_ref=optional_string(arguments.get("structure_package_ref")),
@@ -120,6 +119,37 @@ def _adsorption_inputs(arguments: JsonDict) -> JsonDict:
     )
 
 
+def _linked_clean_review(arguments: JsonDict, parsed: JsonDict) -> JsonDict:
+    """Only a single explicit calculation can reuse a reviewed relaxation → static link."""
+    from servers.vasp_adsorption_comparison import review_references
+
+    review = review_references(arguments, energy_runs=parsed)
+    link = review["clean_geometry_transfer"]
+    problems = []
+    if link["status"] != "matched":
+        problems.append("clean_geometry_transfer:" + link["status"])
+    for role, row in review["observations"].items():
+        ref = (row.get("execution_evidence_ref") or "").strip()
+        if not ref or (ref.startswith("inventory-") and ref == row["task_id"]):
+            problems.append(f"{role}:execution_evidence_missing")
+        problems.extend(f"{role}:{issue}" for issue in row["parser_blockers"])
+    for key in ("reference_state_ref", "method_profile_ref", "structure_package_ref", "isolated_reference_units"):
+        if not optional_string(arguments.get(key)):
+            problems.append(key + "_required")
+    flags = arguments.get("periodic_boundary_flags", [])
+    if sum(flags) != 2:
+        problems.append("surface_periodic_axes_required")
+    else:
+        axis = flags.index(False)
+        for role in ("slab_adsorbate", "clean_slab"):
+            settings = review["method_review"]["runs"][role]["energy_settings"]
+            mesh, offsets = settings.get("mesh"), settings.get("offsets")
+            if (mesh and mesh[axis] != 1) or (offsets and abs(offsets[axis] - round(offsets[axis])) > 1e-8):
+                problems.append(f"{role}:nonperiodic_sampling_conflict")
+    return dict(observations=review["observations"], clean_geometry_transfer=link,
+                periodic_boundary_flags=flags, blockers=problems)
+
+
 def vasp_real_adsorption_qualify(arguments: JsonDict) -> JsonDict:
     """Bridge the real-output parser and adsorption qualification into MCP."""
 
@@ -132,7 +162,20 @@ def vasp_real_adsorption_qualify(arguments: JsonDict) -> JsonDict:
             from servers.vasp_adsorption_comparison import compare_configurations
 
             return compare_configurations(arguments)
-        common = _adsorption_inputs(arguments)
+        parsed = None
+        linked = {}
+        if "clean_relaxation" in arguments or "expected_relaxation_sha256" in arguments["clean_slab"]:
+            if not isinstance(arguments["slab_adsorbate"], dict) or "compare_surface" in arguments:
+                raise ValueError("linked_relaxation_requires_single_analysis")
+            # Check and analyze the same parsed bytes. No labels or evidence refs are invented.
+            parsed = {}
+            linked = _linked_clean_review(arguments, parsed)
+            if linked["blockers"]:
+                return dict(status="BLOCK", tool="vasp_real_adsorption_qualify",
+                            report=dict(**linked, adsorption_energy_ev=None), blockers=linked["blockers"],
+                            publication_ready=False, can_promote_to_success=False, can_promote_to_claim_evidence=False)
+            linked.pop("blockers")
+        common = _adsorption_inputs(arguments, parsed=parsed)
         if "compare_surface" in arguments:
             from servers.vasp_adsorption_comparison import compare_surfaces
 
@@ -142,7 +185,7 @@ def vasp_real_adsorption_qualify(arguments: JsonDict) -> JsonDict:
             from servers.vasp_adsorption_comparison import comparison
 
             return comparison(arguments, common)
-        slab_adsorbate = parse_vasp_real_output_directory(
+        slab_adsorbate = parsed["slab_adsorbate"] if parsed is not None else parse_vasp_real_output_directory(
             VaspRealOutputDirectoryRequest.model_validate(arguments["slab_adsorbate"])
         )
         request = VaspRealAdsorptionAnalysisRequest(
@@ -165,7 +208,7 @@ def vasp_real_adsorption_qualify(arguments: JsonDict) -> JsonDict:
     return {
         "status": package.qualification_gate.status.value.upper(),
         "tool": "vasp_real_adsorption_qualify",
-        "report": package.report,
+        "report": {**package.report, **linked},
         **({"final_site": {
             "assessment": "unverified",
             "reason": "endpoint_check_requires_series",

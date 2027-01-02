@@ -539,7 +539,7 @@ def _clean_transfer(
     )
 
 
-def review_references(arguments: JsonDict) -> JsonDict:
+def review_references(arguments: JsonDict, *, energy_runs: dict[str, VaspRealOutputPackage] | None = None) -> JsonDict:
     """Inventory observations without inventing paths, reference species or a reaction."""
     from chem_compute_vasp.adsorption_method import adsorption_method_review
 
@@ -550,7 +550,7 @@ def review_references(arguments: JsonDict) -> JsonDict:
 
     roles = ("slab_adsorbate", "clean_slab", "isolated_adsorbate")
     observed = {}
-    runs = {}
+    runs = energy_runs if energy_runs is not None else {}
     for role in (*roles, "clean_relaxation"):
         if role not in arguments:
             continue
@@ -595,6 +595,15 @@ def review_references(arguments: JsonDict) -> JsonDict:
     elif observed.get("clean_slab", {}).get("geometry_evidence") == "static":
         transfer = dict(status="not_declared", scope="Fixed-geometry energy only, subject to method and "
                         "parser checks. No relaxation history established.")
+    if "expected_relaxation_sha256" in arguments.get("clean_slab", {}):
+        parent = observed.get("clean_relaxation")
+        if not parent:
+            transfer = dict(status="unverified", unresolved=["clean_relaxation_required_by_static_handoff"])
+        elif arguments["clean_slab"]["expected_relaxation_sha256"] != {
+            "POSCAR": parent["poscar_sha256"], "CONTCAR": parent["contcar_sha256"], **parent["output_sha256"],
+        }:
+            transfer["status"] = "conflict"
+            transfer["conflicts"].append("clean_relaxation_handoff_changed")
     missing = [role for role in roles if role not in observed]
     return dict(
         status="review", task_id=arguments["task_id"], tool="vasp_real_adsorption_qualify",
