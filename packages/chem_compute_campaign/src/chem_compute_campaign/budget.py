@@ -98,7 +98,11 @@ def budget_schema():
     schema = inline(schema)
     schema["description"] = (
         "Offline fixed-frame cost preview. Merge defaults with each item. "
-        "Invalid items are reported separately. Prior plans are not completed results."
+        "Invalid items are reported separately. Prior plans are not completed results. "
+        "For children awaiting optimized geometry, omit structure_sha256; never use the initial frame. "
+        "unbound_geometry_demands counts otherwise valid unique-ID requests before deduplication, "
+        "not ready jobs or savings. Match errors[].id to chem_compute_campaign_plan_dag dependency_blockers "
+        "and ready_task_ids; bind only a reviewed output geometry."
     )
     # Per-row validation belongs to the planner so one bad entry cannot drop a batch.
     fields = _Request.model_json_schema()["properties"]
@@ -167,6 +171,27 @@ def _roster(data, section, errors):
     return jobs
 
 
+def _unbound_geometry_demands(items, errors):
+    """Report requested stages only. Missing geometry alone says nothing about DAG readiness."""
+    counts = Counter()
+    if errors:
+        ids = Counter(item["id"] for item in items if isinstance(item, dict) and isinstance(item.get("id"), str))
+        for error in errors:
+            # Called before previous plans and receipts are processed. All other
+            # fields must have passed _Request, and an invalid digest isn't absent.
+            if error.get("fields") != ["structure_sha256"]:
+                continue
+            item = items[error["index"]]
+            if "structure_sha256" in item or ids[item["id"]] != 1:
+                continue
+            stages = item["stages"]
+            if len(stages) != len(set(stages)):
+                continue
+            error.update(id=item["id"], stages=list(stages))
+            counts.update(stages)
+    return {stage: counts[stage] for stage in STAGES}
+
+
 def _replacements(receipts, jobs, errors):
     reviews = {}
     invalid = set()
@@ -207,6 +232,7 @@ def preview_budget(spec):
         raise ValueError("invalid_budget_specification") from exc
     errors = []
     jobs = _roster(data, "items", errors)
+    unbound = _unbound_geometry_demands(data.items, errors)
     complete = not errors
     previous = _roster(data.previous, "previous", errors) if data.previous else {}
     comparable = not errors
@@ -263,6 +289,7 @@ def preview_budget(spec):
     return dict(
         version="budget.v1", status="partial" if errors else "ok", submitted=False,
         scope="valid_requests_only" if not complete else "supplied_requests",
+        unbound_geometry_demands=unbound,
         demands=sum(j["demand_count"] for j in jobs.values()), **breakdown,
         rates=data.rates.model_dump() if data.rates else None, estimated_fee_minor=prices,
         details=details, next_offset=stop if data.detail_limit and stop < len(jobs) else None,

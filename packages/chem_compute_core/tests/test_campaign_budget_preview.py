@@ -304,3 +304,68 @@ def test_cost_node_units_and_active_ranges_stdio(tmp_path):
         for i, hosts in enumerate(("cpu[1-99999999]", "cpu[", ""), 6):
             args["active_jobs"][0]["NodeList"] = hosts
             assert call_mcp_tool(server, tool, args, i)["status"] == "BLOCK"
+
+
+def test_unbound_children_are_not_initial_frame_jobs_or_savings():
+    from chem_compute_core.recovery_receipts import build_completion_output_receipt
+
+    tools = load_mcp_module("mcp_campaign_tools")
+    initial = sha256(b"2\nsynthetic\nH 0 0 0\nH 0 0 0.90\n").hexdigest()
+    relaxed = sha256(b"2\nsynthetic\nH 0 0 0\nH 0 0 0.74\n").hexdigest()
+    parent = dict(task_id="opt", run_id="run", attempt_id="one", state="RUNNING")
+    children = [dict(task_id=k, state="STAGED", deps=["opt"]) for k in ("freq", "sp")]
+
+    def dag():
+        return tools.chem_compute_campaign_plan_dag(dict(tasks=[parent, *children]))
+
+    spec = roster(0, 0)
+    spec["items"] = [
+        dict(id="opt", structure_sha256=initial, stages=["optimization"]),
+        dict(id="sp", stages=["single_point"]), dict(id="freq", stages=["vibration"]),
+    ]
+    waiting = preview(spec)
+    assert waiting["status"] == "partial" and waiting["demands"] == 1
+    assert waiting["unbound_geometry_demands"] == dict(optimization=0, single_point=1, vibration=1)
+    assert {e["id"] for e in waiting["errors"]} == set(dag()["dependency_blockers"]) == {"freq", "sp"}
+    opt, = waiting["details"]
+    assert opt["structure_sha256"] == initial and opt["ids"] == ["opt"]
+    assert not dag()["ready_task_ids"]
+    parent.update(state="COMPLETED", gate_status="PENDING", completion_receipt=build_completion_output_receipt(
+        task_id="opt", run_id="run", attempt_id="one", output_refs=["synthetic/relaxed.xyz"],
+    ).model_dump(mode="json"))
+    assert not dag()["ready_task_ids"]
+    parent["gate_status"] = "PASS"
+    ready = dag()["ready_task_ids"]
+    assert set(ready) == {"freq", "sp"}
+    spec["receipts"] = [review(opt)]
+    # The DAG releases dependencies; the caller still supplies an independently reviewed final frame.
+    assert preview(spec)["unbound_geometry_demands"] == waiting["unbound_geometry_demands"]
+    for item in spec["items"]:
+        if item["id"] in ready:
+            item["structure_sha256"] = relaxed
+    bound = preview(spec)
+    assert bound["status"] == "ok" and not any(bound["unbound_geometry_demands"].values())
+    assert bound["required"] == dict(optimization=0, single_point=1, vibration=1)
+    assert {r["structure_sha256"] for r in bound["details"] if not r["result_id"]} == {relaxed}
+    freq = next(r for r in bound["details"] if r["stage"] == "vibration")
+    spec["receipts"].append(dict(review(freq), result_id="review2"))
+    assert preview(spec)["required"] == dict(optimization=0, single_point=1, vibration=0)
+
+
+def test_only_unambiguous_missing_geometry_counts_across_error_pages():
+    spec = roster(0, 0)
+    row = dict(id="duplicate", stages=["vibration"])
+    spec.update(detail_limit=2, items=[
+        dict(stages=["vibration"]), row, row, dict(row, id="bad-hash", structure_sha256="bad"),
+        dict(row, id="missing-state", charge=None), dict(row, id="bad-stage", stages=["other"]),
+        dict(row, id="duplicate-stage", stages=["vibration"] * 2),
+        dict(row, id="unassigned", stages=["single_point", "vibration"]),
+    ], previous=dict(defaults=spec["defaults"], items=[dict(row, id="old")]))
+    first = preview(spec)
+    assert first["errors"][0]["index"] == 0 and "id" in first["errors"][0]["fields"]
+    assert first["unbound_geometry_demands"] == dict(optimization=0, single_point=1, vibration=1)
+    assert first["demands"] == 0 and first["added"] is None and not first["submitted"]
+    errors = [e for i in range(0, first["error_count"], 2) for e in preview(dict(spec, offset=i))["errors"]]
+    assert [(e["id"], e["stages"]) for e in errors if "stages" in e] == [
+        ("unassigned", ["single_point", "vibration"])
+    ]
