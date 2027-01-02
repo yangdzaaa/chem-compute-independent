@@ -2537,3 +2537,69 @@ def test_abc_endpoint_selector_requires_exact_order_pbc_and_direct_constraints()
         select_mlip_frame(others, pin)
     with pytest.raises(ValueError, match="mlip_frame_ambiguous"):
         select_mlip_frame([after, a, after], pin)
+
+
+def test_reweighting_needs_observed_metals_and_disjoint_training_frames(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "chem_compute_core/tests"))
+    from _mcp_router_helpers import load_mcp_module
+
+    evidence = load_mcp_module("mcp_campaign_tools").chem_compute_campaign_evidence_matrix
+
+    def frame(metal, index):
+        row = batch()["aligned_frames"][0]
+        sid = f"{metal}-{index}"
+        row.update(metal=metal, model_version="v1", force_spread=.2, parent_id=sid, candidate_id=sid)
+        row["ml"].update(weights_sha256="a" * 64)
+        row["dft"].update(observation_id=sid, independent_label=True)
+        for source in ("ml", "dft"):
+            geometry = row[source]["geometry"]
+            geometry["species"][geometry["species"].index("Cu")] = metal
+            geometry["positions_angstrom"][geometry["species"].index("N")][2] += index * .1
+        return row
+
+    cu = [frame("Cu", i) for i in range(2)]
+    ag = [frame("Ag", i) for i in range(2)]
+    train = dict(frame("Ni", 0), split="train")
+    rule = dict(edges=[.1], holdout_metals=["Cu", "Ag"], group="all",
+                max_component_rmse=.1, min_parents=2, rule_id="held-out")
+
+    def audit(*rows):
+        result = evidence(dict(validation=dict(frames=list(rows), calibration=rule)))
+        assert result["status"] == "ok", result
+        return result["validation"]["calibration"]
+
+    def diagnostic(*rows):
+        record = audit(*rows)["records"][0]
+        assert record["parents"] == 2 and record["decision_weight"] is None
+        assert record["advice"]["action"] == "retain_alternatives_for_dft"
+        return record["advice"]["reweighting_withheld_reason"]
+
+    # The second name in the plan, one observation, or a linked parent is not a second domain.
+    assert diagnostic(*cu, train) == "insufficient_independent_holdout_metals"
+    assert diagnostic(*cu, ag[0], train) == "insufficient_independent_holdout_metals"
+    renamed = [dict(frame("Cu", i), metal="Ag", parent_id=f"alias-{i}") for i in (2, 3)]
+    assert diagnostic(*cu, *renamed, train) == "insufficient_independent_holdout_metals"
+    linked = dict(ag[0], parent_id=cu[0]["parent_id"])
+    assert diagnostic(*cu, linked, ag[1], train) == "insufficient_independent_holdout_metals"
+    mismatch = deepcopy(ag)
+    for row in mismatch:
+        row["dft"]["settings_hash"] = "other"
+    assert diagnostic(*cu, *mismatch, train) == "insufficient_independent_holdout_metals"
+    assert diagnostic(*cu, *ag) == "no_matching_training_split_evidence"
+    assert diagnostic(*cu, *ag, dict(train, split="validation")) == "no_matching_training_split_evidence"
+    other = dict(train, ml=dict(train["ml"], weights_sha256="b" * 64))
+    assert diagnostic(*cu, *ag, other) == "no_matching_training_split_evidence"
+    leak = evidence(dict(validation=dict(frames=[*cu, *ag, dict(train, parent_id=cu[1]["parent_id"])],
+                                         calibration=rule)))
+    assert "material_parent_or_rotation_leakage" in str(leak)
+    # A good Ag result supports a cross-metal comparison, not a reduction for Ag.
+    for row in ag:
+        row["ml"]["forces_ev_per_angstrom"][2][2] = 1
+    checked = audit(*cu, *ag, train)
+    assert checked["supplied_split_exclusion_verified"] and not checked["training_exclusion_verified"]
+    bad, good = checked["records"]
+    assert bad["matched_training_metals"] == ["Ni"]
+    assert bad["comparable_holdout_metals"] == ["Ag", "Cu"]
+    assert bad["advice"]["action"] == "reduce_group_weight_and_retain_alternatives"
+    assert bad["decision_weight"] is None and good["advice"] is None
+    assert good["advice_withheld_reason"] == "not_persistently_above_limit"

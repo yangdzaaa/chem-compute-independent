@@ -142,7 +142,9 @@ def test_held_out_error_and_queue_history():
     assert validation._calibration([r, r], [frame, frame], rule)["records"][0]["advice"] is None
     other = dict(r, parent_id="2", dft=dict(r["dft"], observation_id="frame-2"))
     grouped = validation._calibration([r, other], [frame, frame], rule)["records"][0]
-    assert grouped["advice"]["action"] == "reduce_group_weight_and_retain_alternatives"
+    assert grouped["advice"]["action"] == "retain_alternatives_for_dft"
+    assert grouped["advice"]["reweighting_withheld_reason"] == "insufficient_independent_holdout_metals"
+    assert grouped["decision_weight"] is None
     assert grouped["advice"]["rule_id"] == "Ag-O-test"
     task = dict(
         system_id="a",

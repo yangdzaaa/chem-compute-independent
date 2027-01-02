@@ -1515,17 +1515,23 @@ def _calibration_units(rows, held):
             not isinstance(source, str) or not re.fullmatch("[a-fA-F0-9]{64}", source)
         ):
             raise ValueError("invalid_calibration_source_sha256")
-        if metal in metals and any(
-            _split_id(item["split"]).casefold() not in ("test", "holdout", "held_out")
-            for item in aliases if "split" in item
-        ):
+        splits = {_split_id(item["split"]).casefold() for item in aliases if "split" in item}
+        if metal in metals and splits - {"test", "holdout", "held_out"}:
             raise ValueError("holdout_metal_split_leakage")
         units.append(SimpleNamespace(
+            declared_train=splits == {"train"},
             parent_id=parent, source_sha256=source, split="test" if metal in metals else "other",
             dft_observation_key=_observation_key(row["dft"]) if isinstance(row.get("dft"), dict) else None,
             **linked,
         ))
     return zip(units, components(units), strict=True)
+
+
+def _calibration_model(row):
+    ml = row.get("ml", {})
+    return tuple(ml.get(field) for field in (
+        "weight_ref", "weights_sha256", "head", "model_modal", "config_sha256",
+    ))
 
 
 def _calibration(rows, frames, plan):
@@ -1555,11 +1561,26 @@ def _calibration(rows, frames, plan):
     conditions: dict[tuple[str, str, str | None, str, int], tuple[object, ...]] = {}
     mixed_conditions = set()
     other_metals = set()
+    training = defaultdict(set)
+    parent_metals = defaultdict(set)
+    unsupported = set()
     observed: dict[tuple[str, str], tuple[tuple[object, ...], float, float]] = {}
     repeated = unkeyed = 0
     for row, result, (unit, parent) in zip(rows, frames, units, strict=True):
+        parent_metals[parent].add(unit.metal)
+        # A holdout list (or a non-held-out row) is not a training manifest.
+        # Count only explicit train rows of this weight with aligned reference evidence.
+        aligned = (
+            result.get("status") == "compared" and unit.dft_observation_key is not None
+            and unit.metal in row["dft"].get("geometry", {}).get("species", ())
+        )
         if unit.split != "test":
             other_metals.add(unit.metal)
+            if (unit.declared_train and aligned and is_identifier(row.get("model_version"))
+                    and not frame_state_issue(row["ml"], row["dft"])):
+                sha = row["ml"].get("weights_sha256")
+                if isinstance(sha, str) and re.fullmatch("[0-9a-fA-F]{64}", sha):
+                    training[row["model_version"], json.dumps(_calibration_model(row))].add(unit.metal)
             continue
         if (
             "force_spread" not in row
@@ -1583,13 +1604,12 @@ def _calibration(rows, frames, plan):
             _split_id(row["adsorbate"]),
             int(np.searchsorted(edges, spread, side="right")),
         )
-        ml, dft = row.get("ml", {}), row["dft"]
-        method = (
-            ml.get("weight_ref"), ml.get("weights_sha256"), ml.get("head"),
-            ml.get("model_modal"), ml.get("config_sha256"), dft.get("settings_hash"),
-        )
+        dft = row["dft"]
+        method = (_calibration_model(row), dft.get("settings_hash"))
         if methods.setdefault(key[:-1], method) != method:
             raise ValueError("calibration_method_conflict")
+        if not aligned:
+            unsupported.add(key)
         rmse = result["groups"][plan["group"]]["component_rmse"]
         if "ml" in row and (
             frame_state_issue(row["ml"], row["dft"])
@@ -1610,13 +1630,30 @@ def _calibration(rows, frames, plan):
             continue
         observed[identity] = value
         bins[key][parent].append(rmse)
+    # Compare like bins without pooling their errors. A single parent family
+    # spanning two metal names cannot serve as a second validation domain.
+    support = defaultdict(set)
+    cohorts = {}
+    for key, parents in bins.items():
+        model, metal, facet, ads, index = key
+        cohort = (model, facet, ads, index, json.dumps([methods[key[:-1]], conditions[key]], sort_keys=True))
+        cohorts[key] = cohort
+        if (
+            limit is not None and len(parents) >= minimum
+            and key not in unsupported and key not in unverified and key not in mixed_conditions
+            and all(len(parent_metals[parent]) == 1 for parent in parents)
+        ):
+            support[cohort].add(metal)
     records = []
-    for (model, metal, facet, ads, index), parents in bins.items():
+    for key, parents in bins.items():
+        model, metal, facet, ads, index = key
+        checked_metals = sorted(support[cohorts[key]])
+        train_metals = sorted(training.get((model, json.dumps(methods[key[:-1]][0])), ()))
         errors = [float(np.mean(v)) for v in parents.values()]
         advice = None
-        if (model, metal, facet, ads, index) in unverified:
+        if key in unverified:
             reason = "unverified_state_or_reference"
-        elif (model, metal, facet, ads, index) in mixed_conditions:
+        elif key in mixed_conditions:
             reason = "mixed_electronic_conditions"
         elif limit is None:
             reason = "no_error_rule"
@@ -1626,12 +1663,18 @@ def _calibration(rows, frames, plan):
             reason = "not_persistently_above_limit"
         else:
             reason = None
+            withheld = None
+            if metal not in checked_metals or len(checked_metals) < 2:
+                withheld = "insufficient_independent_holdout_metals"
+            elif not train_metals:
+                withheld = "no_matching_training_split_evidence"
             advice = dict(
-                action="reduce_group_weight_and_retain_alternatives",
+                action="retain_alternatives_for_dft" if withheld else "reduce_group_weight_and_retain_alternatives",
+                reweighting_withheld_reason=withheld,
                 rule_id=plan["rule_id"],
                 min_parents=minimum,
                 max_component_rmse=limit,
-                basis="Every independent held-out parent mean exceeds the declared limit in this bin.",
+                basis="Every supplied holdout parent mean exceeds the declared limit in this bin.",
                 further_dft_validation=True,
             )
         records.append(
@@ -1643,6 +1686,8 @@ def _calibration(rows, frames, plan):
                 group=plan["group"],
                 advice=advice,
                 advice_withheld_reason=reason,
+                comparable_holdout_metals=checked_metals,
+                matched_training_metals=train_metals,
                 decision_weight=None,
                 decision_state_verified=reason not in {
                     "unverified_state_or_reference", "mixed_electronic_conditions",
@@ -1662,7 +1707,10 @@ def _calibration(rows, frames, plan):
         "repeated_observations": repeated,
         "unkeyed_observations": unkeyed,
         "training_exclusion_verified": False,
-        "scope": "Conditional on caller-declared holdout metals and independent labels. No automatic reweighting.",
+        "supplied_split_exclusion_verified": bool(records) and all(r["matched_training_metals"] for r in records),
+        "scope": "Isolation only against supplied split=train frames with matching model_version and "
+                 "ml.weights_sha256, not proof of complete training history. Reweighting requires at least "
+                 "two comparable, independently grouped held-out metals. No automatic reweighting.",
         "reliability_probability": None,
     }
 
