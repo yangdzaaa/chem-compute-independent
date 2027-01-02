@@ -895,7 +895,7 @@ def _direct_mode_review(root, call, engine):
     assert call(**request)["blockers"] == ["reviewed_mode_source_revision_mismatch"]
 
 
-def test_barrier_requires_opposite_initial_steps_when_mode_overlap_requested(analysis):
+def _signed_gaussian_transfer(analysis):
     from packages.chem_compute_gaussian.tests.test_linked_irc_gate import (
         END,
         MODES,
@@ -905,7 +905,7 @@ def test_barrier_requires_opposite_initial_steps_when_mode_overlap_requested(ana
     )
     from packages.chem_compute_ops.tests.test_molecular_reactions import batch
 
-    root, call = analysis
+    root, _ = analysis
     batch(root, "gaussian")
     request = _example("gaussian", "irc_barrier")
     request["output_stem"] = "mode"
@@ -924,6 +924,84 @@ def test_barrier_requires_opposite_initial_steps_when_mode_overlap_requested(ana
     # The product minimum is deliberately offset from the last path point.
     product = root / "product.out"
     product.write_text(product.read_text().replace("1.85", "1.86"))
+    return request
+
+
+def test_selectivity_review_tracks_extra_minima_and_verifies_only_one_path(analysis):
+    root, call = analysis
+    prepare = _signed_gaussian_transfer(analysis)["parameters"]["prepare"]
+    # Synthetic second minimum: a distinct bent geometry (three real modes).
+    extra = root / "second.out"
+    extra.write_text(extra.read_text().replace("1.07 0 0", "1.02 0.35 0").replace(" Frequencies -- 400\n", ""))
+    files = {k: k + ".out" for k in ("second", "ts", "product", "reverse", "reactant", "forward")}
+
+    def preview(outputs):
+        plan = call(tool="chem_compute_research_orchestrate", research_question="这条路径能解释不同选择性吗",
+                    available_resources={"local_outputs": outputs}, execute=True)
+        assert not plan["plan"]["steps"] and not plan["side_effects_executed"]
+        return plan.get("analysis_handoff", {})
+
+    assert not preview({k: v for k, v in files.items() if k != "product"})
+    assert not preview(dict(files, product=files["reactant"]))
+    partial = preview({k: v for k, v in files.items() if k != "reverse"})
+    assert partial["missing_direction_labels"] == ["reverse"] and not partial["comparison_performed"]
+    handoff = preview(files)
+    assert handoff["unassigned_sources"] == ["second"] and not handoff["comparison_performed"]
+    assert "单一路径不能解释选择性" in handoff["next_action"]
+    assert "irc_min_abs_mode_overlap" in handoff["next_action"]
+    rows = {row["path"]: row for row in call(**handoff["summary_request"])["rows"]}
+    mode, = rows["ts.out"]["imaginary_review"]["modes"]
+    assert mode["frequency_cm1"] == -100 and mode["leading_atoms"][0]["element"] == "H"
+    assert all(rows[files[k]]["imaginary_review"]["negative_count"] == 0 for k in ("reactant", "product", "second"))
+    pins = {k: rows[path]["thermal_source"] for k, path in files.items()}
+
+    # The example independently specifies the species, mapping, unit weights,
+    # target bond changes and thermal convention. They are not inferred from filenames.
+    request = handoff["reaction_template"]
+    params = request["parameters"]
+    params["reactions"][0].update(reactants={"reactant": 1}, products={"product": 1})
+    params.update(prepare["electronic_model"])
+    params.update({k: v for k, v in prepare["thermal"].items() if k not in ("label", "degeneracies")})
+    species = params["species"] = {
+        role: dict(atomnos=[6, 8, 1], charge=0, multiplicity=2, role="ts" if role == "ts" else "minimum",
+                   conformers=[dict(pins[role], degeneracy=1)])
+        for role in ("reactant", "product", "ts")
+    }
+    species["reactant"]["conformers"].append(dict(pins["second"], degeneracy=1))
+    ts, = species["ts"]["conformers"]
+    blocked = call(**request)
+    assert blocked["conformers"][-1]["reason"] == "ts_irc_missing"
+    assert "forward_barrier_kj_mol" not in blocked["reactions"][0]
+
+    model = dict(prepare["irc"])
+    del model["expected_assignment"]  # Resolve by chemistry rather than a direction label.
+    ts["irc"] = dict(model, electronic_model=prepare["electronic_model"], sources={
+        key: dict(pins[key], atom_map=[0, 1, 2]) for key in (*handoff["path_sources"], "reactant", "product")
+    })
+    result = call(**request)
+    assert result["status"] == "complete", result["conformers"][-1].get("reason")
+    overlap = result["conformers"][-1]["irc_mode_alignment"]["signed_overlap"]
+    assert overlap == pytest.approx({"forward": 1, "reverse": -1}, abs=1e-4)
+    row, = result["reactions"]
+    assert row["irc_sides"][0]["reactants"]["direction"] == "reverse"
+    assert row["balance"]["terms"][0]["used"] == 2 and row["included_standard_shift_kj_mol"] == 0
+    assert row["forward_barrier_kj_mol"] == pytest.approx(54.228275)
+    for key, value in (("temperature_k", 320), ("reference", "1M")):
+        changed = call(**dict(request, parameters={**params, key: value}))
+        assert "forward_barrier_kj_mol" not in changed["reactions"][0]
+    reverse = root / files["reverse"]
+    reverse.write_text(reverse.read_text().replace("1.39", "1.41"))
+    ts["irc"]["sources"]["reverse"].update(
+        next(r["thermal_source"] for r in call(**handoff["summary_request"])["rows"] if r["path"] == reverse.name)
+    )
+    wrong = call(**request)
+    assert wrong["conformers"][-1]["reason"] == "irc_initial_displacements_off_imaginary_mode"
+    assert "forward_barrier_kj_mol" not in wrong["reactions"][0]
+
+
+def test_barrier_requires_opposite_initial_steps_when_mode_overlap_requested(analysis):
+    root, call = analysis
+    request = _signed_gaussian_transfer(analysis)
     # The explicit gate must run before preparing either endpoint, not just
     # after optimizing twice and assembling a thermal barrier.
     pending = deepcopy(request)

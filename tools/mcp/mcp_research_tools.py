@@ -653,6 +653,16 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                      and "transition_state_irc" in plan.research_task_kinds
                      and re.search(r"能垒|势垒|电子能差|双向|内禀反应坐标|\b(?:barriers?|irc)\b", question)
                      and not _new_quantum_run_requested(question))
+    # A selectivity question may not say IRC. Only explicit roles permit a
+    # path review; additional files are not automatically assigned to a ligand.
+    selectivity_path = (
+        isinstance(candidate_sources, dict) and {"reactant", "product", "ts"} <= candidate_sources.keys()
+        and plan.research_task_kinds in (["ambiguous"], ["transition_state_irc"])
+        and re.search(r"路径|通路|反应路线|\bpathways?\b", question)
+        and re.search(r"选择性|\bselectivity\b", question)
+        and not re.search(r"别读|不得|禁止访问|集群|远程|do not access", question)
+        and not _new_quantum_run_requested(question)
+    )
     endpoint_roles = (
         isinstance(candidate_sources, dict)
         and set(candidate_sources) in ({"forward", "reverse", "reactant", "product"}, {"irc", "reactant", "product"})
@@ -668,7 +678,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         and re.search(r"构型|构象|结构|极小值|\b(?:structures?|geometries|conformers?|minima)\b", question)
         and not _new_quantum_run_requested(question)
     )
-    local_kinds = ["transition_state_irc"] if endpoint_context or activation else plan.research_task_kinds
+    local_kinds = ["transition_state_irc"] if endpoint_context or activation or selectivity_path else plan.research_task_kinds
     if branch_inventory or composite_review or (gas_reference and reference_query):
         local_kinds = ["quantum_output_analysis"]
     reaction_identity = (
@@ -685,7 +695,8 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         and not re.search(r"内禀反应坐标|路径|端点|两端|扫描|\b(?:irc|endpoints?|scan)\b", question)
         and not _new_quantum_run_requested(question)
     )
-    irc = activation or saddle_review or candidate_gap or reaction_identity or ("transition_state_irc" in local_kinds and connection_query)
+    irc = (selectivity_path or activation or saddle_review or candidate_gap or reaction_identity
+           or ("transition_state_irc" in local_kinds and connection_query))
     transfer = "fixed_geometry_review" in plan.research_task_kinds
     inventory = inventory or composite_review or branch_inventory
     kind = (local_kinds[0] if gas_reference else
@@ -712,7 +723,8 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                      or len({Path(v) for v in sources.values()}) != 2 or "parameters" in scope):
         return None
     shared_irc = irc and (len(sources) == 1 or set(sources) == {"irc", "reactant", "product"})
-    if irc and not shared_irc and not activation and not candidate_gap and set(sources) != {"forward", "reverse", "reactant", "product"}:
+    if (irc and not (shared_irc or activation or candidate_gap or selectivity_path)
+            and set(sources) != {"forward", "reverse", "reactant", "product"}):
         return None
     batch = len(sources) > 1
     if ((scan or imaginary) and batch) or (stability and len(sources) != 2):
@@ -777,7 +789,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         "composite_execution_route_unavailable", "quantum_output_engine_required",
         "quantum_output_source_scope_conflict", "two_distinct_local_conformer_logs_required",
     }
-    if endpoint_context or reference_query or composite_review:
+    if endpoint_context or selectivity_path or reference_query or composite_review:
         resolved.update({"target_system_missing", "target_property_missing", "research_task_kind_unclear"})
     if batch:
         resolved.add("multiple_quantum_output_engines_required")
@@ -1304,6 +1316,33 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                     "用 thermal_source 补 species (各单一驻点、明确单位权重),在 reactions[0] 填 reactants 计量与 ts 物种名。"
                     "仅看 candidate_gibbs_difference;路径仍 blocked。"
                     "补查双向 IRC、两端优化极小值及与目标反应物和产物的对应;缺连接性不报已验证活化自由能。"
+                ),
+            }
+        if selectivity_path:
+            if routes["ts"]["engine"] != "gaussian":
+                return None
+            directions = ("forward", "reverse")
+            return {
+                "server": "visualization", "tool": "visualization_molecular_analysis",
+                "independent_sources": routes, "comparison_performed": False, "inventory_only": True,
+                "path_sources": {k: {"path": sources[k]} for k in directions if k in sources},
+                "missing_direction_labels": [k for k in directions if k not in sources],
+                "unassigned_sources": sorted(set(sources) - {"reactant", "product", "ts", *directions}),
+                "summary_request": {"operation": "output_summaries", "parameters": {
+                    "sources": list(routes.values()), "include_thermal_sources": True, "imaginary_review": True,
+                }},
+                "reaction_template": {"operation": "reaction_free_energies", "engine": "gaussian",
+                                      "parameters": {"reactions": [{"label": "candidate", "ts": "ts"}]}},
+                "next_action": (
+                    "先执行 summary_request,按路径和 thermal_source 固定段。核实两端优化极小值、候选 TS "
+                    "唯一虚频及 imaginary_review 位移是否符合预期成断键。逐份核实 unassigned_sources 的配体、"
+                    "分支和物种,去重后保留各低能构象及有依据的简并度。核实电荷、自旋、约束、方法、基组、"
+                    "介质、同温和标准态后补 reaction_template 的 species、反应计量和热化学条件。"
+                    "两方向均有证据时,在 TS 构象的 irc.sources 填 forward、reverse、reactant、product 的"
+                    "固定来源和 atom_map,补电子态、目标键表及几何判据。按已有依据设 parameters.irc_min_abs_mode_overlap,"
+                    "核对 irc_mode_alignment 两支初动反向、irc_sides 与目标两端相符,不按文件名定方向。"
+                    "缺方向先查归档,不填无证据的 irc。未核实不报路径能垒;单一路径不能解释选择性,"
+                    "还需同条件竞争路径、构象权重与动力学依据。不提交。"
                 ),
             }
         if candidate_gap:
