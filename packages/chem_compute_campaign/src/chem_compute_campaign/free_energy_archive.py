@@ -39,6 +39,7 @@ def same_surface_cell(left: object, right: object) -> bool:
 
 def _check_surface_settings(points: list[Record]) -> None:
     """Flag direct reuse, not whether a converged alternative could be justified."""
+    from chem_compute_vasp.adsorption_method import slab_smearing
     from chem_compute_vasp.calculation_analysis import outcar_method_setting_matches
 
     groups: dict[str, dict[str, str]] = {}
@@ -70,7 +71,16 @@ def _check_surface_settings(points: list[Record]) -> None:
         # ISPIN is not a collinear spin selector in noncollinear runs.
         if any(effective.get(k, "").strip(".").upper() in {"T", "TRUE"} for k in ("LSORBIT", "LNONCOLLINEAR")):
             effective.pop("ISPIN", None)
-        for tag in (*_SURFACE_TAGS, "mesh"):
+        # The archive uses sigma->0 energies, not TOTEN. An extrapolation
+        # alone does not prove two occupation schemes gave converged limits.
+        mode, width = slab_smearing(effective.get("ISMEAR", ""), effective.get("SIGMA", ""))
+        if mode is not None:
+            effective["ISMEAR"] = str(mode)
+        else:
+            effective.pop("ISMEAR", None)
+        if width is None:
+            effective.pop("SIGMA", None)
+        for tag in (*_SURFACE_TAGS, "mesh", "ISMEAR", "SIGMA"):
             value = effective.get(tag)
             if value and not outcar_method_setting_matches(tag, seen.setdefault(tag, value), value):
                 raise ValueError("che_surface_settings_review_required:" + tag)
@@ -255,8 +265,7 @@ class StaticArchive:
         printed: dict[str, str] = {}
 
         def observe(block: str) -> None:
-            if self.target:
-                log.consume(block)
+            log.consume(block)
             lines = [line.split("!", 1)[0].split("#", 1)[0] for line in block.splitlines()]
             for line in lines:
                 grid.consume(line)
@@ -269,10 +278,11 @@ class StaticArchive:
         interface = {source: {k: values[k] for k in tags if k in values} for source, values in sources.items()}
         settings = {source: {k: values[k] for k in _SURFACE_TAGS if k in values}
                     for source, values in sources.items()}
+        fields = ("ISMEAR", "SIGMA")
         if self.target:
-            for key, values in (("INCAR", declared), ("OUTCAR", log.parameters)):
-                fields = ("GGA", "ISMEAR", "SIGMA", "LDAU", "LHFCALC", "METAGGA", "IVDW", "LDIPOL")
-                settings[key].update({k: values[k] for k in fields if k in values})
+            fields += ("GGA", "LDAU", "LHFCALC", "METAGGA", "IVDW", "LDIPOL")
+        for key, values in (("INCAR", declared), ("OUTCAR", log.parameters)):
+            settings[key].update({k: values[k] for k in fields if k in values})
         if grid.mesh:
             settings["OUTCAR"]["mesh"] = " ".join(map(str, grid.mesh))
         return interface, settings

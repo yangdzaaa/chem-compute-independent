@@ -338,3 +338,56 @@ def test_archived_coverage_and_che_step_share_surface_checks(tmp_path):
     del missing["rows"][0]["static_sources"]["adsorbed"]["cell_ang"]
     with pytest.raises(ValueError, match="coverage_requires_bound_adsorbed_cell:H"):
         che_profile(missing, data["che_profile"])
+
+
+def test_che_archive_checks_slab_smearing_before_e0_differences(tmp_path):
+    data = example(tmp_path)
+    data["che_profile"]["coverage_series"] = dict(
+        unit_formula="H", sites_per_cell=4, sites_per_adsorbate=1, site_basis_ref="synthetic four sites",
+        adsorbate_counts={"H*": 1, "H2*": 2}, plot="incremental_g_ev",
+    )
+    env = dict(CHEM_COMPUTE_PROJECT_ROOT=str(tmp_path), CHEM_COMPUTE_EVIDENCE_ROOT=str(tmp_path))
+    original = {name: (tmp_path / name / "OUTCAR").read_text() for name in ("clean", "one", "two", "H2")}
+
+    def output(name, mode=0, sigma=.05):
+        header = "" if mode is None else f" ISMEAR = {mode}; SIGMA = {sigma}\n"
+        (tmp_path / name / "OUTCAR").write_text(header + original[name])
+
+    output("H2", -1, .35)  # Independent gas reference, not another slab.
+    with start_mcp_server("compute", env_overrides=env) as process:
+        initialize_mcp(process)
+        for name in ("clean", "one", "two"):
+            output(name)
+        ok = call_mcp_tool(process, FREE, data, 2)
+        point = ok["rows"][0]["static_sources"]["adsorbed"]
+        assert point["energy_kind"] == "e_0_energy" and point["energy_ev"] == -105.2
+        assert point["surface_settings"]["OUTCAR"] == {"ISMEAR": "0", "SIGMA": "0.05"}
+        last = ok["che_profile"]["coverage_energy_table"]["rows"][1]
+        assert last["conditions"][0]["incremental_g_ev"] == pytest.approx(-.29)
+
+        for seq, (mode, tag) in enumerate(((-1, "ISMEAR"), (0, "SIGMA")), 3):
+            output("two", mode, .20)
+            result = call_mcp_tool(process, FREE, data, seq)
+            assert result["unavailable_states"] == {"H2*": "che_surface_settings_review_required:" + tag}
+            assert result["rows"][0]["static_sources"]["adsorbed"] == point
+            assert result["che_profile"]["coverage_energy_table"]["missing_states"] == ["H2*"]
+
+        output("clean", None)
+        split = call_mcp_tool(process, FREE, data, 5)["che_profile"]
+        last = split["coverage_energy_table"]["rows"][1]
+        assert last["increment_blockers"] == ["che_surface_settings_review_required:SIGMA"]
+        assert last["incremental_static_ev"] is None
+        assert last["conditions"][0]["average_g_ev"] == pytest.approx(-.19)
+        assert all(c["incremental_g_ev"] is None for c in last["conditions"])
+        assert split["coverage_energy_table"]["plot"]["document"]["datasets"][0]["points"][1]["y"] is None
+        for series in split["series"]:
+            step = series["pathways"][0]["steps"][0]
+            assert step["blockers"] == last["increment_blockers"] and "delta_g_ev" not in step
+
+        output("two", None)
+        unknown = call_mcp_tool(process, FREE, data, 6)
+        assert unknown["status"] == "ok"
+        assert not unknown["rows"][1]["static_sources"]["adsorbed"]["surface_settings"]["OUTCAR"]
+        for name, width in (("one", .05), ("two", .20)):
+            output(name, -5, width)
+        assert call_mcp_tool(process, FREE, data, 7)["status"] == "ok"

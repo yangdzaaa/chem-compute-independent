@@ -184,15 +184,20 @@ def _slab_smearing(settings: JsonDict) -> tuple[int | None, float | None]:
     def value(key: str) -> str:
         return "" if key in conflicts else next(iter(tags.get(key, {}).values()), "")
 
+    return slab_smearing(value("ISMEAR"), value("SIGMA"))
+
+
+def slab_smearing(ismear: str, sigma: str) -> tuple[int | None, float | None]:
+    """Read explicit slab occupation settings without inventing missing widths."""
     try:
-        mode = int(value("ISMEAR"))
+        mode = int(ismear)
     except ValueError:
         return None, None
     # Fixed occupations and ordinary tetrahedra do not use the printed width.
     if mode in _NO_WIDTH:
         return mode, None
     try:
-        width = float(value("SIGMA").upper().replace("D", "E"))
+        width = float(sigma.upper().replace("D", "E"))
     except ValueError:
         return mode, None
     return mode, width if math.isfinite(width) and width >= 0 else None
