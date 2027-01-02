@@ -526,6 +526,21 @@ class _ProjectTaskActions:
                                                     "result_window", "review_filter", "pyscf_reuse"))):
                 return self.blocked("clean_static_lookup_requires_current_vasp_page")
             with project_authorization_scope(arguments.get("project_root"), read_only=True):
+                lookup = dict(lookup)
+                candidates = {}
+                for key, role in (("parent_task_id", "clean_slab"), ("method_task_id", "slab_adsorbate")):
+                    if key in lookup:
+                        continue
+                    matches = _store.vasp_import_matches(arguments, lookup["source"][role])
+                    if matches is None:
+                        return self.blocked("clean_static_import_limit_requires_explicit_task_ids")
+                    candidates[key] = matches
+                    if len(matches) == 1:
+                        lookup[key] = matches[0]
+                if any(len(ids) != 1 for ids in candidates.values()):
+                    reason = ("clean_static_sources_unverified_recheck_imports" if not all(candidates.values())
+                              else "clean_static_import_ambiguous_select_task")
+                    return dict(self.blocked(reason), recorded_import_candidates=candidates)
                 resolved = _clean_static_filter(arguments, lookup)
             if not resolved:
                 return self.blocked("clean_static_sources_unverified_recheck_imports")

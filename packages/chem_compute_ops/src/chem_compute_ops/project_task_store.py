@@ -1188,6 +1188,37 @@ def partial_vasp_artifacts(record: JsonDict) -> JsonDict:
     return verified
 
 
+def vasp_import_matches(arguments: JsonDict, pin: JsonDict) -> list[str] | None:
+    """Current indexed bindings only. The caller rechecks unique matches on disk."""
+    directory = pin.get("output_directory")
+    if not isinstance(directory, str) or not _task_authority_available(arguments):
+        return []
+    root = Path(configured_authorization_context(arguments)["project_root"])
+    path = Path(directory)
+    if not path.is_relative_to(root) or ".." in path.parts:
+        return []
+    prefix = _task_authority_key({**arguments, "task_id": "page"}).entity_id.rsplit(":", 1)[0] + ":"
+    rows, _ = _task_authority_store(arguments, read_only=True).read_scope_recent_page(
+        TASK_AUTHORITY_SCOPE, entity_prefix=prefix, limit=101, include_total=False,
+        payload_equals={"engine": "vasp", "record.output_origin": "local_import",
+                        "record.operation_results.analyze.import_directory": path.relative_to(root).as_posix()},
+    )
+    if len(rows) > 100:
+        return None  # A truncated search cannot establish uniqueness.
+    matches = []
+    for entry in rows:
+        record = _checked_task_payload(entry.key, entry.payload)["record"]
+        if record.get("parser_contract") != "chem.compute.vasp.output.v2" or not _bound_analysis(record):
+            continue
+        digests = {name: item["sha256"] for name, item in safe_file_identity(record.get("output_identity")).items()}
+        if ({"POSCAR", "CONTCAR", "OUTCAR", "vasprun.xml"} <= digests.keys()
+                and digests["POSCAR"] == pin.get("expected_poscar_sha256")
+                and digests["CONTCAR"] == pin.get("expected_contcar_sha256")
+                and {k: digests[k] for k in ("OUTCAR", "vasprun.xml")} == pin.get("expected_output_sha256")):
+            matches.append(record["task_id"])
+    return matches
+
+
 def vasp_adsorption_run(record: JsonDict, card: JsonDict) -> JsonDict:
     """Opt-in, point-in-time directory check; never infer reference roles or execution provenance."""
     from chem_compute_ops.output_identity import collected_file_identity

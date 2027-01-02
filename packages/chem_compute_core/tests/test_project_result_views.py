@@ -1090,6 +1090,8 @@ def test_scan_bound_static_labels_through_empty_pages(project):
 
 
 def test_clean_static_lookup_uses_project_pins_and_effective_offsets(project):
+    from shutil import copytree
+
     from chem_compute_ops.project_task_store import save_task_event
     from packages.chem_compute_vasp.tests.test_adsorption_directory_series import (
         _call,
@@ -1147,6 +1149,26 @@ def test_clean_static_lookup_uses_project_pins_and_effective_offsets(project):
     assert tasks(**query)["selection"]["matched_by_evidence"]["monitor"] == ["other"]
     wrong = tasks(**dict(query, clean_static_lookup=dict(lookup, parent_task_id="gas")))
     assert wrong["status"] == "blocked" and not wrong["retry_permitted"]
+    # Neither a shared basename nor identical bytes elsewhere identify this import.
+    auto = {k: lookup[k] for k in ("source", "target_if_confirmed")}
+    copied = copytree(archive / "bare", root / "elsewhere" / "bare")
+    analyze = server.chem_compute_project_analyze
+    assert analyze(dict(args, task_id="copy", execute=True, vasp_output_dir=str(copied)))["status"] == "ok"
+    selection = tasks(view="results", clean_static_lookup=auto)["selection"]
+    assert (selection["parent_task_id"], selection["method_task_id"]) == ("bare", "covered")
+    assert selection["matched_by_evidence"]["monitor"] == ["other"]
+    assert analyze(dict(args, task_id="alias", execute=True, vasp_output_dir=str(archive / "bare")))["status"] == "ok"
+    ambiguous = tasks(view="results", clean_static_lookup=auto)
+    assert ambiguous["blockers"] == ["clean_static_import_ambiguous_select_task"]
+    assert set(ambiguous["recorded_import_candidates"]["parent_task_id"]) == {"bare", "alias"}
+    partial = dict(auto, parent_task_id="bare")
+    assert tasks(view="results", clean_static_lookup=partial)["selection"]["method_task_id"] == "covered"
+    xml = archive / "covered/vasprun.xml"
+    xml.write_bytes(xml.read_bytes() + b"\n")
+    assert analyze(dict(args, task_id="new", execute=True, vasp_output_dir=str(xml.parent)))["status"] == "ok"
+    stale = tasks(view="results", clean_static_lookup=partial)
+    assert stale["blockers"] == ["clean_static_sources_unverified_recheck_imports"]
+    assert not stale["retry_permitted"]
     (archive / "covered/vasprun.xml").write_text("replaced")
     changed = tasks(**query)
     assert changed["blockers"] == ["clean_static_sources_unverified_recheck_imports"]
