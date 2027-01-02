@@ -1301,6 +1301,7 @@ class DFTLabel(BaseModel):
     energy_ev: float
     energy_kind: str = Field(min_length=1)
     qe_upf_review: dict | None = Field(default=None, exclude_if=lambda value: value is None)
+    qe_input_cutoffs_ry: dict | None = Field(default=None, exclude_if=lambda value: value is None)
     qe_kpoint_review: dict | None = Field(default=None, exclude_if=lambda value: value is None)
     qe_smearing: dict | None = Field(default=None, exclude_if=lambda value: value is None)
     source_to_label_atom_index: list[StrictInt]
@@ -1391,6 +1392,7 @@ def aimd_dft_label_from_frame(frame, frame_id, energy_kind, source_to_label_atom
         energy_ev=energy,
         energy_kind=energy_kind,
         qe_upf_review=frame.get("qe_upf_review"),
+        qe_input_cutoffs_ry=frame.get("qe_input_cutoffs_ry"),
         qe_kpoint_review=frame.get("qe_kpoint_review"),
         qe_smearing=frame.get("qe_smearing"),
         source_to_label_atom_index=source_to_label_atom_index,
@@ -1593,6 +1595,55 @@ def bind_aimd_dft_labels(
     return result
 
 
+def _surface_contract(label):
+    """Narrow exchange case: a native QE slab, not proof of trainer support."""
+    if all(label["pbc"]):
+        return None
+    if label["pbc"] != [True, True, False] or (
+        label["source_kind"] != "native_output" or label.get("force_source") != "qe_pwscf"
+    ):
+        raise ValueError(
+            "partial PBC exchange requires native QE slab labels with pbc=[true,true,false]"
+        )
+    review = label.get("qe_kpoint_review") or {}
+    grid = review.get("declared") or {}
+    cuts = label.get("qe_input_cutoffs_ry") or {}
+    if (
+        review.get("check") != "on_grid"
+        or grid.get("card") != "automatic"
+        or len(grid.get("mesh", [])) != 3
+        or len(grid.get("offsets", [])) != 3
+        or grid["mesh"][2] != 1
+        or grid["offsets"][2] != 0
+    ):
+        raise ValueError(
+            "QE slab exchange requires a checked automatic grid with one unshifted normal point"
+        )
+    if set(cuts) != {"ecutwfc", "ecutrho"} or not all(
+        type(v) in (float, int) and math.isfinite(v) and v > 0 for v in cuts.values()
+    ):
+        raise ValueError("re-ingest the paired QE input with explicit ecutwfc and ecutrho (Ry)")
+    refs = label["artifact_refs"]
+    upf = label.get("qe_upf_review") or {}
+    digests = {
+        key.removeprefix("qe_upf:"): item.get("sha256")
+        for key, item in refs.items()
+        if key.startswith("qe_upf:")
+    }
+    if (
+        upf.get("check") != "matched"
+        or not digests
+        or set(digests) != set(upf.get("declared", {}).values())
+        or refs.get("path", {}).get("sha256") != label["artifact_sha256"]
+        or not all(
+            re.fullmatch("[0-9a-f]{64}", value or "")
+            for value in [*digests.values(), refs.get("input_path", {}).get("sha256")]
+        )
+    ):
+        raise ValueError("QE slab exchange requires matched UPFs and paired input/output hashes")
+    return dict(pbc=label["pbc"], kpoints=grid, input_cutoffs_ry=cuts, upf_sha256=digests)
+
+
 def _mlp_backfill(accepted, rejected, method, energy, split, reference, previous, artifacts, tasks):
     kind = {"electronic_free_energy_ev": "free_energy", "potential_ev": "total_energy"}.get(energy)
     if kind is None or split not in {"train", "validation", "test"} or not reference:
@@ -1617,7 +1668,20 @@ def _mlp_backfill(accepted, rejected, method, energy, split, reference, previous
     label_tasks = dict(previous.get("frame_label_tasks", {})) if previous else {}
     withdrawn = previous.get("retracted_label_tasks", {}) if previous else {}
     bindings, retained = {}, []
+    candidates = []
     for record in accepted:
+        try:
+            candidates.append((record, _surface_contract(record["label"])))
+        except ValueError as exc:
+            rejected.append(dict(frame_id=record["frame_id"], reason=str(exc)))
+    surface = (previous or {}).get("qe_surface_contract")
+    if not frame_ids and not surface and candidates:
+        surface = candidates[0][1]
+        if any(candidate != surface for _, candidate in candidates):
+            for record, _ in candidates:
+                rejected.append(dict(frame_id=record["frame_id"], reason="mixed QE surface settings; split the batch"))
+            candidates, surface = [], None
+    for record, candidate in candidates:
         frame, label = record["frame"], record["label"]
         identity = frame["source"].get("trajectory_id")
         source_hashes = artifacts | {frame["source"]["artifacts"]["path"]["sha256"]}
@@ -1634,7 +1698,9 @@ def _mlp_backfill(accepted, rejected, method, energy, split, reference, previous
         )
         cell = np.asarray(geometry["cell_angstrom"])
         reason = None
-        if not identity:
+        if candidate != surface:
+            reason = "QE surface axes, grid, input cutoffs or UPFs differ from the pinned lineage"
+        elif not identity:
             reason = "MLP handoff requires a declared mother trajectory ID"
         elif identity in groups and groups[identity] != split:
             reason = "mother trajectory already belongs to a different MLP split"
@@ -1652,7 +1718,6 @@ def _mlp_backfill(accepted, rejected, method, energy, split, reference, previous
             reason = "DFT task source artifacts changed since an accepted label"
         elif (
             len(geometry["symbols"]) > 128
-            or not all(geometry["pbc"])
             or np.max(np.abs(cell)) > 150
             or np.linalg.det(cell) <= 1e-6
             or np.linalg.cond(cell) > 200
@@ -1698,6 +1763,7 @@ def _mlp_backfill(accepted, rejected, method, energy, split, reference, previous
     return retained, dict(
         mlp_bindings=bindings,
         mlp_lineage=dict(
+            **({"qe_surface_contract": surface} if surface and (retained or (previous or {}).get("qe_surface_contract")) else {}),
             contract=contract,
             trajectory_splits=groups,
             trajectory_artifact_splits=artifact_splits,

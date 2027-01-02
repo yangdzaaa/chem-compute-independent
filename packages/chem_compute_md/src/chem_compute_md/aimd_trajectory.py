@@ -353,6 +353,8 @@ def read_aimd_frame(connection: sqlite3.Connection, step: int) -> dict:
     pwscf = audit.get("companions", {}).get("pwscf", {})
     if pwscf:
         frame["qe_upf_review"] = pwscf.get("qe_upf_review", {"check": "unbound"})
+    if "input_cutoffs_ry" in pwscf:
+        frame["qe_input_cutoffs_ry"] = pwscf["input_cutoffs_ry"]
     if "kpoint_review" in pwscf:
         frame["qe_kpoint_review"] = pwscf["kpoint_review"]
     smearing = pwscf.get("qe_smearing")
@@ -734,6 +736,20 @@ def _append(connection, index: int, segment: Segment, *, prior_audit=None, meter
             path=segment.path,
             step=observed_last,
         )
+    if segment.input_path and companions.get("pwscf", {}).get("input_calculation") == "scf":
+        # Capture the actual paired input during ingestion; do not reconstruct
+        # missing cutoffs from stdout rounding, method names or QE defaults.
+        from io import StringIO
+
+        from ase.io.espresso import read_fortran_namelist
+
+        from .aimd_pwscf import _read_text
+
+        system = read_fortran_namelist(StringIO(_read_text(segment.input_path, 1024 * 1024)))[0]["system"]
+        companions["pwscf"]["input_cutoffs_ry"] = {
+            key: value for key in ("ecutwfc", "ecutrho")
+            if type(value := system.get(key)) in (int, float) and np.isfinite(value) and value > 0
+        }
     if segment.qe_upf_paths:
         from .aimd_engine_run import qe_upf_review
 

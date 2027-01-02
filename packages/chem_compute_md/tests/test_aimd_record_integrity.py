@@ -324,3 +324,66 @@ def test_qe_free_energy_binding_never_picks_a_smearing_width_by_order(tmp_path):
     # Pre-contract lineage is not evidence for any particular width.
     legacy = {key: value for key, value in lineage.items() if key != "qe_smearing_contract"}
     assert not training(label(second, .02), previous_mlp_lineage=legacy, **options)["accepted"]
+
+
+def test_qe_slab_exchange_pins_model_and_preserves_open_axis(tmp_path):
+    """Mock the parsed receipt, including independent deck and output fingerprints."""
+    from ase.io import read
+    from chem_compute_md.aimd_sampling_export import EXPORT_SCHEMA, selection_frame_identity
+
+    geometry = dict(symbols=["H"], pbc=[True, True, False], cell_angstrom=CELL)
+    frames = []
+    labels = []
+    for step in range(2):
+        frame = selection_frame_identity(dict(
+            **geometry, positions_angstrom=[[0, 0, step]], segment=0, native_step=step,
+            source_frame=step, scf="converged", forces_ev_per_angstrom=None,
+            artifacts={"path": {"sha256": "a" * 64}},
+            source=dict(task_ref="mother", method_ref="md", trajectory_id="slab", source_kind="synthetic"),
+        ))
+        frames.append(frame | dict(step=step))
+        labels.append(dict(
+            **frame["geometry"], frame_id=frame["frame_id"], task_ref=f"scf-{step}",
+            scf_status="converged", method_ref="pbe", force_source="qe_pwscf", source_kind="native_output",
+            energy_ev=-1, energy_kind="potential_ev", forces_ev_per_angstrom=[[0, 0, .1]],
+            source_to_label_atom_index=[0], artifact_sha256="b" * 64,
+            artifact_refs={k: dict(sha256=h * 64) for k, h in
+                           [("input_path", "c"), ("path", "b"), ("qe_upf:H.upf", "d")]},
+            qe_input_cutoffs_ry=dict(ecutwfc=45, ecutrho=200),
+            qe_upf_review=dict(check="matched", declared={"H": "H.upf"}),
+            qe_kpoint_review=dict(check="on_grid", declared=dict(card="automatic", mesh=[4, 2, 1], offsets=[0]*3)),
+        ))
+
+    def bind(*rows, **kw):
+        return bind_aimd_dft_labels(
+            dict(schema_version=EXPORT_SCHEMA, frames=frames), list(rows), method_ref="pbe",
+            energy_kind="potential_ev", mlp_split="train", mlp_energy_reference="same", **kw,
+        )
+
+    first, second = labels
+    dst = tmp_path / "training"
+    result = bind(first, destination=dst)
+    atoms = read(dst / frames[0]["filename"])
+    assert atoms.pbc.tolist() == first["pbc"]
+    assert atoms.get_potential_energy() == -1 and atoms.get_forces()[0, 2] == .1
+    lineage = result["mlp_lineage"]
+    surface = lineage["qe_surface_contract"]
+    assert surface["upf_sha256"] == {"H.upf": "d" * 64}
+    assert surface["input_cutoffs_ry"] == first["qe_input_cutoffs_ry"]
+    assert surface["kpoints"] == first["qe_kpoint_review"]["declared"]
+    assert bind(second, previous_mlp_lineage=lineage)["accepted"]
+    for edit in [
+        dict(qe_input_cutoffs_ry=dict(ecutwfc=40, ecutrho=200)),
+        dict(qe_kpoint_review=dict(check="on_grid", declared=surface["kpoints"] | dict(mesh=[3, 2, 1]))),
+        dict(artifact_refs=second["artifact_refs"] | {"qe_upf:H.upf": dict(sha256="e"*64)}),
+    ]:
+        changed = second | edit
+        assert not bind(changed, previous_mlp_lineage=lineage)["accepted"]
+        assert len(bind(changed, first)["rejected"]) == 2
+    for edit in [
+        dict(qe_input_cutoffs_ry=None), dict(qe_upf_review=None), dict(source_kind="synthetic"),
+        dict(qe_kpoint_review=dict(check="unverified")), dict(pbc=[True]*3),
+        dict(qe_kpoint_review=dict(check="on_grid", declared=surface["kpoints"] | dict(offsets=[0,0,1]))),
+        dict(positions_angstrom=[[0, 0, CELL[2][2]]]),
+    ]:
+        assert not bind(first | edit)["accepted"]

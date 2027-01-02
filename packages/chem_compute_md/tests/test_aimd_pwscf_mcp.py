@@ -1001,7 +1001,7 @@ def test_qe_gaussian_archive_keeps_declared_and_printed_width_on_label(tmp_path)
 def test_scf_replay_checks_printed_points_and_native_pseudo_digests(tmp_path):
     deck = _INPUT.replace("MODE", "scf").replace("gamma", "automatic\n2 1 1 0 0 0")
     inp = tmp_path / "scf.in"
-    inp.write_text(deck)
+    inp.write_text(deck.replace("&SYSTEM", "&SYSTEM\n ecutwfc=4.5d1, ecutrho=200,"))
     out = tmp_path / "scf.out"
     for label in ("O", "H"):
         (tmp_path / (label + ".upf")).write_text(label)
@@ -1046,6 +1046,9 @@ def test_scf_replay_checks_printed_points_and_native_pseudo_digests(tmp_path):
             frame, label = await frame_label("qe.db")
             assert frame["qe_kpoint_review"] == _ok(label)["qe_kpoint_review"] == result["log"]["kpoint_review"]
             assert _ok(label)["qe_upf_review"] == {"check": "unbound"}
+            assert frame["qe_input_cutoffs_ry"] == _ok(label)["qe_input_cutoffs_ry"] == {
+                "ecutwfc": 45, "ecutrho": 200,
+            }
             # The map is literal declaration -> staged copy, not a search in pseudo_dir.
             staged = tmp_path / "staged-O"
             staged.write_bytes(b"O")
