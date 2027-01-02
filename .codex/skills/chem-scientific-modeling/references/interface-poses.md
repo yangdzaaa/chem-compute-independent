@@ -136,3 +136,65 @@ with TemporaryDirectory() as work:
 ```
 
 结合原子沿朝向 c 的 a×b 法向从移除前的位置抬高（Å），跨边界时使用完整 c 向量展开。此方式不使用 `local_frame`，不会自动判定是否为表面空位。原始母体、裸态或原子顺序有变化时恢复对应回执和文件，不能按元素猜映射。按上文进行清单预检，检查 `directed_site.vacancy` 的母体行、移除坐标、裸态到母体映射以及 `bare_sha256`。空位没有实际支撑原子，无法跟踪该原子的位移。VASP 裸态推荐用同一来源对象作为 `defect_source`；吸附态用候选文件和清单，核对 `modeling_source.directed_site` 后分别编译。比较吸附能时每个吸附态都要配本身的裸态。
+
+## 单 OH → 双 OH：原位是否保留？
+
+不要把 29 个原子的文件作为 31 个原子的完整 `reference`，也不要把带 OH 的面声明成 `clean_slab`。先从同一母面、相同位点表的构建记录确定**两份文件摘要、共同原子映射、新增片段**。没有记录就保留未知，不能凭最近的 O 或编号相同认领。下面只核零基 Cu(111) 初猜：两边 Cu 为 0–26，冻结 0–8，沿 a、b 周期；旧 OH 在目标中排第二，新 OH 排第一。分别调用 `structure_adsorption_batch_preflight`，不传 `reference`，`xy_centering_policy="off"`，`require_selective_dynamics=true`，显式指定上述基底和冻结行；`adsorbate_indices` 为其余行，`adsorbate_bond_pairs` 和 `adsorption.fragments` 均为单组 `[[27,28]]` 或双组 `[[27,28],[29,30]]`，`molecule_count` 对应 1 或 2。只用两边相同、完整的元素对 `ranges`。
+
+对已授权的本地 POSCAR，从各自 `results` 取一行，显式传入源、目标文件路径和构建时 SHA-256；不另存子结构。此例只接受相同原点下按面内周期折回后不变的共同部分。
+
+```python
+from hashlib import sha256
+from io import StringIO
+from pathlib import Path
+from ase.geometry import find_mic
+from ase.io import read
+import numpy as np
+
+def check_added_oh(rows, paths, hashes, common, added):
+    if (not isinstance(common, list) or not isinstance(added, list)
+            or len(common) != 29 or len(added) != 2
+            or any(type(i) is not int for i in common + added)
+            or sorted(common + added) != list(range(31))
+            or sorted(common[:27]) != list(range(27))):
+        return "共同映射或新增编号待核"
+    old, new = rows
+    keep = common[27:]
+    frames = []
+    for row, path, pin, groups in zip(rows, paths, hashes, [[[27,28]], [keep, added]], strict=True):
+        data = Path(path).read_bytes()
+        if not (sha256(data).hexdigest() == pin == row["source_poscar_sha256"]):
+            return "来源待核"
+        if row["status"] != "ok":
+            return row["problems"] + row["review_reasons"]
+        a = read(StringIO(data.decode()), format="vasp")
+        d = row["adsorption"]
+        if (len(a) != 27 + 2*len(groups) or a[:27].get_chemical_symbols() != ["Cu"]*27
+                or any(a[g].get_chemical_symbols() != ["O", "H"] for g in groups)
+                or sorted(d["component_indices"]) != sorted(groups)
+                or d["incomplete"] or d["policy"].get("pair_ranges")
+                or row["selective_dynamics"]["actual_fixed_indices"] != list(range(9))
+                or row["selective_dynamics"]["partially_fixed_indices"]
+                or not row["selective_dynamics"]["exact_fixed_mask"]):
+            return "片段、判据或冻结层待核"
+        frames.append(a)
+    a, b = frames
+    def mask(row, indices):
+        axes = row["selective_dynamics"]["frozen_direct_axes"]
+        return [axes.get(str(i), []) for i in indices]
+    if (mask(old, range(29)) != mask(new, common)
+            or not np.allclose(a.cell, b.cell, atol=1e-7, rtol=0)):
+        return "母面或约束待核"
+    x, y = old["adsorption"], new["adsorption"]
+    mapped = sorted([common[i], common[j]] for i,j in x["contacts"])
+    actual = sorted(pair for pair in y["contacts"] if pair[0] in keep)
+    _, dr = find_mic(b.positions[common] - a.positions, a.cell, pbc=(True, True, False))
+    if (x["policy"]["ranges"] != y["policy"]["ranges"] or not mapped
+            or mapped != actual or max(dr) > 1e-6):
+        return "原位或共同几何待核"
+    return dict(common=common, retained=keep, contacts=actual, added=added, sources=hashes,
+                added_contacts=[e for e in y["contacts"] if e[0] in added],
+                spacing_A=y["fragment_clearance"]["between_min_A"])
+```
+
+示例调用：`check_added_oh([single, dual], [src, dst], [src_sha, dst_sha], list(range(27))+[29,30], [27,28])`。原位改变或共同原子发生弛豫时，不自动另选 OH；回看原子谱系和各自等组成的轨迹。间距只能筛近邻和远邻，不能给出增量吸附能、稳定性或中间过程的原子交换。
