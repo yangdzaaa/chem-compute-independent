@@ -11046,6 +11046,10 @@ def test_research_irc_assignment_from_reviewed_reordered_minima(analysis):
     request["research_question"] = "IRC 两边都跑完了\uff0c真的是我这个反应吗\uff1f"
     preview = call(**request)
     assert preview["planning_status"] == "ready" and not preview["plan"]["steps"], preview
+    request["research_question"] = "我能确认它连到这两种构型了吗?"
+    preview = call(**request, execute=True)
+    assert not preview["side_effects_executed"] and not preview["plan"]["steps"]
+    assert preview["plan"]["research_task_kinds"] == ["transition_state_irc"]
     route = preview["analysis_handoff"]
     summary = route["summary_request"]
     frames = call(**summary)["qst2_review"]["frames"]
@@ -11065,6 +11069,13 @@ def test_research_irc_assignment_from_reviewed_reordered_minima(analysis):
     matched = call(**check)
     assert matched.get("assignment") == {"forward": "reactant", "reverse": "product"}, matched
     assert not matched["scientifically_qualified"]
+    for role in ("forward", "reverse"):
+        original = logs[role].read_text()
+        logs[role].write_text(original.split("Reaction path calculation complete.")[0])
+        partial = call(**check)
+        assert not partial.get("assignment") and partial["failed_source"]["role"] == role
+        assert partial["recovery"][0]["roles"] == [role]
+        logs[role].write_text(original)
     logs["reverse"].write_text(path("forward", right))
     wrong_direction = call(**check)
     assert wrong_direction["blockers"] and not wrong_direction.get("assignment"), wrong_direction

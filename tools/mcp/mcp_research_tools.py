@@ -557,10 +557,24 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                      and "transition_state_irc" in plan.research_task_kinds
                      and re.search(r"能垒|势垒|电子能差|双向|内禀反应坐标|\b(?:barriers?|irc)\b", question)
                      and not _new_quantum_run_requested(question))
-    reaction_identity = (
+    endpoint_roles = (
         isinstance(candidate_sources, dict)
         and set(candidate_sources) in ({"forward", "reverse", "reactant", "product"}, {"irc", "reactant", "product"})
-        and "transition_state_irc" in plan.research_task_kinds
+    )
+    # A follow-up may omit "IRC". Explicit role labels define what to inspect,
+    # not which minimum either trajectory must reach.
+    connection_query = re.search(
+        r"连[接的到着]|通向|端点|两端|终点|哪.+产物|\b(?:connects?|endpoints?|leads? to)\b", question,
+    )
+    endpoint_context = (
+        endpoint_roles and plan.research_task_kinds == ["ambiguous"]
+        and connection_query
+        and re.search(r"构型|构象|结构|极小值|\b(?:structures?|geometries|conformers?|minima)\b", question)
+        and not _new_quantum_run_requested(question)
+    )
+    local_kinds = ["transition_state_irc"] if endpoint_context else plan.research_task_kinds
+    reaction_identity = (
+        endpoint_roles and "transition_state_irc" in plan.research_task_kinds
         and re.search(r"两边|两支|两个方向|双向|正反向|\bboth (?:directions|branches)\b", question)
         and re.search(r"(?:这[个条]?|预期的?|目标|同一[个条]?)反应(?!物)|\b(?:this|same|target|intended) reaction\b", question)
         and not _new_quantum_run_requested(question)
@@ -573,16 +587,13 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         and not re.search(r"内禀反应坐标|路径|端点|两端|扫描|\b(?:irc|endpoints?|scan)\b", question)
         and not _new_quantum_run_requested(question)
     )
-    irc = saddle_review or candidate_gap or reaction_identity or ("transition_state_irc" in plan.research_task_kinds and re.search(
-        r"连[接的到着]|通向|端点|两端|终点|哪.+产物|\b(?:connects?|endpoints?|leads? to)\b", question,
-    ))
+    irc = saddle_review or candidate_gap or reaction_identity or ("transition_state_irc" in local_kinds and connection_query)
     transfer = "fixed_geometry_review" in plan.research_task_kinds
     kind = ("fixed_geometry_review" if transfer else "transition_state_irc" if irc else
             "conformer_reuse" if reuse else "quantum_output_analysis" if stability or inventory else
             scan or "spectroscopy")
     if (request.steps or request.recipe_id or request.materials or plan.steps or plan.blockers
-            or kind not in plan.research_task_kinds
-            or set(plan.research_task_kinds) - {kind, "quantum_output_analysis"}):
+            or kind not in local_kinds or set(local_kinds) - {kind, "quantum_output_analysis"}):
         return None
     scope = request.available_resources
     sources = scope.get("local_outputs", {"log": scope.get("log_path")})
@@ -653,6 +664,8 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         "composite_execution_route_unavailable", "quantum_output_engine_required",
         "quantum_output_source_scope_conflict", "two_distinct_local_conformer_logs_required",
     }
+    if endpoint_context:
+        resolved.update({"target_system_missing", "target_property_missing", "research_task_kind_unclear"})
     if batch:
         resolved.add("multiple_quantum_output_engines_required")
     workload = inventory and "parameters" in scope
@@ -1131,6 +1144,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                 "明确 product_atom_mapping。用返回的 irc_endpoint_template 补入 path_sources 及各自"
                 "经核实的 atom_map、共同 electronic_model、bond_scale 与 max_rmsd_angstrom。"
                 "不预设正反支归属。仅 IRC 末帧不能代替优化及频率,匹配也不证明起点就是该过渡态。"
+                "受阻时先按 failed_source、recovery 核查对应方向或极小值。未核查的一侧不等于缺失,不要整批重跑。"
             ),
         }
     if distinguish_ir and conditions:
@@ -1551,6 +1565,10 @@ def _orchestrate_captured_research(arguments: JsonDict) -> JsonDict:
         else:
             engine = analysis_preview["import_request"]["engine"]
             identity = engine
+        if (plan.research_task_kinds == ["ambiguous"]
+                and ("path_sources" in analysis_preview or "path_request" in analysis_preview)):
+            plan = plan.model_copy(update={"research_task_kind": "transition_state_irc",
+                                            "research_task_kinds": ["transition_state_irc"]})
         if analysis_preview.get("fixed_geometry_inventory") and plan.research_task_kinds == ["ambiguous"]:
             plan = plan.model_copy(update={"research_task_kind": "conformer_reuse",
                                             "research_task_kinds": ["conformer_reuse"]})
