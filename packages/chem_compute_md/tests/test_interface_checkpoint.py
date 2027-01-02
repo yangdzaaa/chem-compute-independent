@@ -191,3 +191,56 @@ def test_rdf_progress_offline_from_two_reports(tmp_path, router):
     assert "increment" not in sparse[-1] and sparse[-1]["cumulative"]["weight"] == 4
     (tmp_path / "staged" / "resume-state.json").write_bytes(b"damaged")
     review(error="SHA-256")
+
+
+def test_rdf_progress_common_geometry_prefix_not_source_proof(tmp_path, router):
+    import csv
+
+    import numpy as np
+    from mcp_router_call import chem_compute_call_tool
+    from packages.chem_compute_md.tests.test_bulk_rdf import CELLS, XYZ, T
+
+    md = pytest.importorskip("mdtraj")
+    reports = []
+    for label in ("returns", "retained", "different_cell", "different_order"):
+        cells, xyz = CELLS.copy(), XYZ.copy()
+        if label == "retained":
+            xyz[-1, 1, 0] += .2
+        elif label == "different_cell":
+            cells[1, 0, 0] += .25
+        elif label == "different_order":
+            xyz[[1, 2]] = xyz[[2, 1]]
+        paths = []
+        for i, sl in enumerate((slice(0, 1), slice(1, 3), slice(3, 4))):
+            path = f"{label}-{i}.trr"
+            with md.open(str(tmp_path / path), "w") as writer:
+                writer.write(xyz[sl], time=T[sl], step=(4*T[sl]).astype(np.int32), box=cells[sl])
+            paths.append(path)
+        report = router(paths=paths, destination=label)["profile_report"]
+        reports.append(
+            dict(label=label, path=f"{label}/manifest.json", sha256=report["manifest_sha256"])
+        )
+
+    for path in tmp_path.glob("*.trr"):
+        path.unlink()
+    response = chem_compute_call_tool(dict(
+        server="md-analysis", tool=TOOL, arguments=dict(
+            project_root=str(tmp_path), saved_profiles=reports, profile_rdf_progress_nm=[0.25, 0.5],
+            execute=True, profile_report=dict(destination="branches"), response_detail="compact",
+        ),
+    ))
+    assert response["status"] == "ok", str(response)[:700]
+    conditions = response["result"]["profile_report"]["conditions"]
+    matches = {}
+    seeds = {}
+    for row in conditions:
+        assert not row["shared_geometry"] and not row["shared_source_with"]
+        run, = row["rdf_progress"]["runs"]
+        seeds[row["label"]] = run["seed"]
+        matches[row["label"]] = run.get("shared_geometry_prefixes", [])
+    for current, other in (("returns", "retained"), ("retained", "returns")):
+        assert matches[current] == [dict(label=other, seed=seeds[other], frames=3)]
+    assert not matches["different_cell"] and not matches["different_order"]
+    with (tmp_path / "branches" / "rdf-progress.csv").open() as stream:
+        for point in csv.DictReader(stream):
+            assert json.loads(point["shared_geometry_prefixes"]) == matches[point["condition"]]

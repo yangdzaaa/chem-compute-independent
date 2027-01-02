@@ -23,11 +23,16 @@ SCOPE = (
     "Cumulative estimates at recorded segment ends, not instantaneous observations or independent repeats. "
     "g(r) uses the requested shell; coordination counts through its upper edge. "
     "Frame weights count selected frames. Elapsed weights hold the previous frame through the next timestamp, including across boundaries. "
-    "No extrapolation or interpolation of missing checkpoints."
+    "No extrapolation or interpolation of missing checkpoints. shared_geometry_prefixes reports "
+    "the longest matching checkpoint (at least two ordered coordinate and cell samples). "
+    "It does not establish shared files, clocks, temperatures or replica independence."
 )
 
 
-def _series(run: JsonDict, state: JsonDict, shell: list[float], weighting: str) -> JsonDict:
+def _series(
+    run: JsonDict, state: JsonDict, shell: list[float], weighting: str,
+    prefixes: set[tuple[int, str]] | None = None,
+) -> JsonDict:
     radial = run["rdf"]
     if (
         state["sampled_geometry_sha256"] != run["sampled_geometry_sha256"]
@@ -73,6 +78,11 @@ def _series(run: JsonDict, state: JsonDict, shell: list[float], weighting: str) 
             previous = None
             continue
         frames = current["selected"]
+        # The digest chains all retained coordinate/cell pairs, not just this endpoint.
+        # A single common starting structure does not identify a shared trajectory.
+        digest = current.get("sampled_geometry_sha256")
+        if prefixes is not None and frames >= 2 and isinstance(digest, str) and len(digest) == 64:
+            prefixes.add((frames, digest))
         row["selected_frames"] = frames
         stats = current["observables"]
         if not frames:
@@ -109,6 +119,7 @@ def recover(
     histories = []
     segments = 0
     members = 0
+    seen: list[tuple[str, JsonDict, set[tuple[int, str]]]] = []
     for source in sources:
         (manifest,) = saved_results([source], file, kind="RDF manifest")
         if (
@@ -142,7 +153,20 @@ def recover(
             segments += len(member["segments"])
             if members > 16 or segments > 4096:
                 raise ValueError("compare at most 16 RDF runs and 4096 segments")
-            runs.append(_series(run, member, shell, weighting))
+            prefixes: set[tuple[int, str]] = set()
+            series = _series(run, member, shell, weighting, prefixes)
+            label = source["label"].strip()
+            for previous_label, previous, keys in seen:
+                if shared := prefixes & keys:
+                    count = max(shared)[0]
+                    series.setdefault("shared_geometry_prefixes", []).append(
+                        dict(label=previous_label, seed=previous["seed"], frames=count)
+                    )
+                    previous.setdefault("shared_geometry_prefixes", []).append(
+                        dict(label=label, seed=series["seed"], frames=count)
+                    )
+            seen.append((label, series, prefixes))
+            runs.append(series)
         histories.append(dict(shell_nm=shell, weighting=weighting, runs=runs, scope=SCOPE))
         profiles.append(profile)
         del state, member
@@ -171,6 +195,7 @@ def artifacts(rows: list[JsonDict]) -> list[tuple[str, bytes]]:
             "increment_weight",
             "increment_g_r",
             "increment_coordination",
+            "shared_geometry_prefixes",
         ]
     )
     datasets = []
@@ -197,6 +222,7 @@ def artifacts(rows: list[JsonDict]) -> list[tuple[str, bytes]]:
                             for metric in ("cumulative", "increment")
                             for key in ("weight", "g_r", "coordination")
                         ],
+                        json.dumps(run.get("shared_geometry_prefixes", []), ensure_ascii=False),
                     ]
                 )
     name = "rdf-progress.csv"
