@@ -2757,6 +2757,10 @@ run1,cathode,HCOO-,final,600,9,3,-0.4,RHE,0,600
 
 逐段用 `inventory_umol` 核对 `net = final − initial + sampled − refilled`（均为 µmol 物质的量，非体积），并检查 `end_record` 对应的原始样品。每段净量和电荷读 `net_amounts_mol`、`signed_charge_c`，从全程起点至该段末的累积读 `cumulative_net_amounts_mol`、`cumulative_signed_charge_c`；末段累计须与全程同口径相符。分段 FE 用本段净量和电荷，不是累计 FE 的差。未测组分见 `missing_products`，不要填零。
 
+**画分段净速率和法拉第效率，保留可重开的来源。** 在 `split_sample_s="all"` 的 `flow_table` 里另加 `"sample_plot_species":"HCOO-"`，替换为 `products` 中一个原名。一次读取两表，取 `required_followups[0].sample_plots` 下的 `net_rate.document` 和 `fe.document`。两图共用时间轴（s）；纵轴分别为带符号的窗均净速率（nmol/s）和 FE（%），不叠成同一量纲。横线跨度代表实际采集时长，两端不是两次观测。缺测留空，零电荷或净消耗不画 FE，`status=unavailable` 时不报告趋势。
+
+分别把这两份原始 `document` 交给 `visualization_scientific_plot`（经 `chem_compute_call_tool`、`server="visualization"`），指定授权的 `project_root`、`operation="save"`，用不同 `path` 如 `rate.plot.json`、`fe.plot.json`。同路径用 `operation="load"` 重开，`operation="export",formats=["svg"]` 导出。保留 JSON：`datasets[0].source.source_ref` 含两表摘要，`analysis_input_identity.electrolysis` 留有工况和电子数来源，`point_sources` 一段一条，含原值、单位换算、取补液收支、电荷和警告。重开不重新校验原表或重算，不把同一次电解的时段当独立重复。
+
 **哪段净生成最快，哪段 FE 最高？** 对同一产物分别从 `windows` 的 `window_mean_net_rates_mol_s` 和 `efficiency_fractions` 比较，报告各自的 `window_s`；零电荷时没有 FE，不能把仍能计算的库存变化归因于电流。净消耗保留负号，不当作生成；缺项和 `null` 不参加比较，有缺测只报告可核算段内的最高值。查看超额电荷等警告，不能用异常值推荐运行条件。
 
 仅在 `split_sample_s="all"` 时，取补液操作及体积完整但个别浓度空白，可查 `flow_table.missing_concentration_records` 和每段 `missing_products`。取样浓度缺失影响分界两侧，补液浓度缺失影响计入补液的时段；有完整起止库存的后续段仍可核算，但该物种累计量不从零重启。缺体积、非法数值或时间错位仍需先补正。

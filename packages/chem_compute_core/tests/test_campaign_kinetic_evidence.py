@@ -1745,7 +1745,24 @@ def test_batch_net_amounts_one_trace_split_at_measured_sample(run):
     # A blank interior assay removes both adjacent inventories, not the later independent increment.
     original = sheet.read_text()
     sheet.write_text(original.replace("sample,600,1,2.2", "sample,600,1,"))
+    assert "sample_plots" not in result
+    table["sample_plot_species"] = "HCOO-"
     partial = run(data)
+    for key, unit, scale, metric in (("net_rate", "nmol/s", 1e9, "window_mean_net_rates_mol_s"),
+                                     ("fe", "%", 100, "efficiency_fractions")):
+        plot = partial["sample_plots"][key]
+        doc = plot["document"]
+        assert plot["status"] == "partial" and doc["x_axis"]["bounds"] == [0, 1200]
+        assert doc["x_axis"]["unit"] == "s" and doc["y_axis"]["unit"] == unit
+        series_doc, = doc["datasets"]
+        points, source = series_doc["points"], series_doc["source"]
+        assert [p["x"] for p in points] == [0, 200, 200, 200, 600, 600, 600, 800, 800, 800, 1200]
+        assert all(p["y"] is None for p in points[2:-2])
+        assert points[-1]["y"] == pytest.approx(rows[-1][metric]["HCOO-"] * scale)
+        assert source["source_ref"]["liquid_sha256"] == sha256(sheet.read_bytes()).hexdigest()
+        assert source["source_ref"]["current_sha256"] == sha256(trace.read_bytes()).hexdigest()
+        assert source["point_sources"]["window-2"]["missing"]
+        assert len(source["point_sources"]) == 4
     assert partial["flow_table"]["missing_concentration_records"] == [4]
     assert partial["faradaic"]["reason"] == "no_measured_net_amounts"
     windows = partial["flow_table"]["sample_intervals"]["windows"]

@@ -65,6 +65,9 @@ class FlowTable(Input):
         default=None, description="One liquid inventory with current_trace: compare windows before and after an "
         "interior sample time (s), or 'all' for adjacent windows at every interior sample. Each cut must be "
         "recorded on both tables. Boundary sample and refill count in the later window.")
+    sample_plot_species: Name | None = Field(
+        default=None, description="With split_sample_s='all', return two editable ScientificPlot documents for "
+        "one listed product: signed net rate and Faradaic efficiency across the same run.")
     current_trace: CurrentTrace | None = Field(
         default=None, description="With charge_from=flow_table, replaces the four charge columns, not collection times.")
     operation: Literal["list_conditions"] | None = Field(
@@ -630,6 +633,63 @@ def _sample_intervals(request, table, cfg, parts, integrate):
     return result
 
 
+def _sample_plots(request, table, cfg, name):
+    """Disconnected interval means, sharing one clock and one liquid inventory."""
+    from chem_compute_core.scientific_plot import (
+        PlotAxis,
+        PlotDataset,
+        PlotPoint,
+        PlotSource,
+        ScientificPlot,
+    )
+
+    from .kinetics_inference_forward import digest
+
+    series = table["sample_intervals"]
+    context = {k: v for k, v in table.items() if k not in ("sample_intervals", "net_amount_rows")}
+    context.update(boundary=request.boundary, source=request.source, species=name, scope=series["scope"],
+                   boundary_basis=series["boundary_basis"], faradaic=cfg.model_dump(mode="json", exclude_none=True))
+    token = digest(context)
+    plots = {}
+    for key, metric, label, unit, scale in (
+        ("net_rate", "window_mean_net_rates_mol_s", "Window mean net rate", "nmol/s", 1e9),
+        ("fe", "efficiency_fractions", "Faradaic efficiency", "%", 100.),
+    ):
+        points, sources = [], {}
+        missing = 0
+        for i, row in enumerate(series["windows"]):
+            start, end = row["window_s"]
+            raw = row[metric].get(name)
+            value = raw * scale if raw is not None else None
+            missing += value is None
+            # The two endpoints are one observation; never interpolate across windows.
+            if points:
+                points.append(PlotPoint(x=start, y=None))
+            point_id = f"window-{i+1}"
+            points.extend([PlotPoint(point_id=point_id, x=start, y=value), PlotPoint(x=end, y=value)])
+            sources[point_id] = dict(
+                window_s=[start, end], signed_charge_c=row["signed_charge_c"], warnings=row["warnings"],
+                unavailable=row["unavailable"], missing=name in row["missing_products"],
+                inventory_umol=row["inventory_umol"].get(name), net_amount_mol=row["net_amounts_mol"].get(name),
+                metric=metric, raw_value=raw, display_scale=scale,
+            )
+        status = "unavailable" if missing == len(sources) else "partial" if missing else "ok"
+        source = PlotSource(source_ref=dict(species=name, condition_id=table["condition_id"],
+                                           liquid_sha256=table["sha256"], current_sha256=table["current_trace"]["sha256"]),
+                            point_sources=sources, analysis_input_identity={"electrolysis": context},
+                            data_status=status, data_note="One liquid assay series; windows are not independent repeats.")
+        doc = ScientificPlot(
+            figure_id=f"liquid-{key}-{token[:16]}",
+            title=f"{name} | single run {table['condition_id']} | {table['potential_v']:g} V vs {table['potential_scale']}"
+                  + (f"\n{missing} unavailable windows (gaps)" if missing else ""),
+            x_axis=PlotAxis(label="Collection time", unit="s", bounds=tuple(cfg.collection_window_s)),
+            y_axis=PlotAxis(label=label, unit=unit),
+            datasets=[PlotDataset(dataset_id=key, label=name, x_unit="s", y_unit=unit, points=points, source=source)],
+        )
+        plots[key] = dict(document=doc.model_dump(mode="json"), figure_identity=doc.identity(), status=status)
+    return plots
+
+
 def _replicates(request, selected):
     """Separate equal-run and charge-weighted estimates on the same measured subset."""
     runs, sources, conditions = {}, set(), set()
@@ -667,6 +727,9 @@ def review_flows(data, *, read=None):
     request = FlowReview.model_validate(data)
     batch = request.mode == "batch_net_amounts"
     listing = request.flow_table is not None and request.flow_table.operation == "list_conditions"
+    plot_species = request.flow_table.sample_plot_species if request.flow_table else None
+    if plot_species and (request.flow_table.split_sample_s != "all" or plot_species not in request.products):
+        raise ValueError("sample_plot_requires_listed_product_and_all_intervals")
     if request.flow_table and request.flow_table.split_sample_s is not None and (
             not batch or listing or request.batch_replicates or not request.flow_table.liquid_inventory
             or not request.flow_table.current_trace):
@@ -711,6 +774,8 @@ def review_flows(data, *, read=None):
     if len(set(products)) != len(products) or ref in products:
         raise ValueError("distinct_flow_reactant_and_products_required")
     if batch:
+        if plot_species:
+            extra["sample_plots"] = _sample_plots(request, extra["flow_table"], cfg, plot_species)
         if request.batch_replicates:
             extra["batch_replicates"] = _replicates(request, selected)
         return dict(type="batch_net_amounts", source=request.source, boundary=request.boundary, unit=request.unit,
