@@ -675,6 +675,18 @@ def test_adsorption_csv_joins_by_site_without_subtracting_distinct_species(
     assert updated["test_subjects"] == planned["test_subjects"] and updated["folds"] == planned["folds"]
     assert updated["completion"]["remaining_before_plan"] == 0 and not updated["completion"]["selected"]
     assert planned["layers"]["OH"]["observations"][0] == updated["layers"]["OH"]["observations"][0]
+    child = project / "updated.json"
+    child.write_text(json.dumps(updated))
+    review = ml(dict(
+        operation="sparse_multiobjective_v1", review_only=True, compare_to=locator,
+        previous_panel=dict(receipt_path=str(child), expected_file_sha256=hashlib.sha256(child.read_bytes()).hexdigest()),
+    ))
+    paired = review["receipt"]["adsorption_comparison"]
+    assert not review["training_executed"] and paired["returned_cost"] == 3
+    oh = paired["layers"]["OH"]
+    assert oh["missing_labels"] == ["s6"] and [r["sample_id"] for r in oh["rows"]] == ["s7"]
+    assert oh["group_mae_before"] == planned["layers"]["OH"]["test"]["macro_mae"]
+    assert oh["group_mae_after"] == updated["layers"]["OH"]["test"]["macro_mae"]
     rows[0]["material_id"] = "Fe-111"
     assert "requires_one_material_id_per_element" in invoke()["message"]
     descriptors.pop()

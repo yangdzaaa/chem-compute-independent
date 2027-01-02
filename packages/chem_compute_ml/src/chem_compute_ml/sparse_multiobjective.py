@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Callable
-from math import sqrt
+from math import isclose, sqrt
 from statistics import fmean, median
 from sys import float_info
 from typing import Annotated, Any, Literal, Protocol
@@ -1553,6 +1553,80 @@ def _review_returns(
     )
 
 
+def _compare_adsorption_round(panel: JsonDict, base: JsonDict) -> JsonDict:
+    """Pair the measured fixed test only, never a changing OOF set or a partial intersection."""
+    from chem_compute_ml.grouped_parity import _sparse_points
+
+    delta = panel["adsorption_audit"].get("completion_return", {})
+    plan, prior = panel.get("completion", {}), base.get("completion", {})
+    shared = ("subject_sha256", "groups", "folds", "test_subjects", "calibration_subjects",
+              "features", "objectives", "seed", "trees")
+    if (not delta or delta.get("pending") or not prior.get("adsorption_sources")
+            or delta["previous_receipt_sha256"] != base["receipt_sha256"]
+            or plan.get("previous_receipt_sha256") != base["receipt_sha256"]
+            or plan.get("binding_sha256") != prior["binding_sha256"]
+            or plan.get("completed") != prior["selected"] or delta["returned_cost"] != prior["planned_cost"]
+            or plan["remaining_before_plan"] != prior["remaining_after_plan"]
+            or panel["layers"].keys() != base["layers"].keys() or any(panel[k] != base[k] for k in shared)):
+        raise ValueError("adsorption_compare_requires_direct_parent_and_fixed_split")
+    expected = {(s["sample_id"], k): token for s in prior["selected"] for k, token in s["completion_keys"].items()}
+    layers: JsonDict = {}
+    for key in sorted(panel["layers"]):
+        before, old = saved_layer(base, key, review_only=True)
+        after, new = saved_layer(panel, key, review_only=True)
+        added = {r.sample_id: r for r in new}
+        if (any(before[k] != after[k] for k in ("target", "reference", "fidelity", "settings_hash"))
+                or any(added.pop(r.sample_id, None) != r for r in old)):
+            raise ValueError("adsorption_compare_changed_prior_label_or_method:" + key)
+        for sid, obs in added.items():
+            if sid not in base["folds"] or not obs.completion_key or expected.pop((sid, key), None) != obs.completion_key:
+                raise ValueError("adsorption_compare_unplanned_observation:" + sid)
+        if not before["test_count"] or any(layer["status"] != "evaluated" for layer in (before, after)):
+            layers[key] = dict(status="no_paired_evaluation", added_training_ids=sorted(added))
+            continue
+        if any(before[k] != after[k] for k in ("estimator", "sklearn")):
+            raise ValueError("adsorption_compare_estimator_mismatch")
+        paired = []
+        for source, layer in ((base, before), (panel, after)):
+            _sparse_points(source, key, "independent_test")
+            paired.append({r["sample_id"]: r for r in layer["test_predictions"]})
+        a, b = paired
+        if a.keys() != b.keys():
+            raise ValueError("adsorption_compare_unpaired_test")
+        rows = []
+        for sid in sorted(a):
+            left, right = a[sid], b[sid]
+            if left.get("element") != right.get("element"):
+                raise ValueError("adsorption_compare_element_mismatch:" + sid)
+            rows.append(dict(
+                sample_id=sid, element=left.get("element"), group=left["group"], label=left["label"],
+                prediction_before=left["prediction"], prediction_after=right["prediction"],
+                error_before=abs(left["label"] - left["prediction"]), error_after=abs(right["label"] - right["prediction"]),
+                support_before=left.get("training_element_status"), support_after=right.get("training_element_status"),
+            ))
+        x, y = (_errors(list(records.values()), None) for records in paired)
+        for scores, layer in ((x, before), (y, after)):
+            if any(not isclose(scores[k], layer["test"][k], rel_tol=1e-12, abs_tol=1e-14)
+                   for k in ("macro_mae", "macro_ridge_mae")):
+                raise ValueError("adsorption_compare_metric_mismatch:" + key)
+        change = y["macro_mae"] - x["macro_mae"]
+        layers[key] = dict(
+            status="descriptive", added_training_ids=sorted(added), unit=after["target"]["unit"],
+            missing_labels=sorted(set(panel["test_subjects"]) - a.keys()), rows=rows, groups=len(x["groups"]),
+            group_mae_before=x["macro_mae"], group_mae_after=y["macro_mae"], group_mae_change=change,
+            ridge_group_mae_before=x["macro_ridge_mae"], ridge_group_mae_after=y["macro_ridge_mae"],
+            error_direction="unchanged" if isclose(change, 0, abs_tol=1e-14) else "higher" if change > 0 else "lower",
+        )
+    if expected:
+        raise ValueError("adsorption_compare_incomplete_return")
+    return dict(
+        baseline_receipt_sha256=base["receipt_sha256"], returned_cost=delta["returned_cost"],
+        cost_unit=prior["cost_unit"], remaining=plan["remaining_before_plan"], layers=layers,
+        scope="Equal group MAE on reused measured test rows only; change = after minus before. "
+              "Declared costs, not charges. No fresh validation, causal gain, model selection or authorization.",
+    )
+
+
 def review_sparse_panel(
     panel: JsonDict, balance: AcquisitionBalance | None = None, *, material: str | None = None,
     source: tuple[CsvReference, bytes] | None = None, completion_budget: ContrastCompletionBudget | None = None,
@@ -1583,7 +1657,13 @@ def review_sparse_panel(
         if "adsorption_sources" in plan:
             retained["adsorption_sources"] = plan["adsorption_sources"]
     completion = _contrast_completion(panel, completion_budget) if completion_budget else None
-    comparison = _compare_contrasts(panel, compare_to, completion) if compare_to is not None else None
+    adsorption = None
+    comparison = None
+    if compare_to is not None:
+        if "adsorption_audit" in panel:
+            adsorption = _compare_adsorption_round(panel, compare_to)
+        else:
+            comparison = _compare_contrasts(panel, compare_to, completion)
     if returns:
         if not comparison or completion:
             raise ValueError("contrast_returns_require_saved_comparison_without_budget")
@@ -1591,6 +1671,7 @@ def review_sparse_panel(
     return dict(
         source_receipt_sha256=panel["receipt_sha256"], label_inventory=inventory,
         **({"contrast_comparison": comparison} if comparison is not None else {}),
+        **({"adsorption_comparison": adsorption} if adsorption is not None else {}),
         **({"contrast_review": _review_covered_states(panel, balance)} if balance else {}),
         **({"contrast_completion": completion} if completion else {}),
         **({"contrast_trace": _contrast_trace(panel, material, source)} if material is not None else {}),
