@@ -214,7 +214,7 @@ def _reference_balance(compositions: dict[str, Counter[str]], units: int | str) 
             report["next_check"] = (
                 "Check the declared isolated_reference_units; atom balance does not identify the molecule."
                 if ratio.denominator == 1 else
-                "Confirm the reservoir first. Only a single three-run analysis accepts an explicit fraction; never round."
+                "Confirm the reservoir first. Use an explicit top-level fraction for single runs or a common site series; never round."
             )
         else:
             report["next_check"] = (

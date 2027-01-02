@@ -828,7 +828,9 @@ Replace every role's directory, task and execution references, and both hashes f
 
 对 O* 和 OH* 等不同组成，若基底、方法、晶胞及约束参照一致，可共用同一裸面；两套三项分别提供各自的孤立参考。查看 `surface_comparison.reference_review.same_clean_task_and_artifacts`，同元素数或同能量不代表同一次裸面计算。单项 `report.reference_balance`、数组行和 CSV 的 `residual_atoms` 是每胞“覆盖 − 裸面 − N × 孤立”的有符号元素计数。OH* 错用 O 参考会剩 H:+1；O* 用 O₂ 时 `units_for_atom_balance="1/2"` 仅为配平提示，不能取整或把 O₂ 自动改成 O。
 
-单项三目录分析的顶层 `isolated_reference_units` 也可用正有理数文本（分子和分母各 1–6 位正整数），不接受浮点数 0.5；数组和覆盖度比较仍只接受正整数份数。单个 O* 对孤立 O 指定原子档案及 `N=1`，对 O₂ 则指定分子档案及 `"isolated_reference_units":"1/2"`，分别声明 `reference_state_ref` 并核对方法、自旋和原始证据。若三项能量合成示例为覆盖 −106、裸面 −100、孤立 O −4（或 O₂ −10）eV，按 `energy_basis.formula` 分别得 −2 和 −1 eV/覆盖胞。后者除以 ½ 得 −2 eV/完整 O₂，不能当作每个吸附 O 的值。差别来自氧库定义，不是位点改变。缺参照声明时只读已有总能，不替用户指定来源。
+单项三目录分析的顶层 `isolated_reference_units` 也可用正有理数文本（分子和分母各 1–6 位正整数），不接受浮点数 0.5；数组逐行份数与覆盖度比较仍只接受正整数。单个 O* 对孤立 O 指定原子档案及 `N=1`，对 O₂ 则指定分子档案及 `"isolated_reference_units":"1/2"`，分别声明 `reference_state_ref` 并核对方法、自旋和原始证据。若三项能量合成示例为覆盖 −106、裸面 −100、孤立 O −4（或 O₂ −10）eV，按 `energy_basis.formula` 分别得 −2 和 −1 eV/覆盖胞。后者除以 ½ 得 −2 eV/完整 O₂，不能当作每个吸附 O 的值。差别来自氧库定义，不是位点改变。缺参照声明时只读已有总能，不替用户指定来源。
+
+同一表面、同计量的多个 O* 位点共用 ½ O₂ 时，沿用三目录口径，将 `slab_adsorbate` 改为任务数组。在顶层填 `"isolated_reference_units":"1/2"` 和实际 `periodic_boundary_flags`，每行给 `adsorbed_faces`、不再填份数。看 `site_series.blockers`、各行的 `blockers` 与 `site_series.differences_ev_per_cell`（各项减首个合格项，按 `first_index` 定位）。图按 eV/覆盖胞，不按完整 O₂；不用于增量或跨晶面。若缺氧气档案，只比较两个已知同计量构型的整胞差时，改用上文 `configuration_only`，声明共同的 O* 单位，各行份数 1、不传顶层分数。无论哪条路线，须另核末态接触、解离和位点重合，不能将较低的构型能量直接归为原始位点结合更强。
 
 同一裸面上 O* → OH* 每胞若多一个 H，先指定 H 的来源。若明确用 H₂，电子反应能为 E(OH*) − E(O*) − ½ E(H₂)；裸面抵消，只需另有同方法的 H₂ 参考。分别用孤立 OH 和 O 得出的两个吸附能之差还含 E(O) − E(OH)，并非这条加氢反应。勿把 TOTEN 当作含振动、温度、标准态或电位修正的反应自由能。不同参考的两项可分开读，先查 `surface_comparison.status` 而非顶层状态。
 

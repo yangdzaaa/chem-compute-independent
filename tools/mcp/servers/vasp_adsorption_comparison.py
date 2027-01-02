@@ -8,6 +8,7 @@ import json
 import math
 import re
 from collections import Counter, defaultdict
+from fractions import Fraction
 from io import StringIO
 from itertools import pairwise
 from pathlib import Path
@@ -510,10 +511,25 @@ def review_references(arguments: JsonDict) -> JsonDict:
     )
 
 
+def _covered_settings(row: JsonDict, root: Path, issues: list[str], key: str) -> None:
+    from chem_compute_vasp.text_output import stream_vasprun_summary
+
+    if "vasprun.xml" in row["output_sha256"]:
+        xml = stream_vasprun_summary(root / "vasprun.xml")
+        if xml["status"] != "ok" or xml["source_sha256"] != row["output_sha256"]["vasprun.xml"]:
+            issues.append(f"{key}:settings_source_unverified")
+        row["kpoints_generation"] = xml.get("kpoints_generation")
+        settings = xml.get("method_settings", {}).get("parameters", {})
+        row["method_parameters"] = {
+            k: settings[k] for k in ("GGA", "METAGGA", "ENCUT", "ENMAX", "ISPIN", "NELECT", "ISMEAR",
+                                     "SIGMA", "IVDW", "LSORBIT", "LNONCOLLINEAR", "LDIPOL", "IDIPOL")
+            if k in settings
+        }
+
+
 def compare_configurations(arguments: JsonDict) -> JsonDict:
     """Pair covered cells directly. Neither a missing nor an unused reference is zero."""
     from chem_compute_vasp.adsorption_method import adsorption_method_review
-    from chem_compute_vasp.text_output import stream_vasprun_summary
 
     from servers.structure_poscar import _parse_poscar_bytes
 
@@ -565,17 +581,7 @@ def compare_configurations(arguments: JsonDict) -> JsonDict:
             row["max_force_ev_per_ang"] = force
             if force is None or force > arguments.get("force_threshold_ev_per_ang", .05):
                 issues.append(f"{key}:relaxed_force_threshold_not_met")
-        if "vasprun.xml" in row["output_sha256"]:
-            xml = stream_vasprun_summary(root / "vasprun.xml")
-            if xml["status"] != "ok" or xml["source_sha256"] != row["output_sha256"]["vasprun.xml"]:
-                issues.append(f"{key}:settings_source_unverified")
-            row["kpoints_generation"] = xml.get("kpoints_generation")
-            settings = xml.get("method_settings", {}).get("parameters", {})
-            row["method_parameters"] = {
-                k: settings[k] for k in ("GGA", "METAGGA", "ENCUT", "ENMAX", "ISPIN", "NELECT", "ISMEAR",
-                                         "SIGMA", "IVDW", "LSORBIT", "LNONCOLLINEAR", "LDIPOL", "IDIPOL")
-                if k in settings
-            }
+        _covered_settings(row, root, issues, key)
         if indices and "POSCAR" in payload:
             pos = _parse_poscar_bytes(payload["POSCAR"])
             symbols = pos["atom_symbols"]
@@ -722,7 +728,13 @@ def comparison(
     import numpy as np
 
     items = arguments["slab_adsorbate"]
-    if not 1 <= len(items) <= 32 or "isolated_reference_units" in arguments:
+    shared = arguments.get("isolated_reference_units")
+    if shared is not None and (
+        not isinstance(shared, str) or any("isolated_reference_units" in item for item in items)
+        or arguments.get("plot_basis") == "coverage" or "compare_surface" in arguments
+    ):
+        raise ValueError("shared_fraction_requires_site_tasks_without_individual_counts")
+    if not 1 <= len(items) <= 32:
         raise ValueError(
             "adsorption_series_requires_one_to_32_runs_with_individual_reference_counts"
         )
@@ -751,7 +763,7 @@ def comparison(
     frames: dict[int, JsonDict] = {}
     by_directory: dict[str, list[tuple[JsonDict, JsonDict]]] = defaultdict(list)
     for i, item in enumerate(items, 1):
-        units, faces = item["isolated_reference_units"], item.get("adsorbed_faces")
+        units, faces = shared or item["isolated_reference_units"], item.get("adsorbed_faces")
         row: JsonDict = dict(
             index=i,
             task_id=item["task_id"],
@@ -813,6 +825,13 @@ def comparison(
             }
         )
         issues = list(row["blockers"])
+        if shared:
+            if row["structure_package_ref"] != common["structure_package_ref"]:
+                issues.append("different_structure_package")
+            try:
+                _covered_settings(row, Path(covered.output_directory), issues, "covered")
+            except (ValueError, OSError, ArithmeticError):
+                issues.append("covered:settings_source_unverified")
         if len({clean.task_id, common["isolated_adsorbate"].task_id, covered.task_id}) != 3:
             issues.append("ambiguous_task_id")
         if area is None:
@@ -836,9 +855,9 @@ def comparison(
             continue
         normalization = dict(
             adsorption_energy_ev=delta,
-            adsorption_energy_ev_per_reference_unit=delta / units,
+            adsorption_energy_ev_per_reference_unit=report["adsorption_energy_ev_per_reference_unit"],
             adsorbed_area_angstrom2=area * faces,
-            reference_units_per_adsorbed_angstrom2=units / (area * faces),
+            reference_units_per_adsorbed_angstrom2=float(Fraction(units)) / (area * faces),
             adsorption_energy_ev_per_adsorbed_angstrom2=delta / (area * faces),
         )
         runs[i] = covered
@@ -861,7 +880,35 @@ def comparison(
             row["blockers"].append("ambiguous_covered_output_directory")
             row["sharing_task_ids"] = tasks
             row["declared_basis_only"] = normalization
-    _increments(rows, references, runs, common["isolated_adsorbate"])
+    site_series = {}
+    if shared:
+        from chem_compute_vasp.adsorption_method import adsorption_method_review
+
+        # Independent calculations may both pass when the references lack tags.
+        # Do not put contradictory covered methods into a single site plot.
+        references["isolated_reference_units"] = shared
+        review = adsorption_method_review({str(r["index"]): runs[r["index"]] for r in eligible})
+        blockers = list(review["blockers"])
+        for field in ("adsorbed_faces", "energy_source", "method_parameters", "kpoints_generation"):
+            if any(r.get(field) != eligible[0].get(field) for r in eligible[1:]):
+                blockers.append(f"changed_{field}")
+        site_series = dict(
+            blockers=blockers, method_conflicts=review["conflicts"], isolated_reference_units=shared,
+            scope="One declared coefficient per covered cell. Differences are relative to the first "
+                  "eligible row, eV/cell, not per whole reference unit. Check final contacts separately; "
+                  "no increments, site identity or stability inference.",
+        )
+        if not blockers and len(eligible) >= 2:
+            site_series.update(first_index=eligible[0]["index"], differences_ev_per_cell=[
+                dict(index=r["index"], minus_first=r["adsorption_energy_ev"] - eligible[0]["adsorption_energy_ev"])
+                for r in eligible[1:]
+            ])
+        if blockers:
+            for row in eligible:
+                row["site_series_blockers"] = blockers
+            eligible = []
+    else:
+        _increments(rows, references, runs, common["isolated_adsorbate"])
     return {
         "status": "review" if len(rows) == len(eligible) else "partial" if eligible else "blocked",
         "task_id": arguments["task_id"],
@@ -871,9 +918,11 @@ def comparison(
         **({"endpoint_summary": _endpoint_summary(rows, frames, arguments["endpoint_check"])}
            if "endpoint_check" in arguments else {}),
         "energy_convention": "electronic_free_energy_TOTEN_or_e_fr_energy",
-        "increment_convention": "E(N) - E(N-1) - E(isolated), eV for one added reference unit. "
-        "N=0 is the clean slab. Requires one eligible predecessor at the same declared face count for N>1. "
-        "Specified endpoints may rearrange; not a derivative, site binding energy or equilibrium prediction.",
+        **({"site_series": site_series} if shared else {
+            "increment_convention": "E(N) - E(N-1) - E(isolated), eV for one added reference unit. "
+            "N=0 is the clean slab. Requires one eligible predecessor at the same declared face count for N>1. "
+            "Specified endpoints may rearrange; not a derivative, site binding energy or equilibrium prediction.",
+        }),
         "scope": "Declared tasks, not verified final site occupations. Area averages over declared adsorbed faces. "
         "fixed_geometry_review: three single points only, outside the relaxation gate and plot. "
         "Compare facets against their own clean cells and a common isolated reference, not covered totals. "
@@ -927,6 +976,9 @@ def _export(references: JsonDict, rows: list[JsonDict], eligible: list[JsonDict]
         "increment",
         "incremental_adsorption_energy_ev",
     ]
+    if "isolated_reference_units" in references:
+        fields = [k for k in fields if k not in ("increment", "incremental_adsorption_energy_ev")]
+        fields.append("site_series_blockers")
     if any("initial_site" in row for row in rows):
         fields.extend(("initial_site", "initial_site_type", "initial_slab_atoms_1based"))
     if any("endpoint_frame" in row for row in rows):
@@ -976,7 +1028,8 @@ def _export(references: JsonDict, rows: list[JsonDict], eligible: list[JsonDict]
     key = hashlib.sha256(
         json.dumps([references, rows], sort_keys=True, allow_nan=False).encode()
     ).hexdigest()[:20]
-    unit = "eV/reference unit"
+    by_cell = "isolated_reference_units" in references
+    unit = "eV/covered cell" if by_cell else "eV/reference unit"
     datasets = []
 
     def series(group, label, suffix, metric, style):
@@ -999,7 +1052,7 @@ def _export(references: JsonDict, rows: list[JsonDict], eligible: list[JsonDict]
             ],
         ))
 
-    mean = "adsorption_energy_ev_per_reference_unit"
+    mean = "adsorption_energy_ev" if by_cell else "adsorption_energy_ev_per_reference_unit"
     increment = "incremental_adsorption_energy_ev"
     groups: dict[tuple[int, int], list[JsonDict]] = defaultdict(list)
     for row in eligible:
@@ -1007,7 +1060,7 @@ def _export(references: JsonDict, rows: list[JsonDict], eligible: list[JsonDict]
     connect = coverage and len(groups) == 1 and len(eligible) > 1
     for (n, faces), group in groups.items():
         if not coverage:
-            series(group, f"N={n}, faces={faces}", f"{n}-{faces}", mean, PlotSeriesStyle(marker="circle"))
+            series(group, f"N={n}, faces={faces}", f"{n}-{faces}".replace("/", "-"), mean, PlotSeriesStyle(marker="circle"))
             continue
         ordered = sorted(group, key=lambda r: r["isolated_reference_units"])
         steps = [r for r in ordered if increment in r]
@@ -1082,7 +1135,7 @@ def _export(references: JsonDict, rows: list[JsonDict], eligible: list[JsonDict]
         ),
         kind="line" if connect else "scatter",
         x_axis=axis,
-        y_axis=PlotAxis(label="Adsorption energy" if coverage else "Mean adsorption energy", unit=unit),
+        y_axis=PlotAxis(label="Adsorption energy" if coverage or by_cell else "Mean adsorption energy", unit=unit),
         datasets=datasets,
     )
     doc.style.title_font.size_pt = 14

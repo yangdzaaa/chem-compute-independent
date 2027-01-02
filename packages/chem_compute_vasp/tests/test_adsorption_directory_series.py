@@ -994,9 +994,7 @@ def test_clean_search_is_a_bounded_basis_screen_not_an_energy_ranking(tmp_path):
     assert limited["truncated"] and len(limited["rows"]) == limited["inspection_limit"] < limited["discovered"]
 
 
-def test_single_reference_fraction_balances_atoms_without_counting_half_a_site(tmp_path):
-    from jsonschema import ValidationError
-
+def _oxygen_fraction(tmp_path):
     args = _series(tmp_path)
     one = args["slab_adsorbate"][0]
     cell = {k: v for k, v in one.items() if k not in ("isolated_reference_units", "adsorbed_faces")}
@@ -1011,6 +1009,14 @@ def test_single_reference_fraction_balances_atoms_without_counting_half_a_site(t
             role["expected_" + name.lower() + "_sha256"] = sha256(path.read_bytes()).hexdigest()
     req = dict(args, slab_adsorbate=cell, isolated_adsorbate=isolated, reference_state_ref="synthetic.O2",
                isolated_reference_units="1/2")
+    return args, req
+
+
+def test_single_reference_fraction_balances_atoms_without_counting_half_a_site(tmp_path):
+    from jsonschema import ValidationError
+
+    args, req = _oxygen_fraction(tmp_path)
+    one = args["slab_adsorbate"][0]
     report = _call(req)["report"]
     assert report["reference_balance"]["status"] == "balanced"
     assert report["reference_balance"]["covered_minus_clean_atoms"] == {"O": 1}
@@ -1031,3 +1037,36 @@ def test_single_reference_fraction_balances_atoms_without_counting_half_a_site(t
             validate(dict(req, isolated_reference_units=invalid), spec["inputSchema"])
     with pytest.raises(ValidationError):
         validate(dict(args, slab_adsorbate=[dict(one, isolated_reference_units="1/2")]), spec["inputSchema"])
+
+
+def test_site_series_uses_whole_cell_differences_at_shared_fraction(tmp_path):
+    from shutil import copytree
+
+    from jsonschema import ValidationError
+
+    _, req = _oxygen_fraction(tmp_path)
+    a = req["slab_adsorbate"]
+    other = copytree(a["output_directory"], tmp_path / "other")
+    for name in ("OUTCAR", "vasprun.xml"):
+        path = other / name
+        path.write_text(path.read_text().replace("-12.10000000", "-12.30000000"))
+    b = dict(a, task_id="other", execution_evidence_ref="synthetic.other", output_directory=str(other))
+    single = [_call(dict(req, slab_adsorbate=it))["report"]["adsorption_energy_ev"] for it in (a, b)]
+    batch = dict(req, slab_adsorbate=[dict(it, adsorbed_faces=1) for it in (a, b)])
+    result = _call(batch)
+    assert single == pytest.approx([-.6, -.8])
+    assert [r["adsorption_energy_ev"] for r in result["rows"]] == single
+    assert result["site_series"]["differences_ev_per_cell"][0]["minus_first"] == pytest.approx(-.2)
+    assert "increment_convention" not in result and "increment" not in result["csv"]
+    assert result["document"]["y_axis"]["unit"] == "eV/covered cell"
+    assert [p["y"] for p in result["document"]["datasets"][0]["points"]] == single
+    x, y = batch["slab_adsorbate"]
+    for extra in (dict(plot_basis="coverage"), dict(slab_adsorbate=[x, dict(y, isolated_reference_units=1)])):
+        with pytest.raises(ValidationError):
+            _call(dict(batch, **extra))
+    _observed_method(x, [("Pt", 1), ("O", 1)], gga="PE")
+    _observed_method(y, [("Pt", 1), ("O", 1)], gga="91")
+    conflict = _call(batch)
+    assert "adsorption_method_mismatch:GGA" in conflict["site_series"]["blockers"]
+    assert "differences_ev_per_cell" not in conflict["site_series"] and "document" not in conflict
+    assert "adsorption_method_mismatch:GGA" in conflict["csv"]

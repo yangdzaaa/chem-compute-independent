@@ -2572,15 +2572,21 @@ def _surface_option(schema: JsonDict) -> JsonDict:
                  description="Other surface with its own clean slab and the same isolated reference. "
                              "Use one-element slab_adsorbate arrays on both sides. Difference is other minus first.")
     pair = {**series, "minItems": 2, "maxItems": 2}
+    covered = properties["slab_adsorbate"]
+    single, batch = covered["oneOf"]
+    # Only a shared rational coefficient replaces the per-row integer counts.
+    item = batch["items"]
+    optional_count = dict(item, required=[k for k in item["required"] if k != "isolated_reference_units"])
     return dict(schema, required=["task_id", "slab_adsorbate"], properties={
         **properties, "compare_surface": other,
+        "slab_adsorbate": dict(covered, oneOf=[single, dict(batch, items=optional_count)]),
         "isolated_reference_units": {
             "oneOf": [properties["isolated_reference_units"], {
                 "type": "string", "maxLength": 13, "pattern": "^[1-9][0-9]{0,5}/[1-9][0-9]{0,5}$",
             }],
-            "description": "Units of the declared isolated cell per covered cell. A single three-run analysis "
+            "description": "Units of the declared isolated cell per covered cell. A single analysis or site series "
                            "also accepts explicit positive rational text (e.g. 1/2); never infer or round. "
-                           "Series counts remain positive integers.",
+                           "For a shared fraction omit counts in all rows. No coverage increments or facet comparison.",
         },
         "clean_search_root": {
             "type": "string", "minLength": 1,
@@ -2613,7 +2619,9 @@ def _surface_option(schema: JsonDict) -> JsonDict:
                "then": {"required": ["reference_review_only", "substrate_indices_1based"]}},
               {"if": {"required": ["isolated_reference_units"],
                       "properties": {"isolated_reference_units": {"type": "string"}}},
-               "then": {"properties": {"slab_adsorbate": {"type": "object"}, "compare_surface": False}}}],
+               "then": {"properties": {"slab_adsorbate": {"items": {"properties": {"isolated_reference_units": False}}},
+                                       "compare_surface": False, "plot_basis": {"const": "task"}}},
+               "else": {"properties": {"slab_adsorbate": {"items": {"required": ["isolated_reference_units"]}}}}}],
         oneOf=[
         {"required": schema["required"],
          "not": {"anyOf": [{"required": [key]} for key in (
@@ -2651,7 +2659,8 @@ def execution_tools(_handlers) -> list[ToolSpec]:
                     "isolated_adsorbate": {"type": "object"},
                     "slab_adsorbate": {
                         "description": "单个已回收构型或共同参考态下的多构型吸附能对照。For a series provide "
-                                       "isolated_reference_units and adsorbed_faces per task and top-level "
+                                       "adsorbed_faces and integer isolated_reference_units per task (omit counts "
+                                       "with a shared top-level fraction), and top-level "
                                        "periodic_boundary_flags for the clean surface. No ranking.",
                         "oneOf": [{"type": "object"}, {
                             "type": "array", "minItems": 1, "maxItems": 32,
