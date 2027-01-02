@@ -415,6 +415,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         _bond_mode_inventory,
         _conformer_population_review,
         _gas_population_water_gaps,
+        _gaussian_opt_to_orca_sp,
         _imaginary_mode_review,
         _minimum_population_inventory,
         _mixed_population_inventory,
@@ -540,6 +541,9 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     from chem_compute_campaign.autonomous_tool_steps import _requested_engine
 
     requested, conflicts = _requested_engine(request)
+    if transfer and conflicts == ["requested_engine_conflict"] and _gaussian_opt_to_orca_sp(question):
+        # Source role is still checked against the local bytes before any handoff.
+        requested, conflicts = "orca", []
     population = thermal_ir or (reuse and _conformer_population_review(question))
     guard = question.replace("已收敛", "") if population else question
     if re.search(r"拉曼|raman|vasp|收敛|convergence|不看|不要读|不读取|"

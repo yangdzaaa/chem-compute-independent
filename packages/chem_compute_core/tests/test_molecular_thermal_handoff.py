@@ -11574,6 +11574,13 @@ def test_gaussian_endpoint_to_independent_orca_single_point_preview(analysis):
     assert not plan["side_effects_executed"] and plan["execution_skipped_reason"] == "analysis_handoff"
     handoff = plan["analysis_handoff"]
     assert handoff["target_engine"] == "orca" and not handoff["execution_performed"]
+    switch = "这份 Gaussian 优化结果,换 ORCA 做单点,不再优化。"
+    switched = ask(switch)
+    assert not switched["side_effects_executed"] and switched["analysis_handoff"] == handoff
+    assert ask("Gaussian 优化日志改用 ORCA 单点")["analysis_handoff"] == handoff
+    for other in ("ORCA 优化结果换 Gaussian 做单点", "Gaussian 优化结果不要换 ORCA 做单点",
+                  "Gaussian 优化结果换 ORCA 做单点,再优化", "Gaussian 和 ORCA 都做单点"):
+        assert "analysis_handoff" not in ask(other)
     doc = call(**handoff["import_request"])["document"]
     source = handoff["independent_sources"]["optimization"]
     assert source["sha256"] == doc["source"]["sha256"] and source["frame_index"] == 1
@@ -11585,11 +11592,18 @@ def test_gaussian_endpoint_to_independent_orca_single_point_preview(analysis):
     assert origin["matches_printed_final"] and origin["matches_imported_frame"]
     preview = dict(record["candidate_preview_template"], engine=handoff["target_engine"])
     assert preview["parameters"]["charge"] == 0 and preview["parameters"]["multiplicity"] == 2
-    assert call(**preview)["selection"]["frame_indices"] == [0]
+    selection = call(**preview)["selection"]
+    assert selection["frame_indices"] == [0]
+    preview["parameters"].update(review_only=False, selection=selection, nprocs=2, maxcore_mb=1024,
+                                 keywords="UHF def2-TZVP SP TightSCF NoAutoStart")
+    job, = call(**preview, output_stem="independent")["candidates"]
+    deck = (root / job["artifact"]["path"]).read_text()
+    assert deck.startswith("! UHF def2-TZVP SP TightSCF NoAutoStart\n%pal nprocs 2 end\n%maxcore 1024\n")
+    assert "* xyz 0 2\nO 0.0000000000 0.0000000000 0.0000000000\nH 0.9700000000 " in deck
     assert "analysis_handoff" not in ask("在 ORCA 里重新优化这个构型")
     assert "analysis_handoff" not in ask("不要在 ORCA 里算同一构型的单点")
     log.write_text(opt.replace("Optimization completed.\nStationary point found.", "Optimization stopped."))
-    failed = ask()["analysis_handoff"]
+    failed = ask(switch)["analysis_handoff"]
     assert "export_template" not in failed and failed["reason"]
     assert call(**failed["summary_request"])["rows"][0]["status"] == "blocked"
     log.write_text(opt.removesuffix(end))
