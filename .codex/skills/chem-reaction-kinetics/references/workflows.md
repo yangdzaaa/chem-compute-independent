@@ -128,6 +128,17 @@ missing states, references and barriers. Keep a subsequently evaluated DFT
 endpoint separate, with the seed only in `attempts`. Use matching methods
 and fidelity for relative energies; absent metadata cannot prove equivalence.
 
+A native CP2K frame's `scf=converged` covers only its electronic calculation.
+Do not use a step-limited or intermediate geometry as a relaxed state, even
+if the segment later converged. Keep the numbered final frame, including
+`native_step`, `source_calculation_mode`, `source_optimization_termination`
+and `cp2k_optimization_frame`. For a refined single point, put the converged
+optimization frame under `energy_source.selected_frame` and bind its
+`geometry_hash` to the single point's independently checked matching hash on
+`energy_source`. A single point alone can still be tabulated as electronic
+energy without claiming an endpoint or filling a required pathway state.
+Convergence alone does not establish a minimum or verify a saddle.
+
 ```json mcp=qc_workflow_manifest_create case=opt-before-freq
 {"server":"qc-workflow","tool":"qc_workflow_manifest_create","arguments":{
  "manifest_path":"qc.json","tasks":[{"task_id":"opt","workdir":"opt","status":"completed"},

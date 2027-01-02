@@ -142,7 +142,9 @@ def profile_schema(extra: JsonDict | None = None) -> JsonDict:
             "reference, ineligible conformer screen or inconsistent trajectory cannot supply "
             "a target state. Set intact_target=true for intact intermediates. A dissociated "
             "endpoint needs its own confirmed product node (identity_valid=true), not an "
-            "intact label. Optional mapped "
+            "intact label. For CP2K endpoints keep the converged numbered optimization frame. "
+            "For a refined single point bind its geometry_hash to the same hash on selected_frame. "
+            "Optional mapped "
             "trajectory endpoints use atomic_numbers and zero-based bonds in a common atom order.",
         },
         "required_labels": {"type": "array", "items": {"type": "string"}},
@@ -491,7 +493,49 @@ def _selected_family(node: JsonDict) -> JsonDict | None:
     return {}
 
 
-def _profile_identity_issue(node: JsonDict) -> str | None:
+def _native_frame_issue(sources, require_endpoint: bool) -> str | None:
+    """SCF and segment termination do not identify the relaxed geometry."""
+    single_points = []
+    endpoints = []
+    for source in sources:
+        mode = source.get("source_calculation_mode")
+        if not any(key in source for key in (
+            "source_calculation_mode", "source_optimization_termination", "cp2k_optimization_frame",
+        )):
+            continue
+        if source.get("scf") != "converged":
+            return "native_frame_scf_unverified"
+        if "source_optimization_termination" in source and source["source_optimization_termination"] != "converged":
+            return "optimization_termination_unverified"
+        if mode == "single_point":
+            single_points.append(source)
+            if "source_optimization_termination" not in source and "cp2k_optimization_frame" not in source:
+                continue
+        frame = source.get("cp2k_optimization_frame")
+        step = source.get("native_step")
+        origin = source.get("source")
+        if (mode not in ("ionic_steps", "mixed")
+                or (isinstance(origin, dict) and origin.get("format", "cp2k_xyz") != "cp2k_xyz")
+                or source.get("source_optimization_termination") != "converged"
+                or not isinstance(frame, dict) or frame.get("role") != "converged_numbered_step"
+                or frame.get("program_ended") is not True
+                or type(step) is not int or step < 0
+                or type(frame.get("last_numbered_step")) is not int or frame["last_numbered_step"] != step):
+            return "optimization_endpoint_frame_unverified"
+        endpoints.append(source)
+    if require_endpoint and single_points:
+        # Keep standalone electronic energies readable, but don't infer that
+        # their geometry is a stationary point from an outer converged flag.
+        if not endpoints:
+            return "single_point_not_optimization_endpoint"
+        geometry = endpoints[0].get("geometry_hash")
+        if not all(_reference_matches("geometry_hash", geometry, record.get("geometry_hash"))
+                   for record in [*endpoints, *single_points]):
+            return "single_point_endpoint_geometry_unverified"
+    return None
+
+
+def _profile_identity_issue(node: JsonDict, *, require_endpoint: bool = False) -> str | None:
     from chem_compute_campaign.free_energy_checks import (
         reaction_identity_issue,
         reaction_source_layers,
@@ -511,6 +555,12 @@ def _profile_identity_issue(node: JsonDict) -> str | None:
                 or (isinstance(warnings, (list, tuple))
                     and "preoptimization_is_candidate_screening_and_not_vasp_evidence" in warnings)):
             return "preoptimization_candidate_only"
+    require_endpoint = require_endpoint or any(
+        source.get("endpoint") is True or "intact_target" in source or "dissociated" in source
+        for source in sources
+    )
+    if issue := _native_frame_issue(sources, require_endpoint):
+        return issue
     # Confirming the identity of a product cannot make it an intact intermediate.
     if any(source.get("dissociated") for source in sources):
         if any(source.get("intact_target", False) is not False for source in sources):
@@ -520,13 +570,14 @@ def _profile_identity_issue(node: JsonDict) -> str | None:
     return None
 
 
-def _excluded(node: JsonDict) -> bool:
+def _excluded(node: JsonDict, *, identity_checked: bool = False) -> bool:
     from chem_compute_campaign.free_energy_checks import (
         reaction_identity_issue,
         reaction_source_layers,
     )
 
-    if (_selected_source_conflicts(node) or species_metric_issue(node) or _profile_identity_issue(node)
+    if (_selected_source_conflicts(node) or species_metric_issue(node)
+            or (not identity_checked and _profile_identity_issue(node))
             or energy_evidence_issue(node, allow_dissociation=True)):
         return True
     if any(source.get("connectivity_verified", True) is not True for source in reaction_source_layers(node)):
@@ -750,10 +801,18 @@ def reaction_profile_missing_nodes(arguments: JsonDict) -> JsonDict:
     by_label = {node["label"]: node for node in nodes if node.get("label")}
     labels = set(counts)
     duplicate_labels = {label for label, count in counts.items() if count > 1}
-    unusable = {
+    endpoint_labels = set(arguments.get("required_labels") or []) | {
+        label for hypothesis in arguments.get("hypotheses", [])
+        for role in ("required_labels", "barriers") for label in hypothesis.get(role, [])
+    }
+    identity_issues = {
+        label: issue for label, node in by_label.items()
+        if (issue := _profile_identity_issue(node, require_endpoint=label in endpoint_labels))
+    }
+    unusable = set(identity_issues) | {
         node["label"]
         for node in nodes
-        if node.get("label") and _excluded(node)
+        if node.get("label") and _excluded(node, identity_checked=True)
     }
     labels.difference_update(duplicate_labels | unusable)
     required = [str(label) for label in arguments.get("required_labels") or []]
@@ -784,7 +843,7 @@ def reaction_profile_missing_nodes(arguments: JsonDict) -> JsonDict:
             if mismatch:
                 conflicts[label] = mismatch
             elif label in unusable:
-                conflicts[label] = [_profile_identity_issue(node) or "reference_unusable"]
+                conflicts[label] = [identity_issues.get(label, "reference_unusable")]
     labels.difference_update(conflicts)
     hypotheses = []
     coverage = {}
@@ -922,10 +981,7 @@ def reaction_profile_missing_nodes(arguments: JsonDict) -> JsonDict:
                 label for label, issues in barrier_issues.items() if "invalid_barrier_modes" in issues
             ),
             "excluded_nodes": sorted(unusable),
-            "identity_issues": {
-                label: reason for label in sorted(unusable)
-                if (reason := _profile_identity_issue(by_label[label]))
-            },
+            "identity_issues": identity_issues,
             "node_inventory": "not_evaluated"
             if not required
             else "incomplete"

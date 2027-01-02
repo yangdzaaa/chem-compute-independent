@@ -407,6 +407,40 @@ def test_preoptimization_split_is_a_lead_not_a_verified_product(invoke):
     assert invoke(TABLE, dict(nodes=[a, b]))["fields"] == ["fidelity"]
 
 
+def test_cp2k_optimization_endpoint_is_not_segment_stop_or_scf(invoke):
+    role = dict(role="converged_numbered_step", last_numbered_step=2, program_ended=True)
+    frame = dict(source_calculation_mode="ionic_steps", source_optimization_termination="converged",
+                 scf="converged", native_step=2, cp2k_optimization_frame=role,
+                 source={"format": "cp2k_xyz"}, geometry_hash="endpoint")
+    sp = dict(source_calculation_mode="single_point", scf="converged", geometry_hash="endpoint")
+    state = dict(label="CO*", verified=True, converged=True, intact_target=True,
+                 evidence_ref="synthetic.log", energy_hartree=-10)
+    good = dict(state, label="other", energy_source=frame)
+    hypotheses = [dict(name=n, required_labels=[n]) for n in ("CO*", "other")]
+    for source, issue in (
+        (dict(frame, source_optimization_termination="step_limit"), "optimization_termination_unverified"),
+        (dict(frame, cp2k_optimization_frame=dict(role, role="intermediate"), native_step=1),
+         "optimization_endpoint_frame_unverified"),
+        (dict(frame, native_step=True), "optimization_endpoint_frame_unverified"),
+        (dict(frame, scf="unknown"), "native_frame_scf_unverified"),
+        (sp, "single_point_not_optimization_endpoint"),
+        (dict(sp, selected_frame=dict(frame, geometry_hash="other")), "single_point_endpoint_geometry_unverified"),
+    ):
+        bad = dict(state, energy_source=source)
+        result = invoke(MISSING, dict(nodes=[bad, good], hypotheses=hypotheses))
+        assert result["identity_issues"] == {"CO*": issue}
+        assert result["affected_hypotheses"] == {"CO*": ["CO*"]}
+        assert not invoke(TABLE, dict(nodes=[bad]))["table"]
+    raw = dict(label="point", energy_source=sp, energy_hartree=-10, verified=True, evidence_ref="sp.log")
+    assert invoke(TABLE, dict(nodes=[raw]))["table"]
+    assert invoke(MISSING, dict(nodes=[raw], hypotheses=[dict(name="path", required_labels=["point"])]))[
+        "missing"] == ["point"]
+    refined = dict(state, energy_source=dict(sp, selected_frame=dict(frame, source_calculation_mode="mixed")),
+                   attempts=[dict(frame, source_optimization_termination="step_limit")])
+    assert invoke(MISSING, dict(nodes=[refined, good], hypotheses=hypotheses))["missing"] == []
+    assert invoke(TABLE, dict(nodes=[refined]))["table"][0]["energy_hartree"] == -10
+
+
 def test_missing_branch_barrier_is_distinct_from_unverified_results_and_controls(invoke):
     doc = pathways()
     direct = dict(doc["hypotheses"][0], required_labels=["R", "P"])
