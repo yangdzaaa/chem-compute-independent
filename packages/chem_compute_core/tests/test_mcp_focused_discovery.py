@@ -2605,8 +2605,13 @@ def test_vasp_copy_review_suggests_only_scoped_local_hash_checks(tmp_path, monke
     monkeypatch.setenv("CHEM_COMPUTE_PROJECT_ROOT", str(tmp_path))
     expected = dict(project_root=str(tmp_path), execution_mode="assist", engine="vasp",
                     view="results", fields=["collection_repair", "collection_repair.local_files"])
-    for text in (question, "上次收回来的VASP弛豫文件和当时一样吗\uff1f", "核对一下已取回的 vasp 作业输出\uff0c哪些改过了\uff1f"):
-        assert discover(dict(query, query=text))["next_call"] == dict(tool=name, arguments=expected)
+    relaxed = dict(expected, review_filter={"task_family": ["relax", "adsorption", "cell_relax"]})
+    for text in (question, "上次收回来的VASP弛豫文件和当时一样吗\uff1f"):
+        assert discover(dict(query, query=text))["next_call"] == dict(tool=name, arguments=relaxed)
+    general = discover(dict(query, query="核对一下已取回的 vasp 作业输出, 哪些改过了?"))
+    assert general["next_call"] == dict(tool=name, arguments=expected)
+    for scope in ("只看昨天", "指定标签", "不要读文件", "别访问磁盘"):
+        assert discover(dict(query, query=scope + question)).get("next_call", {}).get("tool") != name
     by_job = discover(dict(query, query="收回的VASP作业号00150结果是不是被换了\uff1f"))
     assert by_job["next_call"] == dict(tool=name, arguments=dict(expected, job_ids=["00150"]))
     for extra in ("和QE", " /tmp/test", " unknown_parameter", " 500", " ENCUT=500", "参数", "路径"):

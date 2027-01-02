@@ -1644,14 +1644,21 @@ def chem_compute_list_tools(arguments: JsonDict, *, catalog: Callable) -> JsonDi
             return page
         if (jobs := _vasp_copy_review(query)) is not None:
             root = os.environ.get("CHEM_COMPUTE_PROJECT_ROOT", "").strip()
-            if Path(root).is_absolute():
-                page["next_call"] = {
-                    "tool": "chem_compute_project_tasks",
-                    "arguments": {"project_root": root, "execution_mode": execution_mode.value,
-                                  "engine": "vasp", "view": "results",
-                                  "fields": ["collection_repair", "collection_repair.local_files"],
-                                  **({"job_ids": jobs} if jobs else {})},
-                }
+            # Do not widen a dated/labelled request or opt in to hashing
+            # when the question only permits looking at stored records.
+            if not Path(root).is_absolute() or re.search(
+                r"昨天|昨日|昨晚|今天|今日|前天|上周|日期|时间|标签|指定|只看|只查|只读记录|"
+                r"(?:不|别|免|禁止).{0,6}(?:读|扫|打开|访问|哈希|校验)", query
+            ):
+                return page
+            check = {"project_root": root, "execution_mode": execution_mode.value,
+                     "engine": "vasp", "view": "results",
+                     "fields": ["collection_repair", "collection_repair.local_files"]}
+            if jobs:
+                check["job_ids"] = jobs
+            elif re.search(r"优化|弛豫", query):
+                check["review_filter"] = {"task_family": ["relax", "adsorption", "cell_relax"]}
+            page["next_call"] = {"tool": "chem_compute_project_tasks", "arguments": check}
             return page
         if not (jobs := _collection_job_ids(query)):
             return page
