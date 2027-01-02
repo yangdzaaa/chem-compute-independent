@@ -2574,6 +2574,12 @@ def _surface_option(schema: JsonDict) -> JsonDict:
     pair = {**series, "minItems": 2, "maxItems": 2}
     return dict(schema, required=["task_id", "slab_adsorbate"], properties={
         **properties, "compare_surface": other,
+        "reference_review_only": {
+            "const": True,
+            "description": "Read one covered output and any available reference directories. No subtraction. "
+                           "Optionally declare substrate_indices_1based to inspect the remaining atom counts. "
+                           "Check existing records before proposing new calculations.",
+        },
         "configuration_only": {
             "const": True,
             "description": "Two covered runs only, second minus first. Declare one shared method_profile_ref "
@@ -2591,7 +2597,12 @@ def _surface_option(schema: JsonDict) -> JsonDict:
                                     "minItems": 1, "uniqueItems": True},
     }, oneOf=[
         {"required": schema["required"],
-         "not": {"anyOf": [{"required": ["configuration_only"]}, {"required": ["substrate_indices_1based"]}]}},
+         "not": {"anyOf": [{"required": [key]} for key in (
+             "configuration_only", "substrate_indices_1based", "reference_review_only"
+         )]}},
+        {"required": ["reference_review_only"],
+         "properties": {"slab_adsorbate": {"type": "object"}, "compare_surface": False,
+                        "configuration_only": False, "endpoint_check": False, "plot_basis": False}},
         {"required": ["configuration_only", "periodic_boundary_flags", "method_profile_ref",
                       "structure_package_ref", "reference_state_ref"],
          "properties": {"slab_adsorbate": pair, "compare_surface": False, "isolated_reference_units": False,
@@ -2604,6 +2615,7 @@ def execution_tools(_handlers) -> list[ToolSpec]:
         ToolSpec(
             name="vasp_real_adsorption_qualify",
             description=(
+                "只有吸附态目录时, reference_review_only 读取总能及还缺哪些吸附能参照, 不默认吸附物来源。"
                 "吸附结构缺裸面或气相参考时用 configuration_only 比较同基底同覆盖度的两构型能差, 不是绝对吸附能。"
                 "用 endpoint_check 复核弛豫末态和位点重合, 不按初始标签排名。比较 CO 等多构型吸附能与覆盖度: "
                 "顶位、桥位是否跑位或换位, 区分迁移、疑似解离和失去接触 (待查脱附)。"

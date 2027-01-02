@@ -319,6 +319,61 @@ def _site_interpretation(summary: JsonDict) -> str:
     return "Endpoint equivalence unresolved. Do not infer two independent sites."
 
 
+def review_references(arguments: JsonDict) -> JsonDict:
+    """Inventory observations without inventing paths, reference species or a reaction."""
+    roles = ("slab_adsorbate", "clean_slab", "isolated_adsorbate")
+    observed = {}
+    for role in roles:
+        if role not in arguments:
+            continue
+        request = VaspRealOutputDirectoryRequest.model_validate(arguments[role])
+        if request.run_label != role:
+            raise ValueError(f"{role}:run_label_mismatch")
+        run = parse_vasp_real_output_directory(request)
+        data = run.parsed_result.data
+        observed[role] = _source(run) | dict(
+            energy_summary=data["energy_summary"], parser_blockers=data["parser_blockers"],
+            convergence=data["convergence_summary"], endpoint_frame=data["outcar_summary"].get("endpoint_frame"),
+        )
+    covered = observed["slab_adsorbate"]
+    partition = dict(status="not_declared")
+    if indices := arguments.get("substrate_indices_1based"):
+        partition = dict(status="unverified", substrate_indices_1based=indices)
+        issues = covered["parser_blockers"]
+        count = sum(covered["counts"])
+        if (0 < len(indices) < count and max(indices) <= count
+                and not any("mismatch" in key or "structure_incomplete" in key for key in issues)):
+            # Use the parsed group counts, not element-specific guesses or the final contact list.
+            selected = set(indices)
+            slab, extra = Counter(), Counter()
+            i = 0
+            for symbol, n in zip(covered["species"], covered["counts"], strict=True):
+                matches = sum(i < j <= i + n for j in selected)
+                slab[symbol] += matches
+                extra[symbol] += n - matches
+                i += n
+            partition.update(status="declared_rows_only", substrate_atoms=dict(+slab),
+                             remaining_atoms=dict(+extra))
+    missing = [role for role in roles if role not in observed]
+    return dict(
+        status="review", task_id=arguments["task_id"], tool="vasp_real_adsorption_qualify",
+        reference_review_only=True, observations=observed, covered_partition=partition,
+        missing_for_absolute=missing, adsorption_energy_ev=None,
+        supplied_without_energy=[role for role, row in observed.items() if row["energy_ev"] is None],
+        declared_basis={k: arguments[k] for k in ("reference_state_ref", "method_profile_ref",
+                        "structure_package_ref", "isolated_reference_units") if k in arguments},
+        next_check="Search existing records first. Confirm the matching clean cell, geometry protocol, "
+                   "method and sampling. Specify the reservoir, spin and balanced coefficient; "
+                   "atom counts alone do not determine reference species. Reuse compatible records "
+                   "before considering missing calculations.",
+        scope="Raw per-cell observations, not a site assignment or reference validation. The three-run "
+              "route uses covered - clean - n isolated with positive integer n, electronic TOTEN or "
+              "e_fr_energy only. Do not mix sigma->0 or entropy-free values, round fractional coefficients "
+              "or infer thermochemical free energies. Missing roles mean not supplied, not absent on disk.",
+        publication_ready=False, can_promote_to_success=False, can_promote_to_claim_evidence=False,
+    )
+
+
 def compare_configurations(arguments: JsonDict) -> JsonDict:
     """Pair covered cells directly. Neither a missing nor an unused reference is zero."""
     from chem_compute_vasp.adsorption_method import adsorption_method_review

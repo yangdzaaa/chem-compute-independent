@@ -804,6 +804,10 @@ Task-family additions:
 | `soc` | `LSORBIT`, `SAXIS`, `MAGMOM`, `GGA_COMPAT` |
 | `hybrid` | `LHFCALC`, `HFSCREEN`, `AEXX`, `ALGO`, `TIME` |
 
+### 只有一个覆盖态：还缺哪些吸附能参照？
+
+用 `vasp_real_adsorption_qualify`，给 `task_id`、`reference_review_only=true` 和单个 `slab_adsorbate` 对象（`run_label="slab_adsorbate"`、`task_id`、`output_directory`），可附已有参照目录，不填占位路径。先查 `observations` 的 `parser_blockers`、`endpoint_frame`、`energy_summary`；覆盖态整胞能量不是吸附能，末帧对应也不证明吸附位点。仅按已知分区给 `substrate_indices_1based`，`remaining_atoms` 仅是余下行的计量。先在已有记录中找 `missing_for_absolute` 的角色；已给目录但缺能量看 `supplied_without_energy`。核对相同基底、约束与弛豫口径、方法、采样和能量定义，明确来源、系数和自旋后再考虑是否缺计算。例如单个吸附 O 相对孤立 O 或相对 ½ O₂ 是不同问题；后者不能把 ½ 四舍五入或当作一整个 O₂ 传给下述整数份数入口。
+
 ### 只有两个覆盖结构目录：构型能差与位点复核
 
 先分清要的是整胞能量高低、末态位点还是绝对吸附能。若只知道目录，先用 `vasp_parse_outcar_summary` 逐份读 OUTCAR；向用户确认共同基底、同一吸附物及份数、吸附面数、覆盖度、周期轴和计算方法。已有项目记录优先复用 `vasp_adsorption_run` 的执行依据、原子数、结构和输出哈希；不要用现算摘要冒充旧记录。

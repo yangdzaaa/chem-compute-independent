@@ -124,6 +124,10 @@ def vasp_real_adsorption_qualify(arguments: JsonDict) -> JsonDict:
     """Bridge the real-output parser and adsorption qualification into MCP."""
 
     try:
+        if arguments.get("reference_review_only") is True:
+            from servers.vasp_adsorption_comparison import review_references
+
+            return review_references(arguments)
         if arguments.get("configuration_only") is True:
             from servers.vasp_adsorption_comparison import compare_configurations
 

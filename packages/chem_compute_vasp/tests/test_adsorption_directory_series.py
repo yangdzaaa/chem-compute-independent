@@ -895,3 +895,28 @@ def test_covered_pair_without_bare_or_gas_is_not_absolute_adsorption(tmp_path):
     xml.write_text(xml.read_text().replace("<modeling>", '<modeling><kpoints><generation param="Gamma">'
                                            '<v name="divisions">4 4 1</v></generation></kpoints>'))
     assert "changed_kpoints_generation" in pair()["blockers"]
+
+
+def test_explicit_reference_review_does_not_subtract_or_assume_an_isolated_unit(tmp_path):
+    args = _inputs(tmp_path)
+    req = dict(task_id="inventory", slab_adsorbate=args["slab_adsorbate"], reference_review_only=True)
+    only = _call(req)
+    assert only["missing_for_absolute"] == ["clean_slab", "isolated_adsorbate"]
+    assert not only["declared_basis"] and only["covered_partition"]["status"] == "not_declared"
+    covered = only["observations"]["slab_adsorbate"]
+    assert covered["energy_ev"] == -13.8 and covered["energy_source"] == "OUTCAR.TOTEN"
+    assert only["adsorption_energy_ev"] is None
+    partial = _call(dict(req, clean_slab=args["clean_slab"], substrate_indices_1based=[1]))
+    assert partial["missing_for_absolute"] == ["isolated_adsorbate"]
+    assert partial["covered_partition"]["remaining_atoms"] == {"C": 2}
+    assert partial["covered_partition"]["substrate_atoms"] == {"Pt": 1}
+    all_runs = _call(dict(args, reference_review_only=True, isolated_reference_units=2))
+    assert not all_runs["missing_for_absolute"] and all_runs["adsorption_energy_ev"] is None
+    assert not all_runs["can_promote_to_success"]
+    unfinished = _write_run(tmp_path, "unfinished", -14.1, converged=False)
+    candidate = dict(args["slab_adsorbate"], output_directory=str(unfinished))
+    row = _call(dict(req, slab_adsorbate=candidate, substrate_indices_1based=[1]))
+    assert row["covered_partition"]["status"] == "unverified"
+    assert row["observations"]["slab_adsorbate"]["energy_ev"] == -14.1
+    assert not row["observations"]["slab_adsorbate"]["convergence"]["ionic_converged"]
+    assert row["observations"]["slab_adsorbate"]["parser_blockers"]
