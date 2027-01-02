@@ -116,5 +116,14 @@ def test_mixed_single_points_and_outstanding_retry(tmp_path: Path) -> None:
         resumed = resume(again["receipt"])["value"]["plan_inputs"]
         assert resumed["previous_plans"] == [first, queued, again["receipt"]]
         assert ml(dict(resumed, budget=budget))["manifest"]["planned_cost"] == 0
+        for role, pin in (("segments", segment), ("known_labels", pending["receipt"]), ("previous_plans", queued)):
+            path = Path(pin["path"])
+            saved = path.read_bytes()
+            path.unlink()
+            missing = resume(again["receipt"])
+            assert missing["code"] == "mlp_source_file_required"
+            assert missing["detail"] == dict(role=role, expected=pin)
+            path.write_bytes(saved)
+        assert resume(again["receipt"])["value"]["plan_inputs"] == resumed
         Path(queued["path"]).write_bytes(b"replaced")
         assert resume(again["receipt"])["code"] == "mlp_source_digest_mismatch"

@@ -576,17 +576,18 @@ def _invalid_constant(value):
     raise MlpError("nonfinite_mlp_json", value)
 
 
-def _read_ref(project, scope, reference, *, max_bytes=MAX_ARTIFACT_BYTES):
+def _read_ref(project, scope, reference, *, max_bytes=MAX_ARTIFACT_BYTES, resume_role=None):
+    dependency = dict(role=resume_role, expected=reference.model_dump(mode="json")) if resume_role else None
     try:
         path = worker_local_input(reference.path, project_root=project, artifact_read_root=scope)
     except ValueError as exc:
         if str(exc) == "explicit_existing_local_file_required":
-            raise MlpError("mlp_source_file_required") from exc
+            raise MlpError("mlp_source_file_required", dependency) from exc
         raise
     with PinnedOutputDirectory(path.parent) as directory:
         raw, _ = directory.read_bytes(path.name, max_bytes=max_bytes)
     if _file_sha(raw) != reference.sha256:
-        raise MlpError("mlp_source_digest_mismatch", path.name)
+        raise MlpError("mlp_source_digest_mismatch", dependency or path.name)
     return raw
 
 
@@ -1307,11 +1308,16 @@ def _lock_output(directory, request_sha, *, shared_artifacts):
     raise MlpError("mlp_output_busy")
 
 
-def _read_sources(project, scope, operation):
+def _read_sources(project, scope, operation, *, relabel_resume=False):
     sources = {}
     remaining_bytes = MAX_ARTIFACT_BYTES
     for ref in dict.fromkeys(_source_refs(operation)):
-        source = _read_ref(project, scope, ref, max_bytes=remaining_bytes)
+        role = None
+        if relabel_resume:
+            role = next((field for field in ("segments", "previous_plans", "known_labels", "known_datasets",
+                                             "neb_paths", "scoring_sources") if ref in getattr(operation, field)),
+                        "other_plan_dependency")
+        source = _read_ref(project, scope, ref, max_bytes=remaining_bytes, resume_role=role)
         remaining_bytes -= len(source)
         sources[ref] = source
     return sources
@@ -2277,7 +2283,7 @@ def _relabel_resume(project, scope, receipt, envelope, result):
             raise MlpError("mlp_relabel_history_unavailable")
         feedback = receipt
         plan_ref = FileRef.model_validate(envelope["feedback_plan"])
-        envelope = _decode(_read_ref(project, scope, plan_ref))
+        envelope = _decode(_read_ref(project, scope, plan_ref, resume_role="feedback_plan"))
         parent = _result_envelope(envelope, "plan_relabel")
         if digest(parent["manifest"]) != result.get("feedback_manifest_sha256"):
             raise MlpError("aimd_previous_feedback_plan_mismatch")
@@ -2302,7 +2308,7 @@ def _relabel_resume(project, scope, receipt, envelope, result):
     # Check pins and existing request bounds before suggesting the handoff;
     # do not silently drop reservations to fit the history window.
     next_plan = PlanOperation.model_validate(inputs)
-    _read_sources(project, scope, next_plan)
+    _read_sources(project, scope, next_plan, relabel_resume=True)
     inputs.pop("budget")
     return {
         "plan_inputs": inputs,
