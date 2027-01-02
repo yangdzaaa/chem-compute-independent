@@ -748,3 +748,32 @@ def test_static_spin_candidates_separate_seed_values_from_restart_controls(tmp_p
         review = local_compute(child, "vasp_validate_input_set", expected_collinear_moments_mu_b=candidate["moments_mu_b"])
         assert review["input_settings"]["collinear_seed_matches"]
         assert "conflicting_spin_start_tags" in review["warnings"]
+
+
+def test_terminal_cell_change_needs_same_segment_effective_isif(tmp_path, compute):
+    from .test_relaxation_progress import CELL
+
+    run_files(tmp_path, [.4, .01])
+    incar = tmp_path / "INCAR"
+    incar.unlink()
+    (tmp_path / "CONTCAR").write_text(POSCAR.replace("5 0 0", "6 0 0"))
+    path = tmp_path / "OUTCAR"
+    before, _, after = path.read_text().rpartition(" POSITION")
+    changed = before + CELL.replace("5 0 0", "6 0 0") + " POSITION" + after
+    native = " ISIF = 3 stress and relaxation\n"
+
+    def review(record, log=changed):
+        path.write_text(log.replace("IBRION = 2\n", "IBRION = 2 ionic relax\n" + record))
+        return compute(tmp_path, "vasp_diagnose_convergence")["terminal_geometry_review"]
+
+    output_only = review(native)
+    assert output_only["status"] == "matched"
+    assert output_only["cell_policy"] == {"declared_isif": None, "outcar_segment_isif": "3"}
+    assert "relaxation_final_outcar_cell_missing" in review(native, before + " POSITION" + after)["blockers"]
+    incar.write_text("IBRION=2\nISIF=3\n")
+    assert review(native)["status"] == "matched"
+    stale = review(native.replace("3", "2"))
+    assert {"effective_setting_mismatch:ISIF", "structure_cell_changed"} <= set(stale["blockers"])
+    for ambiguous in ("", "ISIF = 3\n", native * 2):
+        assert "relaxation_cell_policy_unverified" in review(ambiguous)["blockers"]
+    assert review(native, changed * 2) is None

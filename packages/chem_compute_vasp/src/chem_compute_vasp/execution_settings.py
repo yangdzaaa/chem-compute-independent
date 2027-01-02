@@ -90,6 +90,7 @@ class OutcarSettings:
         self.prior_parameters: dict[str, list[str]] = {}
         self.in_echo = False
         self.short_metagga_field = False
+        self.unique_native_isif = False
 
     def consume(self, block: str) -> None:
         # scan_text_log supplies whole lines, even when a run spans blocks.
@@ -102,6 +103,7 @@ class OutcarSettings:
                 self.parameters.clear()
                 self.prior_echo.clear()
                 self.prior_parameters.clear()
+                self.unique_native_isif = False
                 self.short_metagga_field = False
                 self.in_echo = False
                 continue
@@ -138,6 +140,11 @@ class OutcarSettings:
             if self.in_echo:
                 remember_setting(self.echo, self.prior_echo, key, value)
             else:
+                if key == "ISIF":
+                    # A lone bare assignment may be an input echo from a partial log.
+                    self.unique_native_isif = key not in self.parameters and bool(
+                        re.fullmatch(r"\s*ISIF\s*=\s*[0-8]\s+stress and relaxation\s*", line)
+                    )
                 if key == "METAGGA":
                     self.short_metagga_field = (
                         key not in self.parameters and _METAGGA_FIELD.fullmatch(line) is not None

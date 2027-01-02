@@ -581,6 +581,9 @@ def vasp_diagnose_convergence(arguments: JsonDict, *, observe_outcar: Callable[[
     stderr_summary = parse_vasp_stderr(err_path) if err_path.is_file() else None
     contcar_summary = None
     structure_issues = ["outcar_poscar_species_mismatch"] if (outcar or {}).get("species_conflict") else []
+    check = check_executed_method(
+        incar or None, log, (outcar or {}).get("ionic_settings") or {}, duplicate_keys=duplicate_keys,
+    )
     geometry_review = None
     terminal_frame = (outcar or {}).pop("_terminal_frame", None) or (outcar or {}).get("final_ionic_step")
     if contcar_path.is_file():
@@ -592,7 +595,9 @@ def vasp_diagnose_convergence(arguments: JsonDict, *, observe_outcar: Callable[[
         original = poscar.read_text(encoding="utf-8", errors="replace") if poscar.is_file() else None
         structure_issues.extend(collected_structure_issues(text, original))
         if outcar and terminal_frame and original and not structure_issues:
-            geometry_review = terminal_geometry_review(outcar, terminal_frame, incar, original, text)
+            geometry_review = terminal_geometry_review(
+                outcar, terminal_frame, incar, original, text, log=log, method_check=check,
+            )
             if geometry_review:
                 geometry_review["contcar_sha256"] = hashlib.sha256(raw_contcar).hexdigest()
                 structure_issues.extend(geometry_review["blockers"])
@@ -630,9 +635,6 @@ def vasp_diagnose_convergence(arguments: JsonDict, *, observe_outcar: Callable[[
         oszicar_summary=oszicar or {},
         outcar_summary=outcar or {},
         observed_settings=log,
-    )
-    check = check_executed_method(
-        incar or None, log, (outcar or {}).get("ionic_settings") or {}, duplicate_keys=duplicate_keys,
     )
     conflicts = check["conflicts"] if incar else []
     if not incar and not frequency_task and log.parameters.get("IBRION") in {"1", "2", "3"}:

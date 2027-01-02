@@ -982,7 +982,8 @@ def _check_relaxation_geometry(
 
 
 def terminal_geometry_review(
-    outcar: JsonDict, step: JsonDict, incar: dict[str, str], original: str, final: str
+    outcar: JsonDict, step: JsonDict, incar: dict[str, str], original: str, final: str,
+    *, log: OutcarSettings, method_check: JsonDict,
 ) -> JsonDict | None:
     """Only a terminal ionic stop ties CONTCAR to the evaluated force table.
 
@@ -1004,12 +1005,30 @@ def terminal_geometry_review(
     ):
         return None
     frame = dict(step)
+    health = outcar.get("trajectory_health") or {}
+    segments = health.get("segments") or []
+    # INCAR can have been replaced since the run. Only a native parameter
+    # bound to the evaluated segment can explain a change of lattice.
+    observed = log.parameters.get("ISIF") if (
+        log.unique_native_isif and outcar.get("run_header_count") == 1 and not unnumbered
+        and len(segments) == 1 and health.get("current_segment_has_frames")
+        and not segments[0].get("discontinuities")
+        and segments[0]["parameters"].get("ISIF") == log.parameters.get("ISIF")
+    ) else None
+    conflict = any(row["tag"] == "ISIF" for row in method_check["conflicts"])
     try:
-        variable = variable_cell(incar)
+        variable = observed is not None and variable_cell(log.parameters)
+        require_frame_cell = variable or (observed is None and variable_cell(incar))
+        if require_frame_cell and not frame.get("cell_from_force_iteration"):
+            frame["cell_ang"] = None
         issues = compare_geometry_text(original, final, {}, allow_cell_change=variable)["blockers"]
-        issues.extend(_check_relaxation_geometry(frame, original, final, allow_cell_change=variable))
+        issues.extend(_check_relaxation_geometry(frame, original, final, allow_cell_change=require_frame_cell))
     except (ValueError, IndexError, KeyError, OSError, RuntimeError, StopIteration, TypeError, ArithmeticError):
         issues = ["relaxation_final_force_geometry_unavailable"]
+    if conflict:
+        issues.append("effective_setting_mismatch:ISIF")
+    if observed is None and "structure_cell_changed" in issues:
+        issues.append("relaxation_cell_policy_unverified")
     if (unnumbered or optimizer is None) and not any(
         b in {"relaxation_final_force_geometry_mismatch", "relaxation_final_force_cell_mismatch"}
         for b in issues
@@ -1018,6 +1037,7 @@ def terminal_geometry_review(
     return {
         "status": "needs_review" if issues else "matched",
         "blockers": issues,
+        "cell_policy": {"declared_isif": incar.get("ISIF"), "outcar_segment_isif": observed},
         **{key: frame.get(key) for key in (
             "ionic_iteration", "force_table_line", "cell_source", "position_tolerance_ang",
             "max_position_delta_ang", "max_position_delta_atom_1based",

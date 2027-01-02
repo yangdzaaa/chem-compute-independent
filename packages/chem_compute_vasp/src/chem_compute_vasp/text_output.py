@@ -835,7 +835,10 @@ def outcar_collector(
         if (step and (health_options or {}).get("_review_terminal_geometry")
                 and structure_text and forces.mask and not forces.mask_warning and not all(map(all, forces.mask))
                 and step["force_table_complete"] and step["force_table_is_final"]
-                and (not require_observed_lattice or step["cell_from_force_iteration"])
+                and (step["cell_from_force_iteration"] or not (
+                    require_observed_lattice or forces.require_frame_lattice
+                    or (health is not None and health.params.get("ISIF") in {"3", "4", "5", "6", "7", "8"})
+                ))
                 and (atom := _fixed_coordinate_conflict(step, structure_text, forces.mask))):
             summary["fixed_coordinate_conflict_atom_1based"] = atom
         if relaxation is not None and capture_initial_geometry:

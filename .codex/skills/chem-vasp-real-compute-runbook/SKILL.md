@@ -504,6 +504,8 @@ ISIF 3–8 允许晶胞形状或体积变化，监控按末态晶胞核对冻结
 
 普通弛豫明确按离子精度停机后，看 `diagnosis.terminal_geometry_review`。它按周期等价位置核对末次力表与 CONTCAR，并报告最大偏差（Å）、原子序号（从 1 起）和力表行号。`recovery_evidence.contcar_structure_and_constraints_valid` 只说明结构文件与初始约束核对通过，不保证它属于末次力表。若数值已收敛但末态不符，`restart_eligible=false`，先重收同一作业的文件，不能拿该 CONTCAR 续算。返回 null 表示未核对，不能当作通过。中断或耗尽 NSW 时，CONTCAR 可能是尚未计算的新试探步。
 
+若晶胞改变，核对同一报告的 `cell_policy.declared_isif`（INCAR）和 `outcar_segment_isif`（该段 OUTCAR 有效参数）。只有可定位的单段变胞设置和同一步晶格才允许按变胞复核；null 不是默认定胞。若设置矛盾或缺证，先查原始日志。选择性固定针对晶格方向，晶胞改变时固定分数坐标也可能出现笛卡尔位移；几何核对不证明应力已收敛。
+
 从本地弛豫末态准备静态单点时，可以请求一个绑定结构字节的推荐调用：
 
 ```json mcp=vasp_recovery_advice case=relax_static_selection
