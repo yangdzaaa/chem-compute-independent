@@ -455,19 +455,19 @@ def validate_vasp_input_identity_manifest(
     actual_hashes = summary_dict(actual_manifest.get("file_hashes"))
     for name in ("POSCAR", "POTCAR", "INCAR", "KPOINTS"):
         expected_hash = optional_string(expected_hashes.get(name))
-        if expected_hash and expected_hash != optional_string(actual_hashes.get(name)):
-            blockers.append(f"{name.lower()}_hash_mismatch")
+        actual_hash = optional_string(actual_hashes.get(name))
+        if expected_hash and expected_hash != actual_hash:
+            blockers.append(f"{name.lower()}_hash_mismatch" if actual_hash else f"{name.lower()}_hash_unavailable")
     if expected_manifest.get("require_kspacing") and not actual_manifest.get("require_kspacing"):
         blockers.append("incar_kspacing_no_longer_verified")
     expected_structure = optional_string(expected_manifest.get("structure_identity_sha256"))
-    if expected_structure and expected_structure != optional_string(
-        actual_manifest.get("structure_identity_sha256")
-    ):
-        blockers.append("structure_identity_mismatch")
+    actual_structure = optional_string(actual_manifest.get("structure_identity_sha256"))
+    if expected_structure and expected_structure != actual_structure:
+        blockers.append("structure_identity_mismatch" if actual_structure else "structure_identity_unavailable")
     expected_order = [str(item) for item in expected_manifest.get("species_order") or []]
     actual_order = [str(item) for item in actual_manifest.get("species_order") or []]
     if expected_order and expected_order != actual_order:
-        blockers.append("species_order_mismatch")
+        blockers.append("species_order_mismatch" if actual_order else "species_order_unavailable")
     expected_family = optional_string(expected_manifest.get("potential_family"))
     actual_family = optional_string(actual_manifest.get("potential_family"))
     if expected_family:

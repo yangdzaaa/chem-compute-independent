@@ -34,6 +34,35 @@ def vasp_acceptance_by_family(arguments: JsonDict) -> JsonDict:
         runbook=arguments.get("runbook"),
     )
     parser_result = parse_family_output(family, workdir, arguments.get("runbook"))
+    if family in {"relax", "slab", "adsorption"}:
+        # POSCAR and CONTCAR can both carry the same replacement mask. Local
+        # force diagnostics remain readable but do not attest to the original input.
+        from servers.vasp_input_contracts import validate_vasp_input_identity_manifest
+
+        bundle = arguments.get("input_bundle_summary") or {}
+        review = {"status": "not_requested", "blockers": []}
+        if "input_identity_manifest" in bundle:
+            published = bundle["input_identity_manifest"]
+            current = (parser_result.get("input_summary") or {}).get("input_manifest")
+            if not isinstance(published, dict) or not published.get("structure_identity_sha256"):
+                review = {"status": "BLOCK", "blockers": ["published_structure_identity_unavailable"]}
+            elif not current:
+                review = {"status": "BLOCK", "blockers": ["current_input_manifest_unavailable"]}
+            else:
+                review = validate_vasp_input_identity_manifest(
+                    expected_manifest=published, actual_manifest=current, workdir=workdir, task_family=family,
+                )
+                # The local parser's manifest may be family-neutral. Show the
+                # POSCAR byte identities separately from the two envelope hashes.
+                review.update(
+                    expected_poscar_sha256=published["structure_identity_sha256"],
+                    actual_poscar_sha256=current.get("structure_identity_sha256"),
+                    actual_manifest_task_family=current.get("task_family"),
+                )
+            if review["status"] != "PASS":
+                result_qualification["status"] = "BLOCK"
+                result_qualification["blockers"].extend(review["blockers"])
+        result_qualification["published_input_check"] = review
     postprocess = build_postprocess_route(workdir, family)
     task_readiness_audit = vasp_task_readiness_audit(
         {
