@@ -565,7 +565,15 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         and re.search(r"(?:这[个条]?|预期的?|目标|同一[个条]?)反应(?!物)|\b(?:this|same|target|intended) reaction\b", question)
         and not _new_quantum_run_requested(question)
     )
-    irc = candidate_gap or reaction_identity or ("transition_state_irc" in plan.research_task_kinds and re.search(
+    saddle_review = (
+        "transition_state_irc" in plan.research_task_kinds
+        and (candidate_sources is None or (isinstance(candidate_sources, dict) and len(candidate_sources) == 1))
+        and re.search(r"过渡态|\btransition[- ]state\b", question)
+        and re.search(r"确认|核实|验证|是不是|对不对|成键|断键|虚频|\b(?:confirm|verify|intended|correct)\b", question)
+        and not re.search(r"内禀反应坐标|路径|端点|两端|扫描|\b(?:irc|endpoints?|scan)\b", question)
+        and not _new_quantum_run_requested(question)
+    )
+    irc = saddle_review or candidate_gap or reaction_identity or ("transition_state_irc" in plan.research_task_kinds and re.search(
         r"连[接的到着]|通向|端点|两端|终点|哪.+产物|\b(?:connects?|endpoints?|leads? to)\b", question,
     ))
     transfer = "fixed_geometry_review" in plan.research_task_kinds
@@ -912,7 +920,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
             continue
         if gas_to_water or (peak_check and unspecified_shift):
             return None
-        if imaginary:
+        if imaginary or saddle_review:
             source = dict(engine=engine, path=path, include_evidence=True,
                           level="SCF" if engine == "gaussian" else "FINAL")
             return {
@@ -922,6 +930,13 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                     "sources": [source], "imaginary_review": True,
                 }},
                 "next_action": (
+                    "执行 summary_request,核实目标任务段、同一末帧、约束、优化收敛和完整频率。"
+                    "看 rows[0].imaginary_review.negative_count,只有一支虚频仍只是候选。"
+                    "对每支 modes 的 vibration_request 设置 parameters.frame_count=4,核实原子映射后比较 "
+                    "frames[1] 与 frames[3] 中预期成断键的距离变化。正负号可互换,不能只看主运动原子。"
+                    "缺位移先找同源模式;缺目标先确认反应物、产物和预期键变化。"
+                    "还需同一过渡态出发的双向 IRC、两端优化及极小值频率与目标结构匹配,不能据此认定连接性。"
+                    if saddle_review else
                     "执行 summary_request,核对任务段、最终几何、约束和优化收敛。查看 rows[0].imaginary_review.modes "
                     "的 leading_atoms 和 vibration_request,缺位移先找对应的振动数据,不按固定频率阈值判真伪。"
                     "若目标是极小值,整体平移或转动为主时先复核数值精度、积分网格和 Hessian;柔性扭转也可能是真实负曲率。"

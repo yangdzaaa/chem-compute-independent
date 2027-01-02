@@ -11793,3 +11793,49 @@ def test_archived_media_directories_recover_gas_frames_without_xyz(analysis):
     assert call(**template)["blockers"] == ["pyscf_single_point_revision_mismatch"]
     (root / "phase-a/extra.log").write_bytes(first.read_bytes())
     assert not ask(dirs) and not ask(dict(a="../phase-a", b="phase-b"))
+
+
+def test_research_candidate_saddle_review_checks_direction_before_connectivity(analysis):
+    from packages.chem_compute_gaussian.tests.test_linked_irc_gate import (
+        END,
+        ENERGY,
+        MODES,
+        STATE,
+        STATIONARY,
+        TABLE,
+        frame,
+    )
+
+    root, call = analysis
+    log = root / "transfer-candidate.log"
+    header = (" #p HF/STO-3G Opt=(TS,CalcFC) Freq\n -----\n" + STATE + frame(1.4) + ENERGY
+              + " Step number 1\n" + TABLE + STATIONARY)
+    log.write_text(header + MODES + END)
+    plan = call(tool="chem_compute_research_orchestrate", execute=True,
+                research_question="这条反应的过渡态算出来了,怎么确认是想要的那个?",
+                available_resources={"log_path": log.name})
+    assert not plan["side_effects_executed"] and not plan["plan"]["steps"]
+    route = plan["analysis_handoff"]
+    assert "双向 IRC" in route["next_action"] and "预期成断键" in route["next_action"]
+
+    def diagnose(modes):
+        log.write_text(header + modes + END)
+        row, = call(**route["summary_request"])["rows"]
+        review = row["imaginary_review"]
+        assert not review["scientifically_qualified"]
+        return review
+
+    def motion(review):
+        assert review["negative_count"] == 1
+        mode, = review["modes"]
+        assert mode["frequency_cm1"] == -100 and mode["leading_atoms"][0]["source_atom_index"] == 2
+        request = mode["vibration_request"]
+        request["parameters"].update(frame_count=4, amplitude_angstrom=.05)
+        frames = call(**request)["frames"]
+        return [math.dist(frames[1][i], frames[1][2]) - math.dist(frames[3][i], frames[3][2]) for i in (0, 1)]
+
+    a, b = motion(diagnose(MODES))
+    assert a*b < 0  # Hydrogen transfer: one bond shortens while the other lengthens.
+    a, b = motion(diagnose(MODES.replace("1.00   0.00   0.00", "0.00   1.00   0.00", 1)))
+    assert a*b > 0  # Same leading atom and imaginary frequency, different direction.
+    assert diagnose(MODES.replace("200.00", "-200.00"))["negative_count"] == 2
