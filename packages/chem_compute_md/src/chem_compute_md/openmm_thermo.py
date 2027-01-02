@@ -44,7 +44,23 @@ def production_digest(
     return _digest([temperature, manifests, float(total_mass_da)])
 
 
-def thermo_inputs(output: Path, runs: list[JsonDict]) -> JsonDict:
+def extension_parent(identity: JsonDict, initial: str, segments: list[JsonDict]) -> JsonDict:
+    """The immutable source prefix of a single-segment branch, independent of its location."""
+    step = segments[-1]["end_step"]
+    return dict(
+        seed=identity["seed"],
+        step=step,
+        checkpoint_sha256=segments[-1]["files"]["state.chk"],
+        manifest_sha256=_manifest(identity, initial, segments),
+        target_step=step + identity["protocol"]["segment_steps"],
+        first_new_step=step + identity["protocol"]["output_stride"],
+        independent_replica=False,
+    )
+
+
+def thermo_inputs(
+    output: Path, runs: list[JsonDict], *, parent_output: Path | None = None,
+) -> JsonDict:
     """One small receipt for one complete, unbiased simulation ensemble."""
     temperature = runs[0]["temperature"]
     seeds = [run["seed"] for run in runs]
@@ -62,6 +78,7 @@ def thermo_inputs(output: Path, runs: list[JsonDict]) -> JsonDict:
         column="temperature_k" if temperature["degrees_of_freedom"] > 0 else "potential_kj_mol",
         openmm_production=dict(
             seeds=seeds,
+            **({"parent_output_dir": str(parent_output)} if parent_output is not None else {}),
             temperature=temperature,
             **({"total_mass_da": mass} if mass is not None else {}),
             manifest_sha256=production_digest(temperature, manifests, mass),
@@ -74,11 +91,13 @@ def _read_series(
     seed: int,
     *,
     recorded_trr: list[str | None] | None = None,
+    parent_file: Callable[[str], Path] | None = None,
 ) -> tuple[str, OpenMMProtocol, list[list[float]], list[str], JsonDict]:
     from .openmm_run import OpenMMProtocol, _check_time
 
     base = f"seed-{seed}"
-    warmup = json.loads(file(f"{base}/equilibrated/record.json").read_bytes())
+    original = parent_file if parent_file is not None else file
+    warmup = json.loads(original(f"{base}/equilibrated/record.json").read_bytes())
     identity = warmup["identity"]
     if identity["seed"] != seed or "distance_umbrella" in identity:
         raise ValueError("expected unbiased OpenMM production seed")
@@ -89,11 +108,14 @@ def _read_series(
         raise ValueError("unexpected OpenMM equilibration interval")
     parent = initial = warmup["files"]["state.chk"]
     segments, rows, hashes = [], [], []
-    for offset in range(0, protocol.production_steps, protocol.segment_steps):
+    extra = protocol.segment_steps if parent_file is not None else 0
+    for offset in range(0, protocol.production_steps + extra, protocol.segment_steps):
+        appended = offset == protocol.production_steps
+        segment_file = file if appended else original
         begin = start + offset
         end = begin + protocol.segment_steps
         segment = f"{base}/production-{end:09}"
-        record = json.loads(file(f"{segment}/record.json").read_bytes())
+        record = json.loads(segment_file(f"{segment}/record.json").read_bytes())
         if (
             record["identity"] != identity
             or record["start_step"] != begin
@@ -101,11 +123,17 @@ def _read_series(
             or record.get("parent_checkpoint_sha256") != parent
         ):
             raise ValueError(f"OpenMM production record mismatch at {segment}")
+        if appended and (
+            protocol.record_current
+            or record.get("extension_parent") != extension_parent(identity, initial, segments)
+            or record.get("context_restarted") is not True
+        ):
+            raise ValueError("OpenMM extension does not match the supplied parent production")
         segments.append(record)
         if recorded_trr is not None:
             recorded_trr.append(record["files"].get("trajectory.trr"))
         parent = record["files"]["state.chk"]
-        data = file(f"{segment}/thermo.tsv").read_bytes()
+        data = segment_file(f"{segment}/thermo.tsv").read_bytes()
         digest = hashlib.sha256(data).hexdigest()
         if record["files"]["thermo.tsv"] != digest:
             raise ValueError(f"OpenMM thermo.tsv digest mismatch at {segment}")
@@ -139,6 +167,7 @@ def summarize(
     start_ps: float = 0,
     *,
     destination: Path | None = None,
+    parent_file: Callable[[str], Path] | None = None,
 ) -> JsonDict:
     import numpy as np
 
@@ -150,6 +179,10 @@ def summarize(
         raise ValueError("invalid OpenMM thermo column or absolute start time in ps")
     if not 1 <= len(seeds) <= 8 or len(set(seeds)) != len(seeds):
         raise ValueError("require distinct OpenMM production seeds")
+    if (parent_file is not None) != ("parent_output_dir" in receipt) or (
+        parent_file is not None and len(seeds) != 1
+    ):
+        raise ValueError("OpenMM extension requires one seed and its parent production directory")
     conversion = temperature["kelvin_per_kinetic_kj_mol"]
     if column == "temperature_k" and (not conversion or temperature["degrees_of_freedom"] <= 0):
         raise ValueError("kinetic temperature requires positive degrees of freedom")
@@ -163,7 +196,9 @@ def summarize(
     used: set[str] = set()
     for seed in seeds:
         recorded_trr: list[str | None] = []
-        manifest, protocol, rows, hashes, _ = _read_series(file, seed, recorded_trr=recorded_trr)
+        manifest, protocol, rows, hashes, _ = _read_series(
+            file, seed, recorded_trr=recorded_trr, parent_file=parent_file,
+        )
         if used.intersection(hashes):
             raise ValueError("OpenMM thermo segment reused between seeds")
         used.update(hashes)

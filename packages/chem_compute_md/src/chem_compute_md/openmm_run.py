@@ -824,7 +824,7 @@ def _advance(
     target = warmup_step + protocol.production_steps
     branch = {}
     if extension:
-        from .openmm_thermo import _manifest
+        from .openmm_thermo import extension_parent
 
         if missing or unchecked:
             raise ValueError("extension requires complete production with verified checkpoint parents")
@@ -833,14 +833,8 @@ def _advance(
         if set(seed_dir.glob("production-*")) != {Path(s["path"]).parent for s in segments}:
             raise ValueError("unexpected production directories after the original target")
         target += protocol.segment_steps
-        branch = dict(extension_parent=dict(
-            seed=seed,
-            step=step,
-            checkpoint_sha256=parent,
-            manifest_sha256=_manifest(identity, warmup_record["files"]["state.chk"], segments),
-            target_step=target,
-            first_new_step=step + protocol.output_stride,
-            independent_replica=False,
+        branch = dict(extension_parent=extension_parent(
+            identity, warmup_record["files"]["state.chk"], segments,
         ))
         destination = extension["output"]
         seed_dir = destination / seed_dir.name
@@ -1274,16 +1268,19 @@ def run_openmm(arguments):
         result["initial_velocities"] = "Checkpoint continuation; no velocity initialization."
         result["next_action"] = (
             "One extra segment verified. Use replicas[0].interface_inputs once for the "
-            "combined trajectory, not independent replicas. Check new thermo_path separately; "
-            "no combined thermo_inputs. Equilibration unassessed."
+            "combined trajectory, not independent replicas. Use thermo_inputs for all segments; "
+            "production_start_ps selects a later window. Equilibration unassessed."
             if complete else "Inspect the extension failure and its reserved directory before retrying."
         )
-    if complete and not umbrellas and not extension and all(
+    if complete and not umbrellas and all(
         row["checkpoint_chain"]["status"] == "verified_parents" for row in runs
     ):
         from chem_compute_md.openmm_thermo import thermo_inputs
 
-        result["thermo_inputs"] = thermo_inputs(output, runs)
+        result["thermo_inputs"] = (
+            thermo_inputs(extension["output"], runs, parent_output=output)
+            if extension else thermo_inputs(output, runs)
+        )
         if protocol.record_current:
             result["transport_inputs"] = dict(
                 project_root=str(output),

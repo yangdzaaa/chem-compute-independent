@@ -205,7 +205,11 @@ def test_openmm_engine_stdio(tmp_path):
             checked = await engine(extra | dict(max_segments=0))
             assert not checked["execution_performed"] and not checked["files_written"]
             assert checked["replicas"][0]["interface_inputs"] == branch["interface_inputs"]
-            assert "thermo_inputs" not in checked
+            handoff = checked["thermo_inputs"]
+            assert handoff == extended["thermo_inputs"]
+            assert handoff["path"] == str(child)
+            assert handoff["openmm_production"]["parent_output_dir"] == str(run)
+            assert handoff["openmm_production"]["seeds"] == [11]
             segments = [[s["path"] for s in row["segments"]] for row in result["replicas"]]
             whole = await engine(
                 dict(

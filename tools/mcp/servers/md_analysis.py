@@ -751,6 +751,10 @@ def tools() -> list[ToolSpec]:
                         },required=["label","path","sha256"]),
                         "description":"Compare pinned thermo report analysis.json files under path without raw data. Choose column pressure_bar, temperature_k, volume_nm3 or density_kg_m3. Retain actual windows and within-run SEM; no pooling. GROMACS seed reports retain a point per available seed and exclusions, without an ensemble mean. shared_source_with flags common recorded inputs, not sample overlap. Optional thermo_report saves summary CSV and editable scatter."},
                     "openmm_production": openmm_receipt | {
+                        "properties": {
+                            **openmm_receipt["properties"],
+                            "parent_output_dir": {"type":"string","minLength":1,"description":"For a verified single-seed extension only. The original run directory; path is the new segment directory."},
+                        },
                         "description":"Use thermo_inputs unchanged. path is the run directory. Choose column temperature_k, potential_kj_mol, kinetic_kj_mol, pressure_bar, volume_nm3 or density_kg_m3 (requires total_mass_da)."
                     },
                     "gromacs_energy":{"type":"array","minItems":1,"maxItems":32,"items":object_schema({
@@ -1846,9 +1850,15 @@ def md_analysis_energy_table(arguments: JsonDict) -> JsonDict:
         else:
             from chem_compute_md.openmm_thermo import summarize
 
+            receipt = arguments["openmm_production"]
+            parent = None
+            if "parent_output_dir" in receipt:
+                parent = _project_paths(receipt["parent_output_dir"])
+                if paths.root.is_relative_to(parent.root) or parent.root.is_relative_to(paths.root):
+                    raise ValueError("OpenMM extension requires separate parent and branch directories")
             result = summarize(
-                paths.file, arguments["openmm_production"], column, arguments.get("production_start_ps", 0),
-                destination=destination,
+                paths.file, receipt, column, arguments.get("production_start_ps", 0),
+                destination=destination, parent_file=parent.file if parent else None,
             )
         return md_boundary_payload(dict(result, readiness=readiness, path=str(path)))
     if "production_start_ps" in arguments:

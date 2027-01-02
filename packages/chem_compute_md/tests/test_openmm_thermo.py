@@ -416,7 +416,7 @@ def test_unresolved_fixed_particles_exclude_full_mass():
 
 def test_archived_production_temperature_receipt_and_rdf_clock(tmp_path, monkeypatch):
     """No engine binaries: an archive pin is not verification of TRR bytes."""
-    from chem_compute_md.openmm_thermo import FIELDS, summarize, thermo_inputs
+    from chem_compute_md.openmm_thermo import FIELDS, extension_parent, summarize, thermo_inputs
 
     monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools" / "mcp"))
     from mcp_delivery import _md_observations
@@ -427,7 +427,8 @@ def test_archived_production_temperature_receipt_and_rdf_clock(tmp_path, monkeyp
     )
     identity = dict(seed=8, protocol=protocol)
     start = dict(identity=identity, start_step=None, end_step=4, files={"state.chk": "1"*64})
-    warm = tmp_path / "seed-8/equilibrated"
+    parent = tmp_path / "original"
+    warm = parent / "seed-8/equilibrated"
     warm.mkdir(parents=True)
     (warm / "record.json").write_text(json.dumps(start))
     folder = warm.parent / "production-000000008"
@@ -441,8 +442,8 @@ def test_archived_production_temperature_receipt_and_rdf_clock(tmp_path, monkeyp
         seed=8, input_identity=identity, checkpoint_chain=dict(equilibrated_sha256="1"*64),
         segments=[segment], temperature=dict(degrees_of_freedom=2, kelvin_per_kinetic_kj_mol=2.0),
     )
-    pin = thermo_inputs(tmp_path, [run])["openmm_production"]
-    result = summarize(tmp_path.joinpath, pin, "potential_kj_mol", start_ps=0.008)
+    pin = thermo_inputs(parent, [run])["openmm_production"]
+    result = summarize(parent.joinpath, pin, "potential_kj_mol", start_ps=0.008)
     short = _md_observations("md_analysis_energy_table", result)
     single, = short["replicas"]
     assert short["unit"] == "kJ/mol" and short["mean"] == -3
@@ -460,7 +461,40 @@ def test_archived_production_temperature_receipt_and_rdf_clock(tmp_path, monkeyp
     out = _md_observations("md_analysis_interface", rdf)
     assert out["rdf_sampling"]["selected_step_range"] == single["step_range"]
     assert out["openmm_binding"]["segments_sha256"][0] != single["selected_segments"][0]["recorded_trr_sha256"]
+    # The same seed extended once: evidence remains in two independent directories.
+    child = tmp_path / "extra"
+    tail = child / "seed-8/production-000000012"
+    tail.mkdir(parents=True)
+    extra = ("\t".join(FIELDS) + "\n10\t0.010\t-2\t90\t1\t2\n12\t0.012\t-3\t95\t1\t2\n").encode()
+    (tail / "thermo.tsv").write_bytes(extra)
+    appended = dict(
+        identity=identity, start_step=8, end_step=12,
+        files={"thermo.tsv": hashlib.sha256(extra).hexdigest(), "trajectory.trr": "5"*64, "state.chk": "6"*64},
+        extension_parent=extension_parent(identity, "1"*64, [segment]),
+        context_restarted=True, parent_checkpoint_sha256="3"*64,
+    )
+    (tail / "record.json").write_text(json.dumps(appended))
+    branch = thermo_inputs(
+        child, [run | dict(segments=[segment, appended])], parent_output=parent,
+    )["openmm_production"]
+    assert branch["manifest_sha256"] != pin["manifest_sha256"]
+
+    def combined(start=0):
+        return summarize(child.joinpath, branch, "temperature_k", start, parent_file=parent.joinpath)
+
+    full = combined()
+    assert full["mean"] == 170 and full["replica_sem"] is None
+    assert full["replicas"][0]["step_range"] == [6, 12]
+    new = combined(0.010)["replicas"][0]
+    assert new["step_range"] == [10, 12] and new["mean"] == 185
+    part, = new["selected_segments"]
+    assert part["segment_index"] == 1 and part["recorded_trr_sha256"] == "5"*64
+    with pytest.raises(ValueError, match="parent production"):
+        summarize(child.joinpath, branch, "temperature_k")
+    # Altering only the original TRR pin must invalidate even a tail-only selection.
     files["trajectory.trr"] = "4"*64
     (folder / "record.json").write_text(json.dumps(segment))
     with pytest.raises(ValueError, match="manifest"):
-        summarize(tmp_path.joinpath, pin, "temperature_k")
+        summarize(parent.joinpath, pin, "temperature_k")
+    with pytest.raises(ValueError, match="extension"):
+        combined(0.010)
