@@ -1657,6 +1657,48 @@ def _collection_copy_check(root: Path, manifest: JsonDict, directory: str, remai
     }
 
 
+def _initial_collect_preview(record: JsonDict, mode: str) -> JsonDict:
+    """Preview the existing next-call scope, never infer a missing-file manifest."""
+    from chem_compute_ops.project_layout import directory_path
+
+    context = record.get("context") or {}
+    if (not record.get("job_ids") or not context.get("remote_workdir")
+            or record.get("output_identity") or record.get("output_origin") or record.get("analysis_id")
+            or record.get("retained_vasp_collection") or (record.get("operation_results") or {}).get("collect")):
+        return {}
+    call = task_recovery_card(record).get("next_call") or {}
+    args = call.get("arguments", {})
+    if (call.get("tool") != "chem_compute_project_collect" or not args.get("expected_allocation_sha256")
+            or not args.get("artifact_names")):
+        return {}
+    root = Path(record["project_root"])
+    try:
+        workdir = root / (context.get("workdir") or ".")
+        parts = workdir.relative_to(root).parts
+        if ".." in parts or "回收站" in parts:
+            raise ValueError("unsafe_workdir")
+        assert_no_reparse_path(root, workdir)
+        if 2 <= len(parts) <= 3 and parts[0] in {"03_计算", "04_分析"}:
+            local = directory_path(root, workdir)
+        else:
+            # Imported remote jobs may predate the project layout. Do not
+            # silently choose a possibly unrelated, already occupied folder.
+            local = directory_path(root, Path("03_计算") / record["task_id"], role="03_计算")
+            if local.exists():
+                raise ValueError("preview_directory_occupied")
+        if local.exists() and not local.is_dir():
+            raise ValueError("not_directory")
+    except (OSError, ValueError, RuntimeError):
+        return {"preview_blocker": "collection_directory_requires_review"}
+    return {
+        "source_rechecked": False,
+        "preview": {"tool": call["tool"], "arguments": dict(
+            args, execution_mode=mode, execute=False, parse=False, local_dir=local.relative_to(root).as_posix(),
+        )},
+        "next_step": "仅预览原任务的收集范围。未查远端或核实本地缺件; 实际收取前先核对站点、作业和目标目录。",
+    }
+
+
 def collection_repair_preview(
     record: JsonDict, card: JsonDict, mode: str, *, compare_files: bool = False, copy_dir: str | None = None,
 ) -> JsonDict:
@@ -1681,6 +1723,8 @@ def collection_repair_preview(
         return result
     if not record.get("job_ids") or not _matches_retained_collection(record):
         result = {"status": "retained_manifest_unavailable"}
+        if card["next_action"] == "collect":
+            result.update(_initial_collect_preview(record, mode))
         if (card["review"].get("collection") or {}).get("manifest") == "unavailable":
             result.update(_legacy_relaxation_files(record))
         return result

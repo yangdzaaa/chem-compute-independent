@@ -1350,3 +1350,62 @@ def test_offline_project_summary_preserves_site_and_observation_time(project, mo
     assert missing["missing_job_scope"] and not missing["live_state_verified"]
     stale = read(moved, view="results", record_ref=saved["task_record_ref"])
     assert stale["blockers"] == ["task_record_project_mismatch"] and not stale["retry_permitted"]
+
+
+def test_completed_legacy_run_has_read_only_first_collect_preview(project):
+    from chem_compute_ops.project_task_store import latest_task, save_task_event
+
+    server, base = project
+    root = Path(base["project_root"])
+    tools = server.build_tools("compute")
+
+    def invoke(name, arguments):
+        reply = server.invoke_mcp_tool("compute", name, tools, arguments, execution_mode="assist")
+        assert reply["call_status"] == "ok", reply
+        return reply["payload"]
+
+    args = dict(base, backend="remote", task_family="static", task_id="alias-4",
+                remote_workdir="/synthetic/run-4", workdir=str(root / "legacy"))
+    save_task_event(args, action="status", result=dict(
+        status="completed", job_ids=["222"], scheduler_terminal_confirmed=True,
+    ))
+    original = latest_task(args)
+    query = dict(project_root=str(root), task_id=args["task_id"], view="results")
+    first = invoke("chem_compute_project_tasks", query)["task"]
+    fields = first["review"]["collection"]["inspect_fields"]
+    assert fields == ["collection_repair"]
+
+    def read():
+        return invoke("chem_compute_project_tasks", dict(query, fields=[*fields, "next_call"]))["task"]
+
+    row = read()
+    call = row["next_call"]
+    assert call["arguments"]["execute"] and call["arguments"]["expected_allocation_sha256"]
+    repair = row["collection_repair"]
+    assert not repair["source_rechecked"] and repair["status"] == "retained_manifest_unavailable"
+    preview = repair["preview"]
+    local = "03_计算/alias-4"
+    assert preview["tool"] == call["tool"] == "chem_compute_project_collect"
+    assert preview["arguments"] == dict(
+        call["arguments"], execute=False, parse=False, local_dir=local, execution_mode="assist",
+    )
+    assert preview["arguments"]["artifact_names"] == ["OUTCAR", "vasprun.xml"]
+    planned = invoke(preview["tool"], preview["arguments"])
+    assert planned["status"] == "planned" and not planned["collect_executed"]
+    assert not planned["execute_requested"] and not planned["execution_performed"]
+    assert not (root / local).exists() and latest_task(args) == original
+
+    # A legacy path cannot silently claim an occupied directory.
+    (root / local).mkdir(parents=True)
+    assert "preview" not in read()["collection_repair"]
+    assert latest_task(args) == original
+
+    # A recorded, layout-compliant directory takes priority over the fallback.
+    folder = root / "03_计算" / "bound"
+    folder.mkdir()
+    args.update(task_id="other", workdir=str(folder))
+    save_task_event(args, action="status", result=dict(
+        status="completed", job_ids=["223"], scheduler_terminal_confirmed=True,
+    ))
+    query["task_id"] = args["task_id"]
+    assert read()["collection_repair"]["preview"]["arguments"]["local_dir"] == "03_计算/bound"

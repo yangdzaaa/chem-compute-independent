@@ -657,6 +657,9 @@ class _ProjectTaskActions:
                     }
                     if key and key not in seen_outputs and (ref := seen_files.get(file_set(record))):
                         row["result_comparison"]["matching_files_ref"] = ref
+                if (not historical and row["next_action"] == "collect" and row["engine"] == "vasp"
+                        and row["job_ids"] and not row["output_origin"] and "collection" not in row["review"]):
+                    row["review"]["collection"] = {"inspect_fields": ["collection_repair"]}
                 if (not historical and row["next_action"] in {"analyze", "review"} and row["job_ids"]
                         and record.get("retained_vasp_collection") and _store._matches_retained_collection(record)):
                     # This is a recorded receipt, not a check of today's local copy.
