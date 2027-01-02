@@ -176,6 +176,8 @@ ridge_prediction 和 ridge_direction（线性对照），training_mean_predictio
 `initial_sha256,final_sha256`（POSCAR、对应末帧 CONTCAR）、`contact_pairs_1based`（原吸附原子、基底原子对）
 和 `hydrogen_owners_1based`（原 H、归属原子对，无氢用空数组）。例如原几何锚点是第 3 个原子接触第 1 个，
 第 5 个 H 属于第 4 个 O，则这两项分别是 `[[3,1]]` 和 `[[5,4]]`。只用原有映射，不从文件名或末态倒推。
+单个 NOH/NHO 若已有起点 `structure_adsorption_preflight` 的 result JSON，可用 `initial_preflight_path` 和 `initial_preflight_sha256` **替换**两组手填原子对，保留 initial_sha256、final_sha256 和独立的末态验收回执。使用该起点原始 POSCAR 且核摘要；需要完整分区、无歧义的 adsorption.bonds（N-O 加唯一 O-H 或 N-H）和 contacts，可仅因未手填键对而为 review。其余待审或 invalid 不自动转接。按实际元素及零基索引转成一基原子对，核对末态 H 归属及表面接触。这是几何阈值检查，不证明成键、收敛或能量；不把起点报告当末态。
+
 看 `returns.rows` 的 `endpoint_checks`、`identity_conflicts` 和 `excluded_layers`。
 脱附、迁移、H 换主、缺回执或帧错配不比较原差值；保留接触但整体验收不足时仍为 `qualification_required`。
 旧表若无身份资料，只是声明型比较。只读复核不改表、不核算能量参照。

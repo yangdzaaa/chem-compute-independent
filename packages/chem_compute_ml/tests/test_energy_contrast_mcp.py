@@ -780,3 +780,33 @@ def test_opposite_budget_uses_intact_training_pairs_without_refit() -> None:
     branches["NHO"]["sample_id"] = "other-site"
     with pytest.raises(ValueError, match="branch_mismatch"):
         _contrast_completion(panel, budget)
+
+
+def test_pinned_preflight_maps_h_owner_but_is_not_a_relaxation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools/mcp"))
+    from servers.ml_reopen import contrast_endpoints
+
+    # Intentionally reorder H, N and O. Only the measured graph binds H to O.
+    start = dict(
+        status="review", problems=[], review_reasons=["adsorbate_bond_pairs_not_provided"],
+        source_poscar_sha256=digest("initial"), symbols=["Nb", "H", "N", "O"], counts=[2, 1, 1, 1],
+        atom_count=5, adsorbate_indices=[2, 3, 4], slab_indices=[0, 1], unassigned_indices=[],
+        adsorption=dict(incomplete=[], unknown_pairs=[], short=[], bonds=[[3, 4], [2, 4]], contacts=[[3, 0]]),
+    )
+    path = tmp_path / "preflight.json"
+    path.write_text(json.dumps(start))
+    sha = hashlib.sha256(path.read_bytes()).hexdigest()
+    spec = dict(
+        sample_id="n", layer="NOH", facet="111", site="atop", initial_sha256=digest("initial"),
+        final_sha256=digest("final"), initial_preflight_path=str(path), initial_preflight_sha256=sha,
+        receipt_path=str(path), expected_file_sha256=sha,
+    )
+    check = contrast_endpoints(tmp_path, [spec])["n", "NOH"]
+    assert check["hydrogen_owners_1based"] == [[3, 5]] and check["contact_pairs_1based"] == [[4, 1]]
+    assert "endpoint_frame_mismatch" in check["identity_blockers"] and not check["qualification_passed"]
+    with pytest.raises(ValueError, match="contact_or_hydrogen_mismatch"):
+        contrast_endpoints(tmp_path, [dict(spec, layer="NHO")])
+    with pytest.raises(ValueError, match="initial_frame_mismatch"):
+        contrast_endpoints(tmp_path, [dict(spec, initial_sha256=digest("other"))])

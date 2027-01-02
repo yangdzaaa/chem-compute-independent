@@ -18,6 +18,7 @@ from chem_compute_ml.sparse_multiobjective import (
 from pydantic import BaseModel, ConfigDict, Field
 
 from servers.ml_reopen import (
+    CONTRAST_H_CONTACT,
     SavedElectronic,
     SavedRegression,
     _checked_bytes,
@@ -58,7 +59,7 @@ class AdsorptionPanel(BaseModel):
     previous_panel: SavedRegression | None = None
 
 
-_H_CONTACT = {"NOH": "O", "NHO": "N"}
+_H_CONTACT = CONTRAST_H_CONTACT
 
 
 def _hydrogen_contact(key: str, obs: JsonDict, ads: JsonDict, metadata: JsonDict, cutoff: float) -> JsonDict:

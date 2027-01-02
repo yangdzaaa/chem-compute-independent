@@ -43,7 +43,10 @@ class SavedRegression(BaseModel):
     expected_file_sha256: str = Field(pattern="^[0-9a-f]{64}$")
 
 
-class ContrastEndpoint(SavedRegression):
+CONTRAST_H_CONTACT = {"NOH": "O", "NHO": "N"}
+
+
+class _EndpointPins(SavedRegression):
     """Explicit initial assignment and final-frame pin; never derive species or site from paths."""
 
     sample_id: str = Field(min_length=1)
@@ -52,8 +55,59 @@ class ContrastEndpoint(SavedRegression):
     site: str = Field(min_length=1)
     initial_sha256: str = Field(pattern="^[a-f0-9]{64}$")
     final_sha256: str = Field(pattern="^[a-f0-9]{64}$")
+
+
+class ContrastEndpoint(_EndpointPins):
     contact_pairs_1based: list[list[int]] = Field(min_length=1)
     hydrogen_owners_1based: list[list[int]]
+
+
+class PreflightEndpoint(_EndpointPins):
+    """Pin the initial structure_adsorption_preflight result separately from the final VASP assessment."""
+
+    initial_preflight_path: str = Field(min_length=1)
+    initial_preflight_sha256: str = Field(pattern="^[a-f0-9]{64}$")
+
+
+def _preflight_assignment(project: Path, entry: JsonDict) -> ContrastEndpoint:
+    """Translate the measured zero-based graph of a single NOH/NHO, never the requested bond list."""
+    ref = PreflightEndpoint.model_validate(entry)
+    start = _read_project_json(project, SavedRegression(
+        receipt_path=ref.initial_preflight_path, expected_file_sha256=ref.initial_preflight_sha256,
+    ))
+    if start.get("source_poscar_sha256") != ref.initial_sha256:
+        raise ValueError("contrast_preflight_initial_frame_mismatch")
+    graph = start.get("adsorption")
+    if (not isinstance(graph, dict) or start.get("status") not in ("ok", "review")
+            or start.get("problems") != [] or start.get("unassigned_indices") != []
+            or start.get("review_reasons") not in ([], ["adsorbate_bond_pairs_not_provided"])
+            or any(graph.get(k) != [] for k in ("incomplete", "unknown_pairs", "short"))):
+        raise ValueError("contrast_preflight_unresolved_geometry")
+    symbols, counts = start.get("symbols"), start.get("counts")
+    ads, slab = start.get("adsorbate_indices"), start.get("slab_indices")
+    if (not isinstance(symbols, list) or not isinstance(counts, list)
+            or not isinstance(ads, list) or not isinstance(slab, list)
+            or len(symbols) != len(counts) or not all(isinstance(s, str) for s in symbols)
+            or not all(type(n) is int and n > 0 for n in counts)
+            or len(ads) != 3 or not all(type(i) is int for i in ads + slab)
+            or sum(counts) != start.get("atom_count") or sum(counts) != len(ads + slab)
+            or sorted(ads + slab) != list(range(len(ads + slab)))):
+        raise ValueError("contrast_preflight_invalid_atom_map")
+    atoms = [s for s, count in zip(symbols, counts, strict=True) for _ in range(count)]
+    indices = {atoms[i]: i for i in ads}
+    if set(indices) != {"N", "O", "H"} or ref.layer not in CONTRAST_H_CONTACT:
+        raise ValueError("contrast_preflight_requires_single_NOH_or_NHO")
+    h, owner = indices["H"], indices[CONTRAST_H_CONTACT[ref.layer]]
+    bonds, contacts = graph.get("bonds"), graph.get("contacts")
+    if (not isinstance(bonds, list) or not isinstance(contacts, list) or not contacts or len(bonds) != 2
+            or not all(isinstance(p, list) and len(p) == 2 and all(type(i) is int for i in p) for p in bonds + contacts)
+            or any(i not in ads or j not in slab for i, j in contacts)
+            or {frozenset(p) for p in bonds} != {frozenset((indices["N"], indices["O"])), frozenset((h, owner))}):
+        raise ValueError("contrast_preflight_contact_or_hydrogen_mismatch")
+    return ContrastEndpoint(
+        **ref.model_dump(exclude={"initial_preflight_path", "initial_preflight_sha256"}),
+        contact_pairs_1based=[[i + 1, j + 1] for i, j in contacts], hydrogen_owners_1based=[[h + 1, owner + 1]],
+    )
 
 
 def contrast_endpoints(project: Path, entries: list[JsonDict]) -> dict[tuple[str, str], JsonDict]:
@@ -66,7 +120,8 @@ def contrast_endpoints(project: Path, entries: list[JsonDict]) -> dict[tuple[str
     checks: dict[tuple[str, str], JsonDict] = {}
     seen = set()
     for entry in entries:
-        ref = ContrastEndpoint.model_validate(entry)
+        automatic = "initial_preflight_path" in entry
+        ref = _preflight_assignment(project, entry) if automatic else ContrastEndpoint.model_validate(entry)
         key = (ref.sample_id, ref.layer)
         if key in checks or ref.final_sha256 in seen:
             raise ValueError("duplicate_contrast_endpoint_or_assignment")
@@ -103,6 +158,7 @@ def contrast_endpoints(project: Path, entries: list[JsonDict]) -> dict[tuple[str
             blockers.append("hydrogen_owner_changed_or_unverified")
         checks[key] = dict(
             **ref.model_dump(exclude={"receipt_path"}), classification=identity.get("classification"),
+            **({"initial_preflight_sha256": entry["initial_preflight_sha256"]} if automatic else {}),
             observed_initial_sha256=identity.get("reference_sha256"), observed_final_sha256=frame.get("sha256"),
             contact_state=contact.get("state"), final_contacts=contact.get("final_pairs_1based"),
             identity_blockers=blockers, assessment_blockers=record.get("blockers"),

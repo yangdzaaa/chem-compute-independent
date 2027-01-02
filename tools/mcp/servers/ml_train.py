@@ -105,6 +105,7 @@ from servers.ml_reopen import (
     ElectronicTable,
     EmtRefit,
     GroupedParity,
+    PreflightEndpoint,
     SavedElectronic,
     SavedJointRegression,
     SavedPrediction,
@@ -631,7 +632,10 @@ def tools() -> list[ToolSpec]:
                 "training-pool directions. With contrast_completion_budget check affordable_alone instead "
                 "of (not in addition to) coverage. Agreement is not validation. "
                 "For relaxed returns bind contrast_endpoints to pinned VASP assessments by sample and branch; "
-                "pass the same receipts to CSV refit. If any new branch is excluded, inspect endpoint_review; "
+                "pass the same receipts to CSV refit. For one NOH or NHO use initial_preflight_path and"
+                " initial_preflight_sha256 (saved structure_adsorption_preflight result) instead of manual"
+                " contact and H pairs. Initial identity only; final assessment is still required."
+                " If any new branch is excluded, inspect endpoint_review; "
                 "no partial fit or label edits. "
                 "For a single previous_panel with review_only and updated contrast_csv, inspect contrast_returns.rows"
                 " for eligible_layers, excluded_layers and original forest/Ridge predictions. Review budget separately."
@@ -829,7 +833,9 @@ def _evaluation_schema() -> JsonDict:
     schema = _artifact_scope_schema(_dataset_schema("request", MlPredictionEvaluationRequest))
     props = schema["properties"]
     variants = [props["request"]]
-    endpoints = {"type": "array", "minItems": 1, "maxItems": 32, "items": ContrastEndpoint.model_json_schema()}
+    endpoints = {"type": "array", "minItems": 1, "maxItems": 32, "items": {
+        "oneOf": [ContrastEndpoint.model_json_schema(), PreflightEndpoint.model_json_schema()],
+    }}
     for model in (
         GroupedRegression, EmtRefit, MatrixRegression, StudyRegression, PredictGrouped, FeatureExplanation, GroupedParity, ElectronicTable, VaspTrajectoryLabels,
         MultiobjectiveFit, MultiobjectivePredict, SparseMultiobjective, SparseAdsorptionTable, ContrastTable, AdsorptionTable, ReviewedAdsorptionTable, AdsorptionPanel,
