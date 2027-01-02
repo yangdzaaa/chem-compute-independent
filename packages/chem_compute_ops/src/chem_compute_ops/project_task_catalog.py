@@ -55,7 +55,7 @@ def project_task_tools(executor: Any, *, facade: Any=None) -> Any:
         ),
         ToolSpec(
             "chem_compute_project_tasks",
-            "VASP 没收敛是否值得续算: recovery_children。"
+            "VASP 没收敛是否值得续算: 用 view=results 的 recovery_children 核对重试来源, 分清待修复和不必重交的作业, 不按同名合并。"
             "计算中断后补哪些文件用 vasp_evidence 分查结构、力、能量和电子检查点。昨天收回的结果查 result_window。"
             "PySCF 单点复用: view=results 配 pyscf_reuse 核对几何、方法、基组、电荷和自旋, 不重算或验收。"
             "PySCF 单点原件: 原始日志是否还在、原文件是否变动须另查。"

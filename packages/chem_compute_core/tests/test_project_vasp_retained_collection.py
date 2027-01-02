@@ -1921,3 +1921,58 @@ def test_reopened_child_distinguishes_analysis_from_assessment(retained_case, mo
     assert parsed["metrics"]["energy_ev"] == -12.3456 and parsed["next_action"] == "review"
     assert parsed["next_call"]["tool"] == "chem_compute_project_vasp_assess"
     assert case.tasks.latest_task(child) == before and case.calls.count("transfer") == 1
+
+
+def test_same_name_retries_found_from_project_question(retained_case):
+    from chem_compute_ops.project_task_store import collection_allocation_digest
+
+    case = retained_case
+    keys = {}
+
+    def record(task, job, status, parent=None):
+        key = dict(case.arguments, task_id=task, remote_workdir=f"/validation/{task}/sample")
+        keys[task] = key
+        if parent:
+            source = case.tasks.latest_task(keys[parent])
+            lineage = dict(parent_task_id=parent, parent_calculation_id=source["calculation_id"],
+                           parent_allocation_sha256=collection_allocation_digest(source), recovery_mode="original")
+            case.tasks.save_task_event(key, action="recover_inputs", result=dict(status="prepared", lineage=lineage))
+        case.tasks.save_task_event(key, action="submit", result=dict(status="submitted", job_id=job))
+        case.tasks.save_task_event(key, action="status", result=dict(
+            status=status, job_ids=[job], scheduler_terminal_confirmed=status in {"failed", "completed"},
+        ))
+
+    record("first", "501", "failed")
+    record("second", "502", "failed")
+    record("third", "503", "failed")
+    record("retry-a", "504", "completed", "first")
+    record("retry-b", "505", "running", "second")
+    record("independent", "506", "completed")
+    before = {k: case.tasks.latest_task(key)["event_id"] for k, key in keys.items()}
+    tools = case.server.build_tools("compute")
+
+    def invoke(name, **kwargs):
+        response = case.server.invoke_mcp_tool("compute", name, tools, kwargs)
+        assert response["call_status"] == "ok", response.get("error")
+        return response["payload"]
+
+    found = invoke("chem_compute_list_tools", query="只告诉我还有哪些要修、哪些不必重交\uff1f", detail="index")
+    name = found["tools"][0]["name"]
+    assert name == "chem_compute_project_tasks" and "next_call" not in found
+    query = dict(project_root=str(case.project), view="results", limit=2, fields=["recovery_children"])
+    rows = {}
+    while True:
+        page = invoke(name, **query)
+        assert not page["live_state_verified"]
+        rows.update({r["task_id"]: r for r in page["tasks"]})
+        if not page.get("next_cursor"):
+            break
+        query["cursor"] = page["next_cursor"]
+    assert keys.keys() <= rows.keys()
+    for task, job, action in (("first", "504", "collect"), ("second", "505", "monitor")):
+        child, = rows[task]["recovery_children"]["children"]
+        assert child["binding"] == "allocation" and child["job_ids"] == [job]
+        assert child["next_action"] == action
+    assert rows["third"]["stage"] == "failed"
+    assert rows["third"]["recovery_children"]["status"] == "none_recorded"
+    assert not case.calls and before == {k: case.tasks.latest_task(key)["event_id"] for k, key in keys.items()}
