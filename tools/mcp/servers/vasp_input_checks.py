@@ -337,6 +337,9 @@ def vasp_validate_input_set(arguments: JsonDict) -> JsonDict:
     proxy = workdir / "POTCAR.symbols"
     source = "POTCAR" if "POTCAR" in raw else "POTCAR.symbols" if proxy.is_file() else None
     potcar = parse_potcar_metadata_bytes(raw["POTCAR"]) if "POTCAR" in raw else parse_potcar_metadata(proxy)
+    conflicts = _conflicting_potential_blocks(raw["POTCAR"], potcar) if "POTCAR" in raw else []
+    if conflicts:
+        problems.append("potcar_title_element_conflict")
     dataset_count = potcar["dataset_end_count"] if "POTCAR" in raw else None
     if isinstance(remote_file_metadata, dict):
         dataset_count = (remote_file_metadata.get("POTCAR") or {}).get("dataset_end_count")
@@ -408,6 +411,7 @@ def vasp_validate_input_set(arguments: JsonDict) -> JsonDict:
                 "source": source,
                 "symbols": potcar["symbols"] or None,
                 "dataset_end_count": dataset_count,
+                **({"conflicting_blocks_1based": conflicts} if conflicts else {}),
                 "content_redacted": True,
             },
         },
@@ -623,6 +627,29 @@ def vasp_potcar_verify_order(arguments: JsonDict) -> JsonDict:
     )
 
 
+def _conflicting_potential_blocks(raw: bytes, metadata: JsonDict) -> list[int]:
+    """Compare explicit PAW labels with VRHFIN, never across dataset boundaries."""
+    from ase.data import atomic_numbers
+
+    if metadata["dataset_end_count"]:
+        # Missing titles in other blocks must neither shift nor hide a conflict.
+        blocks = re.split(rb"(?im)^[ \t]*End of Dataset[ \t\r]*$", raw)
+        mappings = (parse_potcar_metadata_bytes(block)["potential_mapping"] for block in blocks[:-1])
+    else:
+        # Metadata-only snapshots have no terminators; only use aligned pairs.
+        mappings = ([item] for item in metadata["potential_mapping"] or [])
+    conflicts = []
+    for index, mapping in enumerate(mappings, 1):
+        if not mapping or len(mapping) != 1:
+            continue
+        row = mapping[0]
+        element = row["element"]
+        title = re.match(r"([A-Z][a-z]?)(?=_|[0-9]|$)", row["potential"])
+        if title and title[1] != element and atomic_numbers.get(title[1]) and atomic_numbers.get(element):
+            conflicts.append(index)
+    return conflicts
+
+
 def verify_potcar_order_bytes(arguments, poscar_raw, potcar_raw, *, poscar_path=None, potcar_path):
     """Validate and hash the same snapshot, including a POSCAR held only in memory."""
     poscar_summary = parse_poscar_summary_text(poscar_raw.decode("utf-8", errors="replace"))
@@ -641,6 +668,9 @@ def verify_potcar_order_bytes(arguments, poscar_raw, potcar_raw, *, poscar_path=
     expected = poscar_summary["symbols"]
     actual = potcar_symbols["symbols"]
     problems = []
+    conflicts = _conflicting_potential_blocks(potcar_raw, potcar_metadata)
+    if conflicts:
+        problems.append("potcar_title_element_conflict")
     if actual != expected:
         problems.append("potcar_symbol_order_mismatch")
     if len(actual) != len(expected):
@@ -677,6 +707,7 @@ def verify_potcar_order_bytes(arguments, poscar_raw, potcar_raw, *, poscar_path=
         "poscar_path": str(poscar_path) if poscar_path else None,
         "potcar_path": str(potcar_path),
         "poscar_symbols": expected,
+        **({"conflicting_blocks_1based": conflicts} if conflicts else {}),
         "potcar_symbols": actual,
         "species_order": expected,
         "potential_family": actual_family,
