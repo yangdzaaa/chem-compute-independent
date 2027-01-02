@@ -1386,6 +1386,8 @@ OpenMM 新版 `bias_window.openmm_source` 将有序轨迹摘要、温度、原�
 
 **已到目标后只加一段。** 用 `md_engine_openmm_run` 原请求的坐标、拓扑、完整协议和单颗种子，先在原目录 `execute=true,max_segments=0` 核实完成及 `verified_parents`。新请求加 `extend_from`，其 `output_dir` 是原目录，`checkpoint_sha256` 取该种子的 `checkpoint_chain.last_checkpoint_sha256`。顶层 `output_dir` 换成证据根下与原目录互不包含、尚不存在的目录。仅支持无偏、无电流记录，省略 `advance_seeds`、导出和 `msd_handoff`。先 `execute=false,max_segments=1` 加载核验父检查点，对照 `extension_parent` 的原末步、首个新保存步和目标步；获准后仅改 `execute=true`，按原 `segment_steps` 增加一段。新目录仅存新增段，保留父档；同参数改 `max_segments=0` 回读两处，不再次积分。用 `replicas[0].interface_inputs` 一次分析整条轨迹，不另拼父段或当成独立重复。将 `thermo_inputs` 原样交给 `md_analysis_energy_table`；`path` 指向新增段目录，`openmm_production.parent_output_dir` 指向原档。旧分支回执缺此交接时用上述只读回收。默认合读一次；只看新段时将 `production_start_ps` 设为 `extension_parent.first_new_step × protocol.dt_ps`，同一绝对起点用于 RDF 的 `discard_ps`，核对时间、步号及逐段 TRR 摘要。本入口不递归延长分支。
 
+若 `md_analysis_energy_table` 返回 `blocked` 和 `md_openmm_extension_*`，先看 `reason` 与 `next_action`。检查两目录是否重叠、是否同一颗种子、父检查点与续段记录是否配套、是否误传原档单独的摘要。保留原始记录，重新只读核验该分支取得整份 `thermo_inputs`；不要盲重试、改哈希或把未核验的片段加入均值。
+
 不同重复组必须使用互不重叠的种子。续算分叉、重新分段或改变输出频率会得到不同文件，仍不能把同一种子的两条轨迹算作独立重复。新版回执若跨组复用 `openmm_source.seed`，可先用 `overlap_only=true` 检查窗口重叠，估计副本误差前须改用独立重跑的完整组。早期回执可能只有来源摘要而没有种子，需按原始 `record.json` 核对。种子不同也不能保证已平衡或样本无相关。
 
 #### 可解析的距离分布对照

@@ -26,6 +26,15 @@ UNITS = dict(
 )
 
 
+class OpenMMReceiptError(ValueError):
+    """Known handoff conflict. Only include public field names, never paths or file contents."""
+
+    def __init__(self, code: str, reason: str, action: str):
+        super().__init__(reason)
+        self.code = f"md_openmm_{code}"
+        self.next_action = action
+
+
 def _digest(payload: object) -> str:
     return hashlib.sha256(json.dumps(payload, sort_keys=True, allow_nan=False).encode()).hexdigest()
 
@@ -122,13 +131,26 @@ def _read_series(
             or record["end_step"] != end
             or record.get("parent_checkpoint_sha256") != parent
         ):
+            if appended:
+                raise OpenMMReceiptError(
+                    "extension_parent_mismatch",
+                    "OpenMM production record mismatch: extension identity, step bounds or "
+                    "parent checkpoint differs from the original chain.",
+                    "Pair path with the parent_output_dir used for this extension. Check the "
+                    "original final checkpoint SHA-256 against extend_from.checkpoint_sha256.",
+                )
             raise ValueError(f"OpenMM production record mismatch at {segment}")
         if appended and (
             protocol.record_current
             or record.get("extension_parent") != extension_parent(identity, initial, segments)
             or record.get("context_restarted") is not True
         ):
-            raise ValueError("OpenMM extension does not match the supplied parent production")
+            raise OpenMMReceiptError(
+                "extension_lineage_mismatch",
+                "OpenMM extension does not match the supplied parent production or restart record.",
+                "Restore the exact parent records. Verify the original extend_from request with "
+                "execute=true, max_segments=0; do not edit the recorded lineage.",
+            )
         segments.append(record)
         if recorded_trr is not None:
             recorded_trr.append(record["files"].get("trajectory.trr"))
@@ -182,7 +204,12 @@ def summarize(
     if (parent_file is not None) != ("parent_output_dir" in receipt) or (
         parent_file is not None and len(seeds) != 1
     ):
-        raise ValueError("OpenMM extension requires one seed and its parent production directory")
+        raise OpenMMReceiptError(
+            "extension_seed_scope",
+            "OpenMM extension requires one seed and its parent production directory.",
+            "Use the original single-seed extension thermo_inputs unchanged. Analyze other "
+            "seeds separately; the new segment is not an independent replica.",
+        )
     conversion = temperature["kelvin_per_kinetic_kj_mol"]
     if column == "temperature_k" and (not conversion or temperature["degrees_of_freedom"] <= 0):
         raise ValueError("kinetic temperature requires positive degrees of freedom")
@@ -293,6 +320,14 @@ def summarize(
             )
         )
     if production_digest(temperature, manifests, mass) != receipt["manifest_sha256"]:
+        if parent_file is not None:
+            raise OpenMMReceiptError(
+                "extension_manifest_mismatch",
+                "OpenMM production manifest or temperature conversion changed. A parent-only "
+                "receipt cannot verify the combined series.",
+                "Recover complete thermo_inputs from md_engine_openmm_run with the original "
+                "extend_from request, execute=true and max_segments=0. Do not splice receipt fields.",
+            )
         raise ValueError("OpenMM production manifest or temperature conversion changed")
     means = np.array([run["mean"] for run in series])
     result = dict(

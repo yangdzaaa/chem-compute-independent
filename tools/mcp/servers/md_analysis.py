@@ -1848,18 +1848,35 @@ def md_analysis_energy_table(arguments: JsonDict) -> JsonDict:
             logs = _lammps_logs(arguments)
             result = summarize_lammps(logs, column, arguments.get("production_start_ps", 0), destination)
         else:
-            from chem_compute_md.openmm_thermo import summarize
+            from chem_compute_md.openmm_thermo import OpenMMReceiptError, summarize
 
             receipt = arguments["openmm_production"]
             parent = None
             if "parent_output_dir" in receipt:
                 parent = _project_paths(receipt["parent_output_dir"])
-                if paths.root.is_relative_to(parent.root) or parent.root.is_relative_to(paths.root):
-                    raise ValueError("OpenMM extension requires separate parent and branch directories")
-            result = summarize(
-                paths.file, receipt, column, arguments.get("production_start_ps", 0),
-                destination=destination, parent_file=parent.file if parent else None,
-            )
+            try:
+                if parent and (
+                    paths.root.is_relative_to(parent.root) or parent.root.is_relative_to(paths.root)
+                ):
+                    raise OpenMMReceiptError(
+                        "extension_directory_overlap",
+                        "OpenMM extension requires separate parent and branch directories.",
+                        "Set path to the extension output and parent_output_dir to the original run. "
+                        "Neither directory may contain the other.",
+                    )
+                result = summarize(
+                    paths.file, receipt, column, arguments.get("production_start_ps", 0),
+                    destination=destination, parent_file=parent.file if parent else None,
+                )
+            except OpenMMReceiptError as error:
+                return md_boundary_payload({
+                    "status": "blocked",
+                    "blockers": [error.code],
+                    "reason": str(error),
+                    "next_action": error.next_action,
+                    "retry_permitted": False,
+                    "scientific_qualification_passed": False,
+                })
         return md_boundary_payload(dict(result, readiness=readiness, path=str(path)))
     if "production_start_ps" in arguments:
         raise ValueError("production_start_ps requires project thermo_inputs")

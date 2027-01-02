@@ -491,6 +491,32 @@ def test_archived_production_temperature_receipt_and_rdf_clock(tmp_path, monkeyp
     assert part["segment_index"] == 1 and part["recorded_trr_sha256"] == "5"*64
     with pytest.raises(ValueError, match="parent production"):
         summarize(child.joinpath, branch, "temperature_k")
+    from types import SimpleNamespace
+
+    from servers import md_analysis
+
+    from chem_compute_md import openmm_thermo
+
+    monkeypatch.setattr(md_analysis, "_project_paths", lambda path: SimpleNamespace(
+        root=Path(path), file=Path(path).joinpath,
+    ))
+    monkeypatch.setattr(md_analysis, "md_analysis_readiness_gate", lambda _: {"status": "PASS"})
+
+    def check_block(code, **fields):
+        response = md_analysis.md_analysis_energy_table(dict(
+            path=str(child), column="temperature_k", openmm_production=branch | fields,
+        ))
+        assert response["status"] == "blocked" and not response["can_promote_to_success"]
+        assert response["blockers"] == ["md_openmm_extension_" + code]
+        assert response["next_action"] and response["reason"] and not response["retry_permitted"]
+        assert "mean" not in response and str(tmp_path) not in str(response)
+
+    check_block("seed_scope", seeds=[8, 10])
+    check_block("directory_overlap", parent_output_dir=str(child))
+    check_block("manifest_mismatch", manifest_sha256=pin["manifest_sha256"])
+    (tail / "record.json").write_text(json.dumps(appended | dict(parent_checkpoint_sha256="7"*64)))
+    check_block("parent_mismatch")
+    (tail / "record.json").write_text(json.dumps(appended))
     # Altering only the original TRR pin must invalidate even a tail-only selection.
     files["trajectory.trr"] = "4"*64
     (folder / "record.json").write_text(json.dumps(segment))
@@ -498,3 +524,11 @@ def test_archived_production_temperature_receipt_and_rdf_clock(tmp_path, monkeyp
         summarize(parent.joinpath, pin, "temperature_k")
     with pytest.raises(ValueError, match="extension"):
         combined(0.010)
+    check_block("lineage_mismatch")
+
+    def unexpected(*args, **kwargs):
+        raise ValueError("unexpected internal failure")
+
+    monkeypatch.setattr(openmm_thermo, "summarize", unexpected)
+    with pytest.raises(ValueError, match="unexpected internal failure"):
+        check_block("lineage_mismatch")
