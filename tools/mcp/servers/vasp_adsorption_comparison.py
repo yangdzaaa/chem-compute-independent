@@ -785,6 +785,33 @@ def compare_configurations(arguments: JsonDict) -> JsonDict:
                     delta_ev_per_declared_unit=delta / a["isolated_reference_units"],
                     cancellation="Only with the same clean cell and n identical reference units: "
                                  "(E2 - Eclean - n Eref) - (E1 - Eclean - n Eref) = E2 - E1.")
+        # Suggest a separate read only. Identical ISPIN does not fix the final magnetic order.
+        params = [item["parameters"] for item in evidence.values()]
+        if all(
+            set(tags.get("ISPIN", {}).values()) == {"2"}
+            and all(value.strip(".").upper() in {"F", "FALSE"}
+                    for flag in ("LSORBIT", "LNONCOLLINEAR") for value in tags.get(flag, {}).values())
+            for tags in params
+        ) and all(row["endpoint_frame"]["status"] == "matched" for row in rows):
+            pair["local_moment_review"] = {
+                "status": "not_checked",
+                "tool": "vasp_soc_magnetism_check",
+                "runs": [
+                    dict(task_id=row["task_id"],
+                         arguments=dict(workdir=row["output_directory"], include_site_moments=True),
+                         expected_outcar_sha256=row["output_sha256"]["OUTCAR"],
+                         expected_structure_sha256=row["contcar_sha256"])
+                    for row in rows
+                ],
+                "check": (
+                    "For collinear runs only, require site_magnetization.status=ok, matched geometry_check "
+                    "and species_check, and outcar_sha256 and structure_sha256 matching each row's OUTCAR "
+                    "and CONTCAR. Otherwise report unknown. Confirm atom correspondence before comparing "
+                    "moments_mu_b[i-1] for substrate_indices_1based i. Distinguish global reversal from "
+                    "local changes. Equal total moments do not establish equal order. Compare final contacts "
+                    "with endpoint_check separately; the energy difference does not isolate a site effect."
+                ),
+            }
     return dict(
         status="partial" if issues else "review", task_id=arguments["task_id"], tool="vasp_real_adsorption_qualify",
         rows=rows, configuration_comparison=pair, adsorption_energy_ev=None,

@@ -1590,3 +1590,43 @@ def test_configuration_pair_checks_executed_static_settings(tmp_path):
     assert evidence["kpoints"]["observed_mesh"] == [3, 1, 1]
     xml.write_text(xml.read_text().replace("<parameters>", '<parameters><i name="SIGMA">0.20</i>'))
     assert "covered_2:conflicting_energy_setting:SIGMA" in _call(args)["configuration_comparison"]["blockers"]
+
+
+def test_configuration_pair_hands_off_bound_final_moment_checks(tmp_path):
+    import shutil
+
+    from .test_static_output_parse import FINAL_CYCLE
+
+    args = _series(tmp_path)
+    one = args["slab_adsorbate"][0]
+    first = Path(one["output_directory"])
+    second = shutil.copytree(first, tmp_path / "second")
+    other = dict(one, task_id="other", execution_evidence_ref="exec.other", output_directory=str(second))
+    args.update(configuration_only=True, slab_adsorbate=[one, other], substrate_indices_1based=[1])
+    del args["clean_slab"], args["isolated_adsorbate"]
+    for folder in (first, second):
+        out = folder / "OUTCAR"
+        tags = " ISPIN = 2\n NIONS = 2\n VRHFIN = Pt:\n VRHFIN = C:\n ions per type = 1 1\n"
+        table = (" magnetization (x)\n\n# of ion s p d tot\n-----\n"
+                 " 1 0 0 1 1\n 2 0 0 -1 -1\n-----\ntot 0 0 0 0\n")
+        out.write_text(out.read_text().replace(" TOTAL-FORCE", tags + FINAL_CYCLE + table + " TOTAL-FORCE"))
+
+    pair = _call(args)["configuration_comparison"]
+    follow = pair["local_moment_review"]
+    assert follow["status"] == "not_checked"
+    assert not pair["method_review"]["final_electronic_state_verified"]
+    for request, run in zip(follow["runs"], [one, other], strict=True):
+        assert request["task_id"] == run["task_id"]
+        site = _call(request["arguments"], follow["tool"])["site_magnetization"]
+        assert site["status"] == "ok", site
+        assert site["geometry_check"] == site["species_check"] == "matched"
+        assert site["outcar_sha256"] == request["expected_outcar_sha256"]
+        assert site["structure_sha256"] == request["expected_structure_sha256"]
+    # Exchange the terminal geometry after the comparison; the old call is not a credential.
+    lines = out.read_text().splitlines()
+    i = lines.index(" TOTAL-FORCE (eV/Angst)") + 2
+    lines[i] = lines[i].replace("0.0 ", "0.3 ", 1)
+    out.write_text("\n".join(lines) + "\n")
+    site = _call(follow["runs"][1]["arguments"], follow["tool"])["site_magnetization"]
+    assert site["status"] == "unavailable"
+    assert "local_moment_review" not in _call(args)["configuration_comparison"]

@@ -1383,7 +1383,10 @@ def family_gate_tools(_handlers) -> list[ToolSpec]:
         ),
         ToolSpec(
             name="vasp_soc_magnetism_check",
-            description="Check magnetic settings and optionally read final collinear moments in POSCAR order.",
+            description=(
+                "Check magnetic settings and optionally read final collinear moments in POSCAR order. "
+                "用 include_site_moments 核对不同吸附位置的末态局域磁矩与磁序变化, 不以总磁矩代替。"
+            ),
             input_schema=object_schema(
                 {
                     "workdir": {"type": "string"},
@@ -2724,7 +2727,8 @@ def execution_tools(_handlers) -> list[ToolSpec]:
             description=(
                 "复核已算完的吸附能。只有吸附态目录时, reference_review_only 读取总能及还缺哪些吸附能参照, 不预设气相参考态。"
                 "吸附结构缺裸面或气相参考时用 configuration_only 比较同基底同覆盖度的两构型能差, 不是绝对吸附能。"
-                "用 endpoint_check 复核弛豫末态和位点重合, 不按初始标签排名。比较 CO 等多构型吸附能与覆盖度: "
+                "用 endpoint_check 复核弛豫末态和位点重合, 不按初始标签排名。"
+                "吸附位置不同的构型还需另核磁序变化, 不能把能差全归于位置。比较 CO 等多构型吸附能与覆盖度: "
                 "顶位、桥位是否跑位或换位, 区分迁移、疑似解离和失去接触 (待查脱附)。"
                 "Read VASP clean slab, isolated adsorbate and covered outputs; check hashes/convergence. "
                 "Review adsorption site migration and average or incremental energies by coverage. "
