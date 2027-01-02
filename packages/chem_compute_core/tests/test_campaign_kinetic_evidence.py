@@ -700,6 +700,82 @@ def test_closed_kinetics_stiff_pair_and_separated_timescales(run):
     assert result["propagation"]["squarings"] > 32
 
 
+def test_molecular_isotope_thermal_and_barrier_bridge(run):
+    """Synthetic internal isomerization with an explicitly unchanged environment on a model site."""
+    pytest.importorskip("cantera")
+    from test_campaign_molecular_kinetics import model
+
+    eh = physical_constants["Hartree energy"][0] / elementary_charge
+    kj = elementary_charge * Avogadro / 1000
+    observed = []
+    for label, formula, mass, correction in (("H", "CH2O", 1.0078, .04), ("D", "CHDO", 2.0141, .056)):
+        data = model()
+        report = data["molecular"]
+        report["analysis_id"] = "synthetic-" + label
+        masses = [12., 15.995, 1.0078, mass]
+        for row, electronic, thermal in zip(report["conformers"], [0, -.01, .74], [.02, .02, correction], strict=True):
+            g = -10 + (electronic + thermal) / eh
+            row.update(isotope_masses_amu=masses, sha256=sha256((label + row["species"]).encode()).hexdigest(),
+                       electronic_hartree=-10 + electronic / eh, thermal_correction_hartree=thermal / eh,
+                       g_hartree=g, printed_g_hartree=g)
+            report["ensembles"][row["species"]]["g_hartree"] = g
+        a, b, ts = report["conformers"]
+        path = ts["irc"]
+        path["atomnos"] = [6, 8, 1, 1]
+        for role, member in zip(["reactant", "product", "forward", "reverse"], [a, b, ts, ts], strict=True):
+            path["records"].setdefault(role, {}).update(
+                sha256=member["sha256"], isotope_masses_amu=masses, atom_map=[0, 1, 2, 3])
+        report["reactions"][0].update(forward_barrier_kj_mol=(.72 + correction) * kj,
+                                       reverse_barrier_kj_mol=(.73 + correction) * kj, delta_g_kj_mol=-.01 * kj)
+        rate = run(data)["rates"][0]
+        assert rate["forward_s_inv"] / rate["reverse_s_inv"] == pytest.approx(math.exp(.01 / KT))
+
+        opts = example("cantera-pathway")["cantera_mapped"]
+        net = opts.pop("network")
+        opts.pop("sensitivity")
+        opts["source"] = report["analysis_id"]
+        species = net["species"]
+        species["Y"] = dict(species["X"])
+        net["initial"]["Y"] = 0
+        for state in [*species.values(), *net["steps"]]:
+            state.update(reference_state="gas-1atm", method_profile="HF-fixture")
+        for name in ("A", "B", "X", "Y"):
+            species[name].update(formula=formula, g_ev=rate["reaction_ev"] if name in {"Y", "B"} else 0)
+        for name in ("A", "B"):
+            species[name].update(pressure_bar=1.01325 if name == "A" else 0, standard_pressure_bar=1.01325)
+        del species["A"]["g_ev"]
+        binding = net["molecular_thermal"] = dict(
+            species="A", sha256=a["sha256"], method_profile="HF-fixture", formula=formula,
+            alignment_ref="synthetic A Gibbs zero", aligned_electronic_ev=-.02,
+            isotope_masses_amu=masses, required_environment="gas", report=report,
+        )
+        net["steps"][1].update(reactants={"Y": 1}, forward_barrier_ev=.76)
+        net["steps"].insert(1, dict(net["steps"][0], ts="TS", reactants={"X": 1}, products={"Y": 1},
+                                    forward_barrier_ev=rate["forward_barrier_ev"],
+                                    connectivity_evidence=report["analysis_id"]))
+        if label == "D":
+            binding["formula"] = species["A"]["formula"] = "CD2O"
+            run(net, "molecular_thermal_deuterium_count_mismatch")
+            binding["formula"] = species["A"]["formula"] = formula
+            binding["applied_corrections"] = ["thermal"]
+            run(net, "molecular_reference_or_species_mismatch")
+            del binding["applied_corrections"]
+        from chem_compute_campaign.open_kinetics import resolved_open_network
+
+        parent = run(net)
+        assert parent["molecular_thermal"]["standard_gibbs_ev"] == pytest.approx(0)
+        opts["network"] = resolved_open_network(parent, preserve_pressures=True)
+        native = run({"cantera_mapped": opts})
+        assert native["steady"]["status"] == "within_endpoint_tolerance"
+        e = native["endpoint"]
+        assert e["forward_flux_per_site_s"][1] / e["coverage"]["X"] == pytest.approx(rate["forward_s_inv"])
+        assert e["reverse_flux_per_site_s"][1] / e["coverage"]["Y"] == pytest.approx(rate["reverse_s_inv"])
+        observed.append((rate["forward_s_inv"], e["reservoir_production_per_site_s"]["B"]))
+    local, total = (h / d for h, d in zip(*observed, strict=True))
+    assert local == pytest.approx(math.exp(.016 / KT))
+    assert 1 < total < local
+
+
 def test_molecular_pair_and_film_birth_death_use_their_own_directions(run):
     from chem_compute_campaign.bridge_finite_film import _reversible_endpoint
     from test_campaign_molecular_kinetics import model

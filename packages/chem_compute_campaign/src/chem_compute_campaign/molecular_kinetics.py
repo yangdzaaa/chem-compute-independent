@@ -7,7 +7,6 @@ from typing import NotRequired, TypedDict
 
 import numpy as np
 from ase.data import atomic_numbers
-from ase.formula import Formula
 from chem_compute_core.energy_evidence import energy_evidence_issue
 from scipy.constants import (
     Avogadro,
@@ -209,9 +208,15 @@ def bind_thermal(data):
     )
     if name not in names:
         raise ValueError("molecular_species_not_in_reaction")
-    atoms = Counter(
-        {atomic_numbers[k]: v for k, v in Formula(row["formula"], strict=True).count().items()}
-    )
+    from .open_kinetics import _kinetic_composition
+
+    composition = _kinetic_composition(row["formula"])
+    # IRC atom numbers encode nuclear charge, not mass. Keep D distinct in
+    # the kinetic inventory and require mass evidence for an explicit D label.
+    deuterium = composition.pop("D", 0)
+    atoms = Counter({atomic_numbers[k]: v for k, v in composition.items()})
+    if deuterium:
+        atoms[1] += deuterium
     saddle_names = {
         r["ts"] for r in receipt["reactions"] if name in r["reactants"] or name in r["products"]
     }
@@ -222,6 +227,18 @@ def bind_thermal(data):
     ):
         raise ValueError("molecular_irc_formula_mismatch")
     masses = anchor.get("isotope_masses_amu")
+    if deuterium:
+        if not checked_formula or masses is None:
+            raise ValueError("deuterium_requires_mapped_molecular_isotopes")
+        for saddle in receipt["conformers"]:
+            if saddle["species"] not in saddle_names:
+                continue
+            numbers = saddle["irc"]["atomnos"]
+            isotope = _isotope_masses(saddle.get("isotope_masses_amu"), len(numbers))
+            hydrogen = [m for z, m in zip(numbers, isotope, strict=True) if z == 1]
+            expected = [1.007825] * composition.get("H", 0) + [2.014102] * deuterium
+            if not _same_isotope_masses(sorted(hydrogen), expected):
+                raise ValueError("molecular_thermal_deuterium_count_mismatch")
     if "isotope_masses_amu" in binding or any("isotope_masses_amu" in r for r in targets):
         count = atoms.total()
         aligned = _mapped_isotope_masses(binding, count)
