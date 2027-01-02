@@ -1,11 +1,13 @@
 ---
 name: chem-ml-real-compute-runbook
-description: Use for Chem Compute MCP model selection, MLIP inference, preoptimization, MLMD, training, active learning, descriptors, group splits and independent model validation. 机器学习势选择、推理、训练、外推与独立验证。检查已有训练集划分、同一终态跨组和数据泄漏。评估模型而非判断轨迹是否平衡。
+description: Use for Chem Compute MCP model selection, MLIP inference, preoptimization, MLMD, training, active learning, descriptors, group splits and independent model validation. 机器学习势选择、推理、训练、外推与独立验证。检查已有训练集划分、同一终态跨组和数据泄漏。复核成对能差、晶面换序与近简并。评估模型而非判断轨迹是否平衡。
 ---
 
 # Chem ML Real Compute Runbook
 
 已有模型，只需预测新样本？先看[两行预测和重开模型](references/workflows.md#只预测两行)，无需重传模型或计算局部解释。
+
+已有成对能量表回执，想知道同一金属换晶面后 NOH 与 NHO 谁更低？用[只读复核晶面换序](references/sparse-multiobjective.md#只读复核晶面换序)，分开报告缺支、近简并和方向反转，不重新训练或预测。
 
 只给原子坐标，想看 fcc/hcp 等吸附位点能否区分？用[单原子吸附近邻表](references/workflows.md#单原子吸附近邻表)预审，不需要能量标签。
 

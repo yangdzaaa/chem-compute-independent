@@ -187,14 +187,7 @@ ridge_prediction 和 ridge_direction（线性对照），training_mean_predictio
 独立副本，保留所有原有标签，仅新增经核实的分支，重新固定文件摘要并附对应回执。成功时检查
 `receipt.table_audit.endpoint_review`；这只核声明的端点资料，不替代能量来源与参照核验。
 
-**按材料追查错判**：将完整回执存入项目，只传 `operation="sparse_multiobjective_v1"`、`review_only=true`、
-`previous_panel={receipt_path,expected_file_sha256}` 和 `contrast_material_id="Ni"`（用表中的 material_id）。
-读 `contrast_trace` 的 csv_sha256、reference、left、right、degeneracy_ev 和 facet_review。
-rows 仅列可配对的记录：csv_record_number 从表头 1 起计，label_columns 是两个原标签，label 是前者减后者；
-结合 reaction_context、split、fold、预测与实测方向说明**哪一面**判反，另一面可能只是对照。训练折错判不是独立测试。
-需要特征和原行时另附 `source_table={csv_path,expected_file_sha256}`，核对 source_table_checked 和 source_record。
-不附表时只读存档。表的列序、行序或内容已变，不能把旧行号套给新表；另存新版本并重新导入。
-此查询不指定复算预算，不改标签或筛选名单。
+已有配对表回执时，可[只读复核晶面换序](#只读复核晶面换序)或追查错判。
 
 **只够补两条时**：对已有 missing_branches 索引的配对 CSV 回执，用文首 review_only 和 previous_panel，
 另加 `"contrast_completion_budget":{"cost_unit":"covered_states","total":5,"spent":1,"reserved":2}`。
@@ -299,3 +292,31 @@ rank_deficient 表示输入列的独立变化不足；正则化能选定一组�
 - 回填计划内电子吸附能：保留旧回执，复制完整宽表，只填原清单里的空格，更新 adsorption_csv 的路径与文件哈希，并在同一请求加 `previous_panel={receipt_path,expected_file_sha256}`。保持原 completion（含原预算），不要重复增加 spent。仅有部分回算时，读 receipt.completion_return 的 returned、pending 和 pending_cost。remaining_after_returns 尚包含未回项目所需额度，不能当新预算；不重训、不另选，保留已填数值，等齐后仍绑定**原计划回执**交完整新表。全齐后查 adsorption_audit.completion_return 和新 completion.remaining_before_plan，下一轮绑定新回执。各批只按计划成本推算，不代表已发任务、真实支出或核准了原始电子结构文件。
 - 判断回填后是否更准：`operation="sparse_multiobjective_v1",review_only=true`，`previous_panel` 绑定全齐后的回执，`compare_to` 绑定补算前的直接父回执，均传 receipt_path 与 expected_file_sha256。查 adsorption_comparison 的 returned_cost 和各层 group_mae_change（等权组误差，后减前）、rows、missing_labels。两项分别看，不混成一个分数；缺测不计，补齐训练项不等于误差下降。反复查看同一留出集不能当新的独立验证或拿来调参。
 - 仅有一份配对表回执时，给 review_only、previous_panel 和 contrast_completion_budget，查 contrast_completion.direction_review。test_unresolved 与 test_opposite 分开看，已测留出行不是候选。unlabelled 仅比较训练区两支都空且有预测的行。margin_ev 是预测差绝对值减原简并阈值；非正表示未分辨。正值若不超过该模型留出组等权 MAE，仅宜视作趋势；无留出时 within_error_scale 为空。不是置信区间，超过尺度或两模型同号都不保证正确。若目的是查换序，可在 affordable_alone 的 opposite 行中选择一个，替代原补齐方案，不叠加预算。只有单支缺项时仍按 selected 处理。
+
+## 只读复核晶面换序
+
+已有配对 CSV 面板回执时，用 `ml-train/ml_train_evaluate_predictions`，不要重跑拟合。
+每次按原表的一个 `material_id` 传 request（不是按元素名称猜 ID）：
+
+```json
+{
+  "operation": "sparse_multiobjective_v1", "review_only": true,
+  "previous_panel": {"receipt_path": "<项目内完整回执路径>", "expected_file_sha256": "<回执文件摘要>"},
+  "contrast_material_id": "<原材料标识>"
+}
+```
+
+看 `receipt.contrast_trace` 的 reference、left、right、degeneracy_ev 和 facet_review。只在同一划分、位点类型、
+条件与计量下比较。逐面列出 `rows` 的 sample_id、reaction_context.facet、label（左减右，eV）和 observed_direction：
+
+- 负值偏左、正值偏右，但绝对值不超过原阈值（含等号）是 `unresolved`，保留数值，不强判。
+- `facet_review[].observed=switch` 说明至少两个面明确换序；`predicted=unscored` 不是模型判错。
+  同面有多行时先查重复；清单为空不等于各面一致。不要用多数票盖过反例或当作新金属泛化。
+- `missing_branches` 单列缺项，按晶面、位点和 missing_layers 回报，缺一支就无差值。
+  即使 `rows` 为空也要看这里。只说明给定口径下相对能量，不推断活性或动力学。
+
+**按材料追查错判**：rows 仅列可配对的记录：csv_record_number 从表头 1 起计，label_columns 按 left、right 键取原标签，勿按列序相减；
+结合 reaction_context、split、fold、预测与实测方向说明**哪一面**判反，另一面可能只是对照。训练折错判不是独立测试。
+需要特征和原行时另附 `source_table={csv_path,expected_file_sha256}`，核对 source_table_checked 和 source_record。
+不附表时只读存档。表的列序、行序或内容已变，不能把旧行号套给新表；另存新版本并重新导入。
+此查询不指定复算预算，不改标签或筛选名单。
