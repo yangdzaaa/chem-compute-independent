@@ -924,6 +924,29 @@ def _selected_grid(last, raw, selected, stride, gap, clock):
     )
 
 
+def _time_indices(requested, grid, selected, clock):
+    """Search the validated selected grid, without rounding to the nearest saved frame."""
+    start = grid["selected_step_range"][0]
+    gap = grid["selected_interval_steps"]
+
+    def time_at(index):
+        return step_time(start + index * gap, clock)
+
+    indices = []
+    for target in requested:
+        i = bisect_left(range(selected), target, key=time_at)
+        if i == selected or time_at(i) != target or (i + 1 < selected and time_at(i + 1) == target):
+            nearby = [(j, time_at(j)) for j in (i - 1, i, i + 1) if 0 <= j < selected]
+            raise TrajectoryContinuityError(
+                f"No unique retained frame at {target} ps; nearby (selected index, ps): {nearby}",
+                "md_extract_time_unavailable",
+                "Check discard_ps, stride and the saved clock. Request exact retained times "
+                "or explicitly choose extract indices. No substitution or interpolation.",
+            )
+        indices.append(i)
+    return indices
+
+
 def density(
     paths,
     topology,
@@ -939,6 +962,7 @@ def density(
     msd_only=False,
     centers=None,
     scan_selected=False,
+    requested_times=None,
     rdf_only=False,
     hbond_only=False,
     fit=None,
@@ -1753,6 +1777,9 @@ def density(
                     charge_mean += delta / (selected // width)
                     charge_m2 += delta * (sample - charge_mean)
                     charge_pending.fill(0)
+    if requested_times and selected >= width:
+        grid = _selected_grid(last, raw, selected, stride, interval, step_clock)
+        extract = _time_indices(requested_times, grid, selected, step_clock)
     if scan_selected:
         extract = range(selected)
     if turnover:
@@ -1783,6 +1810,8 @@ def density(
     )
     if files != [_identity(p) for p in paths]:
         raise ValueError("segments changed during read")
+    if requested_times and indexed[0] and [f["time_ps"] for f in indexed[0]] != requested_times:
+        raise ValueError("indexed frame times disagree with the verified clock")
     count = selected // width
     if not count:
         if fit is not None:

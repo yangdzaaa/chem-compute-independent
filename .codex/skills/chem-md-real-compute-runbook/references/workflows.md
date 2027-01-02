@@ -405,6 +405,8 @@ OpenMM 8.6 的 [DCDReporter](https://github.com/openmm/openmm/blob/master/wrappe
 
 **从轨迹取孤立分子做 PySCF 单点。** 对带分子图的 TRR/XTC `detail="msd"` 输入（如 OpenMM 的 `analysis_inputs`），在 `md_analysis_interface` 加 `extract:[0,4]`（按实有帧选择）。每个 `indexed_snapshots` 保留原始 `xyz_nm`；另在 `whole_molecules` 按连接图逐帧还原跨盒键。以零基全局 `particle_ids` 锁定同一完整分子，不要混入相邻分子或虚拟位点。各图独立取像，不是连续解缠路径或溶剂簇。仅当 GRO 解析出的整列原子序数与 OpenMM 绑定的显式 TOP 摘要吻合才带 `symbols`。已完成的 GRO/TOP 作业即使没导出末帧，也可用原协议、`msd_handoff`、`execute=true,max_segments=0,export_final_frame=false` 只读核验。取新 `analysis_inputs` 整体使用；补入元素摘要后 `trajectory_sha256` 可与旧回执不同，应另核种子、拓扑、时钟和逐段摘要，勿混拼。缺失时仍可看坐标，转单点前另核元素顺序。
 
+**按物理时刻取完整分子。** 一条 XTC/TRR 分子轨迹用 `detail="msd"`，保留原 `step_clock`、`step_interval` 和分子定义；多段需同一 OpenMM 或 GROMACS 绑定。用 `"extract_times_ps":[0.01,0.016]`（示例）替代 `extract` 或 `extract_turnover`，可与下文 `shell.water_cluster` 或 `fixed_molecule` 同用。按原时钟的绝对 ps 选取，不是从裁剪窗口重新计时。经去重、`discard_ps` 和 `stride` 后每个时刻必须唯一命中；未命中时看邻近保留时刻，核对原采样，不插值、不代选。用 `indexed_snapshots` 的 `time_ps`、`step`、`source_segment`、`source_frame` 复核请求顺序；重复提取不是重复实验。已有事件来源仍优先用 `extract_turnover` 同时核对摘要。
+
 `extract` 是去重、丢弃起始段和抽帧后从零开始的索引；按原请求顺序返回，交接前按时间排序。以每个种子的 `source_segment` 和 `source_frame` 定位原文件及其中的零基帧号；若续段开头重复上一段末帧，保留前段那一帧，续段首个新帧在文件内的编号不一定为 0。可在 `source` 中写明轨迹摘要、种子、段号、对应的 `segments_sha256` 条目和文件内帧号，另保留 `joined_frame`、`step` 与 `time_ps`。
 
 例如中性单重态水 O,H,H（ID 0,1,2），在 `chem_compute_campaign_plan_followups` 的 `md_interface` handoff 中记录来源轨迹摘要及拓扑，按时间升序传 `frames`：各帧取 `time_ps`、`joined_frame`、`step`、`cell=cell_nm` 和同一水的 `particle_ids`、`symbols`、`positions=positions_nm`。设 `length_unit="nm"`、`center=0`、`neighbors=[1,2]`、`cutoff_angstrom=1.25`，据实指定 `equilibrated_after_ps`；只对抽出的孤立分子设 `pbc=[false,false,false]`、`charge=0`、`spin=0`（2S）、`target="dft"`、`exports=["pyscf"]`。不要由力场分数电荷猜总电荷或自旋。将返回的 `fragments.pyscf` 传给 `local_run_python_env`，已换算为 Å，勿重复乘十。短轨迹选帧不证明平衡；气相定构型单点不含溶剂环境。
@@ -419,7 +421,7 @@ OpenMM 8.6 的 [DCDReporter](https://github.com/openmm/openmm/blob/master/wrappe
 
 ### 近邻变了是换水还是排名变化
 
-已知两个时刻时只需一次查询。复用同一副本的分子 MSD 分析参数（OpenMM 可从回执的 `analysis_inputs` 取），保留拓扑、分子定义、轨迹绑定、窗口和步幅。调用 `chem_compute_call_tool`，选 `server="md-analysis"`、`tool="md_analysis_interface"`。在 `arguments` 中设 `detail="msd"`、`extract` 为这两帧在当前采样窗口中的零基索引，`shell` 内给中心原子全局索引 `center`、选定的 `radius_nm` 和 `"nearest_water":{}`。无已核实元素时另给全拓扑的 `nearest_water.symbols`。无需电子态。以下是与 `arguments` 同级的 `fields` 值：
+已知两个时刻时只需一次查询。复用同一副本的分子 MSD 分析参数（OpenMM 可从回执的 `analysis_inputs` 取），保留拓扑、分子定义、轨迹绑定、窗口和步幅。调用 `chem_compute_call_tool`，选 `server="md-analysis"`、`tool="md_analysis_interface"`。在 `arguments` 中设 `detail="msd"`、`extract_times_ps` 为两个已核实时刻（或 `extract` 为当前采样窗口中的零基索引），`shell` 内给中心原子全局索引 `center`、选定的 `radius_nm` 和 `"nearest_water":{}`。无已核实元素时另给全拓扑的 `nearest_water.symbols`。无需电子态。以下是与 `arguments` 同级的 `fields` 值：
 
 ```json
 [

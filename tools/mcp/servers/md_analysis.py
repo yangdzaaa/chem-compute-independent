@@ -542,6 +542,10 @@ def tools() -> list[ToolSpec]:
                         "atom_indices":{**indices,"uniqueItems":True},
                     },required=["axis","bounds_nm","basis"]) | {
                         "description":"XTC/TRR detail=msd instead of extract. Fixed periodic slab [low,high) nm, orthorhombic box. Provide atom_indices for atom or one marker per declared molecule (e.g. oxygen); omit for bonded molecular_com. Up to 50000 selected atom positions. Changes between retained observations only. Copy changes[].turnover_frames to extract_turnover."},
+                    "extract_times_ps": {
+                        "type":"array","minItems":1,"maxItems":50000,"items":{"type":"number"},
+                        "description":"按物理时刻抽取完整分子。Exact ps after discard and stride, in request order. Replaces extract or extract_turnover for one molecular XTC/TRR detail=msd with step_clock and step_interval. Multiple segments require a verified OpenMM or GROMACS binding. No nearest substitution.",
+                    },
                     "extract_turnover": {
                         "type":"array","minItems":1,"maxItems":2,
                         "items":object_schema({
@@ -1577,7 +1581,7 @@ def md_analysis_interface(arguments: JsonDict) -> JsonDict:
             "scientific_qualification_passed": False,
         })
     except TrajectoryContinuityError as error:
-        if not options.get("shell") and not (
+        if not options.get("shell") and "extract_times_ps" not in options and not (
             options.get("detail") == "msd" and error.code == "md_trajectory_overlap_conflict"
         ):
             raise

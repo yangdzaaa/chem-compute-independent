@@ -876,10 +876,24 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         raise ValueError("nearest_water requires molecular MSD extracts")
     native_bulk = standalone and ("native" in options or "aimd" in options)
 
+    requested_times = options.pop("extract_times_ps", None)
+    if requested_times is not None and (
+        not msd_only or native_bulk or replicas or not requested_times
+        or not options.get("step_clock") or not options.get("step_interval")
+        or not (options.get("molecules") or options.get("molecule_blocks"))
+        or {"extract", "extract_turnover", "water_neighbor_scan", "slab_exchange"}.intersection(options)
+        or (len(paths) > 1 and not (options.get("gromacs_binding") or options.get("openmm_binding")))
+    ):
+        raise TrajectoryContinuityError(
+            "extract_times_ps replaces extract for one clocked molecular XTC/TRR MSD trajectory",
+            "md_extract_time_input",
+            "Use the original step_clock and step_interval. Select one source or bound segments; "
+            "omit index, turnover and scan selectors.",
+        )
     fixed = options.pop("fixed_molecule", None)
     if fixed is not None and (
         not msd_only or native_bulk or replicas
-        or not (options.get("extract") or options.get("extract_turnover"))
+        or not (options.get("extract") or options.get("extract_turnover") or requested_times)
         or not (options.get("molecules") or options.get("molecule_blocks"))
     ):
         raise ValueError("fixed_molecule requires molecular MSD extracts from one XTC/TRR run")
@@ -1615,12 +1629,12 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         crop = options.pop("shell", None) if msd_only else None
         shell_bonds = options.pop("hbonds", None) if msd_only else None
         if shell_bonds is not None:
-            if len(turnover or options.get("extract") or []) != 2:
+            if len(turnover or requested_times or options.get("extract") or []) != 2:
                 raise ValueError("MSD shell hbonds requires two extracted frames")
             if "dynamics_max_lag_frames" in shell_bonds:
                 raise ValueError("use detail=hydrogen for dynamics, not two shell observations")
         if crop and (
-            (options.get("extract") is None and not turnover)
+            (options.get("extract") is None and not turnover and not requested_times)
             or not (options.get("molecules") or options.get("molecule_blocks"))
         ):
             raise ValueError("MSD shell requires extract and complete molecular groups")
@@ -1689,6 +1703,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             openmm_ensemble=binding["ensemble_sha256"] if binding is not None and not is_gromacs else None,
             msd_only=msd_only,
             centers=centers,
+            requested_times=requested_times,
             scan_selected=slab is not None or scan is not None,
             rdf_only=rdf_only,
             hbond_only=hbond_only,

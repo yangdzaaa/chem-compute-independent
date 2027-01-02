@@ -983,3 +983,40 @@ def test_msd_conflicting_overlap_reports_separate_run_recovery(tmp_path, monkeyp
         assert "saved_profiles" in result["next_action"]
         assert not result["retry_permitted"] and "block_msd" not in result
         assert str(tmp_path) not in str(result)
+
+
+def test_molecular_extract_times_follow_selected_clock(tmp_path):
+    from chem_compute_md.online import TrajectoryContinuityError
+
+    _water(tmp_path, 0, ["water.trr"], center=True)
+    options = dict(
+        paths=[str(tmp_path / "water.trr")], topology=str(tmp_path / "water.gro"),
+        detail="msd", molecules=[WATER], discard_ps=0.375, stride=2,
+        block_frames=5, msd_block_max_lag_frames=3, step_interval=1,
+        step_clock=dict(dt_ps=0.125, origin_ps=0, max_step_gap=1),
+        shell=dict(center=0, radius_nm=0.2),
+    )
+    base = analyze_segments(**options, extract=[2, 0, 2])
+    timed = analyze_segments(
+        **options, extract_times_ps=[0.875, 0.375, 0.875], resume_state=base["resume_state"]
+    )
+    assert timed["new_frames"] == 0
+    assert timed["indexed_snapshots"] == base["indexed_snapshots"]
+    assert [s["source_frame"] for s in timed["indexed_snapshots"]] == [7, 3, 7]
+    for target in (0.125, 0.5, 0.7, np.nextafter(0.875, 1), 20):
+        with pytest.raises(TrajectoryContinuityError, match="No unique retained frame"):
+            analyze_segments(**options, extract_times_ps=[0.375, target])
+    for patch in (dict(extract=[0]), dict(step_clock=None), dict(paths=options["paths"] * 2)):
+        with pytest.raises(TrajectoryContinuityError, match="replaces extract"):
+            analyze_segments(**(options | patch), extract_times_ps=[0.375])
+
+    md = pytest.importorskip("mdtraj")
+    with md.open(options["paths"][0]) as stream:
+        xyz, time, step, box = stream.read()[:4]
+    keep = step != 5
+    gap = tmp_path / "gap.trr"
+    with md.open(str(gap), "w") as stream:
+        stream.write(xyz[keep], time=time[keep], step=step[keep], box=box[keep])
+    with pytest.raises(TrajectoryContinuityError) as failure:
+        analyze_segments(**(options | dict(paths=[str(gap)])), extract_times_ps=[0.375, 0.875])
+    assert failure.value.code == "md_trajectory_step_discontinuity"
