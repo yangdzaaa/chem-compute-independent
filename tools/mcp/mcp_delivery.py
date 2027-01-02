@@ -494,6 +494,18 @@ def _gap_summary(data: dict[str, object]) -> dict[str, object]:
 
 def _md_observations(tool: object, result: dict) -> dict:
     """Keep diagnostic status next to short observations, never resume state or coordinates."""
+    if tool == "md_engine_openmm_run" and result.get("source_mode") == "real.local":
+        summary = _pick(result, (
+            "status", "execution_completed", "execution_performed", "verification_only",
+            "files_written", "next_action", "scientific_qualification_passed",
+        ), 256)
+        runs = result.get("replicas")
+        if isinstance(runs, list) and 0 < len(runs) <= 8:
+            summary["replicas"] = [
+                _pick(row, ("seed", "last_step", "reused_segments", "new_segments"), 32)
+                for row in runs if isinstance(row, dict)
+            ]
+        return summary
     if tool == "md_analysis_energy_table" and result.get("source_engine") == "openmm":
         summary = _pick(result, (
             "status", "source_engine", "column", "unit", "mean", "scientific_qualification_passed", "limitations",

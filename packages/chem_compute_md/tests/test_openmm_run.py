@@ -15,6 +15,32 @@ from packages.chem_compute_core.tests._mcp_test_helpers import (
 )
 
 
+def test_openmm_resume_advice_preserves_original_target(monkeypatch):
+    from chem_compute_md.openmm_run import _production_action
+
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools" / "mcp"))
+    from mcp_delivery import _md_observations
+
+    row = dict(seed=19, last_step=30, complete=True, reused_segments=3, new_segments=0,
+               checkpoint_chain=dict(status="verified_parents"))
+
+    def summary(**updates):
+        runs = [row | updates]
+        result = dict(
+            source_mode="real.local", replicas=runs, next_action=_production_action(runs, 30, 8),
+        )
+        return _md_observations("md_engine_openmm_run", result)
+
+    cached = summary()
+    assert "no new production" in cached["next_action"] and cached["replicas"][0]["new_segments"] == 0
+    assert "Reached original target" in summary(new_segments=1)["next_action"]
+    advice = summary(last_step=22, complete=False)["next_action"]
+    assert "22 of 30" in advice and "max_segments=1" in advice
+    assert "max_segments=1" not in summary(error="mismatch", complete=False)["next_action"]
+    assert "unverified" in summary(checkpoint_chain=dict(status="unrecorded_parents"))["next_action"]
+    assert not _md_observations("md_engine_openmm_run", dict(source_mode="preview"))
+
+
 def _check_final_frame(replica, symbols):
     import mdtraj as md
     import numpy as np

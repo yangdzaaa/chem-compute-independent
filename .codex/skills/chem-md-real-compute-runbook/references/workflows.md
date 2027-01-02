@@ -1382,6 +1382,8 @@ OpenMM 新版 `bias_window.openmm_source` 将有序轨迹摘要、温度、原�
 
 旧 OpenMM 轨迹若保留了完整生产目录和检查点，可在隔离副本中用原输入、种子和协议复核。先确认每一段均在、达到原末步且版本相符，再用 `md_engine_openmm_run` 重放，核对 `execution_performed=false`、`new_segments=0`、`checkpoint_chain.status=verified_parents` 和有序 `segment_sha256`。常规重放可能补跑缺段，只核查时设 `max_segments=0` 并关闭末帧导出。缺段时先找回原档，未经执行授权只做预览。路径移回原档时重新核对每段摘要。
 
+**恢复不等于延长。** 核对每颗种子的 `last_step` 与目标 `nvt_steps+npt_steps+production_steps`。若完整且 `new_segments=0`，即使返回 ok 也没有新增采样。`max_segments` 是本次每颗启用种子的预算，不能突破原目标；`production_steps` 属于检查点身份，不能原地改长。若核验仅有连续前缀且父链已验证，确认不是归档遗失、已获执行授权后，沿原输入和输出目录用 `max_segments=1` 补下一段。核对新增段的 `parent_checkpoint_sha256`、保存步和 `checkpoint_chain.barostat`，不能保证逐位延续。同一检查点的分支不是独立重复。做室温配位前仍要用同窗实测温度复核，不将阶段完成当作采样充分。
+
 不同重复组必须使用互不重叠的种子。续算分叉、重新分段或改变输出频率会得到不同文件，仍不能把同一种子的两条轨迹算作独立重复。新版回执若跨组复用 `openmm_source.seed`，可先用 `overlap_only=true` 检查窗口重叠，估计副本误差前须改用独立重跑的完整组。早期回执可能只有来源摘要而没有种子，需按原始 `record.json` 核对。种子不同也不能保证已平衡或样本无相关。
 
 #### 可解析的距离分布对照

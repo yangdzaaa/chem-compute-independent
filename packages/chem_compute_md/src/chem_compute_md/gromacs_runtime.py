@@ -207,7 +207,8 @@ def tools() -> list[ToolSpec]:
                     "max_segments": {
                         "type": "integer", "minimum": 0, "maximum": 8, "default": 1,
                         "description": (
-                            "Maximum new production segments per seed in this call. "
+                            "Maximum new production segments per seed within the original target. "
+                            "Not an extension: production_steps is part of checkpoint identity. "
                             "With execute=true, zero only verifies committed checkpoints and recovers analysis inputs; no propagation or export. "
                             "Check checkpoint_chain.barostat for pressure proposal timing after a "
                             "restart. Verified hashes do not imply bitwise continuation."

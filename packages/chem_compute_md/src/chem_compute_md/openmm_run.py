@@ -931,6 +931,36 @@ def _advance(
     return run
 
 
+def _production_action(runs, target, segment_steps):
+    """A segment budget cannot extend the protocol recorded in a checkpoint."""
+    if any("error" in row for row in runs):
+        return (
+            "Check replica errors and the original inputs, seed and protocol. Changing "
+            "production_steps is not a checkpoint extension. Verify the archive with "
+            "max_segments=0 and both exports off before any retry."
+        )
+    if any(row["checkpoint_chain"]["status"] != "verified_parents" for row in runs):
+        return "Check unverified checkpoint parents before interpreting continuity or resuming."
+    pending = [row for row in runs if not row["complete"]]
+    if pending:
+        first = pending[0]
+        return (
+            f"Seed {first['seed']} at step {first['last_step']} of {target}. To resume within "
+            f"the original target, keep inputs and protocol; max_segments=1 advances up to "
+            f"{segment_steps} steps per enabled seed. Not an independent replica."
+        )
+    if not any(row["new_segments"] for row in runs):
+        return (
+            f"Already at original target step {target}; no new production. Analyze existing "
+            "frames. max_segments cannot extend the run. Preserve checkpoints; do not edit "
+            "production_steps in place. Completion is not equilibration."
+        )
+    return (
+        f"Reached original target step {target}. Check measured temperature and sampling "
+        "before interpreting geometry. Completion is not equilibration."
+    )
+
+
 def run_openmm(arguments):
     from openmm import OpenMMException
 
@@ -1131,6 +1161,13 @@ def run_openmm(arguments):
         topology_sources=topology_info["topology_sources"],
         replicas=runs,
     )
+    if result["execution_completed"] and not complete:
+        result["next_action"] = "Production is complete. Inspect the failed final export; do not repeat dynamics."
+    else:
+        result["next_action"] = _production_action(
+            runs, protocol.nvt_steps + protocol.npt_steps + protocol.production_steps,
+            protocol.segment_steps,
+        )
     if max_segments == 0:
         result["verification_only"] = True
         if "legacy_gro_input" in topology_info:
