@@ -575,7 +575,9 @@ def tools() -> list[ToolSpec]:
                 " For separate single-metal OH/OOH adsorption targets use sparse_multiobjective_v1 with "
                 "adsorption_csv (csv_path, expected_file_sha256, method, kind, settings_hash, fidelity, "
                 "references keyed per objective, optional descriptor_tables joined by sample_id), "
-                "features, objectives and seed. See sparse-multiobjective.md. No species subtraction."
+                "features, objectives and seed. Optional completion={budget,layer_costs,max_parents} plans "
+                "only missing training bundles; see completion.adsorption_sources for CSV rows and references. "
+                "See sparse-multiobjective.md. No species subtraction."
                 " For paired adsorption columns (配对吸附能表), use sparse_multiobjective_v1 with features, "
                 "seed, energy_contrast and contrast_csv instead of subjects/layers. CSV: sample_id,material_id,"
                 "element,parent_id,rotation_group,task_id,source_sha256,split,facet,site,conditions,"
@@ -1296,6 +1298,13 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                         if table_audit is not None:
                             sparse_receipt["table_audit"] = table_audit
                         elif adsorption_audit is not None:
+                            if plan := sparse_receipt.get("completion"):
+                                records = {r["sample_id"]: r["csv_record_number"]
+                                           for r in adsorption_audit["missing_targets"] if r["split"] == "train"}
+                                plan["adsorption_sources"] = dict(
+                                    **adsorption_audit.pop("completion_basis"),
+                                    selected_records={s["sample_id"]: records[s["sample_id"]] for s in plan["selected"]},
+                                )
                             sparse_receipt["adsorption_audit"] = adsorption_audit
                         else:
                             sparse_receipt["reopened_electronic"] = electronic

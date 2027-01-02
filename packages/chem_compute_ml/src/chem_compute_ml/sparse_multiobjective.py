@@ -102,9 +102,18 @@ def _contrast_gaps(rows: list[JsonDict], keys: list[str]) -> list[JsonDict]:
     ]
 
 
+class SparseCompletion(_Record):
+    """Review missing measurements only, not model-driven acquisition or execution."""
+
+    budget: AcquisitionBalance
+    max_parents: int = Field(ge=1, le=128)
+    layer_costs: dict[ExactIdentifier, Annotated[int, Field(ge=1)]]
+
+
 class SparseAdsorptionTable(_Record):
     operation: Literal["sparse_multiobjective_v1"]
     adsorption_csv: AdsorptionCsv
+    completion: SparseCompletion | None = None
     objectives: dict[ExactIdentifier, Literal["minimize", "maximize"]] = Field(min_length=1, max_length=8)
     features: list[Column] = Field(min_length=1, max_length=128)
     seed: int = Field(ge=0, le=4294967295)
@@ -148,6 +157,12 @@ def expand_adsorption_csv(request: SparseAdsorptionTable, content: TableInput) -
     }
     audit.update(record_sample_ids=[r["sample_id"] for r in rows], missing_targets=_contrast_gaps(rows, list(layers)),
                  label_kind=table.kind)
+    if request.completion:
+        audit["completion_basis"] = dict(
+            csv_sha256=table.expected_file_sha256, references=table.references, method=table.method,
+            settings_hash=table.settings_hash, fidelity=table.fidelity, kind=table.kind, unit="eV",
+            **request.completion.model_dump(),
+        )
     _surface_observations(rows, layers, table)
     return dict(request.model_dump(exclude={"adsorption_csv"}), subjects=rows, layers=list(layers.values())), audit
 
@@ -207,14 +222,6 @@ class SparseLayer(_Record):
     ] | None = Field(default=None, exclude_if=lambda value: value is None)
     max_group_mae: float | None = Field(default=None, ge=0)
     coverage: float | None = Field(default=None, gt=0, lt=1)
-
-
-class SparseCompletion(_Record):
-    """Review missing measurements only, not model-driven acquisition or execution."""
-
-    budget: AcquisitionBalance
-    max_parents: int = Field(ge=1, le=128)
-    layer_costs: dict[ExactIdentifier, Annotated[int, Field(ge=1)]]
 
 
 class SparseMultiobjective(_Record):
@@ -1543,6 +1550,13 @@ def review_sparse_panel(
     if not inventory:
         raise ValueError("empty_sparse_panel")
     plan = panel.get("completion")
+    retained = None
+    if plan:
+        retained = {k: plan[k] for k in (
+            "status", "remaining_before_plan", "planned_cost", "remaining_after_plan", "cost_unit", "selected",
+        )}
+        if "adsorption_sources" in plan:
+            retained["adsorption_sources"] = plan["adsorption_sources"]
     completion = _contrast_completion(panel, completion_budget) if completion_budget else None
     comparison = _compare_contrasts(panel, compare_to, completion) if compare_to is not None else None
     if returns:
@@ -1556,9 +1570,7 @@ def review_sparse_panel(
         **({"contrast_completion": completion} if completion else {}),
         **({"contrast_trace": _contrast_trace(panel, material, source)} if material is not None else {}),
         expansion=panel["expansion"], joint_test=panel["joint_test"], needs_labels=panel["needs_labels"],
-        retained_plan=({k: plan[k] for k in (
-            "status", "remaining_before_plan", "planned_cost", "remaining_after_plan", "cost_unit", "selected",
-        )} if plan else None),
+        retained_plan=retained,
         scope="Review only. Labels can be retained even without an evaluable model. Hold means no model-based "
               "narrowing; any retained selection is for missing measurements only. Not a new budget, validation "
               "or authorization. Declared groups and observation pins checked; original calculation files not reread.",

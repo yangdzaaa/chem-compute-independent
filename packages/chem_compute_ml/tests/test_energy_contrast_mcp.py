@@ -625,10 +625,11 @@ def test_adsorption_csv_joins_by_site_without_subtracting_distinct_species(
             writer.writerows(data)
         return dict(csv_path=str(path), expected_file_sha256=hashlib.sha256(path.read_bytes()).hexdigest())
 
-    def invoke() -> JsonDict:
+    def invoke(**options: object) -> JsonDict:
         return ml(dict(
             operation="sparse_multiobjective_v1", seed=1, trees=4,
             features=[dict(name="x", unit="1", source="fixture")],
+            **options,
             objectives=dict(OH="minimize", OOH="minimize"),
             adsorption_csv=dict(
                 **pin("labels.csv", rows), kind="electronic_structure", method="fixture",
@@ -646,6 +647,18 @@ def test_adsorption_csv_joins_by_site_without_subtracting_distinct_species(
     audit = r["adsorption_audit"]
     assert audit["descriptor_tables"][0]["record_numbers_in_primary_order"] == list(range(9, 1, -1))
     assert not audit["source_verified"] and audit["missing_targets"][0]["csv_record_number"] == 3
+    rows[3]["OH"] = rows[6]["OH"] = ""  # training Ni and reserved Pt
+    planned = invoke(completion=dict(
+        layer_costs=dict(OH=1, OOH=2), max_parents=3,
+        budget=dict(total=5, spent=1, reserved=1, cost_unit="credits"),
+    ))["receipt"]
+    plan = planned["completion"]
+    assert [(s["sample_id"], s["cost"]) for s in plan["selected"]] == [("s3", 1), ("s1", 2)]
+    assert plan["remaining_after_plan"] == 0
+    sources = plan["adsorption_sources"]
+    assert sources["selected_records"] == {"s3": 5, "s1": 3}
+    assert sources["references"] == {"OH": "ref-OH", "OOH": "ref-OOH"}
+    assert sources["csv_sha256"] == planned["adsorption_audit"]["file_sha256"]
     rows[0]["material_id"] = "Fe-111"
     assert "requires_one_material_id_per_element" in invoke()["message"]
     descriptors.pop()
