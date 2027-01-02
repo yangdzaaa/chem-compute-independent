@@ -158,7 +158,7 @@ def _gas_workload_handoff(scope: JsonDict, engine: str | None, *, inventory: boo
     }
 
 
-def _pyscf_reported_conditions(raw: bytes) -> JsonDict:
+def _pyscf_reported_conditions(raw: bytes, *, include_symmetry: bool = False) -> JsonDict:
     """Inventory only, never a fragment, success receipt or proof of a gas phase."""
     text = raw.decode("utf-8", errors="replace").replace("\r\n", "\n")
     result: JsonDict = {"environment": None}
@@ -175,6 +175,11 @@ def _pyscf_reported_conditions(raw: bytes) -> JsonDict:
         rows = re.findall("^" + re.escape(prefix) + r"(.*)$", text, re.M)
         match = re.fullmatch(pattern, rows[0]) if len(rows) == 1 else None
         result[key] = convert(match[1]) if match else None
+    if include_symmetry:
+        values = re.findall(r"^Symmetry number (.*)$", text, re.M)
+        result["rotational_symmetry_number"] = (
+            int(values[0]) if len(values) == 1 and re.fullmatch(r"[1-9]\d{0,5}", values[0]) else None
+        )
     return result
 
 
@@ -286,6 +291,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         _imaginary_mode_review,
         _minimum_population_inventory,
         _molecular_output_inventory,
+        _new_quantum_run_requested,
         _optimized_conformer_review,
         _peak_shift_inventory,
         _population_ir_review,
@@ -333,8 +339,19 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     batch = len(sources) > 1
     if ((scan or imaginary) and batch) or (stability and len(sources) != 2):
         return None
+    # A change of temperature can require new thermal weights, not new lines.
+    # Inventory both supplied files, without assuming they represent conformers.
+    thermal_ir = bool(
+        kind == "spectroscopy" and len(sources) == 2 and not imaginary
+        and re.search(r"气相|\bgas[- ]phase\b", question)
+        and re.search(r"红外|\b(?:ir|infrared)\b", question)
+        and re.search(r"旧结果|已有|复用|沿用|\b(?:reuse|existing|previous)\b", question)
+        and re.search(r"换温|温度|\d\s*(?:k(?:elvin)?|开尔文)(?![a-z])", question)
+        and not re.search(r"溶剂|水相|水里|水中|溶液|同位素|\b(?:water|aqueous|solvent|solution|isotope)\b", question)
+        and not _new_quantum_run_requested(question)
+    )
     # A single-log question with several supplied files remains ambiguous.
-    if batch and not irc and not reuse and not minima and not re.search(
+    if batch and not irc and not reuse and not minima and not thermal_ir and not re.search(
         r"分别|逐个|逐份|逐一|各自|这些|多份|一批|批量|所有|哪些文件|比较|对比|[两二三四五六七八九十0-9][份个]|"
         r"\b(?:each|these|both|compare|separately|logs|outputs|files)\b", question,
     ):
@@ -356,7 +373,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     from chem_compute_campaign.autonomous_tool_steps import _requested_engine
 
     requested, conflicts = _requested_engine(request)
-    population = reuse and _conformer_population_review(question)
+    population = thermal_ir or (reuse and _conformer_population_review(question))
     guard = question.replace("已收敛", "") if population else question
     if re.search(r"拉曼|raman|vasp|收敛|convergence|不看|不要读|不读取|"
                  r"(?:不要|禁止|不许|do not|don't|never)\s*(?:看|打开|分析|读取?|read|open|analy[sz]e)", guard):
@@ -466,7 +483,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                             raw = stream.read(16 * 1024 * 1024 + 1)
                             if len(raw) <= 16 * 1024 * 1024:
                                 digest = hashlib.sha256(raw).hexdigest()
-                                conditions[label] = _pyscf_reported_conditions(raw)
+                                conditions[label] = _pyscf_reported_conditions(raw, include_symmetry=thermal_ir)
                             elif population:
                                 return None
                             else:
@@ -624,7 +641,9 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                 "不预设正反支归属。仅 IRC 末帧不能代替优化及频率,匹配也不证明起点就是该过渡态。"
             ),
         }
-    if reuse:
+    if reuse or (thermal_ir and conditions):
+        if thermal_ir and len(conditions) != len(sources):
+            return None
         guidance = (
             "先核实介质、同一物种、电荷与自旋、方法、极小值和完整频率,去重并确认简并度。"
             "室温不指定唯一温度,列明原表温度、压力和标准态,确认目标条件后用 reaction_free_energies "
@@ -635,7 +654,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
             "气相几何只作水中优化初猜;水中自由能还需对应极小值、频率热修正、统一温度与标准态。"
             "1 atm 转 1 M 不是溶剂化。明确接受近似时才比较固定气相几何的水中单点电子能,不能当水中自由能。"
         )
-        if population and _population_ir_review(question):
+        if population and not thermal_ir and _population_ir_review(question):
             guidance += (
                 "先确认是否适用热平衡;不确定时仅作条件预测。按同一终态和模型绑定各自的模式与积分强度。"
                 "两份单模式存档可用 spectroscopy_broaden_ir 统一展宽。等量预览不是布居加权;"
@@ -702,7 +721,17 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                     "打印值不是目标条件,也不证明极小值或任务成功。" + guidance
                 )
                 fields = ("charge", "spin", "temperature_k", "pressure_pa", "method", "basis")
+                if thermal_ir:
+                    guidance = (
+                        "仅作固定谐振线模型预测时可沿用峰位和积分强度;缺强度先找偶极导数。"
+                        "仅同物种不同极小值且假设热平衡时计算布居。逐份核对终态、质量和转动对称数,后者不是构象简并度。"
+                        "同为 1 atm 时以原表温度回验 H、G,再用目标 temperature_k 重算 RRHO 热项,不重算 Hessian。"
+                        "将新 parameters、analysis_id 与 mode_sources 交给 spectroscopy_broaden_ir 的 equilibrium_scenario,"
+                        "不要沿用旧权重或重复加权。两支谱线不是完整热谱,不预测热带或非谐位移。"
+                    )
                 missing = [key for key in fields if any(v.get(key) is None for v in conditions.values())]
+                if thermal_ir and any(not v.get("rotational_symmetry_number") for v in conditions.values()):
+                    missing.append("rotational_symmetry_number")
                 conflicting = [key for key in fields if len({v.get(key) for v in conditions.values()}) > 1
                                and key not in missing]
                 handoff.update(missing_or_ambiguous=["environment", *missing], differing_conditions=conflicting)
@@ -715,6 +744,8 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                 "operation": "reaction_free_energies", "engine": "pyscf",
                 "parameters": {"ensemble_only": True},
             }
+            if thermal_ir and all(c["pressure_pa"] == 101325 for c in conditions.values()):
+                handoff["temperature_change_options"] = {"recompute_rrho_at_temperature": True}
             handoff["next_action"] = (
                 "逐份核实 PySCF 记录是否为气相闭壳层 RHF 极小值。仅此时用 gas_template,"
                 "按独立来源的 path 与 expected_sha256 绑定原始 pyscf_fragment、exit_code、简并度,"
@@ -728,7 +759,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                 handoff["next_action"] += (
                     "重复导出不是简并度,简并度不一致先复核。过渡态不计入极小值布居,虚频本身不证明过渡态。"
                     "逐份补齐 member_templates 后放入 species 下同一物种的 conformers 列表,不按顺序认领回执。"
-                    "确认气相后才填 environment=gas。换温度时可核实原表后显式选择 recompute_rrho_at_temperature=true。"
+                    "确认气相后才填 environment=gas。仅同一气相 1 atm 标准态可在核实原表后选 recompute_rrho_at_temperature=true。"
                 )
             else:
                 handoff["gas_template"]["parameters"]["environment"] = "gas"

@@ -9383,6 +9383,41 @@ def _formic_rrho_inputs(root):
                 ensemble_only=True, reference="1atm", target="1atm", species=dict(formic=spec))
 
 
+def test_gas_ir_temperature_reuse_checks_the_original_symmetry_and_new_weights(analysis):
+    root, call = analysis
+    params = _formic_rrho_inputs(root)
+    a, b = params["species"]["formic"]["conformers"]
+    files = {"left": b["path"], "right": a["path"]}
+
+    def review(question="做 350 K 的气相红外预测,已有 298 K 结果,还需补算什么?"):
+        plan = call(tool="chem_compute_research_orchestrate", research_question=question,
+                    available_resources=dict(local_outputs=files))
+        assert not plan["side_effects_executed"]
+        return plan.get("analysis_handoff", {})
+
+    route = review()
+    assert not route["comparison_performed"] and "equilibrium_scenario" in route["next_action"]
+    assert route["reported_conditions"]["left"]["temperature_k"] == 298.15
+    assert route["reported_conditions"]["right"]["rotational_symmetry_number"] == 1
+    request = route["gas_template"]
+    request["parameters"].update(params)
+    old = call(**request)
+    request["parameters"].update(temperature_k=350, **route["temperature_change_options"])
+    new = call(**request)
+    assert new["status"] == "complete" and old["analysis_id"] != new["analysis_id"]
+    assert new["conformers"][1]["weight"] > old["conformers"][1]["weight"]
+    assert "gas_template" not in review("想沿用气相 298 K 结果在水溶液中预测 350 K 红外峰。")
+    log = root / a["path"]
+    raw = log.read_bytes()
+    log.write_bytes(raw.replace(b"Symmetry number 1", b"Symmetry number 2"))
+    a["expected_sha256"] = review()["member_templates"]["right"]["expected_sha256"]
+    assert call(**request)["conformers"][0]["reason"] == "pyscf_rrho_cannot_reproduce_source_totals"
+    log.write_bytes(raw.replace(b"Symmetry number 1", b""))
+    missing = review()
+    assert "rotational_symmetry_number" in missing["missing_or_ambiguous"]
+    assert "temperature_change_options" not in missing and "gas_template" not in missing
+
+
 def test_conditional_ir_reopens_population_and_matches_reversed_sticks(analysis):
     root, call = analysis
     params = _formic_rrho_inputs(root)
