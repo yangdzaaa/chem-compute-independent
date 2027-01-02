@@ -1232,3 +1232,68 @@ def test_single_point_conversion_receipts_are_parser_specific(tmp_path):
                     assert proof["energy_to_ev"] == units.Hartree
 
     asyncio.run(run())
+
+
+def test_step_limited_cp2k_geometry_can_receive_a_new_qe_label(tmp_path):
+    bohr = create_units("2006").Bohr
+    (tmp_path / "geo.xyz").write_text(
+        f"2\ni=0, E=-2\nO 0 0 0\nH {2*bohr} 0 0\n2\ni=1, E=-3\nO 0 0 0\nH {3*bohr} 0 0\n"
+    )
+    (tmp_path / "geo.out").write_text(
+        " GLOBAL| Run type GEO_OPT\n OPTIMIZATION STEP: 0\n *** SCF run converged ***\n"
+        " ENERGY| Total FORCE_EVAL ( QS ) energy [hartree] -2\n OPTIMIZATION STEP: 1\n"
+        " ENERGY| Total FORCE_EVAL ( QS ) energy [hartree] -3\n"
+        " *** MAXIMUM NUMBER OF OPTIMIZATION STEPS REACHED ***\n PROGRAM ENDED AT 00:00\n"
+    )
+    source = dict(format="cp2k_xyz", path="geo.xyz", log_path="geo.out",
+                  fixed_cell_angstrom=(np.eye(3)*10*bohr).tolist(), source_kind="synthetic",
+                  task_ref="cp-opt", method_ref="cp")
+
+    async def run():
+        async with _router(tmp_path) as client:
+            async def call(op, store="geo.db", **args):
+                return await _call(client, tmp_path, op, store_path=store, **args)
+
+            _ok(await call("ingest", execute=True, segments=[source]))
+            selected = _ok(await call("select", execute=True, destination="qe",
+                                      options=dict(static_steps=[1], static_geometry_format="qe")))
+            [frame] = selected["frames"]
+            assert frame["source_optimization_termination"] == "step_limit"
+            assert frame["source_scf"] == "unknown"
+            cards = (tmp_path / "qe" / frame["static_geometry"]["filename"]).read_text()
+            deck = _INPUT.replace("MODE", "scf").split("CELL_PARAMETERS")[0]+cards+"K_POINTS gamma\n"
+            stdout = _HEADER + _RESULTS + "\n JOB DONE.\n"
+
+            async def ingest(name, inp, log):
+                spec = dict(format="qe_pw_output", path=name+".pwo", input_path=name+".pwi",
+                            source_kind="synthetic", method_ref="qe", task_ref=name)
+                (tmp_path / spec["path"]).write_text(log)
+                (tmp_path / spec["input_path"]).write_text(inp)
+                return await call("ingest", name+".db", execute=True, segments=[spec])
+
+            async def bind(name, order=(0, 1), **args):
+                label = dict(label_store_path=name+".db", frame_id=frame["frame_id"], label_step=0,
+                             source_to_label_atom_index=list(order))
+                return await call("bind", selection_manifest_path="qe/manifest.json",
+                                  selection_manifest_sha256=selected["manifest_sha256"], method_ref="qe",
+                                  energy_kind="potential_ev", labels=[label], **args)
+
+            _ok(await ingest("ok", deck, stdout))
+            [accepted] = _ok(await bind("ok", execute=True, destination="bound"))["accepted"]
+            assert accepted["source_scf"] == "unknown" and accepted["label_scf"] == "converged"
+            assert accepted["max_geometry_error_angstrom"] < 1e-12
+            swapped = (await bind("ok", (1, 0)))["result"]["rejected"][0]
+            assert "source atom 0 (O) maps to label atom 1 (H)" in swapped["reason"]
+            unit = await ingest("unit", deck.replace("POSITIONS angstrom", "POSITIONS bohr"), stdout)
+            assert "ATOMIC_POSITIONS units" in unit["result"]["error"]["message"]
+            _ok(await ingest("moved", deck.replace(format(3*bohr, ".17g"), str(4*bohr)),
+                             stdout.replace("0.3000000", "0.4000000")))
+            moved = (await bind("moved"))["result"]["rejected"][0]
+            assert "source atom 1" in moved["reason"] and "angstrom" in moved["reason"]
+            assert moved["candidate_scf"] == "converged"
+            _ok(await ingest("failed", deck, stdout.replace("convergence has been achieved in  8 iterations",
+                                                            "convergence NOT achieved after 100 iterations: stopping")))
+            failed = (await bind("failed"))["result"]["rejected"][0]
+            assert failed["source_scf"] == "unknown" and failed["candidate_scf"] == "failed"
+
+    asyncio.run(run())

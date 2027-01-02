@@ -534,7 +534,12 @@ def _match_input(reference, actual, pbc, *, allow_displaced=False):
     if not allow_displaced:
         _, distances = find_mic(actual.positions - reference.positions, actual.cell, pbc)
         if np.any(distances > POSITION_TOLERANCE):
-            raise ValueError("PWscf positions disagree between the paired sources")
+            index = int(np.argmax(distances))
+            raise ValueError(
+                "PWscf positions disagree between the paired sources: "
+                f"atom {index + 1} (1-based) differs by {distances[index]:.8g} angstrom after MIC; "
+                "check ATOMIC_POSITIONS units and the selected geometry"
+            )
 
 
 def _match_site_labels(lines: list[str], begin: int, end: int, sites: dict[str, Any]) -> bool:

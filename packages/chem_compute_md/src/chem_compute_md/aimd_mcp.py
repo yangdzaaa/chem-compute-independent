@@ -583,6 +583,7 @@ def _bind(paths, store, request, destination):
                 if restored["frame_id"] != frame_id:
                     raise ValueError(f"accepted MLP frame source changed at step {step}")
     reused = _reused_bindings(paths, request, manifest, previous_bundle)
+    source_scf = {item["frame_id"]: item["source_scf"] for item in manifest["frames"]}
     groups = defaultdict(list)
     for label in request.labels:
         groups[label.label_store_path].append(label)
@@ -605,7 +606,10 @@ def _bind(paths, store, request, destination):
                         raise ValueError("MLP label requires tensor stress evidence")
                     labels.append(label)
                 except ValueError as exc:
-                    rejected.append({"frame_id": item.frame_id, "reason": str(exc)})
+                    refusal = dict(frame_id=item.frame_id, reason=str(exc))
+                    if item.frame_id in source_scf and frame["step"] == item.label_step:
+                        refusal.update(source_scf=source_scf[item.frame_id], candidate_scf=frame["scf"])
+                    rejected.append(refusal)
     return bind_aimd_dft_labels(
         manifest,
         labels,
@@ -909,6 +913,8 @@ def _response_summary(request, result):
                 filename=item["frame"]["filename"],
                 source_kind=item["label"]["source_kind"],
                 task_ref=item["label"]["task_ref"],
+                source_scf=item["frame"]["source_scf"],
+                label_scf=item["label"]["scf_status"],
                 max_geometry_error_angstrom=item["max_geometry_error_angstrom"],
             )
             for item in accepted

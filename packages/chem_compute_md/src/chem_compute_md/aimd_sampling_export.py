@@ -1433,8 +1433,12 @@ def _accept_label(frame, label, method_ref, energy_kind):
     mapping = label.source_to_label_atom_index
     if sorted(mapping) != list(range(count)) or len(label.symbols) != count:
         raise ValueError("source_to_label_atom_index must be a complete zero-based permutation")
-    if [label.symbols[i] for i in mapping] != geometry["symbols"]:
-        raise ValueError("ordered elements disagree under the supplied map")
+    for i, j in enumerate(mapping):
+        if label.symbols[j] != geometry["symbols"][i]:
+            raise ValueError(
+                "ordered elements disagree under the supplied map: "
+                f"zero-based source atom {i} ({geometry['symbols'][i]}) maps to label atom {j} ({label.symbols[j]})"
+            )
     cell, positions, forces = map(
         np.asarray, (label.cell_angstrom, label.positions_angstrom, label.forces_ev_per_angstrom)
     )
@@ -1446,7 +1450,12 @@ def _accept_label(frame, label, method_ref, energy_kind):
         raise ValueError("DFT label changed cell or periodic boundary flags")
     _, distances = find_mic(positions[mapping] - geometry["positions_angstrom"], cell, label.pbc)
     if np.max(distances) > 2e-5:
-        raise ValueError("DFT label changed geometry after atom mapping and MIC")
+        i = int(np.argmax(distances))
+        raise ValueError(
+            "DFT label changed geometry after atom mapping and MIC: "
+            f"zero-based source atom {i} to label atom {mapping[i]}, "
+            f"maximum displacement {distances[i]:.8g} angstrom > 2e-5; verify coordinates and units"
+        )
     return forces[mapping].tolist(), float(np.max(distances))
 
 
@@ -1544,7 +1553,10 @@ def bind_aimd_dft_labels(
                 raise ValueError("label frame ID is absent from the selection")
             forces, position_error = _accept_label(frame, label, method_ref, energy_kind)
         except ValueError as exc:
-            rejected.append(dict(frame_id=label.frame_id, reason=str(exc)))
+            refusal = dict(frame_id=label.frame_id, reason=str(exc))
+            if frame is not None and "source_scf" in frame:
+                refusal.update(source_scf=frame["source_scf"], candidate_scf=label.scf_status)
+            rejected.append(refusal)
             continue
         accepted.append(
             dict(
