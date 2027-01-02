@@ -5,6 +5,7 @@ import hashlib
 import io
 import json
 import math
+import re
 from collections import Counter, defaultdict
 from collections.abc import Callable
 from typing import Literal
@@ -24,6 +25,7 @@ from chem_compute_ml.grouped_regression import (
     Column,
     GroupedRegression,
     Sample,
+    reporting_atomic_numbers,
     training_element_states,
 )
 from chem_compute_ml.matrix_regression import digest
@@ -160,15 +162,80 @@ def _number(raw: str, field: str, line: int) -> float:
     return value
 
 
+def _verify_table(table: CsvReference, content: bytes) -> None:
+    if len(content) > MAX_TABLE_BYTES:
+        raise ValueError("grouped_csv_exceeds_4_mib")
+    if hashlib.sha256(content).hexdigest() != table.expected_file_sha256:
+        raise ValueError("grouped_csv_digest_mismatch")
+
+
+def metal_split_audit(table: CsvReference, content: bytes) -> JsonDict:
+    """Read bare substrate identities only; do not inspect labels or modify splits."""
+    _verify_table(table, content)
+    stream = csv.reader(io.StringIO(content.decode("utf-8-sig"), newline=""), strict=True)
+    rows: list[JsonDict] = []
+    symbols = reporting_atomic_numbers()
+    splits: dict[str, set[str]] = defaultdict(set)
+    materials: dict[str, set[str]] = defaultdict(set)
+    ids: set[str] = set()
+    try:
+        header = next(stream, [])
+        if len(set(map(str.casefold, header))) != len(header) or any(
+            not key or key.strip() != key or not key.isprintable() for key in header
+        ):
+            raise ValueError("grouped_csv_ambiguous_header")
+        if not {"formula", "facet"} <= set(header):
+            raise ValueError("metal_split_requires_formula_and_facet")
+        for number, values in enumerate(stream, 2):
+            if number > 4097 or len(values) != len(header):
+                raise ValueError(f"metal_split_invalid_record_or_limit:{number}")
+            row = dict(zip(header, values, strict=True))
+            sid = row.get("sample_id")
+            if sid is not None:
+                if not is_identifier(sid) or sid in ids:
+                    raise ValueError(f"metal_split_missing_or_duplicate_sample:{number}")
+                ids.add(sid)
+            fields = {k: row.get(k) for k in ("sample_id", "formula", "facet", "site", "split", "material_id", "element")}
+            match = re.fullmatch(r"([A-Z][a-z]?)(?:[1-9][0-9]*)?", row["formula"])
+            symbol = match[1] if match and symbols.get(match[1]) else None
+            issue = None
+            if not symbol:
+                issue = "unknown_or_nonunary_formula"
+            elif row.get("element") not in (None, "", symbol):
+                issue = "element_formula_conflict"
+            else:
+                if row.get("split") in ("train", "test", "calibration"):
+                    splits[symbol].add(row["split"])
+                else:
+                    issue = "missing_or_unknown_split"
+                if is_identifier(row.get("material_id")):
+                    materials[symbol].add(row["material_id"])
+            rows.append(dict(**fields, csv_record_number=number, substrate_element=symbol, issue=issue))
+    except csv.Error as exc:
+        raise ValueError(f"invalid_grouped_csv:line_{stream.line_num}") from exc
+    if not rows:
+        raise ValueError("empty_grouped_csv")
+    overlap = {k: sorted(v) for k, v in splits.items() if len(v) > 1}
+    by_split = {part: sorted(k for k, parts in splits.items() if part in parts)
+                for part in ("train", "calibration", "test")}
+    incomplete = not by_split["train"] or not by_split["test"] or any(r["issue"] for r in rows)
+    return dict(
+        file_sha256=table.expected_file_sha256, records=rows, elements_by_split=by_split,
+        split_overlap=overlap, fragmented_material_ids={k: sorted(v) for k, v in materials.items() if len(v) > 1},
+        status="overlap" if overlap else "incomplete" if incomplete else "no_element_overlap",
+        scope="Unary bare formulas only; not evidence of metallicity or an independent test. Resolve flagged "
+              "records first. In a new table use one material_id per element across all facets and sites, "
+              "preserve parent links, and reserve entire predeclared test elements before refitting. "
+              "Never reuse an exposed holdout as blind validation. No split changes or label review.",
+    )
+
+
 def _parse(
     features: list[Column], table: CsvReference, content: bytes, targets: list[Column],
     formula_inputs: set[str] | None = None,
 ) -> tuple[list[JsonDict], JsonDict]:
     """Read every row. Do not impute labels, infer identities or drop failed observations."""
-    if len(content) > MAX_TABLE_BYTES:
-        raise ValueError("grouped_csv_exceeds_4_mib")
-    if hashlib.sha256(content).hexdigest() != table.expected_file_sha256:
-        raise ValueError("grouped_csv_digest_mismatch")
+    _verify_table(table, content)
     mixed = isinstance(table, GroupedCsv) and table.include_candidates
     pool = not targets
     paired = isinstance(table, (ContrastCsv, AdsorptionCsv))

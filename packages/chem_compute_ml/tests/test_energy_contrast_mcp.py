@@ -628,6 +628,32 @@ def test_paired_csv_keeps_ids_missing_and_common_holdout(
     assert "contrast_comparison_unpaired" in compare(refresh=True)["message"]
 
 
+def test_surface_split_audit_does_not_guess_alloy_or_reassign_rows(
+    workflow: tuple[Path, Invoke, Invoke, Invoke],
+) -> None:
+    project, ml, _, _ = workflow
+    table = project / "faces.csv"
+    table.write_text(
+        "formula,facet,material_id,site,split,element,OH\n"
+        "Au16,111,a,top,test,Au,-1\nAu24,100,b,bridge,train,Au,-2\n"
+        "AuPt,111,c,top,test,Au,-1\n?,111,d,top,train,,\nFe,111,e,top,train,Co,\n"
+    )
+    raw = table.read_bytes()
+    response = ml(dict(
+        operation="sparse_multiobjective_v1",
+        metal_split_csv=dict(csv_path=str(table), expected_file_sha256=hashlib.sha256(raw).hexdigest()),
+    ))
+    assert not response["training_executed"] and table.read_bytes() == raw
+    audit = response["receipt"]
+    assert audit["split_overlap"] == {"Au": ["test", "train"]}
+    assert audit["fragmented_material_ids"] == {"Au": ["a", "b"]}
+    assert audit["elements_by_split"]["test"] == ["Au"]
+    assert [r["issue"] for r in audit["records"]] == [
+        None, None, "unknown_or_nonunary_formula", "unknown_or_nonunary_formula", "element_formula_conflict",
+    ]
+    assert audit["records"][1]["split"] == "train" and "OH" not in audit["records"][1]
+
+
 def test_adsorption_csv_joins_by_site_without_subtracting_distinct_species(
     workflow: tuple[Path, Invoke, Invoke, Invoke],
 ) -> None:

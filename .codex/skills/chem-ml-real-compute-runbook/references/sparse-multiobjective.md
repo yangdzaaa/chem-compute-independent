@@ -6,6 +6,15 @@
 
 用 `ml-train/ml_train_evaluate_predictions` 的 `sparse_multiobjective_v1` 处理同一批主体的不同观测子集。一层对应一个目标和一个保真层。层的 `key`、`objectives` 的键和 `paired_baseline` 必须逐字匹配，不接受首尾空白。若出现近似重复的键，先核实原始层名和优化方向，不要自动去空格合并。先核对主体、描述符来源和标签来源。每层必须保持单位、参考态和计算口径一致。低成本结果要单独成层，不能补进高成本标签。没有观测时传空数组，实测零值照常传入。
 
+只有化学式和面指数时，先用 `ml_train_evaluate_predictions` 只读检查原表，不用提交描述符或目标：
+`{"operation":"sparse_multiobjective_v1","metal_split_csv":{"csv_path":"项目内 CSV 绝对路径","expected_file_sha256":"原文件摘要"}}`。
+必需列 formula（裸基底化学式，如 Pt16）、facet；核对原划分要有 split（train/calibration/test），
+可附 sample_id、site、element、material_id。其余列不参与判断。只识别单元素符号及可选正整数下标，不判定金属性。
+看 records 的原记录序号与 issue，合金、未知或元素冲突先核实。没有 train/test 或记录不全不能证明隔离。
+查 elements_by_split 和 split_overlap：如 Pt16(100) 在 test、Pt24(111) 在 train，原模型并未留出 Pt。
+按原定外推元素在副本中把对应全部晶面与位点留在同一分区；按 fragmented_material_ids 合并同元素的材料组，
+保留原母体关联，再检查。已看过的测试结果不能当新盲测。训练前另备符合下方格式的特征和标签表，不把 formula 当特征。
+
 要检验新金属泛化，单金属面板应把同一金属所有晶面、位点的 material_id 统一，逐行声明 element，并将整个金属放在同一分区。只留一块晶面时，另一面可能已入训。逐层查 oof 和 test 的 element_transfer 及各预测的 training_element_status：seen 表示该折该层已学过同元素标签；unseen 才是未见元素；unknown 无法确认。数不同金属看 elements，不把位点行数 rows 或母体组数当金属数。即使 expansion 返回 review 也不保证新元素泛化。
 
 只想判断第一批回算后是否能缩小筛选范围，不必手抄训练参数。给 `ml_train_evaluate_predictions` 的 request 仅传 `operation="sparse_multiobjective_v1"`、`review_only=true` 和 `previous_panel={receipt_path,expected_file_sha256}`。原调用成功但所有层都无法评估时，也可保留完整路由结果重开清单。核对 label_inventory 的训练行数与独立组数、joint_test 和 expansion。若 hold，只按 retained_plan 中既有预算和选中的缺项做人工复核，不按模型淘汰候选；budget_exhausted 就不再补算。同一金属上的两个方向不是两个独立金属；重命名或重新导出也不能把同一 observation_sha256 当新证据。此复核不重读原 XML，不再训练，也不产生新授权。

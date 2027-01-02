@@ -32,6 +32,7 @@ from chem_compute_ml.grouped_csv import (
     GroupedCsv,
     candidate_view,
     expand_csv,
+    metal_split_audit,
 )
 from chem_compute_ml.grouped_regression import (
     GroupedRegression,
@@ -573,6 +574,9 @@ def tools() -> list[ToolSpec]:
                 " For a frozen-slab static return set completion_preview.adsorption_return to a pinned "
                 "{receipt_path,expected_file_sha256} of the adsorption_table_v1 request. Use selected_candidate_id "
                 "as adsorbed.task_id. Inspect completion_return before reusing its sparse request."
+                " For a read-only new-metal split audit before fitting use sparse_multiobjective_v1 with only "
+                "metal_split_csv={csv_path,expected_file_sha256}: formula (bare substrate), facet, split; "
+                "optional sample_id, material_id, element, site. Check split_overlap, fragmented_material_ids and issues."
                 " For separate single-metal OH/OOH adsorption targets use sparse_multiobjective_v1 with "
                 "adsorption_csv (csv_path, expected_file_sha256, method, kind, settings_hash, fidelity, "
                 "references keyed per objective, optional descriptor_tables joined by sample_id), "
@@ -832,6 +836,11 @@ def _evaluation_schema() -> JsonDict:
         if model is ContrastTable:
             body["properties"]["contrast_endpoints"] = endpoints
         if model is SparseMultiobjective:
+            variants.append(dict(
+                type="object", title="MetalSplitAudit", additionalProperties=False,
+                properties=dict(operation={"const": "sparse_multiobjective_v1"}, metal_split_csv=CsvReference.model_json_schema()),
+                required=["operation", "metal_split_csv"],
+            ))
             contrast_budget = ContrastCompletionBudget.model_json_schema()
             regression["$defs"].update(contrast_budget.pop("$defs"))
             variants.append(dict(
@@ -1235,6 +1244,12 @@ def ml_train_evaluate_predictions(arguments: JsonDict) -> JsonDict:
                         metric_origin="grouped_out_of_fold", independent_validation=False,
                     )
                 if operation == "sparse_multiobjective_v1":
+                    if "metal_split_csv" in raw:
+                        if set(raw) != {"operation", "metal_split_csv"}:
+                            raise ValueError("metal_split_audit_separate_from_fit")
+                        table_ref = CsvReference.model_validate(raw["metal_split_csv"])
+                        audit = metal_split_audit(table_ref, read_table(project, table_ref))
+                        return _preview_result(operation, mode, receipt=audit, independent_validation=False)
                     parent = previous_sparse_panel(project, raw["previous_panel"]) if "previous_panel" in raw else None
                     if "review_only" in raw:
                         allowed = {"operation", "previous_panel", "review_only", "contrast_review_budget"}
