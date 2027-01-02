@@ -551,3 +551,110 @@ def test_medium_receipt_aliases_are_not_independent_results_stdio(tmp_path):
         segment = dict(water, source_ref=gas["source_ref"], artifact_sha256="b"*64, observed_sha256="b"*64)
         independent = plan(5, [*joint, gas, gas, segment])
         assert independent["status"] == "ok" and independent["estimated_fee_minor"]["required"] == 0
+
+
+def test_conditional_budget_reopens_molecular_children_stdio(tmp_path):
+    """Synthetic Gaussian reviews; the molecular reader, not the budget, reopens files."""
+    from test_molecular_thermal_handoff import _example, _outputs
+
+    root = tmp_path / "project"
+    root.mkdir()
+    evidence = tmp_path / "evidence"
+    evidence.mkdir()
+    env = dict(CHEM_COMPUTE_PROJECT_ROOT=str(root), CHEM_COMPUTE_EVIDENCE_ROOT=str(evidence))
+    with start_mcp_server("compute", env_overrides=env) as server:
+        initialize_mcp(server)
+        ids = iter(range(2, 50))
+
+        def molecular(**args):
+            req = dict(server="visualization", tool="visualization_molecular_analysis",
+                       arguments=dict(args, project_root=str(root)))
+            receipt = call_mcp_tool(server, "chem_compute_call_tool", req, next(ids))
+            assert receipt["call_status"] == "ok", receipt
+            return receipt["result"].get("result", receipt["result"])
+
+        (root / "oh.xyz").write_text("2\nOH\nO 0 0 0\nH 0.94 0 0\n2\nOH\nO 0 0 0\nH 1.04 0 0\n")
+        req = _example("gaussian", "optimized_inputs")
+        params = req["parameters"]
+        opts = dict(route="#p HF/def2-SVP Opt", smiles=params["smiles"], charge=0, multiplicity=2,
+                    nprocshared=params["nprocshared"], memory=params["memory"], rmsd_angstrom=0.001)
+        base = dict(operation="conformer_inputs", engine="gaussian", source_path="oh.xyz", output_stem="oh")
+        opts["selection"] = molecular(**base, parameters=dict(opts, review_only=True))["selection"]
+        seeds = molecular(**base, parameters=opts)["candidates"]
+        policy = {k: params[k] for k in ("electronic_model", "single_point_model", "spin_tolerance")}
+        policy.update(sources=[], geometry_review=dict(rmsd_angstrom=0.001))
+        for i, seed in enumerate(seeds):
+            path = f"opt-{i}.out"
+            text = _outputs("gaussian", seed["candidate_id"])[0][0]
+            (root / path).write_text(text.replace("0.97", "1.04") if i else text)
+            policy["sources"].append(dict(engine="gaussian", path=path, candidate_id=seed["candidate_id"], level="SCF"))
+
+        def audit():
+            return molecular(**base, parameters=dict(opts, review_only=True, workload_review=policy))["workload"]
+
+        items, sources = [], []
+        for i, parent in enumerate(audit()["candidates"]):
+            params["optimization_source"] = parent["optimization_source"]
+            child, = molecular(**req)["candidates"]
+            for role in (["single_point"] if i else ["frequency", "single_point"]):
+                stage = "vibration" if role == "frequency" else role
+                model = policy["electronic_model" if role == "frequency" else "single_point_model"]
+                deck = child["artifacts"][role]
+                items.append(dict(id=f"{i}-{role}", structure_sha256=child["candidate_id"], stages=[stage],
+                                  method=model["method"] + "/" + model["basis"], environment=model["environment"],
+                                  input_sha256=deck["sha256"], charge=child["charge"], multiplicity=child["multiplicity"]))
+                if not i:  # Second candidate's SP has only an input, no reviewed output.
+                    path = f"{role}.out"
+                    (root / path).write_text(_outputs("gaussian", child["candidate_id"])[0][1 if role == "frequency" else 2])
+                    sources.append(dict(child["review_sources"][role], input_path=deck["path"], path=path))
+        policy["child_review"] = dict(sources=sources[::-1], max_rmsd_angstrom=0.001)
+
+        def plan(receipts):
+            spec = dict(defaults=dict(engine="gaussian", version="16", constraints="none"),
+                        items=items[::-1], receipts=receipts)
+            args = dict(tasks=[], efficiency=dict(budget=spec))
+            result = call_mcp_tool(server, TOOL, args, next(ids))
+            assert not result["can_promote_to_success"]
+            return result["efficiency"]["budget"]
+
+        jobs = plan([])["details"]
+
+        def budget_key(row):
+            assert row["observed_input_sha256"] == row["expected_input_sha256"]
+            stage = "vibration" if row["role"] == "frequency" else row["role"]
+            job, = [j for j in jobs if j["stage"] == stage and j["structure_sha256"] == row["candidate_id"]
+                    and j["input_sha256"] == row["expected_input_sha256"]]
+            return job["key"]
+
+        approved = []
+        for row in audit()["child_inventory"]:
+            assert row["status"] == "retained"
+            pin = row["source"]
+            # Explicit fixture decision for this exact key + output; retained alone is not acceptance.
+            approved.append(dict(key=budget_key(row), structure_sha256=row["candidate_id"], source_ref=pin["path"],
+                                 result_id=pin["expected_sha256"], artifact_sha256=pin["expected_sha256"],
+                                 observed_sha256=pin["expected_sha256"], accepted=True, integrity_passed=True))
+        before = plan(approved)
+        assert before["required"] == dict(optimization=0, vibration=0, single_point=1)
+        for job in before["details"]:
+            if job["result_id"]:
+                assert approved[job["receipt_index"]]["key"] == job["key"]
+        path = root / "frequency.out"
+        path.write_text(path.read_text().replace("0.97", "1.15"))
+        assert plan(approved) == before  # Offline replay cannot see the edit.
+        assert not before["reuse_basis"]["artifacts_reopened"]
+        assert not before["reuse_basis"]["acceptance_independently_verified"]
+        current = audit()
+        assert current["reusable_child_counts"] == dict(frequency=0, single_point=1)
+        failed, = [r for r in current["child_inventory"] if r["status"] != "retained"]
+        assert failed["reason"] == "optimization_frequency_geometry_mismatch"
+        refreshed = []
+        for review in reversed(approved):
+            match, = [r for r in current["child_inventory"] if budget_key(r) == review["key"]
+                      and r["source"]["path"] == review["source_ref"]]
+            refreshed.append(dict(review, observed_sha256=match["source"]["expected_sha256"],
+                                  integrity_passed=match["status"] == "retained"))
+        revised = plan(refreshed)
+        assert revised["errors"][0]["reason"] == "identity_mismatch"
+        assert revised["unique"] == dict(optimization=0, single_point=2, vibration=1)
+        assert revised["required"] == dict(optimization=0, single_point=1, vibration=1)

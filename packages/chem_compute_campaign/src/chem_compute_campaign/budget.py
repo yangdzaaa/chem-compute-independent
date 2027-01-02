@@ -135,7 +135,12 @@ def budget_schema():
         "artifact_sha256, observed_sha256, integrity_passed, accepted and optional acceptance_withdrawn. "
         "A combined output may support separate stage reviews. Distinct keys for the same stage "
         "require independently verified artifacts (e.g. separately extracted segments), not renamed "
-        "results or source references. Review conflicts before planning any rerun."
+        "results or source references. Review conflicts before planning any rerun. "
+        "verified_reuse checks supplied fields only. No files, ledger or acceptance are reopened. "
+        "For molecular children rerun conformer_inputs workload_review, match retained child_inventory "
+        "to details by optimized candidate_id (structure_sha256), role (frequency = vibration) and "
+        "input_sha256, not display IDs. Require matching conditions and a separate review of the same "
+        "output; use its pinned digest and the fresh source.expected_sha256 as observed_sha256."
     )
     return schema
 
@@ -191,6 +196,8 @@ def _roster(data, section, errors, bindings=None):
                 bindings[item.id, stage] = (first_valid_index[item.id], key, identity)
             job = jobs.setdefault(key, dict(stage=stage, structure_sha256=item.structure_sha256,
                                             demand_count=0, reference_count=0, ids=[]))
+            if item.input_sha256 is not None:
+                job["input_sha256"] = item.input_sha256
             job["demand_count"] += 1
             job["reference_count"] += int(item.role == "reference")
             if len(job["ids"]) < 10:
@@ -288,7 +295,7 @@ def _replacements(receipts, jobs, errors):
             errors.append(dict(section="receipts", index=review_indices[key], stage=stage,
                                conflicting_index=review_indices[original], reason="same_stage_artifact_conflict",
                                next_action="verify_separate_artifacts_or_extracted_segments_before_rerun"))
-    return {k: r.result_id for k, r in eligible.items() if k not in invalid}
+    return {k: (r.result_id, review_indices[k]) for k, r in eligible.items() if k not in invalid}
 
 
 def preview_budget(spec):
@@ -354,13 +361,22 @@ def preview_budget(spec):
     for key in ordered[start:stop]:
         job = jobs[key]
         cost = data.rates.minor_per_stage.get(job["stage"]) if data.rates else None
+        result_id, receipt_index = replacements.get(key, (None, None))
         details.append(dict(
-            key=key, **job, retained=key in old if comparable else None, result_id=replacements.get(key),
+            key=key, **job, retained=key in old if comparable else None, result_id=result_id,
+            receipt_index=receipt_index,
             unit_fee_minor=cost, required_fee_minor=0 if key in replacements else cost,
         ))
     return dict(
         version="budget.v1", status="partial" if errors else "ok", submitted=False,
         scope="valid_requests_only" if not complete else "supplied_requests",
+        reuse_basis=dict(
+            scope="conditional_on_supplied_receipts_only", artifacts_reopened=False,
+            acceptance_independently_verified=False,
+            note="verified_reuse and required are conditional estimates, not actual savings. "
+                 "unique is before deductions and covers only valid requests. "
+                 "Recheck source artifacts and acceptance before excluding work.",
+        ),
         unbound_geometry_demands=unbound,
         demands=sum(j["demand_count"] for j in jobs.values()), **breakdown,
         rates=data.rates.model_dump() if data.rates else None, estimated_fee_minor=prices,
