@@ -2507,6 +2507,21 @@ def test_reopen_gas_steps_align_duplicate_equations_and_missing_ranks(run):
     result = run(dict(cantera_rate_plot=dict(prediction=source)))
     assert result["solver_invocations"] == 0 and result["status"] == "partial"
     assert [step["reaction_index"] for step in result["reversals"]] == [115]
+    change, = result["net_changes"]
+    assert (change["delta_total"], change["delta_paired"], change["unattributed_net_change"]) == (10, 6, 4)
+    assert change["closure"] == "incomplete" and change["unpaired_indices"] == [114]
+    assert [p["reaction_index"] for p in change["paired_steps"]] == [115]
+    # Zero remainder alone cannot prove that the archive is complete.
+    extra = deepcopy(record)
+    steps = extra["conditions"][0]["contributions"]
+    steps.append(part(114, 0, 0))
+    extra["conditions"][1]["omitted_count"] = 1
+    assert run(dict(cantera_rate_plot=dict(prediction=extra)))["net_changes"][0]["closure"] == "incomplete"
+    for sample in extra["conditions"]:
+        sample["omitted_count"] = 0
+    complete, = run(dict(cantera_rate_plot=dict(prediction=extra)))["net_changes"]
+    assert complete["closure"] == "closed" and complete["unattributed_net_change"] == 0
+    assert [p["delta_net"] for p in complete["paired_steps"]] == [6, 4]
     plot = ScientificPlot.model_validate(result["document"])
     rows = list(csv.DictReader(io.StringIO(rate_csv(plot))))
     assert [(r["reaction_index"], r["net"]) for r in rows[2:]] == [

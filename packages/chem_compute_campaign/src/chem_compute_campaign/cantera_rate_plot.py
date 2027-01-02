@@ -873,6 +873,27 @@ class _GasPoint(_GasRates):
     contributions: list[_GasStep]
 
 
+def _gas_net_change(low, high, before, after):
+    """Only a retained pair supports a signed change; omitted steps may cancel."""
+    steps = [dict(reaction_index=i, equation=before[i].equation,
+                  delta_net=after[i].net - before[i].net)
+             for i in sorted(before.keys() & after.keys())]
+    steps.sort(key=lambda step: abs(step["delta_net"]), reverse=True)
+    total = high.net - low.net
+    paired = math.fsum(step["delta_net"] for step in steps)
+    residual = total - paired
+    unpaired = sorted(before.keys() ^ after.keys())
+    tolerance = low.roundoff_allowance + high.roundoff_allowance
+    closure = "incomplete"
+    if not (unpaired or low.omitted_count or high.omitted_count):
+        closure = "closed" if abs(residual) <= tolerance else "inconsistent"
+    return dict(from_k=low.temperature_k, to_k=high.temperature_k, units="kmol_m^-3_s^-1",
+                delta_total=total, delta_paired=paired, unattributed_net_change=residual,
+                paired_steps=steps, unpaired_indices=unpaired,
+                omitted_counts=[low.omitted_count, high.omitted_count],
+                roundoff_allowance=tolerance, closure=closure)
+
+
 def _gas_plot(prediction, prediction_archive):
     """Align one feed receipt by reaction index, never by rank or equation text."""
     from chem_compute_core.scientific_plot_render import SERIES_PALETTE
@@ -971,6 +992,8 @@ def _gas_plot(prediction, prediction_archive):
         y_axis=PlotAxis(label="Net gas source", unit=unit), datasets=datasets)
     return dict(type="cantera_rate_plot", status="partial" if omitted or any(r.omitted_count for r in conditions) else "ok",
                 solver_invocations=0, scientific_qualification="not_assessed", omitted_points=omitted,
+                net_changes=[_gas_net_change(lo, hi, a, b)
+                             for (lo, hi), (a, b) in zip(pairwise(conditions), pairwise(records), strict=True)],
                 reversals=reversals, reversal_scope="resolved_steps_recorded_at_adjacent_sorted_temperatures_only",
                 document=plot.model_dump(mode="json"), figure_identity=plot.identity())
 
