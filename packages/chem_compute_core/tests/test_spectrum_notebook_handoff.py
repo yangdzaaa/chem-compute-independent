@@ -757,6 +757,40 @@ def test_isotope_question_hands_off_only_supplied_mode_sources(tmp_path):
         assert ask(goal, dict(named, optimized="dipole.json"))["missing"] == [
             "source", "optimized_role_mismatch"]
 
+        # Same graph, three starts plus a copy. Preserve the source frame
+        # numbers, even if the selected mode belongs to a non-first start.
+        frame = "2\n\nO 0 0 0\nH .97 0 0\n"
+        (root/"starts.xyz").write_text(frame.replace(".97", ".93") + frame*2 + frame.replace(".97", "1.03"))
+        settings = dict(smiles="[OH-]", charge=-1, multiplicity=1, symmetry_aware=True, rmsd_angstrom=.01)
+
+        def review(args):
+            return call_mcp_tool(proc, "chem_compute_call_tool", dict(
+                server="visualization", tool="visualization_molecular_analysis",
+                arguments=dict(args, project_root=str(root), parameters=dict(args["parameters"], **settings))),
+                next(ids))["result"]
+
+        starts = review(dict(operation="conformer_inputs", source_path="starts.xyz",
+                             engine="pyscf", parameters=dict(review_only=True)))["result"]["candidates"]
+        line = json.loads((root/"one.json").read_text())
+
+        def linked(index):
+            (root/"r.json").write_text(json.dumps(dict(record, candidate_id=starts[index]["candidate_id"])))
+            line["sha256"]["r.json"] = hashlib.sha256((root/"r.json").read_bytes()).hexdigest()
+            (root/"one.json").write_text(json.dumps(line))
+            return ask(goal, dict(named, source="starts.xyz"))["candidate_template"]["arguments"]
+
+        wrong_start = review(linked(0))
+        assert wrong_start["status"] == "blocked"
+        args = linked(1)
+        result = review(args)["result"]
+        audit = result["ir_coverage_review"]
+        assert audit["matched_frame_index"] == 1 and audit["completed_candidates"] is None
+        assert audit["mirror_preview_scene"]["frame_indices"] == [0, 3]
+        assert result["candidates"][2]["duplicate_of_frame_index"] == 1
+        assert result["candidates"][3]["ir_evidence"] == "no_matching_receipt_supplied"
+        (root/"r.json").write_text(json.dumps(record))
+        assert review(args)["status"] == "blocked"
+
         handoff = ask(mixed)
         spec = handoff["replay_template"]
         assert spec["model"]["charge"] == -1 and not handoff["isotope_intensities_available"]

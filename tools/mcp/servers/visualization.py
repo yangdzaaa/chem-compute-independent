@@ -64,6 +64,7 @@ def tools() -> list[ToolSpec]:
                 "solvent_on_gas_geometry with gas electronic_model and named-solvent single_point_model. "
                 "For separate input preparation use the same flag with followup_kind=single_point. "
                 "Electronic comparison only, not solution thermochemistry. "
+                "分子候选列表:区分重复帧与近镜像,缺档不等于未算;用总控的 ir_coverage_review 核对选峰起点。 "
                 "PySCF: conformer_inputs with review_only=true returns representative pyscf_start data "
                 "(not optimized geometries); optional single_point_review with selection and electronic_model "
                 "(method=RHF, basis=sto-3g/3-21g/6-31g*/def2-svp, solvation_model=ddCOSMO, epsilon) returns "
@@ -157,6 +158,61 @@ def tools() -> list[ToolSpec]:
     ]
 
 
+def _ir_candidate_coverage(root, result, expected, symmetry):
+    """Join only an exact selected-mode start, never infer a job or weight."""
+    import math
+
+    from mcp_research_tools import _ir_coverage_sources
+
+    from servers.spectroscopy import _ir_mode
+
+    try:
+        if (not isinstance(expected, dict)
+                or set(expected) != {"single", "optimized", "directions", "hessian", "source"}
+                or expected["source"] != dict(path=result["source_path"], sha256=result["source_sha256"])):
+            raise ValueError
+        sources = {k: v["path"] for k, v in expected.items()}
+        mode = _ir_mode(root, sources["single"], allow_area_only=True)
+        pins, missing, record = _ir_coverage_sources(root, sources, mode)
+        if missing or any(pin["sha256"] != expected[k]["sha256"] for k, pin in pins.items()):
+            raise ValueError
+        final, start = record["final"], record["initial"]
+        if (record["converged"] is not True or final["unit"] != "Angstrom"
+                or any(final[k] != start[k] for k in ("charge", "spin"))
+                or [a[0] for a in final["atom"]] != [a[0] for a in start["atom"]]
+                or not all(len(xyz) == 3 and all(math.isfinite(x) for x in xyz) for _, xyz in final["atom"])
+                or mode["model"] != dict(method=record["method"], basis=record["basis"],
+                                         charge=final["charge"], spin=final["spin"])
+                or not math.isclose(record["frequencies_cm1"][mode["mode_1based"]-1], mode["raw"], abs_tol=1e-4)):
+            raise ValueError
+        rows = result["candidates"]
+        matched, = [row for row in rows if row.get("pyscf_start") == start
+                    and row.get("candidate_id") == record["candidate_id"]]
+    except (ValueError, TypeError, OSError, IndexError, KeyError, OverflowError, RecursionError) as exc:
+        raise ValueError("check_pinned_ir_sources_model_and_unique_ordered_candidate_start") from exc
+
+    pending = []
+    for row in rows:
+        if "duplicate_of" in row:
+            row["ir_evidence"] = "duplicate_start_not_an_independent_result"
+        elif row is matched:
+            row["ir_evidence"] = "selected_mode_linked_by_id_and_start"
+        elif "pyscf_start" in row:
+            row["ir_evidence"] = "no_matching_receipt_supplied"
+            pending.append(row["frame_index"])
+        else:
+            row["ir_evidence"] = "not_reviewed"
+    summary = dict(
+        matched_frame_index=matched["frame_index"], candidate_id=matched["candidate_id"],
+        mode=mode, optimized_sha256=pins["optimized"]["sha256"], unmatched_frame_indices=pending,
+        completed_candidates=None, population_inferred=False, full_spectrum=False,
+    )
+    if symmetry and len(pending) == 2:
+        # Preserve the original frame numbers; no rebuilding a two-frame file.
+        summary["mirror_preview_scene"] = dict(frame_indices=pending, mirror_environment="unknown")
+    return summary
+
+
 def visualization_molecular_analysis(arguments: JsonDict) -> JsonDict:
     from chem_compute_campaign.project_analysis import build_analysis_readers
     from chem_compute_campaign.project_fields import build_project_field_registry
@@ -178,6 +234,9 @@ def visualization_molecular_analysis(arguments: JsonDict) -> JsonDict:
                 service = ProjectAnalysisService(files)
                 params = dict(arguments["parameters"])
                 review = params.pop("single_point_review", None)
+                coverage = params.pop("ir_coverage_review", None)
+                if coverage is not None and (review is not None or "gas_frame_sources" in params):
+                    raise ValueError("separate_ir_and_energy_reviews_required")
                 read = service._source
                 if "gas_frame_sources" in params:
                     from functools import partial
@@ -189,6 +248,11 @@ def visualization_molecular_analysis(arguments: JsonDict) -> JsonDict:
                     response = gas_pair_preview(arguments["source_path"], params, review, read)
                 else:
                     response = service.conformer_inputs(dict(arguments, parameters=params), {})
+                if coverage is not None and response["status"] == "ok" and response["result"]["status"] != "blocked":
+                    result = response["result"]
+                    result["ir_coverage_review"] = _ir_candidate_coverage(
+                        arguments["project_root"], result, coverage, params.get("symmetry_aware"),
+                    )
                 if review is not None and response["status"] == "ok" and response["result"]["status"] != "blocked":
                     result = response["result"]
                     result["single_point_review"] = solvent_pair(result, review, read)
