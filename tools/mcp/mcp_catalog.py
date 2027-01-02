@@ -1500,12 +1500,14 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
         ToolSpec(
             name="chem_compute_campaign_plan_followups",
             description=(
-                "Cantera 温扫: 固定进料下比较升温前后的净生成与消耗速率、反应通量、前因子扰动的敏感性。"
                 "进出口转化率与碳收率、恒电位电解法拉第效率 (FE): microkinetics schema=flow_review。"
+                "Cantera 反应分流: 物种稳定化与降低基元步势垒, 用 handoff.cantera_compare.conditions 对照产物分支与选择性。"
+                "区分物种自由能和过渡态能量。查格式用 handoff.cantera_schema=compare。见 chem-reaction-kinetics 的 cantera-compare-conditions。"
+                "Cantera 温扫: 固定进料下对照升温前后的净生成与消耗速率、反应通量、前因子扰动的敏感性。"
                 "两温度同一时间窗: 用 handoff.cantera_history_window 的 product_pair 核对按界面面积归一的累计净生成量"
                 "、窗末瞬时净速率及各自的产物份额, 不是出口收率。"
                 "电解取样量或浓度修订: 按时段核对 FE 和累计量, 见 chem-reaction-kinetics references/workflows.md#verify-sample-plot。"
-                "按分钟分段核对产物 FE、净增量与累计量。按电极面积比较 CO/H2 分电流和电流密度差。"
+                "按分钟分段核对产物 FE、净增量与累计量。按电极面积对照 CO/H2 分电流和电流密度差。"
                 "电极的产率按几何面积或 ECSA 分别归一。"
                 "产物净生成量表与同窗电流积分, 分列 FE 和平均净速率。进出口摩尔流量、甲烷 CH4 转化率与 CO 碳收率核算。"
                 "分解反应通量 (reaction_flux), 区分反应灵敏度 (rate_sensitivity) 与控速步骤。"
@@ -1534,7 +1536,7 @@ def campaign_tools(_handlers) -> list[ToolSpec]:
                 " 已校正取样损失的累计净生成量不走 list_conditions: 查 $defs.CumulativeNet 两表模板, "
                 "指定 condition_id, 同传 flow_table.cumulative_net、current_trace 和 split_sample_s='all'。"
                 " 单批取补液记录: 选定一批后在 flow_table 同传 liquid_inventory、current_trace 与"
-                " split_sample_s='all'。按 sample_intervals.windows 比较 window_mean_net_rates_mol_s。"
+                " split_sample_s='all'。按 sample_intervals.windows 对照 window_mean_net_rates_mol_s。"
                 " 同次实验已分段时保留共同 charge_source, 逐个 condition_id 核算净增量与电荷积分。勿相减累计 FE。"
                 " batch_replicates 仅用于同条件独立重复实验。"
                 " For two conditions compare window_mean_current with optional faradaic.electrode_area (cm2, basis,"

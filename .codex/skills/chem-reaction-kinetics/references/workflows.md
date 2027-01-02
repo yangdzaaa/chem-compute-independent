@@ -2978,6 +2978,14 @@ Check `gas_flux_resolution_per_site_s` on mapped networks or `rates.gas_flux_res
 
 In the mapped example, the optional `sensitivity` reports finite-time coverage and net flux derivatives per eV for a paired change to the named transition-state energy. It moves both barriers consistently. Repeat with a smaller step before interpreting the derivative in a new network. If the perturbed barrier is invalid, use a smaller step or revise the sourced model.
 
+### Cantera 反应分流对照 · 稳定中间体与降低势垒对产物分支比例、选择性的影响
+
+有已审核的 `kinetic_task` 且 `handoff.cantera_compare.conditions` 已含各组输入，直接按 `{"task": kinetic_task}` 调用本工具，勿改模型、覆盖用户选择或再套示例。若需查格式，在同一已审核任务的副本中只把 handoff 换成下面的格式查询。不要用任务顶层 `schema=cantera_compare`，也不要替缺审核的任务填 PASS。
+
+若只有一份开放网络与各组能量，以同一 `input` 分别构造基准和各假设的 `{id,input}`。核实温度、方法、标准态、初始覆盖度、气体分压与标准压、位点密度、时刻与 `selectivity_products` 分母相同；`network` 用该组 `species.*.g_ev` 和每步 `forward_barrier_ev`，注明 `source`。若给的是同参照的绝对 TS 能量，正向势垒为 TS 减去反应物自由能的计量和；逆向以产物为基准。仅稳定中间体且绝对 TS 不变时，必须同步更新以它为反应物的正向势垒；仅降低某个 TS 时两侧势垒同降，物种能不动。不要把改前因子或只改正向势垒称为中间体稳定化。缺 TS 或其变化约定时先补证据。
+
+读 `required_followups[0].conditions` 的各组 `status`、`steady`、`endpoint.coverage`、`endpoint.reservoir_production_per_site_s`、`endpoint.selectivity` 和 `comparison`。明确哪种读数可区分假设，未达稳态只比同刻；没有实测约束不选真机理。只修改势垒的 `barrier_variant` 不适合改变物种能。
+
 Use the gated `{"cantera_schema":"compare"}` query to inspect the multi-condition input. Supply each condition with its own complete temperature, gas partial and standard pressures, and source. Compare coverage and signed production over the sampled history, site balance at each sample, and the standard-state log ratio of forward to reverse rates. `detail="summary"` keeps endpoints and comparison metrics. Resubmit individual failed conditions with corrected inputs. Positive resolved product fluxes support the optional selectivity derivative at the endpoint. That derivative describes the specified finite-time state. A steady-state control analysis requires stationary baseline and perturbed trajectories.
 
 ```json mcp=chem_compute_campaign_plan_followups case=cantera-compare-conditions
@@ -2985,6 +2993,8 @@ Use the gated `{"cantera_schema":"compare"}` query to inspect the multi-conditio
 ```
 
 For a run, replace the schema query in `handoff` with `cantera_compare` containing named `conditions` with `id` and `input` in the mapped-network schema.
+
+### Cantera mapped single-path transient · 单路径瞬态验证
 
 For an executable comparison, use the synthetic two-step pathway below. Both reservoirs have the same composition and distinct labels. A has activity 1.5 and B has zero partial pressure. The site balance gives dθ/dt = 1.5 k₁(1−θ) − (k₁ + k₂)θ. Compare the full time series, signed fluxes and coverage derivative against this equation. Positive `B` means net production.
 

@@ -13,6 +13,7 @@ description: Design and execute reaction-kinetics models through Chem Compute, d
 - FE 降低但净生成速率不变，或电位、面积改变后需比较分电流和电流密度：查[工作流](references/workflows.md#batch-current)。已有两份批次回执或两组气液回执用 `--currents`，不必重做积分。
 - 液相取样、补液后的浓度与电流记录转法拉第效率：查[工作流](references/workflows.md#flow-basis)的 `liquid_inventory`，无需转录净量。
 - 已有反应器进出口流量、想核对论文选择性：查[流量与分母](references/workflows.md#flow-basis)。实测流量不是 Cantera 的界面速率。
+- 已有机理和成组能量，比较中间体稳定化与过渡态势垒变化对分流的影响：查[工作流](references/workflows.md)的 `cantera-compare-conditions`，沿用 `handoff.cantera_compare`。
 - 已有 Cantera 温扫回执，问升温后进料消耗是否加快：在[工作流](references/workflows.md)查 `cantera-rate-plot`，再用同一份回执查 `cantera-reaction-flux`。项目 JSON 可直接用 `prediction.archive.path`，后续传回完整 `prediction_archive` 固定文件与项目。净消耗是负的净生成速率取反；通量分项不能代替扰动灵敏度。
 - 已有表面反应机理文件，比较不同温度下的产物速率：查 `cantera-project-surface`（项目 YAML）。用 `cantera_surface`，不要把文件路径填进结构化网络用的 `cantera_mapped`。
 - 反应证据、项目谱系与成本：`Check reaction evidence`、`Inspect the cost`、`Closed single-site`。

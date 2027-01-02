@@ -817,6 +817,16 @@ def test_research_window_binds_reviewed_pair_and_reuses_archives(run, saved_hist
     assert stale["status"] != "completed" and "cantera_archive_sha256_mismatch" in repr(stale)
 
 
+def test_cantera_branch_hypothesis_discovery(run):
+    for query in ("稳定中间体还是降低某步势垒更能解释分支比例?",
+                  "反应分流由吸附态稳定性还是过渡态能量变化造成?"):
+        hit = run.call("chem_compute_list_tools", query=query)["tools"][0]
+        assert hit["name"] == TOOL and "handoff.cantera_compare.conditions" in hit["description"]
+    for query in ("如何比较中间体的几何结构?", "查看项目任务进度", "统计树上分支比例"):
+        assert TOOL not in {t["name"] for t in run.call("chem_compute_list_tools", query=query)["tools"]}
+    assert "conditions" in run({"cantera_schema": "compare"})["required"]
+
+
 def test_cantera_window_discovery_distinguishes_amount_from_share(run):
     for query in ("CO 的比例升高,可我想提高的是单位面积产量,这两个温度究竟怎么选?",
                   "Cantera 同一时间窗的累计净量与瞬时份额如何比较?"):
