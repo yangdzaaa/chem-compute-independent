@@ -1310,3 +1310,46 @@ def test_anonymous_archive_screens_clean_static_without_energy_ranking(tmp_path,
     assert ambiguous["reasons"] == ["multiple_static_candidates"] and "review_arguments" not in ambiguous
     file.unlink()
     assert "inventory_incomplete" in screen()["reasons"]
+
+
+def test_missing_static_preview_rechecks_group_and_keeps_clean_charge_and_moments(tmp_path):
+    def record(name, atoms, cutoff, electrons, moments, mesh):
+        folder = _write_run(tmp_path, name, -11, atoms=atoms)
+        pos = folder / "POSCAR"
+        if name == "p":
+            pos.write_text(pos.read_text().replace("0.000000 0.000000 0.000000 T", "0.200000 0.000000 0.000000 T"))
+        if name == "g":
+            for file in (pos, folder / "CONTCAR"):
+                file.write_text(file.read_text().replace("3.000000", "14.000000"))
+        _sync_force_positions(folder)
+        xml = folder / "vasprun.xml"
+        xml.write_text(xml.read_text().replace(
+            "<modeling>", f'<modeling><incar><v name="MAGMOM">{moments}</v></incar>'
+            f'<parameters><i name="ISPIN">2</i><i name="NELECT">{electrons}</i>'
+            f'<i name="ENMAX">{cutoff}</i><i name="GGA">PE</i>'
+            '<i name="ISMEAR">0</i><i name="SIGMA">0.08</i></parameters>'
+            f'<kpoints><generation param="Monkhorst-Pack"><v name="divisions">{mesh}</v>'
+            '<v name="usershift">0.5 0 0</v></generation></kpoints>'
+        ))
+        return folder
+
+    bare = record("p", (0,), 270, 11, "1.8", "10 10 1")
+    covered = record("a", (0, 1, 2), 400, 21, "4 5 6", "10 10 1")
+    record("g", (1, 2), 400, 10, "0 0", "1 1 1")
+    archive = _call(dict(task_id="scan", clean_search_root=str(tmp_path), reference_review_only=True))
+    link = archive["hypotheses"][0]["static_preview"]
+    dest = tmp_path / "new"
+    args = dict(link["arguments"], workdir=str(dest), periodic_boundary_flags=[True, True, False])
+    result = _call(args, link["tool"])
+    assert result["status"] == "preview", result
+    assert not result["files_written"] and not result["local_potcar_read"] and not result["submit_handoff"]
+    assert result["structure_identity"]["planned_sha256"] == sha256((bare / "CONTCAR").read_bytes()).hexdigest()
+    assert result["target_vasp_version"] == "6.4.0"
+    assert result["files"]["KPOINTS"]["content"].splitlines()[2:] == ["Monkhorst-Pack", "10 10 1", "0.5 0 0"]
+    incar = result["files"]["INCAR"]["content"]
+    for line in ("ENCUT = 400", "MAGMOM = 1.8", "NELECT = 11", "NSW = 0"):
+        assert line in incar
+    xml = covered / "vasprun.xml"
+    xml.write_text(xml.read_text().replace("400", "410"))
+    assert _call(args, link["tool"])["blockers"] == ["clean_static_source_or_gap_changed"]
+    assert not dest.exists()

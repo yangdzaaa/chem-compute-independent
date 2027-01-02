@@ -1,10 +1,12 @@
 """Bounded, read-only role hypotheses for unlabelled VASP adsorption archives."""
 
+import json
 from collections import Counter
 from hashlib import sha256
 from pathlib import Path
 
 from chem_compute_vasp.adsorption_method import adsorption_method_review
+from chem_compute_vasp.execution_settings import OutcarSettings, XmlSettings
 from chem_compute_vasp.parse import VaspRealOutputDirectoryRequest, parse_vasp_real_output_directory
 
 from servers.structure_poscar import _parse_poscar_bytes
@@ -22,7 +24,7 @@ def _same_cell(a, b):
     return all(abs(x - y) <= 2e-5 for u, v in zip(a, b, strict=True) for x, y in zip(u, v, strict=True))
 
 
-def _inspect(path, row, budget):
+def _inspect(path, row, budget, capture):
     files = {}
     remaining = 64_000_000
     for name in ("POSCAR", "CONTCAR", "OUTCAR", "vasprun.xml"):
@@ -48,13 +50,17 @@ def _inspect(path, row, budget):
                 expected_contcar_sha256=end["source_poscar_sha256"],
                 expected_output_sha256={n: sha256(files[n]).hexdigest() for n in ("OUTCAR", "vasprun.xml")})
     # Use the clean-slab parser for every record to request the stricter static frame check.
+    xml = XmlSettings()
     run = parse_vasp_real_output_directory(VaspRealOutputDirectoryRequest(run_label="clean_slab", **pins),
-                                           contents=files, check_endpoint=True)
+                                           contents=files, check_endpoint=True, method_out=xml)
     data = run.parsed_result.data
     row.update(_source(run), composition=Counter(pos["atom_symbols"]), review_input=pins,
                endpoint_frame=data["outcar_summary"]["endpoint_frame"], parser_blockers=data["parser_blockers"],
                settings=data["outcar_summary"]["adsorption_energy_settings"])
-    return run, pos, end, files["POSCAR"], files["CONTCAR"]
+    logs = OutcarSettings()
+    if capture:
+        logs.consume(files["OUTCAR"].decode(errors="replace"))
+    return run, pos, end, files["POSCAR"], files["CONTCAR"], xml, logs
 
 
 def _usable(row):
@@ -160,7 +166,7 @@ def _screen(rows, records, a, b, extra):
     return case
 
 
-def review_archive(arguments):
+def review_archive(arguments, *, preview_source=None):
     root = Path(arguments["clean_search_root"]).expanduser()
     if not arguments["clean_search_root"].strip() or root.is_symlink() or not root.is_dir():
         raise ValueError("invalid_search_root")
@@ -171,7 +177,7 @@ def review_archive(arguments):
     for i, path in enumerate(paths[:24], 1):
         row = rows[i] = dict(index=i, output_directory=str(path))
         try:
-            records[i] = _inspect(path, row, budget)
+            records[i] = _inspect(path, row, budget, preview_source is not None)
         except (ValueError, OSError, IndexError, KeyError, RuntimeError, ArithmeticError) as exc:
             row["unavailable"] = str(exc)
     for a in records:
@@ -202,6 +208,17 @@ def review_archive(arguments):
             case["status"] = "needs_review"
             case.pop("target_if_confirmed", None)
             case.pop("review_arguments", None)
+        elif case["status"] == "check_one_clean_static":
+            pins = {k: v for k, v in case["review_arguments"].items() if isinstance(v, dict)}
+            digest = sha256(json.dumps(pins, sort_keys=True).encode()).hexdigest()
+            case["static_preview"] = dict(
+                tool="vasp_input_bundle_compile",
+                arguments=dict(task_family="static", write=False, defer_potcar=True,
+                               clean_static_source=dict(clean_search_root=str(root.resolve()), group_sha256=digest)),
+                next_check="Supply a preview workdir and declared periodic_boundary_flags; inspect unresolved choices.",
+            )
+            if preview_source is not None and digest == preview_source["group_sha256"]:
+                preview_source.update(pins=pins, covered=records[case["covered"]], clean=records[case["relaxed_clean"]])
     return dict(
         status="review", task_id=arguments["task_id"], tool="vasp_real_adsorption_qualify",
         reference_review_only=True, discovered=len(paths), truncated=truncated, records=list(rows.values()),

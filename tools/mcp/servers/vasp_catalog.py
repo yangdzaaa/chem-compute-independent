@@ -2339,6 +2339,16 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
                     "task_family": {"type": "string"},
                     "project_root": {"type": "string", "minLength": 1},
                     "adsorption_batch": _adsorption_batch_schema(),
+                    "clean_static_source": {
+                        **object_schema({
+                            "clean_search_root": {"type": "string", "minLength": 1},
+                            "group_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$"},
+                            "neutral": {"const": True},
+                        }, required=["clean_search_root", "group_sha256"]),
+                        "description": "Preview only. Recheck a missing clean single point from static_preview "
+                                       "on vasp_real_adsorption_qualify. Set neutral only for an explicitly "
+                                       "neutral bare slab with PAW electron count deferred. Never submit.",
+                    },
                     "expected_batch_sha256": {
                         "type": "string", "pattern": "^[0-9a-f]{64}$",
                         "description": "Required for adsorption batch write. Pin the final reviewed preview including parameter reasons and destination.",

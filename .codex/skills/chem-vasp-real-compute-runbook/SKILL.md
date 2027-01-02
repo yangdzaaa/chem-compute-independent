@@ -810,6 +810,8 @@ Task-family additions:
 
 只有一个已授权本地归档根、还不知道哪个目录是哪种结构时，用 `vasp_real_adsorption_qualify`，只传 `task_id`、`reference_review_only=true`、`clean_search_root`。看 `records` 和 `hypotheses` 的编号，核对同胞、基底起始位点与自由度、组成差和独立参照。适用于与基底元素不重叠、组成差恰为一个独立参照胞的假设；不能据此确认气相、吸附物身份或执行授权。每目录最多 64 MB，总计 192 MB，最多 24 条记录和 24 对假设。截断、缺档、重复匹配、同元素或换序看 `reasons`，不要按能量择低。没有唯一假设时先向用户核实角色和原子映射。
 
+若 `check_one_clean_static` 确认只缺裸面单点，复用该行 `static_preview.arguments` 调 `vasp_input_bundle_compile`。补预览目的 `workdir`，用项目已声明的 `periodic_boundary_flags`。工具重查原根与三份来源，取裸面 CONTCAR（保留约束）、覆盖态的实际 ENCUT、网格、中心和原始 shift。查 `clean_static_review`：`observed_settings`、`origins` 和版本来自哪一份输出，`unresolved` 尚缺什么。先按已确认协议提供 `incar_overrides`、`vasp_version`，不能凭覆盖态猜裸面总电子数、磁矩序列或从网格猜真空轴。确认中性且不指定 NELECT 才可显式设 `clean_static_source.neutral=true`；复用裸面 NELECT 须确认相同 PAW 价电子定义。MAGMOM 是起始种子，非最终磁矩。仅常规共线静态草稿，不替代特殊方法复核。保持 `write=false`、`defer_potcar=true`；不复制势或波函数，不提交。
+
 按每个 `covered` 分开看 `substrate_matches`：给出和覆盖态起始基底相符的裸面 POSCAR 或 CONTCAR；同胞但位点、顺序或约束不符的行不是第二个已匹配母体。若存在多个匹配母体，不自动选择。气相缺失、多个候选或归档不全时，`partial_review_arguments` 仅供原入口核实两板及已有的静态几何来源，不选分子、不据此建议补算；不要把一组的参照套给另一组。
 
 在同一入口复核 `review_arguments`。仅当参照、方法、势、磁态和来源均确认，`static_candidate` 或 `relaxed_candidate` 才可考虑复用；`check_one_clean_static` 是条件建议，查过其他归档仍缺静态时才考虑用裸面弛豫 CONTCAR 和 `target_if_confirmed` 补裸面单点。不要把廉价弛豫能拿来相减。初筛不计算吸附能、不提交。

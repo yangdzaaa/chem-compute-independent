@@ -1271,6 +1271,13 @@ def _checked_input_bundle(arguments: JsonDict, *, batch_child: bool = False) -> 
 
 
 def vasp_input_bundle_compile(arguments: JsonDict) -> JsonDict:
+    if "clean_static_source" in arguments:
+        from servers.vasp_clean_static import preview
+
+        try:
+            return preview(arguments, _checked_input_bundle)
+        except (ValueError, OSError, ArithmeticError, RuntimeError) as exc:
+            return dict(status="BLOCK", blockers=[str(exc)], files_written=False, can_promote_to_success=False)
     if "supercell_source" in arguments:
         from servers.vasp_supercell import replay
 
