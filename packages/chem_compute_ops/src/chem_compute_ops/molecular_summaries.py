@@ -521,6 +521,67 @@ def _conformer_identity(service, rows, qst2=None):
         return dict(review, reason=str(exc))
 
 
+def _mixed_model_review(rows):
+    """Project only explicit, simple native routes into a read-only Opt review."""
+    import re
+
+    # No stripping of additional keywords: solvent, dispersion, SCF, constraints
+    # and custom basis settings need the native input, not an invented default.
+    methods = r"(HF|B3LYP|PBE0|PBE|BP86)"
+    bases = r"(def2-(?:SVP|TZVP|TZVPP|QZVP|QZVPP)|(?:aug-)?cc-pV[DTQ]Z|6-31G\*{0,2}|STO-3G)"
+    jobs = r"\s+(Opt(?:\s+Freq)?|Freq)"
+    models, sources, settings = {}, [], {}
+    for row in rows:
+        engine = row["engine"]
+        pin = row.get("thermal_source")
+        route = row.get("route") or ""
+        entry = models[engine] = dict(route=route)
+        if not pin or row["status"] != "available" or "task_id" in row:
+            entry["reason"] = "review_independent_pinned_output_required"
+            continue
+        evidence = row.get("evidence", {})
+        thermo = evidence.get("thermochemistry", {})
+        for key in ("temperature_kelvin", "pressure_atm"):
+            if thermo.get(key) is not None:
+                entry[key] = thermo[key]
+        state = evidence.get("geometry", {}).get("state")
+        if isinstance(state, (list, tuple)) and len(state) == 2 and all(type(v) is int for v in state):
+            entry.update(charge=state[0], multiplicity=state[1])
+        if evidence.get("vibrations", {}).get("frequency_count"):
+            entry["printed_frequency_source"] = pin
+        pair = (r"#[pnt]?\s*" + methods + "/" + bases if engine == "gaussian" else methods + r"\s+" + bases)
+        match = re.fullmatch(pair + jobs, route.strip(), re.I)
+        if not match:
+            entry["reason"] = "review_full_route_and_native_input"
+            continue
+        method, basis, job = match.groups()
+        entry.update(method=method, basis=basis)
+        converged = row.get("optimization_converged", row.get("progress", {}).get("optimization_converged"))
+        if not job.lower().startswith("opt") or converged is not True:
+            entry["reason"] = "locate_converged_optimization_first"
+            continue
+        if "charge" not in entry:
+            entry["reason"] = "printed_state_required"
+            continue
+        settings[engine] = dict(charge=state[0], multiplicity=state[1],
+                                electronic_model=dict(method=method, basis=basis))
+        sources.append(dict(pin, engine=engine, level=row["level"], include_evidence=True))
+        resources = ["memory", "nprocshared"] if engine == "gaussian" else ["nprocs", "maxcore_mb"]
+        entry["required_for_review"] = ["output_stem", "smiles", "electronic_model.environment", *resources]
+    a, b = models.values()
+    keys = ("method", "basis", "charge", "multiplicity", "temperature_kelvin", "pressure_atm")
+    review = dict(
+        printed=models, target_selected=False, ranking_performed=False,
+        differing_fields=[k for k in keys if k in a and k in b and str(a[k]).casefold() != str(b[k]).casefold()],
+        unconfirmed_fields=[k for k in keys if k not in a or k not in b] + ["environment", "standard_state"],
+    )
+    if sources:
+        review["optimization_review_template"] = dict(operation="output_summaries", parameters=dict(
+            sources=sources, optimization_review=settings, include_thermal_sources=True, detail="compact",
+        ))
+    return review
+
+
 def _optimization_comparisons(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Compare only complete batches, with one declared molecule/model per engine."""
     from chem_compute_core.molecular_analysis import finite
@@ -1620,6 +1681,10 @@ def summaries(service, request, *, workload_route: str | None = None):
         key = "qst2_review" if "qst2_review" in p else "conformer_identity_review"
         result[key] = _conformer_identity(service, rows, p.get("qst2_review"))
         result["analysis_id"] = identity([analysis_id, result[key]])
+        if (handoff and key == "conformer_identity_review"
+                and {row.get("engine") for row in rows} == {"gaussian", "orca"}):
+            result["common_model_review"] = _mixed_model_review(rows)
+            result["analysis_id"] = identity([result["analysis_id"], result["common_model_review"]])
     if imaginary:
         result["imaginary_review_counts"] = mode_counts
     if reviewing:

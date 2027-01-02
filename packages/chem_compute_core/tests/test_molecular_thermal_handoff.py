@@ -10472,12 +10472,39 @@ def test_mixed_population_query_reviews_native_conditions_and_duplicate_geometry
     thermo = [r["evidence"]["thermochemistry"] for r in (a, b)]
     assert [(r["temperature_kelvin"], r["pressure_atm"]) for r in thermo] == [(298.15, 1), (320, 2)]
     assert report["conformer_identity_review"]["status"] == "unresolved"
+    mixed = report["common_model_review"]
+    assert mixed["differing_fields"] == ["method", "basis", "temperature_kelvin", "pressure_atm"]
+    assert not mixed["target_selected"] and "optimization_review_template" not in mixed
+    assert mixed["printed"]["orca"]["printed_frequency_source"] == b["thermal_source"]
+    assert mixed["printed"]["gaussian"]["multiplicity"] == 2
     # Matched settings, but both optimizations refer to the very same OH radical.
     for path, text in combined.items():
         (root / path).write_text(text)
     same = call(**review("比较 Gaussian 与 ORCA 两份构象输出的布居")["summary_request"])
     identity = same["conformer_identity_review"]
     assert not identity["ranking_performed"] and identity["possible_map_rmsd_angstrom"] < 1e-6, identity
+    common = same["common_model_review"]
+    assert not common["differing_fields"] and "environment" in common["unconfirmed_fields"]
+    template = common["optimization_review_template"]
+    assert template["operation"] == "output_summaries" and "output_path" not in template
+    options = template["parameters"]["optimization_review"]
+    for engine in ("gaussian", "orca"):
+        settings = options[engine]
+        assert settings == dict(charge=0, multiplicity=2, electronic_model=dict(method="HF", basis="def2-SVP"))
+        settings["electronic_model"]["environment"] = "gas"
+        settings["smiles"] = "[OH]"
+    options["gaussian"].update(memory="512MB", nprocshared=1)
+    options["orca"].update(maxcore_mb=512, nprocs=1)
+    template["output_stem"] = "mixed-check"
+    verified = call(**template)
+    assert verified["optimization_counts"] == {"ready": 2, "blocked": 0}, verified["rows"]
+    assert not list(root.glob("mixed-check*"))
+    (root / files["b"]).write_text(combined[files["b"]].replace("SVP Opt", "SVP CPCM(Water) Opt"))
+    assert call(**template)["rows"][1]["reason"] == "reviewed_source_revision_mismatch"
+    changed = call(**handoff["summary_request"])["common_model_review"]
+    assert "CPCM(Water)" in changed["printed"]["orca"]["route"]
+    assert "method" in changed["unconfirmed_fields"]
+    assert "orca" not in changed["optimization_review_template"]["parameters"]["optimization_review"]
     assert not review("不要读取文件," + question)
     assert "summary_request" not in review("Gaussian 和 ORCA 的同分子日志能比较 Mulliken 原子布居吗?")
 
