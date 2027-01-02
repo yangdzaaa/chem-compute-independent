@@ -501,6 +501,37 @@ def test_nearest_water_uses_closest_site_and_topology_not_input_group_order():
     assert full["frames"] == [cluster["frame"]]
     assert full["frames"][0]["positions"][0][0] == pytest.approx(-0.35)
     assert full["neighbors"] == list(range(6)) and full["pbc"] == [False] * 3
+    def compare(previous):
+        request = targets | options | dict(compare_prior=dict(handoff=previous, tolerance_nm=1e-6))
+        water_candidates([frame], request, sources, 8)
+        assert crop["water_cluster"]["handoff"] == full
+        return crop["water_cluster"]["prior_comparison"]
+
+    assert compare(full)["max_residual_nm"] == 0
+    shifted = np.asarray(full["frames"][0]["positions"]) + np.array([2, 0.25, 0])
+    previous = full | dict(
+        source="c"*64 + full["source"][64:],
+        frames=[full["frames"][0] | dict(positions=shifted.tolist())],
+        output_files={"pyscf": {"path": "not-read.log"}},
+    )
+    screen = compare(previous)
+    assert not screen["same_source_frame"] and screen["status"] == "within_tolerance"
+    assert "observations" not in screen
+    # Same oxygen sites, but the two H atoms now point in different directions.
+    shifted[1:3] = 2 * shifted[0] - shifted[1:3]
+    previous["frames"][0]["positions"] = shifted.tolist()
+    changed = compare(previous)
+    assert changed["status"] == "different_geometry" and changed["max_hydrogen_residual_nm"] > 0.1
+    assert changed["max_oxygen_residual_nm"] < 1e-12
+    # Do not silently reimage one displaced atom of a prior isolated calculation.
+    shifted = np.array(full["frames"][0]["positions"])
+    shifted[1, 2] += 2
+    previous["frames"][0]["positions"] = shifted.tolist()
+    assert compare(previous)["max_residual_nm"] == 2
+    assert compare(full | dict(charge=0))["status"] == "electronic_state_mismatch"
+    assert compare(full | dict(spin=2))["status"] == "electronic_state_mismatch"
+    assert compare(full | dict(source=h["source"][:-1]+"d"))["status"] == "different_atom_mapping"
+    assert compare(full | dict(length_unit="angstrom"))["status"] == "invalid_prior_handoff"
     for invalid in (1, 6, 7, 8):
         water_candidates([frame], options | dict(oxygen_ids=[0, invalid]), sources, 8)
         assert crop["water_cluster"]["unmatched"] == [invalid]

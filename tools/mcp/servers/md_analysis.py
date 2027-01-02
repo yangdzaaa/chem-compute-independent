@@ -394,6 +394,13 @@ def tools() -> list[ToolSpec]:
                     }, required=["center"]) | {"description": "固定分子跨帧提取。One molecular MSD run: extract the whole bonded group containing this global atom, without any radius or nearest-water ranking. Optional isolated PySCF bridge_batch draft requires confirmed elements and all four explicit fields. Supply actual source gate per item after review. No execution."},
                     "shell":object_schema({
                         "water_cluster": object_schema({
+                            "compare_prior": object_schema({
+                                "handoff":{"type":"object","description":"Original water_cluster.handoff in nm. Output files ignored."},
+                                "tolerance_nm":{"type":"number","minimum":0},
+                            },required=["handoff","tolerance_nm"]) | {
+                                "description":"旧水簇构型复核。For a complete handoff compare all center-relative atom vectors "
+                                "after whole-molecule imaging. Require matching topology, IDs, elements, charge and spin. "
+                                "Geometry only; check the original log separately, no energy transfer."},
                             "nearest_oxygen_count": {"type":"integer","minimum":1,
                                 "description":"Select N whole waters by minimum-image center-to-oxygen distance per frame. No oxygen_ids. Optional radius_nm caps oxygen distance; without it search within half the minimum cell height. Exact ties by first particle ID."},
                             "oxygen_ids": {"type":"array","items":atom_index,"uniqueItems":True,"minItems":1,

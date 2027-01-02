@@ -443,11 +443,70 @@ def water_candidates(frames, request, sources, atoms):
             **{k: request[k] for k in required},
         )
 
+        if cluster and "compare_prior" in request:
+            candidate["prior_comparison"] = _compare_cluster(
+                candidate["handoff"], request["compare_prior"]
+            )
         if "frozen_monomers" in request:
             candidate["frozen_monomers"] = _frozen_monomers(
                 candidate["handoff"], request["frozen_monomers"]
             )
     return pair
+
+
+def _compare_cluster(current, request):
+    """Compare finite geometries in their actual handoff images, not oxygen shells alone."""
+    prior = request["handoff"]
+    tolerance = request["tolerance_nm"]
+    result = dict(
+        tolerance_nm=tolerance,
+        scope="Geometry screen only; not a calculation or energy match. Verify the original "
+        "handoff, printed geometry, method, basis and log with chem_compute_campaign_plan_followups. "
+        "Never attach old outputs to a changed fragment. Different sources do not prove identity.",
+    )
+    if not np.isfinite(tolerance) or tolerance < 0:
+        raise ValueError("compare_prior requires a finite nonnegative tolerance_nm")
+    frames = prior.get("frames")
+    source = prior.get("source")
+    if (not isinstance(frames, list) or len(frames) != 1 or not isinstance(frames[0], dict)
+            or not isinstance(source, str) or ":topology=" not in source
+            or prior.get("length_unit") != "nm" or prior.get("pbc") != [False] * 3):
+        return dict(result, status="invalid_prior_handoff")
+    old, new = frames[0], current["frames"][0]
+    result.update(
+        same_source_frame=source == current["source"] and old.get("step") == new["step"]
+        and old.get("time_ps") == new["time_ps"],
+        same_topology_digest=source.rsplit(":topology=", 1)[1] == current["source"].rsplit(":topology=", 1)[1],
+    )
+    if not result["same_topology_digest"] or any(
+        old.get(k) != new[k] for k in ("particle_ids", "symbols")
+    ) or any(prior.get(k) != current[k] for k in ("center", "neighbors")):
+        return dict(result, status="different_atom_mapping")
+    if any(type(prior.get(k)) is not int or prior[k] != current[k] for k in ("charge", "spin")):
+        return dict(result, status="electronic_state_mismatch")
+    try:
+        reference = np.asarray(old.get("positions"), dtype=float)
+    except (TypeError, ValueError, OverflowError):
+        return dict(result, status="invalid_prior_handoff")
+    xyz = np.asarray(new["positions"], dtype=float)
+    if reference.shape != xyz.shape or not np.isfinite(reference).all():
+        return dict(result, status="invalid_prior_handoff")
+    # Whole molecules have already been imaged by snapshot_shell / _nearest_oxygens.
+    # Do not fold each atom independently here: that could hide a torn gas-phase input.
+    center = new["particle_ids"].index(current["center"])
+    with np.errstate(over="ignore", invalid="ignore"):
+        delta = xyz - reference
+        residual = np.linalg.norm(delta - delta[center], axis=1)
+    if not np.isfinite(residual).all():
+        return dict(result, status="invalid_prior_handoff")
+    worst = int(residual.argmax())
+    return dict(
+        result, status="within_tolerance" if residual[worst] <= tolerance else "different_geometry",
+        center_translation_nm=delta[center].tolist(),
+        max_residual_nm=float(residual[worst]), max_residual_particle_id=new["particle_ids"][worst],
+        max_hydrogen_residual_nm=float(residual[np.asarray(new["symbols"]) == "H"].max()),
+        max_oxygen_residual_nm=float(residual[np.asarray(new["symbols"]) == "O"].max()),
+    )
 
 
 def _frozen_monomers(dimer, states):
