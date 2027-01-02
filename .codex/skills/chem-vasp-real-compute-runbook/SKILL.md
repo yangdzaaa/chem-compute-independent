@@ -850,7 +850,12 @@ Task-family additions:
 
 ### 只有两个覆盖结构目录：构型能差与位点复核
 
-先分清要的是整胞能量高低、末态位点还是绝对吸附能。若只知道目录，先用 `vasp_parse_outcar_summary` 逐份读 OUTCAR；向用户确认共同基底、同一吸附物及份数、吸附面数、覆盖度、周期轴和计算方法。已有项目记录优先复用 `vasp_adsorption_run` 的执行依据、原子数、结构和输出哈希；不要用现算摘要冒充旧记录。
+先分清要的是整胞能量高低、末态位点还是绝对吸附能。未登记项目也能只读查档，无需复制或提交：
+
+1. 只查指定目录时，用 `classify_vasp_campaign`，传 `backend="local"`、`project_root`（本地归档根）、`task_dirs`（相对该根的目录列表）、`include_scheduler_state=false`。按 `workdir` 区分同名目录；只有 POSCAR 不代表已有结果，`finished` 只是目录分类，不是独立运行次数。
+2. 对每个覆盖态目录分别用上文的 `reference_review_only=true`，查看 `observations.slab_adsorbate` 中的 `energy_ev`、`parser_blockers`、`poscar_sha256`、`contcar_sha256` 和 `output_sha256`（OUTCAR、vasprun.xml）。四份完整摘要都相同的目录按重复证据列出，保留各路径。复制件换名、标签不同或能差为零都不能证明独立运行；摘要不同也可能只是文件改动。缺执行记录时只列候选，不编造 `execution_evidence_ref`。只有 OUTCAR 时可用 `vasp_parse_outcar_summary` 查读数。
+
+向用户确认共同基底、同一吸附物及份数、吸附面数、覆盖度、周期轴和计算方法。已有项目记录优先复用 `vasp_adsorption_run` 的执行依据、原子数、结构和输出哈希；不要用现算摘要冒充旧记录。
 
 同一基底、同一计量和计算口径下，共用的裸面和气相项相消，比较两构型无需补算。用 `vasp_real_adsorption_qualify` 的 `configuration_only=true`，不传 `clean_slab`、`isolated_adsorbate`。沿用下例的 task_id，声明共同的 `structure_package_ref`、`method_profile_ref`（含赝势、采样）、`reference_state_ref`（吸附物参考单位，不是虚构的气相任务），填 `periodic_boundary_flags`，有依据才设 `coverage_known=true`。将 `slab_adsorbate` 改为按顺序排列的两个覆盖任务，每项填 `isolated_reference_units`、`adsorbed_faces`，两项各给建模清单 `candidate_manifest_path` 或顶层声明相同起始基底的 `substrate_indices_1based`。
 
