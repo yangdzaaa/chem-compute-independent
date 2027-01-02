@@ -454,6 +454,8 @@ OpenMM 8.6 的 [DCDReporter](https://github.com/openmm/openmm/blob/master/wrappe
 
 `status=candidate` 时，直接把其中的 `handoff` 作为 `chem_compute_campaign_plan_followups` 的 `task.handoff`（`task_family=md_interface`），不要再改抄坐标或换算单位。逐帧核对 `source` 中的轨迹段和坐标拓扑 SHA-256、种子及零基段号/帧号；保留力场拓扑与人工衍生说明，坐标文件摘要本身不能证明化学身份。只生成非周期 PySCF 候选，不执行量化。
 
+**给水对再加几颗完整近邻做量化。** 从同一帧 `shell.members` 与已核实的元素表辨认目标水氧，按全局零基 ID 传 `shell.water_cluster.oxygen_ids`，包含水对的另一颗和所需近邻，不包含中心所在分子。这里的壳按指定中心到任一原子的最小镜像距离定义，不自动并入另一侧的近邻。使用已核实的 OpenMM 元素或显式 `topology_symbols`。用 `fields=["indexed_snapshots.shell.water_cluster"]` 回读。若目标是氢、孤立氧或壳外水，核对 `unmatched`，不导出残缺簇。入选分子沿用整壳周期像，原子按拓扑顺序排列。缺少电子态时只读 `frame`（nm）、`waters` 及 `source`；为整个孤立簇单独声明 `charge`、`spin`（2S）与 `equilibrated_after_ps`，才将 `handoff` 原样交给 `md_interface` 预览。不能沿用二聚体的电子态或分片能量公式，不代表整个周期体系。
+
 **固定同一对水跨帧比较。** 在同一条已核实的轨迹上保持 `shell.center` 和半径不变。用首帧选中的 `water.particle_ids` 在 `water_shell_change` 中匹配整组，取其 `oxygen_id`（不是最近的氢），传给 `shell.nearest_water.fixed_oxygen_id` 后重取两帧。检查 `selection="fixed_water"` 和两组完整粒子 ID；这会替代逐帧最近排名，不改变壳层进出统计。若指定编号不对应壳内另一颗完整水的氧，返回 `requested_water_not_in_shell`，不替换、不扩大半径。对每帧分别做下述冻结比较；若未固定且最近水换人，两帧能量差不是同一对水的变化。
 
 **这一对分子的冻结相互作用。** 对已选定的中性单重态水二聚体，在 `shell.nearest_water` 内保留二聚体的 charge、spin、equilibrated_after_ps，另给 `"frozen_monomers":{"center":{"charge":0,"spin":0},"water":{"charge":0,"spin":0}}`（仅本例的电子态，spin 为 2S）。`handoff` 是 AB；`frozen_monomers.handoffs.center`、`.water` 是 A、B。各自直接交给 `md_interface`。仅支持多原子中心分子；单体总电荷不符不生成单体候选，仍可查 AB。沿用 AB 已跨周期取像的原坐标和粒子顺序，不分别重包裹、优化或手抄。核验三份轨迹来源、时刻、全局 ID、打印坐标和相同电子结构方法、基组、能量单位。计算 `E(AB)−E(A)−E(B)` 是该孤立构型的电子相互作用能，未做基组叠加误差校正，不代表松弛结合能、自由能、整盒或统计平均。

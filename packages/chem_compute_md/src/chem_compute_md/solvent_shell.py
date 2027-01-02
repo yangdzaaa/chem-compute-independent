@@ -265,10 +265,17 @@ def shell_summary(
 
 
 def water_candidates(frames, request, sources, atoms):
-    """Describe one isolated center + H2O per frame; no electronic state inference."""
+    """Isolated center + nearest water or explicit whole waters; never infer state."""
     from ase.data import atomic_numbers
 
     pair = []
+    targets = request.get("oxygen_ids")
+    if targets is not None and (
+        not targets or len(set(targets)) != len(targets)
+        or any(type(i) is not int or i < 0 for i in targets)
+        or {"fixed_oxygen_id", "frozen_monomers", "scan_changes"}.intersection(request)
+    ):
+        raise ValueError("water_cluster needs distinct oxygen IDs and its own cluster state")
     declared = request.get("symbols")
     if declared is not None and (
         len(declared) != atoms or not all(atomic_numbers.get(s) for s in declared)
@@ -277,7 +284,17 @@ def water_candidates(frames, request, sources, atoms):
     for frame in frames:
         crop = frame["shell"]
         ids = crop["particle_ids"]
-        candidate = crop["nearest_water"] = {}
+        candidate = crop["water_cluster" if targets is not None else "nearest_water"] = {}
+        segment = frame["source_segment"]
+        source = (
+            f"{sources[segment + 1]}:seed={frame['seed']}:segment={segment}:"
+            f"frame={frame['source_frame']}:topology={sources[0]}"
+        )
+        if targets is not None:
+            candidate.update(
+                oxygen_ids=targets, source=source, center=crop["center"],
+                scope="Finite cluster in center-relative images; no periodic environment.",
+            )
         fixed = request.get("fixed_oxygen_id")
         if fixed is not None:
             candidate.update(selection="fixed_water", fixed_oxygen_id=fixed)
@@ -299,7 +316,7 @@ def water_candidates(frames, request, sources, atoms):
             if g is not central
             and sorted(elements[i] for i in g["particle_ids"]) == ["H", "H", "O"]
         ]
-        if len(frames) == 2 or request.get("scan_changes"):
+        if targets is None and (len(frames) == 2 or request.get("scan_changes")):
             pair.append({
                 tuple(sorted(g["particle_ids"])): next(i for i in g["particle_ids"] if elements[i] == "O")
                 for g in waters
@@ -312,11 +329,24 @@ def water_candidates(frames, request, sources, atoms):
             if not waters:
                 candidate.update(status="requested_water_not_in_shell")
                 continue
-        if not waters:
-            candidate.update(status="no_water_in_radius")
-            continue
-        water = min(waters, key=lambda g: (g["distance_nm"], g["particle_ids"]))
-        keep = set(central["particle_ids"] + water["particle_ids"])
+        if targets is not None:
+            by_oxygen = {
+                i: g for g in waters for i in g["particle_ids"] if elements[i] == "O"
+            }
+            unmatched = [i for i in targets if i not in by_oxygen]
+            if unmatched:
+                candidate.update(status="unmatched_water_oxygen_ids", unmatched=unmatched)
+                continue
+            candidate["waters"] = [by_oxygen[i] for i in targets]
+            neighbors = sorted(i for g in candidate["waters"] for i in g["particle_ids"])
+        else:
+            if not waters:
+                candidate.update(status="no_water_in_radius")
+                continue
+            water = min(waters, key=lambda g: (g["distance_nm"], g["particle_ids"]))
+            candidate["water"] = water
+            neighbors = water["particle_ids"]
+        keep = set(central["particle_ids"] + neighbors)
         selected = [i for i in ids if i in keep]
         required = ("charge", "spin", "equilibrated_after_ps")
         missing = [key for key in required if key not in request]
@@ -324,10 +354,8 @@ def water_candidates(frames, request, sources, atoms):
             status="needs_input" if missing else "candidate",
             missing=missing,
             element_source="verified_openmm" if "symbols" in crop else "caller_declared",
-            water=water,
             particle_ids=selected,
         )
-        segment = frame["source_segment"]
         sample = dict(
             time_ps=frame["time_ps"],
             step=frame["step"],
@@ -343,14 +371,11 @@ def water_candidates(frames, request, sources, atoms):
                 candidate["status"] = "before_window"
             continue
         candidate["handoff"] = dict(
-            source=(
-                f"{sources[segment + 1]}:seed={frame['seed']}:segment={segment}:"
-                f"frame={frame['source_frame']}:topology={sources[0]}"
-            ),
+            source=source,
             topology=frame["topology"],
             length_unit="nm",
             center=center,
-            neighbors=water["particle_ids"],
+            neighbors=neighbors,
             cutoff_angstrom=crop["radius_nm"] * 10,
             target="dft",
             pbc=[False] * 3,

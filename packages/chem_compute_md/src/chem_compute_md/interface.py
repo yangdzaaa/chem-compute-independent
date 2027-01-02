@@ -846,6 +846,10 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         raise ValueError("streaming alignment requires XTC or TRR")
     standalone = msd_only or rdf_only or hbond_only or align_only
     water_request = (options.get("shell") or {}).get("nearest_water")
+    cluster_request = (options.get("shell") or {}).get("water_cluster")
+    if cluster_request is not None and (not msd_only or not cluster_request.get("oxygen_ids")):
+        raise ValueError("water_cluster requires molecular MSD extracts and explicit oxygen_ids")
+    water_export = water_request is not None or cluster_request is not None
     if "topology_symbols" in options and not (msd_only or rdf_only):
         raise ValueError("topology_symbols requires XTC/TRR MSD or RDF")
     if water_request is not None and not msd_only:
@@ -1487,7 +1491,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
     from chem_compute_md.joint_blocks import bind_block_sources, observe_block_sources
 
     exchange = rdf_only and options.get("rdf_sites", {}).get("neighbor_exchange")
-    if binding is not None or fixed is not None or water_request is not None or turnover or exchange or slab is not None:
+    if binding is not None or fixed is not None or water_export or turnover or exchange or slab is not None:
         bound_sources = observe_block_sources(topology, paths)
     if binding is not None:
         bound_clock = options.get("step_clock")
@@ -1500,7 +1504,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
 
         if binding is None:
             frames = run["rdf"].get("turnover_frames") if exchange else None
-            if fixed is not None or water_request is not None or turnover or slab is not None:
+            if fixed is not None or water_export or turnover or slab is not None:
                 frames = run["indexed_snapshots"]
             if not frames:
                 return {}
@@ -1726,6 +1730,14 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
                     raise ValueError("MSD shell requires a complete molecular partition")
                 for frame in result["indexed_snapshots"]:
                     frame["shell"] = snapshot_shell(frame, crop, _vectors)
+                if cluster_request is not None:
+                    from .solvent_shell import water_candidates
+
+                    if element_source == "caller_declared":
+                        cluster_request = dict(cluster_request, symbols=symbols)
+                    water_candidates(
+                        result["indexed_snapshots"], cluster_request, source_hashes, top.n_atoms
+                    )
                 if water_request is not None:
                     from .solvent_shell import water_candidates, water_shell_change
 

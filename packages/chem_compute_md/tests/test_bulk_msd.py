@@ -488,6 +488,25 @@ def test_nearest_water_uses_closest_site_and_topology_not_input_group_order():
     assert h["source"] == "b" * 64 + ":seed=17:segment=1:frame=0:topology=" + "a" * 64
     assert h["frames"][0]["positions"][1][0] == -0.25
     assert h["frames"][0]["symbols"] == ["O", "H", "H", "Na"]
+    # The cluster does not inherit a dimer charge or clip sites outside the
+    # radius. Water oxygen 0 enters via H1 across the periodic boundary.
+    targets = dict(oxygen_ids=[3, 0])
+    water_candidates([frame], targets, sources, 8)
+    cluster = crop["water_cluster"]
+    assert cluster["source"] == h["source"]
+    assert cluster["missing"] == ["charge", "spin", "equilibrated_after_ps"]
+    assert "handoff" not in cluster and cluster["particle_ids"] == list(range(7))
+    water_candidates([frame], targets | options, sources, 8)
+    full = crop["water_cluster"]["handoff"]
+    assert full["frames"] == [cluster["frame"]]
+    assert full["frames"][0]["positions"][0][0] == pytest.approx(-0.35)
+    assert full["neighbors"] == list(range(6)) and full["pbc"] == [False] * 3
+    for invalid in (1, 6, 7, 8):
+        water_candidates([frame], options | dict(oxygen_ids=[0, invalid]), sources, 8)
+        assert crop["water_cluster"]["unmatched"] == [invalid]
+        assert "handoff" not in crop["water_cluster"]
+    with pytest.raises(ValueError, match="distinct oxygen"):
+        water_candidates([frame], dict(oxygen_ids=[0, 0]), sources, 8)
     water_candidates([frame], options | dict(fixed_oxygen_id=0), sources, 8)
     assert crop["nearest_water"]["handoff"] == h
     for not_water_oxygen in (1, 7):

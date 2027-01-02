@@ -393,6 +393,13 @@ def tools() -> list[ToolSpec]:
                             "description": "md_interface contact count only, never crops the molecule."},
                     }, required=["center"]) | {"description": "固定分子跨帧提取。One molecular MSD run: extract the whole bonded group containing this global atom, without any radius or nearest-water ranking. Optional isolated PySCF bridge_batch draft requires confirmed elements and all four explicit fields. Supply actual source gate per item after review. No execution."},
                     "shell":object_schema({
+                        "water_cluster": object_schema({
+                            "oxygen_ids": {"type":"array","items":atom_index,"uniqueItems":True,"minItems":1,
+                                "description":"Zero-based global water oxygen IDs, excluding the center molecule. All must be complete H2O in this shell by nearest atom."},
+                            "charge": {"type":"integer","description":"Total isolated cluster charge, not the dimer charge."},
+                            "spin": {"type":"integer","minimum":0,"description":"Total isolated cluster 2S."},
+                            "equilibrated_after_ps": {"type":"number"},
+                        },required=["oxygen_ids"]) | {"description":"固定多颗整水量化簇。Molecular MSD extracts only. Use verified OpenMM elements or topology_symbols. Return center plus exactly these whole waters in the shell's periodic images; no partial selection. Explicit cluster state and window enable an isolated md_interface handoff preview."},
                         "nearest_water": object_schema({
                             "scan_changes": {"type":"boolean","description":"List water_shell_events.changes over distinct extracted observations: compare nearest-atom and center-to-oxygen ranking and membership, independent of fixed_oxygen_id. Copy one turnover_frames pair to extract_turnover."},
                             "fixed_oxygen_id": atom_index | {
