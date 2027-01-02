@@ -1198,6 +1198,12 @@ def test_chinese_question_discovery_stdio(tmp_path):
                           "这次为什么不能取消电影票\uff1f", "室温下怎样调红外空调"):
             assert names(unrelated) == []
         assert names("室温下怎么比较构象占比") == ["chem_compute_research_orchestrate"]
+        for wording in ("水里会改变两个构象的稳定顺序吗?", "这两种构象放到水里,稳定顺序还一样吗?",
+                        "水中和气相相比两个构象的稳定顺序变了吗?"):
+            assert names(wording)[0] == "chem_compute_research_orchestrate"
+        assert names("两个构象的指纹峰有强度,如何展宽?")[0] == "spectroscopy_broaden_ir"
+        assert "chem_compute_research_orchestrate" not in names("这个文件夹里的顺序会改变吗?")
+
         assert "md_analysis_energy_table" in names("这段能当室温平衡轨迹吗\uff1f")
         assert names("这些作业占了几个节点\uff0c什么时候能还\uff1f") == ["chem_compute_project_status"]
 
