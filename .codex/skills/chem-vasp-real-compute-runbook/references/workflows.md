@@ -696,6 +696,8 @@ An unreadable PROCAR header leaves the independent DOS and band edges available.
 
 本地单段全日志扫描另报 `outcar_ionic_step`，即使电子步表头早于尾窗也能核对。`ionic_step` 仍来自 OSZICAR。仅缺 OSZICAR 时，可查看同一步 OUTCAR 的 `neb_optimizer_max_force_ev_per_ang` 和有符号切向投影 `tangent_force_ev_per_ang`，不以原始笛卡尔最大力替代。核对端点 `poscar_force_frame` 和内图 `contcar_force_frame`，如有 `different_positions`，先复核原子排序与结构来源，不将这些能量直接归到当前结构，也不据此确认势垒。
 
+本地原生单段日志有完整端点力表时，查看 `endpoint_geometry_review`：分别把路径 POSCAR 与 OUTCAR 初始分数坐标、末力表坐标按原序作最小镜像比较。先看两帧各自晶胞是否一致；未见晶胞或帧时不能确认。仅周期平移无需据此重算。仅匹配初态时先找该端点弛豫的 CONTCAR。末帧不符时按 `row_review` 提示的行号核对原始输入、约束和相邻图原子身份，最近同元素行不是已确认的映射，勿据此单独重排端点。
+
 逐像进展只在同一作业、同一分配周期、编号连续且唯一的前后快照间比较。电子步推进不代表完成离子步。垂直力与优化器最大力分别核对同一步，缺项不从旧步补。若 OUTCAR 已有更新的离子能量表而 OSZICAR 滞后，等文件同步后重读。切向投影缺失或不一致时保留独立可核对的优化器摘要，暂停逐原子归因和势垒判定。
 
 续算预览核对所有内图的步号。有原生终态 OUTCAR 时，还会将最后力表的坐标与 CONTCAR 作周期最小镜像比较。没有离子日志的独立几何暂存无法证明步号。核对 `checkpoint_step`、端点和各图结构哈希后再决定是否继续。几何重启可用不代表路径达标。

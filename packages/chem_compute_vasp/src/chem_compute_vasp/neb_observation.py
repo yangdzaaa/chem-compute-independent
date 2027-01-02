@@ -29,7 +29,11 @@ from chem_compute_vasp.neb_band_reader import (
     tangent_projection,
 )
 from chem_compute_vasp.neb_progress import ElectronicStop, electronic_stop
-from chem_compute_vasp.neb_review import ContcarForceFrame, compare_force_positions
+from chem_compute_vasp.neb_review import (
+    ContcarForceFrame,
+    compare_force_positions,
+    endpoint_geometry_review,
+)
 
 NEB_OBSERVATION_CONTRACT_VERSION = "chem_compute_vasp.neb_observation.v1"
 NEB_OBSERVATION_MAX_IMAGES = 34
@@ -110,35 +114,39 @@ class LocalOutcarScan(NamedTuple):
     duplicate_force_table: bool = False
     last_ionic_step: int | None = None
     last_electronic_stop: ElectronicStop = "unconfirmed"
+    endpoint_header: str | None = None
 
 
 def scan_local_outcar(
-    path: Path, size: int, limit: int, *, contents: bytes | None = None,
+    path: Path, size: int, limit: int, *, contents: bytes | None = None, review_endpoint: bool = False,
 ) -> tuple[str, LocalOutcarScan | None]:
     """Scan the whole immutable local log and retain bounded terminal evidence."""
     if contents is not None and size <= limit and not re.search(rb"(?im)^[ \t]*executed on\s+", contents):
         # Preserve compact exports lacking the native timing footer convention.
         return contents.decode("utf-8", errors="ignore"), None
     try:
-        return _scan_outcar(path, size, limit, contents)
+        return _scan_outcar(path, size, limit, contents, review_endpoint)
     except (ValueError, OSError):
         # A changing file or unbounded line must not suppress other images.
         return "", LocalOutcarScan("", False, False, ())
 
 
-def _scan_outcar(path: Path, size: int, limit: int, contents: bytes | None) -> tuple[str, LocalOutcarScan]:
+def _scan_outcar(
+    path: Path, size: int, limit: int, contents: bytes | None, review_endpoint: bool,
+) -> tuple[str, LocalOutcarScan]:
     from chem_compute_core.log_stream import scan_text_log
 
     markers: set[str] = set()
     headers = previous = electronic = consumed = tables = 0
     reset = False
+    head = ""
     tail = ""
     carry = ""
     clean = True
     stop: ElectronicStop = "unconfirmed"
 
     def consume(block: str) -> None:
-        nonlocal headers, previous, electronic, reset, tail, consumed, clean, carry, tables, stop
+        nonlocal head, headers, previous, electronic, reset, tail, consumed, clean, carry, tables, stop
         consumed += len(block)
         if consumed > size:
             raise ValueError("neb_outcar_changed_during_scan")
@@ -148,6 +156,10 @@ def _scan_outcar(path: Path, size: int, limit: int, contents: bytes | None) -> t
             clean = False
             block = block.replace("\ufffd", "?").replace("\0", "?")
         headers += len(re.findall(r"(?im)^[ \t]*vasp\.\d", block))
+        if review_endpoint and not previous and len(head) < limit:
+            # Only the native input header, at most one additional bounded window per endpoint.
+            first = _ITER.search(block)
+            head += block[:min(limit - len(head), first.start() if first else len(block))]
         cycle_start = 0
         for match in _FRAME_MARKERS.finditer(block):
             if match[1] is None:
@@ -199,6 +211,7 @@ def _scan_outcar(path: Path, size: int, limit: int, contents: bytes | None) -> t
     return text, LocalOutcarScan(
         identity["source_sha256"], complete, headers > 1 or reset,
         tuple(name for name, _, _ in _OUTCAR_FATAL_PATTERNS if name in markers), tables > 1, last_step, stop,
+        head.rpartition("\n")[0] if review_endpoint and last_step and tables == 1 else None,
     )
 
 
@@ -380,6 +393,7 @@ class VaspNebImageObservation(BaseModel):
     required_accuracy: Literal["reached", "not_reached", "unknown"]
     electronic_stop: ElectronicStop | None = Field(default=None, exclude_if=lambda value: value is None)
     contcar_force_frame: ContcarForceFrame | None = Field(default=None, exclude_if=lambda value: value is None)
+    endpoint_geometry_review: dict | None = Field(default=None, exclude_if=lambda value: value is None)
     poscar_force_frame: ContcarForceFrame | None = Field(default=None, exclude_if=lambda value: value is None)
     runtime_fatal_markers: tuple[str, ...] = ()
     runtime_fatal_status: Literal["observed", "none_observed", "unknown"]
@@ -561,7 +575,7 @@ def _parse_image(image: VaspNebImageInput, scan: LocalOutcarScan | None = None) 
         expected_atom_count=structure.atom_count if structure is not None else None,
         positions=positions,
     )
-    comparison = None
+    comparison = review = None
     # Compare the selected structure, including a fallback internal POSCAR:
     # the starting guess need not represent the final evaluated image.
     source = structure.source_file if structure else None
@@ -572,6 +586,10 @@ def _parse_image(image: VaspNebImageInput, scan: LocalOutcarScan | None = None) 
             atoms = _read_endpoint(files[source].text)
             if atoms is not None and len(atoms) == len(positions):
                 comparison = compare_force_positions(atoms, positions)
+                if source == "POSCAR" and image.role != "internal" and scan and scan.endpoint_header is not None:
+                    review = endpoint_geometry_review(
+                        atoms, positions, scan.endpoint_header, final_cycle, comparison,
+                    )
         except (ImportError, OSError, ValueError, RuntimeError, ArithmeticError, IndexError):
             pass  # Optional geometry dependencies must not hide independent energy records.
     if scan:
@@ -679,6 +697,7 @@ def _parse_image(image: VaspNebImageInput, scan: LocalOutcarScan | None = None) 
         required_accuracy=required_accuracy,
         electronic_stop=stop,
         contcar_force_frame=comparison if source == "CONTCAR" else None,
+        endpoint_geometry_review=review,
         poscar_force_frame=comparison if source == "POSCAR" else None,
         runtime_fatal_markers=fatal_markers,
         runtime_fatal_status=fatal_status,

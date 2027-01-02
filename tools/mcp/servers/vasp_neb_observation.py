@@ -415,6 +415,7 @@ def _indexed_observation(
 def _local_neb_parser_file(
     path: Path, logical_name: VaspNebParserLogicalName, *,
     scans: dict[str, LocalOutcarScan] | None = None, scan_budget: int = 0,
+    review_endpoint: bool = False,
 ) -> tuple[VaspNebParserFile, TransportPathObservation]:
     requested_path = str(path)
     if path.is_symlink():
@@ -467,7 +468,7 @@ def _local_neb_parser_file(
             raw = handle.read(limit)
     text = (raw or b"").decode("utf-8", errors="ignore")
     if logical_name == "OUTCAR" and scans is not None and (stream or full_size <= limit):
-        text, scan = scan_local_outcar(path, full_size, limit, contents=raw)
+        text, scan = scan_local_outcar(path, full_size, limit, contents=raw, review_endpoint=review_endpoint)
         if scan is not None:
             scans[path.parent.name] = scan
     observed_size = len(text.encode("utf-8"))
@@ -642,6 +643,8 @@ def _local_vasp_neb_observation(
                 image_dir / logical_name,
                 logical_name,
                 scans=scans, scan_budget=scan_budget,
+                review_endpoint=(operation == VaspNebObservationOperation.PARSE
+                                 and image_role(image_dir.name, final_index) != "internal"),
             )
             if (logical_name == "OUTCAR" and image_dir.name in scans
                     and (parser_file.full_size_bytes or 0) > VASP_NEB_PARSER_FILE_LIMITS[logical_name]):

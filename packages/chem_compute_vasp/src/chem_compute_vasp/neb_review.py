@@ -197,6 +197,62 @@ def _endpoint_row_review(atoms: Any, positions: list[tuple[float, ...]]) -> dict
                 residual_exceeds_ordered_tolerance=maximum > _POSITION_TOLERANCE)
 
 
+def endpoint_geometry_review(
+    atoms: Any, positions: list[tuple[float, ...]], header: str, cycle: str,
+    comparison: ContcarForceFrame,
+) -> dict:
+    """Separate the archived endpoint from the input and evaluated OUTCAR frames."""
+    import numpy as np
+
+    from chem_compute_vasp.force_metrics import ForceMetrics
+    from chem_compute_vasp.text_output import RelaxationStep
+
+    initial, final = RelaxationStep(), RelaxationStep()
+    forces = ForceMetrics()
+    for line in header.splitlines():
+        if _ITER.search(line) or "TOTAL-FORCE" in line:
+            break
+        initial.consume_line(line, forces)
+    for line in cycle.partition("TOTAL-FORCE")[0].splitlines():
+        final.consume_line(line, forces)
+
+    def compare(cell, xyz, frame=None):
+        if cell is None:
+            return {"cell": "unavailable"}
+        if not np.allclose(cell, atoms.cell, rtol=0, atol=_POSITION_TOLERANCE):
+            return {"cell": "different"}
+        if xyz is None or len(xyz) != len(atoms):
+            return {"cell": "matching", "status": "positions_unavailable"}
+        frame = frame or compare_force_positions(atoms, xyz)
+        direct = np.linalg.norm(np.asarray(xyz) - atoms.positions, axis=1)
+        return dict(
+            frame.model_dump(), cell="matching", maximum_unwrapped_difference_angstrom=float(direct.max()),
+            matches_only_after_periodic_wrap=bool(
+                frame.status == "matching_positions" and direct.max() > _POSITION_TOLERANCE
+            ),
+        )
+
+    start = initial.input_positions
+    xyz = np.asarray(start) @ initial.input_cell if start and initial.input_cell else None
+    first = compare(initial.input_cell, xyz)
+    last = compare(final.cell, positions, comparison)
+    review = dict(
+        reference="POSCAR", basis="ordered_rows_periodic_MIC", tolerance_angstrom=_POSITION_TOLERANCE,
+        outcar_input=first, outcar_final_force=last, mapping_verified=False,
+    )
+    if last.get("status") == "different_positions":
+        # Keep the optional quadratic nearest-site screen bounded even for very large paths.
+        review["row_review"] = (_endpoint_row_review(atoms, positions) if len(atoms)**2 <= 1_000_000
+                                else {"status": "pair_budget_exceeded", "mapping_verified": False})
+    if last.get("status") != "matching_positions":
+        review["next_check"] = (
+            "Compare path POSCAR with original endpoint POSCAR, relaxed CONTCAR and OUTCAR final force table. "
+            "Check lattice, species, constraints and row identities against the adjacent image before rerunning. "
+            "Nearest sites cannot authorize renumbering."
+        )
+    return review
+
+
 def endpoint_frame(directory: Path, positions: list[tuple[float, ...]]) -> dict:
     """Compare each fixed endpoint independently, even if an interior CONTCAR is missing."""
     source = directory / "POSCAR"

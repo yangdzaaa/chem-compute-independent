@@ -137,3 +137,34 @@ def test_checked_band_requires_evaluated_geometry_also_between_peak_and_endpoint
             assert good["transition_image_id"] == "01"
             if source == "POSCAR":
                 (tmp_path / image / "CONTCAR").write_text(original)
+
+
+def test_local_parse_distinguishes_archived_input_from_evaluated_endpoint(tmp_path):
+    _write_checked_band(tmp_path)
+    out = tmp_path / "02/OUTCAR"
+    template = out.read_text()
+    cell = " direct lattice vectors  reciprocal lattice vectors\n 10 0 0\n 0 10 0\n 0 0 10\n"
+    header = cell + " position of ions in fractional coordinates\n 0.2 0 0\n" + " padding\n" * 31000
+
+    def review(x, last_cell=cell):
+        log = template.replace(" Iteration", header + " Iteration").replace(" POSITION", last_cell + " POSITION")
+        out.write_text(log.replace(" 2.0 0 0 0.02", f" {x} 0 0 0.02"))
+        result = _call(dict(workdir=str(tmp_path)), "vasp_parse_neb")
+        row = result["images"][-1]
+        assert row["final_energy_ev"] == -9.8
+        assert "endpoint_geometry_review" not in result["images"][1]
+        data = row["endpoint_geometry_review"]
+        assert not data["mapping_verified"]
+        assert data["outcar_input"]["status"] == "matching_positions"
+        return data
+
+    shifted = review(12)
+    assert shifted["outcar_final_force"]["matches_only_after_periodic_wrap"]
+    assert "row_review" not in shifted
+    displaced = review(12.1)
+    assert displaced["outcar_final_force"]["maximum_position_difference_angstrom"] == pytest.approx(.1)
+    assert displaced["row_review"]["status"] == "same_order_still_displaced"
+    for lattice, status in [("", "unavailable"), (cell.replace("10", "11"), "different")]:
+        unknown = review(12, lattice)
+        assert unknown["outcar_final_force"] == {"cell": status}
+        assert "row_review" not in unknown
