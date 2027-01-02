@@ -757,9 +757,12 @@ def _bond_mode_inventory(goal: str) -> bool:
 
 def _peak_identity_review(goal: str) -> bool:
     """A peak identification question alone does not specify the spectral channel."""
+    numbered = (re.search(r"\d\s*(?:cm\s*(?:⁻¹|\^?[-\u2212]1))?\s*附近", goal)
+                and "峰" in goal and re.search(r"说明|证明|确认|鉴定|判定|确定|归属", goal))
+    shared_mode = (re.search(r"相邻峰|邻近峰|[两2]个?峰", goal)
+                   and re.search(r"同一(?:个|种)?(?:振动|模式)|相同的?振动", goal))
     return bool(
-        re.search(r"\d\s*(?:cm\s*(?:⁻¹|\^?[-\u2212]1))?\s*附近", goal)
-        and "峰" in goal and re.search(r"说明|证明|确认|鉴定|判定|确定|归属", goal)
+        (numbered or shared_mode)
         and not re.search(r"拉曼|衍射|核磁|色谱|质谱|\b(?:raman|xrd|nmr)\b", goal)
         and not _new_quantum_run_requested(goal)
     )

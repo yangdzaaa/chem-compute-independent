@@ -459,7 +459,8 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     )
     # A single-log question with several supplied files remains ambiguous.
     pair_ir = distinguish_ir and re.search(r"[两二2]种构象|\btwo conformers\b", question)
-    peak_identity = kind == "spectroscopy" and len(sources) == 2 and _peak_identity_review(question)
+    peak_identity = (kind == "spectroscopy" and len(sources) == 2 and _peak_identity_review(question)
+                     and any(isinstance(v, str) and v.lower().endswith(".csv") for v in sources.values()))
     if batch and not (irc or reuse or minima or thermal_ir or pair_ir or peak_identity) and not re.search(
         r"分别|逐个|逐份|逐一|各自|这些|多份|一批|批量|所有|哪些文件|比较|对比|[两二三四五六七八九十0-9][份个]|"
         r"\b(?:each|these|both|compare|separately|logs|outputs|files)\b", question,
@@ -574,6 +575,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
             next_action=(
                 "先核实 CSV 是否实测红外、样品条件和回执分子。补 project_root,用 comparison_template "
                 "回查两份摘要与所有邻峰。默认未缩放、±25 cm⁻¹ 仅为候选筛查,请按独立依据复核容差与缩放。"
+                "若多个峰共享 candidate_indices 中的同一编号,仅有一个理论候选,不能重复计证或确认来自同一振动。"
                 "采样间隔、理论显示线宽都不是仪器分辨率。单峰吻合不能证明身份,需核对其他特征峰与参照谱。"
             ),
         )

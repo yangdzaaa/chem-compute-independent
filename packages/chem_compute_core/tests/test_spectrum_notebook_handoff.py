@@ -431,6 +431,17 @@ def test_experimental_ir_csv_retains_overlapping_candidates_and_raw_positions(tm
         assert "computed_candidate_shared_by_experimental_peaks" in compare(
             **{**template["arguments"], "tolerance": 32})["warnings"]
 
+        adjacent = identify("这两个相邻峰是不是来自同一个振动?")["analysis_handoff"]
+        assert not adjacent["identity_confirmed"] and "不能重复计证" in adjacent["next_action"]
+        args = dict(adjacent["comparison_template"]["arguments"], project_root=str(root), tolerance=32, overlay=True)
+        summary = call_mcp_tool(proc, "chem_compute_call_tool", dict(
+            server=template["server"], tool=template["tool"], arguments=args,
+            fields=["matches", "tolerance", "frequency_scale"]), next(ids))["result"]
+        assert "overlay_document" not in summary
+        assert [m["candidate_indices"] for m in summary["matches"]] == [[0], [0]]
+        assert "computed_candidate_shared_by_experimental_peaks" in summary["warnings"]
+        assert "analysis_handoff" not in identify("相邻峰是否来自同一个拉曼振动?")
+
         def redraw(center):
             return call_mcp_tool(proc, "chem_compute_research_orchestrate", dict(
                 project_root=str(root), research_question=f"{center}附近那一峰的科研图能否直接重画?",
