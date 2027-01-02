@@ -132,7 +132,10 @@ def budget_schema():
         roster["properties"]["defaults"]["properties"] = {k: fields[k] for k in _DEFAULT_FIELDS}
     schema["properties"]["receipts"]["description"] = (
         "One current review per key with result_id, structure_sha256, source_ref, "
-        "artifact_sha256, observed_sha256, integrity_passed, accepted and optional acceptance_withdrawn."
+        "artifact_sha256, observed_sha256, integrity_passed, accepted and optional acceptance_withdrawn. "
+        "A combined output may support separate stage reviews. Distinct keys for the same stage "
+        "require independently verified artifacts (e.g. separately extracted segments), not renamed "
+        "results or source references. Review conflicts before planning any rerun."
     )
     return schema
 
@@ -246,6 +249,7 @@ def _replacements(receipts, jobs, errors):
     reviews = {}
     invalid = set()
     bindings = {}
+    review_indices = {}
     invalid_results = set()
     for index, item in enumerate(receipts):
         try:
@@ -259,6 +263,7 @@ def _replacements(receipts, jobs, errors):
                 invalid_results.add(item["result_id"])
             continue
         key = receipt.key
+        review_indices.setdefault(key, index)
         original = bindings.setdefault(receipt.result_id, key)
         if original != key or reviews.setdefault(key, receipt) != receipt:
             invalid.update((original, key))
@@ -270,8 +275,20 @@ def _replacements(receipts, jobs, errors):
             invalid.add(key)
             errors.append(dict(section="receipts", index=index, reason="identity_mismatch"))
     invalid.update(bindings[result] for result in invalid_results if result in bindings)
-    return {k: r.result_id for k, r in reviews.items()
-            if k in jobs and k not in invalid and r.accepted and r.integrity_passed and not r.acceptance_withdrawn}
+    # A single Opt+Freq log can support both stages, but aliases cannot establish
+    # two distinct calculations for the same stage (e.g. gas and solvated SP).
+    eligible = {k: r for k, r in reviews.items()
+                if k in jobs and k not in invalid and r.accepted and r.integrity_passed and not r.acceptance_withdrawn}
+    claims = {}
+    for key, receipt in eligible.items():
+        stage = jobs[key]["stage"]
+        original = claims.setdefault((stage, receipt.artifact_sha256), key)
+        if original != key:
+            invalid.update((original, key))
+            errors.append(dict(section="receipts", index=review_indices[key], stage=stage,
+                               conflicting_index=review_indices[original], reason="same_stage_artifact_conflict",
+                               next_action="verify_separate_artifacts_or_extracted_segments_before_rerun"))
+    return {k: r.result_id for k, r in eligible.items() if k not in invalid}
 
 
 def preview_budget(spec):

@@ -470,7 +470,11 @@ def test_single_point_medium_partial_scope_and_dag_reopen_stdio(tmp_path):
         def dag(message):
             return call_mcp_tool(server, "chem_compute_campaign_plan_dag", dict(tasks=[parent, child]), message)
 
-        budget["receipts"] = [dict(review(r), result_id=r["ids"][0]) for r in plan(old, 2)["details"]]
+        budget["receipts"] = []
+        for row in plan(old, 2)["details"]:
+            digest = sha256(f"synthetic-{row['ids'][0]}".encode()).hexdigest()
+            budget["receipts"].append(dict(review(row), result_id=row["ids"][0],
+                                            artifact_sha256=digest, observed_sha256=digest))
         assert not dag(3)["ready_task_ids"]
         result = plan(budget, 4)
         parent["gate_status"] = "PASS"
@@ -510,3 +514,40 @@ def test_partial_changes_compare_only_unique_bound_pairs_and_deduplicate_shared_
     reused = preview(dict(current, receipts=[review(first["details"][0])]))["bound_stage_comparison"]
     assert reused["changed_demands"] == 2 and not any(reused["changed_required_unique"].values())
     assert reused["changes"][0]["verified_reuse"]
+
+
+def test_medium_receipt_aliases_are_not_independent_results_stdio(tmp_path):
+    spec = roster(1, 0)
+    spec["items"].append(dict(spec["items"][0], id="water", environment="CPCM(water)", stages=["single_point"]))
+    spec["rates"] = dict(currency="CNY", source_ref="fixture", minor_per_stage=dict(zip(STAGES, (100, 20, 300), strict=True)))
+    env = dict(CHEM_COMPUTE_PROJECT_ROOT=str(tmp_path), CHEM_COMPUTE_EVIDENCE_ROOT=str(tmp_path),
+               CHEM_COMPUTE_TASK_AUTHORITY_DSN="")
+    with start_mcp_server("compute", env_overrides=env) as server:
+        initialize_mcp(server)
+
+        def plan(i, receipts):
+            args = dict(tasks=[], efficiency=dict(budget=dict(spec, receipts=receipts)))
+            return call_mcp_tool(server, TOOL, args, i)["efficiency"]["budget"]
+
+        jobs = plan(1, [])["details"]
+        # Separate stage reviews of a combined output are not two claims for the same stage.
+        joint = [dict(review(r), result_id=r["stage"]) for r in jobs if r["stage"] != "single_point"]
+        gas, water = [dict(review(r), result_id=r["ids"][0], source_ref=r["ids"][0])
+                      for r in sorted(jobs, key=lambda r: r["ids"]) if r["stage"] == "single_point"]
+        duplicate = plan(2, [*joint, gas, dict(water, result_id=gas["result_id"])])
+        assert duplicate["errors"][0]["reason"] == "conflicting_receipt"
+        assert duplicate["verified_reuse"]["single_point"] == 0
+        for i, claims in enumerate(([gas, water], [water, gas]), 3):
+            conflict = plan(i, [*claims, *joint])
+            assert conflict["status"] == "partial" and not conflict["submitted"]
+            assert conflict["errors"] == [dict(
+                section="receipts", index=1, stage="single_point", conflicting_index=0,
+                reason="same_stage_artifact_conflict", next_action="verify_separate_artifacts_or_extracted_segments_before_rerun",
+            )]
+            assert conflict["verified_reuse"] == dict(optimization=1, single_point=0, vibration=1)
+            assert conflict["estimated_fee_minor"]["required"] == 40
+            assert all(not r["result_id"] for r in conflict["details"] if r["stage"] == "single_point")
+        # Segments extracted and reviewed separately from the same source have distinct digests.
+        segment = dict(water, source_ref=gas["source_ref"], artifact_sha256="b"*64, observed_sha256="b"*64)
+        independent = plan(5, [*joint, gas, gas, segment])
+        assert independent["status"] == "ok" and independent["estimated_fee_minor"]["required"] == 0
