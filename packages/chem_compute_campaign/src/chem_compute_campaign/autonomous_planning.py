@@ -28,6 +28,7 @@ from chem_compute_campaign.autonomous_models import (
 from chem_compute_campaign.autonomous_tool_steps import (
     _EXECUTABLE_TASK_FAMILIES,
     _PROJECT_OPERATIONS,
+    _che_path_goal,
     _che_step_missing,
     _default_tool_steps,
     _explicit_step_conflict,
@@ -101,16 +102,21 @@ def build_autonomous_research_plan(
     )
     # A supplied CHE table can answer an evidence-gap question, not which route is faster.
     energy = request.available_resources.get("free_energy")
-    if (automatic and question.target_system.get("research_task_kind") == "ambiguous"
-            and question.ambiguity_flags == ["target_system_missing", "target_property_missing", "research_task_kind_unclear"]
-            and isinstance(energy, dict) and isinstance(energy.get("che_profile"), dict)
-            and _barrier_gap_goal(request.research_question)):
-        question = question.model_copy(update={
-            "target_system": {"research_task_kind": "che_free_energy", "system_class": "electrochemistry"},
-            "normalized_question": "CHE path barrier evidence gaps, not rates",
-            "target_properties": ["barrier_review"], "ambiguity_flags": [],
-            "blocks_taskgraph_compilation": False, "clarification_required": False,
-        })
+    if automatic and isinstance(energy, dict) and isinstance(energy.get("che_profile"), dict):
+        generic = (question.target_system.get("research_task_kind") == "ambiguous"
+                   and question.ambiguity_flags == [
+                       "target_system_missing", "target_property_missing", "research_task_kind_unclear",
+                   ])
+        reaction_only = question.target_system.get("requested_task_kinds") == ["reaction_mechanism"]
+        gap = generic and _barrier_gap_goal(request.research_question)
+        if gap or ((generic or reaction_only) and _che_path_goal(request.research_question)):
+            question = question.model_copy(update={
+                "target_system": {"research_task_kind": "che_free_energy", "system_class": "electrochemistry"},
+                "normalized_question": ("CHE path barrier evidence gaps, not rates" if gap else
+                                        "CHE reaction free energies and limiting potential"),
+                "target_properties": ["barrier_review" if gap else "free_energy_diagram"], "ambiguity_flags": [],
+                "blocks_taskgraph_compilation": False, "clarification_required": False,
+            })
     observations = _extract_characterization_observations(request.characterization)
     candidate_methods = _candidate_methods_for_question(
         str(question.target_system.get("research_task_kind") or "ambiguous")

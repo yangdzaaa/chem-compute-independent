@@ -184,9 +184,22 @@ def _site_chemistry_matches(question: str, config: dict[str, Any]) -> bool:
     return True
 
 
+def _che_path_goal(text: str) -> bool:
+    """Only thermodynamic path comparisons, never a request to compute kinetics."""
+    goal = _positive_goal(text)
+    if re.search(r"(?:不用|不采用|不使用|不要|without)\s*che|非电化学|恒电位|静电位|"
+                 r"势垒|过渡态|快慢|更快|速率|动力学|选择性|\b(?:neb|rates?|kinetics|barriers?)\b", goal):
+        return False
+    return bool(re.search(r"限制电位|limiting potential", goal) or (
+        re.search(r"反应路径|竞争路径|反应分支|竞争分支", goal)
+        and re.search(r"电位(?!能)|(?<![a-z])(?:rhe|she)(?![a-z])", goal)
+        and re.search(r"有利|热力学|自由能|δg", goal)
+    ))
+
+
 def _che_step_missing(request: AutonomousResearchRequest) -> list[str]:
     """Clarify a requested reaction, never infer a step from the order of plotted states."""
-    if not _che_step_goal(request.research_question):
+    if not (_che_step_goal(request.research_question) or _che_path_goal(request.research_question)):
         return []
 
     def mapping(value: Any) -> dict[str, Any]:

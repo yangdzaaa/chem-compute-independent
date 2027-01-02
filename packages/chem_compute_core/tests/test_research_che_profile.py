@@ -295,6 +295,16 @@ def test_potential_step_clarifies_before_using_archived_che_profile(tmp_path):
         unrelated = call(16, data, "气相异构化的两条路径哪个更快, 缺哪些计算?")
         assert unrelated["plan"]["research_task_kind"] != "che_free_energy"
         assert not unrelated.get("completed_steps")
+        for i, goal in enumerate(("CHE 限制电位", "两条反应路径在不同电位下哪条更有利?"), 17):
+            tools = call_mcp_tool(proc, "chem_compute_list_tools", dict(query=goal), i)
+            names = [tool["name"] for tool in tools["tools"]]
+            assert "chem_compute_project_free_energy" in names[:2]
+            assert names[0] in {"chem_compute_project_free_energy", "chem_compute_research_orchestrate"}
+            assert "pathways" in call(i+2, levels, goal)["clarification_requests"][0]["question"]
+            reviewed = call(i+4, data, goal)["completed_steps"][0]["result"]["che_profile"]
+            assert reviewed["series"] == paired["series"] and not reviewed["kinetics_evaluated"]
+        for i, goal in enumerate(("不用 CHE 算限制电位", "不同电位下哪条反应路径更快?"), 23):
+            assert call(i, data, goal)["plan"]["research_task_kind"] != "che_free_energy"
         assert evidence["new_calculations_required"] is None
         assert not evidence["activation_barriers_supplied"]
         assert [s["next_check"] for s in evidence["steps"]] == ["carrier_transfer_model"] * 3

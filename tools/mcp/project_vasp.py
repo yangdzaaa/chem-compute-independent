@@ -2240,6 +2240,8 @@ def _project_vasp_action_tools(actions):
         ),
         ToolSpec(
             "chem_compute_project_free_energy",
+            "CHE 限制电位: 反应路径的分步自由能、上坡步与净计量。"
+            "用 che_profile.pathways 和 conditions 比较热力学。 "
             "Use project_root and states with only qe_electronic to subtract pinned QE single points "
             "(covered - support - one molecule in a box or frozen periodic layer); this does not calculate G. "
             "Otherwise sum three signed finite VASP eV components with evidence references. Any per-state reference_stoichiometry must match the supplied reference coefficients. Pass trajectory with complete initial and final undirected bond pairs for identity checks and net_formula plus reference_formulas for elemental balance. Omitted checks remain not_evaluated.",
