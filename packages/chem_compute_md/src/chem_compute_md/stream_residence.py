@@ -637,6 +637,15 @@ def observe_rdf_exchange(
     offset = counts.get("intervals", 0)
     grid, _, entries, exits = _membership_changes(counts, inside, times, trace.get("last"))
     _initial_neighbors(trace, inside, neighbors, grid, entries, exits, offset)
+    leaving = np.flatnonzero(exits.any(axis=1))
+    if len(leaving):
+        i = int(leaving[-1])
+        atoms = neighbors[exits[i]]
+        counts["last_exit"] = dict(
+            before_frame=offset + i, after_frame=offset + i + 1,
+            before_ps=float(grid[i]), after_ps=float(grid[i + 1]),
+            leaving_atoms=atoms[:128].tolist(), omitted=max(0, len(atoms) - 128),
+        )
     if counts["turnover_intervals"] and "first_turnover" not in counts:
         i = int(np.flatnonzero(entries.any(axis=1) & exits.any(axis=1))[0])
         counts["first_turnover"] = dict(

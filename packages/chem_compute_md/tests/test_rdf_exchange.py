@@ -327,3 +327,72 @@ def test_turnover_pair_uses_original_sources_after_window_change(exchange):
     with pytest.raises(ValueError, match="replaces extract"):
         analyze_segments(**motion, extract=[0], extract_turnover=refs)
     assert analyze_segments(**motion, extract=[3, 3])["indexed_snapshots"] == [pair[0]] * 2
+
+
+def test_last_observed_exit_pins_shared_prefix_to_selected_branch(exchange, tmp_path, monkeypatch):
+    """Simultaneous departures near a box face, no concurrent entries."""
+    import hashlib
+    import json
+
+    md = pytest.importorskip("mdtraj")
+    io = pytest.importorskip("ase.io")
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools" / "mcp"))
+    monkeypatch.setenv("CHEM_COMPUTE_EVIDENCE_ROOT", str(tmp_path))
+    from mcp_router_call import chem_compute_call_tool
+
+    def write(name, first, distances):
+        xyz = np.zeros((len(distances), 4, 3))
+        xyz[:, 1, 0] = 2 - np.array(distances)
+        xyz[:, 2, 0] = distances
+        xyz[:, 3, 1] = 0.1
+        steps = np.arange(first, first + len(distances))
+        path = str(tmp_path / name)
+        with md.open(path, "w") as f:
+            f.write(xyz, time=steps * 0.25, step=steps, box=np.tile(np.eye(3) * 2, (len(steps), 1, 1)))
+        return path
+
+    prefix = write("hot.trr", 0, [0.125, 0.3, 0.125, 0.3])
+    returns = write("returns.trr", 4, [0.125, 0.125])
+    stays = write("outside.trr", 4, [0.3, 0.3])
+    args = exchange | dict(paths=[prefix, returns], chunk_frames=1)
+    base = analyze_segments(**args)
+    events = base["rdf"]["neighbor_exchange"]
+    assert events["exits"] == 4 and events["turnover_intervals"] == 0
+    assert events["last_exit"] == dict(
+        before_frame=2, after_frame=3, before_ps=0.5, after_ps=0.75,
+        leaving_atoms=[1, 2], omitted=0,
+    )
+    refs = base["rdf"]["last_exit_frames"]
+    assert [ref["source_frame"] for ref in refs] == [2, 3]
+    assert "last_exit_frames" not in analyze_segments(**(args | dict(discard_ps=1)))["rdf"]
+    legacy = base["resume_state"]
+    del legacy["observables"]["neighbor_exchange"]["exchange"]["last_exit"]
+    del legacy["state_sha256"]
+    legacy["state_sha256"] = hashlib.sha256(json.dumps(legacy, sort_keys=True).encode()).hexdigest()
+    replay = analyze_segments(**args, resume_state=legacy)
+    assert replay["recovery"]["reason"] == "last_exit_missing"
+    assert replay["rdf"]["last_exit_frames"] == refs
+
+    def export(dest, **overrides):
+        report = dict(
+            destination=dest, label="pair", export_snapshots=True,
+            snapshot_elements=[
+                dict(residue_name="NA", atom_name="NA", element="Na"),
+                dict(residue_name="HOH", atom_name="O", element="O"),
+            ],
+        )
+        request = dict(**args, project_root=str(tmp_path), execute=True,
+                       extract_turnover=refs, profile_report=report)
+        return chem_compute_call_tool(dict(server="md-analysis", tool=TOOL, arguments=request | overrides))
+
+    reply = export("good")
+    assert reply["status"] == "ok", reply.get("error")
+    rows = reply["result"]["profile_report"]["conditions"][0]["snapshot_index"]
+    assert [r["step"] for r in rows] == [2, 3]
+    frames = io.read(tmp_path / "good" / rows[0]["file"], index=":")
+    assert all(f.pbc.all() and list(f.arrays["topology_index"]) == [0, 1, 2, 3] for f in frames)
+    np.testing.assert_allclose([f.get_distance(0, 1, mic=True) for f in frames], [1.25, 3], atol=1e-6)
+    for bad in (dict(paths=[prefix, stays]), dict(discard_ps=0.25), dict(extract_turnover=refs[:1])):
+        reply = export("wrong", **bad)
+        assert "md_last_exit_mismatch" in reply["result"]["blockers"]
+        assert not (tmp_path / "wrong").exists()

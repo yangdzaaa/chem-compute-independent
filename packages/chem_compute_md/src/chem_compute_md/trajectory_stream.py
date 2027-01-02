@@ -1297,6 +1297,9 @@ def density(
         replay_reason = "cadence_unverified"
     if state and not replay_reason and "sampled_geometry_sha256" not in state:
         replay_reason = "sampled_geometry_unverified"
+    prior_exchange = state.get("observables", {}).get("neighbor_exchange", {}).get("exchange", {})
+    if not replay_reason and prior_exchange.get("exits") and "last_exit" not in prior_exchange:
+        replay_reason = "last_exit_missing"
     matching = 0
     for old, current in zip(old_files, files, strict=False):
         if old != current:
@@ -1933,14 +1936,16 @@ def density(
                 observed_time_range_ps=[elapsed["first_time"], elapsed["last_time"]],
             )
         radial = summarize(stats, options, selected, rdf_sites, duration)
-        event = radial.get("neighbor_exchange", {}).get("first_turnover")
-        if event:
+        for key, dest in (("first_turnover", "turnover_frames"), ("last_exit", "last_exit_frames")):
+            event = radial.get("neighbor_exchange", {}).get(key)
+            if not event:
+                continue
             ends = np.cumsum([row[2] for row in history])
-            radial["turnover_frames"] = []
+            radial[dest] = []
             for side in ("before", "after"):
                 joined = total - raw + event[side + "_frame"] * stride
                 segment, local = _source_frame(history, ends, joined)
-                radial["turnover_frames"].append(dict(
+                radial[dest].append(dict(
                     joined_frame=joined, source_segment=segment, source_frame=local,
                     time_ps=event[side + "_ps"], seed=seed,
                 ))

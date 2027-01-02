@@ -913,10 +913,11 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         if len(paths) > 1 and not (options.get("gromacs_binding") or options.get("openmm_binding")):
             raise ValueError("slab_exchange requires bound continuity or one segment at a time")
     turnover = options.get("extract_turnover")
+    exchange = rdf_only and options.get("rdf_sites", {}).get("neighbor_exchange")
     if "extract_turnover" in options and (
-        not turnover or not msd_only or native_bulk or replicas or "extract" in options
+        not turnover or not (msd_only or exchange) or native_bulk or replicas or "extract" in options
     ):
-        raise ValueError("extract_turnover replaces extract for one XTC/TRR MSD trajectory")
+        raise ValueError("extract_turnover replaces extract for one XTC/TRR MSD or RDF exchange trajectory")
     if standalone:
         allowed = {
             "detail",
@@ -973,7 +974,7 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
             if not options.get("hbonds") or (not native_bulk and not options.get("sampling_tick_ps")):
                 raise ValueError("hydrogen detail requires hbonds and a saved time grid")
         else:
-            allowed.update({"rdf_sites", "rdf_edges_nm"})
+            allowed.update({"rdf_sites", "rdf_edges_nm", "extract_turnover"})
             if not native_bulk:
                 allowed.update({"sampling_tick_ps", "max_interval_ps"})
             if not options.get("rdf_sites") or not options.get("rdf_edges_nm"):
@@ -1531,7 +1532,6 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
 
     from chem_compute_md.joint_blocks import bind_block_sources, observe_block_sources
 
-    exchange = rdf_only and options.get("rdf_sites", {}).get("neighbor_exchange")
     indexed_sources = fixed is not None or water_export or turnover or slab is not None or scan is not None
     if binding is not None or exchange or indexed_sources:
         bound_sources = observe_block_sources(topology, paths)
@@ -1541,17 +1541,19 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
         final_step = options.get("expected_last_step")
         prefix_allowed = options.get("growing", False) and final_step is None
 
-    def verify_binding(run: JsonDict) -> dict[int, str]:
+    def verify_binding(run: JsonDict, *, whole_branch=False) -> dict[int, str]:
         from chem_compute_md.joint_blocks import hash_block_sources
 
         if binding is None:
             frames = run["rdf"].get("turnover_frames") if exchange else None
             if indexed_sources:
                 frames = run["indexed_snapshots"]
-            if not frames:
+            if not frames and not whole_branch:
                 return {}
-            # Only revisit files actually used by snapshots or a turnover pair.
-            indices = sorted({0, *(1 + f["source_segment"] for f in frames)})
+            # Last exit depends on the suffix, including files *after* the event.
+            indices = range(len(bound_sources)) if whole_branch else sorted(
+                {0, *(1 + f["source_segment"] for f in frames)}
+            )
             rows = hash_block_sources([bound_sources[i] for i in indices])
             return {i: str(row["sha256"]) for i, row in zip(indices, rows, strict=True)}
         if not isinstance(bound_clock, dict) or type(interval) is not int:
@@ -1734,10 +1736,33 @@ def analyze_segments(paths, topology, discard_ps, stride, replicas=None, seed=No
                 result["limitations"] += (
                     " Topology element labels are unverified; use topology_symbols for ambiguous atom names."
                 )
-        source_hashes = verify_binding(result)
-        for ref in result["rdf"].get("turnover_frames", []) if exchange else ():
+        radial = result["rdf"] if exchange else {}
+        last_exit = radial.get("last_exit_frames", [])
+        source_hashes = verify_binding(result, whole_branch=bool(last_exit))
+        if last_exit:
+            import hashlib
+            import json
+
+            population = radial["coordination_population"]
+            context = [
+                [source_hashes[i + 1] for i in range(len(paths))],
+                radial["reference"], radial["neighbors"],
+                float(population["cutoff_nm"]), population["inclusive"],
+                result["observed_time_range_ps"], result["frames"],
+            ]
+            pin = hashlib.sha256(json.dumps(context, separators=(",", ":")).encode()).hexdigest()
+            for ref in last_exit:
+                ref["exit_context_sha256"] = pin
+        for ref in radial.get("turnover_frames", []) + last_exit:
             ref.update(topology_sha256=source_hashes[0], segment_sha256=source_hashes[1 + ref["source_segment"]])
         if turnover:
+            if (exchange or any("exit_context_sha256" in ref for ref in turnover)) and turnover != last_exit:
+                raise TrajectoryContinuityError(
+                    "Last exit does not match the selected RDF interval or trajectory branch",
+                    "md_last_exit_mismatch",
+                    "Restore all original ordered segments, selection and window. Copy both "
+                    "rdf.last_exit_frames from the matching branch for RDF extraction.",
+                )
             for ref, frame in zip(turnover, result["indexed_snapshots"], strict=True):
                 if (
                     any(ref[k] != frame[k] for k in ("seed", "source_segment", "source_frame", "joined_frame", "time_ps"))
