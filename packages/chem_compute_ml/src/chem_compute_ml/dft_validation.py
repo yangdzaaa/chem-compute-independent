@@ -450,6 +450,83 @@ def check_frame_normal(frame: Mapping[str, object], normal: NDArray[np.float64])
             raise ValueError("inconsistent_oriented_normal")
 
 
+class _InitialConstraintConflict(ValueError):
+    def __init__(self, reason, metrics):
+        super().__init__(reason)
+        self.metrics = metrics
+
+
+def _check_initial_constraints(row, mask, metrics):
+    """Cross-check an ABC initial frame, not another copy of the two reported masks.
+
+    initial_atom_map[i] is the initial atom for DFT atom i (default: DFT order).
+    The digest is a caller-provided pin, not authentication of the source file.
+    """
+    review = metrics["constraint_review"] = dict(status="pair_only", initial_hash_checked=False, source_file_verified=False)
+    if "initial" not in row and "initial_atom_map" not in row:
+        # In legacy ABC comparisons initial_hash alone may identify a different
+        # geometry (e.g. before a rigid scan); it does not certify this mask.
+        return
+
+    def reject(reason):
+        review["status"] = "conflict"
+        raise _InitialConstraintConflict(reason, metrics)
+
+    initial = row.get("initial")
+    if not isinstance(initial, dict) or not isinstance(initial.get("geometry"), dict):
+        reject("missing_initial_geometry")
+    n = len(mask)
+    geo = initial["geometry"]
+    active = _array(initial.get("active_mask"), (n, 3), mask=True)
+    partial = np.any(active != active[:, :1])
+    basis = initial.get("mask_basis")
+    if partial and basis not in ("direct", "cartesian"):
+        reject("initial_partial_mask_requires_explicit_basis")
+    # Match the ABC/local-runtime convention: Direct is implicit in the hash.
+    pinned = dict(geometry=geo, active_mask=initial["active_mask"])
+    if partial and basis == "cartesian":
+        pinned["mask_basis"] = basis
+    sha = hashlib.sha256(json.dumps(pinned, sort_keys=True, allow_nan=False).encode()).hexdigest()
+    review["initial_hash"] = sha
+    if row.get("initial_hash") != sha or any(
+        frame.get("initial_hash", sha) != sha for frame in (row["ml"], row["dft"])
+    ):
+        reject("initial_hash_mismatch")
+    review["initial_hash_checked"] = True
+    order = _indices(row.get("initial_atom_map", list(range(n))), n)
+    review["initial_atom_map"] = order.tolist()
+    ref = row["dft"]["geometry"]
+    cell = _array(ref["cell_angstrom"], (3, 3))
+    tol = row["geometry_tolerance_angstrom"]
+    if (
+        len(order) != n or len(geo["species"]) != n
+        or [geo["species"][i] for i in order] != ref["species"]
+        or geo["pbc"] != ref["pbc"] or any(type(x) is not bool for x in geo["pbc"])
+        or not np.allclose(cell, _array(geo["cell_angstrom"], (3, 3)), rtol=0, atol=tol)
+    ):
+        reject("initial_atom_or_cell_mismatch")
+    mismatch = np.flatnonzero(np.any(active[order] != mask, axis=1))
+    if mismatch.size:
+        review["mismatched_dft_atoms"] = mismatch.tolist()
+        reject("initial_constraint_mismatch")
+    if partial and basis != row["mask_basis"]:
+        reject("initial_constraint_basis_mismatch")
+    start = _array(geo["positions_angstrom"], (n, 3))[order]
+    for frame, mapping in ((row["dft"], np.arange(n)), (row["ml"], row["atom_map"])):
+        positions = _array(frame["geometry"]["positions_angstrom"], (n, 3))[mapping]
+        displacement = find_mic(positions - start, cell, ref["pbc"])[0]
+        if row.get("endpoint"):
+            # Relaxed atoms may move, but not in a frozen direction.
+            if partial and basis == "direct":
+                allowed, = _project_direct(mask, cell, displacement)
+                displacement -= allowed
+            else:
+                displacement *= 1 - mask
+        if np.any(np.linalg.norm(displacement, axis=1) > tol):
+            reject("initial_geometry_mismatch")
+    review["status"] = "matched_pinned_initial"
+
+
 @np.errstate(over="raise", invalid="raise")
 def compare_frame(row):
     """atom_map[i] is the zero-based ML atom matching DFT atom i."""
@@ -521,6 +598,7 @@ def compare_frame(row):
         result["rmsd_angstrom"] = {
             k: float(np.sqrt(np.mean(dist[g] ** 2))) for k, g in groups.items()
         }
+        _check_initial_constraints(row, ref_mask, result)
         for key in ("height_angstrom", "bond_length_angstrom"):
             result[key + "_error"] = (
                 ml[key] - dft[key]
@@ -565,7 +643,6 @@ def compare_frame(row):
         for frame in (ml, dft)
     ]
     result["force_basis"] = ml["force_basis"]
-    result["groups"] = {}
     ads = row.get("adsorbate_indices")
     result["height_review"] = "unspecified_adsorbate" if ads is None else "no_adsorbate"
     if row.get("surface_indices"):
@@ -582,6 +659,8 @@ def compare_frame(row):
         f.get("mask_basis", row["mask_basis"]) != row["mask_basis"] for f in (ml, dft)
     ):
         raise ValueError("constraint_basis_conflict")
+    _check_initial_constraints(row, mask, result)
+    result["groups"] = {}
     if ads and set(ads).intersection(row.get("surface_indices", [])):
         raise ValueError("adsorbate_surface_overlap")
 
@@ -1885,6 +1964,7 @@ def validate_predictions(data):
                 np.linalg.LinAlgError) as exc:
             frames.append(
                 {
+                    **(exc.metrics if isinstance(exc, _InitialConstraintConflict) else {}),
                     "candidate_id": row.get("candidate_id") if isinstance(row, dict) else None,
                     "status": "not_evaluated",
                     "reason": str(exc),

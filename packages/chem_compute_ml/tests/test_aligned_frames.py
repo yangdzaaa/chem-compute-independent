@@ -2767,3 +2767,59 @@ def test_explicit_failed_scf_overrides_generic_convergence_for_same_frame():
     assert frame["status"] == "not_evaluated"
     assert frame["reason"] == "unconfirmed_dft_settings_or_convergence"
     assert "groups" not in frame
+
+
+def test_matrix_checks_both_matching_masks_against_pinned_initial(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[2] / "chem_compute_core/tests"))
+    from _mcp_router_helpers import load_mcp_module
+
+    matrix = load_mcp_module("mcp_campaign_tools").chem_compute_campaign_evidence_matrix
+    row = batch()["aligned_frames"][0]
+    row["ml"].update(site="top", dissociated=False)
+    row["dft"].update(independent_label=True, site="top", dissociated=False)
+    legacy = deepcopy(row)
+    # ABC start supplied in ML order, with O wrapped through a skew lattice vector.
+    start = deepcopy({k: row["ml"][k] for k in ("geometry", "active_mask")})
+    row.update(initial=start, initial_hash=digest(start), initial_atom_map=row["atom_map"])
+    wrong = deepcopy(row)
+    wrong["dft"]["active_mask"][0] = wrong["ml"]["active_mask"][1] = [1] * 3
+    endpoint = dict(wrong, endpoint=True, stable_substrate=[0])
+    output = matrix(dict(validation=dict(frames=[legacy, row, wrong, endpoint])))
+    assert output["status"] == "partial"
+    result = output["validation"]
+    old, ok, direct, final = result["frames"]
+    assert old["constraint_review"] == dict(status="pair_only", initial_hash_checked=False, source_file_verified=False)
+    assert old["groups"] == ok["groups"]
+    assert ok["constraint_review"]["status"] == "matched_pinned_initial"
+    for frame in (direct, final):
+        assert frame["reason"] == "initial_constraint_mismatch"
+        assert frame["constraint_review"]["mismatched_dft_atoms"] == [0]
+        assert frame["constraint_review"]["initial_hash"] == digest(start)
+        assert "groups" not in frame
+    assert "rmsd_angstrom" in final
+    assert result["independent_endpoints"]["site_correct"]["n"] == 0
+    assert result["independent_endpoints"]["dissociated_correct"]["n"] == 0
+    wrong["initial"]["active_mask"][1] = [1] * 3
+    result = matrix(dict(validation=dict(frames=[wrong])))
+    assert result["validation"]["frames"][0]["reason"] == "initial_hash_mismatch"
+
+
+def test_pinned_initial_basis_and_frozen_displacements(call):
+    row = batch()["aligned_frames"][0]
+    row.update(mask_basis="direct", endpoint=True, stable_substrate=[0])
+    row["dft"]["active_mask"][1] = row["ml"]["active_mask"][2] = [0, 1, 0]
+    start = deepcopy({k: row["dft"][k] for k in ("geometry", "active_mask")})
+    row.update(initial=dict(start, mask_basis="direct"), initial_hash=digest(start))
+
+    def review():
+        return call(dict(result_rows=[], aligned_frames=[row]))["aligned"]["frames"][0]
+
+    row["dft"]["geometry"]["positions_angstrom"][1] = [1.1, .3, 2]
+    assert review()["status"] == "endpoint_only"  # moved along lattice vector b
+    row["mask_basis"] = "cartesian"
+    assert review()["reason"] == "initial_constraint_basis_mismatch"
+    row["mask_basis"] = "direct"
+    row["dft"]["geometry"]["positions_angstrom"][1] = [1, .3, 2]
+    assert review()["reason"] == "initial_geometry_mismatch"
+    row["initial_atom_map"] = [0, 2, 1]
+    assert review()["reason"] == "initial_atom_or_cell_mismatch"
