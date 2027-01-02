@@ -133,7 +133,8 @@ def _scan_sampling(source: LocalStructureSnapshot, axis: str, parameters: dict[s
     return {"fixed_sampling": sampling} if sampling else {}
 
 
-def _convergence_series(request: dict[str, Any], parameters: dict[str, Any]) -> list[dict[str, Any]]:
+def _convergence_series(request: dict[str, Any], parameters: dict[str, Any], *,
+                        read_mesh_pair: bool = False) -> list[dict[str, Any]]:
     from math import prod
 
     axis, values = request["axis"], request["values"]
@@ -206,7 +207,8 @@ def _convergence_series(request: dict[str, Any], parameters: dict[str, Any]) -> 
         raise ValueError("unexpected_convergence_inputs")
     if not _positive(parameters[tolerance_key]):
         raise ValueError("positive_energy_tolerance_required")
-    if not isinstance(values, list) or not 3 <= len(values) <= 32:
+    minimum = 2 if read_mesh_pair and axis == "kpoints" and not observable else 3
+    if not isinstance(values, list) or not minimum <= len(values) <= 32:
         raise ValueError("convergence_requires_3_to_32_points")
     source = LocalStructureSnapshot.model_validate(request["source_structure"])
     sampling = _scan_sampling(source, axis, parameters)
@@ -821,7 +823,13 @@ def inspect_convergence(root: Path, request: dict[str, Any], parameters: dict[st
     from xml.etree.ElementTree import ParseError
 
     try:
-        series = build_specialized_series("convergence", request, parameters)
+        # Read two existing fixed-geometry meshes without weakening either the
+        # three-point planning contract or the two-refinement plateau rule.
+        pair = (not preflight and request.get("axis") == "kpoints" and not parameters.get("observable")
+                and isinstance(request.get("values"), list) and len(request["values"]) == 2
+                and parameters.get("policy") == SPECIALIZED_POLICY)
+        series = (_convergence_series(request, parameters, read_mesh_pair=True) if pair
+                  else build_specialized_series("convergence", request, parameters))
         if input_sha256_by_point is not None and (
             not isinstance(input_sha256_by_point, dict)
             or input_sha256_by_point.keys() != {entry["key"] for entry in series}
@@ -849,15 +857,17 @@ def inspect_convergence(root: Path, request: dict[str, Any], parameters: dict[st
             folder.mkdir(parents=True, exist_ok=True, mode=0o700)
             if not folder.is_symlink():
                 from chem_compute_vasp import (
+                    calculation_analysis,
                     execution_settings,
                     force_metrics,
                     input_validation,
+                    periodic_sampling,
                     text_output,
                 )
 
                 digest = hashlib.sha256()
                 for source in (__file__, input_validation.__file__, force_metrics.__file__, text_output.__file__,
-                               execution_settings.__file__):
+                               execution_settings.__file__, periodic_sampling.__file__, calculation_analysis.__file__):
                     digest.update(Path(source).read_bytes())
                 cache = (folder, (digest.hexdigest(),
                                   version("pymatgen"), version("ase"), np.__version__))
@@ -933,12 +943,17 @@ def inspect_convergence(root: Path, request: dict[str, Any], parameters: dict[st
                          reciprocal_mesh_spacing_inv_angstrom=observed["reciprocal_mesh_spacing_inv_angstrom"],
                          executed_scan_settings=observed["executed_scan_settings"],
                          fixed_settings=observed["fixed_settings"])
+            if "scan_review" in observed:
+                point["scan_review"] = observed["scan_review"]
             if expected_inputs:
                 point["input_binding"] = "collected_files_match_declared_sha256"
             return point, observed, hit, None, hashed_bytes
         except (OSError, EOFError, ValueError, KeyError, TypeError, IndexError, ParseError) as exc:
             reason = str(exc) or type(exc).__name__
-            if reason.startswith(("missing_or_invalid:", "changed_during_point_review:", "convergence_input_sha256_mismatch:")):
+            if isinstance(exc, _ScanConflict):
+                point["diagnostic_only"] = exc.diagnostic
+                review_artifacts = ["OUTCAR", xml_name, "KPOINTS" if reason.endswith("kpoints_mismatch") else "INCAR"]
+            elif reason.startswith(("missing_or_invalid:", "changed_during_point_review:", "convergence_input_sha256_mismatch:")):
                 review_artifacts = [reason.split(":", 1)[1]]
             elif isinstance(exc, (ParseError, EOFError, gzip.BadGzipFile)):
                 review_artifacts = [xml_name]
@@ -976,6 +991,10 @@ def inspect_convergence(root: Path, request: dict[str, Any], parameters: dict[st
     report = {}
     if not blockers and not preflight:
         report = convergence_report(observations, parameters, series)
+        if pair and report["status"] == "extend_series":
+            coarse, fine = report["energy_ev_per_atom"]
+            report.update(finer_minus_coarser_ev_per_atom=fine - coarse,
+                          comparison_scope="Two static grids only; another refinement is required to test a plateau.")
         if report["status"] not in {"plateau", "review"}:
             blockers.append(report["status"])
     elif blockers and not parameters.get("observable"):
@@ -1642,6 +1661,45 @@ def collect_static_responses(
     return observed
 
 
+class _ScanConflict(ValueError):
+    """Expose unpaired raw observations, not values eligible for a scan or cache."""
+
+    def __init__(self, reason: str, diagnostic: dict[str, Any]):
+        super().__init__(reason)
+        self.diagnostic = diagnostic
+
+
+def _scan_review(grid, log, run, fixed, outcar, xml_sha256, energy):
+    from chem_compute_vasp.calculation_analysis import check_executed_method
+
+    # The collected KPOINTS and XML generation have already been checked
+    # against each other. NKPTS counts listed points, not the mesh product.
+    sampling = grid.compare({"mesh": list(run.kpoints.kpts[0]), "shift": list(run.kpoints.kpts_shift),
+                             "centering": run.kpoints.style.name}, "KPOINTS")
+    listed = len(run.actual_kpoints) if run.actual_kpoints else None
+    sampling["xml_kpoint_count"] = listed
+    if listed and grid.nkpts is not None and listed != grid.nkpts:
+        sampling.update(status="mismatch", listed_count_conflict=True)
+    # Compare numeric settings already read back from XML, including ENCUT
+    # reported as ENMAX. Don't equate missing output with a successful check.
+    settings = {k: str(fixed[k]) for k in ("ENCUT", "EDIFF", "ISMEAR", "SIGMA", "ISPIN", "ISYM", "NELECT")
+                if fixed.get(k) is not None}
+    settings.update(NSW="0", IBRION="-1")
+    check = check_executed_method(settings, log, outcar["ionic_settings"])
+    conflicts = [dict(item, reference="vasprun.xml") for item in check["conflicts"] if item["tag"] in settings]
+    review = {"kpoints": sampling, "checked_against_xml": check["checked"],
+              "unverified": check["unverified"], "precision_limited": check["precision_limited"],
+              "method_conflicts": conflicts}
+    if sampling["status"] == "mismatch" or conflicts:
+        raise _ScanConflict(
+            "convergence_outcar_kpoints_mismatch" if sampling["status"] == "mismatch"
+            else "convergence_outcar_setting_mismatch:" + conflicts[0]["tag"],
+            {"scan_review": review, "xml_e_0_energy_ev": energy, "outcar_sigma0_ev": outcar["energy_sigma0_ev"],
+             "xml_sha256": xml_sha256, "outcar_sha256": outcar["source_sha256"]},
+        )
+    return review
+
+
 def read_specialized_observation(directory: str, entry: dict[str, Any], *, observe_xml_read: Any = None) -> dict[str, Any]:
     """Read complete final-step data, never borrow a prior step's missing array.
 
@@ -1657,9 +1715,14 @@ def read_specialized_observation(directory: str, entry: dict[str, Any], *, obser
 
     root = Path(directory)
     expected = LocalStructureSnapshot.model_validate(entry["structure"])
+    from chem_compute_vasp.execution_settings import OutcarSettings
+    from chem_compute_vasp.periodic_sampling import OutcarGrid
     from chem_compute_vasp.text_output import stream_outcar_summary
 
-    outcar = stream_outcar_summary(root / "OUTCAR")
+    scan = entry["metadata"].get("axis") in {"encut", "kpoints", "encut_kpoints"}
+    outcar_grid, log = OutcarGrid(), OutcarSettings()
+    outcar = stream_outcar_summary(root / "OUTCAR", grid_observer=outcar_grid if scan else None,
+                                   observe=log.consume if scan else None)
     if (not outcar["completed"] or outcar["run_header_count"] != 1
             or outcar["truncated"] or not outcar["source_unchanged"] or outcar["error_markers"]):
         raise ValueError("specialized_outcar_incomplete_or_multiple_runs")
@@ -1773,6 +1836,8 @@ def read_specialized_observation(directory: str, entry: dict[str, Any], *, obser
     ):
         raise ValueError("specialized_outcar_xml_toten_mismatch")
     evidence = {}
+    if scan:
+        evidence["scan_review"] = _scan_review(outcar_grid, log, run, fixed, outcar, xml_sha256, energy)
     if metadata["role"] == "relaxed_clean":
         if not mask.any():
             raise ValueError("clean_reference_no_active_atoms")
