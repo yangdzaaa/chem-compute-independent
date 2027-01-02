@@ -827,7 +827,7 @@ def test_cantera_branch_hypothesis_discovery(run):
     assert "conditions" in run({"cantera_schema": "compare"})["required"]
 
 
-def test_cantera_branch_comparison_is_a_preview_not_a_solve(run):
+def _branch_network():
     task = skill_example(
         "chem-reaction-kinetics", TOOL, case="branch-rate-control", reference="product-control.md",
     )["task"]["items"][0]
@@ -837,6 +837,71 @@ def test_cantera_branch_comparison_is_a_preview_not_a_solve(run):
     for species in network["species"].values():
         if "activity" in species:
             species.update(pressure_bar=species.pop("activity"), standard_pressure_bar=1)
+    return task, network
+
+
+def test_kinetic_isotope_exchange_inventory():
+    from chem_compute_campaign.open_kinetics import OpenNetwork, _compile, _kinetic_composition
+
+    assert _kinetic_composition("DyD2") == {"Dy": 1, "D": 2}
+    assert _kinetic_composition("HD") == {"H": 1, "D": 1}
+    assert _kinetic_composition("D2O") == {"D": 2, "O": 1}
+    with pytest.raises(ValueError, match="Unknown chemical symbol: Dq"):
+        _kinetic_composition("Dq2O")
+    net = example("cantera-pathway")["cantera_mapped"]["network"]
+    species = net["species"]
+    species["A"]["formula"] = species["X"]["formula"] = "HD"
+    species["B"]["formula"] = "D2O"
+    species["water"] = dict(species["A"], formula="HDO")
+    species["hydrogen"] = dict(species["B"], formula="H2")
+    # HD* + HDO <-> * + D2O + H2
+    net["steps"][1]["reactants"]["water"] = 1
+    net["steps"][1]["products"]["hydrogen"] = 1
+    _compile(OpenNetwork.model_validate(net))
+    species["hydrogen"]["formula"] = "HD"
+    with pytest.raises(ValueError, match="atom_or_charge_balance_failure:release"):
+        _compile(OpenNetwork.model_validate(net))
+
+
+def test_cantera_isotope_branch_local_and_total_ratios(run):
+    pytest.importorskip("cantera")
+    _, network = _branch_network()
+    rows = []
+    for name, ts in (("H", None), ("D_same", None), ("D_entry", "in"), ("D_exit", "outB")):
+        net = deepcopy(network)
+        for species in net["species"].values():
+            if species["formula"]:
+                species["formula"] = "C3H6O" if name == "H" else "C3H5DO"
+        for step in net["steps"]:
+            if step["ts"] == ts:
+                step["forward_barrier_ev"] += KT * math.log(2)
+        rows.append(dict(id=name, input=dict(network=net, site_density_mol_cm2=2e-9,
+                         site_density_ref="fixture", source=name, selectivity_products=["B", "C"])))
+    result = run({"cantera_compare": {"conditions": rows}})
+    assert result["evaluated"] == 4
+    for row in result["conditions"]:
+        assert row["steady"]["status"] == "within_endpoint_tolerance"
+        assert row["comparison"]["max_abs_log_equilibrium_ratio_difference"] < 1e-10
+    h, unchanged, entry, branch = [row["endpoint"] for row in result["conditions"]]
+
+    def total(point):
+        rates = point["reservoir_production_per_site_s"]
+        return rates["B"] + rates["C"]
+
+    assert total(h) == pytest.approx(total(unchanged))
+    for index, (case, reactant, ratio, fraction) in enumerate((
+        (entry, "*", 1.5, 0.5), (branch, "X*", 7 / 6, 1 / 3),
+    )):
+        # Unit feed activity; each step has one surface reactant. Compare k, not flux.
+        kh = h["forward_flux_per_site_s"][index] / h["coverage"][reactant]
+        kd = case["forward_flux_per_site_s"][index] / case["coverage"][reactant]
+        assert kh / kd == pytest.approx(2)
+        assert total(h) / total(case) == pytest.approx(ratio)
+        assert case["selectivity"]["B"] == pytest.approx(fraction)
+
+
+def test_cantera_branch_comparison_is_a_preview_not_a_solve(run):
+    task, network = _branch_network()
     rows = []
     for name, shift in (("state", -0.03), ("saddle", 0)):
         net = deepcopy(network)

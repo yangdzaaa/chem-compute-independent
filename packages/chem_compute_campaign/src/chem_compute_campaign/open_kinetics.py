@@ -4,6 +4,7 @@ import math
 from typing import Annotated, Any, Literal
 
 import numpy as np
+from ase.data import atomic_numbers
 from ase.formula import Formula
 from numpy.typing import NDArray
 from pydantic import Field, field_validator
@@ -226,9 +227,19 @@ def window_production(prediction, start):
     return production, resolution
 
 
+def _kinetic_composition(formula: str) -> dict[str, int]:
+    """Count D separately from H for isotope balance, without changing supplied energetics."""
+    counts = Formula(formula).count() if formula else {}
+    # Match ASE strict validation except for Cantera's deuterium token.
+    for symbol in counts:
+        if symbol != "D" and symbol not in atomic_numbers:
+            raise ValueError(f"Unknown chemical symbol: {symbol}")
+    return counts
+
+
 def _species_inventory(name, species, *, surface):
     """A vacancy or charge carrier may have no atoms. A neutral reservoir may not."""
-    counts = Formula(species.formula, strict=True).count() if species.formula else {}
+    counts = _kinetic_composition(species.formula)
     if (species.formula and (not counts or min(counts.values()) <= 0)) or (
         not counts and not surface and not species.charge
     ):

@@ -7,7 +7,6 @@ from pathlib import Path
 from typing import Annotated, Any, Literal
 
 import numpy as np
-from ase.formula import Formula
 from pydantic import Field, ValidationError, model_validator
 from scipy.constants import Avogadro, Boltzmann, elementary_charge
 
@@ -22,6 +21,7 @@ from .open_kinetics import (
     Positive,
     _check_barrier_step,
     _compile,
+    _kinetic_composition,
     _surface_amount_scale,
     open_transient,
 )
@@ -620,9 +620,7 @@ def _mapped_phases(ct, network, density, temperature, names, reservoir, rows):
 
     def species(name):
         row = network.species[name]
-        native = ct.Species(
-            names[name], Formula(row.formula, strict=True).count() if row.formula else {}
-        )
+        native = ct.Species(names[name], _kinetic_composition(row.formula))
         energy = row.g_ev * energy_scale
         if name in reservoir:
             energy += rt * math.log(ct.one_atm / (row.standard_pressure_bar * 1e5))
