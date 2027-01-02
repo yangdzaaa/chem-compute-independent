@@ -449,6 +449,18 @@ def test_experimental_ir_csv_retains_overlapping_candidates_and_raw_positions(tm
         assert screened["matches"][0]["candidate_indices"] == [0, 1]
         assert "display_fwhm_windows_overlap" in screened["warnings"]
 
+        def fingerprint(question):
+            return call_mcp_tool(proc, "chem_compute_research_orchestrate", dict(
+                project_root=str(root), research_question=question,
+                available_resources=dict(local_outputs=sources)), next(ids))
+
+        bands = fingerprint("能不能用其他指纹区分辨构象?")["analysis_handoff"]
+        assert not bands["identity_confirmed"] and not bands["population_inferred"]
+        assert "重复导出" in bands["next_action"] and "独立模式" in bands["next_action"]
+        assert compare(**bands["comparison_template"]["arguments"])["matches"] == screened["matches"]
+        assert "analysis_handoff" not in fingerprint("用分子指纹区分构象?")
+        assert "analysis_handoff" not in fingerprint("能用拉曼指纹带区分构象吗?")
+
         adjacent = identify("这两个相邻峰是不是来自同一个振动?")["analysis_handoff"]
         assert not adjacent["identity_confirmed"] and "不能重复计证" in adjacent["next_action"]
         args = dict(adjacent["comparison_template"]["arguments"], project_root=str(root), tolerance=32, overlay=True)
@@ -586,6 +598,14 @@ def test_experimental_ir_csv_retains_overlapping_candidates_and_raw_positions(tm
         for invalid in (dict(frequency_scale=.9), dict(area_unit="arb."), dict(normalized=True)):
             (root/names[1]).write_text(json.dumps({**entry, **invalid}))
             assert compare(**files)["invalid_computed_index"] == 1
+        # Different container bytes cannot manufacture a second mode. Conversely
+        # equal mode numbers from independent calculations are not duplicates.
+        replay = json.loads((root/names[0]).read_bytes())
+        (root/names[1]).write_text(json.dumps(dict(replay=replay, xy=[]), indent=2))
+        assert compare(**files)["blockers"] == ["duplicate_ir_receipt"]
+        replay["sha256"]["input0"] = "a"*64
+        (root/names[1]).write_text(json.dumps(replay))
+        assert compare(**files)["status"] == "ok"
         (root/names[1]).write_bytes((root/names[0]).read_bytes())
         assert compare(**files)["blockers"] == ["duplicate_ir_receipt"]
         source.write_text("wavenumber_cm1,transmittance\n120,80\n121,20\n122,80\n")

@@ -576,6 +576,12 @@ def _ir_mode(root: str, path: str, *, allow_area_only=False) -> JsonDict:
                 km_mol=area, fwhm_cm1=width, scope=record["scope"])
 
 
+def _duplicate_ir_mode(positions):
+    # A replay with or without sampled XY (or a new display width) is still
+    # one calculated mode. Mode numbers alone are local to each calculation.
+    return len({(tuple(p["input_digests"]), p["mode_1based"]) for p in positions}) != len(positions)
+
+
 def _ir_overlay(trace, samples, positions, scale, conversion):
     """Shape comparison on separate relative scales, without reusing archived sampled maxima."""
     from itertools import pairwise
@@ -699,7 +705,7 @@ def spectroscopy_compare_experiment(arguments: JsonDict) -> JsonDict:
                 positions.append(_ir_mode(arguments.get("project_root"), path))
             except (KeyError, TypeError, ValueError, OSError, OverflowError, RecursionError):
                 return {**block("unscaled_selected_mode_json_required"), "invalid_computed_index": i}
-        if len({p["sha256"] for p in positions}) != len(positions):
+        if _duplicate_ir_mode(positions):
             return block("duplicate_ir_receipt")
         raw = [p["raw"] for p in positions]
         warnings.append("selected_modes_only_not_full_spectra")

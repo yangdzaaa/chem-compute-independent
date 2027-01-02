@@ -602,7 +602,8 @@ def _classify_goal(user_goal_text: str) -> _GoalClassification:
         matches.append(("spectroscopy", "molecular_system", ("imaginary_mode_review",)))
     if not matches and _bond_mode_inventory(goal):
         matches.append(("spectroscopy", "molecular_system", ("stretch_identity",)))
-    if not matches and (_peak_evidence_review(goal) or _peak_redraw(goal) or _peak_identity_review(goal)):
+    if not matches and (_peak_evidence_review(goal) or _peak_redraw(goal) or _peak_identity_review(goal)
+                        or _conformer_fingerprint_review(goal)):
         matches.append(("spectroscopy", "molecular_system", ("peak_evidence_inventory",)))
     if not matches and _peak_shift_inventory(goal):
         matches.append(("spectroscopy", "molecular_system", ("spectral_peak_shift",)))
@@ -788,6 +789,17 @@ def _bond_mode_inventory(goal: str) -> bool:
         re.search(r"伸缩|(?<![a-z])(?:[chonspf]|cl|br)\s*[-\u2010-\u2014\u2212]\s*(?:[chonspf]|cl|br)(?![a-z])|\bstretch(?:ing)?\b", goal)
         and re.search(r"峰|振动|模式|\b(?:peaks?|modes?|bands?)\b", goal)
         and re.search(r"同一|相同|对应|配对|匹配|\b(?:same|match(?:ing)?|correspond\w*)\b", goal)
+        and not _new_quantum_run_requested(goal)
+    )
+
+
+def _conformer_fingerprint_review(goal: str) -> bool:
+    """Require vibrational context; a molecular fingerprint is not necessarily a spectrum."""
+    return bool(
+        re.search(r"指纹(?:区|带|峰)|\bfingerprint (?:region|bands?|peaks?)\b", goal)
+        and re.search(r"构象|\bconformers?\b", goal)
+        and re.search(r"分辨|区分|辨别|识别|\b(?:distinguish|discriminate|differentiate)\w*\b", goal)
+        and not re.search(r"拉曼|核磁|质谱|同位素|布居|比例|分子指纹|\b(?:raman|nmr|morgan|isotope|population)\b", goal)
         and not _new_quantum_run_requested(goal)
     )
 

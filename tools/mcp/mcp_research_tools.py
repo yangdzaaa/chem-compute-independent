@@ -424,6 +424,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     """Resolve existing molecular logs, never an executable project step."""
     from chem_compute_campaign.research_goal_classification import (
         _bond_mode_inventory,
+        _conformer_fingerprint_review,
         _conformer_population_review,
         _gas_population_water_gaps,
         _gaussian_opt_to_orca_sp,
@@ -542,7 +543,9 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         and not re.search(r"拉曼|同位素|氘|布居|比例|\b(?:raman|isotope|population)\b", question)
         and not _new_quantum_run_requested(question)
     )
-    peak_identity = (kind == "spectroscopy" and (cross_medium or (len(sources) == 2 and _peak_identity_review(question)))
+    fingerprint = 2 <= len(sources) <= 5 and _conformer_fingerprint_review(question)
+    peak_identity = (kind == "spectroscopy"
+                     and (cross_medium or fingerprint or (len(sources) == 2 and _peak_identity_review(question)))
                      and any(isinstance(v, str) and v.lower().endswith(".csv") for v in sources.values()))
     if batch and not (irc or reuse or minima or sp_audit or thermal_ir or pair_ir or peak_identity) and not re.search(
         r"分别|逐个|逐份|逐一|各自|这些|多份|一批|批量|所有|哪些文件|比较|对比|[两二三四五六七八九十0-9][份个]|"
@@ -642,7 +645,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         if (requested is not None or "engine" in scope or conflicts
                 or re.search(r"缩放|校正|容差|分辨率|±|\b(?:scale|resolution|tolerance)\b", question)):
             return None
-        from servers.spectroscopy import _ir_csv, _ir_mode
+        from servers.spectroscopy import _duplicate_ir_mode, _ir_csv, _ir_mode
 
         traces = [v for v in sources.values() if isinstance(v, str) and v.lower().endswith(".csv")]
         receipts = [v for v in sources.values() if isinstance(v, str) and v.lower().endswith(".json")]
@@ -653,13 +656,13 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
             _, trace, _ = _ir_csv(scope["project_root"], traces[0])
         except (ValueError, KeyError, TypeError, OSError, OverflowError, RecursionError):
             return None
-        if len({mode["sha256"] for mode in receipt_modes}) != len(receipt_modes):
+        if _duplicate_ir_mode(receipt_modes):
             return None
         evidence = dict(theory=receipt_modes[0]) if len(receipt_modes) == 1 else dict(theories=receipt_modes)
         return dict(
             independent_sources=dict(trace=trace, **evidence), comparison_performed=False,
             identity_confirmed=False, instrument_resolution_cm1=None,
-            **(dict(medium_verified=False, population_inferred=False) if cross_medium else {}),
+            **(dict(medium_verified=False, population_inferred=False) if cross_medium or fingerprint else {}),
             comparison_template=dict(server="spectroscopy", tool="spectroscopy_compare_experiment", arguments=dict(
                 computed_ir_files=receipts, experimental_csv=trace["path"], frequency_scale=1, tolerance=25,
             )),
@@ -671,6 +674,10 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                 + ("题述气相与溶液条件尚未由文件证实。核实相态、溶剂、浓度、温度及氢键影响。"
                    "气相选峰只作位置参考,不是溶液全谱。对照其他构象的独立指纹带与同条件参照;"
                    "保留容差内全部候选,展宽重叠或最近峰均不能确定同一构象或丰度。" if cross_medium else "")
+                + ("每份回执仅有一支带强度的模式,不是全谱。用 input_digests 回查各自几何和模式来源,"
+                   "不同构象的 mode_1based 相同不证明模式对应。另查指纹区独立模式,不要把同一模式的"
+                   "邻峰或重复导出当作多条证据。核实介质、分辨率和强度后再判断可区分性,不据此归属构象或比例。"
+                   if fingerprint else "")
             ),
         )
     if kind == "spectroscopy" and not batch and _peak_redraw(question):
