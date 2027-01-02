@@ -1257,7 +1257,20 @@ def test_flow_review_share_one_trace_with_gas_and_liquid_products(run):
     assert delta["mean_a"]["products"]["CO"] == 0 and delta["total_listed_efficiency_fraction"] < 0
     assert delta["mean_a"]["total"] == pytest.approx(.010)
     assert delta["mean_a"]["signed_gap"] + sum(delta["mean_a"]["products"].values()) == pytest.approx(.010)
-    assert "density_unavailable" in delta
+    assert "density_unavailable" in delta and "net_rate_mol_s_per_cm2" not in delta
+    # Keep the CO amount and collection duration unchanged; normalize each run separately.
+    for file, size in ((left, 2), (right, 2), (liquid_b, 8), (gas_b, 8)):
+        record = json.loads(file.read_text())
+        mean = record["faradaic"]["window_mean_current"]
+        mean["electrode_area"] = dict(basis="geometric", source="synthetic mask", cm2=size)
+        file.write_text(json.dumps(record))
+    normalized = compare(left, right, liquid_b, gas_b)["second_minus_first"]
+    assert normalized["area_basis"] == "geometric"
+    assert normalized["net_rate_mol_s_per_cm2"]["CO"] == pytest.approx(-6.25e-9)
+    for file in (liquid_b, gas_b):
+        file.write_text(file.read_text().replace('"geometric"', '"ECSA"'))
+    mixed = compare(left, right, liquid_b, gas_b)["second_minus_first"]
+    assert mixed["net_rate_mol_s"]["CO"] == 0 and "net_rate_mol_s_per_cm2" not in mixed
     left.write_text(json.dumps(batch).replace("HCOO-", "CO"))
     with pytest.raises(ValueError, match="overlapping products"):
         combine(left, right)

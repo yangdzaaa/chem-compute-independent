@@ -2677,6 +2677,8 @@ python3 -B scripts/check_batch_windows.py --currents first.json second.json
 ```
 两次必须为不同条件 ID 和电荷记录，边界、相对采集窗、参比、极性与产物电子数一致。脚本只读回执，不重积分、不重验 CSV，保留归档摘要供溯源。核对 `first`、`second` 的电位、面积和缺测项，读 `second_minus_first.mean_a` 的总幅值差、逐产物差和带符号缺口差，另看 `charge_gap_c`（C）。`mean_a_per_cm2` 是各自除以对应面积后再作差，可能与电流差反向；面积缺失或定义不一致则不比较密度。未测或净消耗的分电流差是 `null`，实测为零才参与作差。实测物种集不同不比较电荷缺口。条件同时变化时不能单独归因于电位。
 
+**FE 和总速率相同，单位面积产率也相同吗？** 此处产率指窗均净生成速率，不是收率。用上面的 `--currents`，先核实两份 `current.electrode_area` 的面积值、定义及来源。几何暴露面积（geometric）不能和电化学活性面积（ECSA）直接作差，也不能仅因单位同为 cm² 就互换。两组面积定义相同且各组气液记录一致时，读 `first`、`second` 和 `second_minus_first` 中的 `net_rate_mol_s_per_cm2`（mol·s⁻¹·cm⁻²），查看 `second_minus_first.area_basis`。各自净速率先除以各自面积，再作差。例：600 s 内都净生成 10 μmol CO，几何面积由 2 换至 8 cm²，则 8.33 降为 2.08 nmol·s⁻¹·cm⁻²；不能据此判断本征活性。净消耗保留负号，未测差值为空，缺面积或口径不一只比较总速率。
+
 **先列出批次条件 ID。** 如果只有表格，沿用上述 `handoff` 的模式、来源、边界、单位及目标产物，改用 `"flow_table":{"path":"batch.csv","operation":"list_conditions"}`，不填 `faradaic` 或 `batch_replicates`。按原表顺序核对 `conditions` 的电位、标尺、采集与电荷窗口、`missing_products`、`issue` 和原始记录号。检查 `duplicate_charge_sources`，同一电荷记录不能计为两次实验。清单不核算 FE、不自动分组。确认后用返回的 `path`、`sha256` 和选定 `condition_id` 替换查询操作，再按上例填写核算依据。
 
 **只有电流曲线，没有积分电量？** 批次净量表保留到 `collection_end_s` 为止，去掉最后四个电荷列。在 `flow_table` 中加 `"current_trace":{"path":"current.csv","polarity":"negative","alignment_source":"同一电极、同一时钟、还原电流为负的实验记录依据"}`。清单和按 ID 查询均可用，单批核算仍用上例的 `faradaic.charge_from="flow_table"`。电流表例如：

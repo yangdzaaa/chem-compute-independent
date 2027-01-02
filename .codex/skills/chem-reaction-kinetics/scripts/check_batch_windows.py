@@ -285,7 +285,18 @@ def compare_currents(first, second, *other_pair, proofs=(None, None)):
                                 if same_coverage else None))
 
     diff = dict(mean_a=delta("a"), charge_gap_c=right["charge_gap_c"] - left["charge_gap_c"] if same_coverage else None)
-    for key in ("net_rate_mol_s", "efficiency_fraction"):
+    metrics = ["net_rate_mol_s", "efficiency_fraction"]
+    area_a, area_b = a.get("electrode_area"), b.get("electrode_area")
+    if not area_a or not area_b or area_a["basis"] != area_b["basis"]:
+        diff["density_unavailable"] = "missing_area_or_different_bases"
+    else:
+        diff["area_basis"] = area_a["basis"]
+        for record, area in ((left, area_a), (right, area_b)):
+            require(area["cm2"] > 0, "need positive electrode areas")
+            record["net_rate_mol_s_per_cm2"] = {k: rate / area["cm2"] for k, rate in record["net_rate_mol_s"].items()}
+        metrics.append("net_rate_mol_s_per_cm2")
+        diff["mean_a_per_cm2"] = delta("a_per_cm2", area_a["cm2"], area_b["cm2"])
+    for key in metrics:
         diff[key] = {k: right[key][k] - left[key][k] if k in left[key] and k in right[key] else None
                      for k in left["electron_equivalents"]}
     for record in (left, right):
@@ -296,12 +307,6 @@ def compare_currents(first, second, *other_pair, proofs=(None, None)):
     diff["total_listed_efficiency_fraction"] = totals[1] - totals[0] if None not in totals else None
     if not same_coverage:
         diff["gap_unavailable"] = "different_measured_product_sets"
-    area_a, area_b = a.get("electrode_area"), b.get("electrode_area")
-    if not area_a or not area_b or area_a["basis"] != area_b["basis"]:
-        diff["density_unavailable"] = "missing_area_or_different_bases"
-    else:
-        require(area_a["cm2"] > 0 and area_b["cm2"] > 0, "need positive electrode areas")
-        diff["mean_a_per_cm2"] = delta("a_per_cm2", area_a["cm2"], area_b["cm2"])
     return dict(first=left, second=right, second_minus_first=diff,
                 scope="window_mean_magnitudes_only_no_assignment_of_charge_gap_or_cause")
 
