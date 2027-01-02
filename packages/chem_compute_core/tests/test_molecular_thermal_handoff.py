@@ -8776,6 +8776,64 @@ def test_review_optimization_workload_rechecks_decks_and_outputs_without_dispatc
     assert remaining["child_inventory"][2]["reason"] == "normal_termination_pending"
     assert remaining["reusable_child_counts"] == {"frequency": 1, "single_point": 2}
     assert not remaining["thermal_corrections_credited"]
+    # A branch-comparison goal must recover the same inventory, not infer
+    # branch labels, Gibbs corrections or permission to rewrite both children.
+    question = "比较两个分支的自由能\uff0c已有的别重算"
+
+    def review_branches(scope, goal=question):
+        result = call(tool=request["tool"], research_question=goal, available_resources=scope, execute=True)
+        assert not result["side_effects_executed"] and not result["plan"]["steps"]
+        return result.get("analysis_handoff", {})
+
+    raw = review_branches(dict(local_outputs={str(i): r["path"] for i, r in enumerate(receipts)}))
+    assert raw["inventory_only"] and not raw["comparison_performed"] and "workload_request" not in raw
+    before = {p: p.read_bytes() for p in root.glob(stem + "-*")}
+    branch_route = review_branches(existing)
+    assert branch_route["inventory_only"] and not branch_route["comparison_performed"]
+    assert "分支" in branch_route["next_action"]
+    checked = call(**branch_route["workload_request"])["workload"]
+    preview, = checked["unverified_input_previews"]
+    assert preview["candidate_id"] == second["candidate_id"] and preview["role"] == "frequency"
+    assert preview["input_text"] == (root / extra[0]["input_path"]).read_text()
+    assert preview["input_sha256"] == remaining["child_inventory"][2]["observed_input_sha256"]
+    assert preview["optimization_source"] == second_proposal["parameters"]["optimization_source"]
+    assert checked["child_inventory"][0]["temperature_review"]["matching_table_count"] == 0
+    assert not checked["thermal_corrections_credited"] and not checked["omitted_preview_count"]
+    assert before == {p: p.read_bytes() for p in root.glob(stem + "-*")}
+    assert "workload_request" not in review_branches(existing, "298.15 K 下" + question)
+
+    full = deepcopy(existing)
+    full["optimization_review"][engine]["temperature_k"] = 298.15
+    child = full["child_review"]["sources"]
+    second_freq = root / child[2]["path"]
+    partial_text = second_freq.read_text()
+    second_freq.write_text(freq.replace(job["candidate_id"], second["candidate_id"]).replace("0.97", "1.04"))
+    child[2]["expected_sha256"] = hashlib.sha256(second_freq.read_bytes()).hexdigest()
+    done = call(**review_branches(full)["workload_request"])["workload"]
+    assert not done["unverified_input_previews"] and not done["unverified_representative_jobs"]
+    assert done["reusable_child_counts"] == {"frequency": 2, "single_point": 2}
+    assert not done["thermal_corrections_credited"]
+    sp_path.write_text(sp.replace("def2-TZVP", "def2-SVP"))
+    child[1]["expected_sha256"] = hashlib.sha256(sp_path.read_bytes()).hexdigest()
+    wrong = call(**review_branches(full)["workload_request"])["workload"]
+    correction, = wrong["unverified_input_previews"]
+    assert correction["role"] == "single_point" and correction["candidate_id"] == job["candidate_id"]
+    assert "def2-TZVP" in correction["input_text"] and wrong["reusable_child_counts"]["frequency"] == 2
+    sp_path.write_text(sp)
+    child[1]["expected_sha256"] = hashlib.sha256(sp_path.read_bytes()).hexdigest()
+    parent = root / full["sources"][2]["path"]
+    original_opt = parent.read_text()
+    spin = "Multiplicity Mult .... 2" if engine == "orca" else "Multiplicity = 2"
+    constraint = "Opt\n%geom Constraints { B 0 1 C } end end" if engine == "orca" else "Opt=ModRedundant"
+    for altered in (original_opt.replace(spin, spin[:-1] + "4"), original_opt.replace(" Opt", " " + constraint)):
+        parent.write_text(altered)
+        full["sources"][2]["expected_sha256"] = hashlib.sha256(parent.read_bytes()).hexdigest()
+        rejected = call(**review_branches(full)["workload_request"])["workload"]
+        assert rejected["candidates"][2]["optimization_status"] == "unresolved"
+        assert rejected["reusable_child_counts"] == {"frequency": 1, "single_point": 1}
+        assert not rejected["unverified_input_previews"]
+    parent.write_text(original_opt)
+    second_freq.write_text(partial_text)
     # All starting structures converge to the same representative. Changing T
     # costs no new Opt/Freq/SP, but does not transfer the old Gibbs correction.
     last = root / name

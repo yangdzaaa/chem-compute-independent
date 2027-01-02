@@ -248,6 +248,9 @@ def _review_optimization(
         # neither absorb a current geometry nor invalidate unrelated children.
         if workload_route is not None and observed["route"].split() != workload_route.split():
             raise ValueError("optimization_route_mismatch")
+        if workload_route is not None:
+            # Internal only: reuse the exact checked geometry, state and model.
+            review["_child_decks"] = observed["inputs"]
         candidate = observed["optimized_candidate"]
         if "geometry_review" in options:
             # Use the same snapshot, precision and child atom order as the verified deck.
@@ -2142,8 +2145,12 @@ def optimization_workload(service, request, params, rows, writer, suffix):
             or not isinstance(policy.get("electronic_model"), dict)
             or not isinstance(policy.get("geometry_review"), dict)
             or policy.keys() - {"sources", "electronic_model", "geometry_review", "spin_tolerance",
-                                "single_point_model", "single_point_approximation", "child_review", "temperature_k"}):
+                                "single_point_model", "single_point_approximation", "child_review", "temperature_k",
+                                "preview_unverified_inputs"}):
         raise ValueError("explicit_optimization_workload_policy_required")
+    preview = policy.get("preview_unverified_inputs", False)
+    if type(preview) is not bool or (preview and "child_review" not in policy):
+        raise ValueError("input_preview_requires_child_review")
     geometry = policy["geometry_review"]
     if (geometry.keys() - {"rmsd_angstrom", "symmetry_aware"}
             or not finite(geometry.get("rmsd_angstrom")) or geometry["rmsd_angstrom"] <= 0
@@ -2164,7 +2171,7 @@ def optimization_workload(service, request, params, rows, writer, suffix):
             or any(word in route.lower() for word in ("freq", "irc", "modredundant"))):
         raise ValueError("workload_requires_plain_optimization_route")
     check_model(route, policy["electronic_model"])
-    options = {k: v for k, v in policy.items() if k not in {"sources", "child_review", "temperature_k"}}
+    options = {k: v for k, v in policy.items() if k not in {"sources", "child_review", "temperature_k", "preview_unverified_inputs"}}
     if separate:
         options["followup_kind"] = "single_point"
     resources = ("nprocs", "maxcore_mb") if engine == "orca" else ("nprocshared", "memory")
@@ -2226,10 +2233,13 @@ def optimization_workload(service, request, params, rows, writer, suffix):
     reps = [sources[i - 1]["candidate_id"] for i in group.get("representative_outputs", [])]
     # Active jobs and the outcomes of unresolved optimizations remain unknown.
     checked = "child_review" in policy
+    decks = {}
     if reps and checked:
         for i in group["representative_outputs"]:
             review = summary["rows"][i - 1]["optimization"]
             proposals[review["candidate_id"]] = review["followup_request"]
+            if preview:
+                decks[review["candidate_id"]] = review["_child_decks"]
     children = _child_workload(service, engine, policy["child_review"], proposals, target) if checked else []
     verified = {(row["candidate_id"], row["role"]) for row in children if row["status"] == "retained"}
     retained = {role: sum(kind == role for _, kind in verified) for role in ("frequency", "single_point")}
@@ -2238,6 +2248,19 @@ def optimization_workload(service, request, params, rows, writer, suffix):
     roles = ("single_point",) if separate else ("frequency", "single_point") if high else ("frequency",)
     gaps = [{"candidate_id": title, "role": role}
             for title in proposals for role in roles if (title, role) not in verified]
+    previews = []
+    if preview:
+        # Never truncate a deck, reissue a retained sibling, or overwrite files.
+        remaining = 64 * 1024
+        for gap in gaps:
+            title = gap["candidate_id"]
+            text = decks[title][gap["role"]]
+            raw = text.encode()
+            if len(raw) > remaining:
+                break
+            remaining -= len(raw)
+            previews.append({**gap, "input_text": text, "input_sha256": hashlib.sha256(raw).hexdigest(),
+                             "optimization_source": proposals[title]["parameters"]["optimization_source"]})
     upper = len(reps) + unresolved if reps else len(items)
     action = "review_existing_child_outputs_before_submission"
     if unresolved or gaps:
@@ -2257,6 +2280,8 @@ def optimization_workload(service, request, params, rows, writer, suffix):
         "identical_input_count": sum(item["input_status"] == "identical" for item in items),
         "ready_optimization_count": ready, "unresolved_optimization_count": unresolved,
         "reviewed_representative_input_ids": reps, "geometry_review_blocker": group.get("reason"),
+        **({"unverified_input_previews": previews, "omitted_preview_count": len(gaps) - len(previews),
+            "preview_scope": "original_model_only_no_target_thermochemistry_or_submission"} if preview else {}),
         **({"child_inventory": children, "reusable_child_counts": retained,
             "unverified_representative_jobs": gaps} if checked else {}),
         "additional_job_upper_bounds": {

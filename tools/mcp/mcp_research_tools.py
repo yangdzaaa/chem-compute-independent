@@ -140,6 +140,7 @@ def _gas_workload_handoff(scope: JsonDict, engine: str | None, *, inventory: boo
         policy["child_review"] = scope["child_review"]
     return {
         "server": "visualization", "tool": "visualization_molecular_analysis",
+        **({"inventory_only": True, "comparison_performed": False} if inventory else {}),
         "workload_request": {
             "operation": "conformer_inputs", "engine": engine, "source_path": scope["source_path"],
             "output_stem": scope["output_stem"], "parameters": {**params, "review_only": True, "workload_review": policy},
@@ -580,6 +581,21 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     scan = next((k for k in ("scan_barrier", "scan_minimum", "scan_ts_candidate") if k in plan.research_task_kinds), None)
     reuse = "conformer_reuse" in plan.research_task_kinds
     candidate_sources = request.available_resources.get("local_outputs")
+    # The objective is a comparison, but the first action on archived branch
+    # evidence is inventory. Do not turn file labels into a reaction equation.
+    branch_inventory = (
+        "thermochemistry" in plan.research_task_kinds
+        and set(plan.research_task_kinds) <= {"thermochemistry", "quantum_output_analysis"}
+        and (isinstance(request.available_resources.get("optimization_review"), dict)
+             or (isinstance(candidate_sources, dict) and len(candidate_sources) >= 2))
+        and re.search(r"分支|构象|\b(?:branches|conformers)\b", question)
+        and re.search(r"比较|对比|\bcompare\b", question)
+        and re.search(r"自由能|gibbs|free energy", question)
+        and re.search(r"复用|沿用|(?:别|不要|不必|避免|无需)重算|\breuse\b", question)
+        and not re.search(r"水中|溶液|溶剂|水相|表面|过渡态|势垒|集群|远程|别读|禁止访问|不得|"
+                          r"\b(?:solvent|aqueous|surface|barrier|transition state|remote)\b", question)
+        and not _new_quantum_run_requested(question)
+    )
     # Two archives may support a composite G; file order never selects their roles.
     composite_review = (
         isinstance(candidate_sources, dict) and len(candidate_sources) == 2
@@ -653,7 +669,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
         and not _new_quantum_run_requested(question)
     )
     local_kinds = ["transition_state_irc"] if endpoint_context or activation else plan.research_task_kinds
-    if composite_review or (gas_reference and reference_query):
+    if branch_inventory or composite_review or (gas_reference and reference_query):
         local_kinds = ["quantum_output_analysis"]
     reaction_identity = (
         endpoint_roles and "transition_state_irc" in plan.research_task_kinds
@@ -671,7 +687,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     )
     irc = activation or saddle_review or candidate_gap or reaction_identity or ("transition_state_irc" in local_kinds and connection_query)
     transfer = "fixed_geometry_review" in plan.research_task_kinds
-    inventory = inventory or composite_review
+    inventory = inventory or composite_review or branch_inventory
     kind = (local_kinds[0] if gas_reference else
             "fixed_geometry_review" if transfer else "transition_state_irc" if irc else
             "conformer_reuse" if reuse else "quantum_output_analysis" if stability or inventory else
@@ -766,6 +782,9 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
     if batch:
         resolved.add("multiple_quantum_output_engines_required")
     workload = inventory and "parameters" in scope
+    if branch_inventory and scope.get("engine") == "orca":
+        # ORCA lacks the planner's new thermochemistry route, not archive review.
+        resolved.add("requested_engine_route_unavailable")
     if workload and scope.get("engine") in ("gaussian", "orca"):
         resolved.add(f"{scope['engine']}_log_path_required")
     if set(plan.needs_information) - resolved:
@@ -810,7 +829,27 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
                 or conflicts or scope.get("backend", "local") != "local"):
             return None
         if workload:
-            return _gas_workload_handoff(scope, requested, inventory=True)
+            handoff = _gas_workload_handoff(scope, requested, inventory=True)
+            if handoff and branch_inventory:
+                from chem_compute_campaign.autonomous_analysis_scope import (
+                    conformer_conditions_match,
+                )
+
+                policy = handoff["workload_request"]["parameters"]["workload_review"]
+                # The inventory has no pressure policy; never substitute an engine default.
+                target = policy.get("temperature_k", float("nan"))
+                if type(target) not in (int, float) or not conformer_conditions_match(
+                    request.research_question, target, float("nan")
+                ):
+                    return None
+                if "child_review" in policy:
+                    policy["preview_unverified_inputs"] = True
+                handoff["next_action"] += (
+                    "缺项看 unverified_input_previews,只预览原模型输入,不保证目标温压。"
+                    "先核实分支身份、计量和约束。复用振动不代表热校正可用;核同温、压力及参考态后再比较自由能。"
+                    "不可由构象数推断分支、简并度或选择性。"
+                )
+            return handoff
         if "parameters" in scope:
             if requested == "pyscf":
                 params = scope["parameters"]
@@ -925,7 +964,7 @@ def _local_molecular_preview(request: AutonomousResearchRequest, plan: Autonomou
             return None
         unspecified_shift = True
     mixed_population = inventory and _mixed_population_inventory(question)
-    if not (stability or mixed_population or gas_reference or composite_review or activation) and re.search(r"自由能|gibbs|free energy", question):
+    if not (stability or mixed_population or gas_reference or composite_review or branch_inventory or activation) and re.search(r"自由能|gibbs|free energy", question):
         return None
     if batch and any(not label.strip() or len(label) > 128 for label in sources):
         return None
