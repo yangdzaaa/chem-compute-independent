@@ -126,6 +126,31 @@ _STAGE_DEFERRED = re.compile(
 )
 
 
+def _phonon_scope(goal: str) -> tuple[str, bool]:
+    """Classify each mention locally; a deferred method is not a new route."""
+    review = False
+
+    def method(match: re.Match[str]) -> str:
+        nonlocal review
+        before = goal[max(0, match.start() - 72):match.start()]
+        after = goal[match.end():match.end() + 64]
+        if (_STAGE_EXCLUSION.search(before) or _STAGE_DEFERRED.match(after)
+                or re.search(r"(?:排除|暂不考虑|再(?:考虑|提出|讨论|建议)|以后再做|是否需要|除非[^,;\uff0c\uff1b。]{0,12}依赖)\s*$|"
+                             r"\b(?:without|do not|don't|no)\s+(?:(?:run|computing|new|any)\s+){0,3}$", before)
+                or re.match(r"(?:计算|色散)?(?:本轮|这次)?(?:暂缓|先不做|不要做|不做|暂不做)", after)):
+            return " "
+        if (re.search(r"(?:只查|仅查|查看|读取|分析|检查|核对|已有|旧的|上次|"
+                      r"\b(?:read|inspect|review|existing|previous)\b)[^,;\uff0c\uff1b。]{0,24}$", before)
+                and re.match(r"\s*(?:计算|色散|谱)?(?:的)?(?:已有|旧的?)?(?:输出|结果|日志)|"
+                             r"\s+(?:calculation\s+)?(?:outputs?|results?|logs?)\b", after)):
+            review = True
+            return " "
+        return match.group()
+
+    positive = re.sub(r"声子|(?<![a-z0-9_])phonons?(?![a-z0-9_])", method, goal)
+    return positive, review
+
+
 def _vasp_stages(goal: str) -> tuple[list[str], bool]:
     """Read stage order and exclusions together before removing negated method names."""
     stages: list[str] = []
@@ -313,7 +338,7 @@ def _classify_goal(user_goal_text: str) -> _GoalClassification:
     boundaries so e.g. "dosage" and "circuit" cannot select DOS and IRC routes.
     Multiple independent topics remain visible to the planning entry point.
     """
-    goal = _positive_goal(user_goal_text)
+    goal, phonon_review = _phonon_scope(_positive_goal(user_goal_text))
     operation = _operation_kind(_EXCLUDED_RUN.sub(" ", goal))
     if operation:
         return _GoalClassification(operation, operation, {"system_class": "project"}, [operation])
@@ -492,7 +517,7 @@ def _classify_goal(user_goal_text: str) -> _GoalClassification:
             (
                 "reaction mechanism", "reaction pathway", "reaction pathways",
                 "radical coupling", "cross-coupling mechanism", "反应机理", "反应机制",
-                "反应路径", "反应历程", "自由基偶联", "脱卤到偶联",
+                "反应路径", "反应历程", "自由基偶联", "脱卤到偶联", "偶联路径",
             ),
             ("reaction_path", "competing_pathways", "activation_barriers"),
         ),
@@ -704,7 +729,7 @@ def _classify_goal(user_goal_text: str) -> _GoalClassification:
                               r"(?:别|不要|禁止|无需|不必|不用|不)\s*(?:在|用)?\s*orca|"
                               r"(?:别|不要|禁止|无需|不必|不用|不)(?:再|重新)?(?:做|算|计算).{0,10}单点", goal)):
         matches = [("fixed_geometry_review", "molecular_system", ("fixed_geometry_single_point",))]
-    output_engines, output_analyses = _quantum_output_request(goal)
+    output_engines, output_analyses = _quantum_output_request(goal, phonon_review=phonon_review)
     existing_quantum_output = bool(
         output_engines is not None and not _new_quantum_run_requested(goal)
     )
@@ -995,7 +1020,7 @@ def _molecular_output_inventory(goal: str) -> bool:
     )
 
 
-def _quantum_output_request(goal: str) -> tuple[list[str] | None, list[str]]:
+def _quantum_output_request(goal: str, *, phonon_review: bool = False) -> tuple[list[str] | None, list[str]]:
     """Recognize output inspection, without interpreting a path or choosing physics."""
     engines = [
         engine
@@ -1006,7 +1031,8 @@ def _quantum_output_request(goal: str) -> tuple[list[str] | None, list[str]]:
         )
         if any(_goal_has_term(goal, term) for term in terms)
     ]
-    if _vibration_stability_review(goal) or _optimized_conformer_review(goal) or _molecular_output_inventory(goal):
+    if (phonon_review or _vibration_stability_review(goal) or _optimized_conformer_review(goal)
+            or _molecular_output_inventory(goal)):
         return engines, []
     if _gas_conformer_stability(goal) and re.search(
         r"日志|输出|已有.{0,10}结果|\b(?:logs?|outputs?|existing results?)\b", goal

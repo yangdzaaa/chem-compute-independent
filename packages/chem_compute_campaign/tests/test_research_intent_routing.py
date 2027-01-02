@@ -490,3 +490,33 @@ def test_paired_conformer_logs_reject_ambiguous_or_conflicting_sources(changes):
     scope = {"local_outputs": {"a": "a.log", "b": "b.log"}, **changes}
     result = plan("Compare relative stability of gas-phase conformers from Gaussian logs", **scope)
     assert result.needs_information and not result.steps
+
+
+@pytest.mark.parametrize("restriction", [
+    "本轮不要做声子计算\uff0c除非后续发现稳定性判断确实依赖它并重新提出理由。",
+    "先不算声子\uff0c必要时再讨论声子。",
+    "声子计算这次暂缓。",
+    "Do not run phonons.",
+])
+def test_excluded_phonons_do_not_replace_ground_state_path_review(restriction):
+    question = "先完成基态吸附、脱卤和偶联路径分析; " + restriction
+    result = plan(question, materials=["slab.vasp"])
+    assert result.research_question == question
+    assert set(result.research_task_kinds) == {"surface_adsorption", "reaction_mechanism"}
+    assert all(route.task_family != "phonon" for route in result.route_candidates)
+    assert not result.steps
+
+
+def test_phonon_exclusion_is_local_to_the_requested_method_and_round():
+    assert plan("不做声子\uff0c分析分子红外光谱").research_task_kinds == ["spectroscopy"]
+    assert plan("本轮需要计算声子色散").research_task_kinds == ["phonon"]
+    assert plan("不要计算吸附能\uff0c改算声子").research_task_kinds == ["phonon"]
+
+
+def test_existing_phonon_output_review_does_not_suggest_new_displacements():
+    unknown = plan("只查已有声子输出\uff0c不重新计算")
+    assert unknown.research_task_kinds == ["quantum_output_analysis"]
+    assert "quantum_output_engine_required" in unknown.needs_information
+    result = plan("仅检查 VASP 声子计算结果", vasp_output_dir="saved")
+    assert result.research_task_kinds == ["quantum_output_analysis"]
+    assert [step.tool_name for step in result.steps] == ["chem_compute_project_analyze"]
