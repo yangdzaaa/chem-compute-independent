@@ -84,7 +84,9 @@ def tools() -> list[ToolSpec]:
         ),
         ToolSpec(
             "reaction_profile_missing_nodes",
-            "List shared references, distinguishing states and missing controls. Node completeness does not assign mechanism.",
+            "List shared references, distinguishing states and missing controls. distinct_barrier_priority "
+            "counts hypothesis pairs distinguished by absent barrier records, not supplied records pending review. "
+            "Node completeness does not assign mechanism.",
             profile_schema(
                 {
                     "hypotheses": {
@@ -780,6 +782,9 @@ def reaction_profile_missing_nodes(arguments: JsonDict) -> JsonDict:
                 else "evidence_present",
                 "unverified": absent,
             }
+            if field == "barriers":
+                review[field]["not_supplied"] = [label for label in absent if not counts[label]]
+                review[field]["supplied_for_review"] = [label for label in absent if counts[label]]
             for label in absent:
                 users = evidence_gaps.setdefault(label, [])
                 if name not in users:
@@ -807,13 +812,28 @@ def reaction_profile_missing_nodes(arguments: JsonDict) -> JsonDict:
 
     contrasts = []
     distinguishing = Counter()
+    # An unverified saddle may already have outputs. Review it rather than
+    # suggesting another calculation. Never treat controls as missing TS jobs.
+    absent_barriers = {
+        label: set(users) for label, users in evidence_gaps.items()
+        if roles[label] == {"barriers"} and not counts[label]
+    }
+    barrier_priority = Counter()
     for first, second in combinations(declared, 2):
         unique = declared[first] ^ declared[second]
         distinguishing.update(x for x in missing if x in unique)
+        distinct = [
+            label for label, users in absent_barriers.items() if (first in users) != (second in users)
+        ]
+        barrier_priority.update(distinct)
         contrasts.append(
             {
                 "hypotheses": [first, second],
                 "missing_distinct_nodes": [x for x in missing if x in unique],
+                "missing_distinct_barriers": distinct,
+                "shared_missing_barriers": [
+                    label for label, users in absent_barriers.items() if first in users and second in users
+                ],
                 "shared_missing_nodes": [
                     x for x in missing if x in declared[first] & declared[second]
                 ],
@@ -838,6 +858,10 @@ def reaction_profile_missing_nodes(arguments: JsonDict) -> JsonDict:
             "distinct_node_priority": [
                 {"label": label, "contrasting_pairs": count}
                 for label, count in distinguishing.most_common()
+            ],
+            "distinct_barrier_priority": [
+                {"label": label, "contrasting_pairs": count}
+                for label, count in barrier_priority.most_common()
             ],
             "unverified_evidence": evidence_gaps,
             "ambiguous_evidence_roles": ambiguous,

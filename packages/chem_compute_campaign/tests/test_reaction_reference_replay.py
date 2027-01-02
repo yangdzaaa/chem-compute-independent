@@ -372,3 +372,35 @@ def test_dissociated_product_cannot_fill_intact_adsorption_branch(invoke):
     intact["attempts"] = [split]
     table = invoke(TABLE, dict(nodes=[intact, split]))["table"]
     assert [(row["label"], row["energy_hartree"]) for row in table] == [("OH*", -10), ("O*+H*", -10.1)]
+
+
+def test_missing_branch_barrier_is_distinct_from_unverified_results_and_controls(invoke):
+    doc = pathways()
+    direct = dict(doc["hypotheses"][0], required_labels=["R", "P"])
+    relay = dict(direct, name="relay", required_labels=["R", "I", "P"], barriers=["TS", "TS-I"])
+    doc["hypotheses"] = [direct, relay]
+    doc["nodes"] = [r for r in doc["nodes"] if r["label"] not in {"TS", "S", "C"}]
+    initial = invoke(MISSING, doc)
+    assert initial["reference_usage"]["ref"]["verified"]
+    assert initial["distinct_node_priority"] == [dict(label="I", contrasting_pairs=1)]
+    contrast, = initial["hypothesis_contrasts"]
+    assert contrast["shared_missing_barriers"] == ["TS"]
+    assert contrast["missing_distinct_barriers"] == ["TS-I"]
+
+    doc["nodes"].extend(dict(label=k, verified=True, evidence_ref=k + ".log") for k in ("I", "TS"))
+    second = invoke(MISSING, doc)
+    assert not second["missing"] and not second["distinct_node_priority"]
+    assert second["distinct_barrier_priority"] == [dict(label="TS-I", contrasting_pairs=1)]
+    assert second["hypotheses"][1]["review"]["barriers"]["not_supplied"] == ["TS-I"]
+    saddle = dict(label="TS-I", verified=True, evidence_ref="relay.log", imaginary_modes=0)
+    doc["nodes"].append(saddle)
+    review = invoke(MISSING, doc)
+    assert review["invalid_barrier_modes"] == ["TS-I"] and not review["distinct_barrier_priority"]
+    assert review["unverified_evidence"]["TS-I"] == ["relay"]
+    assert review["hypotheses"][1]["review"]["barriers"]["supplied_for_review"] == ["TS-I"]
+    assert not review["hypotheses"][1]["review"]["barriers"]["not_supplied"]
+    saddle["imaginary_modes"] = 1
+    final = invoke(MISSING, doc)
+    assert not final["distinct_barrier_priority"] and not final["distinct_node_priority"]
+    assert final["unverified_evidence"] == {"S": ["path", "relay"], "C": ["path", "relay"]}
+    assert final["status"] == "REVIEW" and final["mechanism"] == "not_evaluated"

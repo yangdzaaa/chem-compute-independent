@@ -62,6 +62,16 @@ the completed C node and a second hypothesis named alternative using the same
 reference. Setting `acceptance_withdrawn=true` on ref must list it once as missing
 and show both affected hypotheses. Recheck the source before supplying a valid replacement.
 
+For competing pathways, inspect `distinct_node_priority` for missing states and
+references, and `distinct_barrier_priority` for absent branch-specific barrier
+records. `contrasting_pairs` counts differences in requirements, not kinetic
+importance or the probability of a mechanism. Check `hypothesis_contrasts` for
+shared prerequisites. Under each path's `review.barriers`, inspect
+`supplied_for_review` before requesting anything in `not_supplied`. Check for
+ambiguous labels and archived or running jobs first. If only solvent or control
+evidence is missing, retain the gas-phase results. A missing barrier does not
+establish which path is faster.
+
 ### Reference replacement and task lineage
 
 ```json mcp=chem_compute_campaign_evidence_matrix case=reference-replacement
