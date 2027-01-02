@@ -22,6 +22,7 @@ from mcp_operation_values import normalize_remote_target as normalize_remote_tar
 from mcp_operation_values import optional_string as optional_string
 from mcp_operation_values import remote_path_under as remote_path_under
 from mcp_project_context import _project_facade_result_payload as _project_facade_result_payload
+from mcp_transfer_timing import collection_timing
 from pydantic import ValidationError
 
 
@@ -635,7 +636,7 @@ def _project_facade_collect_vasp_read_only_outputs(
                 "scope": "received_payload_this_call",
                 "transferred_bytes": sum(received) if measured else None,
                 "verified_bytes": sum(item["size"] for item in artifacts),
-                "elapsed_seconds": time.monotonic() - started,
+                **collection_timing(started, time.monotonic()),
                 "transfer_seconds": sum(t["transfer_seconds"] for t in transfer_results),
             },
         },

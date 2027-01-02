@@ -1112,6 +1112,16 @@ def test_collect_resumes_xml_with_actual_transfer_receipts(
     assert done["analysis_result"]["diagnostic_summary"]["frame_alignment"] == "incomplete"
     interrupted = partial["vasp_collection"]
     final = done["vasp_collection"]
+    timing = load_mcp_module("mcp_transfer_timing")
+    calls = {"first": interrupted["transfer_summary"]}
+    if changed:
+        calls["middle"] = middle["transfer_summary"]
+    calls["final"] = final["transfer_summary"]
+    chain = {name: [parent] if parent else [] for parent, name in zip([None, *calls], calls, strict=False)}
+    timeline = timing.transfer_timeline(calls, dependencies=chain)
+    assert timeline["critical_path"] == list(calls)
+    assert timeline["critical_path_s"] == pytest.approx(timeline["cumulative_s"])
+    assert timeline["critical_path_s"] < timeline["elapsed_s"]  # intervening task lookups excluded
     verified = sum((remote / name).stat().st_size for name in names[:3])
     assert interrupted["transfer_summary"]["transferred_bytes"] == verified + cut
     assert interrupted["transfer_summary"]["verified_bytes"] == verified

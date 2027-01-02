@@ -699,6 +699,12 @@ def test_multifile_skill_transfer_isolates_and_resumes_middle_member(
             "OUTCAR",
             "vasprun.xml",
         ]
+        timing = load_mcp_module("mcp_transfer_timing")
+        incomparable = timing.transfer_timeline({
+            "first": partial["transfer_summary"], "other": overlapping["transfer_summary"],
+        })
+        assert incomparable["unavailable"] == "incomparable_collection_clocks"
+        assert incomparable["critical_path_s"] is None and incomparable["busy_union_s"] is None
         assert partial["failures"][0]["bytes_present"] == 7
         assert not (local / "04_分析" / "run-results" / "OSZICAR").exists()
         complete = call_mcp_tool(second, tool, request, 2)["result"]

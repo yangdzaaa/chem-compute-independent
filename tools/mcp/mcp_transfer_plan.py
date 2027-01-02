@@ -28,6 +28,7 @@ from mcp_transfer_paths import (
 )
 from mcp_transfer_probe import batch_probe_command, decode_probe_rows, range_probe_command
 from mcp_transfer_retry import attempt_read, read_failure
+from mcp_transfer_timing import collection_timing
 
 MAX_FILES = 10_000
 PROBE_BATCH = 300
@@ -605,7 +606,7 @@ def _collect(
             "resolve_result": root,
             "status": root["status"] if root.get("retryable") else "BLOCK",
             "deferred": names,
-            "transfer_summary": summary,
+            "transfer_summary": {**summary, **collection_timing(start, time.monotonic())},
         }
 
     offset = 0
@@ -860,7 +861,7 @@ def _collect(
     summary.update(
         requested_files=len(names),
         verified_files=verified_count,
-        elapsed_seconds=time.monotonic() - start,
+        **collection_timing(start, time.monotonic()),
     )
     return {
         "status": "partial" if failures or deferred else "completed",
