@@ -91,7 +91,7 @@
 {"selection_structures":{"workdir":"/project","expected_plan_sha256":"替换为本页计划摘要","task_family":"static","periodic_boundary_flags":[true,true,true],"kpoints":[8,8,8]}}
 ```
 
-按体系指定周期性、任务和采样参数，不照搬示例。只读本页入选项的结构；按 `selection_structures.items[sample_id]` 核对 `selection`、`structure_sha256`、`canonical_call` 与 `preview_call`，不根据行号猜文件。检查 `blocked`，缺件、元素或摘要不符的项没有调用，不会自动递补。换序或更换源文件后须重新筛选并固定新计划；换页用该页自己的摘要。只返回预览参数，不写计算输入或提交，不证明描述符和结构对应，也不把筛选模型的能量当作 DFT 标签。
+按体系指定周期性、任务和采样参数，不照搬示例。只读本页入选项的结构；按 `selection_structures.items[sample_id]` 核对 `selection`、`structure_sha256`、`canonical_call` 与 `preview_call`，不根据行号猜文件。检查 `blocked`，缺件、元素或摘要不符的项没有调用，不会自动递补。全周期静态预览无 INCAR 覆盖、无选择性约束时，同页相同晶格、元素次序和周期结构指纹只转交首项，后续列为 `duplicate_static_geometry_review:<首项ID>`。不合并标签或递补预算；仍需跨页核实重复及磁态差异。换序或更换源文件后须重新筛选并固定新计划；换页用该页自己的摘要。只返回预览参数，不写计算输入或提交，不证明描述符和结构对应，也不把筛选模型的能量当作 DFT 标签。
 
 ### 补算返回后逐项核对静态总能
 

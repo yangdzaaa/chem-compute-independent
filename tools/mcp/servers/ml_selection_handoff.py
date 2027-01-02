@@ -360,6 +360,9 @@ def _poscar_preview(
     root = _workdir(project, workdir)
     read = _structure_reader(project)
     items, blocked = {}, {}
+    geometry_owners: dict[str, str] = {}
+    check_static = (origin == "stream" and settings["task_family"] == "static"
+                    and all(settings["periodic_boundary_flags"]) and not settings.get("incar_overrides"))
     for choice in plan["selected"]:
         key = choice["sample_id"]
         try:
@@ -375,12 +378,21 @@ def _poscar_preview(
                        for _ in range(n)]
             if choice.get("element") and choice["element"] not in symbols:
                 raise _SelectionIssue("selected_element_not_in_poscar")
+            # Stream identities are byte hashes. A changed title or wrapped coordinates
+            # do not buy a second independent structure in the same static shortlist.
+            geometry = None
+            if check_static and not structure["selective_dynamics"]:
+                geometry = digest([structure["structure_fingerprint"], structure["lattice_angstrom"], symbols])
+                if geometry in geometry_owners:
+                    raise _SelectionIssue("duplicate_static_geometry_review:" + geometry_owners[geometry])
             items[key] = dict(
                 selection=choice, structure_sha256=sha, atom_order_sha256=digest(symbols),
                 atom_count=len(symbols), selective_dynamics=structure["selective_dynamics"],
                 structure_fingerprint=structure["structure_fingerprint"], descriptor_task_verified=False,
                 **_preview_calls(project, path, key, sha, plan["plan_sha256"], settings),
             )
+            if geometry is not None:
+                geometry_owners[geometry] = key
         except _SelectionIssue as exc:
             blocked[key] = str(exc)
         except (AuthorizationTicketRootPolicyError, OSError):

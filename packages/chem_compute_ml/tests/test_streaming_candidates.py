@@ -1285,3 +1285,23 @@ def test_window_nearest_alternative_uses_train_only_and_same_family_budget(tmp_p
     assert review["comparison"]["a"]["nearest_sample_id"] == "ref7"
     assert review["comparison"]["a"]["nearest_prediction"] == 26
     assert review["comparison"]["c"]["nearest_sample_id"] == "ref5"
+
+
+def test_static_page_holds_rewrapped_geometry_without_reassigning_budget(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[3] / "tools/mcp"))
+    from servers.ml_selection_handoff import StreamSelection, stream_selected_structures
+
+    selected = []
+    for key, x in (("first", 0), ("renamed", 1), ("other", 0.25)):
+        path = tmp_path / f"{key}.poscar"
+        path.write_text(f"{key}\n4\n1 0 0\n0 1 0\n0 0 1\nFe O\n1 1\nDirect\n0 0 0\n{x} .5 .5\n")
+        selected.append(dict(sample_id=key, poscar_path=path.name, structure_sha256=hashlib.sha256(path.read_bytes()).hexdigest()))
+    page = dict(pool_sha256="a"*64, model_sha256="b"*64, follow_up=dict(
+        plan_sha256="c"*64, status="review_only", selected=selected,
+    ))
+    options = StreamSelection(workdir=str(tmp_path), expected_plan_sha256="c"*64, task_family="static",
+                              periodic_boundary_flags=[True]*3, kpoints=[2]*3)
+    preview = stream_selected_structures(tmp_path, page, options)
+    assert list(preview["items"]) == ["first", "other"]
+    assert preview["blocked"] == {"renamed": "duplicate_static_geometry_review:first"}
+    assert len(page["follow_up"]["selected"]) == 3 and not preview["submission_requested"]
