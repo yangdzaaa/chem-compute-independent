@@ -2,6 +2,7 @@
 
 import asyncio
 import hashlib
+import json
 import os
 import re
 import sys
@@ -210,6 +211,38 @@ def test_local_aimd_stdio_prepare_execute_and_import(tmp_path, engine, task):
         observed = _ok(await _engine(client, observe | {"attempt": 2}))
         assert observed["receipt_sha256"] == result["receipt_sha256"]
         assert _ok(await _engine(client, retry))["reused"]
+        if engine == "qe" and task == "single_point":
+            # A one-point axis does not identify vacuum. Keep the default and
+            # explicit masks distinct even when both use the same 1x1x1 grid.
+            assert "pbc" not in result["ingest_segment"]
+            slab = deepcopy(prepare)
+            flags = [True, False, True]
+            slab["protocol"]["geometry"]["periodic_boundary_flags"] = flags
+            slab["protocol"]["method"]["kpoints"] = [1, 1, 1]
+            prepared = _ok(await _engine(client, slab))
+            surface = _ok(await _engine(client, slab | dict(
+                operation="run", run_id="slab", execute=True, expected_input_sha256=prepared["input_sha256"],
+            )))
+            receipt = Path(surface["attempt_path"]) / "receipt.json"
+            sealed = json.loads(receipt.read_text())
+            assert sealed["ingest_segment"]["pbc"] == flags
+            assert surface["qe_boundary_review"]["pwscf_supercell_pbc"] == [True] * 3
+            status = _ok(await _engine(client, observe | dict(run_id="slab")))
+            assert status["trajectory_ingest"]["segment"]["pbc"] == flags
+            # Replay a pre-mask receipt without rewriting it or its input identities.
+            del sealed["ingest_segment"]["pbc"]
+            legacy = json.dumps(sealed).encode()
+            receipt.write_bytes(legacy)
+            restored = _ok(await _engine(client, observe | dict(run_id="slab")))
+            assert receipt.read_bytes() == legacy
+            assert restored["receipt_sha256"] == hashlib.sha256(legacy).hexdigest()
+            assert restored["physics_sha256"] == status["physics_sha256"]
+            assert restored["qe_boundary_review"]["status"] == "restored_for_ingest"
+            assert restored["trajectory_ingest"] == status["trajectory_ingest"]
+            folder = Path(surface["attempt_path"])
+            analysis = _ok(await _call(client, folder, "ingest", execute=True, store_path="slab.db",
+                                       segments=[restored["ingest_segment"]]))
+            assert analysis["pbc"] == flags
         if engine == "qe" and task == "optimization":
             # With nstep=1 the trailing card is an unevaluated proposal.
             first = log.partition("ATOMIC_POSITIONS")[0]

@@ -368,6 +368,37 @@ def _complete_cp2k_clock(record: dict[str, object]) -> bool:
     )
 
 
+def _qe_boundary_view(record):
+    """Expose analysis axes on verified handoffs, without editing an old receipt or store."""
+    if (record.get("engine") != "qe" or record.get("task") != "single_point"
+            or record.get("state") != "finished" or not record.get("ingest_segment")):
+        return record
+    segment = record["ingest_segment"]
+    point = (record.get("parsed_trajectory") or {}).get("qe_single_point")
+    flags = point.get("periodic_boundary_flags") if isinstance(point, dict) else None
+    if flags is None:
+        return record  # Neither the mesh nor the cell aspect ratio establishes a vacuum axis.
+    review = dict(pwscf_supercell_pbc=[True, True, True], source="parsed_trajectory.qe_single_point.periodic_boundary_flags")
+    if (not isinstance(flags, list) or len(flags) != 3 or any(type(x) is not bool for x in flags)
+            or ("pbc" in segment and segment["pbc"] != flags)):
+        view = dict(record, qe_boundary_review=dict(review, status="conflict"))
+        view.pop("ingest_segment")
+        return view
+    if "pbc" in segment:
+        review.update(status="sealed", analysis_pbc=flags)
+    elif all(flags):
+        # Old receipts also stored all-true for an unspecified physical mask.
+        return record
+    else:
+        segment = dict(segment, pbc=list(flags))
+        review.update(
+            status="restored_for_ingest", analysis_pbc=flags,
+            next_check="Reimport this segment into a new store if an earlier import used 3D PBC. "
+                       "The original receipt and existing stores are unchanged.",
+        )
+    return dict(record, ingest_segment=segment, qe_boundary_review=review)
+
+
 def _state(path, expected=None, request_hash=None, *, verify_checkpoint=True):
     if not path.exists():
         return {"status": "blocked", "blockers": ["aimd_attempt_not_found"]}
@@ -429,7 +460,7 @@ def _state(path, expected=None, request_hash=None, *, verify_checkpoint=True):
                     _checkpoint_sections(_read(path / _CHECKPOINT, _LIMIT).decode("utf-8"))
             except (OSError, ValueError) as exc:
                 recorded.update(checkpoint=None, checkpoint_diagnostic=str(exc))
-        return recorded
+        return _qe_boundary_view(recorded)
     engine, log = started["engine"], path / _LOG
     progress = None
     if log.exists():
@@ -1096,7 +1127,7 @@ def _publish(path, result):
                 entries[name] = _receipt(artifact)[0]
     result["output_artifacts"] = entries
     digest = _write_json(path / "receipt.json", result)
-    return result | {"receipt_sha256": digest, "reused": False}
+    return _qe_boundary_view(result | {"receipt_sha256": digest, "reused": False})
 
 
 def _execute(
@@ -1254,6 +1285,10 @@ def _execute(
     try:
         summary, output_artifacts, last_frame = _readback(path, segment, protocol, parent)
         if "qe_upf_paths" in segment:
+            # Native PWscf readback uses the 3D supercell. Preserve any explicitly
+            # requested physical axes for subsequent trajectory analysis only.
+            if protocol.geometry.periodic_boundary_flags is not None:
+                segment["pbc"] = list(summary["qe_single_point"]["periodic_boundary_flags"])
             # Seal the exact readback, not a later directory snapshot. PWscf may not print MD5.
             if (
                 output_artifacts[_DECK]["sha256"] != _digest(deck.encode())
