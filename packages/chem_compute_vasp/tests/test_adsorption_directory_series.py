@@ -466,6 +466,27 @@ def test_builder_to_initial_site_ticks_and_reopened_energy_plot(tmp_path, monkey
     assert "energy_review_indices" not in relative["endpoint_summary"]
     assert "same final geometry" in relative["configuration_comparison"]["site_interpretation"]
     assert relative["configuration_comparison"]["delta_ev_per_cell"] == pytest.approx(-.2)
+    # Old files with known substrate rows but no builder manifest still carry
+    # the matched contacts. Their geometry cannot authenticate a seed label.
+    legacy_items = [dict(item) for item in items]
+    for item in legacy_items:
+        item.pop("candidate_manifest_path")
+    legacy = dict(config, slab_adsorbate=legacy_items, substrate_indices_1based=[1, 2])
+    mapped = _call(legacy)
+    first_moved = mapped["rows"][0]
+    assert "initial_site" not in first_moved
+    contact = first_moved["final_site"]
+    assert contact["mapping_source"] == "declared_substrate_rows"
+    assert contact["assessment"] == "bridge_like"
+    assert len(contact["initial_contact_metrics"]) == 1 and len(contact["contacts"]) == 2
+    assert "site_migration" in contact["endpoint_identity"]["events"]
+    assert mapped["endpoint_summary"]["original_label_review_indices"] == [1, 2]
+    assert "same final geometry" in mapped["configuration_comparison"]["site_interpretation"]
+    assert mapped["configuration_comparison"]["delta_ev_per_cell"] == pytest.approx(-.2)
+    for key, changed in (("candidate_manifest_path", "missing.json"), ("expected_poscar_sha256", "0"*64)):
+        broken = _call(dict(legacy, slab_adsorbate=[dict(legacy_items[0], **{key: changed}), legacy_items[1]]))
+        assert broken["rows"][0]["final_site"]["assessment"] == "unverified"
+        assert broken["rows"][0]["energy_ev"] == -11.7
     # A periodic image still matches, but a height change at the same contact type does not.
     from ase.io import write
 

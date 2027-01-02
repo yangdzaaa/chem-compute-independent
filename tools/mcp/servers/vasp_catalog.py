@@ -2727,7 +2727,9 @@ def execution_tools(_handlers) -> list[ToolSpec]:
                             "type": "object", "minProperties": 1,
                             "description": "Array including configuration_only, a/b surface. Sorted pair keys, e.g. C-Cu, and lower/upper "
                                            "distance divided by ASE covalent radii sum, as in structure_adsorption_preflight. "
-                                           "Each reviewed run needs a builder candidate_manifest_path and structure hashes.",
+                                           "Bind POSCAR and CONTCAR hashes. Use candidate_manifest_path per run; "
+                                           "configuration_only also accepts explicit substrate_indices_1based "
+                                           "without a manifest for mapped geometry, not original labels.",
                             "additionalProperties": {
                                 "type": "array", "minItems": 2, "maxItems": 2,
                                 "items": {"type": "number", "minimum": 0},

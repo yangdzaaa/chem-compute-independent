@@ -119,7 +119,8 @@ def _endpoint(
 
     site = row.get("initial_site", {})
     unknown = {"assessment": "unverified"}
-    if site.get("status") != "matched_input":
+    declared = row.get("substrate_indices_1based") if "candidate_manifest_path" not in item else None
+    if not declared and site.get("status") != "matched_input":
         return dict(unknown, reason="initial_site_unverified")
     if flags != [True, True, False] or check.get("same_order") is not True:
         return dict(unknown, reason="requires_ab_surface_and_declared_same_order")
@@ -130,20 +131,32 @@ def _endpoint(
     try:
         if end.is_symlink() or not end.is_file() or end.stat().st_size > 8_000_000:
             return dict(unknown, reason="final_structure_unavailable")
-        manifest = Path(site["candidate_manifest_path"])
-        stamp = file_stamp(manifest)
-        if digest_at(manifest, stamp) != site["candidate_manifest_sha256"]:
-            return dict(unknown, reason="candidate_manifest_changed")
+        start = directory / "POSCAR"
+        indices = list(range(sum(row["counts"])))
+        if declared:
+            # An explicit partition of two bound files is not a builder receipt.
+            # Never fall back to it when a requested manifest failed to bind.
+            if (not row.get("poscar_sha256") or row["poscar_sha256"] != item.get("expected_poscar_sha256", "").lower()
+                    or start.is_symlink() or not start.is_file() or start.stat().st_size > 8_000_000):
+                return dict(unknown, reason="initial_poscar_hash_unverified")
+            slab = {i - 1 for i in declared}
+            source = dict(slab_indices=sorted(slab), adsorbate_indices=[i for i in indices if i not in slab])
+        else:
+            manifest = Path(site["candidate_manifest_path"])
+            stamp = file_stamp(manifest)
+            if digest_at(manifest, stamp) != site["candidate_manifest_sha256"]:
+                return dict(unknown, reason="candidate_manifest_changed")
+            source = dict(candidate_manifest_path=str(manifest))
         review = structure_adsorption_preflight(dict(
-            candidate_manifest_path=site["candidate_manifest_path"], structure_path=str(end),
-            reference=dict(path=str(directory / "POSCAR"), target_indices=list(range(sum(row["counts"])))),
+            **source, structure_path=str(end),
+            reference=dict(path=str(start), target_indices=indices),
             adsorption=dict(ranges=check["ranges"]),
         ))
         identity = review.get("endpoint_identity", {})
-        if (file_stamp(manifest) != stamp
+        if ((not declared and file_stamp(manifest) != stamp)
                 or identity.get("source_poscar_sha256") != row["contcar_sha256"]
                 or identity.get("reference_sha256") != row["poscar_sha256"]
-                or review.get("atom_identity_map_sha256") != site["atom_identity_map_sha256"]):
+                or (not declared and review.get("atom_identity_map_sha256") != site["atom_identity_map_sha256"])):
             return dict(unknown, reason="endpoint_binding_unverified", problems=review["problems"])
         detail = review["adsorption"]
         comparison = review.get("reference_comparison", {})
@@ -170,7 +183,9 @@ def _endpoint(
             frames[row["index"]] = review
         contact = dict(
             assessment=assessment, endpoint_identity=identity, index_base=0,
+            mapping_source="declared_substrate_rows" if declared else "builder_manifest",
             contacts=contacts, initial_contacts=comparison.get("initial", {}).get("contacts"),
+            initial_contact_metrics=comparison.get("initial", {}).get("contact_metrics"),
             denticity=detail["denticity"], contact_metrics=detail["contact_metrics"],
             ranges=check["ranges"], radius_source=detail["radius_source"],
             problems=review["problems"], review_reasons=review["review_reasons"],
@@ -689,8 +704,6 @@ def compare_configurations(arguments: JsonDict) -> JsonDict:
             if not mapped or (indices and sorted(indices) != sorted(mapped)):
                 issues.append(f"{key}:unverified_substrate_map")
             indices = mapped
-        if "endpoint_check" in arguments:
-            row["final_site"] = _endpoint(row, item, arguments["endpoint_check"], flags, frames)
         if row["geometry_evidence"] == "ionic_converged":
             force = data["force_summary"]["outcar_active_max_force_ev_per_ang"]
             if force is None:
@@ -714,6 +727,8 @@ def compare_configurations(arguments: JsonDict) -> JsonDict:
                 row["input_slab_sha256"] = hashlib.sha256(json.dumps(basis).encode()).hexdigest()
         if not row.get("input_slab_sha256"):
             issues.append(f"{key}:provide_builder_manifest_or_substrate_indices_1based")
+        if "endpoint_check" in arguments:
+            row["final_site"] = _endpoint(row, item, arguments["endpoint_check"], flags, frames)
     a, b = rows
     if a["task_id"] == b["task_id"] or a["output_directory"] == b["output_directory"]:
         issues.append("duplicate_covered_run")
