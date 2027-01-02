@@ -3,11 +3,13 @@
 import argparse
 import csv
 import json
-from hashlib import sha256
+from hashlib import file_digest, sha256
+from io import StringIO
 from pathlib import Path
 
 import numpy as np
 from ase.geometry import find_mic, get_layers
+from ase.io.vasp import read_vasp, write_vasp
 from chem_compute_ml.json_records import parse_json_record
 from chem_compute_vasp.modeling.adapters import snapshot_to_ase
 from chem_compute_vasp.modeling.common import LocalModelCandidate
@@ -80,22 +82,114 @@ def records(raw):
     return list(rows.values())
 
 
+def endpoint_rows(rows, raw, previews, receipt, expected_sha256, root):
+    """Join a single pinned qualification, never infer matches by site or filename."""
+    review = receipt.read_bytes()
+    if sha256(review).hexdigest() != expected_sha256:
+        raise ValueError("qualification digest mismatch")
+    report = parse_json_record(review.decode("utf-8"))
+    eq = report["endpoint_summary"]["geometry_equivalence"]
+    n = len(rows)
+    indices = list(range(1, n + 1))
+    if (report["tool"] != "vasp_real_adsorption_qualify" or eq["status"] != "ok" or eq["skipped"]
+            or [r["index"] for r in report["rows"]] != indices or len(previews) != n
+            or not all(eq["groups"]) or sorted(i for g in eq["groups"] for i in g) != indices):
+        raise ValueError("incomplete or reordered endpoint batch")
+    groups = {i: g for g in eq["groups"] for i in g}
+    # Replay the unchanged-order ASE conversion used by vasp_recommend_task_settings.
+    sources = {}
+    for item, row in zip(parse_json_record(raw.decode("utf-8"))["candidates"], rows, strict=True):
+        atoms = snapshot_to_ase(LocalModelCandidate.model_validate(item).structure)
+        buf = StringIO()
+        write_vasp(buf, atoms, direct=True, sort=False)
+        sources[sha256(buf.getvalue().encode()).hexdigest()] = (atoms, row)
+    if len(sources) != n:
+        raise ValueError("ambiguous initial geometry")
+    planned = {}
+    for path in previews:
+        content = path.read_bytes()
+        plan = parse_json_record(content.decode("utf-8"))
+        identity = plan["structure_identity"]
+        source = identity["source_sha256"]
+        text = plan["files"]["POSCAR"]["content"]
+        digest = sha256(text.encode()).hexdigest()
+        if (plan["status"] != "preview" or plan["task_family"] != "adsorption"
+                or digest != identity["planned_sha256"] or source not in sources or digest in planned):
+            raise ValueError("missing, duplicated or mismatched POSCAR preview")
+        atoms, row = sources.pop(source)
+        poscar = read_vasp(StringIO(text))
+        if (not np.array_equal(atoms.numbers, poscar.numbers) or not np.allclose(atoms.cell, poscar.cell, rtol=0, atol=1e-8)
+                or not np.allclose(atoms.positions, poscar.positions, rtol=0, atol=1e-8)):
+            raise ValueError("POSCAR atom order or coordinates changed")
+        row.update(source_poscar_sha256=source, preview_sha256=sha256(content).hexdigest())
+        planned[digest] = (row, len(atoms))
+    for r in report["rows"]:
+        initial = r["poscar_sha256"]
+        if initial not in planned:
+            raise ValueError("missing or duplicate endpoint source")
+        row, count = planned.pop(initial)
+        group = groups[r["index"]]
+        site = r["final_site"]
+        check = site["endpoint_identity"]
+        frame = r["endpoint_frame"]
+        alignment = frame["energy_alignment"]
+        if (r["qualification_status"] != "pass" or r["blockers"] or r["geometry_evidence"] != "ionic_converged"
+                or frame["status"] != "matched" or frame["blockers"] or alignment["status"] != "consistent_index"
+                or alignment["blockers"] or site["geometry_group_indices"] != group
+                or check["reference_sha256"] != initial or check["source_poscar_sha256"] != r["contcar_sha256"]
+                or not isinstance(check["retain_original_label"], bool)
+                or r["substrate_indices_1based"] != [i+1 for i in range(count) if i != row["anchor_index_0"]]):
+            raise ValueError("unverified endpoint frame, atom roles or group")
+        folder = Path(r["output_directory"])
+        if not folder.is_absolute() or folder.is_symlink() or folder.resolve(strict=True).parent != root:
+            raise ValueError("expected direct child of declared output root")
+        outputs = r["output_sha256"]
+        for name, digest in (("POSCAR", initial), ("CONTCAR", r["contcar_sha256"]),
+                             ("OUTCAR", outputs["OUTCAR"]), ("vasprun.xml", outputs["vasprun.xml"])):
+            file = folder / name
+            if file.is_symlink() or not file.is_file():
+                raise ValueError("expected regular output file")
+            with file.open("rb") as f:
+                if file_digest(f, "sha256").hexdigest() != digest:
+                    raise ValueError(f"stale {name} at row {r['index']}")
+        row.update(initial_poscar_sha256=initial, final_contcar_sha256=r["contcar_sha256"],
+                   review_sha256=expected_sha256, review_row_1based=r["index"],
+                   retain_initial_label=check["retain_original_label"],
+                   endpoint_group=expected_sha256 + ":" + ",".join(map(str, group)))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("result", type=Path)
     parser.add_argument("new_csv", type=Path)
+    parser.add_argument("--qualification", type=Path)
+    parser.add_argument("--sha256")
+    parser.add_argument("--output-root", type=Path)
+    parser.add_argument("--previews", nargs="+", type=Path)
     args = parser.parse_args()
     raw = args.result.read_bytes()
     rows = records(raw)
+    groups = ["parent"]
+    endpoint = (args.qualification, args.sha256, args.output_root, args.previews)
+    if any(value is not None for value in endpoint):
+        if not all(endpoint):
+            parser.error("provide --qualification, --sha256, --output-root and --previews together")
+        try:
+            endpoint_rows(rows, raw, args.previews, args.qualification, args.sha256, args.output_root.resolve(strict=True))
+        except (KeyError, TypeError, ValueError, OSError) as exc:
+            parser.error(f"endpoint review rejected: {exc}")
+        groups.append("endpoint_group")
     with args.new_csv.open("x", newline="", encoding="utf-8") as f:
         writer = csv.DictWriter(f, fieldnames=list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
     refs = ["sha256:" + sha256(raw).hexdigest()]
+    if args.qualification:
+        refs.append("sha256:" + args.sha256)
     request = dict(
         dataset_id="surface.geometry.preview", source_path=str(args.new_csv.resolve()), source_refs=refs,
         split_strategy=dict(strategy_id="group", strategy="fixed_column", split_column="split",
-                            method_profile_ref="parent-preview", source_refs=refs, group_columns=["parent"]),
+                            method_profile_ref="parent-preview", source_refs=refs, group_columns=groups),
         feature_recipe=dict(recipe_id="layer-mic-v1", feature_columns=COLUMNS, target_column="declared_initial_site",
                             method_profile_ref="ase.get_layers(001)+find_mic", source_refs=refs),
     )

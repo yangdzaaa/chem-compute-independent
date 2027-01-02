@@ -712,3 +712,25 @@ parent 和 source_refs 中的文件摘要回查。位点名只作为声明的初
   （容差 1e-5 Å）与最小面内投影距离。并列数不是无限晶格配位数。
   理想 Cu(111) 三重空位第一层可能完全相同；检查次层及第三层是否有原子正对锚点。
   无法确认晶面、堆垛或终态时不据此赋位、判键或推断稳定性。
+
+### 不同起点是否落入同一末态？
+
+若这一批已有完整的 `vasp_real_adsorption_qualify` result（含 `geometry_equivalence.groups`），
+拿归档时独立记录的文件 SHA-256、每个起点的 VASP 输入预览 result 和本项目已授权的输出根目录：
+
+```bash
+python .codex/skills/chem-ml-real-compute-runbook/scripts/site_features.py poses.json checked.csv \
+  --qualification review.json --sha256 "$REVIEW_SHA256" --output-root "$RUN_ROOT" \
+  --previews previews/*.json
+```
+
+- 只支持一批一对一、原子不重排且坐标不变的初态。用 ASE 按原序重建源 POSCAR 摘要，经
+  `structure_identity` 和预览 POSCAR 正文对到实算 POSCAR，允许预览添加冻结标志，不按文件顺序配对。
+  每个输出目录须是根目录的直接子目录。核验 POSCAR、CONTCAR、OUTCAR、vasprun.xml 摘要和已收敛终帧的
+  对齐记录；缺项、序号错乱或分组不全时先回上游复审。摘要只能核对既有记录，不独立证明计算真实。
+- 按 `review_sha256`、`review_row_1based` 查原行与身份事件；`retain_initial_label=False` 的轨迹保留供核查，
+  不能把末态能量贴回原位点。`endpoint_group` 是同一回执内的几何防泄漏组，不是独立稳定态数。
+  不可直接拼接不同批次判断等价，需统一复核。
+- 同上冻结预览；若审核已有划分，在另存副本按 sample_id 写入原 split，改 request 的 source_path，
+  保留 `group_columns=["parent","endpoint_group"]`。任一组跨划分即 `split_leakage`，不要删掉组列绕过。
+  同一母体不能证明跨材料泛化；未添加能量列，亦不把末态信息作为预测特征。
