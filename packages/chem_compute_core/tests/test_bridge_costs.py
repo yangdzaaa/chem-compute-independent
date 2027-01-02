@@ -2615,3 +2615,69 @@ def test_stdio_1079_delivery_cost_and_paired_screening(tmp_path, monkeypatch):
     finally:
         process.terminate()
         process.communicate(timeout=10)
+
+
+def test_intact_target_cost_rule_and_open_allocation_stdio(tmp_path):
+    """Only a timeout without usable evidence is waste in this synthetic study.
+
+    A resolved dissociation informs the competing channel but does not deliver
+    the requested intact adsorption energy. This rule precedes the cost review.
+    """
+    tool = "chem_compute_campaign_evidence_matrix"
+
+    def attempt(job, state, seconds, **review):
+        path = "/fixture/" + job
+        return dict(
+            system_id=job, attempt=1, engine="vasp", job_id=job, remote_workdir=path,
+            resources=dict(whole_node=True, max_ntasks=16, walltime="999:00:00"),
+            scheduler_receipt=dict(
+                JobId=job, WorkDir=path, JobState=state, ElapsedRaw=seconds,
+                AllocCPUS=32, AllocTRES="cpu=32,gres/gpu=2",
+            ),
+            **review,
+        )
+
+    lost = attempt("11", "TIMEOUT", 900, accepted=False, invalid_cost=True)
+    counterexample = attempt(
+        "12", "COMPLETED", 1800, intact_target=True, accepted=False, invalid_cost=False,
+        result_id="split", endpoint_identity={"classification": "dissociation"},
+        evidence=["bond rupture observed"],
+    )
+    active = attempt("13", "RUNNING", 225)
+    done = attempt("13", "COMPLETED", 900, accepted=True, invalid_cost=False, result_id="intact")
+    with start_mcp_server("compute", env_overrides={
+        "CHEM_COMPUTE_PROJECT_ROOT": str(tmp_path),
+        "CHEM_COMPUTE_EVIDENCE_ROOT": str(tmp_path / "evidence"),
+        "CHEM_COMPUTE_TASK_AUTHORITY_DSN": "",
+    }) as server:
+        initialize_mcp(server)
+
+        def review(i, *extra):
+            args = dict(tasks=[lost, counterexample, *extra], efficiency=dict(
+                closed=True, focus_system_ids=["13"],
+            ))
+            response = call_mcp_tool(server, tool, args, i)
+            assert response["status"] == "ok", response
+            assert response["rows"][1]["evidence"] == counterexample["evidence"]
+            return response["efficiency"]
+
+        empty = review(2)
+        assert empty["unique_valid"] == 0 and empty["dft_core_hours_per_valid"] is None
+        assert empty["costs"]["dft_core_hours"]["sum"] == 24
+        assert empty["invalid_core_fraction"] == approx(8 / 24)
+
+        running = review(3, active)
+        assert running["pending_costs"]["dft_core_hours"]["sum"] == 2
+        assert running["pending_costs"]["gpu_hours"]["sum"] == 0.125
+        assert running["invalid_core_fraction"] is None
+        assert running["dft_core_hours_per_valid"] is None
+        bounds = running["focused_attempts"]["13"]["cost_bounds"]
+        assert bounds["dft_core_hours"] == [2, None] and bounds["gpu_hours"] == [0.125, None]
+
+        final = review(4, done)
+        assert final["unique_valid"] == 1 and final["dft_core_hours_per_valid"] == 32
+        assert final["cost_per_valid_result_bounds"]["gpu_hours"] == [2, 2]
+        assert final["invalid_core_fraction"] == 0.25
+        # Do not infer a missing cost label from acceptance or scheduler state.
+        del counterexample["invalid_cost"]
+        assert review(5, done)["invalid_core_fraction"] is None

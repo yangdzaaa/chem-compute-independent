@@ -183,11 +183,21 @@ def test_final_geometry_recovery_requires_consistent_reports_and_input_hashes():
                   dict(input_identity={"POSCAR": 1}), dict(input_identity={"POSCAR": {}})):
         with pytest.raises(ValueError, match="recovery_"):
             evaluate_efficiency([parent, dict(child, **patch)], dict(closed=True))
-    for patch in (dict(state="RUNNING"), dict(acceptance_withdrawn=True, withdrawal_source_ref="review")):
+    # A running attempt has consumed at least two core-hours. Withdrawing
+    # scientific acceptance from a finished attempt does not reopen its bill.
+    for patch, final in (
+        (dict(state="RUNNING"), None),
+        (dict(state="UNKNOWN"), None),
+        (dict(acceptance_withdrawn=True, withdrawal_source_ref="review"), 2),
+    ):
         pending = evaluate_efficiency([dict(child, **patch), parent], dict(closed=True))
         assert pending["dft_core_hours_per_valid"] is None
-        assert pending["recoveries"][0]["retry_core_hours"] == 2
-        assert pending["recoveries"][0]["avoided_core_hours"] is None
+        assert pending["pending_costs"]["dft_core_hours"]["sum"] == 2
+        assert pending["costs"]["dft_core_hours"]["sum"] == 6
+        recovery, = pending["recoveries"]
+        assert recovery["retry_core_hours"] == final
+        assert recovery["retry_core_hours_bounds"] == [2, final]
+        assert recovery["avoided_core_hours"] is None
     restored = evaluate_efficiency([parent, child, deepcopy(child)], dict(closed=True))
     assert restored["dft_core_hours_per_valid"] == 6 and len(restored["recoveries"]) == 1
 
