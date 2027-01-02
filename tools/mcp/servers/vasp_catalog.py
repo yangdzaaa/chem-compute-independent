@@ -980,7 +980,8 @@ def neb_tools(_handlers) -> list[ToolSpec]:
     return [
         ToolSpec(
             name="vasp_neb_band_diagnostics",
-            description="Read one NEB band from a recorded remote parent_task_id or local source_dir under project_root. Returns aligned optimizer maxima and verified atom rankings (eV/Å), unverified_atom_projections by image, OSZICAR magnetization (μB) and recent steps. Partial evidence cannot qualify a barrier.",
+            description="Read one NEB band from a recorded remote parent_task_id or local source_dir under project_root. Returns aligned optimizer maxima and verified atom rankings (eV/Å), unverified_atom_projections by image, OSZICAR magnetization (μB) and recent steps. Partial evidence cannot qualify a barrier. "
+                        "核对 NEB 各图像力收敛、电子失败和最近共同步。区分能量最高点与投影力过大的图像。",
             input_schema=object_schema({
                 "project_root": {"type": "string", "minLength": 1},
                 "source_dir": {"type": "string", "minLength": 1},
@@ -1798,7 +1799,9 @@ def output_tools(_handlers) -> list[ToolSpec]:
     return [
         ToolSpec(
             name="vasp_parse_neb",
-            description="Parse bounded local or remote NEB image observations; barrier, MEP, TS, and scientific success are not qualified.",
+            description="Parse bounded local or remote NEB image observations; barrier, MEP, TS, and scientific success are not qualified. "
+                        "读取 NEB 反应路径目录。复核最高点和相邻图像的能量、切向投影、端点坐标。"
+                        "资料齐全后用 vasp_neb_band_diagnostics 对齐步号。",
             input_schema=object_schema(vasp_neb_parser_schema_properties(_handlers)),
             handler=_handlers["vasp_parse_neb"],
             examples=(
