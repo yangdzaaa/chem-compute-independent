@@ -116,6 +116,55 @@ def test_split_and_grouped_surface_keep_particle_identity_and_potential_blocks(t
         assert mapped["requires_per_block_potential_assignment"]
         assert not mapped["element_only_potential_mapping_compatible"]
 
+        # Only synthetic metadata; no file hash or element-only defaults supplied.
+        labels = mapped["potcar_labels"]
+        normal = header("Cu", "Cu")
+        pot = tmp_path / "tagged.meta"
+        pair = dict(poscar_path=str(tagged), potcar_path=str(pot), potcar_labels=labels)
+        dest = tmp_path / "compiled"
+        compiler = "vasp_input_bundle_compile"
+        bundle = dict(pair, workdir=str(dest), task_family="relax", kpoints=[3, 3, 1],
+                      periodic_boundary_flags=[True, True, False], write=True)
+        pot.write_text(cu + h + normal)
+        plan = run(compiler, dict(bundle, write=False))
+        bundle["parameter_reasons"] = {
+            tag: f"保持 {tag} 与合成基线相同, 仅测试按块分配势标签。"
+            for tag in plan["missing_incar_parameter_reasons"]
+        }
+        for text, overrides, reason in (
+            (normal + h + cu, {}, "potcar_labels_mismatch"),
+            (cu + h + normal, {"potcar_labels": labels[:2]}, "potcar_label_count_mismatch"),
+            (cu + h + normal, {"potential_mapping": {"Cu": "Cu", "H": "H"}},
+             "potcar_labels_mapping_conflict"),
+            (cu + h + "VRHFIN = Cu: s1\nEnd of Dataset\n", {}, "potcar_labels_unverified"),
+            # Same flattened list of titles but the third belongs to the wrong block.
+            (cu + h.replace("End of Dataset", "TITEL = PAW_PBE Cu 2005\nEnd of Dataset")
+             + "VRHFIN = Cu: s1\nEnd of Dataset\n", {}, "potcar_labels_unverified"),
+        ):
+            pot.write_text(text)
+            assert reason in run(verify, {**pair, **overrides})["problems"]
+            blocked = run(compiler, {**bundle, **overrides})
+            assert reason in blocked["blockers"] and blocked["files_written"] is False
+            assert not dest.exists()
+        deferred = {k: v for k, v in bundle.items() if k != "potcar_path"}
+        assert "potcar_labels_unverified" in run(compiler, dict(deferred, defer_potcar=True))["blockers"]
+        assert not dest.exists()
+        pot.write_text(cu + h + normal)
+        checked = run(verify, pair)
+        assert checked["status"] == "ok"
+        assert checked["expected_potcar_labels"] == labels
+        blocks = checked["potcar_blocks"]
+        assert [b["label"] for b in blocks] == labels
+        assert [b["sha256"] for b in blocks] == [
+            "sha256:" + sha256(s.strip().encode()).hexdigest() for s in (cu, h, normal)
+        ]
+        for write in (False, True):
+            compiled = run(compiler, dict(bundle, write=write))
+            assert compiled["status"] == ("compiled" if write else "preview")
+            assert compiled["potcar_order"]["potcar_blocks"] == blocks
+        assert (dest / "POSCAR").read_bytes() == tagged.read_bytes()
+        assert (dest / "POTCAR").read_bytes() == pot.read_bytes()
+
 
 def test_explicit_site_potential_labels_survive_or_block_before_publication(tmp_path):
     def frame(name, last="C_h"):

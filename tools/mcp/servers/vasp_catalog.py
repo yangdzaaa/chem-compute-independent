@@ -19,6 +19,15 @@ from servers.vasp_submission_materialization import tools as vasp_submission_mat
 from servers.vasp_submission_outputs import tools as vasp_submission_output_tools
 
 
+def _potcar_labels_schema() -> JsonDict:
+    return {
+        "type": "array", "items": {"type": "string", "minLength": 1}, "minItems": 1,
+        "description": "Pass atom_mapping.potcar_labels from structure_convert_with_ase. "
+                       "One exact TITEL label per POSCAR species block, including repeated elements. "
+                       "Requires complete POTCAR datasets; not an element mapping or a file hash.",
+    }
+
+
 def _expected_moments_schema() -> JsonDict:
     return {
         "type": "array", "items": {"type": "number"}, "minItems": 1,
@@ -2422,6 +2431,7 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
                     },
                     **_line_sampling_properties(),
                     "potential_family": {"type": "string"},
+                    "potcar_labels": _potcar_labels_schema(),
                     "potential_mapping": {
                         "type": "object",
                         "additionalProperties": {"type": "string"},
@@ -2525,6 +2535,7 @@ def settings_and_input_tools(_handlers) -> list[ToolSpec]:
                     "remote_fixture_mode": {"type": "string"},
                     "remote_max_file_bytes": {"type": "integer"},
                     "potential_family": {"type": "string"},
+                    "potcar_labels": _potcar_labels_schema(),
                     "potential_mapping": {
                         "type": "object",
                         "additionalProperties": {"type": "string"},

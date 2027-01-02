@@ -650,6 +650,38 @@ def _conflicting_potential_blocks(raw: bytes, metadata: JsonDict) -> list[int]:
     return conflicts
 
 
+def _check_potcar_labels(raw, labels, symbols, mapping, problems):
+    """Bind each asserted label to one dataset, never by a flattened title list."""
+    if not isinstance(labels, list) or len(labels) != len(symbols):
+        problems.append("potcar_label_count_mismatch")
+        return []
+    if mapping and any(mapping.get(s) != label for s, label in zip(symbols, labels, strict=True)):
+        problems.append("potcar_labels_mapping_conflict")
+    blocks = []
+    start = 0
+    for end in re.finditer(rb"(?im)^[ \t]*End of Dataset[ \t\r]*$", raw):
+        block = raw[start:end.end()].strip()
+        start = end.end()
+        data = parse_potcar_metadata_bytes(block)
+        # Require exactly one complete token; a prefix match such as H in H.5 is not proof.
+        titles = re.findall(rb"(?m)^[ \t]*TITEL[ \t]*=[ \t]*PAW(?:_[A-Z0-9]+)*[ \t]+(\S+)", block)
+        entries = data["potential_mapping"] or []
+        row = entries[0] if len(entries) == 1 and len(titles) == 1 else None
+        index = len(blocks)
+        actual = row["potential"] if row and titles[0] == row["potential"].encode() else None
+        matches = bool(actual and index < len(labels) and actual == labels[index]
+                       and row["element"] == symbols[index])
+        blocks.append({
+            "block_1based": index + 1, "label": actual, "matches": matches,
+            "sha256": "sha256:" + hashlib.sha256(block).hexdigest(),
+        })
+    if len(blocks) != len(labels) or raw[start:].strip() or any(not b["label"] for b in blocks):
+        problems.append("potcar_labels_unverified")
+    elif not all(b["matches"] for b in blocks):
+        problems.append("potcar_labels_mismatch")
+    return blocks
+
+
 def verify_potcar_order_bytes(arguments, poscar_raw, potcar_raw, *, poscar_path=None, potcar_path):
     """Validate and hash the same snapshot, including a POSCAR held only in memory."""
     poscar_summary = parse_poscar_summary_text(poscar_raw.decode("utf-8", errors="replace"))
@@ -701,9 +733,17 @@ def verify_potcar_order_bytes(arguments, poscar_raw, potcar_raw, *, poscar_path=
             declared = [{"element": symbol, "potential": expected_mapping[symbol]} for symbol in expected]
             if potcar_metadata["potential_mapping"] != declared:
                 problems.append("potential_mapping_mismatch")
+    review = {}
+    if "potcar_labels" in arguments:
+        labels = arguments["potcar_labels"]
+        review = {
+            "expected_potcar_labels": labels,
+            "potcar_blocks": _check_potcar_labels(potcar_raw, labels, expected, expected_mapping, problems),
+        }
     return {
         "status": "ok" if not problems else "invalid",
         "backend": "local",
+        **review,
         "poscar_path": str(poscar_path) if poscar_path else None,
         "potcar_path": str(potcar_path),
         "poscar_symbols": expected,

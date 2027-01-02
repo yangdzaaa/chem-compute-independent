@@ -726,6 +726,7 @@ def _readback_compiled_inputs(
                 "potcar_path": str(checked_potcar),
                 "potential_family": potential_family,
                 "potential_mapping": arguments.get("potential_mapping"),
+                **({"potcar_labels": arguments["potcar_labels"]} if "potcar_labels" in arguments else {}),
                 "require_complete": require_complete,
             }
         )
@@ -864,6 +865,11 @@ def _validate_and_publish_inputs(
                 "status": "BLOCK", "blockers": order["problems"], "potcar_order": order,
                 "files_written": False, "can_promote_to_success": False,
             })
+    if "potcar_labels" in arguments and order is None:
+        raise _InputCompilationBlocked({
+            "status": "BLOCK", "blockers": ["potcar_labels_unverified"],
+            "files_written": False, "can_promote_to_success": False,
+        })
     if "expected_potcar_sha256" in arguments:
         expected = arguments["expected_potcar_sha256"].removeprefix("sha256:")
         if order is None or order["potcar_sha256"] != "sha256:" + expected:

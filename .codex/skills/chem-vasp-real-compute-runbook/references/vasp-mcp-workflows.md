@@ -83,7 +83,7 @@ The dependency check returns `REVIEW` when no parent was declared for this input
 
 For an existing QE input use `structure.structure_convert_with_ase` with `input_format="espresso-in"`, `output_format="vasp"` and a new local `output_path`. Check `geometry_round_trip`, `espresso_site_labels` and, for constrained structures, `constraint_round_trip`. The ordered geometry is exported in Å. Cartesian QE `if_pos` triplets are mapped to equivalent VASP Direct flags only when representable. Keep a native QE job for distance or angle constraints. The POSCAR does not transfer pseudopotentials, species-specific electronic settings or isolation corrections. Read `espresso_electronic_boundary` only as a record of explicit `assume_isolated` or `esm_bc` settings, not a declaration of physical lattice periodicity. For a later finite-difference calculation, confirm that the selected Cartesian Hessian subspace still agrees with the Direct relaxation flags.
 
-Use the receipt’s `output_sha256` as `expected_structure_sha256` in `vasp_recommend_task_settings` with the output directory, filename, target task and explicitly reviewed lattice periodicity. Check element runs and POTCAR order before preparing any job.
+Use the receipt’s `output_sha256` as `expected_structure_sha256` in `vasp_recommend_task_settings` with the output directory, filename, target task and explicitly reviewed lattice periodicity. Check element runs and POTCAR order before preparing any job. For any converted POSCAR, pass the receipt’s `atom_mapping.potcar_labels` unchanged as `potcar_labels` to both `vasp_potcar_verify_order` and `vasp_input_bundle_compile` when present; without ordered evidence, never report same-element potential assignments as verified.
 
 ## Magnetism and vibration
 
