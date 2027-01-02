@@ -2131,3 +2131,76 @@ def test_repair_review_does_not_analyze_missing_local_copy(retained_case):
     case.file.write_bytes(moved.read_bytes())
     assert read(if_task_version=first["task_version"])["not_modified"]
     assert case.tasks.latest_task(case.arguments) == before and not case.calls
+
+
+def test_repair_digest_review_is_explicit_and_task_scoped(retained_case, monkeypatch):
+    from chem_compute_ops import output_identity
+
+    case = retained_case
+    keys = []
+    for task in ("first", "second"):
+        key = dict(case.arguments, task_id=task, local_dir="03_计算/" + task, remote_workdir="/validation/" + task)
+        keys.append(key)
+        case.tasks.save_task_event(key, action="submit", result=dict(status="submitted", job_id="981"))
+        case.tasks.save_task_event(key, action="status", result=dict(
+            status="completed", job_ids=["981"], scheduler_terminal_confirmed=True,
+        ))
+        assert case.server.chem_compute_project_collect(key)["status"] == "collected"
+    before = [case.tasks.latest_task(key) for key in keys]
+    case.calls.clear()
+    tools = case.server.build_tools("compute")
+    hashed = []
+    original = output_identity.collected_file_identity
+
+    def observe(collection, **kwargs):
+        hashed.append(collection["local_dir"])
+        return original(collection, **kwargs)
+
+    monkeypatch.setattr(output_identity, "collected_file_identity", observe)
+
+    def query(**kw):
+        return case.server.invoke_mcp_tool(
+            "compute", "chem_compute_project_tasks", tools,
+            dict(project_root=str(case.project), view="results", **kw),
+        )["payload"]
+
+    choices = query(job_ids=["981"])
+    assert choices["ambiguous_job_ids"] == ["981"] and not choices["tasks"]
+    ids = [match["task_id"] for match in choices["job_matches"]["981"]]
+    assert set(ids) == {"first", "second"}
+
+    def read(field="collection_repair.local_files"):
+        rows = query(task_ids=ids, fields=[field, "next_call"])["tasks"]
+        return {row["task_id"]: row for row in rows}
+
+    path = case.project / keys[0]["local_dir"] / "OUTCAR"
+    saved = path.read_bytes()
+    path.write_bytes(saved.replace(b"12.3456", b"15.3456"))
+    hint = read("collection_repair")["first"]["collection_repair"]
+    assert not hint["local_metadata_gaps"] and "local_files" not in hint and not hashed
+    rows = read()
+    assert rows["first"]["collection_repair"]["local_files"] == {"OUTCAR": "changed"}
+    assert rows["first"]["next_action"] == "review" and "next_call" not in rows["first"]
+    assert rows["second"]["collection_repair"]["local_files"] == {"OUTCAR": "matches_digest"}
+    assert rows["second"]["next_action"] == "analyze"
+    assert len(hashed) == 2 and path.read_bytes() != saved
+    path.unlink()
+    assert read()["first"]["collection_repair"]["local_files"] == {"OUTCAR": "missing"}
+    path.symlink_to(case.project / keys[1]["local_dir"] / "OUTCAR")
+    assert read()["first"]["collection_repair"]["local_files"] == {"OUTCAR": "unverified"}
+    path.unlink()
+    path.write_bytes(saved)
+    assert read()["first"]["next_action"] == "analyze"
+    assert [case.tasks.latest_task(key) for key in keys] == before and not case.calls
+
+    # A historical analysis remains readable, but cannot authorize assessing the replacement.
+    case.tasks.save_task_event(keys[0], action="analyze", result=dict(
+        status="ok", task_id="first", analysis_result={"energy_ev": -12.3456}, parser_contract="fixture",
+        output_origin="collected", output_identity=before[0]["output_identity"],
+    ))
+    analyzed = case.tasks.latest_task(keys[0])
+    path.write_bytes(saved.replace(b"12.3456", b"15.3456"))
+    row, = query(task_ids=["first"], fields=["collection_repair.local_files", "metrics", "next_call"])["tasks"]
+    assert row["metrics"]["energy_ev"] == -12.3456 and row["collection_repair"]["warnings"]
+    assert row["next_action"] == "review" and "next_call" not in row and not row["source_rechecked"]
+    assert case.tasks.latest_task(keys[0]) == analyzed and not case.calls

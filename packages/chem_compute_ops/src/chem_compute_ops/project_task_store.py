@@ -1598,7 +1598,38 @@ def _retained_local_gaps(root: Path, artifacts: list[JsonDict]) -> dict[str, str
     return gaps
 
 
-def collection_repair_preview(record: JsonDict, card: JsonDict, mode: str) -> JsonDict:
+def _retained_local_files(root: Path, manifest: JsonDict, gaps: dict[str, str]) -> dict[str, str]:
+    """Opt-in per-file comparison, not a new collection or an atomic parser snapshot."""
+    from chem_compute_ops.output_identity import collected_file_identity
+
+    checks = dict(gaps)
+    remaining = 128_000_000
+    for item in manifest["artifacts"]:
+        name = item["name"]
+        if name in checks:
+            continue
+        checks[name] = "unverified"
+        if item["bytes"] > remaining:
+            continue
+        remaining -= item["bytes"]
+        try:
+            collected_file_identity({
+                "local_dir": manifest["directory_relative"],
+                "artifacts": [dict(item, local_path=item["relative_path"])],
+            }, project_root=root)
+        except ValueError as exc:
+            if str(exc) in {"output_manifest_hash_mismatch", "output_manifest_size_mismatch"}:
+                checks[name] = "changed"
+        except (OSError, RuntimeError):
+            pass
+        else:
+            checks[name] = "matches_digest"
+    return checks
+
+
+def collection_repair_preview(
+    record: JsonDict, card: JsonDict, mode: str, *, compare_files: bool = False,
+) -> JsonDict:
     """Reopen the retained scope, never infer filenames or check the remote here."""
     if card["next_action"] in {"monitor", "reconcile"}:
         return {"status": "verify_allocation_first"}
@@ -1625,9 +1656,10 @@ def collection_repair_preview(record: JsonDict, card: JsonDict, mode: str) -> Js
         return result
     manifest = record["retained_vasp_collection"]
     root = record["project_root"]
-    return {
+    gaps = _retained_local_gaps(Path(root), manifest["artifacts"])
+    result = {
         "status": "compare_local_first", "source_rechecked": False,
-        "local_metadata_gaps": _retained_local_gaps(Path(root), manifest["artifacts"]),
+        "local_metadata_gaps": gaps,
         "local_check": {"tool": "chem_compute_campaign_hash_manifest", "arguments": {
             "execution_mode": mode, "source_root": root,
             "paths": [item["relative_path"] for item in manifest["artifacts"]],
@@ -1641,6 +1673,13 @@ def collection_repair_preview(record: JsonDict, card: JsonDict, mode: str) -> Js
         "next_step": "先核对本地文件和原摘要。仅缺失项考虑补收, 保留原清单和摘要。"
                      "同名内容不同先保留本地修改。预览不检查远端, 来源换版应停下核对。",
     }
+    if compare_files:
+        result["local_files"] = checks = _retained_local_files(Path(root), manifest, gaps)
+        result["status"] = "local_digests_match"
+        if any(state != "matches_digest" for state in checks.values()):
+            result["status"] = "local_review_required"
+            result["warnings"] = ["当前副本未全部匹配。原分析只代表历史文件。先核来源, 保留本地修改, 不重投。"]
+    return result
 
 
 def collection_stage(record: JsonDict, stage: str, *, pending: bool) -> str:

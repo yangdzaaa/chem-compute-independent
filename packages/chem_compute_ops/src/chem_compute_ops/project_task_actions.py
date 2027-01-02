@@ -718,8 +718,12 @@ class _ProjectTaskActions:
                 row["restart_review"] = _store.vasp_restart_review(record, row, children, mode.value)
             if include_repair and view == "results" and not historical and row.get("engine") == "vasp":
                 mode = active_execution_mode() or configured_execution_mode()
-                repair = row["collection_repair"] = _store.collection_repair_preview(record, row, mode.value)
-                if row["next_action"] == "analyze" and repair.get("local_metadata_gaps"):
+                repair = row["collection_repair"] = _store.collection_repair_preview(
+                    record, row, mode.value, compare_files="collection_repair.local_files" in arguments["fields"],
+                )
+                if row["next_action"] in {"analyze", "review"} and (
+                    repair.get("local_metadata_gaps") or repair["status"] == "local_review_required"
+                ):
                     # The collection event remains true; today's local copy cannot back a fresh analysis.
                     row["next_action"] = "review"
                     row.pop("next_call", None)
